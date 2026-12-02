@@ -9,13 +9,11 @@ export async function resolveMarketplaceRouteContext(
   if (!(await isCloudPluginMarketplacesEnabled())) {
     return jsonError(404, 'not found');
   }
-  // Cloud chat admits anonymous sessions, but account marketplace inventory
-  // and mutations do not. Deny before bridging org/team memberships.
   const session = await getCurrentSessionUser(request);
   if (!session.ok) return session.response;
   const context = await resolveCapabilityProducerContext(request, session.user);
   if (context instanceof Response) return context;
-  if (context === null || context.user.isAnonymous) {
+  if (context === null) {
     return jsonError(401, 'unauthorized');
   }
   return context;

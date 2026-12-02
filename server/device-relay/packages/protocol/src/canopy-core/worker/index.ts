@@ -16,6 +16,7 @@ export * from './git-executable';
 export * from './operation-receipts';
 export * from './git-sync-writes';
 export * from './git-worktree-health';
+export type * from './local-sandbox';
 export * from './pipeline';
 export * from './pipeline-detail';
 export * from './pipeline-host-values';

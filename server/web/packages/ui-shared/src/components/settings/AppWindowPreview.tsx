@@ -60,31 +60,7 @@ export interface AppWindowPreviewProps {
    * the built-in drawing shows.
    */
   readonly mirror?: ReactNode;
-  /**
-   * Draw the picture twice, its leading half in the light mode and its
-   * trailing half in the dark one, for a color mode that follows the system
-   * (Daniil, 2026-11-26). The host gives each half the attributes that scope
-   * that mode's tokens to it (`data-color-scope`, and its theme's): which
-   * themes a host ships is the host's to say.
-   */
-  readonly split?: {
-    readonly scope: (
-      mode: AppWindowPreviewMode,
-    ) => Readonly<Record<string, string>>;
-  };
 }
-
-/** A color mode one half of a split preview is drawn in. */
-export type AppWindowPreviewMode = 'light' | 'dark';
-
-/** The halves of a split preview, in reading order, and what each shows. */
-const SPLIT_HALVES: readonly {
-  readonly mode: AppWindowPreviewMode;
-  readonly clipPath: string;
-}[] = [
-  { mode: 'light', clipPath: 'inset(0 50% 0 0)' },
-  { mode: 'dark', clipPath: 'inset(0 0 0 50%)' },
-];
 
 /**
  * The window is drawn at a real window's size, with the app's own row
@@ -115,9 +91,11 @@ const MIRROR_ASPECT = 0.68;
 /**
  * The space over a mirrored window. The window stands on the panel's bottom
  * edge with square bottom corners, as if it carried on below it, so the
- * panel's height is this plus the window's (Daniil, 2026-11-26).
+ * panel's height is this plus the window's (Daniil, 2026-11-26; 32px, not
+ * 56px, since 2026-11-30, so the card is no taller than it needs to be).
+ * Matches the stage's `top-8`.
  */
-const MIRROR_TOP_INSET_PX = 56;
+const MIRROR_TOP_INSET_PX = 32;
 
 /**
  * The least space between the window and the panel's sides. A panel narrower
@@ -497,7 +475,6 @@ export function AppWindowPreview({
   scale,
   chatDetail,
   mirror,
-  split,
 }: AppWindowPreviewProps): JSX.Element {
   const Controls = CONTROLS[platform];
   const mirrored = mirror !== undefined;
@@ -549,7 +526,7 @@ export function AppWindowPreview({
   };
   const picture = (
     <span
-      className={`absolute left-1/2 block ${mirrored ? 'top-14' : 'top-2'}`}
+      className={`absolute left-1/2 block ${mirrored ? 'top-8' : 'top-2'}`}
       style={stage}
     >
       <span
@@ -629,23 +606,8 @@ export function AppWindowPreview({
       data-testid="settings-window-preview"
       data-platform={platform}
       data-mirrored={mirrored ? '' : undefined}
-      data-split={split ? '' : undefined}
     >
-      {split
-        ? // Each half is the whole picture in its own color mode, cut to its
-          // side of the panel: the card behind the window changes with it.
-          SPLIT_HALVES.map(({ mode, clipPath }) => (
-            <span
-              key={mode}
-              {...split.scope(mode)}
-              className="absolute inset-0 block bg-secondary fg-primary"
-              style={{ clipPath, colorScheme: mode }}
-              data-preview-mode={mode}
-            >
-              {picture}
-            </span>
-          ))
-        : picture}
+      {picture}
     </div>
   );
 }

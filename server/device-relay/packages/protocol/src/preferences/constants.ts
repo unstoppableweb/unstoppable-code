@@ -14,6 +14,16 @@ export const DEFAULT_LINEAR_CHAT_ENRICHMENT_MODE: ChatEnrichmentMode =
 export const DEFAULT_GITHUB_CHAT_ENRICHMENT_MODE: ChatEnrichmentMode = 'hover';
 
 export const DEFAULT_VOICE_DICTATION_ENABLED = true;
+/** Read aloud's speaking speed range and default (CAN-8467). */
+export const VOICE_SPEAKING_SPEED_MIN = 0.75;
+export const VOICE_SPEAKING_SPEED_MAX = 2;
+export const DEFAULT_VOICE_SPEAKING_SPEED = 1;
+/** A Kokoro voice id, such as `af_heart`: never a path (CAN-8467). */
+export const VOICE_ID_PATTERN = /^[a-z]{2}_[a-z]{1,24}$/;
+/** The voice read aloud speaks with until someone picks another. */
+export const DEFAULT_VOICE_ID = 'af_heart';
+/** A microphone's opaque device id, as the window reports it (CAN-8468). */
+export const VOICE_MICROPHONE_ID_MAX_LENGTH = 256;
 /** OS focus shortcut is opt-in: the checklist or Settings turns it on (CAN-1963). */
 export const DEFAULT_GLOBAL_FOCUS_SHORTCUT_ENABLED = false;
 export const DEFAULT_MAX_ACTIVE_CHAT_TURNS = 10;

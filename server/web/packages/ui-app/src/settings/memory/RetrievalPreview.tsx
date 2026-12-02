@@ -114,10 +114,13 @@ export function RetrievalPreview({
           <Button
             type="submit"
             size="compact"
-            disabled={loading || query.trim().length === 0}
+            disabled={query.trim().length === 0}
+            loading={loading}
+            loadingLabel="Previewing…"
+            loadingSpinnerOnly
             className="self-center"
           >
-            {loading ? 'Previewing…' : 'Preview'}
+            Preview
           </Button>
         </Inline>
         <Stack gap="inline">

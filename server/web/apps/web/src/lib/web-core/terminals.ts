@@ -16,8 +16,8 @@
 // single-repository worktree's checkout, else the workspace, as Core's
 // `canonicalSessionWorkdir` picks it; `cwdRootId` names that root.
 // Release is Core's kill: the daemon drops an exited terminal's replay on its
-// own, 10 minutes after exit. Every operation is behind the
-// `canopy-cloud-durable-terminals` rollout flag.
+// own, 10 minutes after exit. No rollout flag gates them: the
+// `canopy-cloud-durable-terminals` flag is retired (CAN-6924).
 //
 // A shell a browser session creates is recorded (`WebCoreTerminal`, CAN-6195)
 // before create answers, and a create that cannot record it kills it and
@@ -899,22 +899,6 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
   },
 };
 
-/** One flag evaluation per request session, shared by the five operations. */
-const enabled = new WeakMap<WebCoreSession, Promise<boolean>>();
-
-export function available(session: WebCoreSession): Promise<boolean> {
-  let answer = enabled.get(session);
-  if (answer === undefined) {
-    // Loaded lazily: the flag client is server-only.
-    answer = import('@/lib/feature-flags/cloud-durable-terminals').then(
-      ({ isCloudDurableTerminalsEnabledFor }) =>
-        isCloudDurableTerminalsEnabledFor(session.user),
-    );
-    enabled.set(session, answer);
-  }
-  return answer;
-}
-
 /** Binds a handler to the Core calls; the session is the connection's. */
 function bind<Params, Result>(
   handler: (
@@ -935,6 +919,8 @@ function bind<Params, Result>(
 const QUERIES = WORKER_TERMINAL_QUERY_DEFINITIONS;
 const INSTRUCTIONS = WORKER_TERMINAL_INSTRUCTION_DEFINITIONS;
 
+// No `available`: served wherever the connection is, which canopy-cloud-agents
+// already gates; the durable-terminals rollout flag is retired (CAN-6924).
 export const WEB_CORE_TERMINAL_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {
@@ -942,30 +928,25 @@ export const WEB_CORE_TERMINAL_OPERATIONS: Readonly<
     'worker.terminal.create',
     INSTRUCTIONS['worker.terminal.create'],
     bind(create),
-    available,
   ),
   'worker.terminal.get': defineWebCoreOperation(
     'worker.terminal.get',
     QUERIES['worker.terminal.get'],
     bind(get),
-    available,
   ),
   'worker.terminal.list': defineWebCoreOperation(
     'worker.terminal.list',
     QUERIES['worker.terminal.list'],
     bind(list),
-    available,
   ),
   'worker.terminal.kill': defineWebCoreOperation(
     'worker.terminal.kill',
     INSTRUCTIONS['worker.terminal.kill'],
     bind(kill),
-    available,
   ),
   'worker.terminal.release': defineWebCoreOperation(
     'worker.terminal.release',
     INSTRUCTIONS['worker.terminal.release'],
     bind(release),
-    available,
   ),
 };

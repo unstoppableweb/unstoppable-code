@@ -1,5 +1,4 @@
 import type { MarketplaceSource } from '@canopy/app-core/client';
-import { officialMarketplaceProvider } from '@canopy/ui-shared/lib';
 
 /**
  * The Marketplaces page (CAN-6814, behind the `customize-discovery` Labs
@@ -11,23 +10,24 @@ import { officialMarketplaceProvider } from '@canopy/ui-shared/lib';
 export type MarketplaceSourceTag = 'Official' | 'Canopy';
 
 /**
- * `Official` for the Claude and Codex first-party marketplaces, `Canopy` for
- * the marketplaces Canopy ships. Other sources carry no tag: the contract has
- * no team or community fact to name them by.
+ * `Official` for the Claude and Codex first-party marketplaces, as the host
+ * confirmed them from their source (`officialProvider`), `Canopy` for the
+ * marketplaces Canopy ships. Other sources carry no tag: the contract has no
+ * team or community fact to name them by.
  */
 export function marketplaceSourceTag(
-  source: Pick<MarketplaceSource, 'id' | 'kind'>,
+  source: Pick<MarketplaceSource, 'officialProvider' | 'kind'>,
 ): MarketplaceSourceTag | undefined {
-  if (officialMarketplaceProvider(source.id) !== undefined) return 'Official';
+  if (source.officialProvider !== undefined) return 'Official';
   if (source.kind === 'builtin' || source.kind === 'curated') return 'Canopy';
   return undefined;
 }
 
 /** The first-party provider whose logo a source shows, when it has one. */
 export function marketplaceSourceProvider(
-  source: Pick<MarketplaceSource, 'id'>,
+  source: Pick<MarketplaceSource, 'officialProvider'>,
 ): 'Claude' | 'Codex' | undefined {
-  return officialMarketplaceProvider(source.id);
+  return source.officialProvider;
 }
 
 /**

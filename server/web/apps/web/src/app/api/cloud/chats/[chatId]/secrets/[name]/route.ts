@@ -24,7 +24,7 @@ export const DELETE = cloudRoute(
     const { chatId, name } = await context.params;
     if (!CoreChatSecretNameSchema.safeParse(name).success)
       return jsonError(400, 'invalid secret name');
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const access = await resolveCloudSecretAccess(auth.user, chatId);
     if (access.kind === 'sign-in-required')

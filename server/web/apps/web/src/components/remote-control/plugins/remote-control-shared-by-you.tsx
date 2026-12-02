@@ -50,6 +50,7 @@ export function remoteControlUnshareDesktopOnlyReason(
 export function RemoteControlSharedByYou({
   resource,
   onAccountUnshared,
+  presentation,
 }: {
   resource: RemoteControlSharedByYouResource;
   /**
@@ -57,6 +58,7 @@ export function RemoteControlSharedByYou({
    * for pages that outlive the share (the installed plugin's Manage view).
    */
   onAccountUnshared?: () => void;
+  presentation?: 'dialog';
 }): JSX.Element | null {
   const { kind, shareId, publicId, name, facts } = resource;
   const { personalOrganizationId } = useResourceContext();
@@ -113,9 +115,11 @@ export function RemoteControlSharedByYou({
   );
   return (
     <MarketplaceOwnerRow
+      key={`${kind}:${shareId}`}
       kind={kind}
       name={name}
       row={row}
+      presentation={presentation}
       onUnshared={onUnshared}
     />
   );

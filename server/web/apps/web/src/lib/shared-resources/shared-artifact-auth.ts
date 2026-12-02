@@ -30,13 +30,24 @@ export interface SharedArtifactViewer {
 export type SharedArtifactOwnerType = 'USER' | 'TEAM' | 'ORGANIZATION';
 export type SharedArtifactTakedownAuthority = 'PLATFORM' | 'ORGANIZATION';
 
-/** The artifact columns authorization reads. */
-export interface SharedArtifactAuthRow {
+/**
+ * The owner columns that owner reach and the tombstone check read. Narrow so
+ * a previous owner (the share emails' "already had access" check) can be
+ * checked without inventing the other columns.
+ */
+export interface SharedArtifactOwnerRow {
   readonly ownerType: SharedArtifactOwnerType;
   readonly ownerUserId: number | null;
   readonly ownerOrganizationTeamId: number | null;
   readonly ownerOrganizationId: number | null;
   readonly governingOrganizationId: number | null;
+  readonly governingOrganization: {
+    readonly deletedAt: Date | null;
+  } | null;
+}
+
+/** The artifact columns authorization reads. */
+export interface SharedArtifactAuthRow extends SharedArtifactOwnerRow {
   readonly createdByUserId: number | null;
   readonly isPublic: boolean;
   readonly takenDownAt: Date | null;
@@ -63,7 +74,7 @@ export interface SharedArtifactAccess {
 }
 
 /** P12: a tombstoned governing organization reaches nobody on any path. */
-export function isTombstoned(row: SharedArtifactAuthRow): boolean {
+export function isTombstoned(row: SharedArtifactOwnerRow): boolean {
   return (
     row.governingOrganizationId !== null &&
     (row.governingOrganization === null ||
@@ -73,7 +84,7 @@ export function isTombstoned(row: SharedArtifactAuthRow): boolean {
 
 export function canReachOwner(
   viewer: SharedArtifactViewer,
-  row: SharedArtifactAuthRow,
+  row: SharedArtifactOwnerRow,
 ): boolean {
   if (isTombstoned(row)) return false;
   switch (row.ownerType) {

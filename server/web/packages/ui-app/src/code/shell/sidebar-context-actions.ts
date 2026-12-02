@@ -36,7 +36,12 @@ export interface SidebarContextActions {
   /** Statistics: the selected context's usage statistics. */
   readonly statisticsPath: string | null;
   /**
-   * Invite your team: Personal promotes itself into a team (`create-team`);
+   * Digests: the selected organization's digests. Never for Personal, which
+   * has no digests page.
+   */
+  readonly digestsPath: string | null;
+  /**
+   * Invite people: Personal becomes an organization first (`create-team`);
    * an organization the viewer owns or administers takes invitations.
    */
   readonly invite:
@@ -66,6 +71,7 @@ export interface SidebarContextActions {
 const NO_ACTIONS: SidebarContextActions = {
   feedPath: null,
   statisticsPath: null,
+  digestsPath: null,
   invite: null,
   creditsOrganizationId: null,
   settingsPath: null,
@@ -89,6 +95,7 @@ export function resolveSidebarContextActions({
   organizations,
   personalOrganizationId,
   creditsVisible,
+  digestsVisible = false,
   authenticated = true,
 }: {
   readonly context: WorkspaceContext;
@@ -96,6 +103,8 @@ export function resolveSidebarContextActions({
   readonly personalOrganizationId: string | null;
   /** AI Credits are on for this viewer (billing enabled). */
   readonly creditsVisible: boolean;
+  /** Organization digests are on for this viewer. */
+  readonly digestsVisible?: boolean;
   /** A host with independently loaded account state must fence stale memberships. */
   readonly authenticated?: boolean;
 }): SidebarContextActions {
@@ -108,6 +117,7 @@ export function resolveSidebarContextActions({
     return {
       feedPath: organizationPagePath(id, 'feed'),
       statisticsPath: organizationPagePath(id, 'statistics'),
+      digestsPath: null,
       invite: { kind: 'create-team', personalOrganizationId: id },
       creditsOrganizationId: null,
       // A Personal organization's settings page answers 404 by design (it is
@@ -134,6 +144,10 @@ export function resolveSidebarContextActions({
     statisticsPath: managesStatistics
       ? organizationPagePath(organization.id, 'statistics')
       : null,
+    // Every member reads the digests, as the organization's page allows.
+    digestsPath: digestsVisible
+      ? organizationPagePath(organization.id, 'digests')
+      : null,
     invite: invitable ? { kind: 'invite', organization: invitable } : null,
     creditsOrganizationId:
       creditsVisible &&
@@ -147,7 +161,7 @@ export function resolveSidebarContextActions({
 
 function organizationPagePath(
   organizationId: string,
-  page: 'feed' | 'statistics',
+  page: 'feed' | 'statistics' | 'digests',
 ): string {
   return settingsRouteToPath({ scope: 'organization', organizationId, page });
 }

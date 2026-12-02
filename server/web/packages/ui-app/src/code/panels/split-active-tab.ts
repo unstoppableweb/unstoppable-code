@@ -19,8 +19,8 @@ export function splitDirectionToDropEdge(
 /**
  * Split a group from the chrome menu. When the group has multiple tabs, this
  * mirrors editor split behavior by moving the active tab into the new split.
- * A single-tab group, or an active tab the store will not move into a split
- * (a chat kept in the chat group), keeps the empty-split behavior.
+ * A single-tab group, or an active tab the store will not move into a split,
+ * keeps the empty-split behavior.
  */
 export function splitGroupMovingActiveTab(
   layoutKey: string,

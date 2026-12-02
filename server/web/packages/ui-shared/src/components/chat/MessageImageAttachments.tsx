@@ -111,6 +111,80 @@ export function ComposerAttachmentSurface({
   );
 }
 
+/**
+ * An image in the composer's attachment strip: the 120px square of the
+ * picture. With `onOpen` the tile is a button that opens the picture in the
+ * media viewer, the way a sent message's picture does, and with `lightbox`
+ * the viewer grows out of the tile and shrinks back into it. No tooltip or
+ * hover card: the picture is the preview. The host draws the remove button
+ * beside the tile, outside it, so removing never opens the viewer.
+ */
+export function ComposerImageTile({
+  src,
+  alt,
+  onOpen,
+  lightbox,
+  edgeTestId,
+}: {
+  /** The picture; `null` while it loads. */
+  readonly src: string | null;
+  /** The file's name: the picture's alt text and the button's description. */
+  readonly alt: string;
+  /** Opens the picture in the viewer. Without it the tile is display only. */
+  readonly onOpen?: () => void;
+  readonly lightbox?: MessageImageAttachment['lightbox'];
+  readonly edgeTestId?: string;
+}): JSX.Element {
+  const nameId = useId();
+  const face = (
+    <ComposerAttachmentSurface kind="image">
+      {src !== null ? <TilePicture src={src} alt={alt} /> : null}
+      <span
+        aria-hidden
+        data-testid={edgeTestId}
+        className={IMAGE_THUMBNAIL_EDGE_CLASS}
+      />
+    </ComposerAttachmentSurface>
+  );
+  if (onOpen === undefined) return face;
+  // Session replay records attributes, so the file name lives only in
+  // blocked text and the button names it through aria-describedby.
+  const description = (
+    <span id={nameId} className={`${REPLAY_BLOCK_CLASS} sr-only`}>
+      {alt}
+    </span>
+  );
+  const buttonProps = {
+    type: 'button',
+    onClick: onOpen,
+    'aria-label': 'Open image',
+    'aria-describedby': nameId,
+    'data-testid': 'composer-image-attachment',
+    presentation: 'attachment-preview',
+  } as const;
+  // The tile is the morph's source: ramka reads its box and its picture
+  // (`TilePicture`), and the host's `onOpen` opens the set. The render
+  // element must be self-closing, as `MessageTile`'s is: ramka copies its
+  // props over the trigger's, so even `children: undefined` would replace
+  // the picture and leave an empty 0×0 button.
+  return lightbox ? (
+    <Lightbox.Trigger
+      handle={lightbox.handle}
+      index={lightbox.index}
+      id={lightbox.triggerId}
+      render={<ControlButton {...buttonProps} />}
+    >
+      {face}
+      {description}
+    </Lightbox.Trigger>
+  ) : (
+    <ControlButton {...buttonProps}>
+      {face}
+      {description}
+    </ControlButton>
+  );
+}
+
 /** The same layer for a sent message's 64px thumbnail and its 6px corner. */
 const IMAGE_EDGE_CLASS = `pointer-events-none absolute inset-0 rounded-md ${ATTACHMENT_TILE_EDGE_CLASS}`;
 

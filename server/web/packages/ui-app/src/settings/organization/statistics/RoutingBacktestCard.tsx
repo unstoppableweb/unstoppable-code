@@ -318,7 +318,6 @@ export function RoutingBacktestCard({
           copy={copy}
           estimate={lookup?.estimate ?? null}
           failed={backtest?.status === 'failed' ? backtest : null}
-          billingHref={billingHref}
           onStart={() => setDialogOpen(true)}
         />
       )}
@@ -340,13 +339,11 @@ function RoutingBacktestStart({
   copy,
   estimate,
   failed,
-  billingHref,
   onStart,
 }: {
   copy: RoutingBacktestCopy;
   estimate: ModelRoutingBacktestEstimateV1 | null;
   failed: ModelRoutingBacktestV1 | null;
-  billingHref: string;
   onStart: () => void;
 }): JSX.Element {
   const needsCredits =
@@ -365,25 +362,25 @@ function RoutingBacktestStart({
         />
       ) : null}
       <div className="flex flex-wrap items-center gap-3">
+        {/* The action always shows; without the credits to pay for a
+            replay it waits, and one quiet line says why. Buying credits is
+            Billing's, not this card's (Daniil, 2026-11-30). */}
+        <Button
+          size="compact"
+          onClick={onStart}
+          disabled={estimate === null || outOfRuns || needsCredits}
+          data-testid="routing-backtest-run"
+        >
+          {failed ? 'Try again' : 'Estimate savings'}
+        </Button>
         {needsCredits ? (
-          <SettingsLink
-            href={billingHref}
-            className="text-s font-medium fg-accent hover:underline"
-            data-testid="routing-backtest-add-credits"
+          <span
+            className="text-xs fg-secondary"
+            data-testid="routing-backtest-needs-credits"
           >
-            {AI_CREDITS_PURCHASE_LABEL}
-          </SettingsLink>
-        ) : (
-          <Button
-            size="compact"
-            onClick={onStart}
-            disabled={estimate === null || outOfRuns}
-            data-testid="routing-backtest-run"
-          >
-            {failed ? 'Try again' : 'Estimate savings'}
-          </Button>
-        )}
-        {outOfRuns ? (
+            Estimating uses AI credits, and the balance is too low.
+          </span>
+        ) : outOfRuns ? (
           <span className="text-xs fg-secondary">
             No estimates left today. Try again tomorrow.
           </span>
@@ -523,11 +520,12 @@ function RoutingBacktestConfirmDialog({
             variant="primary"
             size="compact"
             onClick={() => void start()}
-            disabled={busy}
-            aria-busy={busy}
+            loading={busy}
+            loadingLabel="Starting…"
+            loadingSpinnerOnly
             data-testid="routing-backtest-confirm-start"
           >
-            {busy ? 'Starting…' : 'Start estimate'}
+            Start estimate
           </Button>
         </>
       }

@@ -1,8 +1,5 @@
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 jest.mock('@/lib/web-core/chat', () => ({ WEB_CORE_CHAT_HANDLERS: {} }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 
 import { WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS as operations } from '../integration-credentials';
 import { webCoreTestSession } from './outcome';

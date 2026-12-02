@@ -1,3 +1,5 @@
+import { Tooltip } from '../primitives/Tooltip';
+
 import type { JSX, ReactNode } from 'react';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { ChoiceField } from '../primitives/Choice';
@@ -117,15 +119,33 @@ export function InterruptedSessionRow({
       aria-describedby={selection.describedBy}
       data-testid={selection.testId}
       label={
-        <span id={titleId} title={titleTooltip} className={titleClass}>
-          {title}
-        </span>
+        <Tooltip
+          label={titleTooltip}
+          clamp
+          replayBlock
+          disabled={!titleTooltip}
+          className="min-w-0 max-w-full"
+          allowShrink
+        >
+          <span id={titleId} className={titleClass}>
+            {title}
+          </span>
+        </Tooltip>
       }
     />
   ) : (
-    <p id={titleId} title={titleTooltip} className={titleClass}>
-      {title}
-    </p>
+    <Tooltip
+      label={titleTooltip}
+      clamp
+      replayBlock
+      disabled={!titleTooltip}
+      className="min-w-0 max-w-full"
+      allowShrink
+    >
+      <span tabIndex={0} id={titleId} className={titleClass}>
+        {title}
+      </span>
+    </Tooltip>
   );
   const metadataContent = (
     <>

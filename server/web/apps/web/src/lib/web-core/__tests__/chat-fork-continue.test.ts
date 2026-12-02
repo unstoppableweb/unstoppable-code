@@ -21,9 +21,6 @@ jest.mock('@/lib/agent-actions/cloud-agent-backend', () => ({}));
 jest.mock('@/lib/cloud/cloud-chat-actor', () => ({
   CloudChatActorInputError: class extends Error {},
 }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   resolveCloudChatAccess: async () => ({
     actor: { isOwner: true, capabilities: ['VIEW', 'PROMPT'] },
@@ -39,6 +36,14 @@ jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   }),
 }));
 jest.mock('@/lib/web-core/chat-feed', () => ({ head: async () => 3 }));
+jest.mock('@/lib/feature-flags/cloud', () => ({
+  ...jest.requireActual('@/lib/feature-flags/cloud'),
+  resolveCloudSurface: async () => 'available',
+}));
+jest.mock('@/lib/session-user', () => ({
+  ...jest.requireActual('@/lib/session-user'),
+  getCurrentSessionUser: async () => ({ ok: true, user: { id: 1 } }),
+}));
 const mockContinue = jest.fn();
 const mockBranch = jest.fn();
 jest.mock('@/lib/cloud/cloud-service', () => ({
@@ -58,6 +63,8 @@ import { CloudWorktreeError } from '@/lib/cloud/cloud-worktree-errors';
 import { CloudBillingError } from '@/lib/cloud/cloud-billing';
 import { CloudNotFoundError } from '@/lib/cloud/cloud-errors';
 import { WorkOwnerRefusedError } from '@/lib/work-owner/verified-work-owner';
+import { conversationProtocolMismatch } from '@/lib/cloud/cloud-service';
+import { POST as restFork } from '@/app/api/cloud/chats/[chatId]/fork/route';
 import { WEB_CORE_CHAT_HANDLERS } from '../chat';
 import { outcome, webCoreTestSession } from './outcome';
 
@@ -383,6 +390,55 @@ describe("the REST fork's answer and source session on core.chat.fork (CAN-6924)
       ).resolves.toMatchObject({
         ok: false,
         error: { details: { cloudCode } },
+      });
+    },
+  );
+});
+
+describe('a fork or continue of an older-format chat (CAN-6924)', () => {
+  const claim = '00000000-0000-4000-8000-0000000000f1';
+  const OLDER_FORMAT =
+    'Conversation protocol v2 is not active for this session';
+  it.each([
+    [
+      'continue',
+      { cloneMode: 'in-place', sourceSdkSessionId: ENDED },
+      mockContinue,
+      {},
+    ],
+    [
+      'branch',
+      { targetTabId: claim, sourceSdkSessionId: ENDED },
+      mockBranch,
+      { externalId: claim },
+    ],
+  ] as const)(
+    "answers the service's older-format refusal of a %s as the REST fork does, never as a changed chat",
+    async (mode, action, service, body) => {
+      const refusal = () =>
+        conversationProtocolMismatch({ sessionId: ENDED, protocolVersion: 1 });
+      service.mockRejectedValueOnce(refusal());
+      const rest = await restFork(
+        new Request(`http://localhost/api/cloud/chats/${CHAT}/fork`, {
+          method: 'POST',
+          body: JSON.stringify({
+            mode,
+            sourceAgentSessionId: ENDED,
+            ...body,
+          }),
+        }),
+        { params: Promise.resolve({ chatId: CHAT }) },
+      );
+      expect(rest.status).toBe(409);
+      await expect(rest.json()).resolves.toEqual({ error: OLDER_FORMAT });
+      service.mockRejectedValueOnce(refusal());
+      const answer = await fork(action);
+      expect(answer).toMatchObject({
+        ok: false,
+        error: { kind: 'failed_precondition', message: OLDER_FORMAT },
+      });
+      expect(answer).not.toMatchObject({
+        error: { details: { cloudCode: expect.anything() } },
       });
     },
   );

@@ -75,6 +75,11 @@ export default async function ChatRoutePage({
     redirect(chatLoginRedirectPath());
   }
 
+  // A guest has no cloud surface (CAN-6924): sign in, as the protected layout
+  // sends them. Checked here too, as a client-side navigation (from the
+  // Marketplace, say) reuses that layout without running it again.
+  if (session.user.isAnonymous) redirect(chatLoginRedirectPath());
+
   // `canopy-cloud-agents` is now sufficient on its own: cloud chat no longer
   // rides inside the Remote Control surface it grew out of, and a browser guest
   // has no Remote Control entitlement to satisfy. Without cloud agents, the page
@@ -83,9 +88,6 @@ export default async function ChatRoutePage({
     session.user,
   );
   if (!cloudAgentsEnabled) {
-    if (session.user.isAnonymous) {
-      notFound();
-    }
     if (
       !(await isRemoteControlAvailableAndEntitledForBrowserUser(session.user))
     ) {

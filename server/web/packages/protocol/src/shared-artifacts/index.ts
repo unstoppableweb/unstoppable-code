@@ -169,7 +169,7 @@ export type SharedArtifactAutoUpdateFailureCode =
  * Keep it short: ShowVisual's description is in every chat's tool list.
  */
 export const SHARED_ARTIFACT_SITE_GUIDANCE =
-  "To share a site, build one self-contained HTML file, or a folder with index.html and other .html pages linked by relative paths (up to 50 pages, 8 MiB in total once published). Publishing inlines relative images, stylesheets and scripts into each page. Nothing can be fetched at runtime and scripts can't import other files.";
+  "To share a site, build one self-contained HTML file, or a folder with index.html and other .html pages linked by relative paths (up to 50 pages, 8 MiB in total once published). Publishing inlines relative images, stylesheets and scripts into each page; relative files can't be fetched at runtime and scripts can't import them. Once shared, a page may also load https images, fonts, scripts and requests; in chat they stay blocked.";
 
 /**
  * The stored audience: exactly the server share scopes. Public is a flag over
@@ -288,4 +288,20 @@ export type SharedArtifactSource =
       readonly repoId?: string;
       readonly fileRootLocalId?: string;
       readonly relativePath: string;
+    };
+
+/**
+ * Why a host has no source to update an artifact from (CAN-8323).
+ * `chatVisual`: every entry it holds for the artifact is a chat visual,
+ * which never changes. `notFound`: no file or folder entry still resolves on
+ * this computer, or there is no entry at all.
+ */
+export type SharedArtifactSourceMissingReason = 'chatVisual' | 'notFound';
+
+/** The source a host last published an artifact from, or why it has none. */
+export type SharedArtifactSourceLookup =
+  | { readonly source: SharedArtifactSource }
+  | {
+      readonly source: null;
+      readonly reason: SharedArtifactSourceMissingReason;
     };

@@ -58,7 +58,10 @@ import {
 import { isCoreThinkingLevel } from '@/lib/cloud/thinking';
 import { cloudChatCreateErrorResponse } from '@/lib/cloud/cloud-chat-create-error-response';
 import { createCloudChatForActor } from '@/lib/cloud/cloud-chat-create-for-actor';
-import { MAX_CLOUD_CHAT_TITLE_LENGTH } from '@/lib/cloud/cloud-chat-create-request';
+import {
+  MAX_CLOUD_CHAT_TITLE_LENGTH,
+  parseCloudChatCreateRequest,
+} from '@/lib/cloud/cloud-chat-create-request';
 import { sendCloudChatMessageForActor } from '@/lib/cloud/cloud-chat-send-for-actor';
 import type { CloudTurnSender } from '@/lib/cloud/cloud-agent-sender';
 import { queuedTurnDisplay } from '@/lib/cloud/queued-turn-display';
@@ -97,12 +100,12 @@ import {
 } from '@/lib/cloud/cloud-session-status';
 import { head as chatFeedHead } from '@/lib/web-core/chat-feed';
 import { chatSnapshotSandbox } from '@/lib/web-core/chat-sandbox-state';
+import { record } from '@/lib/web-core/workspaces';
 import {
   setChatLifecycle,
   setChatLifecycleIn,
 } from '@/lib/cloud/cloud-lifecycle-service';
 import { archiveChatTab } from '@/lib/web-core/chat-control';
-import { record } from '@/lib/web-core/workspaces';
 import {
   hotSwapAnswer,
   hotSwapChatCapabilities,
@@ -991,6 +994,62 @@ function conversationField(body: Record<string, unknown>): {
 }
 
 const CREATE_FIELDS = new Set(['type', 'tabId', 'title']);
+/** Revision 2 serves the REST create's own fields too (CAN-6924). */
+const CLOUD_CREATE_FIELDS = new Set([
+  ...CREATE_FIELDS,
+  'model',
+  'modelConfig',
+  'pluginSelections',
+  'sidebarItemGroupId',
+  'modelSelectionMode',
+  'cloudWorktreeId',
+]);
+const CLOUD_CREATE_MODEL_FIELDS = new Set(['thinkingLevel', 'fastMode']);
+
+type CreateChatTab = Extract<
+  z.output<
+    (typeof CORE_INSTRUCTION_DEFINITIONS)['core.chat.create']['params']
+  >['action'],
+  { type: 'chat.create_tab' }
+>;
+
+/** A revision 2 tab's fields as the REST create reads them, checked by its parser. */
+function cloudCreateRequest(action: CreateChatTab) {
+  const parsed = parseCloudChatCreateRequest({
+    title: action.title,
+    modelDefinitionId: action.model,
+    thinkingLevel: action.modelConfig?.thinkingLevel,
+    fastMode: action.modelConfig?.fastMode,
+    pluginSelections: action.pluginSelections,
+    sidebarItemGroupId: action.sidebarItemGroupId,
+    modelSelectionMode:
+      action.modelSelectionMode === 'auto' ? 'AUTO' : undefined,
+    worktreeId: action.cloudWorktreeId,
+  });
+  if (!parsed.ok) throw refuse('invalid_argument', parsed.error);
+  return parsed.request;
+}
+
+/** A create failure as the REST create route and its cloudRoute wrapper answer it. */
+async function createServiceError(error: unknown): Promise<never> {
+  if (error instanceof CloudChatActorInputError)
+    return translated(error, true, () => null);
+  if (error instanceof WebCoreError) throw error;
+  // Loaded on use: the route mappings bring the cloud services and auth.
+  const [{ cloudRouteFailureResponse }, { refusal }] = await Promise.all([
+    import('@/lib/observability/api-route'),
+    import('@/lib/web-core/worktree-recovery'),
+  ]);
+  throw await refusal(
+    cloudChatCreateErrorResponse(error) ??
+      (await cloudRouteFailureResponse(
+        error,
+        'workspaces/[workspaceId]/chats',
+        'POST',
+      )),
+    true,
+  );
+}
 
 const create = defineWebCoreOperation(
   'core.chat.create',
@@ -1001,8 +1060,16 @@ const create = defineWebCoreOperation(
       throw unservedFields(['action.type'], {
         reason: 'file_tabs_unsupported',
       });
+    const cloud = params.revision !== undefined;
     const unsupported = [
-      ...Object.keys(action).filter((field) => !CREATE_FIELDS.has(field)),
+      ...extraFields(action, cloud ? CLOUD_CREATE_FIELDS : CREATE_FIELDS, ''),
+      ...(cloud && action.modelConfig !== undefined
+        ? extraFields(
+            action.modelConfig,
+            CLOUD_CREATE_MODEL_FIELDS,
+            'modelConfig.',
+          )
+        : []),
       ...(params.expectedRevision === undefined ? [] : ['expectedRevision']),
       ...(params.expectedTabRevision === undefined
         ? []
@@ -1013,6 +1080,7 @@ const create = defineWebCoreOperation(
       throw refuse('invalid_argument', 'A cloud chat tabId must be a UUID.', {
         details: { field: 'action.tabId', format: 'uuid' },
       });
+    const request = cloud ? cloudCreateRequest(action) : {};
     if (
       action.title !== undefined &&
       action.title.length > MAX_CLOUD_CHAT_TITLE_LENGTH
@@ -1061,6 +1129,7 @@ const create = defineWebCoreOperation(
     const result = await createCloudChatForActor(
       actorOf(session),
       {
+        ...request,
         workspaceId: projectId,
         externalId: tabId,
         // A tab id claimed meanwhile is refused, never replaced by a new chat.
@@ -1083,11 +1152,19 @@ const create = defineWebCoreOperation(
           'Another create of this tab is in progress.',
           { retry: { kind: 'same_idempotency_key' } },
         );
-      return translated(error, true, cloudChatCreateErrorResponse);
+      // Revision 2 keeps each route code in details.cloudCode; revision 1
+      // answers as before.
+      return cloud
+        ? createServiceError(error)
+        : translated(error, true, cloudChatCreateErrorResponse);
     });
     if (!('kind' in result)) return result;
     if (result.kind === 'producer-response')
-      throw await fromResponse(result.response, true);
+      throw cloud
+        ? await (
+            await import('@/lib/web-core/worktree-recovery')
+          ).refusal(result.response, true)
+        : await fromResponse(result.response, true);
     if (result.kind === 'unauthorized')
       throw refuse('not_found', 'The project was not found.');
     return {
@@ -1096,6 +1173,15 @@ const create = defineWebCoreOperation(
         held?.provisioningState === 'READY'
           ? ('already_applied' as const)
           : ('applied' as const),
+      // The route's summary and groups, only for a revision 2 caller.
+      ...(cloud
+        ? {
+            chat: record(result.chat),
+            ...(result.itemGroups === undefined
+              ? {}
+              : { itemGroups: record(result.itemGroups) }),
+          }
+        : {}),
     };
   },
 );
@@ -1203,8 +1289,13 @@ export async function sendWebCoreChatMessage(
   ];
   if (unsupported.length > 0) throw unservedFields(unsupported);
   assertServedScope(session, params.scope, ['workspaceId', 'worktreeId']);
+  // Null (revision 4) resets thinking to the model's default, as REST's null.
   const thinkingLevel = params.modelConfig?.thinkingLevel;
-  if (thinkingLevel !== undefined && !isCoreThinkingLevel(thinkingLevel))
+  if (
+    thinkingLevel !== undefined &&
+    thinkingLevel !== null &&
+    !isCoreThinkingLevel(thinkingLevel)
+  )
     throw refuse('invalid_argument', 'Unsupported thinking level.', {
       details: { field: 'modelConfig.thinkingLevel' },
     });
@@ -1269,6 +1360,9 @@ export async function sendWebCoreChatMessage(
         ...(params.revision === undefined ? {} : acceptedFacts(accepted)),
       };
     }
+    // A conversation v1 chat has no thinking reset.
+    if (thinkingLevel === null)
+      throw unservedFields(['modelConfig.thinkingLevel']);
     const sent = await sendCloudChatMessageForActor(
       actorOf(session),
       {
@@ -1295,6 +1389,10 @@ export async function sendWebCoreChatMessage(
     };
   };
   try {
+    // A resend whose answer was lost (revision 4) looks for its accepted turn
+    // first, as REST's retryUncertain does, so it replays its first bundle.
+    if (params.retryUncertain === true)
+      return { receipt: await attempt(true), queued };
     try {
       return { receipt: await attempt(false), queued };
     } catch (error) {
@@ -1585,6 +1683,10 @@ async function queueCommand(
   operation: 'edit' | 'cancel' | 'promote',
   content?: string,
   holdId?: string,
+  sendNow?: {
+    readonly interruptTurnId?: string;
+    readonly runOnKeptSettings?: true;
+  },
 ): Promise<z.input<typeof CoreChatCommandReceiptSchema>> {
   const { chat } = await ownedChatInScope(session, params.scope, params.chatId);
   if (chat.protocolVersion !== 2)
@@ -1657,6 +1759,7 @@ async function queueCommand(
         expectedStateVersion,
         ...(content === undefined ? {} : { content }),
         ...(holdId === undefined ? {} : { holdId }),
+        ...sendNow,
       },
     );
     return {
@@ -1738,7 +1841,21 @@ const queueForce = defineWebCoreOperation(
   'core.chat.queue.entry.force',
   CORE_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.force'],
   ({ session, params }) =>
-    queueCommand(session, 'core.chat.queue.entry.force', params, 'promote'),
+    queueCommand(
+      session,
+      'core.chat.queue.entry.force',
+      params,
+      'promote',
+      undefined,
+      undefined,
+      // Revision 2's Send now, as REST's promote takes it (CAN-6924).
+      {
+        ...(params.interruptTurnId === undefined
+          ? {}
+          : { interruptTurnId: params.interruptTurnId }),
+        ...(params.settings === 'kept' ? { runOnKeptSettings: true } : {}),
+      },
+    ),
 );
 
 /** A cloud acquisition is Core's hold id, a UUID. */
@@ -2294,7 +2411,10 @@ async function continueInPlace(
     if (
       error instanceof CloudContinuationReceiptConflictError ||
       error instanceof CloudTerminalSourceConflictError ||
-      (error instanceof CoreApiError && error.status === 409)
+      (error instanceof CoreApiError &&
+        error.status === 409 &&
+        // An older-format chat answers as the REST fork does (CAN-6924).
+        error.code !== 'AGENT_CONVERSATION_PROTOCOL_MISMATCH')
     )
       throw forkConflict(
         'The chat changed since that session ended; read it again.',
@@ -2635,7 +2755,11 @@ const update = defineWebCoreOperation(
         session.user,
         chat.chatId,
         action.model,
-      ).catch((error: unknown) => translated(error, true, sendRouteError));
+        // The route's code rides as cloudCode, so the page shows its copy
+        // (a model the policy denies) as REST does (CAN-6924).
+      ).catch((error: unknown) =>
+        translated(error, true, sendRouteError, true),
+      );
       return {
         commandId: params.commandId,
         revision: feedRevision,
@@ -2699,7 +2823,7 @@ const update = defineWebCoreOperation(
           patch.pluginSelections,
         );
     } catch (error) {
-      return translated(error, true, sendRouteError);
+      return translated(error, true, sendRouteError, true);
     }
     return {
       commandId: params.commandId,

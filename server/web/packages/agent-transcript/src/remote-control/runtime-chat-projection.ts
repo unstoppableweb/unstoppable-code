@@ -808,33 +808,27 @@ export function runtimeChatEventToRemoteControlMessage(
     createdAtMs: now,
     updatedAtMs: now,
   };
-  if (
-    (type === 'result' || type === 'error') &&
-    status === 'failed' &&
-    typeof input.data.canopy_provider_error_details === 'string' &&
-    input.data.canopy_provider_error_details.length > 0
-  ) {
-    projected.text = '';
-    projected.parts = [
-      {
-        kind: 'text',
-        data: {
-          text,
-          providerErrorDetails: input.data.canopy_provider_error_details,
+  if ((type === 'result' || type === 'error') && status === 'failed') {
+    const providerErrorDetails = readString(
+      input.data,
+      'canopy_provider_error_details',
+    );
+    const sessionResumeFailure = readSessionResumeFailure(
+      input.data.canopy_session_recovery,
+    );
+    if (providerErrorDetails || sessionResumeFailure) {
+      projected.text = '';
+      projected.parts = [
+        {
+          kind: 'text',
+          data: {
+            text,
+            ...(providerErrorDetails ? { providerErrorDetails } : {}),
+            ...(sessionResumeFailure ? { sessionResumeFailure } : {}),
+          },
         },
-      },
-    ];
-  }
-  const sessionResumeFailure = readSessionResumeFailure(
-    input.data.canopy_session_recovery,
-  );
-  if (
-    (type === 'result' || type === 'error') &&
-    status === 'failed' &&
-    sessionResumeFailure
-  ) {
-    projected.text = '';
-    projected.parts = [{ kind: 'text', data: { text, sessionResumeFailure } }];
+      ];
+    }
   }
   const refusedUserMessageId = input.data.canopy_turn_user_message_id;
   if (

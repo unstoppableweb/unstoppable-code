@@ -57,12 +57,10 @@ export async function readCloudWorkspaceListing(
       workspaceStreamCursor(userId).then(
         async (cursor) => [cursor, await listWorkspaces(userId)] as const,
       ),
-      user.isAnonymous
-        ? Promise.resolve(false)
-        : isCloudChatSharingEnabledForUserId(userId),
+      isCloudChatSharingEnabledForUserId(userId),
     ]);
   const access = createModelLibraryAccessResolver(
-    { id: userId, isGuest: user.isAnonymous },
+    { id: userId, isGuest: false },
     () => isModelLibraryRequiresPurchaseForBrowserUser(user),
   );
   const organizations = new Map<string, Promise<number>>();
@@ -104,9 +102,7 @@ export async function readCloudWorkspaceListing(
 export async function respondCloudWorkspaces(
   request: Request,
 ): Promise<Response> {
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   try {
     return Response.json(await readCloudWorkspaceListing(auth.user));

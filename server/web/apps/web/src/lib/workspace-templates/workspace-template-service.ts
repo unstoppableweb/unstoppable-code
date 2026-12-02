@@ -287,14 +287,17 @@ interface WorkspaceTemplateAudienceInput {
   organizationId?: string;
 }
 
-async function resolveTemplateAudience(
-  user: CurrentCanopyApiUser,
-  input: WorkspaceTemplateAudienceInput,
-): Promise<{
+export interface ResolvedTemplateAudience {
   audience: WorkspaceTemplateShareAudience;
   ownerOrganizationTeamId: number | null;
   ownerOrganizationId: number | null;
-}> {
+}
+
+/** Checks the caller may share to the audience; reads outside any transaction. */
+export async function resolveTemplateAudience(
+  user: CurrentCanopyApiUser,
+  input: WorkspaceTemplateAudienceInput,
+): Promise<ResolvedTemplateAudience> {
   const audience = input.audience ?? 'PUBLIC';
   if (audience === 'PUBLIC') {
     return {
@@ -379,6 +382,7 @@ function shareInfo(row: {
 export async function resolveOwnedSourceWorkspaceId(
   userId: number,
   externalId: string | undefined,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<number | undefined> {
   if (externalId === undefined) return undefined;
   if (!isUuid(externalId)) {
@@ -387,7 +391,7 @@ export async function resolveOwnedSourceWorkspaceId(
       'sourceCloudWorkspaceExternalId must be a UUID.',
     );
   }
-  const workspace = await prisma.cloudWorkspace.findFirst({
+  const workspace = await db.cloudWorkspace.findFirst({
     where: {
       externalId,
       archivedAt: null,
@@ -563,13 +567,26 @@ export interface SourceWorkspaceTemplatePublishResult extends WorkspaceTemplateS
   created: boolean;
 }
 
+/**
+ * A caller's transaction to write in (CAN-6924: the web core commits its
+ * replay outcome with the share). Effects that must follow the commit, such
+ * as notifications and share events, go to `afterCommit`.
+ */
+export interface TemplateShareTransaction {
+  readonly tx: Prisma.TransactionClient;
+  readonly afterCommit: (effect: () => void) => void;
+}
+
 export async function publishWorkspaceTemplateShareForSource(
   user: CurrentCanopyApiUser,
   sourceCloudWorkspaceId: number,
   value: unknown,
   options: {
     skillPackages?: Array<{ clientKey: string; packageId: number }>;
+    /** Resolved before a caller's transaction, whose connection it can't share. */
+    resolvedAudience?: ResolvedTemplateAudience;
   } & WorkspaceTemplateAudienceInput = {},
+  inTransaction?: TemplateShareTransaction,
 ): Promise<SourceWorkspaceTemplatePublishResult> {
   const document = validatedPublicationDocument(value);
   // A new share is always checked. Republishing the same text to the same or
@@ -577,9 +594,10 @@ export async function publishWorkspaceTemplateShareForSource(
   // (CAN-7325, the rule CAN-7226 uses for skill updates).
   const secretRefusal = templatePublicationSecretRefusal(document);
   const pinnedContentHash = hashDocument(document);
-  const audience = await resolveTemplateAudience(user, options);
+  const audience =
+    options.resolvedAudience ?? (await resolveTemplateAudience(user, options));
   const lockKey = `workspace-template-publish:${sourceCloudWorkspaceId}`;
-  const published = await prisma.$transaction(async (tx) => {
+  const write = async (tx: Prisma.TransactionClient) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
     const source = await tx.cloudWorkspace.findFirst({
       where: {
@@ -716,28 +734,39 @@ export async function publishWorkspaceTemplateShareForSource(
       previous,
       previousContentHash,
     };
-  });
-  recordTemplatePublication(
-    published.previous,
-    audience,
-    published.externalId,
-    user.id,
-  );
-  if (published.previousContentHash !== null)
-    scheduleTemplateRepublishNotification(
-      published.shareId,
-      published.previousContentHash,
-      published.pinnedContentHash,
+  };
+  const published = inTransaction
+    ? await write(inTransaction.tx)
+    : await prisma.$transaction(write);
+  const effects = (): void => {
+    recordTemplatePublication(
+      published.previous,
+      audience,
+      published.externalId,
       user.id,
     );
+    if (published.previousContentHash !== null)
+      scheduleTemplateRepublishNotification(
+        published.shareId,
+        published.previousContentHash,
+        published.pinnedContentHash,
+        user.id,
+      );
+  };
+  if (inTransaction) inTransaction.afterCommit(effects);
+  else effects();
   return { ...shareInfo(published), created: published.created };
 }
 
-async function mutableShare(user: CurrentCanopyApiUser, externalId: string) {
+async function mutableShare(
+  user: CurrentCanopyApiUser,
+  externalId: string,
+  db: Prisma.TransactionClient = prisma,
+) {
   if (!isUuid(externalId)) {
     throw new WorkspaceTemplateServiceError(404, 'Share not found.');
   }
-  const share = await prisma.workspaceTemplateShare.findFirst({
+  const share = await db.workspaceTemplateShare.findFirst({
     where: { externalId, createdByUserId: user.id, revokedAt: null },
     select: TEMPLATE_MUTATION_SELECT,
   });
@@ -750,6 +779,7 @@ async function mutableShare(user: CurrentCanopyApiUser, externalId: string) {
 export async function listWorkspaceTemplateShares(
   user: CurrentCanopyApiUser,
   searchParams: URLSearchParams = new URLSearchParams(),
+  db: Prisma.TransactionClient = prisma,
 ): Promise<{ shares: WorkspaceTemplateShareSummary[] }> {
   const createdBy = searchParams.get('createdBy')?.trim();
   if (createdBy && createdBy !== 'me' && createdBy !== 'anyone') {
@@ -811,7 +841,7 @@ export async function listWorkspaceTemplateShares(
       'Invalid shared resource inventory scope',
     );
   }
-  const rows = await prisma.workspaceTemplateShare.findMany({
+  const rows = await db.workspaceTemplateShare.findMany({
     where: {
       revokedAt: null,
       ...(createdBy === 'me' ? { createdByUserId: user.id } : {}),
@@ -1001,15 +1031,16 @@ export async function republishWorkspaceTemplateShare(
 export async function revokeWorkspaceTemplateShare(
   user: CurrentCanopyApiUser,
   externalId: string,
+  inTransaction?: TemplateShareTransaction,
 ): Promise<void> {
-  const share = await mutableShare(user, externalId);
+  const share = await mutableShare(user, externalId, inTransaction?.tx);
   if (share.curated) {
     throw new WorkspaceTemplateServiceError(
       409,
       `Clear ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER} curation before revoking this share.`,
     );
   }
-  await prisma.$transaction(async (tx) => {
+  const write = async (tx: Prisma.TransactionClient) => {
     const revoked = await tx.workspaceTemplateShare.updateMany({
       where: { id: share.id, ...templateMutationWhere(user), curated: false },
       data: { revokedAt: new Date(), clientPublicationKey: null },
@@ -1027,15 +1058,21 @@ export async function revokeWorkspaceTemplateShare(
         sharedTemplateContentHash: null,
       },
     });
-  });
-  void recordShareEvent({
-    entityType: 'WORKSPACE_TEMPLATE',
-    eventType: 'REVOKED',
-    surface: 'API',
-    audience: share.audience ?? 'PUBLIC',
-    entityExternalId: externalId,
-    actorUserId: user.id,
-  });
+  };
+  if (inTransaction) await write(inTransaction.tx);
+  else await prisma.$transaction(write);
+  const effect = (): void => {
+    void recordShareEvent({
+      entityType: 'WORKSPACE_TEMPLATE',
+      eventType: 'REVOKED',
+      surface: 'API',
+      audience: share.audience ?? 'PUBLIC',
+      entityExternalId: externalId,
+      actorUserId: user.id,
+    });
+  };
+  if (inTransaction) inTransaction.afterCommit(effect);
+  else effect();
 }
 
 async function readWorkspaceTemplateShareSnapshot(

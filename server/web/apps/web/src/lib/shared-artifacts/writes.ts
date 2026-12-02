@@ -63,8 +63,22 @@ import {
   type ArtifactRow,
   type SharedArtifactActor,
 } from './service-core';
+import {
+  isShareNotifiableOwner,
+  shareNoticeOwnerOf,
+  type SharedArtifactShareNotice,
+} from './share-notify-service';
 
 type Tx = Prisma.TransactionClient;
+
+/**
+ * Hooks a write calls once it has made its change. `onShared` receives the
+ * share email notice (ids only); the caller sends it after the transaction
+ * commits, never inside it.
+ */
+export interface SharedArtifactWriteHooks {
+  readonly onShared?: (notice: SharedArtifactShareNotice) => void;
+}
 
 /** How long a staged upload accepts bytes. */
 export const SHARED_ARTIFACT_UPLOAD_TTL_MS = 60 * 60 * 1000;
@@ -479,6 +493,7 @@ export async function commitSharedArtifact(
   tx: Tx,
   actor: SharedArtifactActor,
   params: SharedArtifactCommitParams,
+  hooks?: SharedArtifactWriteHooks,
 ): Promise<ArtifactRef> {
   const { viewer } = actor;
   const before = await readUpload(tx, params.uploadId);
@@ -578,6 +593,16 @@ export async function commitSharedArtifact(
         ? [{ eventType: 'PUBLISHED' as const, audience: 'PUBLIC' as const }]
         : []),
     ]);
+    // A create for a team or organization emails its members (an org-owned
+    // public link included, D14). The revise branch below cannot change the
+    // owner, so it never notifies.
+    if (isShareNotifiableOwner(audience))
+      hooks?.onShared?.({
+        artifactId: created.externalId,
+        actorUserId: viewer.userId,
+        newOwner: shareNoticeOwnerOf(audience),
+        previousOwner: null,
+      });
     return { artifactId: created.externalId };
   }
 
@@ -689,6 +714,7 @@ export async function updateSharedArtifactAudience(
   tx: Tx,
   actor: SharedArtifactActor,
   params: SharedArtifactUpdateAudienceParams,
+  hooks?: SharedArtifactWriteHooks,
 ): Promise<ArtifactRef> {
   requireManager(actor.viewer, await readArtifact(tx, params.artifactId));
   const unlocked = await resolveAudience(tx, actor.viewer, params.audience);
@@ -748,6 +774,15 @@ export async function updateSharedArtifactAudience(
       ? []
       : [{ eventType: 'PUBLISHED' as const, audience: newScoped }]),
   ]);
+  // A move to a team or organization emails the people who did not reach
+  // the previous owner (the locked row).
+  if (isShareNotifiableOwner(target))
+    hooks?.onShared?.({
+      artifactId: row.externalId,
+      actorUserId: viewer.userId,
+      newOwner: shareNoticeOwnerOf(target),
+      previousOwner: shareNoticeOwnerOf(row),
+    });
   return { artifactId: row.externalId };
 }
 

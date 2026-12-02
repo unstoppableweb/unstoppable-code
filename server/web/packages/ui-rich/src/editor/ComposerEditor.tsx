@@ -41,6 +41,7 @@ import {
   serializeEditorValue,
 } from './slate-utils';
 import { useComposerMenu } from './useComposerMenu';
+import { fillEditorDraft, readEditorDraft } from './editor-draft';
 
 /**
  * Imperative handle for the composer editor. Hosts drive the draft from
@@ -73,6 +74,18 @@ export interface ComposerEditorHandle {
    * `/` typeahead flow, so it inserts the finished text directly.
    */
   insertSlashCommand: (insertText: string) => void;
+  /** The whole draft as it would send, and its caret as a UTF-16 offset. */
+  readDraft: () => { readonly text: string; readonly cursor: number };
+  /**
+   * Places `text` over the draft, after it or at the caret, as one undoable
+   * change, and publishes it as typing would; see `fillEditorDraft`. Returns
+   * a function that takes the fill back while nothing changed since.
+   */
+  fillDraft: (
+    text: string,
+    mode: 'replace' | 'append' | 'insert',
+    cursor?: number,
+  ) => () => boolean;
 }
 
 export interface ComposerEditorProps {
@@ -363,6 +376,19 @@ function ComposerEditorInner(
         commit([...editor.children]);
         // Same publication as the other inserts: text and file references.
         publishSerialized();
+      },
+      readDraft: (): { readonly text: string; readonly cursor: number } =>
+        readEditorDraft(editor),
+      fillDraft: (text, mode, cursor): (() => boolean) => {
+        const revert = fillEditorDraft(editor, text, mode, cursor);
+        commit([...editor.children]);
+        publishSerialized();
+        return (): boolean => {
+          if (!revert()) return false;
+          commit([...editor.children]);
+          publishSerialized();
+          return true;
+        };
       },
     }),
     [commit, editor, onFileReferencesChange, onTextChange, publishSerialized],

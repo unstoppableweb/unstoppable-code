@@ -12,6 +12,8 @@ export type ModelFallbackRow =
   | 'codeReview'
   | 'gitWriting'
   | 'orchestrator'
+  /** The Default Bot model (BOTS-26), shown only with Labs › Bots on. */
+  | 'defaultBot'
   | 'workflowMonitor';
 
 /**

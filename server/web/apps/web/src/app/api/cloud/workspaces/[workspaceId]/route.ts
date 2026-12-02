@@ -32,9 +32,7 @@ interface RouteContext {
 export const DELETE = cloudRoute(
   'workspaces/[workspaceId]',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { workspaceId } = await context.params;
 

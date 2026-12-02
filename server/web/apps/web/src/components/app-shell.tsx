@@ -34,7 +34,6 @@ import type { AccountMenuUser } from '@/components/account-menu-items';
 import type { BillingChrome } from '@/lib/billing/billing-chrome';
 import { AUTH_NAV_ROUTES } from '@/lib/account-api-contracts';
 import { CALLBACK_URL_PARAM, sanitizeCallbackURL } from '@/lib/callback-url';
-import { isChatRoutePathname } from '@/lib/chat-route';
 import { FirstScreenProvider } from '@/components/first-screen/first-screen';
 import type { FirstScreenPayload } from '@/lib/first-screen/first-screen-payload';
 import { ExternalAgentsNavProvider } from '@/components/external-agents/external-agents-nav';
@@ -169,15 +168,6 @@ export interface AppShellProps {
    * resolves to `false` so it never blocks the layout.
    */
   dataChoicesPending?: boolean;
-}
-
-/**
- * Guest-accessible portal routes: `/chat` and a chat's own `/chat/<chatId>`
- * (REG-3030). Authenticated routes no longer use this to choose a frame: one
- * `SidebarDataProvider` owns every protected route.
- */
-function isGuestChatRoute(pathname: string | null): boolean {
-  return isChatRoutePathname(pathname);
 }
 
 /**
@@ -345,22 +335,22 @@ export function AppShell({
 
   // Guest confinement, CLIENT-NAVIGATION half (REG-2784).
   //
-  // `(protected)/layout.tsx` redirects a guest off every non-portal surface,
-  // but that only runs on a hard navigation: Next preserves a shared server
+  // `(protected)/layout.tsx` redirects a guest off every surface but the
+  // public Marketplace, but that only runs on a hard navigation: Next
+  // preserves a shared server
   // layout across client-side navigation between its children — the same
   // staleness the chrome predicate above exists to work around. So a guest
   // rendered here could click through the account menu to `/account` and never
   // re-run the layout gate. This applies the same rule to the live pathname,
-  // which is what makes the ticket's "(protected) surfaces outside /chat
-  // redirect guests to /login" criterion hold on both navigation kinds.
+  // which is what makes "(protected) surfaces outside the public Marketplace
+  // redirect guests to /login" hold on both navigation kinds.
   //
   // Surface confinement, not an authorization boundary — that is
-  // `getCurrentSessionUser`'s `allowAnonymous` default-deny, which already
-  // rejects guests on every non-cloud API regardless of what renders.
-  const guestOnMarketplace = isGuest && isGuestMarketplaceRoute(pathname);
-  const guestOffChat =
-    isGuest && !isGuestChatRoute(pathname) && !guestOnMarketplace;
-  useGuestConfinement(guestOffChat, pathname);
+  // `getCurrentSessionUser`'s `allowAnonymous` default-deny, which rejects
+  // guests on every API that has not opted in, the cloud routes included
+  // (CAN-6924), regardless of what renders.
+  const guestOffMarketplace = isGuest && !isGuestMarketplaceRoute(pathname);
+  useGuestConfinement(guestOffMarketplace, pathname);
   const hintScope = useMemo(
     () => createWebPlanModeHintScope(user.accountKey ?? user.email),
     [user.accountKey, user.email],
@@ -378,7 +368,7 @@ export function AppShell({
   );
   useEffect(() => starScope?.start(), [starScope]);
   // Render nothing rather than paint a surface the guest is being moved off.
-  if (guestOffChat) return null;
+  if (guestOffMarketplace) return null;
 
   // Rendered from the shared shell (rather than per page) so a phone visitor
   // sees it wherever they land. It is a non-blocking bottom sheet that renders

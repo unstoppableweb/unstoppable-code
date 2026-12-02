@@ -73,15 +73,22 @@ export class FakeStore {
     status?: string;
     isAnonymous?: boolean;
     name?: string;
+    email?: string;
+    isServiceAccount?: boolean;
+    artifactShareEmailsEnabled?: boolean;
   }): Row {
+    // `false` never matches a missing field here, so the boolean columns a
+    // query filters on always carry their database default.
     const row = {
       id: input.id,
       externalId: uuidFor('u', input.id),
       name: input.name ?? `User ${input.id}`,
-      email: `user${input.id}@example.com`,
+      email: input.email ?? `user${input.id}@example.com`,
       role: input.role ?? 'DEVELOPER',
       status: input.status ?? 'ACTIVE',
       isAnonymous: input.isAnonymous ?? false,
+      isServiceAccount: input.isServiceAccount ?? false,
+      artifactShareEmailsEnabled: input.artifactShareEmailsEnabled ?? true,
     };
     this.t.user.push(row);
     return row;

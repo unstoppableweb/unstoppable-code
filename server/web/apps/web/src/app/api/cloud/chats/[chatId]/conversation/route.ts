@@ -21,7 +21,6 @@ export const GET = cloudRoute(
     // Past the cookie cache: a chat's recovery read after the server ended
     // the session is refused (CAN-7895).
     const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
       disableCookieCache: true,
     });
     if (!auth.ok) return auth.response;

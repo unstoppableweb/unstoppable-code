@@ -35,12 +35,34 @@ function redirectRelative(
   return response;
 }
 
+/**
+ * Whether the browser says this request may redeem: a top-level document
+ * navigation (a link, or an OAuth or email callback), the app's own
+ * client-side navigation (the lander's `<Link>` fetch, `same-origin`
+ * `cors`/`empty`), or a client that sends no fetch metadata. An image, a
+ * frame's navigation or a fetch from anywhere else may not: a browser can
+ * attach the session cookie to one (Chromium after a cross-site redirect,
+ * WebKit from a shared artifact's frame, any browser for a same-origin
+ * image), and its `Sec-Fetch-*` headers say what it is.
+ */
+function mayRedeem(request: Request): boolean {
+  const site = request.headers.get('sec-fetch-site');
+  const mode = request.headers.get('sec-fetch-mode');
+  const dest = request.headers.get('sec-fetch-dest');
+  if (site === null && mode === null && dest === null) return true;
+  if (mode === 'navigate' && dest === 'document') return true;
+  return site === 'same-origin' && mode === 'cors' && dest === 'empty';
+}
+
 // This is a GET route handler on purpose: the post-OAuth callback arrives as
 // a plain GET navigation, route handlers (unlike RSC pages) can set cookies,
 // and the proxy already bounces cookie-less visitors to /login with the
-// callbackURL preserved. CSRF is benign here — the only effect of a forged
-// GET is redeeming an invite for the victim's *own* PENDING account using a
-// code the attacker already possesses.
+// callbackURL preserved. A forged GET isn't benign: for an ACTIVE user it
+// joins the inviting organization. So only the requests `mayRedeem` admits
+// redeem; anything else goes to the lander. A cross-site top-level
+// navigation still redeems, because callbacks arrive that way, so a page
+// elsewhere can still send a signed-in user here with one click. CAN-8421
+// tracks closing that with a confirmation step for ACTIVE users.
 export const GET = publicRoute(
   'invite/[code]/accept',
   async (
@@ -49,6 +71,8 @@ export const GET = publicRoute(
   ): Promise<Response> => {
     const { code } = await params;
     const landerPath = `/invite/${encodeURIComponent(code)}`;
+
+    if (!mayRedeem(request)) return redirectRelative(landerPath);
 
     const authResult = await getCurrentSessionUserAllowPending(request);
 

@@ -1,6 +1,5 @@
 'use client';
 
-import { StatusIllustration } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -14,15 +13,16 @@ import {
 import { LogOut, Mail, Trash2 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   Stack,
-  Badge,
   Button,
   CopyButton,
+  DetailMoreMenu,
   FormField,
   DialogModal,
   ErrorBanner,
+  SettingsRowsSection,
   SettingsSelect,
   TextInput,
-  Heading,
+  type DetailMoreMenuItem,
 } from '@canopy/ui-shared/components';
 import {
   type OrganizationCreatedInvite,
@@ -51,7 +51,6 @@ import { MemberAvatar } from './MemberAvatar';
 import { memberProfileHref } from './profile-links';
 import { joinClassNames } from './join-class-names';
 import {
-  SETTINGS_GROUP_CLASS,
   SETTINGS_GROUP_GRID_CLASS,
   SETTINGS_GROUP_GRID_ROW_CLASS,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
@@ -138,13 +137,21 @@ const INVITE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   },
 ];
 
+/**
+ * The members and pending invitations lists: the person, then from `sm` a
+ * role column and an action column, each as wide as its widest entry.
+ */
+const MEMBER_LIST_COLUMNS_CLASS =
+  'grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-x-2';
+
 function titleCaseRole(role: OrganizationRole): string {
   return role.charAt(0) + role.slice(1).toLowerCase();
 }
 
 /**
- * Members list with avatar/initials, email, permission-filtered role control, team
- * chips, and remove. The single "Add member" action always creates a pending
+ * Members list: avatar, name, then email and teams on one quiet line, the
+ * role (a quiet dropdown where the viewer may change it), and a ⋯ menu with
+ * Remove, or Leave on the viewer's own row. The single "Add member" action always creates a pending
  * invitation and the server emails the invitee their link, so the admin sees one
  * outcome whether or not that address already had an account. Outstanding
  * invites render below the members with organization-scoped revocation.
@@ -183,13 +190,15 @@ export function TeamMembersSection({
     null,
   );
 
-  const subTeamNameById = useMemo(() => {
+  // The teams a member row names. A team every member belongs to (an
+  // "Everyone" team) says nothing about one member, so rows leave it out.
+  const memberTeamNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const team of detail.subTeams) {
-      map.set(team.id, team.name);
+      if (team.memberCount < detail.members.length) map.set(team.id, team.name);
     }
     return map;
-  }, [detail.subTeams]);
+  }, [detail.subTeams, detail.members.length]);
 
   const normalizedViewerEmail = viewerEmail.trim().toLowerCase();
   const roleLabelPrefix = useId();
@@ -331,8 +340,8 @@ export function TeamMembersSection({
   };
 
   return (
-    // The panel is the list itself: the page header above carries the name,
-    // description, and Add member, so nothing else needs a frame.
+    // The panel is the list itself: the page header above carries the title
+    // and Add member, so nothing else needs a frame.
     <section className="flex flex-col gap-6" data-testid="team-members-section">
       <span id={`${roleLabelPrefix}-caption`} hidden>
         Role for
@@ -345,13 +354,13 @@ export function TeamMembersSection({
       />
 
       {/* One grid for the whole list, each row a subgrid of it: the role
-          and action columns size to their widest entry across every row, so
-          Remove and Leave share one width and the role dropdowns line up. */}
+          and ⋯ columns size to their widest entry across every row, so the
+          roles line up down the list whichever rows have a menu. */}
       <ul
         ref={membersListRef}
         tabIndex={-1}
         aria-label="Members"
-        className={`${SETTINGS_GROUP_GRID_CLASS} grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-x-2`}
+        className={`${SETTINGS_GROUP_GRID_CLASS} ${MEMBER_LIST_COLUMNS_CLASS}`}
       >
         {detail.members.map((member) => {
           const isViewer =
@@ -365,6 +374,39 @@ export function TeamMembersSection({
           const canRemove =
             !isViewer && canRemoveMember(detail.viewerRole, member.role);
           const busy = busyMemberId === member.id;
+          const teamNames = member.subTeamIds.flatMap((id) => {
+            const name = memberTeamNameById.get(id);
+            return name === undefined ? [] : [name];
+          });
+          const moreItems: DetailMoreMenuItem[] = [
+            ...(isViewer
+              ? [
+                  {
+                    id: 'leave',
+                    label: 'Leave organization',
+                    icon: <LogOut size="sm" aria-hidden />,
+                    testId: 'team-leave',
+                    disabled: leaving,
+                    destructive: true,
+                    onSelect: (): void => setPendingAction({ type: 'leave' }),
+                  },
+                ]
+              : []),
+            ...(canRemove
+              ? [
+                  {
+                    id: 'remove',
+                    label: 'Remove member',
+                    icon: <Trash2 size="sm" aria-hidden />,
+                    testId: 'team-member-remove',
+                    disabled: busy,
+                    destructive: true,
+                    onSelect: (): void =>
+                      setPendingAction({ type: 'remove', member }),
+                  },
+                ]
+              : []),
+          ];
           return (
             <li
               key={member.id}
@@ -374,46 +416,51 @@ export function TeamMembersSection({
               <SettingsLink
                 href={memberProfileHref(detail.id, member.id)}
                 data-testid="member-profile-link"
-                className="flex min-w-0 items-center gap-3 rounded-md transition-colors hover:bg-secondary/40"
+                className="flex min-h-10 min-w-0 items-center gap-3 rounded-md transition-colors hover:bg-secondary/40"
               >
-                <MemberAvatar name={member.name} image={member.image} />
-                <div className={joinClassNames('min-w-0', blockClassName)}>
-                  <Stack gap="tight">
-                    <div className="min-w-0">
-                      <p className="flex items-center gap-2 truncate text-s font-medium fg-primary">
-                        <span id={`${roleLabelPrefix}-name-${member.id}`}>
-                          {member.name}
-                        </span>
-                        {isViewer && (
-                          <span className="text-xs font-normal fg-secondary">
-                            (you)
-                          </span>
-                        )}
-                      </p>
-                      <p className="truncate text-xs fg-secondary">
-                        {member.email}
-                      </p>
-                    </div>
-                    {member.subTeamIds.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {member.subTeamIds.map((id) => (
-                          <Badge key={id}>
-                            {subTeamNameById.get(id) ?? 'Team'}
-                          </Badge>
-                        ))}
-                      </div>
+                <span className={joinClassNames('shrink-0', blockClassName)}>
+                  <MemberAvatar name={member.name} image={member.image} />
+                </span>
+                {/* Two lines at most: the name, then the email and the
+                    member's teams. A team every member belongs to says
+                    nothing about this one, so it is left out; the rest give
+                    way to the email when the line runs out. */}
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="flex min-w-0 items-baseline gap-2">
+                    <span
+                      id={`${roleLabelPrefix}-name-${member.id}`}
+                      className={joinClassNames(
+                        'truncate text-s font-medium fg-primary',
+                        blockClassName,
+                      )}
+                    >
+                      {member.name}
+                    </span>
+                    {isViewer && (
+                      <span className="shrink-0 text-xs fg-tertiary">You</span>
                     )}
-                  </Stack>
-                </div>
+                  </span>
+                  <span
+                    className={joinClassNames(
+                      'truncate text-xs fg-secondary',
+                      blockClassName,
+                    )}
+                  >
+                    {[member.email, ...teamNames].join(' · ')}
+                  </span>
+                </span>
               </SettingsLink>
 
               {/* Phone width: one right-aligned line under the member. From
-                  `sm`, the role and the action are the list grid's own
-                  columns; an action stretches to its column's width. */}
+                  `sm`, the role and the ⋯ menu are the list grid's own
+                  columns. */}
               <div className="flex items-center justify-end gap-2 sm:contents">
-                <div className="flex">
+                {/* The role column is right-aligned against the ⋯ menu, so
+                    the roles end on one line (Daniil, 2026-11-30). */}
+                <div className="flex items-center justify-end">
                   {canEditRole ? (
                     <SettingsSelect
+                      appearance="quiet"
                       value={member.role}
                       disabled={busy}
                       onValueChange={(next) => {
@@ -435,34 +482,25 @@ export function TeamMembersSection({
                       }))}
                     />
                   ) : (
-                    <Badge>{ROLE_LABEL[member.role]}</Badge>
+                    // Plain text where the role cannot change, inset like a
+                    // quiet dropdown's edge so the roles end on one line.
+                    <span className="px-3 text-xs fg-secondary">
+                      {ROLE_LABEL[member.role]}
+                    </span>
                   )}
                 </div>
-
-                {canRemove && (
-                  <Button
-                    size="compact"
-                    onClick={() => setPendingAction({ type: 'remove', member })}
-                    disabled={busy}
-                    aria-label={`Remove ${member.name}`}
-                    data-testid="team-member-remove"
-                  >
-                    <Trash2 size={13} />
-                    {busy ? 'Removing…' : 'Remove'}
-                  </Button>
-                )}
-
-                {isViewer && (
-                  <Button
-                    size="compact"
-                    onClick={() => setPendingAction({ type: 'leave' })}
-                    disabled={leaving}
-                    data-testid="team-leave"
-                  >
-                    <LogOut size={13} />
-                    {leaving ? 'Leaving…' : 'Leave'}
-                  </Button>
-                )}
+                <div className="flex items-center justify-end">
+                  <DetailMoreMenu
+                    // Never the member's name: the trigger's label and the
+                    // menu, which renders at the page body, are recorded.
+                    name={isViewer ? 'your membership' : 'this member'}
+                    items={moreItems}
+                    variant="ghost"
+                    placement="bottom-right"
+                    triggerTestId="team-member-more"
+                    menuTestId="team-member-more-menu"
+                  />
+                </div>
               </div>
             </li>
           );
@@ -470,73 +508,82 @@ export function TeamMembersSection({
       </ul>
 
       {manageMembers && pendingInvites.length > 0 && (
-        <Stack gap="item" data-testid="team-pending-invites">
-          <Stack gap="tight">
-            <Heading level={3} variant="title">
-              Pending invitations
-            </Heading>
-            <p className="text-xs fg-secondary">
-              {detail.viewerRole === 'OWNER'
-                ? 'People invited to this organization who haven’t joined yet.'
-                : 'People you’ve invited who haven’t joined yet.'}
-            </p>
-          </Stack>
-          <ul className={SETTINGS_GROUP_CLASS}>
+        <SettingsRowsSection
+          title="Pending invitations"
+          // Admins see only the invitations they sent; owners see all.
+          description={
+            detail.viewerRole === 'OWNER'
+              ? undefined
+              : 'Only the invitations you sent.'
+          }
+          dataTestId="team-pending-invites"
+        >
+          <ul
+            aria-label="Pending invitations"
+            className={`${SETTINGS_GROUP_GRID_CLASS} ${MEMBER_LIST_COLUMNS_CLASS}`}
+          >
             {pendingInvites.map((invite) => (
               <li
                 key={invite.externalId}
                 data-testid="team-pending-invite-row"
-                className="flex flex-wrap items-center justify-between gap-3"
+                className={SETTINGS_GROUP_GRID_ROW_CLASS}
               >
-                <div className="flex min-w-0 items-center gap-3">
-                  <StatusIllustration variant="member" tone="neutral">
-                    <Mail size={14} />
-                  </StatusIllustration>
-                  <Stack gap="tight" className="min-w-0">
-                    <p
+                <div className="flex min-h-10 min-w-0 items-center gap-3">
+                  <span className="flex size-8 shrink-0 items-center justify-center fg-tertiary">
+                    <Mail size="md" aria-hidden />
+                  </span>
+                  {/* Invites no longer charge a seat, so an older invite's
+                      stored seat payment state is not shown. */}
+                  <span className="flex min-w-0 flex-col gap-0.5">
+                    <span
                       className={joinClassNames(
                         'truncate text-s font-medium fg-primary',
-                        blockClassName,
+                        invite.invitedEmail ? blockClassName : '',
                       )}
                     >
                       {invite.invitedEmail ?? 'Invite link'}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Invites no longer charge a seat, so an older invite's
-                        stored seat payment state is not shown. */}
-                      <Badge tone="warning">Pending</Badge>
-                      {invite.role && (
-                        <span className="text-xs fg-secondary">
-                          {titleCaseRole(invite.role)}
-                        </span>
-                      )}
-                      {invite.organizationTeamName && (
-                        <Badge>{invite.organizationTeamName}</Badge>
-                      )}
-                    </div>
-                  </Stack>
+                    </span>
+                    {invite.organizationTeamName && (
+                      <span className="truncate text-xs fg-secondary">
+                        {invite.organizationTeamName}
+                      </span>
+                    )}
+                  </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="compact"
-                    onClick={() =>
-                      setPendingAction({
-                        type: 'revoke',
-                        inviteId: invite.externalId,
-                        email: invite.invitedEmail,
-                      })
-                    }
-                    disabled={revokingId === invite.externalId}
-                    data-testid="team-invite-revoke"
-                  >
-                    <Trash2 size={13} />
-                    {revokingId === invite.externalId ? 'Revoking…' : 'Revoke'}
-                  </Button>
+                <div className="flex items-center justify-end gap-2 sm:contents">
+                  <div className="flex items-center justify-end">
+                    {invite.role && (
+                      <span className="px-3 text-xs fg-secondary">
+                        {titleCaseRole(invite.role)}
+                      </span>
+                    )}
+                  </div>
+                  {/* Revoking is the row's one action, so it stays on the
+                      row rather than behind ⋯. */}
+                  <div className="flex items-center justify-end">
+                    <Button
+                      size="compact"
+                      variant="ghost"
+                      onClick={() =>
+                        setPendingAction({
+                          type: 'revoke',
+                          inviteId: invite.externalId,
+                          email: invite.invitedEmail,
+                        })
+                      }
+                      loading={revokingId === invite.externalId}
+                      loadingLabel="Revoking…"
+                      loadingSpinnerOnly
+                      data-testid="team-invite-revoke"
+                    >
+                      Revoke
+                    </Button>
+                  </div>
                 </div>
               </li>
             ))}
           </ul>
-        </Stack>
+        </SettingsRowsSection>
       )}
 
       {adding && (
@@ -909,10 +956,13 @@ function AddMemberDialog({
               size="compact"
               variant="primary"
               type="submit"
-              disabled={submitting || !email.trim()}
+              disabled={!email.trim()}
+              loading={submitting}
+              loadingLabel="Adding…"
+              loadingSpinnerOnly
               data-testid="add-member-submit"
             >
-              {submitting ? 'Adding…' : 'Add member'}
+              Add member
             </Button>
           </div>
         </form>

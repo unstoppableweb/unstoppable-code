@@ -1,3 +1,4 @@
+import { Tooltip } from '../primitives/Tooltip';
 import { Badge } from '../primitives/Badge';
 import type {
   CSSProperties,
@@ -124,8 +125,7 @@ export function FileTreeRow({
   touchTarget = false,
 }: FileTreeRowProps): JSX.Element {
   const paddingLeft = `${depth * 16 + 8}px`;
-  // The full text rides on the truncated text as a native title, never on the
-  // row button (docs/design/interaction.md#tooltips).
+  // The shared row tooltip keeps full paths readable on hover and focus.
   const tooltip = replayMaskLabel
     ? undefined
     : (title ?? (secondaryLabel ? `${label} — ${secondaryLabel}` : label));
@@ -150,7 +150,6 @@ export function FileTreeRow({
             : `calc(var(--file-tree-root-height, 1.75rem) + var(--file-tree-row-height, 1.75rem) * ${depth - 1})`,
       }
     : {};
-  const rowStyle: CSSProperties = { paddingLeft, ...stickyStyle };
 
   const baseTone = isDirectory
     ? 'fg-secondary'
@@ -190,7 +189,6 @@ export function FileTreeRow({
         <span
           className="min-w-0 truncate fg-secondary"
           data-testid="file-tree-row-secondary-label"
-          title={tooltip}
         >
           {secondaryLabel}
         </span>
@@ -207,86 +205,84 @@ export function FileTreeRow({
     </>
   );
   const row = (
-    <button
-      type="button"
-      onClick={onClick}
-      onContextMenu={onContextMenu}
-      disabled={rowDisabled}
-      data-testid={dataTestId}
-      data-path={dataPath}
-      data-file-tree-id={dataNodeId}
-      data-file-tree-kind={isDirectory ? 'directory' : 'file'}
-      data-current-file={current ? 'true' : undefined}
-      role={dataNodeId ? 'treeitem' : undefined}
-      aria-selected={dataNodeId ? ariaSelected : undefined}
-      aria-current={current ? 'page' : undefined}
-      aria-expanded={dataNodeId && isDirectory ? expanded : undefined}
-      aria-level={dataNodeId ? depth + 1 : undefined}
-      tabIndex={dataNodeId ? tabIndex : undefined}
-      onKeyDown={onKeyDown}
-      draggable={draggable}
-      onDragStart={onDragStart}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-      onDragEnd={onDragEnd}
-      data-ignored={isIgnored ? 'true' : undefined}
-      data-file-tree-folder={
-        stickyFolder && trailingAction === undefined ? '' : undefined
-      }
-      data-sticky-depth={
-        stickyFolder && trailingAction === undefined ? depth : undefined
-      }
-      className={`${ROW_BASE_CLASS} ${trailingAction !== undefined ? 'pr-9 ' : ''}${touchTarget ? 'min-h-11 ' : ''}${baseTone} ${hoverTone} ${selectedTone} ${dropTarget ? 'ring-1 ring-inset ring-fg-accent bg-accent-subtle ' : ''}disabled:cursor-default disabled:opacity-60`}
-      style={trailingAction === undefined ? rowStyle : { paddingLeft }}
+    <Tooltip
+      label={tooltip}
+      clamp={false}
+      replayBlock
+      disabled={!tooltip}
+      className="w-full"
     >
-      {isDirectory ? (
-        <>
-          {expanded ? (
-            <ChevronDownIcon size={12} aria-hidden className="shrink-0" />
-          ) : (
-            <ChevronRightIcon size={12} aria-hidden className="shrink-0" />
-          )}
-          {icon ?? folderIcon}
-          <span
-            className={secondaryLabel ? `${labelClass} shrink-0` : labelClass}
-            title={tooltip}
-          >
-            {label}
-          </span>
-          {context}
-        </>
-      ) : (
-        <>
-          <span className="w-3 shrink-0" aria-hidden="true" />
-          {icon ?? fileIcon}
-          <span
-            className={secondaryLabel ? `${labelClass} shrink-0` : labelClass}
-            title={tooltip}
-          >
-            {label}
-          </span>
-          {context}
-        </>
-      )}
-    </button>
+      <button
+        type="button"
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        disabled={rowDisabled}
+        data-testid={dataTestId}
+        data-path={dataPath}
+        data-file-tree-id={dataNodeId}
+        data-file-tree-kind={isDirectory ? 'directory' : 'file'}
+        data-current-file={current ? 'true' : undefined}
+        role={dataNodeId ? 'treeitem' : undefined}
+        aria-selected={dataNodeId ? ariaSelected : undefined}
+        aria-current={current ? 'page' : undefined}
+        aria-expanded={dataNodeId && isDirectory ? expanded : undefined}
+        aria-level={dataNodeId ? depth + 1 : undefined}
+        tabIndex={dataNodeId ? tabIndex : undefined}
+        onKeyDown={onKeyDown}
+        draggable={draggable}
+        onDragStart={onDragStart}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        onDragEnd={onDragEnd}
+        data-ignored={isIgnored ? 'true' : undefined}
+        className={`${ROW_BASE_CLASS} ${trailingAction !== undefined ? 'pr-9 ' : ''}${touchTarget ? 'min-h-11 ' : ''}${baseTone} ${hoverTone} ${selectedTone} ${dropTarget ? 'ring-1 ring-inset ring-fg-accent bg-accent-subtle ' : ''}disabled:cursor-default disabled:opacity-60`}
+        style={{ paddingLeft }}
+      >
+        {isDirectory ? (
+          <>
+            {expanded ? (
+              <ChevronDownIcon size={12} aria-hidden className="shrink-0" />
+            ) : (
+              <ChevronRightIcon size={12} aria-hidden className="shrink-0" />
+            )}
+            {icon ?? folderIcon}
+            <span
+              className={secondaryLabel ? `${labelClass} shrink-0` : labelClass}
+            >
+              {label}
+            </span>
+            {context}
+          </>
+        ) : (
+          <>
+            <span className="w-3 shrink-0" aria-hidden="true" />
+            {icon ?? fileIcon}
+            <span
+              className={secondaryLabel ? `${labelClass} shrink-0` : labelClass}
+            >
+              {label}
+            </span>
+            {context}
+          </>
+        )}
+      </button>
+    </Tooltip>
   );
-
-  if (trailingAction === undefined) {
-    return row;
-  }
 
   return (
     <div
-      className="group relative"
+      className="group relative flex"
       data-file-tree-folder={stickyFolder ? '' : undefined}
       data-sticky-depth={stickyFolder ? depth : undefined}
       style={stickyStyle}
     >
       {row}
-      <div className="absolute right-1 top-1/2 z-10 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100">
-        {trailingAction}
-      </div>
+      {trailingAction !== undefined && (
+        <div className="absolute right-1 top-1/2 z-10 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100">
+          {trailingAction}
+        </div>
+      )}
     </div>
   );
 }

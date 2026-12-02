@@ -51,13 +51,19 @@ import {
   queueCommandFailureNotice,
   SEND_MAY_HAVE_SENT_NOTICE,
 } from '@/lib/cloud-client/session-v2/send-failure-notices';
-import { CloudRequestError } from '../cloud-request-error';
+import {
+  CloudRequestError,
+  GENERIC_FAILURE_MESSAGE,
+} from '../cloud-request-error';
+import { readChatSummary } from '../use-cloud-workspaces';
+import { cloudItemGroupStateSchema } from '@/lib/cloud/cloud-item-group-contract';
 import {
   changeArchivedOverWebCore,
   listArchivedOverWebCore,
 } from '../archived/web-core-archive';
 import {
   archiveWorktreeOverWebCore,
+  createChat,
   forkChat,
   interruptTurnOverWebCore,
   keyedParams,
@@ -120,7 +126,7 @@ jest.mock('@/lib/backend-api/base', () => ({
       });
     return Promise.resolve(
       Response.json(
-        path.startsWith('/cloud/chats/')
+        path.startsWith('/cloud/chats/') || path.endsWith('/chats')
           ? { chat: routeChat }
           : { worktree: JSON.parse(JSON.stringify(worktree)) },
       ),
@@ -184,6 +190,10 @@ const MESSAGE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 let advertiseForkRevision = true;
 /** A fork's receipt fields beyond the command's own (CAN-6924). */
 let forkAnswer: Record<string, unknown> = {};
+/** The connection advertises core.chat.create's revision 2 (CAN-6924). */
+let advertiseCreateRevision = true;
+/** A create's receipt fields beyond the command's own (CAN-6924). */
+let createAnswer: Record<string, unknown> = {};
 /** The chat's model as `core.chat.update`'s set_model answers it (CAN-6092). */
 let modelAnswer: unknown;
 let capabilitiesAnswer: unknown;
@@ -208,6 +218,10 @@ let settingsRefusal: {
 let queueAnswer: Record<string, unknown> = {};
 /** The connection advertises core.chat.message.send's revision 2 (CAN-6092). */
 let advertiseSendRevision = true;
+/** The send revision it advertises: 4 adds the thinking reset and uncertain retry. */
+let sendRevision = 2;
+/** core.chat.queue.entry.force's advertised revision: 2 adds Send now's options. */
+let forceRevision: number | null = null;
 /** A send's receipt fields beyond the command's own (CAN-6092). */
 let sendAnswer: Record<string, unknown> = {};
 /** The sends the core accepted, so a resend under its key replays. */
@@ -229,6 +243,20 @@ const GARBLED = { unexpected: 'reply' };
 /** How long the core takes to answer, as a setup call waits for its run. */
 let answerAfterMs = 0;
 const owners: WebCoreConnection[] = [];
+/** Each JSON-RPC POST as the browser sent it, then as its answer arrived. */
+const posts: {
+  readonly method: unknown;
+  readonly event: 'sent' | 'answered';
+  readonly init?: RequestInit;
+}[] = [];
+
+const rpcMethod = (init?: RequestInit): unknown => {
+  if (typeof init?.body !== 'string') return undefined;
+  const body: unknown = JSON.parse(init.body);
+  return typeof body === 'object' && body !== null
+    ? Reflect.get(body, 'method')
+    : undefined;
+};
 
 function open({ down = false } = {}): WebCoreConnection {
   const core = new FakeLeaseCore();
@@ -339,6 +367,14 @@ function open({ down = false } = {}): WebCoreConnection {
             updatedAt: '2026-11-01T00:00:00.000Z',
             ...cancelAnswer,
           })(params),
+        // A cloud chat's New Task and tab + (CAN-6924).
+        'core.chat.create': (params: Record<string, unknown>) =>
+          handler('core.chat.create', {
+            commandId: params.commandId,
+            revision: 0,
+            outcome: 'applied',
+            ...createAnswer,
+          })(params),
         // A cloud chat's continue and branch fork (CAN-6924).
         'core.chat.fork': (params: Record<string, unknown>) =>
           handler('core.chat.fork', {
@@ -446,6 +482,7 @@ function open({ down = false } = {}): WebCoreConnection {
             'worker.script.execute',
             'worker.script.execution.cancel',
             'core.chat.update',
+            'core.chat.create',
             'core.chat.fork',
             'core.chat.turn.cancel',
             'core.chat.message.send',
@@ -469,7 +506,13 @@ function open({ down = false } = {}): WebCoreConnection {
           schemaRevisions: {
             ...(advertiseUpdateRevision ? { 'core.chat.update': 2 } : {}),
             ...(advertiseForkRevision ? { 'core.chat.fork': 2 } : {}),
-            ...(advertiseSendRevision ? { 'core.chat.message.send': 2 } : {}),
+            ...(advertiseCreateRevision ? { 'core.chat.create': 2 } : {}),
+            ...(advertiseSendRevision
+              ? { 'core.chat.message.send': sendRevision }
+              : {}),
+            ...(forceRevision === null
+              ? {}
+              : { 'core.chat.queue.entry.force': forceRevision }),
             ...(advertiseArchiveListRevision
               ? { 'core.archive.container.list': 2 }
               : {}),
@@ -494,10 +537,16 @@ function open({ down = false } = {}): WebCoreConnection {
   });
   // The default definitions: the operations /chat calls.
   const owner = createWebCoreConnection({
-    fetch: (path, init) =>
-      down
-        ? Promise.reject(new TypeError('Failed to fetch'))
-        : http.fetch(`/api${path}`, init),
+    fetch: (path, init) => {
+      if (down) return Promise.reject(new TypeError('Failed to fetch'));
+      const method = rpcMethod(init);
+      if (method === undefined) return http.fetch(`/api${path}`, init);
+      posts.push({ method, event: 'sent', init });
+      return http.fetch(`/api${path}`, init).then((response) => {
+        posts.push({ method, event: 'answered' });
+        return response;
+      });
+    },
   });
   owners.push(owner);
   return owner;
@@ -527,11 +576,14 @@ const reorder = (owner: WebCoreConnection): Promise<unknown> =>
 
 beforeEach(() => {
   calls.length = 0;
+  posts.length = 0;
   reads.length = 0;
   routeSends.length = 0;
   routeChat = undefined;
   advertiseForkRevision = true;
   forkAnswer = {};
+  advertiseCreateRevision = true;
+  createAnswer = {};
   gets.length = 0;
   refusal = null;
   startNeedsModels = false;
@@ -547,6 +599,8 @@ beforeEach(() => {
   settingsRefusal = null;
   queueAnswer = {};
   advertiseSendRevision = true;
+  sendRevision = 2;
+  forceRevision = null;
   sendAnswer = {};
   listedContainers = [CONTAINER];
   advertiseArchiveListRevision = false;
@@ -609,6 +663,26 @@ describe('cloud project actions over the web core (CAN-6093)', () => {
       code: 'cloud-credits',
       message: 'Add credits to continue.',
     });
+  });
+
+  it("reads any uncoded refusal with REST's generic copy, as the route's flat error reads (CAN-6924)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    // A web core code the page has no copy for, or none at all: REST's flat
+    // body shows neither its text nor a code.
+    for (const code of ['core.workspace.notFound', undefined] as const) {
+      refusal = {
+        kind: 'not_found',
+        message: 'Workspace 5678 not found for account 1234.',
+        ...(code === undefined ? {} : { code }),
+        retry: { kind: 'never' },
+      };
+      await expect(reorder(owner)).rejects.toMatchObject({
+        status: 404,
+        code: null,
+        message: GENERIC_FAILURE_MESSAGE,
+      });
+    }
   });
 
   it('fails unavailable while offline, calling neither the core nor a route', async () => {
@@ -1425,6 +1499,282 @@ describe("a cloud chat's continue and branch fork over the web core (CAN-6924)",
     expect(error).toMatchObject({ status: 409, code, message });
     expect(reads).toEqual([]);
   });
+
+  it.each([
+    ['continue', continueFork],
+    ['branch', branchFork],
+  ] as const)(
+    "reads an uncoded %s refusal with REST's generic copy, as the route's flat error reads",
+    async (_mode, request) => {
+      const owner = open();
+      await reach(owner, 'online');
+      refusal = {
+        kind: 'not_found',
+        message: 'Chat 1234 not found in workspace 5678.',
+        details: { reason: 'cloud_refused' },
+        retry: { kind: 'never' },
+      };
+      const error: unknown = await forkChat(owner, target, CHAT, request).catch(
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(CloudRequestError);
+      expect(error).toMatchObject({
+        status: 404,
+        code: null,
+        details: { reason: 'cloud_refused' },
+        message: 'Something went wrong. Try again.',
+      });
+    },
+  );
+});
+
+describe("a cloud chat's New Task and tab + create over the web core (CAN-6924)", () => {
+  const SURFACE = { 'X-Canopy-Client-Surface': 'web' };
+  const summary = {
+    externalId: CHAT,
+    title: null,
+    coreAgentSessionId: 'session-1',
+    createdAtMs: 0,
+  };
+  const groups = {
+    revision: 3,
+    groups: [
+      {
+        id: 'grp-work',
+        name: 'Work',
+        color: 'neutral',
+        collapsed: false,
+        memberIds: [CHAT],
+      },
+    ],
+  };
+  const newTask = {
+    externalId: CHAT,
+    sidebarItemGroupId: 'grp-work',
+    modelDefinitionId: 'model-1',
+    thinkingLevel: null,
+    fastMode: true,
+    pluginSelections: { collectionIds: ['collection-1'] },
+  } as const;
+
+  it("creates a New Task at revision 2 with the route's fields and headers, answering its chat and groups, calling no route", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    const invoke = jest.spyOn(owner.invoker, 'request');
+    createAnswer = { entityId: CHAT, chat: summary, itemGroups: groups };
+    const answer = await createChat(owner, PROJECT, newTask, SURFACE);
+    expect(answer).toEqual({ chat: summary, itemGroups: groups });
+    // What New Task reads it with: a summary it adopts and groups it applies.
+    expect(readChatSummary(answer.chat)).toMatchObject({ externalId: CHAT });
+    expect(cloudItemGroupStateSchema.parse(answer.itemGroups)).toEqual(groups);
+    expect(calls).toEqual([
+      {
+        method: 'core.chat.create',
+        params: {
+          projectId: PROJECT,
+          worktreeId: CHAT,
+          commandId: expect.any(String),
+          _meta: { idempotencyKey: expect.any(String) },
+          revision: 2,
+          action: {
+            type: 'chat.create_tab',
+            tabId: CHAT,
+            model: 'model-1',
+            modelConfig: { thinkingLevel: null, fastMode: true },
+            pluginSelections: { collectionIds: ['collection-1'] },
+            sidebarItemGroupId: 'grp-work',
+          },
+        },
+      },
+    ]);
+    expect(invoke).toHaveBeenCalledWith('core.chat.create', expect.anything(), {
+      headers: SURFACE,
+    });
+    expect(reads).toEqual([]);
+  });
+
+  it("creates a repository row's Auto tab under a minted id in the row's task", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    createAnswer = { chat: summary };
+    await expect(
+      createChat(
+        owner,
+        PROJECT,
+        {
+          worktreeId: WORKTREE,
+          taskChatExternalId: TASK,
+          modelSelectionMode: 'AUTO',
+        },
+        SURFACE,
+      ),
+    ).resolves.toEqual({ chat: summary });
+    expect(calls).toEqual([
+      {
+        method: 'core.chat.create',
+        params: expect.objectContaining({
+          worktreeId: TASK,
+          action: {
+            type: 'chat.create_tab',
+            tabId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+            modelSelectionMode: 'auto',
+            cloudWorktreeId: WORKTREE,
+          },
+        }),
+      },
+    ]);
+  });
+
+  it.each([
+    ['a refused connection', () => null],
+    [
+      'a connection without revision 2',
+      () => {
+        advertiseCreateRevision = false;
+        return open();
+      },
+    ],
+  ])(
+    'creates on the route exactly as before with %s',
+    async (_label, connect) => {
+      const owner = connect();
+      if (owner !== null) await reach(owner, 'online');
+      routeChat = summary;
+      await expect(
+        createChat(owner, PROJECT, newTask, SURFACE),
+      ).resolves.toEqual({ chat: summary });
+      expect(calls).toEqual([]);
+      expect(routeSends).toEqual([
+        {
+          path: `/cloud/workspaces/${PROJECT}/chats`,
+          method: 'POST',
+          body: newTask,
+        },
+      ]);
+    },
+  );
+
+  it('refuses a tab id another chat holds as a conflict, creating nothing', async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    createAnswer = {
+      outcome: 'conflict',
+      entityId: CHAT,
+      reason: 'Another chat already uses this tab id.',
+    };
+    const error: unknown = await createChat(
+      owner,
+      PROJECT,
+      newTask,
+      SURFACE,
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CloudRequestError);
+    expect(error).toMatchObject({
+      status: 409,
+      message: 'Another chat already uses this tab id.',
+    });
+    expect(reads).toEqual([]);
+  });
+
+  it("reads the own-key cap's reset date the route's body carries", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    refusal = {
+      kind: 'resource_exhausted',
+      message: 'Refused.',
+      details: {
+        reason: 'cloud_refused',
+        cloudCode: 'OWN_KEY_COMPUTE_LIMIT',
+        resetsAt: '2026-12-01T00:00:00.000Z',
+      },
+      retry: { kind: 'never' },
+    };
+    const error: unknown = await createChat(
+      owner,
+      PROJECT,
+      newTask,
+      SURFACE,
+    ).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      code: 'INSUFFICIENT_CREDITS',
+      ownKeyLimit: { resetsAt: '2026-12-01T00:00:00.000Z' },
+    });
+  });
+
+  it.each([
+    ['CLOUD_WORKSPACE_PROVISIONING', 'unavailable', 2],
+    ['INSUFFICIENT_CREDITS', 'resource_exhausted', null],
+  ] as const)(
+    "reads the route's %s refusal with its code",
+    async (cloudCode, kind, retryAfterSeconds) => {
+      const owner = open();
+      await reach(owner, 'online');
+      refusal = {
+        kind,
+        message: 'Refused.',
+        details: { reason: 'cloud_refused', cloudCode },
+        retry:
+          retryAfterSeconds === null
+            ? { kind: 'never' }
+            : { kind: 'same_idempotency_key', delayMs: 2000 },
+      };
+      const error: unknown = await createChat(
+        owner,
+        PROJECT,
+        newTask,
+        SURFACE,
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CloudRequestError);
+      expect(error).toMatchObject({ code: cloudCode, retryAfterSeconds });
+      expect(reads).toEqual([]);
+    },
+  );
+
+  it("reads an uncoded refusal with REST's generic copy, keeping its status, details and wait", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    refusal = {
+      kind: 'unavailable',
+      message: 'Core answered 502: upstream connect error.',
+      details: { reason: 'cloud_refused' },
+      retry: { kind: 'same_idempotency_key', delayMs: 3000 },
+    };
+    const error: unknown = await createChat(
+      owner,
+      PROJECT,
+      newTask,
+      SURFACE,
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CloudRequestError);
+    expect(error).toMatchObject({
+      status: 503,
+      code: null,
+      details: { reason: 'cloud_refused' },
+      message: 'Something went wrong. Try again.',
+      retryAfterSeconds: 3,
+    });
+  });
+
+  it('keeps the message of a coded refusal the client does not map, as REST does', async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    refusal = {
+      kind: 'failed_precondition',
+      message: 'Pick a model first.',
+      details: { reason: 'cloud_refused', cloudCode: 'SOME_NEW_CODE' },
+      retry: { kind: 'never' },
+    };
+    const error: unknown = await createChat(
+      owner,
+      PROJECT,
+      newTask,
+      SURFACE,
+    ).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      code: 'SOME_NEW_CODE',
+      message: 'Pick a model first.',
+    });
+  });
 });
 
 describe("a cloud project's settings Save over the web core (CAN-6093)", () => {
@@ -1909,7 +2259,33 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
     ]);
   });
 
-  it('leaves REST a Send now that stops the running turn or keeps settings, a non-text edit, and a chat off the web core', async () => {
+  it('sends now at revision 2 when it stops the running turn or keeps settings (CAN-6924)', async () => {
+    forceRevision = 2;
+    const owner = open();
+    await reach(owner, 'online');
+    await command(owner, 'promote', { interruptTurnId: 'run-1' });
+    await command(owner, 'promote', { runOnKeptSettings: true });
+    const keyed = {
+      scope,
+      chatId: CHAT,
+      commandId: 'command-1',
+      entryId: TURN,
+      _meta: { idempotencyKey: 'command-1' },
+      entryRevision: 2,
+    };
+    expect(calls).toEqual([
+      {
+        method: 'core.chat.queue.entry.force',
+        params: { ...keyed, interruptTurnId: 'run-1', revision: 2 },
+      },
+      {
+        method: 'core.chat.queue.entry.force',
+        params: { ...keyed, settings: 'kept', revision: 2 },
+      },
+    ]);
+  });
+
+  it('leaves REST a Send now with options below revision 2, a non-text edit, and a chat off the web core', async () => {
     const owner = open();
     await reach(owner, 'online');
     expect(command(owner, 'promote', { interruptTurnId: 'run-1' })).toBeNull();
@@ -2132,6 +2508,66 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
         mutation: { kind: 'lock', locked: false, acquisitionId: HOLD },
       }),
     ]);
+  });
+
+  it('releases a hold as the page hides with a keepalive request, which outlives the page (CAN-6924)', async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    await route(owner).releaseHold({ ...request, holdId: HOLD });
+    await route(owner).releaseHold({
+      ...request,
+      holdId: HOLD,
+      keepalive: true,
+    });
+    const releases = posts.filter(
+      ({ method, event }) =>
+        method === 'core.chat.queue.entry.update' && event === 'sent',
+    );
+    expect(releases.map(({ init }) => init?.keepalive)).toEqual([
+      undefined,
+      true,
+    ]);
+    // Outside the connection's signal, so neither the page nor a close cancels it.
+    expect(releases[1]?.init?.signal).toBeUndefined();
+  });
+
+  it("lets a hold released as the binding tears down land before the close ends the connection's lease (CAN-6924)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    answerAfterMs = 200;
+    const released = route(owner).releaseHold({ ...request, holdId: HOLD });
+    await owner.close();
+    await released?.catch(() => undefined);
+    const order = posts.map(
+      ({ method, event }) => `${String(method)} ${event}`,
+    );
+    expect(order.indexOf('core.chat.queue.entry.update answered')).toBeLessThan(
+      order.indexOf('core.client.lease.release sent'),
+    );
+    expect(order.indexOf('core.chat.queue.entry.update answered')).not.toBe(-1);
+  });
+
+  it('leaves a release to REST while the connection is offline, sending nothing (CAN-6924)', async () => {
+    const owner = open({ down: true });
+    await reach(owner, 'offline');
+    expect(route(owner).releaseHold({ ...request, holdId: HOLD })).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
+  it('waits at most a second for a release before the close ends the lease (CAN-6924)', async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    answerAfterMs = 1_500;
+    const released = route(owner).releaseHold({ ...request, holdId: HOLD });
+    const started = Date.now();
+    await owner.close();
+    expect(Date.now() - started).toBeLessThan(1_450);
+    const order = posts.map(
+      ({ method, event }) => `${String(method)} ${event}`,
+    );
+    expect(order).toContain('core.client.lease.release sent');
+    expect(order).not.toContain('core.chat.queue.entry.update answered');
+    await released?.catch(() => undefined);
   });
 
   it('refuses a hold whose receipt has no server time, rather than guess the lease', async () => {
@@ -3973,7 +4409,7 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     const owner = open();
     await reach(owner, 'online');
     expect(send(owner, { content: [{ type: 'text', text: 'x' }] })).toBeNull();
-    // A thinking reset: the web core's send takes levels only.
+    // A thinking reset needs revision 4; this connection advertises 2.
     expect(send(owner, { thinkingEffort: null })).toBeNull();
     expect(send(owner, { cloudAttachments: [{ path: 'no id' }] })).toBeNull();
     expect(
@@ -4008,6 +4444,27 @@ describe("a cloud chat's sends over the web core (CAN-6092)", () => {
     expect(calls.map(({ method }) => method)).toEqual([
       'core.chat.message.send',
     ]);
+  });
+
+  it('sends a thinking reset and an uncertain retry at revision 4 (CAN-6924)', async () => {
+    sendRevision = 4;
+    sendAnswer = accepted;
+    const owner = open();
+    await reach(owner, 'online');
+    await send(owner, { thinkingEffort: null });
+    await send(owner, { retryUncertain: true });
+    await send(owner);
+    expect(calls.map(({ params }) => params)).toEqual([
+      expect.objectContaining({
+        modelConfig: { thinkingLevel: null, fastMode: true },
+        revision: 4,
+      }),
+      expect.objectContaining({ retryUncertain: true, revision: 4 }),
+      // Nothing revision 4 adds: the send stays at 2.
+      expect.objectContaining({ revision: 2 }),
+    ]);
+    expect(calls[0]!.params).not.toHaveProperty('retryUncertain');
+    expect(calls[2]!.params).not.toHaveProperty('retryUncertain');
   });
 
   it('leaves REST every send while the connection does not advertise revision 2', async () => {

@@ -3423,6 +3423,18 @@ function handleClaudeErrorEvent(
     detailedError && typeof detailedError.text === 'string'
       ? detailedError.text
       : error;
+  const providerErrorDetails =
+    typeof data.canopy_provider_error_details === 'string' &&
+    data.canopy_provider_error_details.length > 0
+      ? data.canopy_provider_error_details
+      : undefined;
+  const sessionResumeFailure = readSessionResumeFailure(
+    data.canopy_session_recovery,
+  );
+  const failureMessageId =
+    providerErrorDetails || sessionResumeFailure
+      ? deriveRuntimeChatMessageId(data)
+      : undefined;
   const messages = closeOpenToolUseBlocks(
     completeTurnTimer(state.messages, resolveTurnCompletedAt(data, options)),
     options.createMessageId,
@@ -3438,25 +3450,23 @@ function handleClaudeErrorEvent(
       : [
           ...messages,
           {
-            id: options.createMessageId(),
+            id:
+              failureMessageId === undefined
+                ? options.createMessageId()
+                : ensureUniqueMessageId(messages, failureMessageId),
             role: 'system',
             blocks: [
-              typeof data.canopy_provider_error_details === 'string' &&
-              data.canopy_provider_error_details.length > 0
+              providerErrorDetails !== undefined
                 ? {
                     type: 'text',
                     text: error,
-                    providerErrorDetails: data.canopy_provider_error_details,
-                    sessionResumeFailure: readSessionResumeFailure(
-                      data.canopy_session_recovery,
-                    ),
+                    providerErrorDetails,
+                    sessionResumeFailure,
                   }
                 : {
                     type: 'text',
                     text: `Error: ${displayError}`,
-                    sessionResumeFailure: readSessionResumeFailure(
-                      data.canopy_session_recovery,
-                    ),
+                    sessionResumeFailure,
                   },
             ],
             timestamp: options.now,

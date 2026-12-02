@@ -122,7 +122,7 @@ export function SidebarSection({
   const headerContent = header ?? (
     <>
       {icon && <span className="shrink-0">{icon}</span>}
-      {title && <span className="min-w-0 truncate">{title}</span>}
+      {title && <span className="min-w-0 truncate-fade">{title}</span>}
       {count !== undefined && (
         <span className="shrink-0 fg-secondary">{count}</span>
       )}

@@ -14,7 +14,6 @@ import {
   getRequestOrigin,
 } from '@/lib/request-origin';
 import { buildBrandMetadata } from '@/lib/metadata';
-import { socialImageForBrand } from '@/lib/social-image';
 import {
   homepageKeywordsForBrand,
   homepageShareDescriptionForBrand,
@@ -48,8 +47,6 @@ export async function generateMetadata(): Promise<Metadata> {
     canonicalPath: '/',
     description: homepageShareDescriptionForBrand(brand),
     keywords: homepageKeywordsForBrand(brand),
-    // Set here too: the page's OpenGraph replaces the layout's.
-    images: [socialImageForBrand(brand)],
   });
   // The root layout's title template only composes child segments, and `/`
   // shares the layout's segment, so the document title is set in full here.

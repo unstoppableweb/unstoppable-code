@@ -4374,10 +4374,14 @@ function ModelPickerOption({
           {/* The star sits against the row's triggers, its label and the rows
               above and below, so its touch hit area stays its own box. */}
           {onToggleFavorite ? (
+            // The filled star is its state, so starring adds no fill, and
+            // its corners nest 2px inside the row's (Daniil, 2026-11-30).
             <Button
               variant="ghost"
               size="sm"
               iconOnly
+              iconShape="nested-menu"
+              stateFill={false}
               touchArea="contained"
               aria-label={`${favorite ? 'Remove' : 'Add'} ${option.label} ${favorite ? 'from' : 'to'} favorites`}
               hidden={hidden}

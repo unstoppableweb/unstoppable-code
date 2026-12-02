@@ -1,11 +1,8 @@
 import type { JSX } from 'react';
+import { OLDER_FORMAT_CHAT_NOTICE_COPY } from '../lib/older-format-chat-copy';
 import { Notice, NoticeButton } from '../primitives/Notice';
 
-export const OLDER_FORMAT_CHAT_NOTICE_COPY = {
-  title: "This chat uses an older format, so it can't continue",
-  message: 'Start a new chat to keep working.',
-  action: 'New chat',
-};
+export { OLDER_FORMAT_CHAT_NOTICE_COPY };
 
 /** Takes the composer's place on a read-only cloud chat in the v1 format (CAN-7747). */
 export function OlderFormatChatNotice({

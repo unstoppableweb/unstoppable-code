@@ -30,8 +30,9 @@ import type {
 import { useBrand } from '@/components/brand-provider';
 import { resolveWebPdfPreviewAssets } from '@/components/remote-control/pdf-preview-assets';
 import {
-  CHAT_VISUAL_FRAME_PATH,
+  isAllowedArtifactImage,
   isAllowedChatVisualLink,
+  SHARED_ARTIFACT_FRAME_PATH,
 } from '@/lib/canopy-client/chat-visual-links';
 import { listShareTargets, loadOrganizationAccess } from '@/lib/share-targets';
 import {
@@ -49,6 +50,13 @@ function openArtifactLink(url: string): void {
   )
     return;
   window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function allowArtifactImage(url: string): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    isAllowedArtifactImage(url, window.location.href)
+  );
 }
 
 function listTeams(query: string): Promise<readonly ShareTargetSummary[]> {
@@ -252,11 +260,12 @@ export function SharedArtifactPageClient({
       capabilities: { view: true, create: false },
       viewer,
       frame: {
-        frameUrl: CHAT_VISUAL_FRAME_PATH,
-        // Matches the chat visual sandbox's policy: no CDN assets for an
-        // artifact a stranger may have published.
-        remoteAssets: false,
+        frameUrl: SHARED_ARTIFACT_FRAME_PATH,
+        // A published page loads its own https images, fonts, scripts and
+        // requests, inside the same sandbox as a chat visual.
+        network: 'web',
         openLink: openArtifactLink,
+        allowImage: allowArtifactImage,
       },
       resolvePdfAssets: resolveWebPdfPreviewAssets,
       absoluteUrl: sharedArtifactAbsoluteUrl,

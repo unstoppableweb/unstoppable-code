@@ -1,6 +1,7 @@
 import 'server-only';
 import {
   CAPABILITY_SETUP_ITEM_LIMIT,
+  SHARED_CONNECTION_PROJECT_USES_MAX,
   StoredOrganizationConnectorDefaultsSchema,
   StoredProjectCapabilitySetupSchema,
   resolveProjectConnectorSet,
@@ -856,9 +857,6 @@ export async function assertOrganizationAdmin(
   await adminOrganization(prisma, userId, organizationExternalId);
 }
 
-/** The most projects a connection's view lists (the protocol's cap). */
-const CONNECTION_PROJECTS_MAX = 2048;
-
 function changedElsewhere(): OrganizationConnectionError {
   return new OrganizationConnectionError(
     'changed',
@@ -1008,10 +1006,10 @@ export async function applyOrganizationConnectionProjects(
         : current.added.some((item) => item.id === ref.id) ||
           (wasUsing && wasDefault && defaultOn));
     if (use && project.state === 'ACTIVE') activeUsing += 1;
-    if (activeUsing > CONNECTION_PROJECTS_MAX)
+    if (activeUsing > SHARED_CONNECTION_PROJECT_USES_MAX)
       throw refuse(
         'failed_precondition',
-        `A connection can be used in at most ${CONNECTION_PROJECTS_MAX} projects.`,
+        `A connection can be used in at most ${SHARED_CONNECTION_PROJECT_USES_MAX} projects.`,
         { code: TOO_MANY },
       );
     // A project the admin can't see keeps its tool limit: only its own

@@ -32,6 +32,8 @@ export interface WorkspaceContextOrganizationsProviderProps {
   enabled: boolean;
   /** The context switcher shows; defaults to `enabled`. */
   switcherEnabled?: boolean;
+  /** Organization digests are on: the switcher offers an organization's Digests. */
+  organizationDigestsEnabled?: boolean;
   organizations: readonly WorkspaceContextOrganization[] | null;
   personalOrganizationId?: string | null;
   children: ReactNode;
@@ -42,6 +44,7 @@ export function WorkspaceContextOrganizationsProvider({
   accountId,
   enabled,
   switcherEnabled = enabled,
+  organizationDigestsEnabled = false,
   organizations,
   personalOrganizationId = null,
 }: WorkspaceContextOrganizationsProviderProps): JSX.Element {
@@ -173,6 +176,7 @@ export function WorkspaceContextOrganizationsProvider({
       accountId,
       enabled,
       switcherEnabled,
+      organizationDigestsEnabled,
       loaded,
       organizations: availableOrganizations,
       personalOrganizationId,
@@ -185,6 +189,7 @@ export function WorkspaceContextOrganizationsProvider({
       accountId,
       enabled,
       switcherEnabled,
+      organizationDigestsEnabled,
       loaded,
       availableOrganizations,
       personalOrganizationId,

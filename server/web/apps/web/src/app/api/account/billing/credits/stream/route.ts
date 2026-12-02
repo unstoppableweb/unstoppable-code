@@ -16,9 +16,8 @@ export const runtime = 'nodejs';
 /**
  * Browser front door for the personal (USER-scoped) AI-credit realtime SSE
  * gateway. Authenticated via the web session cookie and gated on the same
- * billing flag as the sibling `credits/route.ts`, including browser guests.
- * An authenticated user can
- * only ever subscribe to their own credit bucket, so the owner scope is built
+ * billing flag as the sibling `credits/route.ts`; a guest gets the signed-out
+ * 401. An authenticated user can only ever subscribe to their own credit bucket, so the owner scope is built
  * inline from the session user id (no membership lookup). The `sse-core`
  * FIREWALL gates every DB read through `ownerPredicate(scope)`, so this stream
  * can only ever replay/receive that user's own `credit.pool` events.
@@ -26,9 +25,7 @@ export const runtime = 'nodejs';
 export const GET = accountRoute(
   'billing/credits/stream',
   async (request: Request): Promise<Response> => {
-    const authResult = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
     }

@@ -43,23 +43,6 @@ export interface WebSessionApiUserOptions {
    * supplied — this shortcut skips the LOOKUP, never the authorization.
    */
   sessionUser?: CurrentAccountUser;
-  /**
-   * Opt in to browser guest (anonymous) sessions. Defaults to `false`.
-   *
-   * This mirrors `getCurrentSessionUser`'s default-deny, and it has to live
-   * HERE rather than be left to callers: several `'use server'` actions resolve
-   * their principal through this bridge DIRECTLY and gate only on `if (!user)`
-   * — `app/share/{skills,pipelines}/[shareId]/actions.ts` and the plan/run
-   * comment actions. `/share/*` is a public lander outside `(protected)`, so
-   * neither the layout's guest redirect nor a route-level
-   * `getCurrentSessionUser` call stands between a guest and those writes. A
-   * comment asserting "the callers gate this" was exactly wrong (REG-2784
-   * review round 2), so the gate is in the code instead.
-   *
-   * The one legitimate opt-in is the cloud capability catalog, which
-   * `/api/cloud/capabilities/catalog` serves to browser guests by design.
-   */
-  allowAnonymous?: boolean;
 }
 
 /**
@@ -81,7 +64,10 @@ export async function getCanopyApiUserForWebSession(
     return null;
   }
 
-  if (sessionUser.isAnonymous && options?.allowAnonymous !== true) {
+  // Guests are always refused here, not left to callers: several
+  // `'use server'` actions gate only on `if (!user)`, and `/share/*` is a
+  // public lander no route-level session check guards (REG-2784).
+  if (sessionUser.isAnonymous) {
     return null;
   }
 
@@ -152,10 +138,9 @@ export async function getCanopyApiUserById(
     image: dbUser.image,
     role: dbUser.role,
     status: dbUser.status,
-    // Read from the row, not hard-coded: a browser guest session reaches this
-    // only through an `allowAnonymous: true` bridge caller, and it is what
-    // makes the guest tier (`isGuestPrincipal`) see them — a cookie session
-    // has no API key, so `apiKeySource` alone cannot.
+    // Read from the row, not hard-coded: a guest chat owner reaches this when
+    // their bundle is rebuilt, and it is what makes the guest tier
+    // (`isGuestPrincipal`) see them — no API key, so `apiKeySource` cannot.
     isAnonymous: dbUser.isAnonymous,
     isServiceAccount: false,
     ...organizationContext,

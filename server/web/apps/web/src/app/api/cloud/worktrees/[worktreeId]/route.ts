@@ -39,9 +39,7 @@ interface RouteContext {
 export const GET = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { worktreeId } = await context.params;
     if (!isUuid(worktreeId)) return cloudWorktreeNotFoundResponse();
@@ -68,9 +66,7 @@ export const GET = cloudRoute(
 export const PATCH = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { worktreeId } = await context.params;
     if (!isUuid(worktreeId)) return cloudWorktreeNotFoundResponse();
@@ -106,9 +102,7 @@ export const PATCH = cloudRoute(
 export const DELETE = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { worktreeId } = await context.params;
     if (!isUuid(worktreeId)) return cloudWorktreeNotFoundResponse();

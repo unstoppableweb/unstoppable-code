@@ -88,7 +88,13 @@ export function LedgerTargetPicker({
   return (
     <div className="relative min-w-0">
       {disabled && disabledReason !== undefined ? (
-        <Tooltip label={disabledReason} allowShrink className="w-full">
+        <Tooltip
+          label={disabledReason}
+          clamp={false}
+          replayBlock
+          allowShrink
+          className="w-full"
+        >
           {trigger}
         </Tooltip>
       ) : (

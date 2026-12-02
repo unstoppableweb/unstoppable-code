@@ -29,12 +29,22 @@ export interface SubagentViewStatePersistence {
   load(scopeKey: string): Promise<SubagentViewStateSnapshot | null>;
   /** Writes the current v1 snapshot after hydration has started. */
   save(scopeKey: string, snapshot: SubagentViewStateSnapshot): void;
+  /**
+   * Reads the person's explicit Tree or List choice, kept in its own record
+   * beside the v1 snapshot: older builds rewrite the whole snapshot and would
+   * drop a flag inside it. Hosts without it infer a choice from the snapshot.
+   */
+  loadViewChoice?(scopeKey: string): Promise<unknown>;
+  /** Writes the explicit choice record; best-effort, may throw. */
+  saveViewChoice?(scopeKey: string, view: SubagentsViewMode): void;
 }
 
 /** Scope fields consumed by React panels. */
 export interface SubagentScopeViewState {
   readonly filter: SubagentStatusFilter;
   readonly view: SubagentsViewMode;
+  /** Whether the person picked `view`; otherwise the panel's width decides. */
+  readonly viewChosen: boolean;
   readonly selectedRootId: string | null;
 }
 
@@ -86,6 +96,7 @@ const DEFAULT_ROOT_VIEW_STATE: SubagentRootViewState = {
 const DEFAULT_SCOPE_VIEW_STATE: SubagentScopeViewState = {
   filter: 'all',
   view: 'tree',
+  viewChosen: false,
   selectedRootId: null,
 };
 
@@ -168,6 +179,15 @@ export function sanitizeSubagentViewStateSnapshot(
   };
 }
 
+/** Accepts a stored `{ version: 1, view }` choice record, nothing else. */
+export function sanitizeSubagentViewChoice(
+  value: unknown,
+): SubagentsViewMode | null {
+  return isRecord(value) && value.version === 1 && isView(value.view)
+    ? value.view
+    : null;
+}
+
 function scopeSnapshot(
   scope: InternalSubagentScopeState,
 ): SubagentViewStateSnapshot {
@@ -202,16 +222,37 @@ function advanceRevision(
   };
 }
 
+/**
+ * The view and whether it was chosen, in order: a choice made while loading,
+ * the choice record, then a v1 `list` (the old default was Tree, so List was
+ * always picked), else not chosen.
+ */
+function loadedView(
+  scope: InternalSubagentScopeState,
+  snapshot: SubagentViewStateSnapshot | null,
+  choice: SubagentsViewMode | null,
+): Pick<InternalSubagentScopeState, 'view' | 'viewChosen'> {
+  if ((scope.fieldRevisions[fieldRevisionKey('view')] ?? 0) > 0)
+    return { view: scope.view, viewChosen: scope.viewChosen };
+  if (choice !== null) return { view: choice, viewChosen: true };
+  if (snapshot?.view === 'list') return { view: 'list', viewChosen: true };
+  return { view: snapshot?.view ?? scope.view, viewChosen: false };
+}
+
 function mergeLoadedSnapshot(
   scope: InternalSubagentScopeState,
   snapshot: SubagentViewStateSnapshot | null,
+  choice: SubagentsViewMode | null,
 ): InternalSubagentScopeState {
-  if (!snapshot) return { ...scope, hydrationStatus: 'ready' };
+  if (!snapshot)
+    return {
+      ...scope,
+      ...loadedView(scope, snapshot, choice),
+      hydrationStatus: 'ready',
+    };
 
   const filterWasChanged =
     (scope.fieldRevisions[fieldRevisionKey('filter')] ?? 0) > 0;
-  const viewWasChanged =
-    (scope.fieldRevisions[fieldRevisionKey('view')] ?? 0) > 0;
   const selectedWasChanged =
     (scope.fieldRevisions[fieldRevisionKey('selectedRootId')] ?? 0) > 0;
   const roots: Record<string, SubagentRootViewState> = {};
@@ -254,7 +295,7 @@ function mergeLoadedSnapshot(
   return {
     ...scope,
     filter: filterWasChanged ? scope.filter : snapshot.filter,
-    view: viewWasChanged ? scope.view : snapshot.view,
+    ...loadedView(scope, snapshot, choice),
     selectedRootId,
     roots,
     hydrationStatus: 'ready',
@@ -273,6 +314,20 @@ function saveIfReady(
   if (!adapter) return;
   try {
     adapter.save(scopeKey, scopeSnapshot(scope));
+  } catch {
+    // Persistence is host-owned; a rejected write must not break the view.
+  }
+}
+
+function saveChoiceIfReady(
+  scopeKey: string,
+  scope: InternalSubagentScopeState,
+): void {
+  if (scope.hydrationStatus !== 'ready' || !scope.viewChosen) return;
+  const adapter = persistenceByScope.get(scopeKey);
+  if (!adapter?.saveViewChoice) return;
+  try {
+    adapter.saveViewChoice(scopeKey, scope.view);
   } catch {
     // Persistence is host-owned; a rejected write must not break the view.
   }
@@ -321,11 +376,14 @@ export const useSubagentViewStateStore = create<SubagentViewStateStore>(
         (scope) => ({
           ...scope,
           view,
+          viewChosen: true,
           ...advanceRevision(scope, fieldRevisionKey('view')),
         }),
         set,
         get,
       );
+      const scope = get().scopes[scopeKey];
+      if (scope) saveChoiceIfReady(scopeKey, scope);
     },
     setSelectedRoot: (scopeKey, selectedRootId): void => {
       updateScope(
@@ -442,30 +500,48 @@ export function hydrateSubagentViewState(
     useSubagentViewStateStore.getState,
   );
 
-  const finish = (snapshot: SubagentViewStateSnapshot | null): void => {
+  const finish = (
+    snapshot: SubagentViewStateSnapshot | null,
+    choice: SubagentsViewMode | null,
+  ): void => {
     let merged: InternalSubagentScopeState | undefined;
     useSubagentViewStateStore.setState((state) => {
       const scope = state.scopes[scopeKey] ?? createEmptyScopeState();
-      merged = mergeLoadedSnapshot(scope, snapshot);
+      merged = mergeLoadedSnapshot(scope, snapshot, choice);
       return { scopes: { ...state.scopes, [scopeKey]: merged } };
     });
-    if (merged) saveIfReady(scopeKey, merged);
+    if (merged) {
+      saveIfReady(scopeKey, merged);
+      // Write the record when it's missing or stale: an inferred List is
+      // recorded once, and a choice made while loading is saved now.
+      if (merged.viewChosen && merged.view !== choice)
+        saveChoiceIfReady(scopeKey, merged);
+    }
     resolveHydration?.();
   };
 
   if (!registeredAdapter) {
-    finish(null);
+    finish(null, null);
     return hydration;
   }
 
-  try {
-    void registeredAdapter
-      .load(scopeKey)
-      .then((loaded) => finish(sanitizeSubagentViewStateSnapshot(loaded)))
-      .catch(() => finish(null));
-  } catch {
-    finish(null);
-  }
+  const settle = <T>(read: () => Promise<T>): Promise<T | null> => {
+    try {
+      return read().catch((): null => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  };
+  const loadChoice = registeredAdapter.loadViewChoice?.bind(registeredAdapter);
+  void Promise.all([
+    settle(() => registeredAdapter.load(scopeKey)),
+    loadChoice ? settle(() => loadChoice(scopeKey)) : Promise.resolve(null),
+  ]).then(([loaded, loadedChoice]) =>
+    finish(
+      sanitizeSubagentViewStateSnapshot(loaded),
+      sanitizeSubagentViewChoice(loadedChoice),
+    ),
+  );
   return hydration;
 }
 
@@ -480,6 +556,7 @@ export function useSubagentScopeViewState(
         ? {
             filter: scope.filter,
             view: scope.view,
+            viewChosen: scope.viewChosen,
             selectedRootId: scope.selectedRootId,
           }
         : DEFAULT_SCOPE_VIEW_STATE;

@@ -62,6 +62,7 @@ export function WebSidebarContextSwitcher({
     workspaceContext,
     setWorkspaceContext,
     personalOrganizationId,
+    organizationDigestsEnabled = false,
   } = useWorkspaceContextOrganizations();
   const teamDialogs = useWebTeamDialogs({
     accountKey: accountId === null ? null : String(accountId),
@@ -105,6 +106,7 @@ export function WebSidebarContextSwitcher({
           authenticated,
           personalOrganizationId,
           creditsVisible,
+          digestsVisible: organizationDigestsEnabled,
           onOpenPath: (path): void => router.push(path),
           onCreateTeam: teamDialogs.openCreateTeam,
           onInviteToTeam: teamDialogs.openInvite,

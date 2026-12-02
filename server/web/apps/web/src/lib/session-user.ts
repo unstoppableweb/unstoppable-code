@@ -42,8 +42,8 @@ export interface CurrentSessionUserOptions {
    * real Better Auth session, so without an explicit default-deny every
    * session-gated route in the app would have admitted one the day the
    * `anonymous` plugin was registered. The cloud chat surface
-   * (`/api/cloud/*`, the `cloudRoute` family) and its personal credit balance
-   * read/stream (`/api/account/billing/credits` and `/stream`) opt in.
+   * (`/api/cloud/*`) and the credit balance read/stream do not opt in: a
+   * guest gets their signed-out 401 (CAN-6924).
    */
   allowAnonymous?: boolean;
 }

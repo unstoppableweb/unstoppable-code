@@ -325,7 +325,10 @@ export function cloudRefusal(
     (error.code === 'cloud-worktree-request-invalid' ||
       error.code === 'cloud-worktree-branch-invalid')
   )
-    return refuse('invalid_argument', error.message);
+    // REST answers these coded, so the page shows their copy (CAN-6924).
+    return refuse('invalid_argument', error.message, {
+      details: { reason: 'cloud_refused', cloudCode: error.code },
+    });
   if (
     error instanceof CloudWorktreeError ||
     error instanceof CloudLifecycleConflictError

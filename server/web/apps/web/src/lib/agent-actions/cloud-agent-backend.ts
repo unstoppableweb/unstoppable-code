@@ -37,6 +37,7 @@ import {
 import { CloudWorktreeError } from '@/lib/cloud/cloud-worktree-errors';
 import { GuestModelUnavailableError } from '@/lib/cloud/guest-model-error';
 import { definitivelyRejectedProvisioning } from '@/lib/cloud/provisioning-outcome';
+import { OLDER_FORMAT_CHAT_NOTICE_COPY } from '@canopy/ui-shared/lib/older-format-chat-copy';
 import { loadCloudModelCatalogForUser } from '@/lib/cloud/model-catalog';
 import { isCoreThinkingLevel } from '@/lib/cloud/thinking';
 import { loggerFor } from '@/lib/logger';
@@ -707,7 +708,20 @@ export const cloudAgentBackend: WebAgentBackend = {
           },
           onEffect: tookEffect,
         },
-      );
+      ).catch((error: unknown) => {
+        // An older-format chat is never forked (CAN-6924): a final refusal,
+        // not a write whose outcome is unknown.
+        if (
+          error instanceof CoreApiError &&
+          error.code === 'AGENT_CONVERSATION_PROTOCOL_MISMATCH'
+        )
+          throw new AgentPortError(
+            'invalid_target',
+            OLDER_FORMAT_CHAT_NOTICE_COPY.title,
+            false,
+          );
+        throw error;
+      });
       return {
         chatId: fork.externalId,
         taskId: fork.taskChatExternalId ?? fork.externalId,

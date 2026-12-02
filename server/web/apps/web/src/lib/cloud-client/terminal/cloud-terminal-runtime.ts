@@ -222,9 +222,11 @@ export function createCloudTerminalRuntime(deps: {
   document?: Document;
   /**
    * The browser's web core connection (CAN-6091), read at every call; passed
-   * only while `canopy-cloud-durable-terminals` is on. New shells then run
-   * on the web core's durable terminals instead of the sandbox PTY socket,
-   * and a reload reattaches to the ones still running (CAN-6094).
+   * for a signed-in user with the realtime push stream on. New shells then
+   * run on the web core's durable terminals instead of the sandbox PTY
+   * socket, and a reload reattaches to the ones still running (CAN-6094).
+   * Without it (a guest, or the connection or stream off) they keep the
+   * socket.
    */
   durableTerminals?: () => DurableTerminalConnection | undefined;
 }) {

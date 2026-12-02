@@ -137,7 +137,10 @@ export function EditGatewayModelDialog({
             type="button"
             variant="primary"
             size="compact"
-            disabled={busy || !valid}
+            disabled={!valid}
+            loading={busy}
+            loadingLabel="Saving…"
+            loadingSpinnerOnly
             data-testid="ai-gateway-edit-save"
             onClick={() =>
               void onSave({
@@ -156,7 +159,7 @@ export function EditGatewayModelDialog({
               })
             }
           >
-            {busy ? 'Saving…' : 'Save'}
+            Save
           </Button>
         </div>
       </div>

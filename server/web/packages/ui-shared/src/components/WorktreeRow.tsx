@@ -1,3 +1,4 @@
+import { Tooltip } from '../primitives/Tooltip';
 import { TextLink, type WorktreePrLinkTone } from '../primitives/TextLink';
 import type { WorkEntryAutoDeleteRowState } from '@canopy/protocol';
 import { SidebarAutoDeleteBadge } from './SidebarAutoDeleteBadge';
@@ -513,6 +514,12 @@ export interface WorktreeRowProps {
    * carries its own accessible name and tooltip. Sidebar rows only.
    */
   trailingIconSlot?: ReactNode;
+  /**
+   * The creator mark of a worktree a Bot created (BOTS-21), right after the
+   * title, left of the pin and status. The label line's action reserve keeps
+   * it left of the hover actions. Absent, the row renders as before.
+   */
+  creatorSlot?: ReactNode;
   /** Click handler on the warning button (e.g. open branch info modal). */
   onWarningClick?: (event: MouseEvent<HTMLButtonElement>) => void;
   /**
@@ -1848,6 +1855,7 @@ function WorktreeRowImpl(
     runStatusSlot,
     statusSlot,
     trailingIconSlot,
+    creatorSlot,
     onWarningClick,
     onPipelineIconMouseEnter,
     onPipelineIconMouseLeave,
@@ -3473,6 +3481,17 @@ function WorktreeRowImpl(
             >
               {branchLabel}
             </p>
+            {creatorSlot != null && (
+              <span
+                className="inline-flex shrink-0"
+                data-testid={withTestIdSuffix(
+                  'worktree-row-creator',
+                  testIdSuffix,
+                )}
+              >
+                {creatorSlot}
+              </span>
+            )}
             {/* The pin is persistent metadata like the shared badge, so it
                 takes the same lane, first in line: a pinned idle row shows it
                 where the ••• appears, and a shared or busy row steps it left
@@ -3861,17 +3880,26 @@ function WorktreeRowImpl(
               <span className="block min-w-0 flex-1 truncate-fade">
                 {creationFailure ? (
                   <span className="inline-flex min-w-0 max-w-full items-center gap-2">
-                    <span
-                      role="status"
-                      className="min-w-0 truncate-fade fg-secondary"
-                      title={creationFailure.reason}
-                      data-testid={withTestIdSuffix(
-                        'worktree-row-creation-failure',
-                        testIdSuffix,
-                      )}
+                    <Tooltip
+                      replayBlock
+                      label={creationFailure.reason}
+                      clamp={false}
+                      disabled={!creationFailure.reason}
+                      className="min-w-0 max-w-full"
+                      allowShrink
                     >
-                      {creationFailure.reason}
-                    </span>
+                      <span
+                        tabIndex={0}
+                        role="status"
+                        className="min-w-0 truncate-fade fg-secondary"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-creation-failure',
+                          testIdSuffix,
+                        )}
+                      >
+                        {creationFailure.reason}
+                      </span>
+                    </Tooltip>
                     {creationFailure.onRetry && (
                       <Button
                         variant="link"
@@ -4209,6 +4237,17 @@ function WorktreeRowImpl(
             >
               {branchLabel}
             </p>
+            {creatorSlot != null && (
+              <span
+                className="inline-flex shrink-0"
+                data-testid={withTestIdSuffix(
+                  'worktree-row-creator',
+                  testIdSuffix,
+                )}
+              >
+                {creatorSlot}
+              </span>
+            )}
           </div>
           <div
             data-testid={withTestIdSuffix(

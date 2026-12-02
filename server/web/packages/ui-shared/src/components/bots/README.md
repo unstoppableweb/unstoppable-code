@@ -9,8 +9,11 @@ remain pending locally until an icon or emoji is explicitly selected. `BotGlyphP
 body for other host-owned overlays. The picker and avatar control are not
 mounted in the product yet; `BotGlyph` shows in Bot-sent message titles
 (BOTS-10), behind the `bots` Labs experiment. `BotIdentityDirectory` is the
-one display identity source (glyph, name, tint), and `BotTintLayer` paints a
-bubble's Bot tint behind its content.
+one display identity source (glyph, name, tint). Its `live` flag follows
+`isBotLive` (`@canopy/protocol/bot-liveness`): an archived Bot keeps its name
+on past messages, but marks about its current activity, such as the creator
+mark, render nothing. `BotTintLayer` paints a bubble's Bot tint behind its
+content.
 
 `BotProposalCard` shows a Bot proposal (`bots.propose`) in the chat that made
 it: what would be created or changed, its state, and Create Bot, Apply changes

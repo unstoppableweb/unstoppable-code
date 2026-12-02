@@ -1087,6 +1087,7 @@ export function CloudWorkspaceSettingsDialog({
               <WorkspaceTemplateShareTab
                 workspaceExternalId={workspaceExternalId}
                 computerProjects={computerProjects}
+                webCore={webCore}
                 draft={{
                   name: values.name,
                   description,

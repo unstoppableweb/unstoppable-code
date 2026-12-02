@@ -20,7 +20,7 @@ interface RouteContext {
 export const POST = cloudRoute(
   'chats/[chatId]/agent-tasks/stop-all',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
     const access = await resolveCloudChatAccess(auth.user, chatId);

@@ -19,9 +19,6 @@ jest.mock('@/lib/agent-actions/cloud-agent-backend', () => ({}));
 jest.mock('@/lib/cloud/cloud-chat-actor', () => ({
   CloudChatActorInputError: class extends Error {},
 }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 const mockAccess = jest.fn();
 jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   resolveCloudChatAccess: (...args: unknown[]) => mockAccess(...args),

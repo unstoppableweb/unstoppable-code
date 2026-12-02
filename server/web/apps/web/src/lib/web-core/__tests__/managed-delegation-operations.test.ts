@@ -65,9 +65,6 @@ jest.mock('@/lib/cloud/cloud-managed-delegation', () =>
     ].map((name) => [name, jest.fn()]),
   ),
 );
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 jest.mock('@/lib/feature-flags/cloud-pipelines', () => ({
   isCloudPipelinesEnabledFor: () => Promise.resolve(false),
 }));

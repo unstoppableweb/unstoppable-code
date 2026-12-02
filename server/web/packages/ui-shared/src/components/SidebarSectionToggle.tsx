@@ -22,7 +22,7 @@ export interface SidebarSectionToggleProps {
 }
 
 const LABEL_CLASS: Readonly<Record<SidebarSectionToggleSection, string>> = {
-  chats: 'min-w-0 truncate',
+  chats: 'min-w-0 truncate-fade',
   // Nudged 2px down, so the gap to the first project reads 4px (the sticky
   // seat's geometry contract).
   workspaces: 'shrink-0 translate-y-0.5 whitespace-nowrap',

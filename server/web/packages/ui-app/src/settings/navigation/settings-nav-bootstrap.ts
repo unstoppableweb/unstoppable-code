@@ -83,12 +83,30 @@ export function settingsNavModelFromBootstrap(
 export function organizationVisibleTabsFromBootstrap(
   organization: SettingsOrganizationBootstrap,
 ): SettingsOrganizationBootstrap['visibleTabs'] {
-  const tabs = organization.visibleTabs;
+  const tabs = personalSettingsTabs(organization);
   if (organization.transcriptsEnabled !== true || tabs.includes('transcripts'))
     return tabs;
   const settingsIndex = tabs.indexOf('settings');
   const at = settingsIndex === -1 ? tabs.length : settingsIndex;
   return [...tabs.slice(0, at), 'transcripts', ...tabs.slice(at)];
+}
+
+/**
+ * Personal's Settings tab. The server never names it for Personal (shipped
+ * desktops would open team pages that refuse Personal); hosts add it here
+ * when Personal has a Settings page.
+ */
+function personalSettingsTabs(
+  organization: SettingsOrganizationBootstrap,
+): SettingsOrganizationBootstrap['visibleTabs'] {
+  const tabs = organization.visibleTabs;
+  if (
+    !organization.isPersonal ||
+    tabs.includes('settings') ||
+    organizationSettingsSubtabsFromBootstrap(organization).length === 0
+  )
+    return tabs;
+  return [...tabs, 'settings'];
 }
 
 /**
@@ -98,14 +116,13 @@ export function organizationVisibleTabsFromBootstrap(
 export function organizationSettingsSubtabsFromBootstrap(
   organization: SettingsOrganizationBootstrap,
 ): OrganizationSettingsSubtab[] {
-  if (organization.isPersonal) return [];
   return visibleOrganizationSettingsSubtabs({
     aiGatewayEnabled: organization.aiGatewayEnabled,
     viewerRole: organization.viewerRole,
     lapsed: organization.lapse !== null,
     billingEnabled: organization.billingEnabled,
     canViewUsageStats: organization.canViewUsageStats,
-    githubConnected: organization.githubConnected ?? null,
     externalAgentsPolicy: false,
+    personal: organization.isPersonal,
   });
 }

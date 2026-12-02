@@ -235,6 +235,24 @@ async function refreshUnderLock(
   }
 }
 
+/**
+ * The workspace's bot token while it is valid for at least
+ * `SLACK_BOT_TOKEN_REFRESH_MARGIN_MS` more, else `null`. Never refreshes, so
+ * it never rotates the token or disables the install: for reads that can
+ * skip a call, such as naming an install for the settings card (CAN-8455).
+ * Throws on a missing encryption key or a foreign envelope.
+ */
+export async function peekSlackBotToken(
+  teamId: string,
+  appId: string,
+  options: GetSlackBotTokenOptions = {},
+): Promise<SlackBotToken | null> {
+  const store = options.store ?? PRISMA_SLACK_BOT_INSTALL_STORE;
+  const now = options.now ?? ((): Date => new Date());
+  const state = stateOf(teamId, appId, await store.read(teamId, appId), now());
+  return state.kind === 'fresh' ? state.token : null;
+}
+
 /** Single-flight refreshes per store and workspace, within this process. */
 const inFlight = new WeakMap<
   SlackBotInstallStore,

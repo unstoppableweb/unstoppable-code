@@ -13,14 +13,23 @@ import type {
   BotColor,
   BotGlyph as BotGlyphValue,
 } from '@canopy/protocol/bot-glyph';
+import {
+  isBotLive,
+  type BotLivenessSource,
+} from '@canopy/protocol/bot-liveness';
 import { deriveBotColors, type BotColors } from '../../lib/bot-colors';
 import { useBotColorTheme } from './useBotColorTheme';
 
-/** Display identity of one live Bot. Display data only, never authority. */
+/** Display identity of one Bot. Display data only, never authority. */
 export interface BotIdentity {
   readonly botId: string;
   readonly name: string;
   readonly glyph: BotGlyphValue;
+  /**
+   * `false` once the Bot is archived (`isBotLive`). Names of past senders
+   * still show; surfaces about the Bot's current activity render nothing.
+   */
+  readonly live: boolean;
 }
 
 /**
@@ -39,11 +48,10 @@ export interface BotIdentityDirectory {
 }
 
 /** A registry row's display fields; `BotRecord` fits. */
-export interface BotIdentitySource {
+export interface BotIdentitySource extends BotLivenessSource {
   readonly botId: string;
   readonly name: string;
   readonly glyph: BotGlyphValue;
-  readonly deletedAt?: string | null;
 }
 
 /** A directory over registry rows. A tombstoned row is unknown. */
@@ -57,6 +65,7 @@ export function createBotIdentityDirectory(
       botId: record.botId,
       name: record.name,
       glyph: record.glyph,
+      live: isBotLive(record),
     });
   }
   return { get: (botId) => byId.get(botId) ?? null };
@@ -81,6 +90,15 @@ export function BotIdentityDirectoryProvider({
       {children}
     </DirectoryContext.Provider>
   );
+}
+
+/**
+ * The window's directory, or `null` while the `bots` Labs experiment is off
+ * or the list is not loaded. A surface that lists Bot activity reads it to
+ * stay closed (and read nothing) while Bots is off.
+ */
+export function useBotIdentityDirectory(): BotIdentityDirectory | null {
+  return useContext(DirectoryContext);
 }
 
 /** The live identity of `botId`, or `null` when the host cannot name it. */

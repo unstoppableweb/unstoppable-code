@@ -45,21 +45,19 @@ export function isAddProjectSource(value: unknown): value is AddProjectSource {
  * The one stable key everything the Cloud Git gate owns on this page is
  * scoped to (the Add project dialog, its connection controller, the create
  * draft, the Repository settings tab): the authenticated account's key, and
- * only while Cloud Git is on for a signed-in, non-guest cloud user.
+ * only while Cloud Git is on for a signed-in cloud user.
  * `undefined` means Cloud Git is off for this page; an empty key is no key.
  */
 export function cloudGitUserKey({
   accountKey,
   cloudAgentsEnabled,
   cloudGitEnabled,
-  guest,
 }: {
   readonly accountKey: string | undefined;
   readonly cloudAgentsEnabled: boolean;
   readonly cloudGitEnabled: boolean;
-  readonly guest: boolean;
 }): string | undefined {
-  if (!cloudAgentsEnabled || !cloudGitEnabled || guest) return undefined;
+  if (!cloudAgentsEnabled || !cloudGitEnabled) return undefined;
   return accountKey === '' ? undefined : accountKey;
 }
 

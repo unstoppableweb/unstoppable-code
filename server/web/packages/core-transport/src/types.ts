@@ -77,12 +77,17 @@ export interface CanopyFramedConnection {
    * response, CAN-6442), a background request neither counts toward that
    * run, trips it, nor resets it. It still fails alone as any request does.
    * Requests without it are judged as before; other bindings ignore it.
+   *
+   * `keepalive` lets this message's own request outlive the page and the
+   * connection's close (HTTP: a fetch `keepalive` outside the connection's
+   * signal), for cleanup sent as the page hides; other bindings ignore it.
    */
   send(
     message: CanopyJsonRpcMessage,
     options?: {
       readonly headers?: Readonly<Record<string, string>>;
       readonly background?: boolean;
+      readonly keepalive?: boolean;
     },
   ): Promise<void>;
   /** Next validated envelope; rejects with the close reason or `cancelled`. */

@@ -273,6 +273,12 @@ export interface WorkflowLibraryRow {
   /** Why Run is disabled, as its accessible name. */
   readonly runUnavailableLabel?: string;
   /**
+   * The custom Bot the row's Ask step asks (BOTS-15). The view names it
+   * "Ask {Bot}" with the Bot's glyph while Bots are on; `summary` stays the
+   * plain text ("Ask a Bot") for search and for hosts without Bots.
+   */
+  readonly askBotId?: string;
+  /**
    * Runs in column (CAN-8107). `undefined` when the host has no target
    * metadata for the row (pipelines, cloud rows): the cell shows a dash.
    */
@@ -321,6 +327,11 @@ export interface WorkflowLibraryFilters {
   readonly source: WorkflowLibrarySource | null;
   /** A row with no known maker matches no value. */
   readonly madeBy: WorkflowLibraryMakerFilter | null;
+  /**
+   * The Bot a row runs in (BOTS-15), by Bot ID, or `null` for any. A row
+   * that runs in a project, in several places or nowhere matches no Bot.
+   */
+  readonly bot: string | null;
 }
 
 export const EMPTY_WORKFLOW_LIBRARY_FILTERS: WorkflowLibraryFilters = {
@@ -330,6 +341,7 @@ export const EMPTY_WORKFLOW_LIBRARY_FILTERS: WorkflowLibraryFilters = {
   project: null,
   source: null,
   madeBy: null,
+  bot: null,
 };
 
 export function workflowLibraryFiltersActive(
@@ -341,7 +353,8 @@ export function workflowLibraryFiltersActive(
     filters.status !== null ||
     filters.project !== null ||
     filters.source !== null ||
-    filters.madeBy !== null
+    filters.madeBy !== null ||
+    filters.bot !== null
   );
 }
 
@@ -355,6 +368,7 @@ export function countActiveLibraryFacets(
     filters.project !== null,
     filters.source !== null,
     filters.madeBy !== null,
+    filters.bot !== null,
   ].filter(Boolean).length;
 }
 
@@ -471,6 +485,11 @@ function matchesQuery(row: WorkflowLibraryRow, query: string): boolean {
   return terms.every((term) => text.includes(term));
 }
 
+/** The Bot a row runs in, for the Bot filter; `undefined` for any other. */
+function runsInBotId(row: WorkflowLibraryRow): string | undefined {
+  return row.runsIn?.kind === 'bot' ? row.runsIn.botId : undefined;
+}
+
 /** Applies every filter, keeping row order. */
 export function filterLibraryRows(
   rows: readonly WorkflowLibraryRow[],
@@ -492,6 +511,7 @@ export function filterLibraryRows(
     if (filters.source !== null && row.source !== filters.source) return false;
     if (filters.madeBy !== null && makerFilterOf(row.madeBy) !== filters.madeBy)
       return false;
+    if (filters.bot !== null && runsInBotId(row) !== filters.bot) return false;
     return filters.query.trim() === '' || matchesQuery(row, filters.query);
   });
 }
@@ -503,6 +523,8 @@ export interface WorkflowLibraryFacetCounts {
   readonly makers: Readonly<Record<WorkflowLibraryMakerFilter, number>>;
   /** Keyed by project id, plus {@link WORKFLOW_NO_PROJECT}. */
   readonly projects: Readonly<Record<string, number>>;
+  /** Rows by the Bot they run in, keyed by Bot ID (BOTS-15). */
+  readonly bots: Readonly<Record<string, number>>;
 }
 
 /**
@@ -538,7 +560,10 @@ export function countLibraryFacets(
     bots: 0,
   };
   const projects: Record<string, number> = {};
+  const bots: Record<string, number> = {};
   for (const row of rows) {
+    const botId = runsInBotId(row);
+    if (botId !== undefined) bots[botId] = (bots[botId] ?? 0) + 1;
     for (const trigger of new Set(row.triggers)) triggers[trigger] += 1;
     for (const status of WORKFLOW_LIBRARY_STATUS_FILTERS) {
       if (matchesStatus(row, status)) statuses[status] += 1;
@@ -550,7 +575,7 @@ export function countLibraryFacets(
       projects[project] = (projects[project] ?? 0) + 1;
     }
   }
-  return { triggers, statuses, sources, makers, projects };
+  return { triggers, statuses, sources, makers, projects, bots };
 }
 
 function compareNames(a: WorkflowLibraryRow, b: WorkflowLibraryRow): number {

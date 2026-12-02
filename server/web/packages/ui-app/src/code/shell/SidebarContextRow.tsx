@@ -33,6 +33,7 @@ import {
 import { creditsBillingTargetPath } from '@canopy/protocol/billing';
 import {
   SidebarCreateOrganizationMenuItem,
+  SidebarDigestsMenuItem,
   SidebarFeedMenuItem,
   SidebarInviteTeamMenuItem,
   SidebarStatisticsMenuItem,
@@ -67,6 +68,8 @@ export interface SidebarContextOrgScopedActions {
   readonly personalOrganizationId: string | null;
   /** AI Credits are on for this viewer: an OWNER or ADMIN gets the organization's AI Credits row. */
   readonly creditsVisible: boolean;
+  /** Organization digests are on for this viewer: an organization gets the Digests row. */
+  readonly digestsVisible?: boolean;
   /** Opens a hosted page path; the menu has already closed. */
   readonly onOpenPath: (path: string) => void;
   /** Opens the Create a team flow from Personal; omitted ⇒ no row. */
@@ -516,8 +519,8 @@ export function SidebarContextRow({
           <span
             className={
               atTop
-                ? 'min-w-0 truncate leading-snug'
-                : 'min-w-0 flex-1 truncate leading-snug'
+                ? 'min-w-0 truncate-fade leading-snug'
+                : 'min-w-0 flex-1 truncate-fade leading-snug'
             }
             title={currentLabel}
           >
@@ -755,7 +758,7 @@ function ContextInvitationItems({
                 <SidebarContextGlyph kind="organization" />
               </span>
               <span
-                className="min-w-0 flex-1 truncate"
+                className="min-w-0 flex-1 truncate-fade"
                 title={invite.organizationName}
               >
                 {invite.organizationName}
@@ -931,6 +934,7 @@ function ContextOrgScopedItems({
   if (
     actions.feedPath === null &&
     actions.statisticsPath === null &&
+    actions.digestsPath === null &&
     !inviteClick &&
     creditsOrganizationId === null &&
     actions.settingsPath === null
@@ -949,6 +953,12 @@ function ContextOrgScopedItems({
         {actions.statisticsPath !== null ? (
           <SidebarStatisticsMenuItem
             path={actions.statisticsPath}
+            onOpenPath={openPath}
+          />
+        ) : null}
+        {actions.digestsPath !== null ? (
+          <SidebarDigestsMenuItem
+            path={actions.digestsPath}
             onOpenPath={openPath}
           />
         ) : null}
@@ -1039,6 +1049,7 @@ export function SidebarContextMenuItems({
     authenticated: orgScoped.authenticated,
     personalOrganizationId: orgScoped.personalOrganizationId,
     creditsVisible: orgScoped.creditsVisible,
+    digestsVisible: orgScoped.digestsVisible,
   });
   const createOrganizationPath = actions.createOrganizationPath;
   return (

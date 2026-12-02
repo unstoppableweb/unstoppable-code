@@ -173,6 +173,7 @@ import { RemoteControlTranscriptReadsProvider } from '@/components/remote-contro
 import {
   cloudForkFailureMessage,
   hidesCloudSidebarLeg,
+  offersCloudFork,
   INSUFFICIENT_CREDITS_MESSAGE,
   useCloudWorkspaces,
   type CloudForkTarget,
@@ -263,7 +264,10 @@ import {
   modelCatalogPath,
 } from '@/lib/first-screen/first-screen-paths';
 import { mirrorChatSelectionSoon } from '@/lib/first-screen/first-screen-cookie-mirror';
-import { cloudCapabilityCatalogWorkspaceId } from '@/lib/cloud-client/cloud-capability-catalog';
+import {
+  cloudCapabilityCatalogWorkspaceId,
+  setCloudCapabilityCatalogWebCore,
+} from '@/lib/cloud-client/cloud-capability-catalog';
 import { readPersistedRemoteControlTarget } from '@/components/remote-control/remote-control-selection-persistence';
 import { useTerminalActivityStore } from '@canopy/app-state/terminal';
 import { applyCloudTerminalStatus } from '@/lib/canopy-client/sidebar-projection';
@@ -492,9 +496,9 @@ export interface ChatPageProps {
    */
   readonly webCoreClientEnabled?: boolean;
   /**
-   * Cloud terminals through that connection (CAN-6094): both
-   * `canopy-web-core-client` and `canopy-cloud-durable-terminals`, resolved
-   * on the server. Default false: terminals use the sandbox PTY socket.
+   * Cloud terminals through that connection (CAN-6094): on with
+   * `canopy-web-core-client` and the realtime push stream, resolved on the
+   * server. Default false: terminals use the sandbox PTY socket.
    */
   readonly cloudDurableTerminalsEnabled?: boolean;
   /**
@@ -516,8 +520,6 @@ export interface ChatPageProps {
    * A saved combine stays readable, resumable and cancellable without it.
    */
   readonly worktreeCombineAvailable?: boolean;
-  /** Server-derived session classification for gating guest-ineligible actions. */
-  readonly guest?: boolean;
   /** Server-resolved billing chrome for the sidebar account menu's plan pill. */
   readonly billing?: BillingChrome | null;
   /**
@@ -557,11 +559,9 @@ export interface ChatPageProps {
    * the browser must not decide it. See `portal/newTaskHeadings.ts`.
    */
   readonly newTaskHeading?: string;
-  /** Keep the New Task surface mounted across the pre-session send handoff. */
-  readonly newTaskHandoff?: boolean;
   /**
-   * A send is crossing the handoff for any session, guest or account. Seeds
-   * only the New Task outstanding-send latch, not the composer-first hold.
+   * A send is crossing the pre-session handoff. Seeds only the New Task
+   * outstanding-send latch.
    */
   readonly newTaskHandoffSend?: boolean;
   /**
@@ -707,7 +707,7 @@ type DeviceCloneOutcome =
   /** Accepted by a server that returns no command ID; cannot be tracked. */
   | { readonly kind: 'untracked' };
 
-/** A guest has no paired computer, and no server answer means none. */
+/** No server answer means no paired computer. */
 const NO_REMOTE_CONTROL_ROUTES: RemoteControlRoutes = { direct: false };
 
 function RemoteControlEmptyState({
@@ -807,7 +807,6 @@ export function ChatPage({
   chatDetail = DEFAULT_CHAT_DETAIL,
   worktreeCreationAvailable = false,
   worktreeCombineAvailable = false,
-  guest = false,
   billing = null,
   account,
   viewerUserId,
@@ -815,7 +814,6 @@ export function ChatPage({
   suggestedPrompts,
   curatedBlueprints = [],
   newTaskHeading,
-  newTaskHandoff = false,
   newTaskHandoffSend = false,
   routeChatId,
   routeSharedChat,
@@ -860,11 +858,9 @@ export function ChatPage({
   // so it is ready then instead of standing in with its island.
   useEffect(() => preloadRemoteControlSlateEditor(), []);
   // How the selected computer is reached (CAN-5985): direct over the device
-  // relay, or a state explaining why it cannot be. A browser guest can have
-  // no paired computer: no Remote Control reads.
-  const routes: RemoteControlRoutes = guest
-    ? NO_REMOTE_CONTROL_ROUTES
-    : (remoteControlRoutes ?? NO_REMOTE_CONTROL_ROUTES);
+  // relay, or a state explaining why it cannot be.
+  const routes: RemoteControlRoutes =
+    remoteControlRoutes ?? NO_REMOTE_CONTROL_ROUTES;
   // The app-wide attach (CAN-5986): `SidebarDataProvider` owns it, so this
   // page never attaches a second client. The page holds it while open, so
   // the connect dialog lists the account's computers before one is selected.
@@ -878,11 +874,15 @@ export function ChatPage({
   const webCore = useWebCoreConnection({
     // Without cloud agents the connection route 404s, which never ends the
     // connection: it would retry its open forever.
-    enabled: webCoreClientEnabled && cloudAgentsEnabled && !guest,
+    enabled: webCoreClientEnabled && cloudAgentsEnabled,
     // The sign-out lifecycle's key (the session user id), not viewerUserId.
     accountKey: account?.accountKey,
     authGeneration: account?.authGeneration,
   });
+  useEffect(() => {
+    setCloudCapabilityCatalogWebCore(webCore);
+    return () => setCloudCapabilityCatalogWebCore(null);
+  }, [webCore]);
   const billingOn = billing !== null;
   const remoteControlMode = useMemo(
     () =>
@@ -914,7 +914,7 @@ export function ChatPage({
       (remoteControlMode.kind === 'notice' &&
         remoteControlMode.notice.kind === 'pair_again'),
   });
-  // Without direct Remote Control (a guest, or no device relay) there is no
+  // Without direct Remote Control (no device relay) there is no
   // Remote Control on web (CAN-5986).
   const remote = routes.direct
     ? directRemote
@@ -938,7 +938,7 @@ export function ChatPage({
         ? 'other-tab'
         : (remoteControlMode.computer.secretRequests ?? 'unknown');
   // Archive and Delete are available to every signed-in cloud user.
-  const cloudTrashEnabled = cloudAgentsEnabled && !guest;
+  const cloudTrashEnabled = cloudAgentsEnabled;
   // The target the surface opens on. Hydration restores what the server
   // painted (the selection cookie's target, or the default it resolved);
   // a client-side mount restores the browser's own, as before. `undefined`
@@ -1006,7 +1006,6 @@ export function ChatPage({
   const cloud = useCloudWorkspaces({
     enabled: cloudAgentsEnabled,
     trashEnabled: cloudTrashEnabled,
-    isGuest: guest,
     accountKey: account?.accountKey,
     authGeneration: account?.authGeneration,
     organizationIds,
@@ -1018,10 +1017,10 @@ export function ChatPage({
     cloudGitEnabled,
     worktreeCreationAvailable,
     onModelLibraryRefusal: handleModelLibraryRefusal,
-    durableTerminals: cloudDurableTerminalsEnabled && !guest ? webCore : false,
+    durableTerminals: cloudDurableTerminalsEnabled ? webCore : false,
     webCore,
-    webCoreEnabled: webCoreClientEnabled && !guest,
-    providerApiKeys: providerKeysEnabled && !guest,
+    webCoreEnabled: webCoreClientEnabled,
+    providerApiKeys: providerKeysEnabled,
   });
   const webCoreCloudChats = useWebCoreCloudChats(
     webCore,
@@ -1062,7 +1061,7 @@ export function ChatPage({
     refreshAccess: cloud.refreshModelLibrary,
   });
   // The cloud composers' wallet: the viewer's own, read only for a cloud
-  // workspace whose row says it is Personal (a guest's always is).
+  // workspace whose row says it is Personal.
   const composerWalletIdentity =
     account?.accountKey === undefined
       ? null
@@ -1143,11 +1142,9 @@ export function ChatPage({
   );
   // `?pair=1` is the desktop pairing modal's deep link (CAN-2357): the user is
   // mid-pairing with a code on screen, so land with the code-entry dialog
-  // already open instead of making them find Connect-a-device. Browser guests
-  // have no Remote Control entitlement, so the deep link is gated with every
-  // other pairing affordance.
+  // already open instead of making them find Connect-a-device.
   const [pairingOpen, setPairingOpen] = useState(
-    () => !guest && searchParams?.get(PAIRING_HANDOFF_PARAM) === '1',
+    () => searchParams?.get(PAIRING_HANDOFF_PARAM) === '1',
   );
   // The pre-session composer carries three markers across its send
   // navigation: the server-picked heading index (`?h=`), so the largest text on
@@ -1194,7 +1191,6 @@ export function ChatPage({
     accountKey: account?.accountKey,
     cloudAgentsEnabled,
     cloudGitEnabled,
-    guest,
   });
   const addWorkspaceOpen = addWorkspace.open;
   const [sharedProjectTemplates, setSharedProjectTemplates] = useState<
@@ -1294,7 +1290,7 @@ export function ChatPage({
   // Guest chat has no app-shell provider, and no External agents.
   const shellCanopyClient = useOptionalCanopyClient();
   const externalAgentsClient = shellCanopyClient?.externalAgents;
-  const accountFeedbackClient = guest ? undefined : shellCanopyClient?.feedback;
+  const accountFeedbackClient = shellCanopyClient?.feedback;
   const workspacesClient = useMemo((): WorkspacesCanopyClient => {
     // The eligibility closure is invoked only when a command is dispatched —
     // never during render — so the ref is not read while rendering.
@@ -1445,13 +1441,8 @@ export function ChatPage({
     remote.client !== null ? (remoteLinkStatus ?? 'pending') : remote.status;
   const remoteTransportPending =
     remote.client !== null && linkStatus === 'pending';
-  // A browser guest reaches this page as an anonymous minted user with no
-  // Remote Control entitlement, so "Connect a device" is an action they cannot
-  // complete. `remote.pairable` is TRUE for them — no session is exactly the
-  // pairable state — so the gate cannot be derived here; the route classifies
-  // the session and threads it down.
-  //
-  // Nor can a signed-in user whose session route answers 401/403/404 —
+  // "Connect a device" is an action a signed-in user cannot complete when
+  // their session route answers 401/403/404 —
   // the portal flag off, or a plan without Remote Control. The hook reports
   // that as `available: false` (it is otherwise indistinguishable from
   // "not paired yet"), and the connect route enforces the same gate with a
@@ -1459,14 +1450,14 @@ export function ChatPage({
   //
   // This is the ENTITLEMENT gate. It covers the rail's Remote Control row,
   // the chat empty state and the sidebar footer's connect action.
-  const canOfferPairing = !guest && remote.available && remote.pairable;
+  const canOfferPairing = remote.available && remote.pairable;
   // Whether the add-workspace modal may offer pairing. Deliberately NOT
   // `canOfferPairing`: the modal's device tile has already said this
   // destination cannot be used right now, in the line directly above the
   // button, and re-pairing is the remedy for that whatever `remote.pairable`
-  // says. Only the entitlement gate survives, because a guest or a
-  // turned-away account cannot complete the pairing at all.
-  const canPairFromAddWorkspace = !guest && remote.available;
+  // says. Only the entitlement gate survives, because a turned-away account
+  // cannot complete the pairing at all.
+  const canPairFromAddWorkspace = remote.available;
 
   // Rows a user cannot act on are worse than no rows: clicking one opened a
   // cached transcript with a read-only composer, a dead end the tree never
@@ -2420,7 +2411,7 @@ export function ChatPage({
   // flashes in for a funded account; a read that fails keeps it away too,
   // and a send then explains itself through the funding gate.
   const firstRunWallet = useSidebarAiCreditsBalance(
-    cloudAgentsEnabled && !guest && composerWalletIdentity !== null
+    cloudAgentsEnabled && composerWalletIdentity !== null
       ? { kind: 'personal' }
       : null,
     composerWalletIdentity ?? '',
@@ -2554,7 +2545,7 @@ export function ChatPage({
         );
   const billingGateOwner = billingGateWorkspaceRow?.owner;
   const billingGateTarget: WebBillingTarget =
-    guest || composerWalletIdentity === null
+    composerWalletIdentity === null
       ? { kind: 'guest' }
       : !cloudAgentsEnabled
         ? { kind: 'unknown' }
@@ -2626,7 +2617,6 @@ export function ChatPage({
     // Personal work only, and never beside a held send.
     eligible:
       cloudAgentsEnabled &&
-      !guest &&
       firstRunTargetIsPersonal &&
       pendingSignInSend === false &&
       !landingSendSeen &&
@@ -2645,7 +2635,6 @@ export function ChatPage({
   }, [finishConnectProviders, hasCloudChat]);
   const firstRunRunChoice = useFirstRunRunChoice(
     cloudAgentsEnabled &&
-      !guest &&
       firstRunWalletEmpty &&
       firstRunTargetIsPersonal &&
       // A held send's notice already offers the same choice.
@@ -2742,11 +2731,7 @@ export function ChatPage({
     [cloud.sharedChatsById, cloud.lostSharedChatIds],
   );
   const tryItSignIn = useTryItSignInContinuation({
-    account: tryItGuestGate.isGuest
-      ? 'guest'
-      : tryItGuestGate.accountId !== undefined
-        ? 'signed-in'
-        : 'loading',
+    account: tryItGuestGate.accountId !== undefined ? 'signed-in' : 'loading',
     ...(tryItGuestGate.accountKey === undefined
       ? {}
       : { accountKey: tryItGuestGate.accountKey }),
@@ -2949,7 +2934,6 @@ export function ChatPage({
     accountKey: account?.accountKey,
     cloudAgentsEnabled,
     cloudGitEnabled,
-    guest,
   });
   const settingsCloudGit = useMemo(
     () =>
@@ -3264,8 +3248,7 @@ export function ChatPage({
       <SidebarAccountMenu
         user={account}
         billing={billing}
-        isGuest={guest}
-        ownKeysOffered={providerKeysEnabled && !guest}
+        ownKeysOffered={providerKeysEnabled}
       />
     );
     if (computerPicker === null) return accountMenu;
@@ -3303,7 +3286,6 @@ export function ChatPage({
   }, [
     account,
     billing,
-    guest,
     providerKeysEnabled,
     computerPicker,
     selectDirect,
@@ -3330,21 +3312,13 @@ export function ChatPage({
         orgProjectsEnabled: contextSwitcherEnabled,
       }) ? (
         <WebSidebarContextSwitcher
-          authenticated={!guest}
           organizations={organizations}
           creditsVisible={billing != null}
           accountKey={account.accountKey ?? account.email}
           computerProjects={computerProjects}
         />
       ) : undefined,
-    [
-      account,
-      billing,
-      guest,
-      contextSwitcherEnabled,
-      organizations,
-      computerProjects,
-    ],
+    [account, billing, contextSwitcherEnabled, organizations, computerProjects],
   );
 
   // The direct computer's state (D1–D5) is the explanation for that
@@ -3422,20 +3396,6 @@ export function ChatPage({
         : undefined,
     [cloudAgentsEnabled, pathname, routeChatId, cloudShellLoaded],
   );
-  // The guest's send already committed to this surface before the full-page
-  // auth navigation. Keep that same composer/status slot alive while stage one
-  // loads, and describe its not-yet-returned workspace using the provisioning
-  // shape the New Task view already understands. Ordinary loads retain the
-  // returning-user anti-flash placeholder.
-  const handoffWorkspaceProvisioning =
-    newTaskHandoff && provisionState === null
-      ? cloudPending
-        ? { status: 'pending' as const, onRetry: retryAutoProvision }
-        : cloud.shellState === null && cloud.error !== null
-          ? { status: 'error' as const, onRetry: cloud.reload }
-          : workspaceProvisioning
-      : workspaceProvisioning;
-
   return (
     // Seeds the responsive tier for the hydration pass only, so a phone does
     // not paint the desktop shell and then snap once `matchMedia` resolves.
@@ -3477,6 +3437,7 @@ export function ChatPage({
                     sharedChatsById={cloud.sharedChatsById}
                     ownerSharedChatsById={cloud.ownerSharedChatsById}
                     isViewerAuthoredRequest={cloud.isViewerAuthoredRequest}
+                    webCore={webCore}
                   >
                     <ModelLibraryHostProvider host={modelLibraryRecovery.host}>
                       <TranscriptPresentationProviders chatDetail={chatDetail}>
@@ -3695,7 +3656,6 @@ export function ChatPage({
                                     cloudAgentsEnabled &&
                                     !cloud.hasRetainedItems
                                   }
-                                  composerFirstHandoff={newTaskHandoff}
                                   handoffSendPending={newTaskHandoffSend}
                                   defaultToNewTask={cloudAgentsEnabled}
                                   chatRoute={chatRoute}
@@ -3706,9 +3666,7 @@ export function ChatPage({
                                       ? openIntent
                                       : null
                                   }
-                                  workspaceProvisioning={
-                                    handoffWorkspaceProvisioning
-                                  }
+                                  workspaceProvisioning={workspaceProvisioning}
                                   newTaskComposerNotice={
                                     newTaskComposerNotice ||
                                     tryItSignIn.handoffGate ? (
@@ -3931,12 +3889,7 @@ export function ChatPage({
                                     disabled,
                                     selectTarget,
                                   }): ReactNode =>
-                                    !cloud.sharedChatsById[chatId] &&
-                                    cloud.shellState?.chatSummaries.some(
-                                      (summary) =>
-                                        cloudExternalIdOf(summary.chatId) ===
-                                        cloudExternalIdOf(chatId),
-                                    ) ? (
+                                    offersCloudFork(cloud, chatId) ? (
                                       <CloudForkChatAction
                                         chatId={chatId}
                                         disabled={

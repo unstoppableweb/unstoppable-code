@@ -324,6 +324,12 @@ function repositoryRefusal(
   }
 }
 
+/** A create body the route's parser refuses, under the route's code (CAN-6924). */
+const worktreeParseRefusal = (error: CloudWorktreeError): WebCoreError =>
+  refuse('invalid_argument', error.message, {
+    details: { cloudCode: error.code },
+  });
+
 /**
  * The worktree create refusals the shared mapping does not answer. Each keeps
  * the REST route's code as details.cloudCode, which the browser's create
@@ -368,7 +374,12 @@ function blueprintRefusal(
   namespace: Namespace,
   error: WorkspaceTemplateServiceError,
 ): WebCoreError {
-  if (error.status === 404) return refuse('not_found', error.message);
+  // REST shows these messages; a code keeps them past the page's generic
+  // copy for an uncoded refusal (CAN-6924).
+  if (error.status === 404)
+    return refuse('not_found', error.message, {
+      details: { cloudCode: 'workspace_template_not_found' },
+    });
   // REST's "Refresh and try again": the template changed since it was read.
   if (error.status === 409)
     return refuse('conflict', error.message, {
@@ -378,7 +389,10 @@ function blueprintRefusal(
   // The stored template no longer validates; no retry can fix it.
   return refuse('failed_precondition', error.message, {
     code: `${namespace}.invalidState`,
-    details: { reason: 'blueprint_invalid' },
+    details: {
+      reason: 'blueprint_invalid',
+      cloudCode: 'workspace_template_invalid',
+    },
     retry: { kind: 'never' },
   });
 }
@@ -398,8 +412,11 @@ async function createRefusal(
   error: unknown,
 ): Promise<WebCoreError> {
   if (error instanceof WebCoreError) return error;
+  // REST answers these coded, so the page shows their copy (CAN-6924).
   if (error instanceof WorkOwnerRefusedError)
-    return refuse('permission_denied', error.message);
+    return refuse('permission_denied', error.message, {
+      details: { cloudCode: error.code },
+    });
   if (error instanceof CloudRepositoryWorkspaceError)
     return repositoryRefusal(namespace, error.error, error.workspaceId);
   // A project id claim another request holds (CAN-6093): the service keeps
@@ -430,7 +447,9 @@ async function createRefusal(
     await import('@/lib/cloud/cloud-service');
   // REST's one 404 for an unknown, deleted or not-a-member organization.
   if (error instanceof CloudOwnerOrganizationNotFoundError)
-    return refuse('not_found', error.message);
+    return refuse('not_found', error.message, {
+      details: { cloudCode: error.code },
+    });
   if (error instanceof CloudAccountProvisioningError)
     return refuse('unavailable', error.message, {
       details: { cloudCode: error.code },
@@ -615,6 +634,7 @@ function repositoryRequest(
     throw refuse(
       'invalid_argument',
       new CloudRepositoryError(parsed.code).message,
+      { details: { cloudCode: parsed.code } },
     );
   return parsed.request;
 }
@@ -989,7 +1009,7 @@ export async function createWebCoreWorktree(
     createBody(baseBranch),
     session.brandId,
   );
-  if (!parsed.ok) throw refuse('invalid_argument', parsed.error.message);
+  if (!parsed.ok) throw worktreeParseRefusal(parsed.error);
   const { request: plainRequest, chatDefaults } = parsed;
   /**
    * The create with another worktree's branch as its base, as its root
@@ -1012,7 +1032,7 @@ export async function createWebCoreWorktree(
       createBody(rootBranch),
       session.brandId,
     );
-    if (!based.ok) throw refuse('invalid_argument', based.error.message);
+    if (!based.ok) throw worktreeParseRefusal(based.error);
     return based.request;
   }
   return keyed(

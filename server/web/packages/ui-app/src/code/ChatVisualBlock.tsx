@@ -110,7 +110,7 @@ function ChatVisualBlockContent({
   const capabilities = useCapabilities();
   const host = useChatVisualHost();
   const enabled = capabilities.chatVisuals === true && host !== null;
-  const remoteAssets = allowsAgentVisualRemoteAssets(capabilities);
+  const network = allowsAgentVisualRemoteAssets(capabilities) ? 'cdn' : 'none';
   const [block, setBlock] = useState<HTMLDivElement | null>(null);
   // Collapsed turns keep their visuals mounted, so a long chat would otherwise
   // read every artifact on open.
@@ -152,9 +152,9 @@ function ChatVisualBlockContent({
       theme,
       title,
       ownerDocument,
-      remoteAssets,
+      network,
     });
-  }, [document, theme, title, ownerDocument, remoteAssets]);
+  }, [document, theme, title, ownerDocument, network]);
   // Read from the host port's capability only: no per-block read. The
   // source index lookup runs when the control is used.
   const shareControl = useSharedArtifactShareControl(host?.share !== undefined);
@@ -209,7 +209,7 @@ function ChatVisualBlockContent({
       // live frame before visuals in the transcript.
       prioritized={variant === 'panel'}
       frameUrl={host.frameUrl}
-      remoteAssets={remoteAssets}
+      network={network}
       testIds={CHAT_VISUAL_TEST_IDS}
     />
   ) : null;

@@ -10,9 +10,6 @@
 // The stores are in memory; the encryption and the services are the real ones.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 jest.mock('@/lib/web-core/chat', () => ({ WEB_CORE_CHAT_HANDLERS: {} }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 jest.mock('@/lib/feature-flags/cloud-pipelines', () => ({
   isCloudPipelinesEnabledFor: () => Promise.resolve(true),
 }));

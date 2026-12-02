@@ -1,6 +1,7 @@
 import type {
   AccountNotificationPreferences,
   AccountNotificationPreferencesPatch,
+  ArtifactShareEmailPreference,
 } from '@canopy/protocol/account-notifications';
 import { prisma } from '@/lib/prisma';
 
@@ -51,4 +52,32 @@ export async function updateNotificationPreferences(
     pushEnabled: row.pushEnabled,
     installUpdateEmailsEnabled: row.installUpdateEmailsEnabled,
   };
+}
+
+/**
+ * "Artifacts shared with me" emails, a separate resource from the combined
+ * preferences above so that response keeps exactly its two fields (shipped
+ * desktops parse it strictly).
+ */
+export async function getArtifactShareEmailPreference(user: {
+  id: number;
+}): Promise<ArtifactShareEmailPreference> {
+  const row = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { artifactShareEmailsEnabled: true },
+  });
+  // Defaults to on, matching the column default.
+  return { enabled: row?.artifactShareEmailsEnabled ?? true };
+}
+
+export async function setArtifactShareEmailPreference(
+  user: { id: number },
+  enabled: boolean,
+): Promise<ArtifactShareEmailPreference> {
+  const row = await prisma.user.update({
+    where: { id: user.id },
+    data: { artifactShareEmailsEnabled: enabled },
+    select: { artifactShareEmailsEnabled: true },
+  });
+  return { enabled: row.artifactShareEmailsEnabled };
 }

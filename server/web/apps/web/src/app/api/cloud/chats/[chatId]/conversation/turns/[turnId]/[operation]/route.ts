@@ -23,7 +23,7 @@ function isOperation(value: string): value is Operation {
 export const POST = cloudRoute(
   'chats/[chatId]/conversation/turns/[turnId]/[operation]',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId, turnId, operation } = await context.params;
     if (!isUuid(turnId) || !isOperation(operation)) {

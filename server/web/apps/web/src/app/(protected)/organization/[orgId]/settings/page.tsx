@@ -1,4 +1,6 @@
 import type { JSX } from 'react';
+import { notFound } from 'next/navigation';
+import { canAccessAiGatewaySettings } from '@canopy/protocol/settings/organization-permissions';
 import { OrganizationSettingsPage } from '@canopy/ui-app/settings/organization/OrganizationSettingsPage';
 import { toOrganizationTeamPageDto } from '@/lib/settings/organization-team-page-data';
 import { loadTeamPageData } from '../team-page-data';
@@ -20,10 +22,19 @@ export default async function TeamSettingsPage({
 }: TeamSettingsPageProps): Promise<JSX.Element> {
   const { orgId } = await params;
   const [data, externalAgentsEnabled, aiGatewayEnabled] = await Promise.all([
-    loadTeamPageData(orgId),
+    loadTeamPageData(orgId, { allowPersonal: true }),
     loadExternalAgentsEnabled(),
     loadAiGatewayEnabled(),
   ]);
+  // Personal's only Settings page is AI gateway.
+  if (
+    data.isPersonal === true &&
+    !canAccessAiGatewaySettings({
+      aiGatewayEnabled,
+      viewerRole: data.detail.viewerRole,
+    })
+  )
+    notFound();
 
   return (
     <OrganizationSettingsPage

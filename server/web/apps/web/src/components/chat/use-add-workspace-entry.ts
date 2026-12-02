@@ -44,7 +44,6 @@ export interface UseAddWorkspaceEntryOptions {
   readonly cloudAgentsEnabled: boolean;
   /** The server-resolved Cloud Git gate. */
   readonly cloudGitEnabled: boolean;
-  readonly guest: boolean;
 }
 
 export interface AddWorkspaceEntryController {
@@ -60,18 +59,16 @@ export function useAddWorkspaceEntry({
   accountKey: rawAccountKey,
   cloudAgentsEnabled,
   cloudGitEnabled,
-  guest,
 }: UseAddWorkspaceEntryOptions): AddWorkspaceEntryController {
   const searchParams = useSearchParams();
   const accountKey = rawAccountKey === '' ? undefined : rawAccountKey;
-  // Exists only while Cloud Git is on for this signed-in, non-guest cloud
-  // user. It is the one stable key the dialog, its connection controller and
-  // the create draft are scoped to.
+  // Exists only while Cloud Git is on for this signed-in cloud user. It is
+  // the one stable key the dialog, its connection controller and the create
+  // draft are scoped to.
   const cloudGitUserKey = resolveCloudGitUserKey({
     accountKey,
     cloudAgentsEnabled,
     cloudGitEnabled,
-    guest,
   });
   const [entry, setEntry] = useState<AddWorkspaceEntry | null>(null);
   if (entry !== null && entry.accountKey !== accountKey) {

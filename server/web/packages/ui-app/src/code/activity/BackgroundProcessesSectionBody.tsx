@@ -194,11 +194,15 @@ export function BackgroundProcessesSectionBody({
                         {process.status}
                       </Badge>
                     </div>
-                    <div className="pt-1 truncate text-xs fg-secondary">
+                    <div
+                      className={`${REPLAY_BLOCK_CLASS} pt-1 truncate text-xs fg-secondary`}
+                    >
                       {process.title}
                     </div>
                     {process.summary && (
-                      <div className="mt-0.5 truncate text-xs fg-secondary/60">
+                      <div
+                        className={`${REPLAY_BLOCK_CLASS} mt-0.5 truncate text-xs fg-secondary/60`}
+                      >
                         {process.summary}
                       </div>
                     )}

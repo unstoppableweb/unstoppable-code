@@ -87,6 +87,7 @@
     "./settings/slack": "./src/settings/slack/index.ts",
     "./settings/billing": "./src/settings/billing/index.ts",
     "./settings/errors": "./src/settings/errors/index.ts",
+    "./voice": "./src/voice/index.ts",
     "./remote-control": "./src/remote-control/index.ts",
     "./repo-rules": "./src/repo-rules/index.ts",
     "./script-actions": "./src/script-actions/index.ts",

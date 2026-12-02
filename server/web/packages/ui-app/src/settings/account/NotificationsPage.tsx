@@ -11,6 +11,10 @@ import { useSettingsSearchParams } from '../host';
 import { ACCOUNT_DIGEST_OWNER } from '../digests/digest-api';
 import { useDigestPreferences } from '../digests/digest-preferences-card';
 import { WorkDigestRows } from './digest-preferences-section';
+import {
+  ArtifactShareEmailsRow,
+  useArtifactShareEmailPreference,
+} from '../ArtifactShareEmailsSetting';
 import { InstallUpdateEmailsRow } from './install-update-emails-section';
 import {
   useNotificationsDeviceSlots,
@@ -26,7 +30,8 @@ import { PushNotificationsRow } from './push-preferences-section';
  *   this computer, from the host's {@link useNotificationsDeviceSlots}),
  *   then "On your phone", the account's push switch.
  * - The device's own sections, such as "Notify me about".
- * - "Email": the work digest and updates to installed items.
+ * - "Email": the work digest, updates to installed items and artifacts
+ *   shared with the viewer.
  *
  * Each row loads its own value. Without a host provider (web) the page shows
  * the account's rows only.
@@ -95,17 +100,22 @@ export function NotificationsPage(): JSX.Element {
 
 /**
  * The emails the product sends: the work digest (once its preferences load,
- * and only while digests exist for this viewer) and updates to installed
- * items (when the host offers them). Nothing while neither shows.
+ * and only while digests exist for this viewer), updates to installed items
+ * (when the host offers them) and artifacts shared with the viewer (once its
+ * read says the setting exists, or the read failed). Nothing while none
+ * shows.
  */
 function EmailNotificationsSection(): JSX.Element | null {
   const digest = useDigestPreferences(ACCOUNT_DIGEST_OWNER);
   const installUpdatesShown =
     useCanopyClient().capabilities.installUpdateEmails === true;
+  const artifactShare = useArtifactShareEmailPreference();
   // Nothing until the first read: with the flag off the read answers 404,
   // and drawing the row first would flash an unreleased feature.
   const digestShown = digest.available && !digest.loading;
-  if (!digestShown && !installUpdatesShown) return null;
+  if (!digestShown && !installUpdatesShown && !artifactShare.shown) {
+    return null;
+  }
   return (
     <SettingsRowsSection
       title="Email"
@@ -115,6 +125,7 @@ function EmailNotificationsSection(): JSX.Element | null {
       <SettingsRowsGroup>
         {digestShown ? <WorkDigestRows digest={digest} /> : null}
         <InstallUpdateEmailsRow />
+        <ArtifactShareEmailsRow preference={artifactShare} />
       </SettingsRowsGroup>
     </SettingsRowsSection>
   );

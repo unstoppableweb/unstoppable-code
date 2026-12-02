@@ -14,7 +14,6 @@ import { isWebCoreClientEnabledForBrowserUser } from '@/lib/feature-flags/web-co
 import { isAgentSecretRequestsEnabledFor } from '@/lib/feature-flags/agent-secret-requests';
 import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { WebSharedArtifactsHostProvider } from '@/components/settings-host/WebSharedArtifactsHostProvider';
-import { isCloudDurableTerminalsEnabledFor } from '@/lib/feature-flags/cloud-durable-terminals';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
 import { isCloudWorktreeCreationReady } from '@/lib/cloud/cloud-worktree-creation-policy';
 import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
@@ -106,9 +105,7 @@ export async function selectRequestNewTaskHandoff(
     heading: selectNewTaskHeading(resolved[HEADING_HANDOFF_PARAM]),
     send: resolved[SEND_HANDOFF_PARAM] === '1',
     // Honored on any request, exactly like the heading above: it can only
-    // choose which pool rows render, so there is nothing to gate. Only the send
-    // marker's composer-first hold is guest-gated (`newTaskHandoff`), because
-    // it changes behavior; its outstanding-send latch is not.
+    // choose which pool rows render, so there is nothing to gate.
     suggestedPrompts:
       coworkSuggestedPromptsFromHandoff(
         resolved[SUGGESTED_PROMPTS_HANDOFF_PARAM],
@@ -204,23 +201,19 @@ export async function renderSignedInChatPage({
   // worktree-archive action when enabled (workspace removal is NOT gated by
   // that flag). `canopy-cloud-agents`, resolved by the route, decides whether the
   // Cloud section and its `/api/cloud` bootstrap exist at all.
-  // Cloud Git (REG-3021) is on only where the answer can matter: a signed-in,
-  // non-guest user on the cloud surface of a deployment with encrypted token
-  // storage. Everyone else gets `false`, which is also the client default.
+  // Cloud Git (REG-3021) is on only where the answer can matter: a user on
+  // the cloud surface of a deployment with encrypted token storage. Everyone
+  // else gets `false`, which is also the client default.
   //
   // `/chat` is CHROMELESS — no `TopNav` — so the account control lives in the
   // chat sidebar instead. Teams and billing are resolved HERE rather than
   // inherited from the layout, because a layout cannot pass props into its
-  // children. Guests are excluded from both for the same reason the layout
-  // excludes them: they have no billing account and no orgs, so both answers
-  // are already known and resolving them would light up chrome they cannot use.
-  const guest = session.user.isAnonymous === true;
+  // children.
+  //
   // `resolveBillingChrome` needs the DB-backed account row (numeric id +
-  // externalId), which the better-auth session user does not carry. Skipped
-  // outright for a guest, who has no billing account to resolve.
-  const accountUser = guest
-    ? null
-    : resolvedAccountUser !== undefined
+  // externalId), which the better-auth session user does not carry.
+  const accountUser =
+    resolvedAccountUser !== undefined
       ? resolvedAccountUser
       : await getFreshSessionUser(requestHeaders);
   // Started before the page's own reads and not awaited here: the surface
@@ -234,7 +227,6 @@ export async function renderSignedInChatPage({
     chatDetail,
     remoteControlRoutes,
     webCoreClientEnabled,
-    durableTerminalsFlag,
     agentSecretRequestsEnabled,
     connectProviders,
     providerKeysEnabled,
@@ -243,14 +235,14 @@ export async function renderSignedInChatPage({
     accountUser === null
       ? Promise.resolve(null)
       : resolveBillingChrome(accountUser),
-    // The account's chat detail from Appearance; a guest gets the default.
+    // The account's chat detail from Appearance; no account gets the default.
     accountUser === null
       ? Promise.resolve(DEFAULT_CHAT_DETAIL)
       : getAccountAppearance(accountUser).then(
           (appearance) => appearance.chatDetail,
         ),
     // Whether this account reaches a paired computer: direct over the device
-    // relay only (CAN-5986). A guest has no paired computer.
+    // relay only (CAN-5986). No account, no paired computer.
     accountUser === null
       ? Promise.resolve({ direct: false })
       : Promise.resolve({ direct: isRemoteControlAvailable() }),
@@ -258,10 +250,6 @@ export async function renderSignedInChatPage({
     accountUser === null
       ? Promise.resolve(false)
       : isWebCoreClientEnabledForBrowserUser(session.user),
-    // Cloud terminals on the web core (CAN-6094): signed-in users only.
-    accountUser === null
-      ? Promise.resolve(false)
-      : isCloudDurableTerminalsEnabledFor(session.user),
     // Agent secret requests (agent-secret-requests U5): signed-in users only.
     accountUser === null
       ? Promise.resolve(false)
@@ -280,22 +268,22 @@ export async function renderSignedInChatPage({
       ? Promise.resolve(false)
       : isSharedArtifactsEnabledFor(accountUser),
   ]);
-  // Only over the connection, and attach items reach it only on the push
-  // stream, as the web core offers `worker.terminal.attach`.
+  // Cloud terminals on the web core (CAN-6094), no longer behind a rollout
+  // flag (CAN-6924): only over the connection, and attach items reach it only
+  // on the push stream, as the web core offers `worker.terminal.attach`.
   const cloudDurableTerminalsEnabled =
-    webCoreClientEnabled && durableTerminalsFlag && isRealtimeStreamEnabled();
-  const cloudGitEnabled = cloudAgentsEnabled && !guest && isCloudGitEnabled();
+    webCoreClientEnabled && isRealtimeStreamEnabled();
+  const cloudGitEnabled = cloudAgentsEnabled && isCloudGitEnabled();
   // The deployment readiness switch for new worktrees (REG-3022) reaches the
   // browser only as this boolean, resolved from the server's environment for
-  // the same signed-in, non-guest cloud user as Cloud Git above. The client
+  // the same cloud user as Cloud Git above. The client
   // combines the two.
   const worktreeCreationAvailable =
-    cloudAgentsEnabled && !guest && isCloudWorktreeCreationReady();
+    cloudAgentsEnabled && isCloudWorktreeCreationReady();
   // The same for NEW Add repository combines (Task 6); saved ones never ask.
   const worktreeCombineAvailable =
-    cloudAgentsEnabled && !guest && isCloudWorktreeCombineEnabled();
+    cloudAgentsEnabled && isCloudWorktreeCombineEnabled();
   const handoff = await selectRequestNewTaskHandoff(searchParams);
-  const handoffSend = handoff.send || handoff.heading.handoff;
   const curatedBlueprints = cloudAgentsEnabled
     ? await loadCuratedBlueprints()
     : [];
@@ -312,7 +300,6 @@ export async function renderSignedInChatPage({
       chatDetail={chatDetail}
       worktreeCreationAvailable={worktreeCreationAvailable}
       worktreeCombineAvailable={worktreeCombineAvailable}
-      guest={guest}
       billing={billing}
       connectProviders={connectProviders}
       providerKeysEnabled={providerKeysEnabled}
@@ -335,7 +322,7 @@ export async function renderSignedInChatPage({
       // disagreement.
       layoutTier={layoutTierForUserAgent(requestHeaders.get('user-agent'))}
       // Server-picked for the same reason `newTaskHeading` below is, and
-      // preserved across the guest send the same way. See
+      // preserved across the sign-in send the same way. See
       // `portal/suggestedPrompts`.
       suggestedPrompts={handoff.suggestedPrompts}
       curatedBlueprints={curatedBlueprints}
@@ -344,18 +331,11 @@ export async function renderSignedInChatPage({
       // reads headers and the session). A valid handoff index preserves the
       // pre-session heading; every other request re-rolls on page load.
       newTaskHeading={handoff.heading.heading}
-      // Only a newly authenticated guest with an explicit send marker (or the
-      // legacy validated heading token during the backend-first rollout) keeps
-      // the composer-first surface mounted across the handoff. A signed-in
-      // user who manually supplies the same query parameter retains the
-      // returning-user hydration guard.
-      newTaskHandoff={guest && handoffSend}
       // Any session can be crossing a send handoff: since CAN-4769 a
       // signed-out send signs in to a real account first. This seeds the
       // outstanding-send latch, which the New Task view clears when no draft
       // is stored, and is what lets it resume a saved send, so only the
-      // explicit `hs=1` marker counts (a guest's legacy heading token still
-      // holds the composer-first surface above).
+      // explicit `hs=1` marker counts.
       newTaskHandoffSend={handoff.send}
       {...(routeChatId === undefined ? {} : { routeChatId })}
       {...(routeSharedChat === undefined ? {} : { routeSharedChat })}

@@ -179,8 +179,13 @@ function useWebSettingsBrand(): SettingsBrand {
 }
 
 function useWebSettingsWorkspaceContext(): SettingsWorkspaceContext {
-  const { enabled, accountId, workspaceContext, selectOrganizationWhenListed } =
-    useWorkspaceContextOrganizations();
+  const {
+    enabled,
+    accountId,
+    workspaceContext,
+    selectOrganizationWhenListed,
+    setWorkspaceContext,
+  } = useWorkspaceContextOrganizations();
   // The provider outlives settings routes, so a selection made here is the
   // rail's selection when the viewer returns to the app.
   return {
@@ -188,6 +193,7 @@ function useWebSettingsWorkspaceContext(): SettingsWorkspaceContext {
     accountKey: accountId === null ? null : String(accountId),
     workspaceContext,
     selectOrganization: selectOrganizationWhenListed,
+    selectPersonal: () => setWorkspaceContext({ kind: 'personal' }),
   };
 }
 

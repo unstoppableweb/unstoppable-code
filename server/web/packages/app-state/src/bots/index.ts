@@ -1,11 +1,14 @@
 export {
   botsPinnedToProject,
+  deriveBotWorkflowCounts,
   deriveBotsArchived,
   deriveBotsHidden,
   deriveBotsList,
   deriveBotsPinnedRows,
   deriveBotsSection,
+  deriveWorkflowTargetBots,
   findActiveCustomBot,
+  type BotWorkflowTargetEntry,
   type BotsListFilter,
   type BotsListModel,
   type BotsPinnedRowsModel,
@@ -38,3 +41,44 @@ export {
   type BotArchiveView,
   type RunBotArchiveOptions,
 } from './use-bot-archive';
+export {
+  UNAVAILABLE_BOT_MONITORS,
+  createBotMonitorsStore,
+  sameBotMonitorTarget,
+  type BotMonitorTarget,
+  type BotMonitorsStore,
+} from './bot-monitors-store';
+export {
+  NEW_BOT_MAX_INSTRUCTIONS_LENGTH,
+  applyNewBotTemplate,
+  isNewBotDraftValid,
+  newBotDraft,
+  newBotInstructions,
+  newBotRequest,
+  newBotTemplateInstructions,
+  validateNewBotDraft,
+  type NewBotDraft,
+  type NewBotValidation,
+} from './new-bot-form';
+export {
+  useNewBotDialog,
+  type NewBotDialogControls,
+  type NewBotDialogOptions,
+  type NewBotDialogPhase,
+  type NewBotDialogView,
+} from './use-new-bot-dialog';
+export {
+  botEditRequest,
+  botIdentityDraft,
+  isBotIdentityValid,
+  validateBotIdentity,
+  type BotIdentityDraft,
+  type BotIdentityValidation,
+} from './bot-settings-form';
+export {
+  useBotSettingsDialog,
+  type BotDeleteFailure,
+  type BotDeletePhase,
+  type BotSettingsDialogControls,
+  type BotSettingsDialogOptions,
+} from './use-bot-settings-dialog';

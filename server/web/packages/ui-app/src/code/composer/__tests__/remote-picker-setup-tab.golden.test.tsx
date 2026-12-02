@@ -80,3 +80,94 @@ it('shows a setup-only provider’s tab without harness choices', async () => {
     ),
   ).not.toBeNull();
 });
+
+/**
+ * One model with a hosted route (its OpenCode harness choice) and a native
+ * OpenCode entry under the same id (CAN-8352).
+ */
+const MERGED_OPENCODE: ModelCatalog = [
+  {
+    id: 'gpt-current',
+    label: 'GPT Current',
+    kind: 'model',
+    provider: 'codex',
+    source: 'codex',
+    harness: 'codex',
+    available: true,
+    harnessChoices: [
+      { harness: 'codex', provider: 'codex' },
+      { harness: 'opencode', provider: 'opencode' },
+    ],
+  },
+  {
+    id: 'opencode/gpt-native-current',
+    label: 'GPT Native Current',
+    kind: 'model',
+    provider: 'opencode',
+    source: 'opencode',
+    harness: 'opencode',
+    available: true,
+  },
+  {
+    id: 'gpt-shared',
+    label: 'GPT Shared',
+    kind: 'model',
+    provider: 'codex',
+    source: 'codex',
+    harness: 'codex',
+    available: true,
+    harnessChoices: [
+      { harness: 'codex', provider: 'codex' },
+      { harness: 'opencode', provider: 'opencode' },
+    ],
+  },
+  {
+    id: 'opencode/gpt-shared',
+    label: 'GPT Shared',
+    kind: 'model',
+    provider: 'opencode',
+    source: 'opencode',
+    harness: 'opencode',
+    available: true,
+    canonicalModelId: 'gpt-shared',
+  },
+];
+
+async function pickFromLockedOpenCode(currentModel: string): Promise<unknown> {
+  const onSelect = jest.fn();
+  for (const openSignal of [0, 1])
+    await act(async () => {
+      root.render(
+        <RemoteControlModelPicker
+          catalog={MERGED_OPENCODE}
+          currentModel={currentModel}
+          capturedHarness="opencode"
+          providerAvailability={{ opencode: true }}
+          openSignal={openSignal}
+          onSelect={onSelect}
+        />,
+      );
+      await Promise.resolve();
+    });
+  act(() =>
+    document
+      .querySelector<HTMLElement>('[data-model-id="gpt-shared"]')
+      ?.click(),
+  );
+  return onSelect.mock.calls[0];
+}
+
+it('keeps a locked OpenCode chat on its billing source for a model with hosted and native entries', async () => {
+  // A hosted OpenCode chat picks the hosted route...
+  expect(await pickFromLockedOpenCode('gpt-current')).toEqual([
+    'gpt-shared',
+    'opencode',
+  ]);
+  // ...and a native one the native entry.
+  act(() => root.unmount());
+  root = createRoot(container);
+  expect(await pickFromLockedOpenCode('opencode/gpt-native-current')).toEqual([
+    'opencode/gpt-shared',
+    'opencode',
+  ]);
+});

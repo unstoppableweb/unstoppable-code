@@ -28,6 +28,8 @@ import {
 import { WebShareResourceDialog as ShareResourceDialog } from '@/components/team/web-share-resource-dialog';
 import type { ComputerProjectSource } from '@/components/team/browser-upgrade-port';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import { keyedParams, webCoreRequest } from './web-core-requests';
 import { listShareTargets, loadOrganizationAccess } from '@/lib/share-targets';
 import { shareToastInput } from '@/components/remote-control/notifications/remote-control-toast-context';
 import { useRemoteControlToastStore } from '@/components/remote-control/notifications/remote-control-toast-context';
@@ -44,7 +46,7 @@ import { useRemoteControlToastStore } from '@/components/remote-control/notifica
  * actually applies.
  */
 
-interface WorkspaceTemplateShareState {
+export interface WorkspaceTemplateShareState {
   readonly externalId: string;
   readonly sharePath: string;
   readonly pinnedContentHash: string | null;
@@ -69,6 +71,8 @@ export interface WorkspaceTemplateShareTabProps {
   readonly draftIsPersisted: boolean;
   /** The share dialog's team flow brings this computer's Personal projects. */
   readonly computerProjects?: ComputerProjectSource | null;
+  /** The share reads and writes go over it where it serves them (CAN-6924). */
+  readonly webCore?: WebCoreConnection | null;
 }
 
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
@@ -146,9 +150,120 @@ async function serverReason(response: Response): Promise<string | undefined> {
 
 const SHARE_CHECK_ERROR = 'Couldn’t check this share link.';
 
-/** The error a failed publish throws. Settings never show the route's own text. */
-function publishError(fallback: string): Error {
-  return new Error(fallback);
+/**
+ * The connection when it serves `method`, else null for the route.
+ * shortcut: the transport choice sits here, as in the other cloud callers
+ * moved to the web core under CAN-6924, rather than in the web
+ * `CanopyClient` adapter; it goes when CAN-6924 retires the route fallback.
+ */
+function servingWebCore(
+  webCore: WebCoreConnection | null,
+  method: string,
+): WebCoreConnection | null {
+  return webCore?.serves?.(method) === true ? webCore : null;
+}
+
+/** A failed share read; `details` is the server's own text, for Copy details. */
+export class TemplateShareCheckError extends Error {
+  constructor(readonly details?: string) {
+    super(SHARE_CHECK_ERROR);
+  }
+}
+
+function shareEndpoint(workspaceExternalId: string): string {
+  return `/cloud/workspaces/${encodeURIComponent(
+    workspaceExternalId,
+  )}/template-share`;
+}
+
+const GET_SHARE = 'core.workspace.templateShare.get';
+const PUBLISH_SHARE = 'core.workspace.templateShare.publish';
+const UNPUBLISH_SHARE = 'core.workspace.templateShare.unpublish';
+
+/** The project's share, or null (CAN-6924: over the connection that serves it). */
+export async function readTemplateShare(
+  webCore: WebCoreConnection | null,
+  workspaceExternalId: string,
+): Promise<WorkspaceTemplateShareState | null> {
+  const core = servingWebCore(webCore, GET_SHARE);
+  if (core !== null) {
+    // The refusal's own text for Copy details, as the route's body has it;
+    // `webCoreRequest` reads an uncoded refusal with REST's generic copy.
+    const reply = await core.invoker.request(GET_SHARE, {
+      workspaceId: workspaceExternalId,
+    });
+    if (!reply.ok) throw new TemplateShareCheckError(reply.error.message);
+    return parseShare(reply.value);
+  }
+  const response = await fetchBackendUrl(shareEndpoint(workspaceExternalId), {
+    cache: 'no-store',
+  });
+  if (!response.ok)
+    throw new TemplateShareCheckError(await serverReason(response));
+  return parseShare(await response.json());
+}
+
+export interface TemplateSharePublishBody {
+  readonly draft: WorkspaceTemplateShareTabProps['draft'];
+  readonly audience: WorkspaceTemplateShareAudience;
+  readonly teamId?: string;
+  readonly organizationId?: string;
+}
+
+/** Publishes or republishes; throws our sentence, never the server's text. */
+export async function publishTemplateShare(
+  webCore: WebCoreConnection | null,
+  workspaceExternalId: string,
+  body: TemplateSharePublishBody,
+): Promise<WorkspaceTemplateShareState> {
+  const failed = `Couldn’t share this ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER}.`;
+  const core = servingWebCore(webCore, PUBLISH_SHARE);
+  let answer: unknown;
+  if (core !== null) {
+    answer = await webCoreRequest(
+      core,
+      PUBLISH_SHARE,
+      keyedParams({ workspaceId: workspaceExternalId, ...body }),
+    ).catch(() => {
+      throw new Error(failed);
+    });
+  } else {
+    const response = await fetchBackendUrl(shareEndpoint(workspaceExternalId), {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(failed);
+    answer = await response.json();
+  }
+  const published = parseShare(answer);
+  if (published === null) throw new Error(failed);
+  return published;
+}
+
+/** Stops sharing; throws our sentence, never the server's text. */
+export async function unpublishTemplateShare(
+  webCore: WebCoreConnection | null,
+  workspaceExternalId: string,
+): Promise<void> {
+  const failed = `Couldn’t stop sharing this ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER}.`;
+  const core = servingWebCore(webCore, UNPUBLISH_SHARE);
+  if (core !== null) {
+    await webCoreRequest(
+      core,
+      UNPUBLISH_SHARE,
+      keyedParams({ workspaceId: workspaceExternalId }),
+    ).catch(() => {
+      throw new Error(failed);
+    });
+    return;
+  }
+  const response = await fetchBackendUrl(shareEndpoint(workspaceExternalId), {
+    method: 'DELETE',
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error(failed);
 }
 
 function wireAudience(
@@ -181,10 +296,8 @@ export function WorkspaceTemplateShareTab({
   draft,
   draftIsPersisted,
   computerProjects,
+  webCore = null,
 }: WorkspaceTemplateShareTabProps): JSX.Element {
-  const endpoint = `/cloud/workspaces/${encodeURIComponent(
-    workspaceExternalId,
-  )}/template-share`;
   const [share, setShare] = useState<WorkspaceTemplateShareState | null>(null);
   // Starts true so the first paint is the checking state; the effect below
   // only ever clears it, keeping the load out of the render path.
@@ -213,22 +326,18 @@ export function WorkspaceTemplateShareTab({
 
   useEffect(() => {
     let cancelled = false;
-    void fetchBackendUrl(endpoint, { cache: 'no-store' })
-      .then(async (response) => {
-        if (cancelled) return;
-        if (!response.ok) {
-          const details = await serverReason(response);
-          setError(
-            details === undefined
-              ? { message: SHARE_CHECK_ERROR }
-              : { message: SHARE_CHECK_ERROR, details },
-          );
-          return;
-        }
-        setShare(parseShare(await response.json()));
+    void readTemplateShare(webCore, workspaceExternalId)
+      .then((value) => {
+        if (!cancelled) setShare(value);
       })
-      .catch(() => {
-        if (!cancelled) setError({ message: SHARE_CHECK_ERROR });
+      .catch((failure: unknown) => {
+        if (cancelled) return;
+        setError(
+          failure instanceof TemplateShareCheckError &&
+            failure.details !== undefined
+            ? { message: SHARE_CHECK_ERROR, details: failure.details }
+            : { message: SHARE_CHECK_ERROR },
+        );
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -236,56 +345,35 @@ export function WorkspaceTemplateShareTab({
     return (): void => {
       cancelled = true;
     };
-  }, [endpoint]);
+  }, [webCore, workspaceExternalId]);
 
   const publish = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
-      const response = await fetchBackendUrl(endpoint, {
-        method: 'POST',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const published = await publishTemplateShare(
+        webCore,
+        workspaceExternalId,
+        {
           draft,
           audience: wireAudience(input.scope),
           ...(input.teamId ? { teamId: input.teamId } : {}),
           ...(input.organizationId
             ? { organizationId: input.organizationId }
             : {}),
-        }),
-      });
-      if (!response.ok) {
-        throw publishError(
-          `Couldn’t share this ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER}.`,
-        );
-      }
-      const published = parseShare(await response.json());
-      if (published === null) {
-        throw new Error(
-          `Couldn’t share this ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER}.`,
-        );
-      }
+        },
+      );
       setError(null);
       setShare(published);
       setPublishedDraft({ workspaceExternalId, signature: draftSignature });
       return { shareUrl: shareUrlFor(published.sharePath) };
     },
-    [draft, draftSignature, endpoint, workspaceExternalId],
+    [draft, draftSignature, webCore, workspaceExternalId],
   );
 
   const revoke = useCallback(async (): Promise<void> => {
-    const response = await fetchBackendUrl(endpoint, {
-      method: 'DELETE',
-      cache: 'no-store',
-    });
-    if (!response.ok) {
-      // Our sentence only: settings never show the route's own text.
-      throw new Error(
-        `Couldn’t stop sharing this ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER}.`,
-      );
-    }
+    await unpublishTemplateShare(webCore, workspaceExternalId);
     setError(null);
     setShare(null);
-  }, [endpoint]);
+  }, [webCore, workspaceExternalId]);
 
   const listTeams = useCallback(
     (query: string): Promise<readonly ShareTargetSummary[]> =>

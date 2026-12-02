@@ -2,11 +2,9 @@ import { redirect } from 'next/navigation';
 import type { JSX, ReactNode } from 'react';
 import { AccountSettingsFrame } from '@canopy/ui-app/settings/account/AccountSettingsFrame';
 import { getRequestSession } from '@/lib/account/request-session';
-import { isRemoteControlEntitledForBrowserUser } from '@/lib/remote-control-entitlement';
 import { loadSettingsNavModel } from '@/lib/settings-nav/load-settings-nav-model';
 import { loadSettingsNavScopes } from '@/lib/settings-nav/load-settings-nav-scopes';
 import { SettingsRail } from '@/components/settings-nav/SettingsRail';
-import { WebCustomizeSettingsPortProvider } from '@/components/settings-host/WebCustomizeSettingsPortProvider';
 import { WebGitHubCloudHostProvider } from '@/components/settings-host/WebGitHubCloudHostProvider';
 import { WebSlackLinkHostProvider } from '@/components/settings-host/WebSlackLinkHostProvider';
 
@@ -37,32 +35,24 @@ export default async function AccountLayout({
   // guards). `digest-list` is the existing archive surface — no new flag key is
   // added. Integrations resolves the server-side Cloud Git helper, never the
   // client flag snapshot, so it matches what the Cloud routes enforce.
-  // The synced desktop inventory backs Plugins and MCP servers without a
-  // live session; resolved with the read route's own gate (CAN-6037).
-  const [common, scopes, syncedInventoryAvailable] = await Promise.all([
+  const [common, scopes] = await Promise.all([
     loadSettingsNavModel(session.user),
     loadSettingsNavScopes(),
-    isRemoteControlEntitledForBrowserUser(session.user),
   ]);
   const settingsNavModel = { ...common, ...scopes };
 
   // In-place GitHub linking and repository listing, and Sign in with Slack,
-  // for Integrations, and the paired desktop's installed items for Plugins
-  // and MCP servers.
+  // for Integrations.
   return (
     <WebGitHubCloudHostProvider>
       <WebSlackLinkHostProvider>
-        <WebCustomizeSettingsPortProvider
-          syncedInventoryAvailable={syncedInventoryAvailable}
+        <AccountSettingsFrame
+          before={
+            <SettingsRail model={settingsNavModel} scopePath="/account" />
+          }
         >
-          <AccountSettingsFrame
-            before={
-              <SettingsRail model={settingsNavModel} scopePath="/account" />
-            }
-          >
-            {children}
-          </AccountSettingsFrame>
-        </WebCustomizeSettingsPortProvider>
+          {children}
+        </AccountSettingsFrame>
       </WebSlackLinkHostProvider>
     </WebGitHubCloudHostProvider>
   );

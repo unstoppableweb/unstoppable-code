@@ -186,9 +186,9 @@ export function TeamPage({
     if (railChanged) router.refresh();
   };
 
-  // A personal organization shows only its owner's Feed and Statistics: no
-  // switcher, branding, member counts, or team-management tabs. Its invite
-  // action promotes Personal through the shared Create a team flow.
+  // A personal organization shows only its owner's Feed, Statistics and AI
+  // gateway: no switcher, branding, member counts, or team-management tabs.
+  // Its invite action promotes Personal into an organization.
   // The server refuses the other routes independently of this shell.
   const personal = detail.isPersonal === true;
   const canEdit = canEditOrg(detail.viewerRole);
@@ -202,10 +202,10 @@ export function TeamPage({
     lapsed: false,
     billingEnabled,
     canViewUsageStats: detail.canViewUsageStats,
-    githubConnected: detail.githubConnection.connected,
     externalAgentsPolicy:
       renderExternalAgentsPolicy !== undefined &&
       canManageOrganizationExternalAgents(detail, externalAgentsEnabled),
+    personal,
   });
   const settingsSubtab =
     activeTab === 'settings'
@@ -441,12 +441,13 @@ export function TeamPage({
         />
       )}
 
+      {/* The title alone, as on every Settings page (docs/design/pages.md):
+          the rail names the page and its rows explain themselves. */}
       <PageHeader
         inset="none"
         headingLevel={personal ? 'h2' : 'h1'}
         reserveActions
         title={pageNavItem.label}
-        description={pageNavItem.description}
         actions={headerActions}
       />
 

@@ -40,6 +40,15 @@ export const BOT_WRITE_TYPES = [
  * changes no Bot.
  */
 export const BOT_PROPOSE_TYPES = ['bots.propose'] as const;
+/**
+ * Monitors (BOTS-21): the calling Bot's own monitors of project tasks, whose
+ * updates reach its Primary chat. Bot agents only.
+ */
+export const BOT_MONITOR_TYPES = [
+  'bots.monitor.list',
+  'bots.monitor.start',
+  'bots.monitor.stop',
+] as const;
 export const BOT_ACTION_TYPES = [
   'bots.list',
   'bots.get',
@@ -52,6 +61,10 @@ export const BOT_ACTION_TYPES = [
   'bots.create_task',
   'bots.create_task_chat',
   'bots.propose',
+  // BOT_MONITOR_TYPES, spelled out: the census reads literals only.
+  'bots.monitor.list',
+  'bots.monitor.start',
+  'bots.monitor.stop',
 ] as const;
 
 export type BotActionType = (typeof BOT_ACTION_TYPES)[number];
@@ -186,6 +199,28 @@ export const botsProposeActionSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+export const botsMonitorListActionSchema = z.strictObject({
+  type: z.literal('bots.monitor.list'),
+});
+/** A project task, by the canonical IDs projects.list_tasks returns. */
+const monitorTarget = {
+  projectId: botIdSchema,
+  taskId: botIdSchema,
+};
+export const botsMonitorStartActionSchema = z.strictObject({
+  type: z.literal('bots.monitor.start'),
+  ...monitorTarget,
+});
+export const botsMonitorStopActionSchema = z.strictObject({
+  type: z.literal('bots.monitor.stop'),
+  ...monitorTarget,
+});
+export const botMonitorActionSchema = z.discriminatedUnion('type', [
+  botsMonitorListActionSchema,
+  botsMonitorStartActionSchema,
+  botsMonitorStopActionSchema,
+]);
+
 /** The discovery and read actions: the bot service's own vocabulary. */
 export const botReadActionSchema = z.discriminatedUnion('type', [
   botsListActionSchema,
@@ -205,6 +240,7 @@ export const botActionSchema = z.discriminatedUnion('type', [
   ...botReadActionSchema.options,
   ...botWriteActionSchema.options,
   botsProposeActionSchema,
+  ...botMonitorActionSchema.options,
 ]);
 
 export type BotsListAction = z.output<typeof botsListActionSchema>;
@@ -225,6 +261,7 @@ export type BotsReadHistoryAction = z.output<
 export type BotProposalDraft = z.output<typeof botProposalDraftSchema>;
 export type BotProposalPatch = z.output<typeof botProposalPatchSchema>;
 export type BotsProposeAction = z.output<typeof botsProposeActionSchema>;
+export type BotMonitorAction = z.output<typeof botMonitorActionSchema>;
 export type BotReadAction = z.output<typeof botReadActionSchema>;
 export type BotWriteAction = z.output<typeof botWriteActionSchema>;
 export type BotAction = z.output<typeof botActionSchema>;

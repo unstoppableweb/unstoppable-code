@@ -53,7 +53,6 @@ import {
   type TerminalSocket,
 } from '@/lib/web-core/terminal-socket';
 import {
-  available,
   call,
   notFound,
   SANDBOX_TERMINALS,
@@ -579,24 +578,23 @@ export const WEB_CORE_TERMINAL_ATTACH_OPERATIONS: Readonly<
     ({ session, params }) => open(SANDBOX_TERMINALS, session, params),
     (context) => frames(SANDBOX_TERMINALS, context),
     // Items reach the client only over the connection's push stream.
-    (session) => isRealtimeStreamEnabled() && available(session),
+    () => isRealtimeStreamEnabled(),
   ),
+  // No `available` below: these open nothing beyond what the connection
+  // route already gates behind canopy-cloud-agents (CAN-6924).
   'worker.terminal.write': defineWebCoreOperation(
     'worker.terminal.write',
     WRITE,
     ({ session, params }) => write(SANDBOX_TERMINALS, session, params),
-    available,
   ),
   'worker.terminal.resize': defineWebCoreOperation(
     'worker.terminal.resize',
     RESIZE,
     ({ session, params }) => resize(SANDBOX_TERMINALS, session, params),
-    available,
   ),
   'worker.terminal.restore': defineWebCoreOperation(
     'worker.terminal.restore',
     RESTORE,
     ({ session, params }) => restore(SANDBOX_TERMINALS, session, params),
-    available,
   ),
 };

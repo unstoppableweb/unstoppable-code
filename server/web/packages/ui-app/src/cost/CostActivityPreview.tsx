@@ -7,6 +7,7 @@ import type { CostScopeStore } from '@canopy/app-state/cost';
 import type { CostScopeRef } from '@canopy/protocol/cost-view';
 import {
   HeaderActionButton,
+  MenuItem,
   OverlayScrollArea,
 } from '@canopy/ui-shared/components';
 import {
@@ -38,6 +39,12 @@ export interface CostActivityPreviewProps {
   readonly maxRows?: number;
   readonly store?: CostScopeStore;
   readonly now?: number;
+  /**
+   * `card`: inside the Activity card, whose row already shows the total. It
+   * drops the split bar and legend, names a group only when chats and runs
+   * both show, and opens the Cost panel from a row like the card's own.
+   */
+  readonly layout?: 'rail' | 'card';
 }
 
 const COST_ACTIVITY_CARD_ROW_HEIGHT_PX = 34;
@@ -47,6 +54,7 @@ function CostActivityPreviewContent({
   navigator,
   scope,
   maxRows,
+  layout = 'rail',
 }: Omit<CostActivityPreviewProps, 'client' | 'store'> & {
   readonly store: CostScopeStore;
 }): JSX.Element {
@@ -82,21 +90,25 @@ function CostActivityPreviewContent({
           const capHeight = capRows * COST_ACTIVITY_CARD_ROW_HEIGHT_PX;
           const isEmpty =
             chats.length === 0 && runs.length === 0 && !unattachedVisible;
+          const card = layout === 'card';
+          const showGroupNames = !card || (chats.length > 0 && runs.length > 0);
           return (
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-col gap-2 px-2">
-                <CostSplitBar
-                  segments={costTotalsSegments(view.totals, 'source')}
-                  label="Cost in this entry"
-                  size="summary"
-                  testId="cost-activity-bar"
-                />
-                <CostLegend
-                  segments={costTotalsSegments(view.totals, 'source')}
-                  layout="inline"
-                  testId="cost-activity-legend"
-                />
-              </div>
+            <div className={card ? 'flex flex-col' : 'flex flex-col gap-2'}>
+              {card ? null : (
+                <div className="flex flex-col gap-2 px-2">
+                  <CostSplitBar
+                    segments={costTotalsSegments(view.totals, 'source')}
+                    label="Cost in this entry"
+                    size="summary"
+                    testId="cost-activity-bar"
+                  />
+                  <CostLegend
+                    segments={costTotalsSegments(view.totals, 'source')}
+                    layout="inline"
+                    testId="cost-activity-legend"
+                  />
+                </div>
+              )}
               {isEmpty ? (
                 <p
                   data-testid="cost-empty"
@@ -113,14 +125,16 @@ function CostActivityPreviewContent({
                 >
                   <OverlayScrollArea className="min-h-0 flex-1">
                     <div className="flex flex-col">
-                      <div className="flex min-h-7 items-center gap-2 px-2 pt-1">
-                        <span className="text-xs fg-secondary">
-                          Chats{' '}
-                          <span className="tabular-nums fg-tertiary">
-                            {chats.length}
+                      {showGroupNames ? (
+                        <div className="flex min-h-7 items-center gap-2 px-2 pt-1">
+                          <span className="text-xs fg-secondary">
+                            Chats{' '}
+                            <span className="tabular-nums fg-tertiary">
+                              {chats.length}
+                            </span>
                           </span>
-                        </span>
-                      </div>
+                        </div>
+                      ) : null}
                       {chats.map((chat) => (
                         <CostRow
                           key={chat.chatId}
@@ -148,7 +162,7 @@ function CostActivityPreviewContent({
                           testId={`cost-chat-row-${chat.chatId}`}
                         />
                       ))}
-                      {runs.length > 0 ? (
+                      {runs.length > 0 && showGroupNames ? (
                         <div className="flex min-h-7 items-center gap-2 px-2 pt-1">
                           <span className="text-xs fg-secondary">
                             Workflow runs{' '}
@@ -201,7 +215,17 @@ function CostActivityPreviewContent({
                   </OverlayScrollArea>
                 </div>
               )}
-              {navigator.openCostPanel !== undefined ? (
+              {navigator.openCostPanel !== undefined && card ? (
+                <MenuItem
+                  asButton
+                  tone="tertiary"
+                  data-testid="cost-open-panel"
+                  onClick={() => navigator.openCostPanel?.(scope)}
+                >
+                  Open Cost panel
+                </MenuItem>
+              ) : null}
+              {navigator.openCostPanel !== undefined && !card ? (
                 <div className="px-1">
                   <HeaderActionButton
                     tone="neutral"

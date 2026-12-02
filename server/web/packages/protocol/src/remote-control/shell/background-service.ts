@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CANOPY_ERROR_KINDS } from '../../canopy-core/errors';
 import type { W5RecoveryStatus } from './w5-recovery';
 
 /**
@@ -55,6 +56,119 @@ export const BACKGROUND_SERVICE_BACKUP_WARNINGS = [
 export type BackgroundServiceBackupWarning =
   (typeof BACKGROUND_SERVICE_BACKUP_WARNINGS)[number];
 
+/*
+ * The closed launch facts main logs for a degraded handoff (CAN-8317),
+ * mirrored from core-client's `canopyLaunchDetails` allowlists and the W5
+ * handoff stages, which this package can't import. Additive, never renamed:
+ * main fails to compile when one of its values is missing here.
+ */
+export const BACKGROUND_SERVICE_HANDOFF_STAGES = [
+  'admission',
+  'probe',
+  'files_context',
+  'root_scope',
+  'attach_or_start',
+  'note_served',
+  'backup',
+  'stop_in_process',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_REFUSALS = [
+  'writer_held',
+  'peer_held',
+  'version_skew',
+  'exited_before_ready',
+  'endpoint_repair_required',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_ERRNOS = [
+  'ENOENT',
+  'ENOTDIR',
+  'EACCES',
+  'EPERM',
+  'ENOEXEC',
+  'ELOOP',
+  'ENAMETOOLONG',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'EAGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'EIO',
+  'ENOSPC',
+  'EROFS',
+  'EBUSY',
+  'EEXIST',
+  'ETIMEDOUT',
+  'EINVAL',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_SIGNALS = [
+  'SIGABRT',
+  'SIGALRM',
+  'SIGBUS',
+  'SIGFPE',
+  'SIGHUP',
+  'SIGILL',
+  'SIGINT',
+  'SIGKILL',
+  'SIGPIPE',
+  'SIGQUIT',
+  'SIGSEGV',
+  'SIGSYS',
+  'SIGTERM',
+  'SIGTRAP',
+  'SIGXCPU',
+  'SIGXFSZ',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_NATIVE_STAGES = [
+  'load_failed',
+  'native_unknown',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_OPERATIONS = [
+  'read_descriptor',
+  'inspect_process',
+  'read_token',
+  'prepare_runtime',
+  'verify_private_file',
+] as const;
+export const BACKGROUND_SERVICE_LAUNCH_PRIVACY_CAUSES = [
+  'foreign_trustee',
+  'foreign_owner',
+  'null_dacl',
+  'broad_mode',
+  'extended_acl',
+  'reparse_point',
+  'symlink',
+  'wrong_kind',
+  'hard_link',
+  'path_changed',
+  'unverifiable',
+] as const;
+
+const BACKGROUND_SERVICE_LAUNCH_SHAPE = {
+  /** The handoff step that failed. */
+  stage: z.enum(BACKGROUND_SERVICE_HANDOFF_STAGES).optional(),
+  /** The launch error's typed kind, such as `deadline_exceeded`. */
+  errorKind: z.enum(CANOPY_ERROR_KINDS).optional(),
+  refusal: z.enum(BACKGROUND_SERVICE_LAUNCH_REFUSALS).optional(),
+  errno: z.enum(BACKGROUND_SERVICE_LAUNCH_ERRNOS).optional(),
+  exitCode: z.number().int().min(0).max(255).optional(),
+  signal: z.enum(BACKGROUND_SERVICE_LAUNCH_SIGNALS).optional(),
+  nativeStage: z.enum(BACKGROUND_SERVICE_LAUNCH_NATIVE_STAGES).optional(),
+  /** The discovery step that failed. */
+  operation: z.enum(BACKGROUND_SERVICE_LAUNCH_OPERATIONS).optional(),
+  /** Why a path the host needs is not private. */
+  privacy: z.enum(BACKGROUND_SERVICE_LAUNCH_PRIVACY_CAUSES).optional(),
+  /** The typed kind a port failure carried before discovery replaced it. */
+  portKind: z.enum(CANOPY_ERROR_KINDS).optional(),
+};
+const BackgroundServiceLaunchFactsSchema = z.strictObject(
+  BACKGROUND_SERVICE_LAUNCH_SHAPE,
+);
+export type BackgroundServiceLaunchFacts = z.infer<
+  typeof BackgroundServiceLaunchFactsSchema
+>;
+
 const BACKGROUND_SERVICE_STATUS_SHAPE = {
   /**
    * `unavailable`: a start, attach or reconnect failed; shown.
@@ -70,6 +184,14 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
   recovery: z.literal('restart_app').optional(),
   /** With `recovery`: the degraded handoff's failure code, for diagnostics. */
   handoff: z.enum(BACKGROUND_SERVICE_HANDOFF_FAILURES).optional(),
+  /**
+   * With `recovery`: the reachability reason shown before the restart hold
+   * replaced it with its own (CAN-8317). `reason` alone reads `start_failed`
+   * for a timeout or a host failure too.
+   */
+  firstReason: z.enum(BACKGROUND_SERVICE_UNREACHABLE_REASONS).optional(),
+  /** With `handoff`: the degraded handoff's closed launch facts, for diagnostics. */
+  launch: BackgroundServiceLaunchFactsSchema.optional(),
   /** Advisory only: does not change reachability, authority or save admission. */
   backupWarning: z.enum(BACKGROUND_SERVICE_BACKUP_WARNINGS).optional(),
   /**
@@ -94,15 +216,48 @@ export type BackgroundServiceStatus = z.infer<
  * a malformed known field still drops the whole status. Reason, handoff and
  * backup warning codes are additive: an unknown string drops only its field.
  * An outage keeps its generic copy; an unknown advisory is not shown. Only a
- * literal `true` keeps `settingsHeld`.
+ * literal `true` keeps `settingsHeld`. `firstReason` and `launch` are
+ * diagnostics only, so they never hide the outage: any value other than a
+ * known `firstReason` drops only that field, a non-object `launch` drops only
+ * `launch`, each unknown or malformed fact drops only itself, and no known
+ * fact leaves no `launch`.
  */
 const RemoteBackgroundServiceStatusSchema = z.object({
   ...BACKGROUND_SERVICE_STATUS_SHAPE,
   reason: z.string().optional(),
   handoff: z.string().optional(),
+  firstReason: z.unknown().optional(),
+  launch: z.unknown().optional(),
   backupWarning: z.string().optional(),
   settingsHeld: z.unknown().optional(),
 });
+const RemoteLaunchFactsSchema = z.object({
+  stage: BACKGROUND_SERVICE_LAUNCH_SHAPE.stage.catch(undefined),
+  errorKind: BACKGROUND_SERVICE_LAUNCH_SHAPE.errorKind.catch(undefined),
+  refusal: BACKGROUND_SERVICE_LAUNCH_SHAPE.refusal.catch(undefined),
+  errno: BACKGROUND_SERVICE_LAUNCH_SHAPE.errno.catch(undefined),
+  exitCode: BACKGROUND_SERVICE_LAUNCH_SHAPE.exitCode.catch(undefined),
+  signal: BACKGROUND_SERVICE_LAUNCH_SHAPE.signal.catch(undefined),
+  nativeStage: BACKGROUND_SERVICE_LAUNCH_SHAPE.nativeStage.catch(undefined),
+  operation: BACKGROUND_SERVICE_LAUNCH_SHAPE.operation.catch(undefined),
+  privacy: BACKGROUND_SERVICE_LAUNCH_SHAPE.privacy.catch(undefined),
+  portKind: BACKGROUND_SERVICE_LAUNCH_SHAPE.portKind.catch(undefined),
+});
+
+function readRemoteLaunchFacts(
+  value: unknown,
+): BackgroundServiceLaunchFacts | undefined {
+  const parsed = RemoteLaunchFactsSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const known = Object.entries(parsed.data).filter(
+    ([, fact]) => fact !== undefined,
+  );
+  if (known.length === 0) return undefined;
+  const facts = BackgroundServiceLaunchFactsSchema.safeParse(
+    Object.fromEntries(known),
+  );
+  return facts.success ? facts.data : undefined;
+}
 const UnreachableReasonSchema = BACKGROUND_SERVICE_STATUS_SHAPE.reason;
 const HandoffFailureSchema = BACKGROUND_SERVICE_STATUS_SHAPE.handoff;
 const BackupWarningSchema = BACKGROUND_SERVICE_STATUS_SHAPE.backupWarning;
@@ -151,10 +306,19 @@ export function readRemoteBackgroundService(
 ): BackgroundServiceStatus | undefined {
   const parsed = RemoteBackgroundServiceStatusSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const { reason, handoff, backupWarning, settingsHeld, ...status } =
-    parsed.data;
+  const {
+    reason,
+    handoff,
+    firstReason,
+    launch,
+    backupWarning,
+    settingsHeld,
+    ...status
+  } = parsed.data;
+  const knownLaunch = readRemoteLaunchFacts(launch);
   const knownReason = UnreachableReasonSchema.safeParse(reason);
   const knownHandoff = HandoffFailureSchema.safeParse(handoff);
+  const knownFirstReason = UnreachableReasonSchema.safeParse(firstReason);
   const knownBackupWarning = BackupWarningSchema.safeParse(backupWarning);
   return projectRemoteBackgroundService({
     ...status,
@@ -162,6 +326,11 @@ export function readRemoteBackgroundService(
       knownReason.data !== undefined && { reason: knownReason.data }),
     ...(knownHandoff.success &&
       knownHandoff.data !== undefined && { handoff: knownHandoff.data }),
+    ...(knownFirstReason.success &&
+      knownFirstReason.data !== undefined && {
+        firstReason: knownFirstReason.data,
+      }),
+    ...(knownLaunch !== undefined && { launch: knownLaunch }),
     ...(knownBackupWarning.success &&
       knownBackupWarning.data !== undefined && {
         backupWarning: knownBackupWarning.data,

@@ -34,6 +34,7 @@ import { useCanopyClientStore } from '../CanopyClientProvider';
 import {
   computeIncrementalTurnGroups,
   createEmptyTurnGroupCache,
+  readStructuredChatFailureHeadline,
   type TurnGroupCache,
 } from './turn-groups';
 import {
@@ -709,7 +710,10 @@ function deriveStatus(
     case 'failed':
       return {
         status: 'error',
-        error: message.text.trim() || 'Agent run failed',
+        error:
+          message.text.trim() ||
+          readStructuredChatFailureHeadline(message) ||
+          'Agent run failed',
         turnActive: prev.turnActive,
       };
     case 'complete':

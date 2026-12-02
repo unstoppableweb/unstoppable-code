@@ -10,6 +10,7 @@ import type {
 import { createHttpMarketplaceSourceAddSession } from './marketplace-source-add-session';
 import { createMarketplaceSourceOperations } from '@canopy/app-core/client';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 
 const LIST_PATH = '/cloud/plugin-marketplaces';
 
@@ -225,12 +226,17 @@ export function toCloudMarketplaceSource(
     : [];
   const location = toSourceLocation(value.source);
   const lastSyncAt = stringField(value, 'lastSyncAt');
+  const official = verifiedOfficialMarketplaceProvider({
+    id,
+    sourceUrl: location.url,
+  });
   return {
     id,
     name: stringField(value, 'displayName') ?? location.label,
     kind: location.kind,
     sourceLabel: location.label,
     ...(location.url ? { sourceUrl: location.url } : {}),
+    ...(official ? { officialProvider: official } : {}),
     status: toStatus(value),
     ...(lastSyncAt ? { lastUpdatedAt: lastSyncAt } : {}),
     pluginCount: plugins.length,

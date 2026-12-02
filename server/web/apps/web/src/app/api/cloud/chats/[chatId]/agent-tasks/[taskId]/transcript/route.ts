@@ -24,7 +24,7 @@ interface RouteContext {
 export const GET = cloudRoute(
   'chats/[chatId]/agent-tasks/[taskId]/transcript',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId, taskId } = await context.params;
     if (!isAgentTaskId(taskId)) return jsonError(404, 'task not found');

@@ -14,6 +14,7 @@ import { parseSharedCollection } from '@/lib/collections/collection-parser';
 import { cloudWorkspaceMarketplaceVisibilityWhere } from '@/lib/plugin-marketplaces/marketplace-service';
 import { parseStoredMarketplaceSourceSpec } from '@/lib/plugin-marketplaces/snapshot-loader';
 import { prisma } from '@/lib/prisma';
+import type { Prisma } from '../../../generated/client';
 import {
   buildCloudWorkspaceCustomSkillVisibilityWhere,
   buildCloudWorkspaceSkillCollectionVisibilityWhere,
@@ -328,11 +329,12 @@ export function workspaceTemplateBuildDependencies(
   brandExternalId: string,
   ownerOrganizationId: number | null,
   workspaceOwnerUserId: number | null = null,
+  db: Prisma.TransactionClient = prisma,
 ): WorkspaceTemplateBuildDependencies {
   return {
     async loadCustomSkills(externalIds) {
       if (externalIds.length === 0) return [];
-      const skills = await prisma.customSkill.findMany({
+      const skills = await db.customSkill.findMany({
         where: {
           AND: [
             { externalId: { in: externalIds } },
@@ -366,7 +368,7 @@ export function workspaceTemplateBuildDependencies(
     },
     async loadMarketplaces(externalIds) {
       if (externalIds.length === 0) return [];
-      return prisma.pluginMarketplace.findMany({
+      return db.pluginMarketplace.findMany({
         where: {
           AND: [
             { externalId: { in: externalIds } },
@@ -383,7 +385,7 @@ export function workspaceTemplateBuildDependencies(
     },
     async loadCollections(externalIds) {
       if (externalIds.length === 0) return [];
-      return prisma.skillCollection.findMany({
+      return db.skillCollection.findMany({
         where: {
           AND: [
             { externalId: { in: externalIds } },
@@ -406,6 +408,7 @@ export async function buildWorkspaceTemplateDocumentForUser(
   settings: CloudWorkspaceSettings,
   ownerOrganizationId: number | null,
   workspaceOwnerUserId: number | null = null,
+  db: Prisma.TransactionClient = prisma,
 ): Promise<BuiltWorkspaceTemplateDocument> {
   return buildWorkspaceTemplateDocument(
     settings,
@@ -414,6 +417,7 @@ export async function buildWorkspaceTemplateDocumentForUser(
       brandExternalId,
       ownerOrganizationId,
       workspaceOwnerUserId,
+      db,
     ),
   );
 }

@@ -43,6 +43,7 @@ import {
 import { WorkflowStepPicker } from './WorkflowStepPicker';
 import type { WorkflowDesignerEntry } from './WorkflowTriggerPanel';
 import type { WorkflowDesignerCardLines } from './step-card-lines';
+import type { DesignerFocusRequest } from './designer-outline';
 
 // The designer's own structural model. The host passes a pipeline projection
 // that matches it; the designer never reads a pipeline document itself.
@@ -211,6 +212,7 @@ export interface WorkflowDesignerStepFilter {
 export interface WorkflowDesignerProps {
   readonly stack: { readonly nodes: readonly WorkflowDesignerNode[] };
   readonly selection: WorkflowDesignerSelection;
+  readonly focusRequest?: DesignerFocusRequest | null;
   /**
    * Select a card to open its panel. Absent when the workflow is read-only:
    * its cards are then shown disabled, with nothing to open.
@@ -266,7 +268,7 @@ export interface WorkflowDesignerEditing {
 }
 
 // What sets a group's jobs apart from the stack around it.
-const UNSUPPORTED_REASON: Readonly<
+export const UNSUPPORTED_REASON: Readonly<
   Record<WorkflowDesignerUnsupportedReason, string>
 > = {
   matrix: 'Runs once for each matrix combination.',
@@ -321,7 +323,7 @@ function containsKey(
 }
 
 /** Numbers every card in reading order, columns left to right. */
-function numberCards(
+export function numberCards(
   nodes: readonly WorkflowDesignerNode[],
   numbers: Map<string, number> = new Map(),
 ): Map<string, number> {
@@ -348,7 +350,7 @@ function numberCards(
  * Each group job's settings button by its selection key, as `job-N`: never
  * the key itself, whose authored job ID session replay would record.
  */
-function numberGroupJobs(
+export function numberGroupJobs(
   nodes: readonly WorkflowDesignerNode[],
   marks: Map<string, string> = new Map(),
 ): Map<string, string> {
@@ -440,12 +442,53 @@ function Connector(): JSX.Element {
   );
 }
 
-interface CardCondition {
+export interface CardCondition {
   readonly source: 'job' | 'step';
   readonly text: string;
 }
 
-function ConditionLine({
+/** A job whose needs lead back to it; shared by Tree and List. */
+export const JOB_CYCLE_WARNING = 'Its needs lead back to it, so it never runs.';
+/** A matrix job in a read-only group; shared by Tree and List. */
+export const JOB_MATRIX_NOTE = 'Runs once for each matrix combination';
+/** A job whose steps the Designer can't read; shared by Tree and List. */
+export const JOB_UNREADABLE_NOTE =
+  'Its steps can’t be read here. Fix them in YAML.';
+
+/**
+ * A step card's "Only if" conditions and "Only from" note, shared by Tree and
+ * List: its job's condition, then its own unless an entry filter stands in
+ * for it, keeping any rule beside that filter.
+ */
+export function stepCardNotes(
+  node: WorkflowDesignerStepCard,
+  stepEntries: ReadonlyMap<string, WorkflowDesignerEntry> | undefined,
+  stepFilters: ReadonlyMap<string, WorkflowDesignerStepFilter> | undefined,
+): {
+  readonly conditions: readonly CardCondition[];
+  readonly entryNote?: string;
+} {
+  const conditions: CardCondition[] = [];
+  if (node.jobCondition !== undefined)
+    conditions.push({ source: 'job', text: node.jobCondition });
+  const entry = stepEntries?.get(node.key);
+  const filter = stepFilters?.get(node.key);
+  const entryNote =
+    entry !== undefined
+      ? formatEntryNote([entry])
+      : filter !== undefined
+        ? formatEntryNote(filter.entries)
+        : undefined;
+  if (node.condition !== undefined) {
+    if (entry === undefined && filter === undefined)
+      conditions.push({ source: 'step', text: node.condition });
+    else if (filter?.rest !== undefined)
+      conditions.push({ source: 'step', text: filter.rest });
+  }
+  return entryNote === undefined ? { conditions } : { conditions, entryNote };
+}
+
+export function ConditionLine({
   text,
   wrap = false,
 }: {
@@ -720,19 +763,13 @@ function GroupJobColumn({
           <ConditionLine text={job.condition} wrap />
         ) : null}
         {job.cycle ? (
-          <span className="text-xs fg-attention">
-            Its needs lead back to it, so it never runs.
-          </span>
+          <span className="text-xs fg-attention">{JOB_CYCLE_WARNING}</span>
         ) : null}
         {job.matrix ? (
-          <span className="text-xs fg-tertiary">
-            Runs once for each matrix combination
-          </span>
+          <span className="text-xs fg-tertiary">{JOB_MATRIX_NOTE}</span>
         ) : null}
         {!job.editable ? (
-          <span className="text-xs fg-tertiary">
-            Its steps can’t be read here. Fix them in YAML.
-          </span>
+          <span className="text-xs fg-tertiary">{JOB_UNREADABLE_NOTE}</span>
         ) : null}
       </span>
       <StackNodes nodes={job.nodes} context={columnContext} />
@@ -849,12 +886,17 @@ interface RenderContext {
   readonly cardLines: ReadonlyMap<string, WorkflowDesignerCardLines>;
 }
 
+/** A split's warning when its router has nothing to decide on yet. */
+export const PATHS_MISSING_INPUT =
+  'Choose what the split decides on in its step.';
+
 const ENTRY_NOUN: Readonly<Record<WorkflowDesignerEntry, string>> = {
   run: 'a run',
   'approved-plan': 'an approved plan',
   'new-task': 'a new task',
 };
 
+/** "Only from …" for a step limited to some entries. */
 function formatEntryNote(
   entries: readonly WorkflowDesignerEntry[],
 ): string | undefined {
@@ -1139,23 +1181,11 @@ function StackNode({
     case 'step': {
       const display = workflowStepDisplay(node);
       const Icon = display.icon;
-      const conditions: CardCondition[] = [];
-      if (node.jobCondition !== undefined)
-        conditions.push({ source: 'job', text: node.jobCondition });
-      const entry = context.stepEntries.get(node.key);
-      const filter = context.stepFilters.get(node.key);
-      const entryNote =
-        entry !== undefined
-          ? formatEntryNote([entry])
-          : filter !== undefined
-            ? formatEntryNote(filter.entries)
-            : undefined;
-      if (node.condition !== undefined) {
-        if (entry === undefined && filter === undefined)
-          conditions.push({ source: 'step', text: node.condition });
-        else if (filter?.rest !== undefined)
-          conditions.push({ source: 'step', text: filter.rest });
-      }
+      const { conditions, entryNote } = stepCardNotes(
+        node,
+        context.stepEntries,
+        context.stepFilters,
+      );
       const number = context.numbers.get(node.key) ?? 0;
       const lines = context.cardLines.get(node.key);
       // A step with a Setup layout names its fields; one without keeps its
@@ -1327,7 +1357,7 @@ function PathsGroup({
           data-testid="workflow-designer-paths-missing-input"
         >
           <WarningIcon size="sm" aria-hidden="true" />
-          Choose what the split decides on in its step.
+          {PATHS_MISSING_INPUT}
         </span>
       ) : null}
       <div className="flex max-w-full items-start gap-4 overflow-x-auto">
@@ -1387,6 +1417,26 @@ function PathsGroup({
   );
 }
 
+/** Why the host refused the last edit; shared by Tree and List. */
+export function WorkflowDesignerNotice({
+  notice,
+}: {
+  readonly notice: NonNullable<WorkflowDesignerProps['notice']>;
+}): JSX.Element {
+  return (
+    <Notice
+      intent="attention"
+      role="status"
+      onDismiss={notice.onDismiss}
+      dismissTestId="workflow-designer-notice-dismiss"
+      data-testid="workflow-designer-notice"
+    >
+      {/* It can quote a step's authored name. */}
+      <span className={REPLAY_BLOCK_CLASS}>{notice.message}</span>
+    </Notice>
+  );
+}
+
 /**
  * The workflow designer's vertical stack (CAN-4224): numbered step cards,
  * "Run at the same time" groups, and read-only groups for shapes it can't
@@ -1397,6 +1447,7 @@ function PathsGroup({
 export function WorkflowDesigner({
   stack,
   selection,
+  focusRequest,
   onSelectStep,
   onSelectJob,
   onClearSelection,
@@ -1450,6 +1501,54 @@ export function WorkflowDesigner({
     (card ?? containerRef.current)?.focus();
   }, [selectedKey, numbers, jobMarks]);
 
+  const previousRequest = useRef<DesignerFocusRequest | null | undefined>(
+    undefined,
+  );
+  useEffect(() => {
+    if (previousRequest.current === focusRequest) return;
+    previousRequest.current = focusRequest;
+    if (!focusRequest) return;
+    // Marks, not authored keys, identify cards in the DOM. Disabled cards
+    // cannot receive a return-focus request, just as in arrow navigation.
+    const cards = Array.from(
+      containerRef.current?.querySelectorAll<HTMLElement>(CARD_SELECTOR) ?? [],
+    ).filter(
+      (card) =>
+        !card.matches(':disabled') && !card.closest('[hidden], [inert]'),
+    );
+    function cardFor(key: string): HTMLElement | undefined {
+      const number = numbers.get(key);
+      const mark =
+        jobMarks.get(key) ??
+        (number === undefined ? undefined : String(number));
+      return mark === undefined
+        ? undefined
+        : cards.find((card) => card.dataset['workflowCard'] === mark);
+    }
+    let target = cardFor(focusRequest.key);
+    if (!target && focusRequest.jobId !== undefined) {
+      const jobId = focusRequest.jobId;
+      // Only a group header precedes the step fallback. An empty job card
+      // is a valid origin, but is not a substitute for a removed step.
+      const jobKey = `job:${jobId}`;
+      target = jobMarks.has(jobKey) ? cardFor(jobKey) : undefined;
+      if (!target) {
+        const prefix = `step:${jobId}:`;
+        const keys = Array.from(numbers.keys())
+          .filter((key) => key.startsWith(prefix))
+          .sort(
+            (a, b) =>
+              Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)),
+          );
+        for (const key of keys) {
+          target = cardFor(key);
+          if (target) break;
+        }
+      }
+    }
+    (target ?? containerRef.current)?.focus();
+  }, [focusRequest, numbers, jobMarks]);
+
   // The same for the trigger's panel, which the host opens and closes.
   const triggerSelected = trigger?.selected ?? false;
   const triggerWasSelected = useRef(triggerSelected);
@@ -1499,16 +1598,7 @@ export function WorkflowDesigner({
 
   const noticeBlock = notice ? (
     <div className="w-80 max-w-full pb-4">
-      <Notice
-        intent="attention"
-        role="status"
-        onDismiss={notice.onDismiss}
-        dismissTestId="workflow-designer-notice-dismiss"
-        data-testid="workflow-designer-notice"
-      >
-        {/* It can quote a step's authored name. */}
-        <span className={REPLAY_BLOCK_CLASS}>{notice.message}</span>
-      </Notice>
+      <WorkflowDesignerNotice notice={notice} />
     </div>
   ) : null;
 
@@ -1570,10 +1660,12 @@ export function WorkflowDesigner({
   );
 }
 
-function AddFirstStepButton({
+export function AddFirstStepButton({
   onChoose,
+  dataTestId = 'workflow-designer-add-first',
 }: {
   readonly onChoose: (choice: WorkflowStepChoice) => void;
+  readonly dataTestId?: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLSpanElement>(null);
@@ -1586,7 +1678,7 @@ function AddFirstStepButton({
         size="compact"
         aria-haspopup="menu"
         aria-expanded={open}
-        data-testid="workflow-designer-add-first"
+        data-testid={dataTestId}
         onClick={() => setOpen((current) => !current)}
       >
         Add the first step
@@ -1601,3 +1693,5 @@ function AddFirstStepButton({
     </span>
   );
 }
+
+export { EmptyState };

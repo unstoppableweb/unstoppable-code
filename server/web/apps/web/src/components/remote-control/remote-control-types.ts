@@ -83,7 +83,7 @@ import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 import { isThinkingLevel, type ThinkingLevel } from '@canopy/protocol/thinking';
 import { isCodexSpeed, type CodexSpeed } from '@canopy/protocol/automations';
-import { readModelCatalogPayload } from '@/lib/model-catalog/read-model-catalog';
+import { readModelCatalogPayload } from '@canopy/protocol/models';
 import { parseMcpHttpAuthPreferences } from '@/lib/capabilities/cloud-chat-capabilities';
 import type {
   RemoteControlChatUsageLimit,
@@ -795,6 +795,15 @@ export interface RemoteControlChatMessageView {
    */
   agentSent?: AgentSentInfo;
   /**
+   * A custom Bot's reply that was exactly `[SILENCE]` (BOTS-05), read from
+   * `chat.history`. Absent on every other message (CAN-8412).
+   */
+  silent?: true;
+  /** What started a silent turn: a person's own message, or background input. */
+  silentInput?: 'person' | 'background';
+  /** The project a custom Bot's chip named for this user message (BOTS-09). */
+  contextProjectId?: string;
+  /**
    * Trusted provenance for a prompt the desktop sent to resume an interrupted
    * turn. Older relays carry it only in the cached `prompt_source` part.
    */
@@ -1099,6 +1108,8 @@ export type RemoteControlAppAdvisorChatSummary = Omit<
    * Omission means "no armed watchers".
    */
   armedWatcherCount?: number;
+  /** A custom Bot's Primary chat (the wire summary's `role`, CAN-8412). */
+  role?: 'primary';
 };
 
 /**

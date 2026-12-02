@@ -66,7 +66,9 @@ import {
   WEB_INLINE_CHECKOUT_CAPABILITIES,
 } from '@/lib/canopy-client/web-capabilities';
 import {
+  loadArtifactShareEmailPreference,
   loadInstallUpdateEmailPreference,
+  saveArtifactShareEmailPreference,
   saveInstallUpdateEmailPreference,
 } from '@/lib/canopy-client/account-notification-preferences';
 import { emptyRemoteControlShellState } from '@/components/remote-control/remote-control-types';
@@ -294,6 +296,22 @@ function surfaceChatKey(chat: {
   readonly chatId: string;
 }): string {
   return [chat.projectId, chat.worktreeId, chat.chatId].join('\u0000');
+}
+
+/**
+ * Whether a directly controlled computer's Mod surface push may reach this
+ * client's views. Defense in depth: never a Mod's composer request or its
+ * withdrawal, which only the computer's own windows answer (the computer
+ * withholds both from every controller), and never a push whose kind cannot
+ * be read.
+ */
+function relaysRemoteSurfacePush(event: ClaudeModSurfaceEvent): boolean {
+  const kind: unknown = Reflect.get(event.push, 'kind');
+  return (
+    typeof kind === 'string' &&
+    kind !== 'composer-request' &&
+    kind !== 'composer-withdraw'
+  );
 }
 
 /** Optional teardown hook the concrete children (cloud / http) expose. */
@@ -1391,6 +1409,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     // Account-level: neither leg owns it, so it goes straight to the session
     // route instead of being routed (CAN-2334).
     'account.installUpdateEmails.get': () => loadInstallUpdateEmailPreference(),
+    'account.artifactShareEmails.get': () => loadArtifactShareEmailPreference(),
   };
 
   private readonly commandHandlers: CommandHandlers = {
@@ -1980,6 +1999,8 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       this.routeCommand('turnFeedback.clear', '', args, 'remote'),
     'account.installUpdateEmails.set': (args) =>
       saveInstallUpdateEmailPreference({ enabled: args.enabled }),
+    'account.artifactShareEmails.set': (args) =>
+      saveArtifactShareEmailPreference({ enabled: args.enabled }),
   };
 
   // -------------------------------------------------------------------------
@@ -2085,6 +2106,8 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     this.remoteSurfaceUnsubscribe =
       entry.client?.subscribe('claudeMods.surface', (event) => {
         if (entry.signal.aborted) return;
+        // Dropped at this receive boundary, before any view's handler.
+        if (!relaysRemoteSurfacePush(event)) return;
         this.surfaceChats.set(surfaceChatKey(event), {
           projectId: event.projectId,
           worktreeId: event.worktreeId,

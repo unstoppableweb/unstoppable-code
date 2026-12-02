@@ -627,6 +627,8 @@ export function createReferenceHost(
     receipts,
     limits: capabilities.limits ? limits : null,
     port: {
+      getChoice: () =>
+        Promise.resolve({ storedChoice: null, effectiveEnabled: false }),
       setEnabled: (request): Promise<AgentExperimentWriteResult> => {
         if (request.experimentId !== 'early-access')
           return Promise.reject(

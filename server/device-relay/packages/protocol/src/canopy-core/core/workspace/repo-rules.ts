@@ -27,6 +27,7 @@ export const CORE_WORKSPACE_REPO_RULES_ERROR_CODES = [
   'core.workspace.repoRules.checkoutChanged',
   'core.workspace.repoRules.policyTooLarge',
   'core.workspace.repoRules.saveFailed',
+  'core.workspace.repoRules.outcomeUnknown',
 ] as const;
 
 export type CoreWorkspaceRepoRulesErrorCode =

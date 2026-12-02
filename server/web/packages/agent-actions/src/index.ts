@@ -464,6 +464,7 @@ export {
   EXPERIMENT_ACTION_TYPES,
 } from './families/experiments';
 export type {
+  AgentExperimentChoiceResult,
   AgentExperimentsPort,
   AgentExperimentWriteResult,
 } from './port/experiments-port';

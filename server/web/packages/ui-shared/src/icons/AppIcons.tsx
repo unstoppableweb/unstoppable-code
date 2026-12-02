@@ -234,6 +234,8 @@ import {
   IconSidebarHiddenLeftWide,
   IconSidebarHiddenRightWide,
   IconSparkle,
+  IconSpeaker,
+  IconVoiceMode,
   IconSplit,
   IconSquareArrowTopRight,
   IconSquareBehindSquare1,
@@ -734,6 +736,9 @@ export const ProvidersIcon = /* @__PURE__ */ createAppIcon(IconApps);
 export const SnoozeIcon = /* @__PURE__ */ createAppIcon(IconClockSnooze);
 export const TimeslotIcon = /* @__PURE__ */ createAppIcon(IconClockTimeslot);
 export const SplitPrIcon = /* @__PURE__ */ createAppIcon(IconArrowSplitUp);
+export const SpeakerIcon = /* @__PURE__ */ createAppIcon(IconSpeaker);
+/** Voice mode and the voice agent's replies (CAN-8468) — Lucide `audio-lines`. */
+export const VoiceModeIcon = /* @__PURE__ */ createAppIcon(IconVoiceMode);
 export const SplitIcon = /* @__PURE__ */ createAppIcon(IconSplit);
 /** Cross-repo / fork PR badge — Lucide `git-fork`. */
 export const GitForkIcon = /* @__PURE__ */ createAppIcon(IconGitFork);

@@ -1,7 +1,12 @@
 import { ControlButton } from '../primitives/Button';
+import { MenuItem, MenuItemIcon } from '../primitives/MenuItem';
 import {
+  createContext,
   forwardRef,
+  useContext,
+  useEffect,
   useId,
+  useRef,
   type ButtonHTMLAttributes,
   type JSX,
   type ReactNode,
@@ -29,6 +34,58 @@ export interface ActivityActionCardButtonProps extends Omit<
 }
 
 /**
+ * Set by the Activity card around a section body. The card keeps an empty
+ * section's body hidden and runs its action when the person picks it from
+ * the card's More menu (`runOnMount`), so the action draws as a plain row.
+ * The card clears the request itself once the commit's effects have run.
+ */
+export interface ActivityCardAction {
+  readonly runOnMount: boolean;
+}
+
+export const ActivityCardActionContext =
+  createContext<ActivityCardAction | null>(null);
+
+function ActivityCardActionRow({
+  icon,
+  label,
+  cardAction,
+  props,
+}: {
+  readonly icon: ReactNode;
+  readonly label: string;
+  readonly cardAction: ActivityCardAction;
+  readonly props: ButtonHTMLAttributes<HTMLButtonElement>;
+}): JSX.Element {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const ran = useRef(false);
+  const { runOnMount } = cardAction;
+  useEffect(() => {
+    // A kept-mounted body sees the request arrive later, and again on a
+    // second pick, so it rearms when the request clears.
+    if (!runOnMount) {
+      ran.current = false;
+      return;
+    }
+    if (ran.current) return;
+    ran.current = true;
+    // A real click, so the host's handler gets the event it expects.
+    ref.current?.click();
+  }, [runOnMount]);
+  return (
+    <MenuItem
+      ref={ref}
+      {...props}
+      asButton
+      data-activity-action-card-button="true"
+    >
+      <MenuItemIcon tone="tertiary">{icon}</MenuItemIcon>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+    </MenuItem>
+  );
+}
+
+/**
  * The empty activity section rendered as one full-card action (the desktop
  * "Add MCP server" and "Generate summary" cards): the whole card is the
  * button, with the section icon and the action label on one line. Hosts
@@ -42,6 +99,17 @@ export const ActivityActionCardButton = forwardRef<
   ref,
 ): JSX.Element {
   const descriptionId = useId();
+  const cardAction = useContext(ActivityCardActionContext);
+  if (cardAction) {
+    return (
+      <ActivityCardActionRow
+        icon={icon}
+        label={label}
+        cardAction={cardAction}
+        props={props}
+      />
+    );
+  }
   const hasDescription =
     description !== undefined && description !== null && description !== '';
   return (

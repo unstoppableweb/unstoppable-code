@@ -66,7 +66,7 @@ export function UnavailableProjectRow({
         <div>
           <div
             id={nameId}
-            className={`${REPLAY_MASK_CLASS} truncate text-s fg-primary`}
+            className={`${REPLAY_MASK_CLASS} truncate-fade text-s fg-primary`}
             title={project.name}
           >
             {project.name}

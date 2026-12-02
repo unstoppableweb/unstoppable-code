@@ -161,6 +161,12 @@ interface CapsuleButtonBaseProps
    * (a model row's favorite star), where the grown area would take their taps.
    */
   touchArea?: ButtonTouchArea;
+  /**
+   * `false` keeps a ghost toggle unfilled while pressed or checked, for a
+   * toggle whose icon shows its state (a model row's star). Defaults to
+   * `true`: a pressed or checked ghost takes a stronger overlay.
+   */
+  stateFill?: boolean;
   /** Placement of an action inside a rail's fixed-size slot. */
   railPlacement?: {
     coarsePointerTarget: boolean;
@@ -176,8 +182,12 @@ type CapsuleButtonProps = CapsuleButtonBaseProps &
     | {
         /** Render a circular icon-only button. */
         iconOnly: true;
-        /** Nest a sidebar control's corners inside its 32px row. */
-        iconShape?: 'default' | 'nested';
+        /**
+         * Nest the control's corners inside the row it sits 2px inside:
+         * `nested` for a sidebar row (10px), `nested-menu` for a menu or
+         * picker row (8px), so the two curves stay parallel.
+         */
+        iconShape?: 'default' | 'nested' | 'nested-menu';
         /** Accessible name required for icon-only controls. */
         'aria-label': string;
         /** An icon-only control names its shortcut in its tooltip instead. */
@@ -187,7 +197,7 @@ type CapsuleButtonProps = CapsuleButtonBaseProps &
     | {
         iconOnly?: false;
         /** Sidebar text actions share the nested corners of adjacent icons. */
-        iconShape?: 'default' | 'nested';
+        iconShape?: 'default' | 'nested' | 'nested-menu';
         /**
          * The keys that perform this action (`formatShortcut(id)`: `⌘P`,
          * `Ctrl P`), drawn inside the button after its label as one filled
@@ -233,6 +243,7 @@ interface LinkButtonProps
    * tall on a touch screen, for a link with room above and below it.
    */
   touchArea?: ButtonTouchArea;
+  stateFill?: undefined;
   railPlacement?: undefined;
 }
 
@@ -335,6 +346,16 @@ const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
   'ghost-destructive': `bg-transparent fg-destructive hover:bg-destructive-subtle hover:fg-destructive ${DISABLED_NO_FILL_CLASS_NAME}`,
   destructive: `bg-destructive fg-emphasis hover:bg-destructive-hover ${DISABLED_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:bg-destructive`,
 };
+
+/**
+ * A ghost toggle whose icon is its state (a model row's star): pressed or
+ * checked inks the icon but adds no fill, so only hover fills it (Daniil,
+ * 2026-11-30). `stateFill={false}` picks it.
+ */
+const GHOST_WITHOUT_STATE_FILL_CLASS_NAME = `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`;
+
+/** A menu or picker row's 8px corner minus the control's 2px inset. */
+const NESTED_MENU_RADIUS_CLASS_NAME = 'rounded-[calc(var(--radius-md)-2px)]';
 
 // The `link` variant: an action that reads as a text link inside a sentence
 // (Retry, Open settings). It takes the size of the copy around it, so no
@@ -528,6 +549,7 @@ export function buttonClassName({
   readOnlyAppearance = false,
   contentWidth = false,
   touchArea,
+  stateFill = true,
   className = '',
 }: {
   variant?: ButtonVariant | ButtonLinkVariant | CostRowButtonVariant;
@@ -535,13 +557,14 @@ export function buttonClassName({
   multiline?: boolean;
   iconOnly?: boolean;
   leadingIcon?: boolean;
-  iconShape?: 'default' | 'nested';
+  iconShape?: 'default' | 'nested' | 'nested-menu';
   groupHover?: boolean;
   pressedHover?: boolean;
   quietWhenDisabled?: boolean;
   readOnlyAppearance?: boolean;
   contentWidth?: boolean;
   touchArea?: ButtonTouchArea;
+  stateFill?: boolean;
   className?: string;
 } = {}): string {
   if (variant === 'cost-row-stack' || variant === 'cost-row-inline') {
@@ -560,7 +583,9 @@ export function buttonClassName({
   const radiusClassName =
     iconShape === 'nested'
       ? nestedIconButtonRadiusClassName(size)
-      : SIZE_RADIUS_CLASS_NAMES[size];
+      : iconShape === 'nested-menu'
+        ? NESTED_MENU_RADIUS_CLASS_NAME
+        : SIZE_RADIUS_CLASS_NAMES[size];
   const contentSizeClassName = iconOnly
     ? contentWidth
       ? 'px-0'
@@ -583,7 +608,11 @@ export function buttonClassName({
   const heightClassName = multiline
     ? 'min-h-11 py-2 text-s'
     : `max-h-9 ${SIZE_CLASS_NAMES[size]}`;
-  return `${position}${BASE_CLASS_NAME} ${SIZE_WEIGHT_CLASS_NAMES[size]} ${states} ${VARIANT_CLASS_NAMES[variant]} ${heightClassName} ${radiusClassName} ${contentSizeClassName} ${className}`;
+  const variantClassName =
+    !stateFill && variant === 'ghost'
+      ? GHOST_WITHOUT_STATE_FILL_CLASS_NAME
+      : VARIANT_CLASS_NAMES[variant];
+  return `${position}${BASE_CLASS_NAME} ${SIZE_WEIGHT_CLASS_NAMES[size]} ${states} ${variantClassName} ${heightClassName} ${radiusClassName} ${contentSizeClassName} ${className}`;
 }
 
 const CONTROL_RECIPES = {
@@ -733,6 +762,7 @@ export function renderActionButton(
     contentWidth = false,
     busyAppearance = 'default',
     touchArea,
+    stateFill,
     railPlacement,
     type = 'button',
     className = '',
@@ -807,6 +837,7 @@ export function renderActionButton(
         readOnlyAppearance,
         contentWidth,
         touchArea,
+        ...(stateFill === undefined ? {} : { stateFill }),
         className: fillRow
           ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' || shownVariant === 'cost-row-stack' || shownVariant === 'cost-row-inline' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
           : placementClassName,

@@ -173,6 +173,18 @@ const sharedContainerInviteSchema = z.strictObject({
   existingAccount: z.boolean(),
 });
 
+/**
+ * Someone shared an artifact with the recipient's team or organization. Four
+ * fields only: the worker owns the settings path, as it owns `/login`.
+ */
+const sharedArtifactSharedSchema = z.strictObject({
+  sharerName: z.string().trim().min(1).max(256),
+  artifactTitle: z.string().trim().min(1).max(256),
+  audienceName: z.string().trim().min(1).max(256),
+  /** `/share/artifacts/<external id>`, lowercase hex as the web produces it. */
+  sharePath: z.string().regex(/^\/share\/artifacts\/[0-9a-f-]{36}$/),
+});
+
 const externalAgentNoticeSchema = z.strictObject({
   clientName: z.string().trim().min(1).max(120),
   serverTitle: z.string().trim().min(1).max(120),
@@ -633,6 +645,34 @@ const sharedContainerInviteDefinition: GenericTemplateDefinition<
   },
 };
 
+/** An artifact was shared with a team or organization the recipient is in. */
+const sharedArtifactSharedDefinition: GenericTemplateDefinition<
+  z.infer<typeof sharedArtifactSharedSchema>
+> = {
+  schema: sharedArtifactSharedSchema,
+  buildView(data, context) {
+    const sharer = ellipsize(collapseHeaderText(data.sharerName), 80);
+    const title = ellipsize(collapseHeaderText(data.artifactTitle), 120);
+    const audience = ellipsize(collapseHeaderText(data.audienceName), 80);
+    return {
+      subject: `${sharer} shared ${title} with ${audience}`,
+      preview: `Everyone in ${audience} can open ${title} now.`,
+      heading: `${sharer} shared an artifact with ${audience}`,
+      paragraphs: [`Everyone in ${audience} can open ${title} now.`],
+      detailRows: [],
+      ctaLabel: 'Open artifact',
+      ctaHref: safeAppPathUrl(context.publicBaseUrl, data.sharePath),
+      footer: `You're getting this because you're in ${audience}.`,
+      footerLinks: [
+        {
+          label: 'Turn off these emails',
+          href: safeAppPathUrl(context.publicBaseUrl, '/account/notifications'),
+        },
+      ],
+    };
+  },
+};
+
 const externalAgentConnectedDefinition: GenericTemplateDefinition<
   z.infer<typeof externalAgentNoticeSchema>
 > = {
@@ -806,7 +846,7 @@ const sharedConnectionAdminNoticeDefinition: GenericTemplateDefinition<
         heading: ellipsize(`${connectionName} needs a new sign-in`, 120),
         paragraphs: [
           `${connectionName}, the organization’s shared connection, needs a new sign-in. Until an owner or admin reconnects it, chats and scheduled runs in its projects can’t use it.`,
-          `Reconnect it from the organization’s Connectors page on ${brandDisplayName}.`,
+          `Reconnect it from the organization’s Integrations page on ${brandDisplayName}.`,
         ],
         detailRows: [
           { label: 'Organization', value: organizationName },
@@ -1122,6 +1162,10 @@ export const GENERIC_TEMPLATE_DEFINITIONS: ReadonlyMap<
   [
     'shared-container-invite',
     defineGenericTemplate(sharedContainerInviteDefinition),
+  ],
+  [
+    'shared-artifact-shared',
+    defineGenericTemplate(sharedArtifactSharedDefinition),
   ],
   [
     'external-agent-connected',

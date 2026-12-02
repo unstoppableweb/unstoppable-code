@@ -4,6 +4,7 @@
  */
 import {
   sanitizeSubagentViewStateSnapshot,
+  type SubagentsViewMode,
   type SubagentViewStatePersistence,
   type SubagentViewStateSnapshot,
 } from '@canopy/ui-app/subagents';
@@ -21,6 +22,16 @@ export function remoteControlSubagentViewStateStorageKey(
   scopeKey: string,
 ): string {
   return `${STORAGE_KEY_PREFIX}${scopeKey}`;
+}
+
+/**
+ * The explicit Tree or List choice, beside the v1 snapshot. Older builds
+ * never read or write this key, so a rollback can't drop the choice.
+ */
+export function remoteControlSubagentViewChoiceStorageKey(
+  scopeKey: string,
+): string {
+  return `${remoteControlSubagentViewStateStorageKey(scopeKey)}:view-choice`;
 }
 
 function browserStorage(): RemoteControlSubagentViewStateStorage | null {
@@ -66,6 +77,32 @@ export function createRemoteControlSubagentViewStatePersistence(
         activeStorage.setItem(
           remoteControlSubagentViewStateStorageKey(scopeKey),
           JSON.stringify(snapshot),
+        );
+      } catch {
+        // Browser storage is best-effort; blocked or full storage is harmless.
+      }
+    },
+    loadViewChoice: async (scopeKey: string): Promise<unknown> => {
+      const activeStorage = resolveStorage();
+      if (!activeStorage) return null;
+      try {
+        const raw = activeStorage.getItem(
+          remoteControlSubagentViewChoiceStorageKey(scopeKey),
+        );
+        if (raw === null) return null;
+        const parsed: unknown = JSON.parse(raw);
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+    saveViewChoice: (scopeKey: string, view: SubagentsViewMode): void => {
+      const activeStorage = resolveStorage();
+      if (!activeStorage) return;
+      try {
+        activeStorage.setItem(
+          remoteControlSubagentViewChoiceStorageKey(scopeKey),
+          JSON.stringify({ version: 1, view }),
         );
       } catch {
         // Browser storage is best-effort; blocked or full storage is harmless.

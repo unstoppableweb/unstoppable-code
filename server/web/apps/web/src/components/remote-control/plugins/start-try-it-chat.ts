@@ -98,7 +98,7 @@ export interface TryItChatRequest {
 export interface TryItChatLauncher {
   readonly account: TryItAccountStatus;
   /**
-   * Signed out with no session at all: `start` does nothing, and the host
+   * Signed out, or a guest session: `start` does nothing, and the host
    * offers sign-up and sign-in with {@link tryItResumeSignInHref} instead.
    */
   readonly needsSignIn: boolean;
@@ -126,9 +126,10 @@ export function useStartTryItChat(): TryItChatLauncher {
   useLayoutEffect(() => {
     currentGateRef.current = gate;
   }, [gate]);
-  // An existing anonymous session (a guest with an account id) keeps the
-  // stage-draft flow and buys through the 402 notice.
-  const signedOut = gate.isGuest && gate.accountId === undefined;
+  // A guest signs in first, an existing anonymous session too: guests have no
+  // cloud surface (CAN-6924), and a draft staged under a guest's key would
+  // not survive the sign-in /chat sends them to.
+  const signedOut = gate.isGuest;
   const handoff = useGuestComposerHandoff({
     availableModels: NO_MODEL_CATALOG,
     signedIn: !signedOut,

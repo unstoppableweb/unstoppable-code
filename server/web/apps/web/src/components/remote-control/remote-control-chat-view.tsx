@@ -157,6 +157,7 @@ import {
   type UnsavedMessageEdit,
   ErrorBanner,
   Surface,
+  ChatEmptyState,
 } from '@canopy/ui-shared/components';
 import {
   CreditsNotice,
@@ -4930,14 +4931,14 @@ export function ChatTranscript({
                   <CenteredLoadingSpinner />
                 </DelayedLoadingPlaceholder>
               </div>
-            ) : (
+            ) : hydrating ? (
               <Surface variant="group">
                 <div className="px-4 py-3 text-s fg-secondary">
-                  {hydrating
-                    ? `Syncing chat from ${brandDisplayName}...`
-                    : 'Send a message to start working'}
+                  {`Syncing chat from ${brandDisplayName}...`}
                 </div>
               </Surface>
+            ) : (
+              <ChatEmptyState />
             )}
           </div>
         ) : (

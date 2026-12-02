@@ -159,7 +159,7 @@ async function mount(input: {
     client: fakeClient(),
     capabilities: { view: true, create: false },
     viewer: input.viewer,
-    frame: { remoteAssets: false, openLink: () => undefined },
+    frame: { network: 'none', openLink: () => undefined },
     resolvePdfAssets: (): never => {
       throw new Error('unused');
     },

@@ -18,6 +18,7 @@ import {
   filterLibraryRows,
   pageLibraryRows,
   sortLibraryRows,
+  useShownLibraryFilters,
   WorkflowsLibraryEmptyState,
   WorkflowsLibraryPagination,
   WorkflowsLibraryTable,
@@ -152,9 +153,11 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
     [lastRuns, listed, organizationName],
   );
 
-  const [filters, setFilters] = useState<WorkflowLibraryFilters>(
+  const [storedFilters, setFilters] = useState<WorkflowLibraryFilters>(
     EMPTY_WORKFLOW_LIBRARY_FILTERS,
   );
+  // A Bot filter that cannot show is not applied (BOTS-15).
+  const filters = useShownLibraryFilters(storedFilters);
   const [sort, setSort] = useState<WorkflowLibrarySort>('name');
   const [pageNumber, setPageNumber] = useState(1);
   const counts = useMemo(() => countLibraryFacets(rows), [rows]);

@@ -18,6 +18,7 @@ import {
   OverlayScrollArea,
   StatusGlyph,
   Surface,
+  Tooltip,
 } from '@canopy/ui-shared/components';
 import { MinusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -59,6 +60,8 @@ export interface ComposerWorkDrawerProps {
    */
   readonly defaultExpanded?: boolean;
   readonly queuedCount: number;
+  /** A queued message waits for background work: the pill shows it paused. */
+  readonly queuedWaitingForBackgroundWork?: boolean;
   readonly queuedPanelRef?: Ref<HTMLDivElement>;
   readonly queuedPanel?: ReactNode;
   readonly background?: ComposerWorkDrawerBackground;
@@ -191,7 +194,9 @@ interface WorkKind {
   readonly count?: number;
   readonly content: ReactNode;
   readonly controls?: ReactNode;
-  readonly glyph?: 'running';
+  readonly glyph?: 'running' | 'paused';
+  /** The pill's tooltip, when its glyph means more than the label says. */
+  readonly hint?: string;
   /** Work waiting on the user: the label takes the warning ink, no glyph. */
   readonly attention?: boolean;
 }
@@ -208,6 +213,7 @@ interface WorkKind {
 export function ComposerWorkDrawer({
   defaultExpanded = false,
   queuedCount,
+  queuedWaitingForBackgroundWork = false,
   queuedPanelRef,
   queuedPanel,
   background,
@@ -231,6 +237,11 @@ export function ComposerWorkDrawer({
       key: 'queued',
       label: 'Queued',
       count: queuedCount,
+      // The card's row says why; the pill only marks that the queue waits.
+      glyph: queuedWaitingForBackgroundWork ? 'paused' : undefined,
+      hint: queuedWaitingForBackgroundWork
+        ? 'Waiting for background work'
+        : undefined,
       content: (
         <div ref={queuedPanelRef} data-testid="composer-work-drawer-queued">
           {queuedPanel}
@@ -567,56 +578,58 @@ export function ComposerWorkDrawer({
           </div>
         </DrawerReveal>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          {shown.map(({ key, label, count, glyph, attention }) => {
+          {shown.map(({ key, label, count, glyph, hint, attention }) => {
             const isOpen = open?.key === key;
             return (
-              <Button
-                key={key}
-                ref={(node: HTMLButtonElement | null): void => {
-                  if (node) pillRefs.current.set(key, node);
-                  else pillRefs.current.delete(key);
-                }}
-                // Keep every work kind visibly pill-shaped at rest. The
-                // secondary button's aria-expanded fill marks the open kind.
-                variant="secondary"
-                size="compact"
-                leadingIcon={glyph !== undefined}
-                aria-expanded={isOpen}
-                aria-controls={cardId}
-                data-testid="composer-work-pill"
-                data-work-kind={key}
-                onClick={(event): void => {
-                  if (isOpen || !expanded) {
-                    prepareToggle(!isOpen, event.detail > 0);
-                  }
-                  // Another pill on an open card: the content slides
-                  // toward the new pill's side. Keyboard switches are
-                  // instant.
-                  if (open && !isOpen && event.detail > 0) {
-                    const order = shown.map((kind) => kind.key);
-                    switchFrom.current = {
-                      height:
-                        cardBodyRef.current?.getBoundingClientRect().height ??
-                        0,
-                      direction:
-                        order.indexOf(key) > order.indexOf(open.key) ? 1 : -1,
-                    };
-                    setLeaving(open.key);
-                  } else setLeaving(null);
-                  setSelected(isOpen ? null : key);
-                }}
-              >
-                {/* The pill's own inset and gap, as every
-                      icon-first capsule: the glyph at its default size leads the
-                      label, with no slot or spinner override. */}
-                {glyph ? <StatusGlyph tone="state" state={glyph} /> : null}
-                <span className={attention ? 'fg-warning-strong' : undefined}>
-                  {label}
-                </span>
-                {count === undefined ? null : (
-                  <span className="fg-quaternary">{count}</span>
-                )}
-              </Button>
+              // A pill with no hint renders bare: `disabled` drops the wrapper.
+              <Tooltip key={key} label={hint} disabled={hint === undefined}>
+                <Button
+                  ref={(node: HTMLButtonElement | null): void => {
+                    if (node) pillRefs.current.set(key, node);
+                    else pillRefs.current.delete(key);
+                  }}
+                  // Keep every work kind visibly pill-shaped at rest. The
+                  // secondary button's aria-expanded fill marks the open kind.
+                  variant="secondary"
+                  size="compact"
+                  leadingIcon={glyph !== undefined}
+                  aria-expanded={isOpen}
+                  aria-controls={cardId}
+                  data-testid="composer-work-pill"
+                  data-work-kind={key}
+                  onClick={(event): void => {
+                    if (isOpen || !expanded) {
+                      prepareToggle(!isOpen, event.detail > 0);
+                    }
+                    // Another pill on an open card: the content slides
+                    // toward the new pill's side. Keyboard switches are
+                    // instant.
+                    if (open && !isOpen && event.detail > 0) {
+                      const order = shown.map((kind) => kind.key);
+                      switchFrom.current = {
+                        height:
+                          cardBodyRef.current?.getBoundingClientRect().height ??
+                          0,
+                        direction:
+                          order.indexOf(key) > order.indexOf(open.key) ? 1 : -1,
+                      };
+                      setLeaving(open.key);
+                    } else setLeaving(null);
+                    setSelected(isOpen ? null : key);
+                  }}
+                >
+                  {/* The pill's own inset and gap, as every
+                        icon-first capsule: the glyph at its default size leads
+                        the label, with no slot or spinner override. */}
+                  {glyph ? <StatusGlyph tone="state" state={glyph} /> : null}
+                  <span className={attention ? 'fg-warning-strong' : undefined}>
+                    {label}
+                  </span>
+                  {count === undefined ? null : (
+                    <span className="fg-quaternary">{count}</span>
+                  )}
+                </Button>
+              </Tooltip>
             );
           })}
         </div>

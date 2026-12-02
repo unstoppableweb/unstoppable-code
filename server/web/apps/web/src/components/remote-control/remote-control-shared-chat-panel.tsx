@@ -416,6 +416,8 @@ export interface RemoteControlSharedChatPanelProps {
   }) => ReactNode;
   /** Optional host-specific notice placed directly above the composer. */
   readonly composerNotice?: ReactNode;
+  /** A custom Bot's chat: fold its silent background turns (BOTS-09). */
+  readonly foldSilentRuns?: boolean;
   readonly forkContext?: ChatTranscriptProps['forkContext'];
   /**
    * Set for a worktree chat: the names its onboarding tip mentions
@@ -701,6 +703,7 @@ export function RemoteControlSharedChatPanel({
   lostShareId,
   renderLatestTurnAction,
   composerNotice,
+  foldSilentRuns,
   forkContext,
   worktreeTipContext,
   restoreDraft,
@@ -2214,6 +2217,7 @@ export function RemoteControlSharedChatPanel({
                       }
                       footerStatus={firstSendStatus}
                       worktreeSetup={transcriptWorktreeSetup}
+                      foldSilentRuns={foldSilentRuns}
                       firstSendStartingEnabled={
                         streamingStatus !== 'continuing' &&
                         streamingStatus !== 'compacting'
@@ -2266,6 +2270,7 @@ export function RemoteControlSharedChatPanel({
                                     firstSendStartingEnabled
                                   }
                                   worktreeSetup={hostWorktreeSetup}
+                                  foldSilentRuns={foldSilentRuns}
                                   chatId={transcriptChatId}
                                   queuedPromptCount={queuedPromptCount}
                                   queuedPromptIds={queuedPromptIds}
@@ -2423,6 +2428,7 @@ export function RemoteControlSharedChatPanel({
                                 }
                               />
                               <ChatInput
+                                modChat={modChat}
                                 beforeComposer={(composerTip) => (
                                   // As on desktop: the chat's work pills (with one
                                   // per Mod band), then the composer's top drawer
@@ -2434,6 +2440,8 @@ export function RemoteControlSharedChatPanel({
                                       composerQueue={{
                                         count: controls.queuedCount ?? 0,
                                         panel: controls.queuedPanel,
+                                        waitingForBackgroundWork:
+                                          controls.queuedWaitingForBackgroundWork,
                                       }}
                                       composerExtraKinds={modBandKinds}
                                       chatId={chatId}

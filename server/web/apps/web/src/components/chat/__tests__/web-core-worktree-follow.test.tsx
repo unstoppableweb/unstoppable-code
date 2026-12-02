@@ -13,6 +13,10 @@ import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connectio
 import { cloudWorktreeLocalId } from '@/lib/cloud-client/cloud-snapshot';
 import { CLOUD_WORKTREE_CHANGED_MESSAGE } from '../cloud-worktree-presentation';
 import {
+  CloudRequestError,
+  GENERIC_FAILURE_MESSAGE,
+} from '../cloud-request-error';
+import {
   useCloudWorktreeLifecycle,
   type CloudWorktreeLifecycleDeps,
   type CloudWorktreeLifecycleState,
@@ -309,7 +313,8 @@ it('reads an unlisted worktree over the web core before archiving it', async () 
 }, 15_000);
 
 // A refused setup Run reads the worktree again, so the row shows what the
-// sandbox holds, and the refusal stays the notice's.
+// sandbox holds, and the refusal stays the notice's. Uncoded, it reads with
+// REST's generic copy, as the route's flat error does (CAN-6924).
 it('re-reads the worktree over the web core after a refused setup Run', async () => {
   server = cloudWorktreeSummary({
     externalId: WORKTREE,
@@ -336,7 +341,12 @@ it('re-reads the worktree over the web core after a refused setup Run', async ()
           refused = error;
         }),
     );
-    expect(refused).toMatchObject({ message: 'The sandbox is not ready.' });
+    expect(refused).toBeInstanceOf(CloudRequestError);
+    expect(refused).toMatchObject({
+      status: 409,
+      code: null,
+      message: GENERIC_FAILURE_MESSAGE,
+    });
     expect(methods).toEqual(['worker.script.execute', 'core.worktree.get']);
     expect(routes).toEqual([]);
   } finally {

@@ -22,7 +22,7 @@ const FORWARDED_HEADERS = [
 export const GET = cloudRoute(
   'chats/[chatId]/deliverables/[deliverableId]/content',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     if (CLOUD_CHAT_CAPABILITIES.chatDeliverables !== true) {
       return jsonError(404, 'not found');

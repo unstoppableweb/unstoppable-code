@@ -80,9 +80,9 @@ export function TeamDangerZone({
             Delete organization
           </div>
           <p className="text-xs text-pretty fg-secondary">
-            Removes it for everyone in it, with its teams, pending invites and
-            settings. Billing and usage history is kept. Cancel an active
-            subscription first. This can&apos;t be undone.
+            {/* One line; the rest (what is kept, what moves) is in the
+                confirmation, and a live subscription has its own error. */}
+            Removes it for everyone, with its teams, invites and settings.
           </p>
         </div>
         <Button
@@ -107,7 +107,7 @@ export function TeamDangerZone({
       {confirmingDelete && (
         <SettingsConfirmDialog
           title={`Delete “${detail.name}”?`}
-          message="Shared worktrees, chats and Cowork entries are deleted. Members keep their local files, but this organization's projects move to their Personal space. This can't be undone."
+          message="Shared worktrees, chats and Cowork entries are deleted. Billing and usage history is kept. Members keep their local files, but this organization's projects move to their Personal space. This can't be undone."
           confirmLabel="Delete organization"
           busyLabel="Deleting…"
           busy={deleting}

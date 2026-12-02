@@ -34,19 +34,26 @@ export * from './stand-ins';
 export * from './manifest-preview';
 
 /**
- * The public GitHub package for a manifest-relative path inside an official
- * marketplace checkout. Only the repository-relative path crosses hosts.
+ * The public GitHub repository behind an official marketplace, when the
+ * record's own source confirms it: the repository itself, or, for Codex's
+ * catalogs, an id-only source reported with Codex provenance. A
+ * same-named marketplace added from anywhere else, or one whose source is not
+ * known, gets none.
  */
-export function officialMarketplaceRelativePackageUrl(
+export function officialMarketplaceRepository(
   marketplace: Pick<MarketplaceInfo, 'id'> &
-    Partial<Pick<MarketplaceInfo, 'sourceUrl' | 'installLocation'>>,
-  sourcePath: string | undefined,
+    Partial<Pick<MarketplaceInfo, 'sourceUrl' | 'sourceType'>>,
 ): string | undefined {
-  const codex = marketplace.id === 'openai-curated';
+  // `openai-api-curated` is the same checkout, listed while Codex is signed
+  // out (CAN-8488); `openai-curated-remote` is its signed-in remote listing.
+  const codex =
+    marketplace.id === 'openai-curated' ||
+    marketplace.id === 'openai-api-curated' ||
+    marketplace.id === 'openai-curated-remote';
   const repository =
     marketplace.id === 'claude-plugins-official'
       ? 'https://github.com/anthropics/claude-plugins-official'
-      : codex || marketplace.id === 'openai-curated-remote'
+      : codex
         ? 'https://github.com/openai/plugins'
         : undefined;
   const remote = marketplace.sourceUrl
@@ -55,9 +62,30 @@ export function officialMarketplaceRelativePackageUrl(
     .toLowerCase();
   if (
     !repository ||
-    (remote !== repository && !(codex && remote === marketplace.id))
+    (remote !== repository &&
+      !(
+        codex &&
+        marketplace.sourceType === 'codex' &&
+        remote === marketplace.id
+      ))
   )
     return undefined;
+  return repository;
+}
+
+/**
+ * The public GitHub package for a manifest-relative path inside an official
+ * marketplace checkout. Only the repository-relative path crosses hosts.
+ */
+export function officialMarketplaceRelativePackageUrl(
+  marketplace: Pick<MarketplaceInfo, 'id'> &
+    Partial<
+      Pick<MarketplaceInfo, 'sourceUrl' | 'sourceType' | 'installLocation'>
+    >,
+  sourcePath: string | undefined,
+): string | undefined {
+  const repository = officialMarketplaceRepository(marketplace);
+  if (!repository) return undefined;
 
   const root = marketplace.installLocation
     ?.replace(/\\/g, '/')

@@ -16,17 +16,28 @@ export interface BootstrapOrganizationTabs {
  * flag and the owner check), never as a `visibleTabs` or `disabledTabs` entry:
  * shipped desktops reject a bootstrap naming a tab they don't know. Don't fold
  * it back into the tab lists.
+ *
+ * Personal's Settings tab is left out too: shipped desktops would open team
+ * pages that refuse Personal. Current hosts add it from the bootstrap's
+ * `aiGatewayEnabled` (`organizationVisibleTabsFromBootstrap`).
  */
 export function bootstrapOrganizationTabs(
-  model: Pick<OrganizationSettingsNavModel, 'visibleTabs' | 'disabledTabs'>,
+  model: Pick<
+    OrganizationSettingsNavModel,
+    'visibleTabs' | 'disabledTabs' | 'isPersonal'
+  >,
 ): BootstrapOrganizationTabs {
-  const withoutTranscripts = (
+  const shippedTabs = (
     tabs: readonly OrganizationSettingsNavTab[],
   ): OrganizationSettingsNavTab[] =>
-    tabs.filter((tab) => tab !== 'transcripts');
+    tabs.filter(
+      (tab) =>
+        tab !== 'transcripts' &&
+        !(model.isPersonal === true && tab === 'settings'),
+    );
   return {
-    visibleTabs: withoutTranscripts(model.visibleTabs),
-    disabledTabs: withoutTranscripts(model.disabledTabs),
+    visibleTabs: shippedTabs(model.visibleTabs),
+    disabledTabs: shippedTabs(model.disabledTabs),
     transcriptsEnabled: model.visibleTabs.includes('transcripts'),
   };
 }

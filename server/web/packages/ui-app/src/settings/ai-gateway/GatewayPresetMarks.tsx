@@ -47,16 +47,13 @@ export function GatewayPresetMarks({
             iconOnly
             aria-label={preset.name}
             data-testid={`ai-gateway-preset-mark-${preset.id}`}
-            className="group/mark"
             onClick={() => onPick(preset.id)}
           >
-            {/* Muted at rest, so brand-colored logos read as one quiet row;
-                full color on hover and keyboard focus. */}
+            {/* Every gateway mark is monochrome in the button's ink. */}
             <ModelProviderIcon
               provider={preset.id}
               size="sm"
               aria-hidden="true"
-              className="grayscale group-hover/mark:grayscale-0 group-focus-visible/mark:grayscale-0"
             />
           </Button>
         </Tooltip>

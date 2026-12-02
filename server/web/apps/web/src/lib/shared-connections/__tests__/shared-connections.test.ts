@@ -1220,7 +1220,7 @@ describe('when a sign-in expires (CAN-6253)', () => {
       kind: 'connectionNeedsSignIn',
       connectionName: 'Acme Linear',
       organizationName: 'Acme',
-      pageUrl: `https://app.example/organization/${ACME_ORG.externalId}/settings?tab=connectors`,
+      pageUrl: `https://app.example/organization/${ACME_ORG.externalId}/settings?tab=integrations`,
     });
   });
 });

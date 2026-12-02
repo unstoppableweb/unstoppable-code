@@ -2,9 +2,15 @@
 
 import { outputlessProjectedAutoResumes } from '@canopy/ui-shared/components/chat';
 import {
+  BotSilentRunFold,
+  ChatEmptyState,
   ForkContextNotice,
   TranscriptViewport,
 } from '@canopy/ui-shared/components';
+import {
+  findSilentRuns,
+  type BotSilentRun,
+} from '@canopy/ui-shared/lib/bot-silent-runs';
 import type { CanopyClient } from '@canopy/app-core';
 import {
   foldToolResultsIntoToolUses,
@@ -43,6 +49,7 @@ import {
 import {
   detectSentPrompt,
   hasLiveTurnTimer,
+  readStructuredChatFailureHeadline,
   useOptionalCanopyClient,
   type ChatThreadStatus,
   type SentPromptSummary,
@@ -150,6 +157,11 @@ export interface ChatTranscriptProps {
    * while its Git setup is pending reads as that setup, with its clock.
    */
   readonly worktreeSetup?: ChatTranscriptWorktreeSetup;
+  /**
+   * A custom Bot's transcript (BOTS-09): runs of finished turns it answered
+   * with silence to background input fold into one line, as on desktop.
+   */
+  readonly foldSilentRuns?: boolean;
 }
 
 /** What a transcript needs to show a starting turn's worktree setup. */
@@ -162,6 +174,7 @@ export interface ChatTranscriptWorktreeSetup {
 }
 
 const EMPTY_DELIVERING_MESSAGES: readonly RemoteControlChatMessage[] = [];
+const NO_SILENT_RUNS: ReadonlyMap<string, BotSilentRun> = new Map();
 
 // Presentation memory follows the injected client, including keyed panel
 // remounts. It carries no transcript or execution state and is never persisted.
@@ -277,7 +290,8 @@ function latestTurnShowsError(
     return (
       message !== undefined &&
       message.role !== 'user' &&
-      message.text.trim() === text
+      (message.text.trim() === text ||
+        readStructuredChatFailureHeadline(message) === text)
     );
   });
 }
@@ -306,6 +320,7 @@ export function ChatTranscript({
   onLoadOlder,
   resultsComplete = false,
   worktreeSetup,
+  foldSilentRuns = false,
 }: ChatTranscriptProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
@@ -366,6 +381,31 @@ export function ChatTranscript({
     }
     return byId;
   }, [messages]);
+  const silentRuns = useMemo(
+    () =>
+      foldSilentRuns
+        ? findSilentRuns(turnGroups, (group) => ({
+            id: group.userMessageId,
+            complete: group.complete === true,
+            replies: [
+              ...group.intermediateMessageIds,
+              ...group.finalMessageIds,
+            ].flatMap((id) => messagesById[id] ?? []),
+          }))
+        : NO_SILENT_RUNS,
+    [foldSilentRuns, turnGroups, messagesById],
+  );
+  // The silent runs the person opened, by each run's first turn.
+  const [openSilentRuns, setOpenSilentRuns] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const toggleSilentRun = useCallback((headId: string): void => {
+    setOpenSilentRuns((current) => {
+      const next = new Set(current);
+      if (!next.delete(headId)) next.add(headId);
+      return next;
+    });
+  }, []);
   const client = useOptionalCanopyClient();
   const pendingPresentations = useMemo(() => {
     if (!client) return new Set<string>();
@@ -782,7 +822,7 @@ export function ChatTranscript({
         className="flex h-full items-center justify-center p-6 text-center text-s fg-secondary"
         data-testid="chat-transcript-empty"
       >
-        {emptyState ?? <span>Send a message to start working</span>}
+        {emptyState ?? <ChatEmptyState />}
       </div>
     );
   }
@@ -905,6 +945,14 @@ export function ChatTranscript({
             const index = item.index;
             const turnGroup = turnGroups[index];
             const startContext = index === 0 ? forkContext : undefined;
+            const silentRun = silentRuns.get(turnGroup.userMessageId);
+            const silentRunOpen =
+              silentRun !== undefined && openSilentRuns.has(silentRun.headId);
+            const showTurn = silentRun === undefined || silentRunOpen;
+            const silentRunHead = silentRun?.headId === turnGroup.userMessageId;
+            // A folded turn leaves no slot, so the column keeps its rhythm;
+            // the virtual list keeps a measured empty one.
+            if (!showTurn && !silentRunHead && !virtualized) return null;
             return (
               <div
                 key={turnGroup.userMessageId}
@@ -914,7 +962,7 @@ export function ChatTranscript({
                 data-turn-id={turnGroup.userMessageId}
                 data-index={index}
                 ref={virtualized ? virtualizer.measureElement : undefined}
-                className={`${virtualized ? 'absolute top-0 w-full' : ''} ${startContext ? 'flex flex-col gap-2' : ''}`}
+                className={`${virtualized ? 'absolute top-0 w-full' : ''} ${startContext || silentRunHead ? 'flex flex-col gap-2' : ''}`}
                 style={
                   virtualized
                     ? { transform: `translateY(${item.start}px)` }
@@ -924,48 +972,64 @@ export function ChatTranscript({
                 {startContext ? (
                   <ForkContextNotice mode={startContext} />
                 ) : null}
-                <TurnGroupView
-                  key={turnGroup.userMessageId}
-                  turnGroup={turnGroup}
-                  outputlessAutoResume={outputlessResumes.has(
-                    turnGroup.userMessageId,
-                  )}
-                  resultsComplete={resultsComplete}
-                  messagesById={messagesById}
-                  agentArtifacts={agentArtifactsByTurn[turnGroup.userMessageId]}
-                  appIcon={appIcon}
-                  onShowSpawningCall={showSpawningCall}
-                  {...(revealedCall?.turnId === turnGroup.userMessageId
-                    ? { revealRequest: revealedCall.request }
-                    : {})}
-                  latest={index === turnGroups.length - 1}
-                  starting={startingFirstTurn && index === 0}
-                  startingStatusSlot={false}
-                  {...(index === turnGroups.length - 1 && renderLatestTurnAction
-                    ? {
-                        actionSlot: renderLatestTurnAction({
-                          disabled: status === 'streaming',
-                        }),
-                      }
-                    : {})}
-                  {...(index === turnGroups.length - 1 &&
-                  turnWorkingRow !== null
-                    ? { workingSlot: turnWorkingRow }
-                    : {})}
-                  // `userMessageId` IS the renderer's per-turn `msg-{n}-{epochMs}`:
-                  // the persisted-chat projection maps `messageId: message.id`, so no
-                  // extra lookup is needed to reach the correlation key.
-                  // A host can rate every response independently, including
-                  // a background reply headed by a wake boundary.
-                  {...(renderTurnFeedback
-                    ? {
-                        feedbackSlot: renderTurnFeedback(
-                          turnGroup.userMessageId,
-                        ),
-                      }
-                    : {})}
-                />
-                <TurnNotices notices={turnNotices?.[turnGroup.userMessageId]} />
+                {silentRunHead ? (
+                  <BotSilentRunFold
+                    count={silentRun.memberIds.length}
+                    open={silentRunOpen}
+                    onToggle={(): void => toggleSilentRun(silentRun.headId)}
+                  />
+                ) : null}
+                {showTurn ? (
+                  <TurnGroupView
+                    key={turnGroup.userMessageId}
+                    turnGroup={turnGroup}
+                    outputlessAutoResume={outputlessResumes.has(
+                      turnGroup.userMessageId,
+                    )}
+                    resultsComplete={resultsComplete}
+                    messagesById={messagesById}
+                    agentArtifacts={
+                      agentArtifactsByTurn[turnGroup.userMessageId]
+                    }
+                    appIcon={appIcon}
+                    onShowSpawningCall={showSpawningCall}
+                    {...(revealedCall?.turnId === turnGroup.userMessageId
+                      ? { revealRequest: revealedCall.request }
+                      : {})}
+                    latest={index === turnGroups.length - 1}
+                    starting={startingFirstTurn && index === 0}
+                    startingStatusSlot={false}
+                    {...(index === turnGroups.length - 1 &&
+                    renderLatestTurnAction
+                      ? {
+                          actionSlot: renderLatestTurnAction({
+                            disabled: status === 'streaming',
+                          }),
+                        }
+                      : {})}
+                    {...(index === turnGroups.length - 1 &&
+                    turnWorkingRow !== null
+                      ? { workingSlot: turnWorkingRow }
+                      : {})}
+                    // `userMessageId` IS the renderer's per-turn `msg-{n}-{epochMs}`:
+                    // the persisted-chat projection maps `messageId: message.id`, so no
+                    // extra lookup is needed to reach the correlation key.
+                    // A host can rate every response independently, including
+                    // a background reply headed by a wake boundary.
+                    {...(renderTurnFeedback
+                      ? {
+                          feedbackSlot: renderTurnFeedback(
+                            turnGroup.userMessageId,
+                          ),
+                        }
+                      : {})}
+                  />
+                ) : null}
+                {showTurn ? (
+                  <TurnNotices
+                    notices={turnNotices?.[turnGroup.userMessageId]}
+                  />
+                ) : null}
               </div>
             );
           })}

@@ -1,7 +1,9 @@
 # Conversation protocol adapters
 
 Protocol 1 chats are read-only (CAN-7747), and their browser adapter,
-`cloud-chat-transport.ts`, was removed (CAN-6924). The conversation
+`cloud-chat-transport.ts`, was removed (CAN-6924). Their history isn't read on
+the web either (CAN-6924): the bootstrap gives a discovered v1 chat an empty
+transcript and `chat.history` answers it with an empty page. The conversation
 v2 transport backs chats created as protocol 2: the server provisions a chat
 on v2 when Core reports conversation readiness, and otherwise refuses the
 create (CAN-7747); older chats may still be v1.

@@ -14,8 +14,9 @@ import { buildSocialImageCard } from '@/lib/social-image-card';
  * brand gets a correct share card with no static design asset. The homepage
  * copy is unconditional: this route must not evaluate feature flags.
  *
- * The root layout and homepage reference this route explicitly through
- * `socialImageForBrand`, whose `?v=` query changes with the card's content.
+ * `buildBrandMetadata` references this route through `socialImageForBrand`
+ * for every page without its own share image; the `?v=` query changes with
+ * the card's content.
  * That replaces the URL Next.js would inject, which is versioned by this
  * file's source only and kept stale unfurls alive after copy changes.
  */

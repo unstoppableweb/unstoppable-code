@@ -271,6 +271,13 @@ function createUnrestrictedWebSurface(
         receipts: options.receipts,
         limits: options.limits,
         port: {
+          getChoice: (): Promise<never> =>
+            Promise.reject(
+              new AgentPortError(
+                'unsupported_action',
+                'Local sandbox is not available on cloud.',
+              ),
+            ),
           setEnabled: (): Promise<never> =>
             Promise.reject(
               new AgentPortError(

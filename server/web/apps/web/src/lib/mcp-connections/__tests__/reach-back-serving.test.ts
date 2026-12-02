@@ -133,6 +133,7 @@ import {
   CORE_INTEGRATION_MCP_HOST_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_SERVED_BY_REVISION,
   CatalogEntrySchema,
   CatalogSnapshotGetParamsSchema,
@@ -719,7 +720,7 @@ describe('reach-back serving state (CAN-6659)', () => {
       expect(stale.availability).toBe('incompatible');
     });
 
-    it('accepts revisions 2 to 6, and the web core advertises one that carries servedBy', () => {
+    it('accepts revisions 2 to 7, and the web core advertises one that carries servedBy', () => {
       const params = {
         scope: {},
         kinds: ['mcp_server'],
@@ -727,7 +728,8 @@ describe('reach-back serving state (CAN-6659)', () => {
       };
       // Revision 4 (CAN-6725) carries everything revision 3 does,
       // revision 5 (CAN-6807) adds harness compatibility on top of 4, and
-      // revision 6 adds the caller's own-key models on top of 5.
+      // revision 6 adds the caller's own-key models on top of 5, and
+      // revision 7 (CAN-6924) the hosted capability catalog on top of 6.
       for (const revision of [
         undefined,
         2,
@@ -735,6 +737,7 @@ describe('reach-back serving state (CAN-6659)', () => {
         4,
         CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
         CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+        CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
       ])
         expect(
           CatalogSnapshotGetParamsSchema.safeParse({
@@ -745,7 +748,7 @@ describe('reach-back serving state (CAN-6659)', () => {
       expect(
         CatalogSnapshotGetParamsSchema.safeParse({
           ...params,
-          revision: CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION + 1,
+          revision: CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION + 1,
         }).success,
       ).toBe(false);
       expect(

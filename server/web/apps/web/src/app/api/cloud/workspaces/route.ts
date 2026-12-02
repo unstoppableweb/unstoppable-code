@@ -49,24 +49,13 @@ type OwnerOrganizationParse =
 /**
  * The optional owner organization (CAN-3458): the org external id of the
  * sidebar context the workspace is created in. Absent or null = Personal.
- * Guests have no organizations, so naming one is refused outright.
  */
 function readOwnerOrganization(
   body: Record<string, unknown>,
-  isAnonymous: boolean,
 ): OwnerOrganizationParse {
   const value = body.ownerOrganizationId;
   if (value === undefined || value === null) {
     return { ok: true, externalId: null };
-  }
-  if (isAnonymous) {
-    return {
-      ok: false,
-      response: jsonError(
-        403,
-        'Sign in to create a project in an organization',
-      ),
-    };
   }
   if (typeof value !== 'string' || !isUuid(value)) {
     return {
@@ -83,7 +72,7 @@ const REPOSITORY_CREATE_STATUS: Readonly<
 > = { created: 201, replayed: 200, pending: 202 };
 
 /**
- * A repository-backed project (REG-3021). Signed-in, non-guest identity and
+ * A repository-backed project (REG-3021). Signed-in identity and
  * the Cloud Git gate come first, before the body's source-specific details are
  * even parsed or anything else happens; then the strict request; then the
  * caller's membership of a named owner organization (REG-3091: a forged or
@@ -95,7 +84,7 @@ async function createRepositoryProject(
   user: CurrentAccountUser,
   body: Readonly<Record<string, unknown>>,
 ): Promise<Response> {
-  if (user.isAnonymous || !isCloudGitEnabled()) {
+  if (!isCloudGitEnabled()) {
     return cloudRepositoryErrorResponse(
       new CloudRepositoryError('cloud-repository-disabled'),
     );
@@ -146,9 +135,7 @@ export const GET = cloudRoute('workspaces', respondCloudWorkspaces);
 
 export const POST = cloudRoute('workspaces', async (request: Request) => {
   return cloudLatencyContext(request, async () => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
 
     const parsed = await readJsonObjectBody(request);
@@ -193,7 +180,7 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
     if (name.length === 0) return jsonError(400, 'name is required');
     if (name.length > CLOUD_WORKSPACE_NAME_MAX_LENGTH)
       return jsonError(400, 'name too long');
-    const owner = readOwnerOrganization(parsed.body, auth.user.isAnonymous);
+    const owner = readOwnerOrganization(parsed.body);
     if (!owner.ok) return owner.response;
 
     try {

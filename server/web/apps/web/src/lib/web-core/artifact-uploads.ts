@@ -43,6 +43,7 @@ import {
   isCloudAttachmentMediaType,
 } from '@canopy/protocol/cloud-attachments';
 import { CoreApiError } from '@/lib/agentic-core/core-facade';
+import { isObjectStoreAvailable } from '@/lib/object-storage/config';
 import { CLOUD_CHAT_CAPABILITIES } from '@/lib/canopy-client/cloud-capabilities';
 import {
   CloudChatAttachmentError,
@@ -222,9 +223,60 @@ function isMissing(error: unknown): boolean {
   );
 }
 
+/** A private-object store failure that is not a missing object (CAN-6924). */
+class StoreFailure extends Error {}
+
+/**
+ * An upload's private-object list or write; any failure, a 404 from a missing
+ * bucket included, is a {@link StoreFailure}.
+ */
+async function stored<T>(call: Promise<T>): Promise<T> {
+  try {
+    return await call;
+  } catch (cause) {
+    throw new StoreFailure('The private store failed.', { cause });
+  }
+}
+
+/** A read of one object: a 404 is that object missing, not a store failure. */
+async function storedRead(key: string): Promise<Buffer> {
+  try {
+    return await readPrivateObject(key);
+  } catch (cause) {
+    if (isMissing(cause)) throw cause;
+    throw new StoreFailure('The private store failed.', { cause });
+  }
+}
+
+/**
+ * An upload call's store failure as a typed refusal, in the text the untyped
+ * failure showed (CAN-6924): a store this host never configured as a
+ * rejection no retry clears, and a configured store's failure `unavailable`
+ * with the operation's own retry.
+ */
+async function refusingStoreFailure<T>(
+  run: Promise<T>,
+  retry: 'same_idempotency_key' | 'same_request',
+): Promise<T> {
+  try {
+    return await run;
+  } catch (error) {
+    if (!(error instanceof StoreFailure)) throw error;
+    throw isObjectStoreAvailable('private')
+      ? refuse('unavailable', 'The operation failed.', {
+          retry: { kind: retry },
+          cause: error.cause,
+        })
+      : refuse('internal', 'The operation failed.', {
+          code: 'worker.artifact.upload.storageNotConfigured',
+          cause: error.cause,
+        });
+  }
+}
+
 async function readJson(key: string): Promise<unknown> {
   try {
-    return JSON.parse((await readPrivateObject(key)).toString('utf8'));
+    return JSON.parse((await storedRead(key)).toString('utf8'));
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
@@ -246,7 +298,7 @@ async function readRecordGeneration(
   uploadId: string,
 ): Promise<{ record: UploadRecord; generation: string } | null> {
   const key = recordKey(uploadId);
-  const listed = (await listPrivateObjects(key)).find(
+  const listed = (await stored(listPrivateObjects(key))).find(
     ({ name }) => name === key,
   );
   const record = listed === undefined ? null : await readRecord(uploadId);
@@ -260,8 +312,10 @@ const expired = (record: UploadRecord): boolean =>
 
 /** Deletes every object of the upload. */
 async function removeUpload(uploadId: string): Promise<void> {
-  for (const { name } of await listPrivateObjects(`${ROOT}${uploadId}/`))
-    await deletePrivateObject(name);
+  for (const { name } of await stored(
+    listPrivateObjects(`${ROOT}${uploadId}/`),
+  ))
+    await stored(deletePrivateObject(name));
 }
 
 /** The caller's live upload, checked against `scope` when one is given. */
@@ -300,7 +354,7 @@ async function chunksOf(
   uploadId: string,
   epoch: string,
 ): Promise<{ name: string; offset: number; end: number }[]> {
-  return (await listPrivateObjects(chunkPrefix(uploadId, epoch)))
+  return (await stored(listPrivateObjects(chunkPrefix(uploadId, epoch))))
     .flatMap(({ name, sizeBytes }) => {
       const match = CHUNK_NAME.exec(name);
       if (match === null) return [];
@@ -373,12 +427,14 @@ async function open(
     ifAbsent?: true;
     ifGeneration?: string;
   }): Promise<UploadRecord | null> =>
-    (await writePrivateObject({
-      filePath: recordKey(uploadId),
-      bytes: new TextEncoder().encode(JSON.stringify(opening)),
-      contentType: 'application/json',
-      ...precondition,
-    }))
+    (await stored(
+      writePrivateObject({
+        filePath: recordKey(uploadId),
+        bytes: new TextEncoder().encode(JSON.stringify(opening)),
+        contentType: 'application/json',
+        ...precondition,
+      }),
+    ))
       ? opening
       : ((await readRecordGeneration(uploadId))?.record ?? null);
   const found = await readRecordGeneration(uploadId);
@@ -450,18 +506,20 @@ async function write(
     if (params.offset > nextOffset)
       throw invalidState('The chunk skips bytes not yet written.');
     if (
-      await writePrivateObject({
-        filePath: key,
-        bytes: new Uint8Array(bytes),
-        contentType: 'application/octet-stream',
-        ifAbsent: true,
-      })
+      await stored(
+        writePrivateObject({
+          filePath: key,
+          bytes: new Uint8Array(bytes),
+          contentType: 'application/octet-stream',
+          ifAbsent: true,
+        }),
+      )
     )
       return { nextOffset: end };
   }
   // A lost reply's retry, or a concurrent write that claimed the offset
   // first: the same bytes answer again; others conflict.
-  if ((await readPrivateObject(key)).equals(bytes))
+  if ((await storedRead(key)).equals(bytes))
     return { nextOffset: Math.max(nextOffset, end) };
   throw refuse('conflict', 'Other bytes were written at this offset.');
 }
@@ -618,7 +676,7 @@ async function commit(
   // Read inside the store service's upload slot.
   const assembled = async (): Promise<Uint8Array> => {
     const parts: Buffer[] = [];
-    for (const { name } of chunks) parts.push(await readPrivateObject(name));
+    for (const { name } of chunks) parts.push(await storedRead(name));
     const bytes = new Uint8Array(Buffer.concat(parts));
     if (createHash('sha256').update(bytes).digest('hex') !== record.sha256) {
       // Written chunks never change, so this upload can never commit.
@@ -633,11 +691,13 @@ async function commit(
   } catch (error) {
     throw storeRefusal(error) ?? error;
   }
-  await writePrivateObject({
-    filePath: committedKey(params.uploadId, record.epoch),
-    bytes: new TextEncoder().encode(JSON.stringify(artifact)),
-    contentType: 'application/json',
-  });
+  await stored(
+    writePrivateObject({
+      filePath: committedKey(params.uploadId, record.epoch),
+      bytes: new TextEncoder().encode(JSON.stringify(artifact)),
+      contentType: 'application/json',
+    }),
+  );
   return artifact;
 }
 
@@ -828,19 +888,23 @@ export const WEB_CORE_ARTIFACT_UPLOAD_OPERATIONS: Readonly<
   'worker.artifact.upload.open': defineWebCoreOperation(
     'worker.artifact.upload.open',
     DEFS['worker.artifact.upload.open'],
-    ({ session, params }) => open(session, params),
+    // Keyed: an outage replays by its key.
+    ({ session, params }) =>
+      refusingStoreFailure(open(session, params), 'same_idempotency_key'),
     available,
   ),
   'worker.artifact.upload.write': defineWebCoreOperation(
     'worker.artifact.upload.write',
     DEFS['worker.artifact.upload.write'],
-    ({ session, params }) => write(session, params),
+    ({ session, params }) =>
+      refusingStoreFailure(write(session, params), 'same_request'),
     available,
   ),
   'worker.artifact.upload.commit': defineWebCoreOperation(
     'worker.artifact.upload.commit',
     DEFS['worker.artifact.upload.commit'],
-    ({ session, params }) => commit(session, params),
+    ({ session, params }) =>
+      refusingStoreFailure(commit(session, params), 'same_request'),
     available,
   ),
   'worker.artifact.delete': defineWebCoreOperation(

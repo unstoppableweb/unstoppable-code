@@ -27,10 +27,12 @@ import {
   CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   CORE_ARTIFACT_LIST_VERSION_REVISION,
-  CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
+  CORE_CHAT_CREATE_SCHEMA_REVISION,
   CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
   CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
-  CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
+  CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
+  CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
   CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,
   CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
   CORE_CHAT_FORK_SCHEMA_REVISION,
@@ -68,6 +70,7 @@ import { WEB_CORE_MCP_HOST_OPERATIONS } from '@/lib/web-core/mcp-host-requests';
 import type { WebCoreAuth, WebCoreSession } from '@/lib/web-core/connections';
 import { WEB_CORE_PIPELINE_DEFINITION_OPERATIONS } from '@/lib/web-core/pipeline-definitions';
 import { WEB_CORE_PUBLICATION_OPERATIONS } from '@/lib/web-core/publication-operations';
+import { WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS } from '@/lib/web-core/workspace-template-share';
 import { WEB_CORE_EVENT_OPERATIONS } from '@/lib/web-core/events';
 import { WEB_CORE_FEATURE_FLAG_OPERATIONS } from '@/lib/web-core/feature-flags';
 import { WEB_CORE_FILE_WRITE_OPERATIONS } from '@/lib/web-core/file-writes';
@@ -76,6 +79,7 @@ import { WEB_CORE_GIT_OPERATIONS } from '@/lib/web-core/git';
 import { WEB_CORE_GIT_SYNC_OPERATIONS } from '@/lib/web-core/git-sync';
 import { WEB_CORE_INTERACTION_OPERATIONS } from '@/lib/web-core/interactions';
 import { WEB_CORE_CHAT_SECRET_OPERATIONS } from '@/lib/web-core/chat-secrets';
+import { WEB_CORE_CHAT_TURN_AUTHOR_OPERATIONS } from '@/lib/web-core/chat-turn-authors';
 import {
   WEB_CORE_COST_CHAT_DETAILS,
   WEB_CORE_COST_OPERATIONS,
@@ -189,6 +193,7 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_ORGANIZATION_CONNECTION_HANDLERS,
   ...WEB_CORE_INTERACTION_OPERATIONS,
   ...WEB_CORE_CHAT_SECRET_OPERATIONS,
+  ...WEB_CORE_CHAT_TURN_AUTHOR_OPERATIONS,
   ...WEB_CORE_TERMINAL_OPERATIONS,
   ...WEB_CORE_TERMINAL_ATTACH_OPERATIONS,
   ...WEB_CORE_SCRIPT_OPERATIONS,
@@ -199,6 +204,7 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_MCP_HOST_OPERATIONS,
   ...WEB_CORE_PIPELINE_DEFINITION_OPERATIONS,
   ...WEB_CORE_PUBLICATION_OPERATIONS,
+  ...WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS,
   ...WEB_CORE_CLOUD_ENVIRONMENT_OPERATIONS,
   ...WEB_CORE_MANAGED_DELEGATION_OPERATIONS,
   ...WEB_CORE_COST_OPERATIONS,
@@ -367,6 +373,7 @@ export function webCoreGrants(
           'core.bots.write',
           'core.bots.placement.write',
           'core.bots.archive.write',
+          'core.bots.monitors.write',
         ]
       : [],
   );
@@ -403,17 +410,25 @@ export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
   'core.artifact.list': CORE_ARTIFACT_LIST_VERSION_REVISION,
   // The hosted model catalog (CAN-6093); revision 3 adds each desktop
   // server's servedBy (CAN-6659), revision 4 the plugins the calling
-  // desktop uploaded (CAN-6725), and revision 5 harness compatibility
-  // (CAN-6807).
-  'core.catalog.snapshot.get': CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  // desktop uploaded (CAN-6725), revision 5 harness compatibility
+  // (CAN-6807), revision 6 own-key models, and revision 7 the hosted
+  // capability catalog (CAN-6924).
+  'core.catalog.snapshot.get':
+    CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
+  // The created chat and its sidebar groups, as the REST create answers
+  // them, from the REST create's fields (CAN-6924).
+  'core.chat.create': CORE_CHAT_CREATE_SCHEMA_REVISION,
   // Each assistant message's meter (CAN-6509); revision 3 adds
   // sandbox.changed (CAN-6766), revision 5 agent_work.changed (CAN-6746).
   'core.chat.events': CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
   // The forked or continued chat, as the REST fork answers it (CAN-6924).
   'core.chat.fork': CORE_CHAT_FORK_SCHEMA_REVISION,
   'core.chat.live.events': CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
-  // Revision 3 binds a send to the account it was pressed under (CAN-6828).
-  'core.chat.message.send': CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
+  // Revision 3 binds a send to the account it was pressed under (CAN-6828);
+  // revision 4 adds the thinking reset and the uncertain retry (CAN-6924).
+  'core.chat.message.send': CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
+  // Send now's interrupt and kept settings (CAN-6924).
+  'core.chat.queue.entry.force': CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
   // The opened chat's Core session (CAN-6509); revision 3 adds its
   // conversation when asked for (CAN-6863).
   'core.chat.snapshot.get': CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,

@@ -15,8 +15,3 @@ export {
   type PanelWorktreeSelection,
   type WorktreeViewMode,
 } from './code/panels/panel-contexts';
-export {
-  TopRowShareSlot,
-  useTopRowShareHosted,
-  useTopRowShareRegistration,
-} from './code/panels/top-row-share';

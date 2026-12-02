@@ -1032,7 +1032,7 @@ describe('Mod composer answers (M3)', () => {
     }
   });
 
-  it('relays what a Mod did to the draft, never its ask of the composer', () => {
+  it("relays what a Mod did to the draft, and never a desktop window's ask", () => {
     const relayed = (push: unknown): unknown =>
       parseClaudeModSurfacePushEvent({
         projectId: 'p',
@@ -1059,11 +1059,102 @@ describe('Mod composer answers (M3)', () => {
       plugin: null,
     });
     for (const push of [
-      { kind: 'composer-request', requestId: 'r', request: { kind: 'read' } },
+      // A desktop window's ask, in the shape the bridge sends its windows:
+      // an absolute deadline, and no tab name or relay timer.
+      {
+        kind: 'composer-request',
+        requestId: 'r',
+        request: { kind: 'read' },
+        expiresAt: 1_800_000_000_000,
+      },
       { kind: 'composer-activity', action: 'send', plugin: null },
       { kind: 'composer-activity', action: 'fill', plugin: '' },
     ]) {
       expect(relayed(push)).toBeNull();
+    }
+  });
+
+  it("relays an ask of the web composer used last, timed on the receiver's clock", () => {
+    const relayed = (push: unknown): unknown =>
+      parseClaudeModSurfacePushEvent({
+        projectId: 'p',
+        worktreeId: 'w',
+        chatId: 'c',
+        push,
+      })?.push ?? null;
+    const now = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const ask = (request: unknown, extra: object = {}): unknown =>
+        relayed({
+          kind: 'composer-request',
+          requestId: 'r1',
+          request,
+          expiresInMs: 1000,
+          answererId: 'tab-1',
+          ...extra,
+        });
+      expect(
+        ask({ kind: 'fill', text: 'hi', mode: 'insert', cursor: 2 }),
+      ).toEqual({
+        kind: 'composer-request',
+        requestId: 'r1',
+        request: { kind: 'fill', text: 'hi', mode: 'insert', cursor: 2 },
+        expiresAt: now + 1000,
+        answererId: 'tab-1',
+      });
+      expect(ask({ kind: 'read' })).toMatchObject({
+        request: { kind: 'read' },
+      });
+      expect(ask({ kind: 'selection' })).toMatchObject({
+        request: { kind: 'selection' },
+      });
+      expect(ask({ kind: 'copy', plugin: 'm', text: 't' })).toMatchObject({
+        request: { kind: 'copy', plugin: 'm', text: 't' },
+      });
+      const long = 'x'.repeat(CLAUDE_MOD_COMPOSER_TEXT_LIMIT + 1);
+      for (const value of [
+        ask({ kind: 'fill', text: 'hi', mode: 'prepend' }),
+        ask({ kind: 'fill', text: long, mode: 'append' }),
+        ask({ kind: 'copy', plugin: '', text: 't' }),
+        ask({ kind: 'paint' }),
+        ask({ kind: 'read' }, { expiresInMs: 5001 }),
+        ask({ kind: 'read' }, { expiresInMs: -1 }),
+        ask({ kind: 'read' }, { answererId: '' }),
+        ask({ kind: 'read' }, { requestId: undefined }),
+      ]) {
+        expect(value).toBeNull();
+      }
+      expect(relayed({ kind: 'composer-withdraw', requestId: 'r1' })).toEqual({
+        kind: 'composer-withdraw',
+        requestId: 'r1',
+      });
+      expect(relayed({ kind: 'composer-withdraw' })).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("takes a client's report that it is using a chat's composer", () => {
+    const command = (value: unknown): unknown =>
+      parseClaudeModSurfaceCommandArgs({
+        projectId: 'p',
+        worktreeId: 'w',
+        chatId: 'c',
+        command: value,
+      })?.command ?? null;
+    expect(
+      command({ kind: 'composer-use', inUse: true, answererId: 'tab-1' }),
+    ).toEqual({ kind: 'composer-use', inUse: true, answererId: 'tab-1' });
+    expect(
+      command({ kind: 'composer-use', inUse: false, answererId: 'tab-1' }),
+    ).toEqual({ kind: 'composer-use', inUse: false, answererId: 'tab-1' });
+    for (const value of [
+      { kind: 'composer-use', inUse: 'yes', answererId: 'tab-1' },
+      { kind: 'composer-use', inUse: true },
+      { kind: 'composer-use', inUse: true, answererId: '' },
+    ]) {
+      expect(command(value)).toBeNull();
     }
   });
 });

@@ -17,7 +17,9 @@ import {
   parseHarnessCompatibility,
   type HarnessCompatibility,
 } from '@canopy/protocol/plugins';
+import { CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION } from '@canopy/protocol/canopy-core';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { CLOUD_ID_PREFIX } from '@/lib/canopy-client/workspaces-canopy-client';
 import { isUuid } from '@/lib/uuid';
 
@@ -68,6 +70,8 @@ async function loadCloudCapabilityCatalog(
   workspaceId: string | undefined,
 ): Promise<CloudCapabilityCatalog | null> {
   try {
+    const viaWebCore = await loadOverWebCore(workspaceId);
+    if (viaWebCore !== undefined) return viaWebCore;
     const query =
       workspaceId === undefined
         ? ''
@@ -81,6 +85,51 @@ async function loadCloudCapabilityCatalog(
   } catch {
     return null;
   }
+}
+
+/**
+ * The page's web core connection (CAN-6924), set by /chat and cleared by its
+ * cleanup. Account-bound by construction: /chat builds a new connection per
+ * account and auth generation, and its effect re-runs when that changes.
+ * shortcut: one module-level slot, last setter wins; thread the connection
+ * through the callers if a second page ever mounts one.
+ */
+let catalogWebCore: WebCoreConnection | null = null;
+
+export function setCloudCapabilityCatalogWebCore(
+  connection: WebCoreConnection | null,
+): void {
+  catalogWebCore = connection;
+}
+
+/**
+ * The catalog over the page's connection, or undefined to take the route:
+ * with none set, below revision 7, while it is not online (so a load never
+ * waits behind a connect or a reconnect), or when the read is refused.
+ */
+async function loadOverWebCore(
+  workspaceId: string | undefined,
+): Promise<CloudCapabilityCatalog | null | undefined> {
+  const connection = catalogWebCore;
+  if (
+    connection?.getSnapshot().state !== 'online' ||
+    (connection.schemaRevision?.('core.catalog.snapshot.get') ?? 1) <
+      CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION
+  )
+    return undefined;
+  const reply = await connection.invoker.request('core.catalog.snapshot.get', {
+    scope: workspaceId === undefined ? {} : { workspaceId },
+    // Any capability kind brings the catalog; collections keep the entries,
+    // which repeat it, small.
+    kinds: ['collection'],
+    includeUnavailable: true,
+    revision: CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
+  });
+  // A refusal, such as a catalog past the operation's bound, reads the route.
+  if (!reply.ok) return undefined;
+  return isRecord(reply.value)
+    ? cloudCapabilityCatalogOf(reply.value.capabilityCatalog)
+    : null;
 }
 
 /** The catalog a `/cloud/capabilities/catalog` response body carries. */

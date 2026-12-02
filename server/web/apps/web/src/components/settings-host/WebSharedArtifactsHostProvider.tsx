@@ -39,7 +39,7 @@ export function WebSharedArtifactsHostProvider({
       capabilities: { view: true, create: false },
       viewer: { signedIn: true, organizationIds: [] },
       // Not exercised: settings mounts no viewer. Still valid values.
-      frame: { remoteAssets: false, openLink: ignoreLink },
+      frame: { network: 'none', openLink: ignoreLink },
       resolvePdfAssets: resolveWebPdfPreviewAssets,
       absoluteUrl: sharedArtifactAbsoluteUrl,
       copyText: copySharedArtifactText,

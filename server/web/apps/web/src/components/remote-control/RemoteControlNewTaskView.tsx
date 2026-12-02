@@ -106,10 +106,7 @@ import { useCloudComposerWallet } from '@/components/chat/use-cloud-composer-ai-
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
 import { DEFAULT_WORKSPACE_NAME } from '@/components/chat/default-workspace-name';
-import {
-  DEFAULT_COWORK_WORKSPACE_NAME,
-  isDefaultCoworkWorkspaceId,
-} from '@canopy/protocol/ui-labels';
+import { isDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import {
   buildInputPayload,
   initializeInputValues,
@@ -985,16 +982,13 @@ export function RemoteControlNewTaskView({
   >();
   const guestDraftRestoreAttemptedRef = useRef(false);
   // CAN-7493: one funding gate for a signed-in New Task send to a cloud
-  // workspace. Legacy anonymous sessions and paired desktops never gate.
+  // workspace. Paired desktops never gate.
   const cloudWallet = useCloudComposerWallet();
   const canopyClient = useOptionalCanopyClient();
   const fundingGate = useSendFundingGate({
     surface: 'new_task',
     slot: 'new-task',
-    enabled:
-      cloudWallet !== null &&
-      !guestGate.isGuest &&
-      guestGate.accountKey !== undefined,
+    enabled: cloudWallet !== null && guestGate.accountKey !== undefined,
     accountKey: guestGate.accountKey,
     walletIdentity: cloudWallet?.identityKey ?? null,
     providerApiKeys: canopyClient?.capabilities.providerApiKeys === true,
@@ -1229,8 +1223,8 @@ export function RemoteControlNewTaskView({
       return;
     }
     // A send saved before sign-in (CAN-4769) queues only once the account is
-    // funded. Legacy anonymous sessions keep today's path and the 402 notice.
-    if (waitsOnFunding && !guestGate.isGuest) {
+    // funded.
+    if (waitsOnFunding) {
       fundingDraftRef.current = {
         draftRevision: draftHolder?.revision(),
         text: draft.text,
@@ -1241,20 +1235,9 @@ export function RemoteControlNewTaskView({
       setFundingPending(true);
       return;
     }
-    if (waitsOnFunding) {
-      // A legacy anonymous session sends now and buys through the 402 notice.
-      // Another tab that claimed it first already owns the send.
-      const claimed = claimPendingGuestSend(CHAT_SHELL_SESSION_ID);
-      clearGuestDraft(CHAT_SHELL_SESSION_ID);
-      if (!claimed) {
-        setSendOutstanding(null);
-        return;
-      }
-    }
     if (
       draft.tryItLaunch?.intent === 'stage-draft' &&
-      draft.autoSend !== true &&
-      !guestGate.isGuest
+      draft.autoSend !== true
     ) {
       // CAN-7493 (P1.8): a signed-in Try it stages a create whose first
       // message the server holds at 0 credits, so it meets the funding gate
@@ -1323,7 +1306,6 @@ export function RemoteControlNewTaskView({
     draftHolder,
     publishComposerDraft,
     guestGate.accountKey,
-    guestGate.isGuest,
     handoffSendPending,
   ]);
   // Reported UP, because the shell owns the conditional render that would
@@ -1623,9 +1605,6 @@ export function RemoteControlNewTaskView({
   const [resolvedSuggestedPrompts, setResolvedSuggestedPrompts] = useState<{
     workspaceLocalId: string;
     revision: number;
-    // Guest reads skip the workspace settings, so a sign-in on this mount
-    // must not reuse the guest answer.
-    isGuest: boolean;
     prompts: readonly SuggestedPrompt[] | null;
   } | null>(() =>
     firstScreenProject?.prompts === undefined
@@ -1633,7 +1612,6 @@ export function RemoteControlNewTaskView({
       : {
           workspaceLocalId: firstScreenProject.localId,
           revision: suggestedPromptsRevision,
-          isGuest: guestGate.isGuest,
           prompts: firstScreenProject.prompts,
         },
   );
@@ -1649,14 +1627,14 @@ export function RemoteControlNewTaskView({
   const heldPromptsKey =
     resolvedSuggestedPrompts === null
       ? null
-      : `${resolvedSuggestedPrompts.workspaceLocalId}\0${String(resolvedSuggestedPrompts.revision)}\0${String(resolvedSuggestedPrompts.isGuest)}`;
+      : `${resolvedSuggestedPrompts.workspaceLocalId}\0${String(resolvedSuggestedPrompts.revision)}`;
   useEffect(() => {
     if (!selectedWorkspaceLocalId || !resolveSuggestedPromptsForWorkspace) {
       return;
     }
     if (
       heldPromptsKey ===
-      `${selectedWorkspaceLocalId}\0${String(suggestedPromptsRevision)}\0${String(guestGate.isGuest)}`
+      `${selectedWorkspaceLocalId}\0${String(suggestedPromptsRevision)}`
     ) {
       return;
     }
@@ -1690,7 +1668,6 @@ export function RemoteControlNewTaskView({
           setResolvedSuggestedPrompts({
             workspaceLocalId: selectedWorkspaceLocalId,
             revision: suggestedPromptsRevision,
-            isGuest: guestGate.isGuest,
             // A project's set is a POOL, not a display list: the curated
             // Blueprints seed ten and this surface shows three. The generic
             // pool arrives already picked (the server calls the same
@@ -1711,7 +1688,6 @@ export function RemoteControlNewTaskView({
           setResolvedSuggestedPrompts({
             workspaceLocalId: selectedWorkspaceLocalId,
             revision: suggestedPromptsRevision,
-            isGuest: guestGate.isGuest,
             prompts: null,
           });
         }
@@ -1720,7 +1696,6 @@ export function RemoteControlNewTaskView({
       cancelled = true;
     };
   }, [
-    guestGate.isGuest,
     heldPromptsKey,
     resolveSuggestedPromptsForWorkspace,
     selectedWorkspaceLocalId,
@@ -1756,7 +1731,6 @@ export function RemoteControlNewTaskView({
     webCoreRef.current = webCore;
   }, [webCore]);
   const cloudDefaultsWorkspaceLocalId =
-    !guestGate.isGuest &&
     selectedWorkspaceLocalId !== undefined &&
     isCloudLocalId(selectedWorkspaceLocalId)
       ? selectedWorkspaceLocalId
@@ -1929,16 +1903,9 @@ export function RemoteControlNewTaskView({
    * In an effect rather than during render because it writes to a parent's
    * state, and reported as `null` on unmount so a top bar that outlives this
    * view cannot keep showing a label for a surface that is gone.
-   *
-   * A guest's destination is Chats, as on the composer pill this label stands
-   * in for at phone width, never the provisioned project's name (CAN-2989).
    */
   const selectedWorkspaceName =
-    selectedWorkspace === undefined
-      ? null
-      : guestGate.isGuest
-        ? DEFAULT_COWORK_WORKSPACE_NAME
-        : selectedWorkspace.name;
+    selectedWorkspace === undefined ? null : selectedWorkspace.name;
   useEffect(() => {
     if (!onSelectedWorkspaceLabelChange) return;
     onSelectedWorkspaceLabelChange(selectedWorkspaceName);
@@ -2254,7 +2221,7 @@ export function RemoteControlNewTaskView({
   // decides them with the same function from the server's reads.
   const controlsBase: NewTaskControlsBase = {
     projectDefaultModel,
-    isGuest: guestGate.isGuest,
+    isGuest: false,
     isCowork,
     targetIsCloud,
     cloudWorkspace: isCloudLocalId(selectedWorkspace?.localId ?? ''),
@@ -3087,26 +3054,11 @@ export function RemoteControlNewTaskView({
                         difference. Disabled rather than a live picker: there is
                         exactly one project and it does not exist yet, so a
                         menu here would open onto nothing. */}
-                  {/* A guest's chats list under Chats, not in a project, so
-                        the pill names the destination the rail shows them
-                        (CAN-2989). Signed-in keeps the provisioned project's
-                        name. */}
                   <ComposerWorkspacePlaceholder
-                    // A guest's destination is fixed. Signed in, before the
-                    // snapshot it is not known which project this is, so the
-                    // pill holds its place without naming one.
-                    label={
-                      guestGate.isGuest
-                        ? DEFAULT_COWORK_WORKSPACE_NAME
-                        : snapshotPending
-                          ? ''
-                          : DEFAULT_WORKSPACE_NAME
-                    }
-                    testId={
-                      guestGate.isGuest
-                        ? 'remote-control-new-task-workspace-guest'
-                        : 'remote-control-new-task-workspace-pending'
-                    }
+                    // Before the snapshot it is not known which project this
+                    // is, so the pill holds its place without naming one.
+                    label={snapshotPending ? '' : DEFAULT_WORKSPACE_NAME}
+                    testId="remote-control-new-task-workspace-pending"
                   />
                 </div>
               }
@@ -3707,46 +3659,36 @@ export function RemoteControlNewTaskView({
                 // deliberately not fixed here: with
                 // `hasWorktreeCreationAffordances` true this row carries enough
                 // controls to wrap to a second 40px line. That is the signed-in
-                // code-workspace case only — the guest cloud provision never
-                // sets it — so unifying it would cost more than it buys.
+                // code-workspace case only, so unifying it would cost more
+                // than it buys.
                 <div className={COMPOSER_FOOTER_ROW_CLASSNAME}>
-                  {guestGate.isGuest ? (
-                    // Guest provisioning exposes exactly one workspace. It is
-                    // not a project they can see or change, so use the same static
-                    // pill as the waiting branch and keep the footer still.
-                    <ComposerWorkspacePlaceholder
-                      label={DEFAULT_COWORK_WORKSPACE_NAME}
-                      testId="remote-control-new-task-workspace-guest"
-                    />
-                  ) : (
-                    <RemoteControlNewTaskSelector
-                      ariaLabel="Workspace"
-                      dataTestId="remote-control-new-task-workspace"
-                      disabled={submitting}
-                      icon={
-                        <WorkspaceGlyph className="h-5 w-5 shrink-0 fg-accent" />
-                      }
-                      value={selectedWorkspace.localId}
-                      noProjectValue={
-                        isDefaultCoworkWorkspaceId(selectedWorkspace.localId) &&
-                        isCowork &&
-                        targetCapabilities.standaloneChatCreate === true
-                          ? selectedWorkspace.localId
-                          : undefined
-                      }
-                      options={workspaces.map((workspace) => ({
-                        value: workspace.localId,
-                        label: workspace.name,
-                      }))}
-                      onChange={(nextWorkspaceLocalId) => {
-                        setWorkspaceLocalId(nextWorkspaceLocalId);
-                        // Preserve the typed draft across destination switches
-                        // (including code ↔ cowork); only target-scoped state
-                        // (branch, model, plugins, pipeline) resets.
-                        resetTargetDraft(DEFAULT_BASE_TARGET, true);
-                      }}
-                    />
-                  )}
+                  <RemoteControlNewTaskSelector
+                    ariaLabel="Workspace"
+                    dataTestId="remote-control-new-task-workspace"
+                    disabled={submitting}
+                    icon={
+                      <WorkspaceGlyph className="h-5 w-5 shrink-0 fg-accent" />
+                    }
+                    value={selectedWorkspace.localId}
+                    noProjectValue={
+                      isDefaultCoworkWorkspaceId(selectedWorkspace.localId) &&
+                      isCowork &&
+                      targetCapabilities.standaloneChatCreate === true
+                        ? selectedWorkspace.localId
+                        : undefined
+                    }
+                    options={workspaces.map((workspace) => ({
+                      value: workspace.localId,
+                      label: workspace.name,
+                    }))}
+                    onChange={(nextWorkspaceLocalId) => {
+                      setWorkspaceLocalId(nextWorkspaceLocalId);
+                      // Preserve the typed draft across destination switches
+                      // (including code ↔ cowork); only target-scoped state
+                      // (branch, model, plugins, pipeline) resets.
+                      resetTargetDraft(DEFAULT_BASE_TARGET, true);
+                    }}
+                  />
 
                   {hasWorktreeCreationAffordances &&
                     renderBaseBranchPicker('remote-control-new-task-branch')}

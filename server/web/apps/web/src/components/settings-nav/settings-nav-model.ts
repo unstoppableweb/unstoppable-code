@@ -1,5 +1,4 @@
 import {
-  buildSettingsNavGroups as buildSharedSettingsNavGroups,
   selectSettingsNavRow as selectSharedSettingsNavRow,
   settingsNavLogicalRowKey,
   type SettingsNavGroup as SharedSettingsNavGroup,
@@ -22,16 +21,13 @@ export type SettingsNavGroupId = SharedSettingsNavGroupId | 'admin';
 
 export type SettingsNavGroup = SharedSettingsNavGroup<SettingsNavGroupId>;
 
-/**
- * The web settings rail: the shared groups for the current scope (account
- * or organization), then Admin for ADMIN viewers.
- */
-export function buildSettingsNavGroups(
+/** The global Admin group, for ADMIN viewers; it closes the web rail. */
+export function adminNavGroups(
   model: SettingsNavModel,
 ): readonly SettingsNavGroup[] {
-  const groups: SettingsNavGroup[] = [...buildSharedSettingsNavGroups(model)];
-  if (model.adminVisible) {
-    groups.push({
+  if (!model.adminVisible) return [];
+  return [
+    {
       id: 'admin',
       label: 'Admin',
       ariaLabel: 'Admin',
@@ -43,9 +39,8 @@ export function buildSettingsNavGroups(
         disabled: false,
         attention: false,
       })),
-    });
-  }
-  return groups;
+    },
+  ];
 }
 
 function webLogicalRowKey(

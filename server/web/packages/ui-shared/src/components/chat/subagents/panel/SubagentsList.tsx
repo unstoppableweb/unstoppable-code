@@ -1,11 +1,4 @@
-import {
-  memo,
-  useId,
-  useMemo,
-  type JSX,
-  type MouseEvent,
-  type ReactNode,
-} from 'react';
+import { memo, useId, useMemo, type JSX, type MouseEvent } from 'react';
 import type {
   SubagentNode,
   SubagentSkipEdgeNode,
@@ -24,9 +17,11 @@ import {
 } from '../../../../primitives/DataTable';
 import { ControlButton, Button } from '../../../../primitives/Button';
 import {
-  DisclosureChevron,
-  DisclosureToggle,
-} from '../../../../primitives/Disclosure';
+  OutlineIndent,
+  OutlineRowToggle,
+  OutlineRowToggleSpacer,
+  OutlineTaskCell,
+} from '../../../../primitives/Outline';
 import { formatSubagentElapsed } from '../common/subagent-format';
 import { SubagentChangesLabel } from '../common/SubagentChangesLabel';
 import { SubagentHarnessMark } from '../common/SubagentHarnessMark';
@@ -192,37 +187,6 @@ export interface SubagentsListRowProps {
   readonly onOpenChat: (node: SubagentNode) => void;
 }
 
-function Indent({
-  depth,
-  absoluteDepth,
-}: {
-  readonly depth: number;
-  readonly absoluteDepth: number;
-}): JSX.Element | null {
-  if (depth === 0) return null;
-  const isCapped = depth > 4;
-  return (
-    <span
-      className="flex shrink-0 items-center justify-end pr-1 text-3xs tabular-nums fg-tertiary"
-      style={{ width: Math.min(depth, 4) * 16 }}
-      aria-label={
-        isCapped ? subagentsDepthAccessibleLabel(absoluteDepth) : undefined
-      }
-    >
-      {isCapped ? absoluteDepth : null}
-    </span>
-  );
-}
-
-/** The Task cell: its indent, toggle, mark and title on one line. */
-function TaskCell({ children }: { readonly children: ReactNode }): JSX.Element {
-  return (
-    <DataTableCell overflow="truncate" tone="primary">
-      <span className="flex min-w-0 items-center gap-1.5">{children}</span>
-    </DataTableCell>
-  );
-}
-
 /** Memoized list row, with capped indentation and a direct-open action. */
 export const SubagentsListRow = memo(function SubagentsListRow({
   node,
@@ -242,7 +206,6 @@ export const SubagentsListRow = memo(function SubagentsListRow({
   onOpenChat,
 }: SubagentsListRowProps): JSX.Element {
   const titleId = useId();
-  const toggleLabelId = useId();
   const openLabelId = useId();
   const workspace = subagentWorkspaceShortLabel(node);
   const showWorkspace = showWorkspaceDetails;
@@ -257,30 +220,22 @@ export const SubagentsListRow = memo(function SubagentsListRow({
       selected={selected}
       onActivate={(): void => onSelect(node)}
     >
-      <TaskCell>
-        <Indent depth={depth} absoluteDepth={absoluteDepth} />
+      <OutlineTaskCell>
+        <OutlineIndent
+          depth={depth}
+          absoluteDepth={absoluteDepth}
+          cappedLabel={subagentsDepthAccessibleLabel}
+        />
         {hasChildren && onToggleCollapsed ? (
-          <DisclosureToggle
-            variant="tree"
+          <OutlineRowToggle
             open={!collapsed}
-            aria-labelledby={`${toggleLabelId} ${titleId}`}
-            data-testid={`subagents-list-toggle-${node.id}`}
-            onClick={(event): void => {
-              event.stopPropagation();
-              onToggleCollapsed(node);
-            }}
-          >
-            <DisclosureChevron
-              direction={collapsed ? 'right' : 'down'}
-              size="sm"
-              animated
-            />
-            <span id={toggleLabelId} className="sr-only">
-              {subagentsToggleRowLabel(collapsed)}
-            </span>
-          </DisclosureToggle>
+            label={subagentsToggleRowLabel(collapsed)}
+            titleId={titleId}
+            dataTestId={`subagents-list-toggle-${node.id}`}
+            onToggle={() => onToggleCollapsed(node)}
+          />
         ) : (
-          <span className="w-4 shrink-0" />
+          <OutlineRowToggleSpacer />
         )}
         <SubagentStatusGlyph status={node.status} />
         <ControlButton
@@ -305,7 +260,7 @@ export const SubagentsListRow = memo(function SubagentsListRow({
             {subagentViaLabel(via)}
           </span>
         ) : null}
-      </TaskCell>
+      </OutlineTaskCell>
       {columns !== 'minimal' ? (
         <DataTableCell overflow="truncate">
           <span className={subagentStatusInk(node.status)}>
@@ -397,29 +352,16 @@ function WorkflowGroupToggle({
   readonly collapsed: boolean;
   readonly onToggleCollapsed?: (node: SubagentNode) => void;
 }): JSX.Element {
-  const labelId = useId();
   return onToggleCollapsed ? (
-    <DisclosureToggle
-      variant="tree"
+    <OutlineRowToggle
       open={!collapsed}
-      aria-labelledby={`${labelId} ${titleId}`}
-      data-testid={`subagents-list-toggle-${node.id}`}
-      onClick={(event): void => {
-        event.stopPropagation();
-        onToggleCollapsed(node);
-      }}
-    >
-      <DisclosureChevron
-        direction={collapsed ? 'right' : 'down'}
-        size="sm"
-        animated
-      />
-      <span id={labelId} className="sr-only">
-        {subagentsToggleRowLabel(collapsed)}
-      </span>
-    </DisclosureToggle>
+      label={subagentsToggleRowLabel(collapsed)}
+      titleId={titleId}
+      dataTestId={`subagents-list-toggle-${node.id}`}
+      onToggle={() => onToggleCollapsed(node)}
+    />
   ) : (
-    <span className="w-4 shrink-0" />
+    <OutlineRowToggleSpacer />
   );
 }
 
@@ -471,8 +413,12 @@ function SubagentWorkflowRunListRow({
       selected={selected}
       onActivate={(): void => onSelect(node)}
     >
-      <TaskCell>
-        <Indent depth={depth} absoluteDepth={absoluteDepth} />
+      <OutlineTaskCell>
+        <OutlineIndent
+          depth={depth}
+          absoluteDepth={absoluteDepth}
+          cappedLabel={subagentsDepthAccessibleLabel}
+        />
         {hasChildren && onToggleCollapsed ? (
           <WorkflowGroupToggle
             node={node}
@@ -481,7 +427,7 @@ function SubagentWorkflowRunListRow({
             onToggleCollapsed={onToggleCollapsed}
           />
         ) : (
-          <span className="w-4 shrink-0" />
+          <OutlineRowToggleSpacer />
         )}
         <SubagentWorkflowMark size={12} />
         <ControlButton
@@ -512,7 +458,7 @@ function SubagentWorkflowRunListRow({
         >
           {subagentWorkflowRunProgressNote(tree, node)}
         </span>
-      </TaskCell>
+      </OutlineTaskCell>
       {columns !== 'minimal' ? (
         <DataTableCell overflow="truncate">
           <SubagentWorkflowRunStatusText tree={tree} run={node} short />
@@ -566,8 +512,12 @@ function SubagentWorkflowPhaseListRow({
   const titleId = useId();
   return (
     <DataTableRow data-testid={`subagents-list-row-${node.id}`}>
-      <TaskCell>
-        <Indent depth={depth} absoluteDepth={absoluteDepth} />
+      <OutlineTaskCell>
+        <OutlineIndent
+          depth={depth}
+          absoluteDepth={absoluteDepth}
+          cappedLabel={subagentsDepthAccessibleLabel}
+        />
         {hasChildren && onToggleCollapsed ? (
           <WorkflowGroupToggle
             node={node}
@@ -576,7 +526,7 @@ function SubagentWorkflowPhaseListRow({
             onToggleCollapsed={onToggleCollapsed}
           />
         ) : (
-          <span className="w-4 shrink-0" />
+          <OutlineRowToggleSpacer />
         )}
         <span
           id={titleId}
@@ -592,7 +542,7 @@ function SubagentWorkflowPhaseListRow({
             , <SubagentWorkflowPhaseCountText tree={tree} phase={node} />
           </span>
         ) : null}
-      </TaskCell>
+      </OutlineTaskCell>
       {columns !== 'minimal' ? (
         <DataTableCell overflow="truncate">
           <SubagentWorkflowPhaseCountText tree={tree} phase={node} />

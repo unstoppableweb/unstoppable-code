@@ -75,6 +75,12 @@ export interface TurnTimerProps {
    */
   planCopy?: PlanCopyState;
   /**
+   * The finished turn's read aloud action (a `ChatReadAloudAction`, CAN-8467),
+   * right after Copy and visible at rest like it. Hosts pass it only where
+   * read aloud is available.
+   */
+  readAloud?: ReactNode;
+  /**
    * Clean chat look: the "…" menu (a {@link TurnMoreMenu}) with the turn's
    * less-used actions, after the inline icons.
    */
@@ -578,6 +584,7 @@ export function TurnTimer({
   stampAccessory,
   copyText,
   planCopy,
+  readAloud,
   moreMenu,
   modelLabel,
   inset = false,
@@ -666,6 +673,8 @@ export function TurnTimer({
     ) : replyToCopy !== undefined ? (
       <ChatCopyAction text={replyToCopy} dataTestId="turn-copy-message" />
     ) : undefined;
+  // Read aloud follows Copy on a finished turn only.
+  const readAloudAction = state === 'completed' ? readAloud : undefined;
   // Clean chat look: a finished turn's row drops "Completed in …", but a
   // failed, cancelled or interrupted turn keeps its outcome so it never
   // reads as done.
@@ -725,6 +734,7 @@ export function TurnTimer({
           the time, all in one quiet gray, the icons 2px apart; always in
           view, never only on hover. */}
       {(copyAction !== undefined ||
+        readAloudAction != null ||
         stampAccessory != null ||
         trailing != null ||
         moreMenu != null) && (
@@ -735,6 +745,7 @@ export function TurnTimer({
           className={`flex items-center gap-0.5 pointer-coarse:gap-4${outcomeShown ? '' : ' -ml-1.75'}`}
         >
           {copyAction}
+          {readAloudAction}
           <span
             data-testid="turn-actions-reveal"
             className={`flex items-center gap-0.5 pointer-coarse:gap-4${reveal ? ` ${reveal}` : ''}`}

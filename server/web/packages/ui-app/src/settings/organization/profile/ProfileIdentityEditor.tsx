@@ -234,10 +234,13 @@ export function NameEditor({
       <Button
         type="submit"
         size="compact"
-        disabled={busy || draft.trim().length < PROFILE_NAME_MIN_LENGTH}
+        disabled={draft.trim().length < PROFILE_NAME_MIN_LENGTH}
+        loading={busy}
+        loadingLabel="Saving…"
+        loadingSpinnerOnly
         data-testid="profile-name-save"
       >
-        {busy ? 'Saving…' : 'Save'}
+        Save
       </Button>
       <Button
         size="compact"

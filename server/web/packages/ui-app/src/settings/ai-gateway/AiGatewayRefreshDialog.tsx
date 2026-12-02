@@ -330,7 +330,10 @@ export function AiGatewayRefreshDialog({
             type="button"
             variant="primary"
             size="compact"
-            disabled={saving || chosen.length === 0 || overLimit}
+            disabled={chosen.length === 0 || overLimit}
+            loading={saving}
+            loadingLabel="Saving…"
+            loadingSpinnerOnly
             data-testid="ai-gateway-refresh-save"
             onClick={() => {
               if (savingRef.current) return;
@@ -342,7 +345,7 @@ export function AiGatewayRefreshDialog({
               });
             }}
           >
-            {saving ? 'Saving…' : 'Save'}
+            Save
           </Button>
         </div>
       </div>

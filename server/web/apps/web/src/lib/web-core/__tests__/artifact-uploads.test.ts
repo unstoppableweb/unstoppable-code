@@ -23,7 +23,20 @@ const mockBucket = {
   afterList: null as null | (() => Promise<void>),
   /** Runs once, after an object is read and before it is answered. */
   afterRead: null as null | (() => Promise<void>),
+  /** The error a call throws for its op and key, if any: the store fails. */
+  fail: null as null | ((op: string, key: string) => Error | undefined),
+  /** What `isObjectStoreAvailable('private')` answers. */
+  configured: true,
 };
+const mockConfigured = (op: string, key: string): void => {
+  const error = mockBucket.fail?.(op, key);
+  if (error !== undefined) throw error;
+};
+jest.mock('@/lib/object-storage/config', () => ({
+  ...jest.requireActual('@/lib/object-storage/config'),
+  isObjectStoreAvailable: (store: string) =>
+    store === 'private' && mockBucket.configured,
+}));
 jest.mock('@/lib/uploads/private-object-storage', () => ({
   writePrivateObject: async (input: {
     filePath: string;
@@ -31,6 +44,7 @@ jest.mock('@/lib/uploads/private-object-storage', () => ({
     ifAbsent?: boolean;
     ifGeneration?: string;
   }) => {
+    mockConfigured('write', input.filePath);
     if (input.ifAbsent === true && mockObjects.has(input.filePath))
       return false;
     if (
@@ -46,6 +60,7 @@ jest.mock('@/lib/uploads/private-object-storage', () => ({
     return true;
   },
   readPrivateObject: async (filePath: string) => {
+    mockConfigured('read', filePath);
     mockReads.count += 1;
     const object = mockObjects.get(filePath);
     if (object === undefined)
@@ -56,6 +71,7 @@ jest.mock('@/lib/uploads/private-object-storage', () => ({
     return object.bytes;
   },
   listPrivateObjects: async (prefix: string) => {
+    mockConfigured('list', prefix);
     const listed = [...mockObjects]
       .filter(([name]) => name.startsWith(prefix))
       .map(([name, { bytes, createdAt, generation }]) => ({
@@ -70,6 +86,7 @@ jest.mock('@/lib/uploads/private-object-storage', () => ({
     return listed;
   },
   deletePrivateObject: async (filePath: string, ifGeneration?: string) => {
+    mockConfigured('delete', filePath);
     if (
       ifGeneration !== undefined &&
       mockObjects.get(filePath)?.generation !== ifGeneration
@@ -224,6 +241,8 @@ describe('artifact uploads and deletes on the web core (CAN-6108)', () => {
     mockObjects.clear();
     mockBucket.afterList = null;
     mockBucket.afterRead = null;
+    mockBucket.fail = null;
+    mockBucket.configured = true;
     for (const fn of Object.values(mockCore)) fn.mockReset();
     mockCore.uploadSessionAttachment.mockImplementation(
       async (
@@ -298,6 +317,82 @@ describe('artifact uploads and deletes on the web core (CAN-6108)', () => {
       expect.objectContaining({ mediaType: 'text/plain' }),
     );
   });
+
+  // CAN-6924: a store failure, unset or failing, refused typed at the store
+  // call it hits; the earlier steps succeed.
+  const failing = (op: string, match: string, error?: Error) => {
+    mockBucket.fail = (call, key) =>
+      call === op && key.includes(match)
+        ? (error ?? new Error('The private bucket failed.'))
+        : undefined;
+  };
+  const notConfigured = {
+    ok: false,
+    error: {
+      kind: 'internal',
+      code: 'worker.artifact.upload.storageNotConfigured',
+      message: 'The operation failed.',
+      retry: { kind: 'never' },
+    },
+  };
+  const outage = (retry: string) => ({
+    ok: false,
+    error: {
+      kind: 'unavailable',
+      message: 'The operation failed.',
+      retry: { kind: retry },
+    },
+  });
+  const workspaceFile = {
+    artifactId: 'workspace-file:',
+    scope: { workspaceId: WORKSPACE },
+  };
+
+  it.each([
+    ['not configured', false, notConfigured],
+    ['failing', true, outage('same_idempotency_key')],
+  ] as const)(
+    'refuses an open typed when its listing fails while the store is %s, even with a 404 (CAN-6924)',
+    async (_store, configured, refused) => {
+      mockBucket.configured = configured;
+      // A configured bucket that is missing answers its listing with a 404.
+      failing(
+        'list',
+        'web-core-uploads/',
+        Object.assign(new Error('No such bucket'), { code: 404 }),
+      );
+      expect(
+        await call('worker.artifact.upload.open', openParams(workspaceFile)),
+      ).toMatchObject(refused);
+    },
+  );
+
+  it.each([
+    ['not configured', false, notConfigured],
+    ['failing', true, outage('same_request')],
+  ] as const)(
+    "refuses a workspace file's chunk write typed while the store is %s (CAN-6924)",
+    async (_store, configured, refused) => {
+      const uploadId = await opened(workspaceFile);
+      mockBucket.configured = configured;
+      failing('write', '/chunks/');
+      expect(await write(uploadId, 0, bytes)).toMatchObject(refused);
+    },
+  );
+
+  it.each([
+    ['not configured', false, notConfigured],
+    ['failing', true, outage('same_request')],
+  ] as const)(
+    "refuses a workspace file's commit typed when its commit marker's write fails while the store is %s (CAN-6924)",
+    async (_store, configured, refused) => {
+      const uploadId = await opened(workspaceFile);
+      expect(await write(uploadId, 0, bytes)).toMatchObject({ ok: true });
+      mockBucket.configured = configured;
+      failing('write', '/committed.json');
+      expect(await commit(uploadId)).toMatchObject(refused);
+    },
+  );
 
   it('uploads a workspace file keyed by its upload, and a new version of it', async () => {
     const uploadId = await opened({

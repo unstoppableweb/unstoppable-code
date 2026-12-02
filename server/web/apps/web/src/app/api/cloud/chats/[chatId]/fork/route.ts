@@ -23,7 +23,7 @@ interface RouteContext {
 export const POST = cloudRoute(
   'chats/[chatId]/fork',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
     const parsed = await readJsonObjectBody(request);
@@ -110,7 +110,9 @@ export const POST = cloudRoute(
         error instanceof CloudTerminalSourceConflictError ||
         (mode === 'continue' &&
           error instanceof CoreApiError &&
-          error.status === 409)
+          error.status === 409 &&
+          // An older-format chat (CAN-6924) answers as cloudRoute does.
+          error.code !== 'AGENT_CONVERSATION_PROTOCOL_MISMATCH')
       ) {
         return Response.json(
           {

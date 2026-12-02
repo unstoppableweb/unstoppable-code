@@ -195,7 +195,7 @@ function BalanceListRow({
  * History and the purchase at the trailing one, then the period's usage as a bar across
  * the page against the period's included credits, with the usage in words
  * under it and when the next monthly credits arrive. A plan that includes no
- * credits has no bar, only the usage sentence.
+ * credits draws the bar empty, with the usage sentence under it.
  */
 function BalanceSettingsRow({
   summary,
@@ -248,15 +248,20 @@ function BalanceSettingsRow({
           {canBuy ? purchase : null}
         </span>
       </div>
-      {included > 0 ? (
-        <ProgressBar
-          label="Used this period"
-          hideLabel
-          value={(used / included) * 100}
-          valueText={`${formatCredits(used)} of ${formatCredits(included)}`}
-          dataTestId="billing-ai-credits-usage"
-        />
-      ) : null}
+      {/* The bar always draws, empty when the plan includes no credits:
+          a meter with nothing on it shows its real control at zero, not a
+          gap (docs/design/feedback.md#empty-states; Daniil, 2026-11-30). */}
+      <ProgressBar
+        label="Used this period"
+        hideLabel
+        value={included > 0 ? (used / included) * 100 : 0}
+        valueText={
+          included > 0
+            ? `${formatCredits(used)} of ${formatCredits(included)}`
+            : 'No included credits'
+        }
+        dataTestId="billing-ai-credits-usage"
+      />
       {usedText !== null || arrives !== null ? (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-caption fg-secondary">
           {usedText !== null ? <span>{usedText}</span> : null}

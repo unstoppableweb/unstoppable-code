@@ -189,9 +189,16 @@ import {
 } from '@canopy/app-state/bots';
 import {
   BotsListPage,
+  BotsPinnedRows,
   BotsSidebarSection,
   BotWorkspaceUnavailable,
+  ReadOnlyBotSettingsDialog,
+  type BotOpenOrigin,
 } from '@canopy/ui-app/bots';
+import {
+  RemoteControlBotChat,
+  type BotContextProject,
+} from './remote-control-bot-chat';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
 import {
@@ -212,7 +219,6 @@ import {
   syncedInventoryPause,
   type SyncedInventoryPause,
 } from '@/lib/desktop-inventory/synced-inventory-client';
-import { useGuestGate } from '@/components/guest-gate';
 import {
   isRunInFlight,
   listInFlightScriptKeys,
@@ -221,7 +227,6 @@ import {
   type ScriptListEntry,
 } from './remote-control-scripts-panel';
 import { RemoteControlCodeViewerPanel } from './remote-control-shared-file-viewer';
-import { RemoteControlTopBarShare } from './remote-control-top-bar-share';
 import { remoteControlRawViewLabel } from './remote-control-raw-view-label';
 import {
   RemoteControlDetectedScriptsEntry,
@@ -688,15 +693,8 @@ interface RemoteControlShellProps {
    */
   composerFirstEmptyState?: boolean;
   /**
-   * A send was accepted by the pre-session composer and is crossing an auth
-   * navigation. Keep the composer-first surface visible while host state
-   * hydrates so its heading and progress slot do not disappear mid-handoff.
-   */
-  composerFirstHandoff?: boolean;
-  /**
-   * A send is crossing an auth navigation for any session. Seeds the New Task
-   * outstanding-send latch without the composer-first hold above, which stays
-   * guest-only so a returning account keeps its hydration guard.
+   * A send is crossing an auth navigation. Seeds the New Task outstanding-send
+   * latch; a returning account keeps its hydration guard.
    */
   handoffSendPending?: boolean;
   /**
@@ -1165,7 +1163,6 @@ function RemoteControlShellContent({
   newTaskTrailingSlot,
   chatEmptyState,
   composerFirstEmptyState = false,
-  composerFirstHandoff = false,
   handoffSendPending = false,
   newTaskHeading,
   suggestedPrompts,
@@ -1225,11 +1222,8 @@ function RemoteControlShellContent({
   // without a paired desktop; live cached rows (and every run) still win.
   // It is read for the selected computer (CAN-7441), so the menu never
   // offers another computer's pipelines; with none selected it reads the
-  // most recently synced one. A browser guest has no paired desktop and no
-  // synced inventory to read.
-  const { isGuest } = useGuestGate();
+  // most recently synced one.
   const syncedInventory = useSyncedDesktopInventory({
-    enabled: !isGuest,
     relayDeviceId: syncedInventoryRelayDeviceId ?? null,
   });
   const syncedPipelines = useMemo(
@@ -1544,6 +1538,14 @@ function RemoteControlShellContent({
   // The custom Bot whose page covers the center while `centerOverlay` is
   // 'bot'.
   const [shownBotId, setShownBotId] = useState<string | null>(null);
+  // The custom Bot whose read-only settings are open (BOTS-26).
+  const [botSettingsBotId, setBotSettingsBotId] = useState<string | null>(null);
+  // Each opening of a Bot's page, and the project chip it opens with when
+  // it came from a row pinned under that project (BOTS-09).
+  const [shownBotOpening, setShownBotOpening] = useState<{
+    readonly nonce: number;
+    readonly contextProject?: BotContextProject;
+  }>({ nonce: 0 });
   const [botsSectionCollapsed, setBotsSectionCollapsed] = useState(false);
   const [advisorSessionId, setAdvisorSessionId] = useState(sessionId);
   if (advisorSessionId !== sessionId) {
@@ -4644,25 +4646,27 @@ function RemoteControlShellContent({
     }
   };
 
-  const handleDispatchPipeline = (
+  // Rejects on failure so the shared picker stays open with its error.
+  const handleDispatchPipeline = async (
     workspaceLocalId: string,
     worktreeLocalId: string,
     pipelineLocalId: string,
-  ): void => {
-    if (commandsDisabled) return;
+  ): Promise<void> => {
+    if (commandsDisabled) throw new Error('Commands are unavailable.');
     const entry = listPipelinesForTarget(
       state,
       { workspaceLocalId, worktreeLocalId },
       syncedPipelines,
     ).find(({ pipeline }) => pipeline.localId === pipelineLocalId);
-    if (!entry) return;
-    void onSendCommand(
+    if (!entry) throw new Error('The workflow is no longer available.');
+    const result = await onSendCommand(
       buildPipelineRunCommand(
         entry.pipeline,
         workspaceLocalId,
         worktreeLocalId,
       ),
-    ).catch(() => {});
+    );
+    if (result.error) throw new Error(result.error);
   };
 
   const handleLoadClaudeMd = async (
@@ -5075,7 +5079,6 @@ function RemoteControlShellContent({
   // the delay to be shown it anyway.
   const composerFirstHydrating =
     composerFirstEligible &&
-    !composerFirstHandoff &&
     settleDecision === null &&
     (!chatContentQuiet || returningWorkspaceEvidence);
   // A FLAT workspace target has no worktrees to select, so the "select a
@@ -5383,6 +5386,16 @@ function RemoteControlShellContent({
       : null;
   if (centerOverlay === 'bot' && shownBot === null) setCenterOverlay(null);
   const shownBotVisible = !archivedOpen && shownBot !== null;
+  // Its settings close with the Bot's page.
+  if (
+    botSettingsBotId !== null &&
+    (!shownBotVisible || shownBot.botId !== botSettingsBotId)
+  )
+    setBotSettingsBotId(null);
+  // A directly controlled computer serves a custom Bot's chats through its
+  // client (CAN-8412); otherwise its page shows the "not available" note.
+  const botChatsServed =
+    remoteControlClient?.capabilities.appAdvisorChats === true;
   // The App Advisor overlay, the Bots list or a Bot's page covers the center.
   const centerCovered =
     appAdvisorOverlayVisible || botsListVisible || shownBotVisible;
@@ -6100,8 +6113,8 @@ function RemoteControlShellContent({
   // the shared Archive controls (CAN-8299) yet, so its rows have no menus. The default Bot's row opens the
   // App Advisor overlay as the Orchestrator row did. Any other Bot's row
   // opens that Bot's page (BOTS-09): its own glyph and name in the top bar,
-  // as on desktop, over a note that its chats can't load here yet, because
-  // the Portal reads and sends only the Orchestrator's. All Bots, and the
+  // as on desktop, over its Primary chat when the computer serves it
+  // (CAN-8412), or a note that its chats can't load here. All Bots, and the
   // page's Show in Bots list, open the Bots list focused on it.
   const openBotsList = (focusBotId: string | null): void => {
     sidebarDrawer.close();
@@ -6109,13 +6122,34 @@ function RemoteControlShellContent({
     setBotsListFocusId(focusBotId);
     setCenterOverlay('bots-list');
   };
-  const handleOpenBot = (botId: string): void => {
+  const handleOpenBot = (botId: string, origin?: BotOpenOrigin): void => {
     if (botId !== APP_ADVISOR_BOT_ID) {
       sidebarDrawer.close();
       onCloseArchived?.();
       setShownBotId(botId);
+      // A pinned row always opens its Bot with that project in the chip;
+      // the Bots section's row toggles the page.
+      const pinnedProject =
+        origin === undefined
+          ? undefined
+          : state.workspaces.find(
+              (workspace) => workspace.localId === origin.pinnedProjectId,
+            );
+      setShownBotOpening((current) => ({
+        nonce: current.nonce + 1,
+        ...(pinnedProject === undefined
+          ? {}
+          : {
+              contextProject: {
+                id: pinnedProject.localId,
+                name: pinnedProject.name,
+              },
+            }),
+      }));
       setCenterOverlay(
-        centerOverlay === 'bot' && shownBotId === botId ? null : 'bot',
+        origin === undefined && centerOverlay === 'bot' && shownBotId === botId
+          ? null
+          : 'bot',
       );
       return;
     }
@@ -6183,7 +6217,21 @@ function RemoteControlShellContent({
       // With Bots on, the shared Bots section replaces the Orchestrator row
       // (CAN-8318); its default Bot row opens the same overlay.
       ...(botsSectionVisible
-        ? { beforeProjectsSlot: botsSidebarSection }
+        ? {
+            beforeProjectsSlot: botsSidebarSection,
+            // Bots pinned to a paired computer's project, under its header
+            // (BOTS-08), as on desktop.
+            renderWorkspaceLeadingRows: (workspaceLocalId: string) =>
+              isCloudLocalId(workspaceLocalId) ? null : (
+                <BotsPinnedRows
+                  snapshot={botsSnapshot}
+                  projectId={workspaceLocalId}
+                  selectedBotId={shownBotVisible ? shownBot.botId : null}
+                  onOpenBot={handleOpenBot}
+                  touch={isMobile}
+                />
+              ),
+          }
         : {
             appAdvisorActive: appAdvisorOverlayVisible,
             onOpenAppAdvisor: (): void => {
@@ -6532,13 +6580,6 @@ function RemoteControlShellContent({
             worktreeLocalId,
           }
         : null;
-    // The top row's Share for the grid's focused file pane (CAN-8222); the
-    // mobile layout's overlay viewer keeps its own.
-    const shareWorktreeKey = remoteControlPanelWorktreeKey({
-      sessionId,
-      workspaceLocalId,
-      worktreeLocalId,
-    });
     const topBar = (
       <WorktreeTopBar
         {...(prHeader === null
@@ -6559,16 +6600,6 @@ function RemoteControlShellContent({
         launchStopping={pendingCancelWorktreeIds.has(worktreeLocalId)}
         commandsDisabled={workspaceScopedCommandsDisabled(workspaceLocalId)}
         hostActions={hostActions}
-        shareAction={
-          <RemoteControlTopBarShare
-            worktreeKey={shareWorktreeKey}
-            selection={
-              isMobile
-                ? null
-                : (worktreeCodeSelections.get(shareWorktreeKey) ?? null)
-            }
-          />
-        }
       />
     );
     // A failed git or PR action sits under the bar, never inside its 46px
@@ -6695,20 +6726,48 @@ function RemoteControlShellContent({
             snapshot={botsSnapshot}
             projects={botsListProjects}
             onOpenBot={handleOpenBot}
-            canOpenBot={(botId): boolean => botId === APP_ADVISOR_BOT_ID}
+            canOpenBot={(botId): boolean =>
+              botId === APP_ADVISOR_BOT_ID || botChatsServed
+            }
             focusBotId={botsListFocusId}
           />
         </div>
       )}
-      {shownBotVisible && (
+      {shownBotVisible && botChatsServed && remoteControlClient && (
+        <RemoteControlBotChat
+          key={`${shownBot.botId}:${shownBotOpening.nonce}`}
+          bot={shownBot}
+          client={remoteControlClient}
+          state={state}
+          sessionId=""
+          visibleStatus={visibleStatus}
+          commandsDisabled={appAdvisorCommandsDisabled}
+          onSendCommand={onSendCommand}
+          onOpenSettings={(): void => setBotSettingsBotId(shownBot.botId)}
+          initialContextProject={shownBotOpening.contextProject}
+          mobile={isMobile}
+          onClose={handleCloseAppAdvisor}
+          onOpenBotsList={(): void => openBotsList(shownBot.botId)}
+        />
+      )}
+      {shownBotVisible && !botChatsServed && (
         <BotWorkspaceUnavailable
           bot={shownBot}
           mobile={isMobile}
           onClose={handleCloseAppAdvisor}
           onOpenBotsList={(): void => openBotsList(shownBot.botId)}
+          onOpenSettings={(): void => setBotSettingsBotId(shownBot.botId)}
           testIdPrefix="remote-control-bot"
         />
       )}
+      {shownBotVisible && botSettingsBotId === shownBot.botId ? (
+        <ReadOnlyBotSettingsDialog
+          snapshot={botsSnapshot}
+          botId={shownBot.botId}
+          projects={botsListProjects}
+          onClose={(): void => setBotSettingsBotId(null)}
+        />
+      ) : null}
       {appAdvisorOverlayVisible && !appAdvisorAvailable && (
         <RemoteControlAppAdvisorConnectPrompt
           paired={false}
@@ -7035,7 +7094,7 @@ function RemoteControlShellContent({
                 }
                 suggestedPromptsRevision={suggestedPromptsRevision}
                 onSelectedWorkspaceLabelChange={setNewTaskWorkspaceLabel}
-                handoffSendPending={composerFirstHandoff || handoffSendPending}
+                handoffSendPending={handoffSendPending}
                 state={state}
                 // CAN-2865: so the pipeline picker is populated with no desktop
                 // currently paired. Live cached descriptors still win.
@@ -7084,9 +7143,9 @@ function RemoteControlShellContent({
                 }
                 snapshotPending={composerFirstHydrating}
                 // Established users only: the first-run composer (and its
-                // hydrating hold) and guests keep their own surfaces.
+                // hydrating hold) keeps its own surface.
                 continueSection={
-                  !isGuest && !composerFirstEligible ? (
+                  !composerFirstEligible ? (
                     <div className="empty:hidden">
                       <ContinueSection
                         attention={continueAttention}

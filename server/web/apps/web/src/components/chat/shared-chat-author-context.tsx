@@ -16,7 +16,10 @@ import {
   type ChatMessageAuthorResolver,
 } from '@canopy/ui-app';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
+import { CORE_CHAT_TURN_AUTHORS_MAX_IDS } from '@canopy/protocol/canopy-core';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import { webCoreRequest } from './web-core-requests';
 import {
   cloudChatLocalId,
   cloudExternalIdOf,
@@ -75,7 +78,33 @@ export interface SharedChatAuthorProviderProps {
     Record<string, OwnerSharedChatSummary>
   >;
   readonly isViewerAuthoredRequest?: (clientRequestId: string) => boolean;
+  /** The page's web core connection; null reads the route. */
+  readonly webCore?: WebCoreConnection | null;
   readonly children: ReactNode;
+}
+
+/**
+ * A batch's `{ authors }` body: over `core.chat.turn.authors.get` where the
+ * web core serves it (CAN-6924), else from the route; `{}` when the route
+ * refuses.
+ */
+export async function fetchTurnAuthors(
+  webCore: WebCoreConnection | null,
+  chatId: string,
+  clientRequestIds: readonly string[],
+): Promise<unknown> {
+  if (webCore?.serves?.('core.chat.turn.authors.get') === true)
+    return webCoreRequest(webCore, 'core.chat.turn.authors.get', {
+      chatId,
+      clientRequestIds,
+    });
+  const response = await fetchBackendUrl(
+    `/cloud/chats/${encodeURIComponent(chatId)}/turn-authors?clientRequestId=${clientRequestIds
+      .map(encodeURIComponent)
+      .join(',')}`,
+    { cache: 'no-store' },
+  );
+  return response.ok ? response.json() : {};
 }
 
 function readAuthorsResponse(
@@ -117,6 +146,7 @@ export function SharedChatAuthorProvider({
   sharedChatsById,
   ownerSharedChatsById,
   isViewerAuthoredRequest = NEVER_VIEWER_AUTHORED,
+  webCore = null,
   children,
 }: SharedChatAuthorProviderProps): JSX.Element {
   const cache = useRef(new Map<string, SharedChatAuthor | null>());
@@ -149,13 +179,13 @@ export function SharedChatAuthorProvider({
         const requestIds = remaining.map((request) => request.clientRequestId);
         let authors: Readonly<Record<string, SharedChatAuthor>> = {};
         try {
-          const response = await fetchBackendUrl(
-            `/cloud/chats/${encodeURIComponent(cloudExternalIdOf(chatId))}/turn-authors?clientRequestId=${requestIds
-              .map(encodeURIComponent)
-              .join(',')}`,
-            { cache: 'no-store' },
+          authors = readAuthorsResponse(
+            await fetchTurnAuthors(
+              webCore,
+              cloudExternalIdOf(chatId),
+              requestIds,
+            ),
           );
-          if (response.ok) authors = readAuthorsResponse(await response.json());
         } catch {
           // Attribution can trail the live event; the bounded retry handles both
           // an absent row and a transient lookup failure.
@@ -208,7 +238,7 @@ export function SharedChatAuthorProvider({
         remaining = retryRequests;
       }
     },
-    [viewerId],
+    [viewerId, webCore],
   );
   const request = useCallback(
     (chatId: string, clientRequestId: string, createdAtMs: number): void => {
@@ -267,8 +297,15 @@ export function SharedChatAuthorProvider({
         queuedByChat.current.clear();
         for (const [queuedChatId, queued] of batches) {
           const requests = [...queued.values()];
-          for (let index = 0; index < requests.length; index += 100) {
-            void lookupBatch(queuedChatId, requests.slice(index, index + 100));
+          for (
+            let index = 0;
+            index < requests.length;
+            index += CORE_CHAT_TURN_AUTHORS_MAX_IDS
+          ) {
+            void lookupBatch(
+              queuedChatId,
+              requests.slice(index, index + CORE_CHAT_TURN_AUTHORS_MAX_IDS),
+            );
           }
         }
       });

@@ -10,6 +10,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./client": "./src/client/index.ts",
+    "./bots": "./src/bots/index.ts",
     "./cost": "./src/cost/index.ts",
     "./events": "./src/events/index.ts",
     "./gating": "./src/gating/index.ts",

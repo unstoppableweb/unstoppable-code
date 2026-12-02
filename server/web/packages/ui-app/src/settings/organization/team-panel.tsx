@@ -6,7 +6,6 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { Check, Mail, Plus, Users, X } from '@canopy/ui-shared/icons/AppIcons';
 import {
   Stack,
-  Badge,
   Button,
   DelayedLoadingPlaceholder,
   EmptyState,
@@ -34,7 +33,6 @@ import {
 } from './team-api';
 import { ROLE_LABEL } from './team-role-label';
 import { OrganizationLogo } from './OrganizationLogo';
-import { joinClassNames } from './join-class-names';
 import { useMembershipChangeFollowUp } from './membership-change';
 import { resolveJoinedOrganization } from './resolve-joined-organization';
 import type { SettingsFailure } from '../errors';
@@ -261,16 +259,11 @@ export function TeamPanel({
 
       {status === 'ready' && invitations.length > 0 && (
         <div className="flex flex-col gap-3" data-testid="team-invitations">
-          <Stack gap="tight">
-            <Heading level={2} variant="title">
-              Pending invitations
-            </Heading>
-
-            <p className="text-xs fg-secondary">
-              You&apos;ve been invited to these organizations. Accept to join,
-              or decline to remove the invitation.
-            </p>
-          </Stack>
+          {/* The rows' Accept and Decline say what to do, so the heading
+              needs no explanation under it. */}
+          <Heading level={2} variant="title">
+            Pending invitations
+          </Heading>
 
           <ul className="flex flex-col gap-3">
             {invitations.map((invite) => {
@@ -292,21 +285,20 @@ export function TeamPanel({
                         <p className="truncate text-s font-medium fg-primary">
                           {invite.organizationName}
                         </p>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge tone="warning">Invited</Badge>
-                          <Badge>{ROLE_LABEL[invite.role]}</Badge>
-                          {invite.organizationTeamName && (
-                            <Badge>{invite.organizationTeamName}</Badge>
-                          )}
-                          <span
-                            className={joinClassNames(
-                              'text-xs fg-secondary',
-                              blockClassName,
-                            )}
-                          >
-                            from {invite.invitedByName}
+                        {/* One quiet line: the heading above already says
+                            these are invitations. */}
+                        <p className="truncate text-xs fg-secondary">
+                          {[
+                            ROLE_LABEL[invite.role],
+                            invite.organizationTeamName,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}{' '}
+                          · from{' '}
+                          <span className={blockClassName}>
+                            {invite.invitedByName}
                           </span>
-                        </div>
+                        </p>
                       </Stack>
                     </div>
                     <div className="flex items-center gap-2">
@@ -314,11 +306,13 @@ export function TeamPanel({
                         variant="secondary"
                         size="compact"
                         onClick={() => void handleRespond(invite, 'accept')}
-                        disabled={busy}
+                        loading={busy}
+                        loadingLabel="Joining…"
+                        loadingSpinnerOnly
                         data-testid="team-invitation-accept"
                       >
                         <Check size={13} />
-                        {busy ? 'Joining…' : 'Accept'}
+                        Accept
                       </Button>
                       <Button
                         variant="secondary"
@@ -430,15 +424,13 @@ function OrganizationRow({
       <div className="flex min-w-0 items-center gap-3">
         <OrganizationLogo name={org.name} logoUrl={org.logoUrl} size="xl" />
         <Stack gap="tight" className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-s font-medium fg-primary">
-              {org.name}
-            </span>
-            <Badge>{ROLE_LABEL[org.role]}</Badge>
-          </div>
+          <span className="truncate text-s font-medium fg-primary">
+            {org.name}
+          </span>
           <p className="text-xs fg-secondary">
-            {org.memberCount} {org.memberCount === 1 ? 'member' : 'members'} ·{' '}
-            {org.subTeamCount} {org.subTeamCount === 1 ? 'team' : 'teams'}
+            {ROLE_LABEL[org.role]} · {org.memberCount}{' '}
+            {org.memberCount === 1 ? 'member' : 'members'} · {org.subTeamCount}{' '}
+            {org.subTeamCount === 1 ? 'team' : 'teams'}
           </p>
         </Stack>
       </div>

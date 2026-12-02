@@ -58,6 +58,7 @@ import { TurnAgentArtifacts } from './agent-activity/TurnAgentArtifacts';
 import { TurnFiles } from './TurnFiles';
 import { remoteControlTurnApprovalWait } from './turn-approval-wait';
 import { useRemoteControlTurnPlanCopy } from './plan-turn-tool-calls';
+import { TurnReadAloudAction } from '../voice/TurnReadAloudAction';
 
 export function isTurnAwaitingFirstOutput(
   turnGroup: RemoteControlChatTurnGroup,
@@ -628,6 +629,15 @@ function TurnGroupViewImpl({
         ) : null}
       </ChatToolStepGroup>
     ) : null;
+  // Read aloud reads the reply's prose, even on a plan turn (CAN-8467).
+  const readAloud =
+    complete && replyCopyText.trim() !== '' ? (
+      <TurnReadAloudAction
+        key={`${turnGroup.userMessageId}:read-aloud`}
+        readKey={turnGroup.userMessageId}
+        text={replyCopyText}
+      />
+    ) : null;
   const fallbackCopy =
     planCopy !== undefined ? (
       <PlanCopyAction
@@ -873,6 +883,9 @@ function TurnGroupViewImpl({
                   ? { turnTimerPlanCopy: planCopy }
                   : { turnTimerCopyText: replyCopyText }
                 : {})}
+              {...(inTimerRow && readAloud !== null
+                ? { turnTimerReadAloud: readAloud }
+                : {})}
               {...(outcome === undefined
                 ? {}
                 : { turnTimerCompletionStatus: outcome })}
@@ -889,6 +902,7 @@ function TurnGroupViewImpl({
               <TurnFooterRow variant="actions" data-testid="chat-turn-actions">
                 <>
                   {fallbackCopy}
+                  {readAloud}
                   <TurnFooterReveal
                     completed={complete}
                     completionStatus={outcome}

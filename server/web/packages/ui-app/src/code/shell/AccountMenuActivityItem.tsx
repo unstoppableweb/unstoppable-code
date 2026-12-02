@@ -9,6 +9,7 @@ import { MenuItem, MenuItemIcon } from '@canopy/ui-shared/components';
 import {
   BarChart3,
   FeedIcon,
+  FileText,
   Plus,
   UserPlus,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -32,7 +33,7 @@ export function organizationCreatePath(): string {
 /**
  * The selected organization when the viewer may invite people into it (its
  * owners and admins), otherwise `null`. Both hosts' context switchers use
- * this so the Invite your team row means the same thing everywhere.
+ * this so the Invite people row means the same thing everywhere.
  */
 export function invitableOrganization(
   context: WorkspaceContext,
@@ -98,8 +99,32 @@ export function SidebarStatisticsMenuItem({
 }
 
 /**
- * The Invite your team row. One label in both scopes: Personal becomes a team
- * first (`create-team`), an organization only takes invitations (`invite`).
+ * The Digests row of the context switcher's organization actions: opens the
+ * selected organization's digests at `path`.
+ */
+export function SidebarDigestsMenuItem({
+  path,
+  onOpenPath,
+}: {
+  readonly path: string;
+  readonly onOpenPath: (path: string) => void;
+}): JSX.Element {
+  return (
+    <MenuItem
+      onClick={(): void => onOpenPath(path)}
+      data-testid="account-context-digests-row"
+    >
+      <MenuItemIcon>
+        <FileText size="xl" />
+      </MenuItemIcon>
+      Digests
+    </MenuItem>
+  );
+}
+
+/**
+ * The Invite people row. One label in both scopes: Personal becomes an
+ * organization first (`create-team`), an organization only takes invitations (`invite`).
  */
 export function SidebarInviteTeamMenuItem({
   kind,
@@ -120,7 +145,7 @@ export function SidebarInviteTeamMenuItem({
       <MenuItemIcon>
         <UserPlus size="xl" />
       </MenuItemIcon>
-      Invite your team
+      Invite people
     </MenuItem>
   );
 }

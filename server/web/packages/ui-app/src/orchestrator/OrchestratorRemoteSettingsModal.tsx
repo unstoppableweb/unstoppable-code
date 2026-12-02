@@ -2,6 +2,7 @@
 import { useRef, type JSX } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
+  useOptionalCanopyClient,
   useOrchestratorRemoteSettings,
   type OrchestratorRemoteSettingsSource,
 } from '@canopy/app-state';
@@ -25,7 +26,9 @@ import {
   ORCHESTRATOR_PLUGINS_LABEL,
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
   orchestratorPluginsCountText,
+  orchestratorStartModelRowCopy,
 } from '@canopy/ui-shared/lib';
+import { InsertOrchestrationGuidance } from './InsertOrchestrationGuidance';
 import { OrchestratorSettingsModal } from './OrchestratorSettingsModal';
 
 export interface OrchestratorRemoteSettingsModalProps extends OrchestratorRemoteSettingsSource {
@@ -52,8 +55,27 @@ export function OrchestratorRemoteSettingsModal({
     saveDefaults,
   } = draft;
   const modelSelectRef = useRef<HTMLButtonElement>(null);
+  // The paired computer has Bots on: the access setting covers every Bot,
+  // and the default Bot's instructions offer the orchestration guidance.
+  const botsEnabled = useOptionalCanopyClient()?.capabilities.bots === true;
+  // The same copy as the desktop dialog: with Bots on the paired computer the
+  // row is the Default Bot model (CAN-7405).
+  const modelRowCopy = orchestratorStartModelRowCopy(
+    settings?.modelScope === 'default-bot',
+  );
   return (
     <OrchestratorSettingsModal
+      instructionsAction={
+        botsEnabled && settings !== null ? (
+          <InsertOrchestrationGuidance
+            value={settings.instructions}
+            onChange={(instructions): void =>
+              setSettings({ ...settings, instructions })
+            }
+            testId="remote-control-app-advisor-insert-guidance"
+          />
+        ) : undefined
+      }
       onClose={onClose}
       testIdPrefix="remote-control-app-advisor"
       formLayout="flow"
@@ -80,7 +102,11 @@ export function OrchestratorRemoteSettingsModal({
             {settings.modelFallback ? (
               <ModelReplacedNotice
                 {...settings.modelFallback}
-                scope="orchestrator"
+                scope={
+                  settings.modelScope === 'default-bot'
+                    ? 'defaultBot'
+                    : 'orchestrator'
+                }
                 computerLabel="the connected computer"
                 onChooseModel={(): void => {
                   modelSelectRef.current?.focus();
@@ -92,17 +118,16 @@ export function OrchestratorRemoteSettingsModal({
             <div className="flex items-start justify-between gap-4">
               <Stack gap="tight">
                 <Heading level={2} variant="title">
-                  Default model
+                  {modelRowCopy.title}
                 </Heading>
                 <p className="text-s fg-secondary">
-                  Model and thinking level used for new {ORCHESTRATOR_LABEL}{' '}
-                  chats.
+                  {modelRowCopy.description}
                 </p>
               </Stack>
               <div className="flex items-center gap-2">
                 <SettingsSelect
                   ref={modelSelectRef}
-                  aria-label="Default model"
+                  aria-label={modelRowCopy.title}
                   width="field"
                   options={settings.availableModels
                     .filter((model) => model.kind !== 'agent')
@@ -166,6 +191,7 @@ export function OrchestratorRemoteSettingsModal({
             </div>
             {settings.projectAgentAccess ? (
               <AppAdvisorProjectAgentAccessControl
+                subject={botsEnabled ? 'bots' : 'orchestrator'}
                 value={settings.projectAgentAccess}
                 ownerOptions={settings.projectAgentAccessOwnerOptions ?? []}
                 onChange={handleProjectAgentAccessChange}

@@ -1,3 +1,4 @@
+import { APP_ADVISOR_BOT_ID } from './chat-targets';
 import type { WorkspaceContext } from './workspace-context';
 
 // Product-level UI feature labels. Fixed product labels, not brand-configurable.
@@ -76,6 +77,27 @@ export const ORCHESTRATOR_FORMER_LABEL = 'App Advisor';
 // The name agents learn the feature by, at the first point a prompt introduces
 // it. Later mentions in the same prompt use ORCHESTRATOR_LABEL.
 export const ORCHESTRATOR_AGENT_NAME = `${ORCHESTRATOR_LABEL} (formerly ${ORCHESTRATOR_FORMER_LABEL})`;
+
+// A custom Bot the host cannot name (Bots off in Labs, or the Bot deleted).
+// Never the Orchestrator's name: the work did not go to the Orchestrator.
+export const UNNAMED_BOT_LABEL = 'a Bot';
+
+/**
+ * The name to show for the Bot that work goes to (CAN-8615): the
+ * Orchestrator for the default Bot or no Bot, a custom Bot's own name from
+ * the host's lookup, and {@link UNNAMED_BOT_LABEL} when the lookup cannot
+ * name it. Workflow forms and Bot chat notifications all name a Bot here.
+ */
+export function botTargetName(
+  botId: string | null | undefined,
+  nameOf: (botId: string) => string | null | undefined,
+): string {
+  if (botId === null || botId === undefined || botId === '') {
+    return ORCHESTRATOR_LABEL;
+  }
+  if (botId === APP_ADVISOR_BOT_ID) return ORCHESTRATOR_LABEL;
+  return nameOf(botId) ?? UNNAMED_BOT_LABEL;
+}
 
 /**
  * Whether a stored or remote-fed label names Orchestrator under its current or

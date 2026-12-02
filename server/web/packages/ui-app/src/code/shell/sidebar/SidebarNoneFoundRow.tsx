@@ -39,7 +39,7 @@ export function SidebarNoneFoundRow({
       <span aria-hidden="true" className={SIDEBAR_ROW_LEADING_SLOT_CLASSNAME} />
       <span
         data-testid={labelTestId}
-        className="min-w-0 flex-1 truncate text-s font-normal fg-quaternary"
+        className="min-w-0 flex-1 truncate-fade text-s font-normal fg-quaternary"
       >
         {label}
       </span>

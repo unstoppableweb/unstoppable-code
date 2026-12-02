@@ -332,6 +332,41 @@ export const WorkerPipelineExecutionEventsItemSchema = z.discriminatedUnion(
   ],
 );
 
+export const PIPELINE_SANDBOX_WORKER_ERROR_CODES = {
+  invalid_sandbox_state: 'worker.pipeline.invalidSandboxState',
+  sandbox_state_unavailable: 'worker.pipeline.sandboxStateUnavailable',
+  unsafe_sandbox_path: 'worker.pipeline.unsafeSandboxPath',
+  sandbox_worktree_required: 'worker.pipeline.sandboxWorktreeRequired',
+} as const;
+
+export type PipelineSandboxErrorCode =
+  keyof typeof PIPELINE_SANDBOX_WORKER_ERROR_CODES;
+
+export function isPipelineSandboxErrorCode(
+  code: unknown,
+): code is PipelineSandboxErrorCode {
+  return (
+    typeof code === 'string' &&
+    Object.prototype.hasOwnProperty.call(
+      PIPELINE_SANDBOX_WORKER_ERROR_CODES,
+      code,
+    )
+  );
+}
+
+export function pipelineSandboxErrorCodeFromWorker(
+  code: unknown,
+): PipelineSandboxErrorCode | undefined {
+  for (const candidate of Object.keys(PIPELINE_SANDBOX_WORKER_ERROR_CODES)) {
+    if (
+      isPipelineSandboxErrorCode(candidate) &&
+      PIPELINE_SANDBOX_WORKER_ERROR_CODES[candidate] === code
+    )
+      return candidate;
+  }
+  return undefined;
+}
+
 export const WorkerPipelineExecutionErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z
@@ -339,6 +374,7 @@ export const WorkerPipelineExecutionErrorSchema =
         'worker.pipeline.executionNotFound',
         'worker.pipeline.launchUnavailable',
         'worker.pipeline.startFailed',
+        ...Object.values(PIPELINE_SANDBOX_WORKER_ERROR_CODES),
         'worker.pipeline.launchRefused',
         'worker.pipeline.modelStepsUnsupported',
         'worker.pipeline.hostUnavailable',
@@ -540,6 +576,7 @@ export const WorkerPipelineControlErrorSchema = CanopyErrorPayloadSchema.extend(
         'worker.pipeline.executionNotFound',
         'worker.pipeline.launchUnavailable',
         'worker.pipeline.controlFailed',
+        ...Object.values(PIPELINE_SANDBOX_WORKER_ERROR_CODES),
         // A cloud runner's resume and retry (CAN-6103): its launch, host and owner.
         'worker.pipeline.launchRefused',
         'worker.pipeline.hostUnavailable',

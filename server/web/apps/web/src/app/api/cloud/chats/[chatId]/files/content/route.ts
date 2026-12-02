@@ -19,9 +19,7 @@ interface RouteContext {
 export const GET = cloudRoute(
   'chats/[chatId]/files/content',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
     const parsed = parseCloudSessionFileReadQuery(new URL(request.url));
@@ -49,9 +47,7 @@ export const GET = cloudRoute(
 export const PUT = cloudRoute(
   'chats/[chatId]/files/content',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
     return writeCloudSessionFile({ userId: auth.user.id, chatId, request });

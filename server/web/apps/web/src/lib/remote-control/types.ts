@@ -10,6 +10,7 @@ import {
   REMOTE_CONTROL_WORKTREE_CREATE_REFUSAL_REASONS,
   type RemoteControlWorktreeCreateRefusalReason,
 } from '@canopy/protocol/remote-control/shell';
+import type { BotId } from '@canopy/protocol/chat-targets';
 import type { SuggestionsUpdate } from '@canopy/protocol/suggestions';
 import type { SelectionRefOwner } from '@canopy/protocol/plugins';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
@@ -1131,6 +1132,8 @@ export interface RemoteControlAskUserQuestionAnswer {
 
 /** Payload for `portal.app_advisor.send`. */
 export interface RemoteControlAppAdvisorSendPayload {
+  /** The Bot this send addresses; omitted for the Orchestrator. */
+  botId?: BotId;
   workEntryId?: string;
   chatId?: string;
   userMessageId?: string;
@@ -1142,10 +1145,14 @@ export interface RemoteControlAppAdvisorSendPayload {
   pluginSelections?: RemoteControlChatTabPluginSelections;
   providerType?: RemoteControlChatAgentProviderType;
   inputMode?: 'typed' | 'voice';
+  /** A custom Bot's project chip, for this message only (BOTS-09). */
+  contextProjectId?: string;
 }
 
 /** Chat-only routing target shared by the App Advisor tab commands. */
 export interface RemoteControlAppAdvisorChatTarget {
+  /** The Bot whose chat this targets; omitted for the Orchestrator. */
+  botId?: BotId;
   chatId: string;
 }
 

@@ -21,7 +21,7 @@ export const runtime = 'nodejs';
 export const GET = cloudRoute(
   'credits/recovery',
   async (request: Request): Promise<Response> => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     let ownerOrganization;

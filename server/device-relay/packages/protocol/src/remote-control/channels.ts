@@ -102,6 +102,8 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'terminal:spawned',
   'tracked-plans:list',
   'tracked-plans:updated',
+  'voice-call:event',
+  'voice-call:signal',
   'work-entries:create',
   'work-entries:list',
   'workspace-items:delete-attachment',

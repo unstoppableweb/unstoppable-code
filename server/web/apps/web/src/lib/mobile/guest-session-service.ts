@@ -44,11 +44,8 @@ function readClientDeviceId(body: unknown): string | null {
 }
 
 /**
- * Mobile guests require the browser-guest flag as well as their own. Anonymous
- * sessions reach cloud mutations (`cloudSurfaceRefusal` in
- * `lib/observability/api-route.ts`), which stay closed behind
- * `canopy-web-browser-guests` until REG-2780; the mobile flag only narrows
- * that, never opens it.
+ * Mobile guests require the browser-guest flag as well as their own: the
+ * mobile flag only narrows `canopy-web-browser-guests`, never opens it.
  */
 async function isMintOpen(): Promise<boolean> {
   const [browser, mobile] = await Promise.all([

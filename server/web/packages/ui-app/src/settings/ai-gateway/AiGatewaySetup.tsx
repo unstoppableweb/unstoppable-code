@@ -349,11 +349,14 @@ export function AiGatewaySetup({
             type="button"
             variant="primary"
             size="compact"
-            disabled={connecting || baseUrl.trim().length === 0}
+            disabled={baseUrl.trim().length === 0}
+            loading={connecting}
+            loadingLabel="Connecting…"
+            loadingSpinnerOnly
             data-testid="ai-gateway-connect"
             onClick={() => void connect(preset)}
           >
-            {connecting ? 'Connecting…' : 'Connect'}
+            Connect
           </Button>
         </div>
       </div>
@@ -654,11 +657,14 @@ export function AiGatewaySetup({
           type="button"
           variant="primary"
           size="compact"
-          disabled={saving || chosen.length === 0 || overLimit}
+          disabled={chosen.length === 0 || overLimit}
+          loading={saving}
+          loadingLabel="Saving…"
+          loadingSpinnerOnly
           data-testid="ai-gateway-save"
           onClick={() => void save()}
         >
-          {saving ? 'Saving…' : 'Save'}
+          Save
         </Button>
       </div>
     </div>

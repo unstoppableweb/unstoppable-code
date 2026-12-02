@@ -16,9 +16,6 @@ jest.mock('@/lib/agent-actions/cloud-agent-backend', () => ({}));
 jest.mock('@/lib/cloud/cloud-chat-actor', () => ({
   CloudChatActorInputError: class extends Error {},
 }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 jest.mock('@/lib/cloud/cloud-chat-access', () => ({
   resolveCloudChatAccess: async () => ({
     actor: { isOwner: true, capabilities: ['VIEW', 'PROMPT'] },
@@ -37,6 +34,7 @@ jest.mock('@/lib/cloud/cloud-service', () => ({
 
 import { CORE_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { CloudModelLockedError } from '@/lib/cloud/model-library-error';
+import { ModelPolicyDeniedError } from '@/lib/model-policy/model-policy-service';
 import { WEB_CORE_CHAT_HANDLERS } from '../chat';
 import { outcome, webCoreTestSession } from './outcome';
 
@@ -116,6 +114,18 @@ describe('a cloud chat model change on core.chat.update (CAN-6092)', () => {
           code: 'model_locked',
           recovery: 'add_credits',
         },
+      },
+    });
+  });
+
+  it("refuses a model the organization's policy blocks under the route's code, so the page shows its sentence (CAN-6924)", async () => {
+    mockSetModel.mockRejectedValue(new ModelPolicyDeniedError());
+    await expect(setModel()).resolves.toMatchObject({
+      ok: false,
+      error: {
+        kind: 'permission_denied',
+        message: 'This model is blocked by your organization policy.',
+        details: { reason: 'cloud_refused', cloudCode: 'model_policy_blocked' },
       },
     });
   });

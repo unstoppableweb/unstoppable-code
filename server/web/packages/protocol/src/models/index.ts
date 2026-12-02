@@ -35,6 +35,7 @@ export * from './cloud-model-catalog';
 export * from './guest-model-access';
 export * from './model-library-access';
 export * from './model-id';
+export * from './read-model-catalog';
 
 /**
  * The concrete providers a projected catalog model can belong to. Mirrors the

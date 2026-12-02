@@ -267,7 +267,7 @@ function noticeTemplateData(
   return {
     ...data,
     organizationName: notice.organization.name,
-    pageUrl: `${baseUrl}/organization/${encodeURIComponent(notice.organization.externalId)}/settings?tab=connectors`,
+    pageUrl: `${baseUrl}/organization/${encodeURIComponent(notice.organization.externalId)}/settings?tab=integrations`,
   };
 }
 

@@ -23,7 +23,9 @@
  * trigger one refresh and both get the new token, a refused refresh token
  * disables the install, responses with nothing to store still report
  * `installed`, a failed save reports `failed`, and no token reaches a redirect
- * or log line. A workspace in `SLACK_EVENTS_FORWARD_TEAM_IDS` (CAN-7905)
+ * or log line. The install keeps the workspace's name, cleaned (CAN-8455),
+ * and a peek at the token (for reads that can skip a Slack call) never
+ * refreshes or disables it. A workspace in `SLACK_EVENTS_FORWARD_TEAM_IDS` (CAN-7905)
  * stores nothing after the exchange, with or without a bot token, logs the
  * refusal, makes no further Slack call (nothing is revoked) and reports
  * `forwarded`, while other workspaces still install.
@@ -52,7 +54,7 @@ import {
   type SlackBotInstallDisabledReason,
   type SlackBotInstallStore,
 } from '@/lib/slack/bot-installs';
-import { getSlackBotToken } from '@/lib/slack/bot-token';
+import { getSlackBotToken, peekSlackBotToken } from '@/lib/slack/bot-token';
 
 const logs: { level: string; message: string; meta: unknown }[] = [];
 
@@ -385,6 +387,21 @@ describe('stored Slack bot install', () => {
     );
   });
 
+  it("saves the workspace's name, cleaned, and none for a blank one", async () => {
+    stubSlack(botResponse({ team: { id: TEAM_A, name: ' Test\u0007 team ' } }));
+    const store = memoryStore();
+    await install(store);
+    expect(store.rows.get(`${TEAM_A}/${APP}`)).toEqual(
+      expect.objectContaining({ teamName: 'Test team' }),
+    );
+
+    stubSlack(botResponse({ team: { id: TEAM_B, name: '  ' } }));
+    await install(store);
+    expect(store.rows.get(`${TEAM_B}/${APP}`)).toEqual(
+      expect.objectContaining({ teamName: null }),
+    );
+  });
+
   it('stops every read after a disable, and a reinstall re-enables it', async () => {
     const store = memoryStore();
     await install(store);
@@ -685,6 +702,27 @@ describe('rotating Slack bot token', () => {
       getSlackBotToken(TEAM_A, APP, { store, now: later }),
     ).resolves.toBeNull();
     expect(refreshRequests).toHaveLength(1);
+  });
+
+  it('peeks at a valid token, and never refreshes or disables one due for refresh', async () => {
+    const store = memoryStore();
+    const expiresAt = await installRotating(store);
+    await expect(peekSlackBotToken(TEAM_A, APP, { store })).resolves.toEqual(
+      expect.objectContaining({ botToken: TOKEN_A }),
+    );
+
+    refreshBody = { ok: false, error: 'invalid_refresh_token' };
+    const later = (): Date => new Date(expiresAt.getTime() + HOUR_MS);
+    await expect(
+      peekSlackBotToken(TEAM_A, APP, { store, now: later }),
+    ).resolves.toBeNull();
+    expect(refreshRequests).toHaveLength(0);
+    expect(store.rows.get(`${TEAM_A}/${APP}`)).toEqual(
+      expect.objectContaining({
+        disabledAt: null,
+        refreshTokenEnc: expect.any(String),
+      }),
+    );
   });
 });
 

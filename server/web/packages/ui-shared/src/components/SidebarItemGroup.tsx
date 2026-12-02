@@ -223,7 +223,7 @@ export function SidebarItemGroupHeader({
         <span
           id={`${contentId}-label`}
           // A group's name is the person's own: replay masks it, and its title.
-          className={`${REPLAY_MASK_CLASS} ${labelHidden ? 'sr-only' : 'truncate'}`}
+          className={`${REPLAY_MASK_CLASS} ${labelHidden ? 'sr-only' : 'truncate-fade'}`}
           title={labelHidden ? undefined : group.name}
         >
           {labelHidden ? `${group.name}, ${countLabel}` : label}
@@ -264,6 +264,14 @@ export function SidebarItemGroupHeader({
             revealOnItemHover={!menuOpen}
             coarsePointerTarget
             aria-label={`More actions for ${group.name}`}
+            // The tooltip portals outside the masked header, so the name in
+            // it carries the mask itself.
+            tooltipLabel={
+              <>
+                More actions for{' '}
+                <span className={REPLAY_MASK_CLASS}>{group.name}</span>
+              </>
+            }
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={onMenu}
@@ -296,6 +304,7 @@ function sidebarItemGroupMenuItems({
   unitLabel,
   fromRail,
   canCreate,
+  canEdit,
   onEdit,
   onToggle,
   onCreate,
@@ -305,20 +314,23 @@ function sidebarItemGroupMenuItems({
   unitLabel: SidebarItemGroupUnitLabel;
   fromRail: boolean;
   canCreate: boolean;
+  canEdit: boolean;
   onEdit: () => void;
   onToggle: () => void;
   onCreate: () => void;
   onUngroup: () => void;
 }): ActionMenuItem<SidebarItemGroupMenuKey>[] {
-  const items: ActionMenuItem<SidebarItemGroupMenuKey>[] = [
-    {
-      key: 'edit',
-      label: 'Edit group…',
-      icon: <SettingsIcon />,
-      onSelect: onEdit,
-      testId: 'sidebar-item-group-edit',
-    },
-  ];
+  const items: ActionMenuItem<SidebarItemGroupMenuKey>[] = canEdit
+    ? [
+        {
+          key: 'edit',
+          label: 'Edit group…',
+          icon: <SettingsIcon />,
+          onSelect: onEdit,
+          testId: 'sidebar-item-group-edit',
+        },
+      ]
+    : [];
   if (fromRail) {
     items.push({
       key: 'toggle',
@@ -364,6 +376,7 @@ export function SidebarItemGroupMenu({
   onCreate,
   onUngroup,
   canCreate = true,
+  canEdit = true,
 }: {
   group: GroupData;
   count: number;
@@ -379,6 +392,8 @@ export function SidebarItemGroupMenu({
   onUngroup: () => void;
   /** Offer "New … in group". Default `true`. */
   canCreate?: boolean;
+  /** Offer "Edit group…". Default `true`. */
+  canEdit?: boolean;
 }): JSX.Element {
   return (
     <Menu
@@ -394,7 +409,10 @@ export function SidebarItemGroupMenu({
     >
       {fromRail && group.labelHidden && (
         <MenuLabel>
-          {group.name} · {sidebarItemGroupCountLabel(count, unitLabel)}
+          {/* The person's own group name: the menu sits outside the masked
+              sidebar, so it masks the name itself. */}
+          <span className={REPLAY_MASK_CLASS}>{group.name}</span> ·{' '}
+          {sidebarItemGroupCountLabel(count, unitLabel)}
         </MenuLabel>
       )}
       <ActionMenuRowStyle>
@@ -404,6 +422,7 @@ export function SidebarItemGroupMenu({
             unitLabel,
             fromRail: fromRail === true,
             canCreate,
+            canEdit,
             onEdit: (): void => {
               onEdit();
               // Hand focus back to the header, as a Menu pick does.
@@ -612,29 +631,34 @@ export function SidebarItemGroupEditor({
         >
           <FormField label="Group name">
             {(control) => (
-              <TextInput
-                {...control}
-                ref={inputRef}
-                value={name}
-                placeholder={placeholder}
-                readOnly={saving}
-                data-testid="sidebar-item-group-name"
-                onChange={(event): void => {
-                  const nextName = event.target.value;
-                  // The first custom name shows by default for an unnamed group.
-                  edit({
-                    name: nextName,
-                    ...(!canShowName ? { labelHidden: false } : {}),
-                  });
-                }}
-                onKeyDown={(event): void => {
-                  if (
-                    event.key === 'Enter' &&
-                    (event.nativeEvent.isComposing || event.keyCode === 229)
-                  )
-                    event.preventDefault();
-                }}
-              />
+              // The editor portals outside the masked sidebar, and the
+              // placeholder can carry a group's stored name: the field
+              // masks it itself (CAN-8400).
+              <div className={REPLAY_MASK_CLASS}>
+                <TextInput
+                  {...control}
+                  ref={inputRef}
+                  value={name}
+                  placeholder={placeholder}
+                  readOnly={saving}
+                  data-testid="sidebar-item-group-name"
+                  onChange={(event): void => {
+                    const nextName = event.target.value;
+                    // The first custom name shows by default for an unnamed group.
+                    edit({
+                      name: nextName,
+                      ...(!canShowName ? { labelHidden: false } : {}),
+                    });
+                  }}
+                  onKeyDown={(event): void => {
+                    if (
+                      event.key === 'Enter' &&
+                      (event.nativeEvent.isComposing || event.keyCode === 229)
+                    )
+                      event.preventDefault();
+                  }}
+                />
+              </div>
             )}
           </FormField>
           <FormField label="Group color">
@@ -716,12 +740,18 @@ export function SidebarItemGroup({
   activatorProps,
   readOnly = false,
   canCreate = true,
+  canEdit = true,
 }: {
   readOnly?: boolean;
   /**
    * Offer "New … in group" in the header and group menu. Default `true`.
    */
   canCreate?: boolean;
+  /**
+   * Offer "Edit group…" and its editor. Default `true`; a list whose owner
+   * takes membership changes only turns it off.
+   */
+  canEdit?: boolean;
   group: GroupData;
   groups: readonly Pick<GroupData, 'id' | 'name'>[];
   count: number;
@@ -906,8 +936,9 @@ export function SidebarItemGroup({
         onCreate={actions.onCreate}
         onUngroup={actions.onUngroup}
         canCreate={canCreate}
+        canEdit={canEdit}
       />
-      {!readOnly && editor && (
+      {!readOnly && canEdit && editor && (
         <SidebarItemGroupEditor
           onEditorChange={onEditorChange}
           group={group}

@@ -14,6 +14,7 @@ import { isModelLibraryRequiresPurchaseForBrowserUser } from '@/lib/feature-flag
 import { getBrandForCurrentRequest } from '@/lib/brand';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
 import { isLedgerEnabledForBrowserUser } from '@/lib/feature-flags/ledger';
+import { isDigestsEnabled } from '@/lib/feature-flags/digests';
 import { isSharedArtifactsEnabledFor } from '@/lib/feature-flags/shared-artifacts';
 import { isWebWorkflowsEnabledForBrowserUser } from '@/lib/feature-flags/web-workflows';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
@@ -151,6 +152,7 @@ export default async function ProtectedLayout({
     dataChoicesPending,
     sharedArtifactsEnabled,
     botsLabsEnabled,
+    organizationDigestsEnabled,
   ] =
     user.status === 'ACTIVE' && !user.isAnonymous
       ? await Promise.all([
@@ -219,6 +221,9 @@ export default async function ProtectedLayout({
           // The Bots section and Bots list (CAN-8318) follow the account's
           // desktop Labs choice; a failed read hides them.
           isBotsLabsEnabledForUser(user).catch(() => false),
+          // The switcher's Digests row; the organization's digests page
+          // checks the same key. A failed evaluation hides the row.
+          isDigestsEnabled('org-digest-list').catch(() => false),
         ])
       : [
           user.status === 'ACTIVE'
@@ -232,6 +237,7 @@ export default async function ProtectedLayout({
           false,
           false,
           null,
+          false,
           false,
           false,
           false,
@@ -267,6 +273,7 @@ export default async function ProtectedLayout({
           accountId={user.id}
           enabled={workspaceContextOrganizations.enabled}
           switcherEnabled={await contextSwitcherEnabled}
+          organizationDigestsEnabled={organizationDigestsEnabled}
           organizations={workspaceContextOrganizations.organizations}
           personalOrganizationId={
             user.isAnonymous ? null : user.personalOrganizationExternalId

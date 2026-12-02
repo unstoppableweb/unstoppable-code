@@ -391,14 +391,16 @@ export function PaymentAreaCta({
   return (
     <Button
       size="compact"
-      disabled={area.unavailable || area.pending !== null}
-      aria-busy={busy}
+      disabled={area.unavailable || (area.pending !== null && !busy)}
+      // While the handoff opens, a spinner alone takes the label's place,
+      // so the button keeps its width (Daniil, 2026-11-30).
+      loading={busy}
+      loadingLabel="Opening…"
+      loadingSpinnerOnly
       onClick={() => area.start(action, paymentAreaHandoffIntent(action))}
       data-testid={testId}
     >
-      {busy
-        ? 'Opening…'
-        : (label ?? paymentAreaActionLabel(action, { hasCard }))}
+      {label ?? paymentAreaActionLabel(action, { hasCard })}
     </Button>
   );
 }

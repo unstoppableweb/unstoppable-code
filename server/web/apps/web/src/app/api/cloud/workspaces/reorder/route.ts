@@ -16,9 +16,7 @@ function isNonEmptyString(value: unknown): value is string {
 export const POST = cloudRoute(
   'workspaces/reorder',
   async (request: Request) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
 
     const parsed = await readJsonObjectBody(request);

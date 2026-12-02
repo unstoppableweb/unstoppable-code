@@ -105,9 +105,9 @@ export async function cloudSurfaceRefusal(
   request: Request,
 ): Promise<Response | null> {
   const { getCurrentSessionUser } = await import('@/lib/session-user');
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  // Read as the handlers read it, so they share one session read per request;
+  // the default policy answers a guest exactly as no session (CAN-6924).
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   return cloudSurfaceRefusalFor(auth.user);
 }
@@ -156,22 +156,11 @@ export async function cloudSurfaceRefusalFor(
  * unchanged. Each handler re-resolves the session for its own user — one extra
  * session read per cloud request, the cost of leaving handler signatures alone.
  *
- * That short-circuit is why this call MUST pass `allowAnonymous: true`
- * (REG-2784). `getCurrentSessionUser` default-denies browser guests, and this
- * wrapper runs BEFORE the handler — so without the opt-in here every handler's
- * own opt-in is unreachable and a guest 401s on the entire cloud surface, which
- * is the one surface guests are scoped to. The gate that actually keeps guests
- * off everything else is the DEFAULT, applied at each non-cloud call site; this
- * family opts in as a whole because every route under it is cloud.
- *
- * Cloud MUTATIONS are deliberately opted in too, not just reads — a guest that
- * creates a workspace reaches `ensureAccount`, which provisions a Core context
- * account, a billing profile, and a sandbox template. That is intentional and
- * is gated by `canopy-web-browser-guests` alone: the flag is `false` in both
- * LaunchDarkly default modes and must stay closed until REG-2780 ships pooled
- * billing and quotas. A read/write split here was considered and rejected — it
- * is a guardrail REG-2780 deletes on arrival, and it would ship a half-built
- * guest surface in the meantime. Do not add one; keep the flag closed.
+ * Guests (anonymous sessions, browser or mobile) get no cloud surface
+ * (CAN-6924): a guest is answered exactly as no session is, so they are sent
+ * to sign in and never reach a handler, a workspace or `ensureAccount`:
+ * `getCurrentSessionUser`'s default policy refuses them, here and in every
+ * handler.
  *
  * It also owns the error mappings for the whole family: agentic-core sits
  * behind every cloud route, and a `CoreApiError` escaping a handler would

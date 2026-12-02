@@ -19,9 +19,6 @@ jest.mock('@/lib/agent-actions/cloud-agent-backend', () => ({}));
 jest.mock('@/lib/cloud/cloud-chat-actor', () => ({
   CloudChatActorInputError: class extends Error {},
 }));
-jest.mock('@/lib/feature-flags/cloud-durable-terminals', () => ({
-  isCloudDurableTerminalsEnabledFor: () => false,
-}));
 /** Chats the caller may not view. */
 const mockHiddenChats = new Set<string>();
 jest.mock('@/lib/cloud/cloud-chat-turn-authors', () => ({
@@ -437,6 +434,26 @@ describe('cloud queue entry revisions (CAN-5841)', () => {
     ).toEqual(['Updated', 'Updated']);
     expect(stored).toBe('Updated');
     expect(revision).toBe(3);
+  });
+
+  it("passes revision 2's Send now options to Core's promote (CAN-6924)", async () => {
+    mockLoadSnapshot.mockResolvedValue(snapshotWith(queuedTurn()));
+    await outcome(
+      handler('core.chat.queue.entry.force').handle({
+        session,
+        params: {
+          ...base,
+          interruptTurnId: 'turn-running',
+          settings: 'kept',
+          revision: 2,
+        },
+      }),
+    );
+    expect(mockCommandTurn.mock.calls[0]?.[2]).toBe('promote');
+    expect(mockCommandTurn.mock.calls[0]?.[3]).toMatchObject({
+      interruptTurnId: 'turn-running',
+      runOnKeptSettings: true,
+    });
   });
 
   it('refuses a guarded command for an entry that is no longer queued', async () => {

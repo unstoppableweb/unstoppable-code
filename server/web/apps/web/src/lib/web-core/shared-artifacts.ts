@@ -24,6 +24,10 @@ import {
   type SharedArtifactActor,
 } from '@/lib/shared-artifacts/service-core';
 import {
+  notifySharedArtifactShared,
+  type SharedArtifactShareNotice,
+} from '@/lib/shared-artifacts/share-notify-service';
+import {
   commitSharedArtifact,
   createSharedArtifactGrant,
   reportSharedArtifact,
@@ -272,13 +276,29 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     { ...COMMIT, params: COMMIT.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
       const actor = await actorFor(session, true);
+      // A holder, not a `let`: the notice is set inside the callback. It is
+      // reset on every run, so a retried transaction never keeps a notice
+      // from a failed attempt, and a replay never runs the callback at all.
+      const shared: { notice: SharedArtifactShareNotice | null } = {
+        notice: null,
+      };
       const ref = await keyed(
         session,
         'core.sharedArtifact.commit',
         ARTIFACT_REF,
         params,
-        (tx) => commitSharedArtifact(tx, actor, params),
+        (tx) => {
+          shared.notice = null;
+          return commitSharedArtifact(tx, actor, params, {
+            onShared: (notice) => {
+              shared.notice = notice;
+            },
+          });
+        },
       );
+      // After the commit, before the DTO rebuild, so a `not_found` on the
+      // answer cannot swallow the email.
+      if (shared.notice !== null) notifySharedArtifactShared(shared.notice);
       return answerArtifact(actor, ref);
     },
     availableWriter,
@@ -307,13 +327,29 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     },
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
+      // A holder, not a `let`: the notice is set inside the callback. It is
+      // reset on every run, so a retried transaction never keeps a notice
+      // from a failed attempt, and a replay never runs the callback at all.
+      const shared: { notice: SharedArtifactShareNotice | null } = {
+        notice: null,
+      };
       const ref = await keyed(
         session,
         'core.sharedArtifact.updateAudience',
         ARTIFACT_REF,
         params,
-        (tx) => updateSharedArtifactAudience(tx, actor, params),
+        (tx) => {
+          shared.notice = null;
+          return updateSharedArtifactAudience(tx, actor, params, {
+            onShared: (notice) => {
+              shared.notice = notice;
+            },
+          });
+        },
       );
+      // After the commit, before the DTO rebuild, so a `not_found` on the
+      // answer cannot swallow the email.
+      if (shared.notice !== null) notifySharedArtifactShared(shared.notice);
       return answerArtifact(actor, ref);
     },
     availableReader,

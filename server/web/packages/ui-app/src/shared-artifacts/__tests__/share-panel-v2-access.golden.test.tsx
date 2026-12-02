@@ -18,9 +18,11 @@
  *
  * Steady state (CAN-8241): a remounted Share button and chat card keep the
  * audience they last showed while a stale entry is read again, and the
- * index.html site menu announces itself as a menu.
+ * index.html site menu announces itself as a menu. Answers that arrive
+ * while a chat scrolls reach the cards together at the next frame, in one
+ * commit (CAN-8327).
  */
-import { act, StrictMode, type JSX } from 'react';
+import { act, Profiler, StrictMode, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   SharedArtifactsClientError,
@@ -292,6 +294,15 @@ async function settle(): Promise<void> {
     await act(async () => {
       await Promise.resolve();
     });
+}
+
+/** Share states looked up reach the screen at the next frame (CAN-8327). */
+async function nextFrame(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
 }
 
 function byTestId(id: string): HTMLElement | null {
@@ -621,7 +632,7 @@ describe('share where the artifact lives (CAN-8230)', () => {
       },
       capabilities: { create: input.create, view: true },
       viewer: { signedIn: true, userId: USER_ID, organizationIds: [ORG_ID] },
-      frame: { remoteAssets: false, openLink: () => undefined },
+      frame: { network: 'none', openLink: () => undefined },
       resolvePdfAssets: () => {
         throw new Error('unused');
       },
@@ -681,6 +692,7 @@ describe('share where the artifact lives (CAN-8230)', () => {
       await Promise.resolve();
     });
     await settle();
+    await nextFrame();
     return calls;
   }
 
@@ -724,11 +736,17 @@ describe('share where the artifact lives (CAN-8230)', () => {
 
 describe('steady share state (CAN-8241)', () => {
   /** A chat card, as the desktop file chip shows its source's access. */
-  function CardProbe(): JSX.Element {
-    const state = useSharedArtifactSourceShareState(SOURCE);
+  function CardProbe({
+    source = SOURCE,
+  }: {
+    readonly source?: SharedArtifactSource;
+  }): JSX.Element {
+    const state = useSharedArtifactSourceShareState(source);
     return (
       <TurnFileChipView
-        filename="report.html"
+        filename={
+          source.type === 'workspaceFile' ? source.relativePath : 'visual'
+        }
         location="Saved in project"
         onOpen={(): void => undefined}
         {...(state === undefined
@@ -755,7 +773,7 @@ describe('steady share state (CAN-8241)', () => {
       },
       capabilities: { create: true, view: true },
       viewer: { signedIn: true, userId: USER_ID, organizationIds: [ORG_ID] },
-      frame: { remoteAssets: false, openLink: () => undefined },
+      frame: { network: 'none', openLink: () => undefined },
       resolvePdfAssets: () => {
         throw new Error('unused');
       },
@@ -770,6 +788,7 @@ describe('steady share state (CAN-8241)', () => {
   async function show(
     host: SharedArtifactsHost,
     content: JSX.Element | null,
+    { frame = true }: { readonly frame?: boolean } = {},
   ): Promise<void> {
     if (root === null) {
       container = document.createElement('div');
@@ -785,6 +804,7 @@ describe('steady share state (CAN-8241)', () => {
       await Promise.resolve();
     });
     await settle();
+    if (frame) await nextFrame();
   }
 
   const surfaces = (
@@ -831,6 +851,7 @@ describe('steady share state (CAN-8241)', () => {
         await Promise.resolve();
       });
       await settle();
+      await nextFrame();
       expectShownAs('people', 'Shared with Design');
 
       // The surfaces go away, and come back after the entry went stale.
@@ -847,9 +868,87 @@ describe('steady share state (CAN-8241)', () => {
         await Promise.resolve();
       });
       await settle();
+      await nextFrame();
       expectShownAs('lock', 'Not shared');
     } finally {
       clock.mockRestore();
+    }
+  });
+
+  it('publishes share states that arrive mid-scroll together, once per frame (CAN-8327)', async () => {
+    const frames: FrameRequestCallback[] = [];
+    const requestFrame = jest
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback) => {
+        frames.push(callback);
+        return frames.length;
+      });
+    const runFrame = async (): Promise<void> => {
+      await act(async () => {
+        for (const callback of frames.splice(0)) callback(performance.now());
+        await Promise.resolve();
+      });
+    };
+    try {
+      const sources = ['a.html', 'b.html', 'c.html'].map(
+        (relativePath): SharedArtifactSource => ({ ...SOURCE, relativePath }),
+      );
+      const reads = new Map<string, (value: SharedArtifact | null) => void>();
+      const host = lookupHost(
+        (source): Promise<SharedArtifact | null> =>
+          new Promise((resolve) => {
+            if (source.type === 'workspaceFile')
+              reads.set(source.relativePath, resolve);
+          }),
+      );
+      let commits = 0;
+      await show(
+        host,
+        <Profiler
+          id="cards"
+          onRender={(): void => {
+            commits += 1;
+          }}
+        >
+          {sources.map((source) => (
+            <CardProbe
+              key={source.type === 'workspaceFile' ? source.relativePath : ''}
+              source={source}
+            />
+          ))}
+        </Profiler>,
+        { frame: false },
+      );
+      await runFrame();
+      expect([...reads.keys()]).toEqual(['a.html', 'b.html', 'c.html']);
+      const before = commits;
+
+      // Each reply lands in its own task, as main's IPC answers do.
+      for (const [index, path] of ['a.html', 'b.html', 'c.html'].entries()) {
+        await act(async () => {
+          reads.get(path)?.(index === 0 ? artifact() : null);
+          await Promise.resolve();
+        });
+        await settle();
+      }
+      // Nothing changes the scrolling cards before the next frame.
+      expect(
+        document.querySelectorAll('[data-testid="turn-file-chip-share-state"]'),
+      ).toHaveLength(0);
+      expect(commits).toBe(before);
+
+      await runFrame();
+      const states = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[data-testid="turn-file-chip-share-state"]',
+        ),
+        (element) => element.dataset.shareState,
+      );
+      expect(states).toEqual(['people', 'lock', 'lock']);
+      // All three land in one commit.
+      expect(commits).toBe(before + 1);
+    } finally {
+      requestFrame.mockRestore();
     }
   });
 

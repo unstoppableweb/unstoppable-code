@@ -71,6 +71,7 @@ import {
 } from '@/lib/slack/link/start';
 import { isLinkSecretShape } from '@/lib/slack/link/tokens';
 import { errorLogFields, readField } from '@/lib/slack/response';
+import { readOauthTeamName } from '@/lib/slack/team-name';
 
 const log = loggerFor('slack/app-install');
 
@@ -255,6 +256,7 @@ function classifyInstallResponse(body: unknown): SlackInstallResponse {
     kind: 'bot',
     install: {
       teamId,
+      teamName: readOauthTeamName(body),
       // Missing ids pass on as empty, which the save rejects as `failed`.
       appId: nonEmptyString(readField(body, 'app_id')) ?? '',
       botUserId: nonEmptyString(readField(body, 'bot_user_id')) ?? '',

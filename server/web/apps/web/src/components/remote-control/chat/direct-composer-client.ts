@@ -38,6 +38,7 @@ import type {
   RemoteControlInvocableChatTarget,
   RemoteControlPluginCatalog,
 } from '@canopy/protocol/remote-control/shell';
+import { pluginCatalogFromResult } from '@canopy/protocol/remote-control/shell';
 import type {
   FileMentionOption,
   SlashCommandOption,
@@ -51,7 +52,6 @@ import {
   skippedModsFromResult,
   slashCommandOptionsFromResult,
 } from '@/lib/canopy-client/composer-editor';
-import { pluginCatalogFromResult } from '@/lib/canopy-client/plugin-catalog-result';
 
 /** The directly controlled computer's client, or null on Portal and cloud. */
 export const DirectComposerClientContext = createContext<CanopyClient | null>(

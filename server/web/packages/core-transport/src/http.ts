@@ -338,11 +338,17 @@ class HttpConnection implements CanopyFramedConnection {
     options?: {
       readonly headers?: Readonly<Record<string, string>>;
       readonly background?: boolean;
+      readonly keepalive?: boolean;
     },
   ): Promise<void> {
     if (this.signal.aborted)
       return Promise.reject(new CanopyTransportError(this.reason));
-    void this.post(message, options?.headers, options?.background === true);
+    void this.post(
+      message,
+      options?.headers,
+      options?.background === true,
+      options?.keepalive === true,
+    );
     return Promise.resolve();
   }
 
@@ -350,13 +356,15 @@ class HttpConnection implements CanopyFramedConnection {
     message: CanopyJsonRpcMessage,
     headers?: Readonly<Record<string, string>>,
     background = false,
+    keepalive = false,
   ): Promise<void> {
     const response = await this.options
       .fetch(this.path, {
         method: 'POST',
         headers: { ...headers, ...JSON_HEADERS },
         body: JSON.stringify(message),
-        signal: this.signal,
+        // A keepalive request must outlive the page and the close.
+        ...(keepalive ? { keepalive: true } : { signal: this.signal }),
       })
       .catch(() => null);
     if (this.signal.aborted) return;

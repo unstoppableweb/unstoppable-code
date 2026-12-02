@@ -9,11 +9,9 @@ import { getCurrentSessionUser } from '@/lib/session-user';
 export const GET = accountRoute(
   'billing/credits',
   async (request: Request): Promise<Response> => {
-    // Cloud guests have a personal wallet too. This read is scoped exclusively
-    // to the authenticated session; billing mutations keep their own gates.
-    const authResult = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    // Scoped exclusively to the authenticated session; a guest gets the
+    // signed-out 401. Billing mutations keep their own gates.
+    const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;
     }

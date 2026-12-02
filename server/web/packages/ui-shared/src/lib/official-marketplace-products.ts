@@ -27,6 +27,8 @@
 
 /** The marketplace whose names this table is allowed to interpret. */
 export const OPENAI_PLUGIN_MARKETPLACE_ID = 'openai-curated';
+/** The same catalog as Codex 0.169+ lists it while signed out (CAN-8488). */
+const OPENAI_API_PLUGIN_MARKETPLACE_ID = 'openai-api-curated';
 export const CLAUDE_PLUGIN_MARKETPLACE_ID = 'claude-plugins-official';
 
 // GitHub org slugs are globally unique. Only exact matches to known org slugs
@@ -162,7 +164,11 @@ function officialProduct(
   marketplaceId: string | undefined,
   plugin: OfficialProductLookup,
 ): OfficialMarketplaceProduct | undefined {
-  if (marketplaceId !== OPENAI_PLUGIN_MARKETPLACE_ID) return undefined;
+  if (
+    marketplaceId !== OPENAI_PLUGIN_MARKETPLACE_ID &&
+    marketplaceId !== OPENAI_API_PLUGIN_MARKETPLACE_ID
+  )
+    return undefined;
   const key = plugin.name.toLowerCase();
   // Own entries only: the name comes from the feed, and a plain-object lookup
   // would otherwise resolve `constructor` or `__proto__` through the

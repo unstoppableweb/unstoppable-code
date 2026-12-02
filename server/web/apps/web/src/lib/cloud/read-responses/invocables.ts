@@ -27,9 +27,7 @@ export async function loadCloudChatInvocables(
   request: Request,
   chatId: string,
 ): Promise<CapabilityInvocableInventoryRow[] | Response> {
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   const chat = await getOwnedChat(auth.user.id, chatId);
   if (!chat) return jsonError(404, 'chat not found');
@@ -41,18 +39,12 @@ export async function loadCloudChatInvocables(
   if (producerContext instanceof Response) return producerContext;
   if (producerContext === null) return jsonError(401, 'unauthorized');
 
-  // Deliberate exception to the CAN-3026 guest gate: for a guest the
-  // `?modelDefinitionId=` hint is IGNORED rather than refused.
-  //
-  // This read reaches no gateway and moves no ledger; the id only selects
-  // among harnesses already in the caller's own catalog. Honoring it would
-  // make the slash-command list describe a model the turn cannot use, while
-  // refusing it would break a stale tab for no security gain. Dropping it
-  // lets the inventory fall back to the chat's own (already guest-pinned)
-  // model.
-  //
-  // The same holds for any owner whose model library locks the hinted model:
-  // a turn would refuse that selection, this read drops it.
+  // A `?modelDefinitionId=` hint the owner's model library locks is IGNORED
+  // rather than refused: this read reaches no gateway and moves no ledger, and
+  // the id only selects among harnesses already in the caller's own catalog.
+  // Honoring it would make the slash-command list describe a model the turn
+  // cannot use, while refusing it would break a stale tab for no security
+  // gain. Dropping it lets the inventory fall back to the chat's own model.
   const modelDefinitionId = await resolveEffectiveChatModelDefinitionId(
     chat,
     new URL(request.url).searchParams.get('modelDefinitionId') ?? undefined,
@@ -91,9 +83,7 @@ export async function loadCloudWorkspaceInvocables(
   request: Request,
   workspaceId: string,
 ): Promise<CloudWorkspaceInvocables | Response> {
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
 
   try {

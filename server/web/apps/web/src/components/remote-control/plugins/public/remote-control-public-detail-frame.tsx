@@ -52,10 +52,17 @@ export function RemoteControlPublicDetailFrame({
   children: ReactNode;
   structuredData?: ReactNode;
   unshare?: RemoteControlSharedResourceUnshare;
-  /** The signed-in owner's audiences, listed after the body (CAN-4842). */
+  /** The signed-in owner's audiences (CAN-4842). */
   sharedByYou?: RemoteControlSharedByYouResource;
   header?: MarketplaceDetailPageHeader;
 }): JSX.Element {
+  const sharingInHeader = kind === 'pipeline';
+  const sharing = sharedByYou && (
+    <RemoteControlSharedByYou
+      resource={{ ...sharedByYou, origin }}
+      presentation={sharingInHeader ? 'dialog' : undefined}
+    />
+  );
   return (
     <main
       className="mx-auto w-full max-w-7xl px-4 py-8 sm:px-6 lg:px-8"
@@ -80,24 +87,25 @@ export function RemoteControlPublicDetailFrame({
         header={header}
         headerActions={
           !copyInBody && isMarketplaceShareLinkKind(kind) ? (
-            <RemoteControlSharedResourceMoreMenu
-              name={title}
-              unshare={unshare}
-              audienceFacts={sharedByYou?.facts}
-              origin={origin}
-              copy={(() => {
-                const link = marketplaceShareLink(origin, kind, itemId);
-                return link ? { link, access: { audience: 'public' } } : null;
-              })()}
-            />
+            <>
+              <RemoteControlSharedResourceMoreMenu
+                name={title}
+                unshare={unshare}
+                audienceFacts={sharedByYou?.facts}
+                origin={origin}
+                copy={(() => {
+                  const link = marketplaceShareLink(origin, kind, itemId);
+                  return link ? { link, access: { audience: 'public' } } : null;
+                })()}
+              />
+              {sharingInHeader && sharing}
+            </>
           ) : undefined
         }
       >
         {children}
-        {sharedByYou && (
-          <div className="pt-8 empty:hidden">
-            <RemoteControlSharedByYou resource={{ ...sharedByYou, origin }} />
-          </div>
+        {!sharingInHeader && sharing && (
+          <div className="pt-8 empty:hidden">{sharing}</div>
         )}
       </MarketplaceDetailPageShell>
     </main>

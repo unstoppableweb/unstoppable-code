@@ -256,7 +256,7 @@ export function SidebarAccountRow({
             </span>
             <span className="flex min-w-0 flex-1 flex-col justify-center">
               <span
-                className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate text-s font-normal leading-snug${identityTone === 'inherit' ? '' : ` ${IDENTITY_TONE_CLASS_NAMES[identityTone]}`}`}
+                className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate-fade text-s font-normal leading-snug${identityTone === 'inherit' ? '' : ` ${IDENTITY_TONE_CLASS_NAMES[identityTone]}`}`}
                 data-testid={testIds?.identity ?? 'sidebar-account-identity'}
                 title={displayName}
               >

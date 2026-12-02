@@ -7,6 +7,7 @@ import {
   CanopyErrorPayloadSchema,
   CanopyJsonValueSchema,
   CanopyQueryRetryDirectiveSchema,
+  canopyJsonValueSchemaWithin,
 } from '../../errors';
 import { McpHostServingCauseSchema } from '../integration/mcp-host-requests';
 
@@ -264,6 +265,13 @@ export const CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION = 5;
  */
 export const CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION = 6;
 
+/**
+ * Revision 7 (CAN-6924): everything revision 6 carries, and a caller that
+ * asks for a capability kind also gets the hosted capability catalog as
+ * `capabilityCatalog`. Only the web core advertises it.
+ */
+export const CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION = 7;
+
 export const CatalogSnapshotGetParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
   kinds: z.array(CatalogEntryKindSchema),
@@ -275,6 +283,7 @@ export const CatalogSnapshotGetParamsSchema = z.strictObject({
       z.literal(CORE_CATALOG_SNAPSHOT_GET_DESKTOP_UPLOADS_REVISION),
       z.literal(CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION),
       z.literal(CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION),
+      z.literal(CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION),
     ])
     .optional(),
 });
@@ -310,6 +319,23 @@ export const CatalogCloudModelsSchema = z
   .catchall(CanopyJsonValueSchema);
 export type CatalogCloudModels = z.output<typeof CatalogCloudModelsSchema>;
 
+/** The most a revision 7 `capabilityCatalog` may take as UTF-8 JSON. */
+export const CORE_CATALOG_CAPABILITY_CATALOG_MAX_BYTES = 12 * 1024 * 1024;
+
+/**
+ * The hosted capability catalog at revision 7 (CAN-6924): exactly what
+ * `GET /api/cloud/capabilities/catalog` sends for the same caller and
+ * workspace, from the route's own loader, passed as sent. Bounded as a
+ * whole, under the web core's 16 MiB message, rather than per row: one
+ * plugin's member inventory can pass any per-value bound.
+ */
+export const CatalogCapabilityCatalogSchema = canopyJsonValueSchemaWithin(
+  CORE_CATALOG_CAPABILITY_CATALOG_MAX_BYTES,
+);
+export type CatalogCapabilityCatalog = z.output<
+  typeof CatalogCapabilityCatalogSchema
+>;
+
 export const CatalogSnapshotGetResultSchema = z.strictObject({
   /**
    * An opaque tag: an equal revision means the same catalog. Compare it for
@@ -320,6 +346,8 @@ export const CatalogSnapshotGetResultSchema = z.strictObject({
   generatedAt: TimestampSchema,
   /** Only on revision 2 with models asked for, from the web core. */
   cloudModels: CatalogCloudModelsSchema.optional(),
+  /** Only on revision 7 with a capability kind asked for, from the web core. */
+  capabilityCatalog: CatalogCapabilityCatalogSchema.optional(),
   /**
    * Revision 4, for a desktop's own connection: the plugins it uploaded carry
    * `uploadedFromThisDesktop`, so one without it was not uploaded from it.

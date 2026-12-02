@@ -85,6 +85,9 @@ export const WEB_CAPABILITIES: CanopyCapabilities = {
   // The account preference rides the signed-in session, not the paired
   // desktop, so every web adapter serves it (CAN-2334).
   installUpdateEmails: true,
+  // Also account-level (CAN-8390). The read answers unavailable where shared
+  // artifacts are off, so the row hides itself there.
+  artifactShareEmails: true,
   // Web serves `/download`, so the External agents empty state can link to it.
   desktopDownload: true,
   // The paired desktop applies plan mode and runs agent-started forks. Plan

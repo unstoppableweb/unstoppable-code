@@ -34,9 +34,7 @@ interface RouteContext {
 export const POST = cloudRoute(
   'chats/[chatId]/cancel',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
     const body: unknown = await request.json().catch(() => null);

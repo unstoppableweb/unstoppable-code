@@ -5,6 +5,10 @@ import { resolveModelSelectionMetadata } from '@canopy/protocol/models';
 import { ModelSelectionNotice } from '@canopy/ui-shared/components';
 
 import { useSuggestionsClaimApi } from '@canopy/ui-app/suggestions';
+import {
+  ComposerVoiceModeButton,
+  useComposerVoiceMode,
+} from '@canopy/ui-app/voice';
 import { composerHasSendableContent } from '@canopy/ui-app/code/composer/composer-send-content';
 
 import {
@@ -15,9 +19,14 @@ import {
   UnresolvedCapabilitySelection,
 } from '@canopy/ui-shared/components';
 
+import { ChatThreadVisibleContext } from '@canopy/app-state';
 import {
   GitHubStarPrompt,
   PlanModeHint,
+  readChatSelection,
+  useClaudeModComposerAnswerer,
+  type ClaudeModComposerAnswerer,
+  type ClaudeModSurfaceChat,
   useGitHubStarPrompt,
   useGitHubStarPromptStore,
   usePlanModeSuggestion,
@@ -78,6 +87,7 @@ import {
 import { workspaceFileReferencesForMessage } from '@/lib/cloud/workspace-file-reference';
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -572,6 +582,12 @@ interface ChatInputProps {
    */
   scriptActionsTarget?: RemoteControlScriptActionsTarget | null;
   /**
+   * The paired desktop's chat this composer drafts for, so the chat's Claude
+   * Mods can read it once the person uses it here; null or omitted
+   * for chats whose Mod surface is not relayed.
+   */
+  modChat?: ClaudeModSurfaceChat | null;
+  /**
    * Focus the editor as soon as its code-split chunk mounts, so the user can
    * type without an extra click/tap (CAN-1988). Skipped when focus is already
    * on another text input or inside an intentionally opened
@@ -965,6 +981,7 @@ function ChatInputContent({
   hideSubmitControl = false,
   sendBlocked = false,
   scriptActionsTarget = null,
+  modChat = null,
   autoFocus = false,
   turnInFlight,
   settingApplication,
@@ -1074,6 +1091,14 @@ function ChatInputContent({
     setPlanApprovalErrorScope({ chatId, turnInFlight });
     setPlanApprovalError(undefined);
   }
+  // Voice mode (CAN-8468) is the shared composer control. Web hosts don't
+  // report `voiceFeatures` in v1, so it renders nothing here.
+  const voiceMode = useComposerVoiceMode(
+    workspaceLocalId && worktreeLocalId && chatId
+      ? { projectId: workspaceLocalId, worktreeId: worktreeLocalId, chatId }
+      : null,
+    Boolean(workspaceLocalId && worktreeLocalId && chatId),
+  );
   const planReviewAvailable = planReview != null && onApprovePlan !== undefined;
   // Copy plan reads this exact proposal's revision in full: the transcript's
   // copy may be truncated, and the plan may have a newer revision (CAN-5354).
@@ -2750,6 +2775,43 @@ function ChatInputContent({
     },
     [],
   );
+  // A Claude Mod reads this chat's draft, and the person's selection in its
+  // transcript, through this composer once the person used it last (site
+  // group M3), as on desktop. The desktop sends no fill or copy here
+  // (canopy#56), so `fill` stays only to complete the shared answerer.
+  const threadVisible = useContext(ChatThreadVisibleContext);
+  const claudeModComposer = useMemo<ClaudeModComposerAnswerer>(
+    () => ({
+      read: () => editorRef.current?.readDraft() ?? null,
+      fill: (fill): (() => boolean) | null => {
+        const handle = editorRef.current;
+        const box = composerBoxRef.current;
+        // A fill is a change the person sees: never into a disabled
+        // composer, nor while a dialog holds the keys. A hidden one is not
+        // registered at all (below).
+        if (
+          handle === null ||
+          box === null ||
+          commandsDisabled ||
+          box.ownerDocument.querySelector(
+            '[role="dialog"][aria-modal="true"]',
+          ) !== null
+        ) {
+          return null;
+        }
+        return handle.fillDraft(fill.text, fill.mode, fill.cursor);
+      },
+      selection: (): string | null => readChatSelection(composerBoxRef.current),
+    }),
+    [commandsDisabled],
+  );
+  // A chat panel behind another tab stays mounted: it neither answers nor
+  // keeps the chat's requests, which go back to the desktop.
+  useClaudeModComposerAnswerer(
+    threadVisible ? modChat : null,
+    claudeModComposer,
+    composerBox,
+  );
   // A question that shows, or its next step, puts the cursor in the
   // composer's input (a step with its own field focuses that instead), unless
   // the user is typing elsewhere. A touch screen only follows a close or
@@ -4027,6 +4089,11 @@ function ChatInputContent({
               inline={composerInline || questionPromptOpen}
               measureInline
               dataTestId="remote-control-chat-composer-toolbar"
+              voiceSlot={
+                voiceMode !== null ? (
+                  <ComposerVoiceModeButton voiceMode={voiceMode} />
+                ) : undefined
+              }
               leadingSlot={
                 plusVisible ? (
                   <div

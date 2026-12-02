@@ -1,3 +1,4 @@
+import { Tooltip } from '../../../../primitives/Tooltip';
 import { Button } from '../../../../primitives/Button';
 import type { JSX } from 'react';
 import { type SubagentNode, type SubagentTree } from '@canopy/agent-transcript';
@@ -42,19 +43,25 @@ function LineageButton({
       style={{ paddingInlineStart: depth * 12 }}
     >
       <SubagentStatusGlyph status={node.status} size={10} />
-      <Button
-        variant="link"
-        className="min-w-0"
-        onClick={onClick}
-        data-testid={`subagent-chat-lineage-${node.id}`}
+      <Tooltip
+        label={node.title}
+        clamp
+        replayBlock
+        disabled={!node.title}
+        className="min-w-0 max-w-full"
+        allowShrink
       >
-        <span
-          className={`${REPLAY_MASK_CLASS} block truncate`}
-          title={node.title}
+        <Button
+          variant="link"
+          className="min-w-0"
+          onClick={onClick}
+          data-testid={`subagent-chat-lineage-${node.id}`}
         >
-          {node.title}
-        </span>
-      </Button>
+          <span className={`${REPLAY_MASK_CLASS} block truncate`}>
+            {node.title}
+          </span>
+        </Button>
+      </Tooltip>
       <span className="shrink-0 fg-tertiary">{subagentStatusDetail(node)}</span>
     </li>
   );
@@ -94,25 +101,31 @@ export function SubagentLineageDetails({
           style={{ paddingInlineStart: 0 }}
         >
           <ChatIcon size={12} aria-hidden />
-          <Button
-            variant="link"
-            className="min-w-0"
-            onClick={(): void =>
-              onOpenLineage({
-                kind: 'root',
-                id: tree.root.id,
-                title: tree.root.title,
-              })
-            }
-            data-testid={`subagent-chat-lineage-${tree.root.id}`}
+          <Tooltip
+            label={tree.root.title}
+            clamp
+            replayBlock
+            disabled={!tree.root.title}
+            className="min-w-0 max-w-full"
+            allowShrink
           >
-            <span
-              className={`${REPLAY_MASK_CLASS} block truncate`}
-              title={tree.root.title}
+            <Button
+              variant="link"
+              className="min-w-0"
+              onClick={(): void =>
+                onOpenLineage({
+                  kind: 'root',
+                  id: tree.root.id,
+                  title: tree.root.title,
+                })
+              }
+              data-testid={`subagent-chat-lineage-${tree.root.id}`}
             >
-              {tree.root.title}
-            </span>
-          </Button>
+              <span className={`${REPLAY_MASK_CLASS} block truncate`}>
+                {tree.root.title}
+              </span>
+            </Button>
+          </Tooltip>
         </li>
         {ancestors.map((ancestor, index) => (
           <LineageButton
@@ -133,12 +146,21 @@ export function SubagentLineageDetails({
           style={{ paddingInlineStart: (ancestors.length + 1) * 12 }}
         >
           <SubagentIcon size={12} className="fg-accent" />
-          <span
-            className={`${REPLAY_MASK_CLASS} min-w-0 truncate font-medium fg-primary`}
-            title={node.title}
+          <Tooltip
+            label={node.title}
+            clamp
+            replayBlock
+            disabled={!node.title}
+            className="min-w-0 max-w-full"
+            allowShrink
           >
-            {node.title}
-          </span>
+            <span
+              tabIndex={0}
+              className={`${REPLAY_MASK_CLASS} min-w-0 truncate font-medium fg-primary`}
+            >
+              {node.title}
+            </span>
+          </Tooltip>
           <ChevronRightIcon
             size="sm"
             aria-hidden

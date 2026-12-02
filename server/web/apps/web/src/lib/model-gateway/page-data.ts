@@ -31,8 +31,9 @@ export async function readAiGatewayPageData(
     };
   }
   await requireGatewaySettings(user.id);
+  // Personal's AI gateway subtab edits its owner's account gateway.
   const team = await readOrganizationTeamPageData(user, route.organizationId, {
-    allowPersonal: false,
+    allowPersonal: true,
     mobileBrowser: false,
   });
   if (team.status !== 'ok')

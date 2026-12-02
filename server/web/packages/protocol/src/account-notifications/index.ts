@@ -54,6 +54,48 @@ export function parseInstallUpdateEmailPreference(
   return { enabled: value.enabled };
 }
 
+/**
+ * The "Artifacts shared with me" email preference, served by its own resource
+ * (`/api/account/notification-preferences/artifact-share-emails` and
+ * `/api/v1/account/notification-preferences/artifact-share-emails`). It is
+ * kept out of {@link AccountNotificationPreferences} on purpose: shipped
+ * desktops parse that response strictly, so an extra field would break them.
+ */
+export interface ArtifactShareEmailPreference {
+  enabled: boolean;
+}
+
+export function parseArtifactShareEmailPreference(
+  value: unknown,
+): ArtifactShareEmailPreference | null {
+  if (!isPlainRecord(value) || !hasOnlyKeys(value, ['enabled'])) return null;
+  if (typeof value.enabled !== 'boolean') return null;
+  return { enabled: value.enabled };
+}
+
+/**
+ * What a client read of the preference answers. `available: false` covers
+ * shared artifacts being off for the caller, a signed-out or guest caller, and
+ * a web deployment that predates the resource (all answer 404 or refuse).
+ */
+export type ArtifactShareEmailPreferenceState =
+  | { available: false }
+  | { available: true; enabled: boolean };
+
+export function parseArtifactShareEmailPreferenceState(
+  value: unknown,
+): ArtifactShareEmailPreferenceState | null {
+  if (!isPlainRecord(value) || typeof value.available !== 'boolean') {
+    return null;
+  }
+  if (!value.available) {
+    return hasOnlyKeys(value, ['available']) ? { available: false } : null;
+  }
+  if (!hasOnlyKeys(value, ['available', 'enabled'])) return null;
+  if (typeof value.enabled !== 'boolean') return null;
+  return { available: true, enabled: value.enabled };
+}
+
 const ACCOUNT_NOTIFICATION_PREFERENCE_KEYS = [
   'pushEnabled',
   'installUpdateEmailsEnabled',

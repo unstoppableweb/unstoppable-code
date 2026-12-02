@@ -16,8 +16,15 @@ import {
   ChevronsUpDown,
   Plus,
 } from '@canopy/ui-shared/icons/AppIcons';
-import type { SettingsNavModel } from '@canopy/protocol/settings';
-import { useOptionalSettingsHost } from '../host/settings-host';
+import type {
+  SettingsNavModel,
+  SettingsNavOrganizationScope,
+} from '@canopy/protocol/settings';
+import {
+  useSettingsBrand,
+  useSettingsPrivacy,
+  useSettingsWorkspaceContext,
+} from '../host/settings-host';
 import { MemberAvatar } from '../organization/MemberAvatar';
 import { OrganizationLogo } from '../organization/OrganizationLogo';
 import { ROLE_LABEL } from '../organization/team-role-label';
@@ -27,8 +34,20 @@ import {
   organizationScopeHref,
   settingsNavScopeOrganizations,
 } from './settings-nav-scope';
+import { parseSettingsPathname } from './settings-path';
 
 const ORGANIZATIONS_PATH = '/organization';
+
+/**
+ * The Personal organization goes by "Personal", as in the app's switcher,
+ * whatever name it was stored with.
+ */
+function organizationLabel(organization: {
+  readonly name: string;
+  readonly isPersonal: boolean;
+}): string {
+  return organization.isPersonal ? 'Personal' : organization.name;
+}
 const CREATE_ORGANIZATION_PATH = `${ORGANIZATIONS_PATH}?create=1`;
 
 export interface SettingsScopePickerProps {
@@ -38,10 +57,11 @@ export interface SettingsScopePickerProps {
   /** Opens a settings path in the host (router push). */
   readonly onNavigate: (href: string) => void;
   /**
-   * Explicitly choosing an organization selects it in the main sidebar, as
-   * the organization header's switcher did.
+   * The combined rail (You above, the organization below): the picker heads
+   * the organization only, and choosing one also switches the app to it.
+   * Otherwise it switches the rail between the account and an organization.
    */
-  readonly onSelectOrganization?: (organizationId: string) => void;
+  readonly combined?: boolean;
   /** Test-id prefix shared with the rail rows. */
   readonly testIdPrefix: string;
   /**
@@ -56,49 +76,85 @@ export interface SettingsScopePickerProps {
  * account or one organization, with a menu to switch. Switching keeps the
  * page when both scopes have it (Billing, Integrations) and otherwise opens
  * the scope's first page. The menu also leads to the full Organizations list
- * and to creating an organization.
+ * and to creating an organization. In the combined rail it heads the
+ * organization only and acts as the app's switcher: choosing an organization
+ * (Personal included) opens it and switches the app to it.
  */
 export function SettingsScopePicker({
   model,
   currentPath,
   onNavigate,
-  onSelectOrganization,
+  combined = false,
   testIdPrefix,
   maskClassName = '',
 }: SettingsScopePickerProps): JSX.Element {
   const [open, setOpen] = useState(false);
-  const blockClassName =
-    useOptionalSettingsHost()?.privacy.blockClassName ?? '';
+  // The app's switch can be dropped (the organization never listed), and the
+  // route already shows it, so say the app stayed where it was.
+  const [switchFailed, setSwitchFailed] = useState(false);
+  const blockClassName = useSettingsPrivacy().blockClassName;
+  const brandName = useSettingsBrand().displayName;
+  const workspace = useSettingsWorkspaceContext();
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
+  const switchNoteId = useId();
   const scope = currentSettingsNavScope(model);
   const organizations = useMemo(
-    () => settingsNavScopeOrganizations(model),
-    [model],
+    () => settingsNavScopeOrganizations(model, combined),
+    [model, combined],
   );
   const viewerName =
     model.viewer?.name?.trim() || model.viewer?.email || 'Personal account';
   const onListPage = currentPath.split(/[?#]/, 1)[0] === ORGANIZATIONS_PATH;
+  const route = parseSettingsPathname(currentPath);
+  // The combined rail heads the active organization on any page, so choosing
+  // it from a You page still opens it.
+  const routeOrganizationId =
+    route?.scope === 'organization' ? route.organizationId : null;
 
   const go = (href: string): void => {
     setOpen(false);
     onNavigate(href);
   };
 
-  const title = scope.kind === 'account' ? viewerName : scope.name;
+  const title =
+    scope.kind === 'account'
+      ? viewerName
+      : organizationLabel({ name: scope.name, isPersonal: scope.isPersonal });
   // A person's name or email is blocked in replay, and is not repeated in a
   // title attribute, which replay records unmasked.
   const titleClassName =
     scope.kind === 'account' ? blockClassName : maskClassName;
-  const subtitle =
-    scope.kind === 'account'
+  // A blank line holds the heading's height until the role is known.
+  const subtitle = combined
+    ? scope.kind === 'organization' && scope.role !== null
+      ? ROLE_LABEL[scope.role]
+      : '\u00a0'
+    : scope.kind === 'account'
       ? 'Personal account'
       : scope.isPersonal
         ? 'Your activity and usage'
         : scope.role === null
           ? 'Organization'
           : `Organization · ${ROLE_LABEL[scope.role]}`;
+  // The combined rail's picker is the app's switcher, so choosing here
+  // switches the app too. Browsing an organization any other way never does.
+  const switchApp = (organization: SettingsNavOrganizationScope): void => {
+    setSwitchFailed(false);
+    const context = workspace.workspaceContext;
+    if (organization.isPersonal) {
+      if (context.kind !== 'personal') workspace.selectPersonal();
+      return;
+    }
+    const active =
+      context.kind === 'organization' &&
+      context.organizationId === organization.id;
+    if (!active)
+      workspace.selectOrganization(organization.id, (selected) => {
+        if (!selected) setSwitchFailed(true);
+      });
+  };
 
   return (
     <div className="pt-2">
@@ -109,6 +165,8 @@ export function SettingsScopePicker({
           aria-expanded={open}
           aria-haspopup="menu"
           aria-controls={open ? menuId : undefined}
+          // The stand-in has no name until the organization is known.
+          aria-label={title.trim() === '' ? 'Loading organization' : undefined}
           data-settings-control="picker"
           data-testid={`${testIdPrefix}scope-picker`}
           presentation="settings-scope-picker"
@@ -151,32 +209,34 @@ export function SettingsScopePicker({
           anchorRef={anchorRef}
           returnFocusRef={triggerRef}
           placement="bottom-left"
-          aria-label="Switch settings"
+          aria-label={combined ? 'Switch organization' : 'Switch settings'}
           data-testid={`${testIdPrefix}scope-menu`}
           // The menu spans the trigger, as wide as the rail's rows.
           className="w-[var(--floating-menu-anchor-width)] min-w-60 pointer-coarse:[&_.canopy-dropdown-menu-item]:min-h-11"
         >
-          <MenuItem
-            role="menuitemradio"
-            aria-checked={scope.kind === 'account' && !onListPage}
-            data-testid={`${testIdPrefix}scope-option-account`}
-            onClick={() => go(accountScopeHref(currentPath, model.account))}
-          >
-            <MenuItemIcon>
-              <MemberAvatar
-                name={viewerName}
-                image={model.viewer?.image ?? null}
-                size="xs"
-              />
-            </MenuItemIcon>
-            <span className="min-w-0 flex-1 truncate">Personal account</span>
-            {scope.kind === 'account' && !onListPage ? (
-              <CheckIcon size={16} aria-hidden="true" className="shrink-0" />
-            ) : null}
-          </MenuItem>
+          {combined ? null : (
+            <MenuItem
+              role="menuitemradio"
+              aria-checked={scope.kind === 'account' && !onListPage}
+              data-testid={`${testIdPrefix}scope-option-account`}
+              onClick={() => go(accountScopeHref(currentPath, model.account))}
+            >
+              <MenuItemIcon>
+                <MemberAvatar
+                  name={viewerName}
+                  image={model.viewer?.image ?? null}
+                  size="xs"
+                />
+              </MenuItemIcon>
+              <span className="min-w-0 flex-1 truncate">Personal account</span>
+              {scope.kind === 'account' && !onListPage ? (
+                <CheckIcon size={16} aria-hidden="true" className="shrink-0" />
+              ) : null}
+            </MenuItem>
+          )}
           {organizations.length > 0 ? (
             <>
-              <MenuDivider />
+              {combined ? null : <MenuDivider />}
               <MenuLabel>Organizations</MenuLabel>
               {organizations.map((organization) => {
                 const selected =
@@ -187,13 +247,23 @@ export function SettingsScopePicker({
                     key={organization.id}
                     role="menuitemradio"
                     aria-checked={selected}
+                    // Arrow keys skip the footnote, so each choice carries it.
+                    aria-describedby={combined ? switchNoteId : undefined}
                     data-testid={`${testIdPrefix}scope-option-${organization.id}`}
                     onClick={() => {
-                      if (selected) {
+                      if (combined) switchApp(organization);
+                      // Personal shows its rows below whatever page isn't
+                      // another organization's, so choosing it keeps that page.
+                      if (
+                        combined
+                          ? routeOrganizationId === organization.id ||
+                            (organization.isPersonal &&
+                              routeOrganizationId === null)
+                          : selected
+                      ) {
                         setOpen(false);
                         return;
                       }
-                      onSelectOrganization?.(organization.id);
                       go(organizationScopeHref(currentPath, organization));
                     }}
                   >
@@ -209,9 +279,9 @@ export function SettingsScopePicker({
                       )}
                     </MenuItemIcon>
                     <span
-                      className={`min-w-0 flex-1 truncate ${maskClassName}`}
+                      className={`min-w-0 flex-1 truncate ${organization.isPersonal ? '' : maskClassName}`}
                     >
-                      {organization.name}
+                      {organizationLabel(organization)}
                     </span>
                     <MenuItemTrailing>
                       {ROLE_LABEL[organization.role]}
@@ -226,6 +296,11 @@ export function SettingsScopePicker({
                   </MenuItem>
                 );
               })}
+              {combined ? (
+                <MenuLabel id={switchNoteId}>
+                  Switches {brandName} to this organization.
+                </MenuLabel>
+              ) : null}
             </>
           ) : null}
           <MenuDivider />
@@ -254,6 +329,15 @@ export function SettingsScopePicker({
           </MenuItem>
         </Menu>
       </div>
+      {/* Outside the anchor, so the menu still opens right under the button. */}
+      {combined && switchFailed ? (
+        <p
+          className="px-2 pt-1 text-xs text-pretty fg-tertiary"
+          data-testid={`${testIdPrefix}scope-switch-failed`}
+        >
+          Couldn't switch {brandName} to this organization.
+        </p>
+      ) : null}
     </div>
   );
 }

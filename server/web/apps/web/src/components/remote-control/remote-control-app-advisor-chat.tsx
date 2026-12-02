@@ -9,6 +9,7 @@ import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
 } from '@canopy/protocol/chat-targets';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 
@@ -242,7 +243,11 @@ export function selectAppAdvisorWorkEntries(
       chatCount: 0,
     });
   }
+  // A Bot's Primary first, the Orchestrator's included (BOTS-20), so the page
+  // lands there as on the computer; the Work Entries keep their order after it.
   return [...entries.values()].sort((a, b) => {
+    const aPrimary = a.id === BOT_PRIMARY_SCOPE_ID;
+    if (aPrimary !== (b.id === BOT_PRIMARY_SCOPE_ID)) return aPrimary ? -1 : 1;
     const aHasOrder = typeof a.order === 'number';
     const bHasOrder = typeof b.order === 'number';
     if (aHasOrder && bHasOrder && a.order !== b.order) {

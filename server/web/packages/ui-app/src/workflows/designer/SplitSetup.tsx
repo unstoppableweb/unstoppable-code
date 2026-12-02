@@ -199,8 +199,8 @@ export function SplitSetup({
       )}
       {textField(
         'criteria',
-        'How to choose',
-        'Optional. What makes each path the right one.',
+        'How to choose (optional)',
+        'What makes each path the right one.',
         false,
       )}
       <Stack gap="inline">
@@ -318,8 +318,8 @@ export function SplitSetup({
       </FormField>
       {textField(
         'system_prompt',
-        'Extra guidance',
-        'Optional. Added to the deciding model’s instructions.',
+        'Extra guidance (optional)',
+        'Added to the deciding model’s instructions.',
         false,
       )}
     </Stack>

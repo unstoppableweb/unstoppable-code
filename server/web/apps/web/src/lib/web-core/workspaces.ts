@@ -360,8 +360,11 @@ async function readListing(
     // Loaded lazily, as the reader is.
     const { CloudOwnerOrganizationNotFoundError } =
       await import('@/lib/cloud/cloud-service');
+    // REST's code, so the page keeps this sentence (CAN-6924).
     if (error instanceof CloudOwnerOrganizationNotFoundError)
-      throw refuse('permission_denied', AI_CREDITS_WORK_OWNER_REFUSED_MESSAGE);
+      throw refuse('permission_denied', AI_CREDITS_WORK_OWNER_REFUSED_MESSAGE, {
+        details: { cloudCode: 'work_owner_not_member' },
+      });
     throw error;
   }
 }

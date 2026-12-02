@@ -12,7 +12,7 @@ interface RouteContext {
 export const GET = cloudRoute(
   'chats/[chatId]/files/resolve',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
 
     const href = new URL(request.url).searchParams.get('href');

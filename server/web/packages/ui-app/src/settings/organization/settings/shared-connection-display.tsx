@@ -1,7 +1,10 @@
 'use client';
 
 import { useEffect, type JSX } from 'react';
-import type { OrganizationConnection } from '@canopy/protocol/canopy-core';
+import {
+  ORGANIZATION_CONNECTION_PROJECTS_MAX,
+  type OrganizationConnection,
+} from '@canopy/protocol/canopy-core';
 import { Button, type BadgeTone } from '@canopy/ui-shared/components';
 import { SETTINGS_CARD_ROW_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -26,20 +29,48 @@ export function sharedConnectionStatus(
   return STATUS[status];
 }
 
-/** Names joined for a sentence ("A, B and C"), masked in session replay. */
+/**
+ * How many names a sentence spells out before it counts the rest. An
+ * organization can hold hundreds of projects, and a sentence naming them
+ * all fills a row or a dialog with a wall of names nobody reads.
+ */
+const NAME_LIST_LIMIT = 3;
+
+/**
+ * Names joined for a sentence ("A, B and C"), masked in session replay.
+ * Past three it names the first three and counts the rest ("A, B, C and
+ * 12 other projects"); `noun` is what the rest are.
+ */
 export function MaskedNameList({
   names,
+  noun = 'project',
 }: {
   names: readonly { readonly id: string; readonly name: string }[];
+  noun?: 'project' | 'connection';
 }): JSX.Element {
+  // Counting one leftover name saves nothing over naming it.
+  const shown =
+    names.length > NAME_LIST_LIMIT + 1
+      ? names.slice(0, NAME_LIST_LIMIT)
+      : names;
+  const rest = names.length - shown.length;
+  // A connection's project lists arrive cut at the server's cap with no
+  // total, so a full one may hold more than it counts.
+  const atLeast =
+    names.length >= ORGANIZATION_CONNECTION_PROJECTS_MAX ? 'at least ' : '';
   return (
     <>
-      {names.map((entry, index) => (
+      {shown.map((entry, index) => (
         <span key={entry.id}>
-          {index === 0 ? '' : index === names.length - 1 ? ' and ' : ', '}
+          {index === 0
+            ? ''
+            : index === shown.length - 1 && rest === 0
+              ? ' and '
+              : ', '}
           <span className={REPLAY_MASK_CLASS}>{entry.name}</span>
         </span>
       ))}
+      {rest > 0 && ` and ${atLeast}${rest} other ${noun}s`}
     </>
   );
 }

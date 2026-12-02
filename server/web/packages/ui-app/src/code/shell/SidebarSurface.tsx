@@ -496,6 +496,8 @@ export interface SidebarSurfaceProps {
     options?: WorktreeCreateOptions,
   ) => Promise<WorktreeCreateResult | undefined> | undefined;
   readonly itemGroupCommandsFor?: WorkspacesSidebarSectionsProps['itemGroupCommandsFor'];
+  /** A paired computer's group commands (CAN-8093). */
+  readonly pairedItemGroupCommandsFor?: WorkspacesSidebarSectionsProps['pairedItemGroupCommandsFor'];
   readonly onCreateStandaloneGroupItem?: (
     workspaceLocalId: string,
     groupId: string,
@@ -859,11 +861,15 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /**
+   * Starts a workflow from the shared picker. A returned promise keeps the
+   * picker open and busy until it settles; a rejection shows its error.
+   */
   readonly onDispatchPipeline?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
     pipelineLocalId: string,
-  ) => void;
+  ) => void | Promise<void>;
   /**
    * Host-owned Dispatch Pipeline dialog. Desktop's lists the pipelines, the
    * working directory and the inputs itself, so a host that supplies this
@@ -931,6 +937,11 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     onChange: () => void,
   ) => () => void;
+  /**
+   * A mouse click on a row's pipeline badge, after the row selects itself.
+   * Desktop opens the activity panel, which marks the row's runs seen.
+   */
+  readonly onPipelineBadgeClick?: () => void;
   /**
    * Live per-row state the host layers over the snapshot. A hook run inside
    * each row; see `UseWorktreeRowOverrides`.
@@ -1715,7 +1726,7 @@ function SidebarCurrentDestinationRow({
       : presentation.className;
   const content =
     compact && !iconOnly ? (
-      <span className="truncate">{destination.label}</span>
+      <span className="truncate-fade">{destination.label}</span>
     ) : (
       presentation.content
     );
@@ -3758,7 +3769,14 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           archiveSelect === undefined &&
           archiveBlockedReason === undefined
         }
-        accessibleLabel={`Actions for ${rowLabel}`}
+        // The menu portals outside the masked row, and its label is an
+        // attribute replay keeps: a paired computer's task (CAN-8093) is
+        // never named in it.
+        accessibleLabel={
+          isPairedComputerId(worktree.localId)
+            ? 'Actions for this task'
+            : `Actions for ${rowLabel}`
+        }
         triggerTestId={worktreeTestId(
           testIds?.worktreeActionsMenuButton,
           'remote-control-worktree-actions-menu-button',
@@ -4055,6 +4073,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           readOnly ? (): boolean => true : props.isWorkspaceCommandDisabled
         }
         itemGroupCommandsFor={readOnly ? undefined : props.itemGroupCommandsFor}
+        pairedItemGroupCommandsFor={
+          readOnly ? undefined : props.pairedItemGroupCommandsFor
+        }
         onCreationError={props.onGroupError}
         branchGroupingEnabled={props.branchGroupingEnabled}
         getBranchGrouping={props.getBranchGrouping}
@@ -4144,6 +4165,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         isWorktreeShared={props.isWorktreeShared}
         isWorktreeSpaceMuted={isWorktreeSpaceMuted}
         isWorktreeListed={props.isWorktreeListed}
+        onPipelineBadgeClick={props.onPipelineBadgeClick}
         renderPipelinePopover={({
           workspace,
           worktree,
@@ -4166,8 +4188,8 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
               subscribeEntries={props.subscribePipelinePopoverEntries}
               status={pipelineStatus}
               listId={popoverListId}
-              onListMouseEnter={onPopoverMouseEnter}
-              onListMouseLeave={onPopoverMouseLeave}
+              onPopoverMouseEnter={onPopoverMouseEnter}
+              onPopoverMouseLeave={onPopoverMouseLeave}
               onListFocus={onPopoverFocus}
               onListBlur={onPopoverBlur}
               onListDismiss={onPopoverDismiss}

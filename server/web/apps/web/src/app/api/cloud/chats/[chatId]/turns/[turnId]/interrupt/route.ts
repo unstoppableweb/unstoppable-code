@@ -16,7 +16,7 @@ interface RouteContext {
 export const POST = cloudRoute(
   'chats/[chatId]/turns/[turnId]/interrupt',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId, turnId } = await context.params;
     if (turnId.trim().length === 0 || turnId.length > 512) {

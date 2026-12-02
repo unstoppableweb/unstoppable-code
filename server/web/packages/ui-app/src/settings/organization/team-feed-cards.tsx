@@ -1,6 +1,8 @@
 'use client';
 
 import {
+  CheckStatusBadge,
+  ReviewStatusBadge,
   TextLink,
   OrganizationFeedActivityMark,
   OrganizationFeedCard,
@@ -78,6 +80,41 @@ import {
 } from './feed-format';
 import { MemberAvatar } from './MemberAvatar';
 import { memberProfileHref } from './profile-links';
+
+/**
+ * A pull request's check and review states as the shared badges, the ones
+ * PR rows use elsewhere (Daniil, 2026-11-30). The feed sends GitHub's states
+ * lower-cased (`passing`, `changes_requested`, ...). "None" draws nothing:
+ * a PR with no checks or reviews yet has nothing to report.
+ */
+const FEED_CHECK_STATUS: Readonly<
+  Record<string, 'success' | 'failure' | 'pending' | 'neutral'>
+> = {
+  passing: 'success',
+  failing: 'failure',
+  pending: 'pending',
+  neutral: 'neutral',
+};
+
+const FEED_REVIEW_STATUS: Readonly<
+  Record<string, 'approved' | 'changes-requested' | 'pending'>
+> = {
+  approved: 'approved',
+  changes_requested: 'changes-requested',
+  pending: 'pending',
+};
+
+function feedCheckStatus(
+  status: string,
+): 'success' | 'failure' | 'pending' | 'neutral' | undefined {
+  return FEED_CHECK_STATUS[status];
+}
+
+function feedReviewStatus(
+  status: string | null,
+): 'approved' | 'changes-requested' | 'pending' | undefined {
+  return status === null ? undefined : FEED_REVIEW_STATUS[status];
+}
 
 /**
  * Whether feed actors link to their organization member profile. A personal
@@ -460,6 +497,8 @@ function PrOpenedCard({
   highlighted,
   member,
 }: TypedCardProps<PrOpenedFeedItem>): JSX.Element {
+  const checkStatus = feedCheckStatus(item.checkStatus);
+  const reviewStatus = feedReviewStatus(item.reviewStatus);
   return (
     <FeedCardShell
       item={item}
@@ -483,9 +522,13 @@ function PrOpenedCard({
           )}
         </div>
         <MetaRow>
-          <Badge>checks: {item.checkStatus}</Badge>
-          <Badge>review: {item.reviewStatus}</Badge>
-          {item.hasConflicts && <Badge>conflicts</Badge>}
+          {checkStatus !== undefined && (
+            <CheckStatusBadge status={checkStatus} />
+          )}
+          {reviewStatus !== undefined && (
+            <ReviewStatusBadge status={reviewStatus} />
+          )}
+          {item.hasConflicts && <Badge tone="danger">Conflicts</Badge>}
           {item.commentCount > 0 && (
             <span>
               {item.commentCount} comment{item.commentCount === 1 ? '' : 's'}
@@ -588,6 +631,7 @@ function PlanApprovedCard({
   highlighted,
   member,
 }: TypedCardProps<PlanApprovedFeedItem>): JSX.Element {
+  const reviewStatus = feedReviewStatus(item.reviewStatus);
   return (
     <FeedCardShell
       item={item}
@@ -603,9 +647,11 @@ function PlanApprovedCard({
     >
       <div className="flex flex-col gap-2">
         <p className="font-medium fg-primary">{item.title}</p>
-        {(item.reviewStatus || item.planVersion !== null) && (
+        {(reviewStatus !== undefined || item.planVersion !== null) && (
           <MetaRow>
-            {item.reviewStatus && <Badge>{item.reviewStatus}</Badge>}
+            {reviewStatus !== undefined && (
+              <ReviewStatusBadge status={reviewStatus} />
+            )}
             {item.planVersion !== null && <span>v{item.planVersion}</span>}
           </MetaRow>
         )}

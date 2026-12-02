@@ -3,6 +3,10 @@
 import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react';
 import type { BotsSnapshot } from '@canopy/app-core';
 import {
+  BOT_STARTER_TEMPLATES,
+  type BotStarterTemplateId,
+} from '@canopy/app-core/bots';
+import {
   canArchiveBot,
   deriveBotsList,
   type BotArchiveControls,
@@ -29,7 +33,7 @@ import {
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BotArchiveDialog } from './BotArchiveDialog';
 import { botsWriteFailureCopy } from './bot-sidebar-menus';
-import { BOTS_COPY } from './bots-copy';
+import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
 /** A project the Bots list can show as a pin chip and filter by. */
 export interface BotsListProject {
@@ -55,6 +59,22 @@ export interface BotsListPageProps {
    * offers neither; archived Bots still show in their own section.
    */
   readonly archive?: BotArchiveControls;
+  /**
+   * How many workflows run in each Bot (BOTS-15), by Bot ID, from the
+   * host's workflows-by-Bot feed. Omitted or `null`, no row shows a count.
+   */
+  readonly workflowCounts?: ReadonlyMap<string, number> | null;
+  /**
+   * Opens the Library filtered to a Bot. Given, a row's count is a button
+   * that calls it; omitted, the count is plain text.
+   */
+  readonly onOpenBotWorkflows?: (botId: string) => void;
+  /**
+   * New Bot (BOTS-26): the header's primary action, and in the first-run
+   * state New Bot plus the two starter templates (D8), which prefill the
+   * form. Omitted where the host offers no New Bot.
+   */
+  readonly onNewBot?: (templateId: BotStarterTemplateId | null) => void;
 }
 
 /** Pin chips shown before "+N". */
@@ -68,6 +88,8 @@ function BotsListRow({
   canOpen,
   onOpenBot,
   archive,
+  workflowCount,
+  onOpenWorkflows,
 }: {
   readonly bot: BotRecord;
   readonly isDefault: boolean;
@@ -76,6 +98,8 @@ function BotsListRow({
   readonly canOpen: boolean;
   readonly onOpenBot: (botId: string) => void;
   readonly archive: BotArchiveControls | undefined;
+  readonly workflowCount: number;
+  readonly onOpenWorkflows: ((botId: string) => void) | undefined;
 }): JSX.Element {
   const ref = useRef<HTMLLIElement>(null);
   // Open's accessible name is "Open <name>", read from the masked name and
@@ -84,6 +108,7 @@ function BotsListRow({
   const nameId = useId();
   const openId = useId();
   const archiveId = useId();
+  const workflowsId = useId();
   const archived = bot.archive?.state === 'archived';
   const archiving = bot.archive?.state === 'archiving';
   const offerArchive = archive?.available === true && canArchiveBot(bot);
@@ -96,6 +121,12 @@ function BotsListRow({
     return project === undefined ? [] : [project];
   });
   const extra = pinned.length - PIN_CHIP_CAP;
+  // An archiving or archived Bot runs no workflows (BOTS-56).
+  const workflows =
+    workflowCount > 0 && bot.archive === undefined
+      ? BOTS_COPY.workflowCount(workflowCount)
+      : null;
+  const workflowsLink = workflows !== null && onOpenWorkflows !== undefined;
   return (
     <li ref={ref} className="min-w-0">
       <ListRowStatic
@@ -111,7 +142,10 @@ function BotsListRow({
           ) : undefined
         }
         trailing={
-          pinned.length > 0 || isDefault || archiving ? (
+          pinned.length > 0 ||
+          isDefault ||
+          archiving ||
+          (workflows !== null && !workflowsLink) ? (
             <span
               className="flex min-w-0 items-center gap-1"
               data-testid={`bots-list-row-${bot.botId}-pins`}
@@ -137,13 +171,34 @@ function BotsListRow({
               {extra > 0 && (
                 <Badge size="compact">{BOTS_COPY.morePins(extra)}</Badge>
               )}
+              {workflows !== null && !workflowsLink && (
+                <span
+                  className="text-s fg-secondary"
+                  data-testid={`bots-list-row-${bot.botId}-workflows`}
+                >
+                  {workflows}
+                </span>
+              )}
             </span>
           ) : undefined
         }
         actionsReveal={false}
         actions={
-          canOpen || offerArchive || offerUnarchive ? (
+          canOpen || offerArchive || offerUnarchive || workflowsLink ? (
             <span className="flex items-center gap-1">
+              {workflowsLink && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="compact"
+                  id={workflowsId}
+                  aria-labelledby={`${workflowsId} ${nameId}`}
+                  onClick={(): void => onOpenWorkflows(bot.botId)}
+                  data-testid={`bots-list-row-${bot.botId}-workflows`}
+                >
+                  {workflows}
+                </Button>
+              )}
               {offerArchive && (
                 <Button
                   type="button"
@@ -212,6 +267,8 @@ function BotsListSection({
   readonly canOpenBot: (botId: string) => boolean;
   readonly onOpenBot: (botId: string) => void;
   readonly archive: BotArchiveControls | undefined;
+  readonly workflowCounts: ReadonlyMap<string, number> | null;
+  readonly onOpenBotWorkflows: ((botId: string) => void) | undefined;
 }): JSX.Element | null {
   if (bots.length === 0) return null;
   return (
@@ -230,6 +287,8 @@ function BotsListSection({
             canOpen={row.canOpenBot(bot.botId)}
             onOpenBot={row.onOpenBot}
             archive={row.archive}
+            workflowCount={row.workflowCounts?.get(bot.botId) ?? 0}
+            onOpenWorkflows={row.onOpenBotWorkflows}
           />
         ))}
       </ul>
@@ -240,8 +299,8 @@ function BotsListSection({
 /**
  * The Bots list page (BOTS-08): Default, Global and Pinned to projects, a
  * search on name and description, a project filter, and a first-run state
- * while only the default Bot exists. Read-only in this slice: creating,
- * changing and deleting Bots come with the New Bot dialog and Bot settings.
+ * while only the default Bot exists. New Bot opens the host's New Bot
+ * dialog (BOTS-26); changing and deleting Bots come with Bot settings.
  */
 export function BotsListPage({
   snapshot,
@@ -250,6 +309,9 @@ export function BotsListPage({
   canOpenBot,
   focusBotId = null,
   archive,
+  workflowCounts = null,
+  onOpenBotWorkflows,
+  onNewBot,
 }: BotsListPageProps): JSX.Element {
   const [query, setQuery] = useState('');
   const [projectId, setProjectId] = useState<string | null>(null);
@@ -268,6 +330,18 @@ export function BotsListPage({
       title={BOTS_COPY.pageTitle}
       description={BOTS_COPY.pageDescription}
       inset="none"
+      actions={
+        onNewBot !== undefined && model !== null ? (
+          <Button
+            variant="primary"
+            size="compact"
+            onClick={(): void => onNewBot(null)}
+            data-testid="bots-list-new"
+          >
+            {NEW_BOT_COPY.newBot}
+          </Button>
+        ) : undefined
+      }
     />
   );
   if (model === null) {
@@ -313,6 +387,8 @@ export function BotsListPage({
     canOpenBot,
     onOpenBot,
     archive,
+    workflowCounts,
+    onOpenBotWorkflows,
   };
   return (
     <Stack gap="item" data-testid="bots-list-page">
@@ -325,6 +401,23 @@ export function BotsListPage({
           testId="bots-list-first-run"
           title={BOTS_COPY.firstRunTitle}
           subtitle={BOTS_COPY.firstRunBody}
+          action={
+            onNewBot === undefined ? undefined : (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {BOT_STARTER_TEMPLATES.map((template) => (
+                  <Button
+                    key={template.id}
+                    variant="secondary"
+                    size="compact"
+                    onClick={(): void => onNewBot(template.id)}
+                    data-testid={`bots-list-first-run-${template.id}`}
+                  >
+                    {template.name}
+                  </Button>
+                ))}
+              </div>
+            )
+          }
         />
       )}
       {!model.firstRun && (

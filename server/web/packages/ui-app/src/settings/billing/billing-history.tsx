@@ -34,6 +34,7 @@ import {
   EmptyState,
   ErrorBanner,
   SettingsButtonRow,
+  SettingsLoadMoreRow,
   SettingsRowsGroup,
   SettingsRowsRow,
   SettingsRowsSection,
@@ -324,6 +325,16 @@ function HistoryListBody({
               <InvoiceRow key={item.key} invoice={item.invoice} />
             ) : null,
           )}
+          {/* The next page is one more row of the list, not a button
+              under it (Daniil, 2026-11-30). */}
+          {state.status === 'ready' && state.cursor !== null ? (
+            <SettingsLoadMoreRow
+              onClick={list.loadMore}
+              loading={list.loadingMore}
+              disabled={list.firstPagePending}
+              data-testid={`${copy.testId}-load-more`}
+            />
+          ) : null}
         </SettingsRowsGroup>
       ) : state.status === 'ready' ? (
         empty
@@ -334,19 +345,6 @@ function HistoryListBody({
           className=""
           error={copy.loadMoreError}
         />
-      ) : null}
-      {state.status === 'ready' && state.cursor !== null ? (
-        <div>
-          <Button
-            size="compact"
-            onClick={list.loadMore}
-            disabled={list.loadingMore || list.firstPagePending}
-            aria-busy={list.loadingMore}
-            data-testid={`${copy.testId}-load-more`}
-          >
-            <BusyLabel busy={list.loadingMore}>Load more</BusyLabel>
-          </Button>
-        </div>
       ) : null}
     </>
   );
@@ -552,13 +550,11 @@ function InvoiceRow({
   return (
     <SettingsButtonRow
       trailing="open"
-      // The total reads on the number's line, in the title's style.
-      trailingAlign="title"
       // The section is titled Invoices, so a row is its number alone, on one
-      // line; a long number gives way to the badge and total and shows whole
-      // in the tooltip.
-      tooltip={invoice.number}
-      label={<span className="block truncate">{invoice.number}</span>}
+      // line. The badge, total and chevron sit centered on the row's two
+      // lines, and the number needs no tooltip: it is short and opens whole
+      // in the invoice (Daniil, 2026-11-30).
+      label={<span className="block truncate-fade">{invoice.number}</span>}
       description={formatUtcDateRange(invoice.periodStart, invoice.periodEnd)}
       meta={
         <span className="flex items-center gap-3">

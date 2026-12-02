@@ -156,14 +156,6 @@ export const HEADER_PRIORITY = {
    * terminal and composer still reach.
    */
   pins: 'hidden @[400px]/topbar:flex',
-  /**
-   * The top row's Share for the focused file or browser tab (CAN-8222). It
-   * sits between `Open in` and the pins, and drops after the pins and before
-   * `Open in`. While it is shed the panel's own Share comes back, so the file
-   * keeps a labeled Share.
-   */
-  share:
-    'canopy-shed flex min-w-0 invisible w-0 -ms-2 overflow-clip opacity-0 @[380px]/topbar:overflow-visible @[380px]/topbar:visible @[380px]/topbar:w-auto @[380px]/topbar:ms-0 @[380px]/topbar:opacity-100',
 } as const;
 
 export interface PullRequestActionsProps {

@@ -189,7 +189,7 @@ function ProjectProblemRow({
       <span className="fg-primary">{name}</span>
       {': '}
       {project.refreshWarning && project.outcome === 'moved'
-        ? 'Moved, but the team’s project list could not refresh'
+        ? 'Moved, but the organization’s project list couldn’t refresh'
         : projectOutcomeLabel(project.outcome, team, project.reasonCode)}
       {missingRepositories !== null && (
         <span className="block">

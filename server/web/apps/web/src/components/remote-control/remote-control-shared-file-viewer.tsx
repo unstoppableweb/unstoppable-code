@@ -4,10 +4,6 @@ import {
   ShareAsArtifactButton,
   useSharedArtifactsHost,
 } from '@canopy/ui-app/shared-artifacts';
-import {
-  usePanelPlacement,
-  useTopRowShareHosted,
-} from '@canopy/ui-app/panel-contexts';
 import { createOfficeWorker } from './office/office-worker-factory';
 
 import {
@@ -45,6 +41,7 @@ import {
 export type { RemoteControlCodeViewerSelection } from '@canopy/protocol/remote-control/shell';
 import {
   DiffViewer,
+  FileViewerMoreMenu,
   FindableFileViewer,
   fileExtension,
   fileRenderKindForMediaType,
@@ -58,7 +55,9 @@ import {
   Surface,
   Button,
   ErrorBanner,
+  type ActionMenuItem,
 } from '@canopy/ui-shared/components';
+import { DownloadIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { downloadCloudAttachment } from '@/lib/cloud-client/cloud-attachments';
 import { parseDeliverableLocator } from '@/lib/cloud-client/cloud-deliverables';
 import type { DeliverableTreeChat } from '@/lib/cloud-client/deliverables-fallback';
@@ -241,6 +240,108 @@ function renderRemoteControlTextareaEditor(slot: FileEditorSlot): JSX.Element {
   return <RemoteControlTextareaEditor {...slot} />;
 }
 
+type RemoteControlFileDownloadResult = void | {
+  readonly status: string;
+  readonly message?: string;
+};
+
+/**
+ * One cloud file's download, computed per render: `key` names the file it
+ * saves, so state kept for one file never shows on another.
+ */
+interface RemoteControlFileDownload {
+  readonly key: string;
+  readonly run: () => Promise<RemoteControlFileDownloadResult>;
+  readonly failureMessage?: string;
+}
+
+const DOWNLOAD_FAILED = 'Download failed. Try again.';
+
+/** The error a settled download shows, by the button's rules. */
+function downloadResultError(
+  result: RemoteControlFileDownloadResult,
+  failureMessage: string,
+): string | null {
+  // A cancelled download is not a failure: writing error copy for it would
+  // leave stale text on screen after the user navigated away.
+  return result?.status === 'failed'
+    ? (result.message ?? failureMessage)
+    : null;
+}
+
+/**
+ * The header ⋯'s Download (CAN-8480). The panel isn't remounted per file the
+ * way the keyed button is, so busy and error are kept with the key they
+ * belong to, and a download still running when the file changes is left to
+ * finish with its result dropped, as the keyed button's unmount does.
+ */
+function useRemoteControlFileDownload(
+  download: RemoteControlFileDownload | null,
+): {
+  readonly busy: boolean;
+  readonly error: string | null;
+  readonly start: () => void;
+} {
+  const key = download?.key ?? null;
+  const [state, setState] = useState<{
+    readonly key: string;
+    readonly busy: boolean;
+    readonly error: string | null;
+  } | null>(null);
+  // Reset during render: another file's busy or error never shows here.
+  if (state !== null && state.key !== key) setState(null);
+  // `run` is a new closure every render; `start` calls the current one.
+  const downloadRef = useRef(download);
+  useLayoutEffect(() => {
+    downloadRef.current = download;
+  });
+  // Bumped when the file changes and on unmount, so a late result from an
+  // older file is dropped.
+  const generation = useRef(0);
+  const inFlight = useRef<{
+    readonly key: string;
+    readonly generation: number;
+  } | null>(null);
+  useEffect(
+    () => (): void => {
+      generation.current += 1;
+    },
+    [key],
+  );
+  const start = useCallback((): void => {
+    const current = downloadRef.current;
+    if (current === null) return;
+    if (
+      inFlight.current?.key === current.key &&
+      inFlight.current.generation === generation.current
+    )
+      return;
+    const started = generation.current;
+    const failureMessage = current.failureMessage ?? DOWNLOAD_FAILED;
+    inFlight.current = { key: current.key, generation: started };
+    setState({ key: current.key, busy: true, error: null });
+    const settle = (error: string | null): void => {
+      if (
+        inFlight.current?.key === current.key &&
+        inFlight.current.generation === started
+      )
+        inFlight.current = null;
+      if (started !== generation.current) return;
+      setState({ key: current.key, busy: false, error });
+    };
+    void current.run().then(
+      (result): void => settle(downloadResultError(result, failureMessage)),
+      (): void => settle(failureMessage),
+    );
+  }, []);
+  const visible = state !== null && state.key === key ? state : null;
+  return {
+    busy: visible?.busy ?? false,
+    error: visible?.error ?? null,
+    start,
+  };
+}
+
 /**
  * Header/unsupported-file Download control for a cloud sandbox file.
  *
@@ -253,12 +354,9 @@ function renderRemoteControlTextareaEditor(slot: FileEditorSlot): JSX.Element {
 function RemoteControlFileDownloadButton({
   onDownload,
   testId,
-  failureMessage = 'Download failed. Try again.',
+  failureMessage = DOWNLOAD_FAILED,
 }: {
-  readonly onDownload: () => Promise<void | {
-    readonly status: string;
-    readonly message?: string;
-  }>;
+  readonly onDownload: () => Promise<RemoteControlFileDownloadResult>;
   readonly testId: string;
   readonly failureMessage?: string;
 }): JSX.Element {
@@ -280,13 +378,7 @@ function RemoteControlFileDownloadButton({
     void onDownload()
       .then((result): void => {
         if (!live.current) return;
-        // A cancelled download is not a failure: writing error copy for it
-        // would leave stale text on screen after the user navigated away.
-        setError(
-          result?.status === 'failed'
-            ? (result.message ?? failureMessage)
-            : null,
-        );
+        setError(downloadResultError(result, failureMessage));
       })
       .catch((): void => {
         if (live.current) setError(failureMessage);
@@ -507,129 +599,126 @@ export function RemoteControlCodeViewerPanel({
     ),
     [imageMediaType],
   );
-  const downloadAction = (testId: string): JSX.Element | undefined => {
-    if (selection.kind !== 'file' || sandboxRoot === null) {
-      return undefined;
-    }
+  // One descriptor per render, from the same four roots; the body's
+  // unsupported-file button, the saved copy's button and the header ⋯ all
+  // download through it.
+  const downloadFor = (): RemoteControlFileDownload | null => {
+    if (selection.kind !== 'file' || sandboxRoot === null) return null;
     if (deliverableLocator !== null) {
-      return (
-        <RemoteControlFileDownloadButton
-          key={`${deliverableLocator.chatId}:${deliverableLocator.deliverableId}:${testId}`}
-          onDownload={async () => {
-            downloadCloudDeliverable({
-              chatId: deliverableLocator.chatId,
-              deliverableId: deliverableLocator.deliverableId,
-            });
-          }}
-          testId={testId}
-        />
-      );
+      return {
+        key: `deliverable:${deliverableLocator.chatId}:${deliverableLocator.deliverableId}`,
+        run: async () => {
+          downloadCloudDeliverable({
+            chatId: deliverableLocator.chatId,
+            deliverableId: deliverableLocator.deliverableId,
+          });
+        },
+      };
     }
     if (sandboxRoot.kind === 'workspace-files') {
       const file = parseCloudWorkspaceFileRelativePath(
         selection.request.relativePath,
       );
-      if (file === null) return undefined;
-      return (
-        <RemoteControlFileDownloadButton
-          key={`${file.versionId}:${testId}`}
-          testId={testId}
-          onDownload={async () => {
-            try {
-              await downloadCloudWorkspaceFileVersion({
-                workspaceId: selection.request.projectId,
-                fileId: file.fileId,
-                versionId: file.versionId,
-                filename: file.filename,
-                webCore,
-              });
-              return { status: 'saved' };
-            } catch (error) {
-              if (
-                error instanceof CloudWorkspaceFileRequestError &&
-                (error.status === 404 || error.status === 410)
-              )
-                reportCloudWorkspaceFileUnavailable(
-                  selection.request.projectId,
-                  file.fileId,
-                );
-              return {
-                status: 'failed',
-                message:
-                  error instanceof Error
-                    ? error.message
-                    : 'Workspace file request failed.',
-              };
-            }
-          }}
-        />
-      );
+      if (file === null) return null;
+      return {
+        key: `workspace-file:${file.versionId}`,
+        run: async () => {
+          try {
+            await downloadCloudWorkspaceFileVersion({
+              workspaceId: selection.request.projectId,
+              fileId: file.fileId,
+              versionId: file.versionId,
+              filename: file.filename,
+              webCore,
+            });
+            return { status: 'saved' };
+          } catch (error) {
+            if (
+              error instanceof CloudWorkspaceFileRequestError &&
+              (error.status === 404 || error.status === 410)
+            )
+              reportCloudWorkspaceFileUnavailable(
+                selection.request.projectId,
+                file.fileId,
+              );
+            return {
+              status: 'failed',
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Workspace file request failed.',
+            };
+          }
+        },
+      };
     }
-    if (sandboxRoot.chatId === null) return undefined;
+    if (sandboxRoot.chatId === null) return null;
     const chatId = sandboxRoot.chatId;
     if (sandboxRoot.kind === 'sandbox') {
-      return (
-        // Keyed by the file it downloads: without this, React keeps one
-        // instance's busy/error state across a selection change, so a new file
-        // inherits the previous file's error or stays stuck disabled.
-        <RemoteControlFileDownloadButton
-          key={`${chatId}:${selection.request.relativePath}:${testId}`}
-          onDownload={async () => {
-            const request = await resolveCloudSandboxFileRequest(
-              client,
-              selection.request,
-            );
-            return downloadCloudSandboxFile(
-              cloudSandboxDownloadTarget(request),
-            );
-          }}
-          testId={testId}
-        />
-      );
+      return {
+        key: `sandbox:${chatId}:${selection.request.relativePath}`,
+        run: async () => {
+          const request = await resolveCloudSandboxFileRequest(
+            client,
+            selection.request,
+          );
+          return downloadCloudSandboxFile(cloudSandboxDownloadTarget(request));
+        },
+      };
     }
     if (sandboxRoot.kind === 'attachments' && attachmentPath !== null) {
-      return (
-        <RemoteControlFileDownloadButton
-          key={`${chatId}:${attachmentPath.attachmentId}:${testId}`}
-          onDownload={async () => {
-            try {
-              await downloadCloudAttachment({
-                chatId,
-                attachmentId: attachmentPath.attachmentId,
-                filename: attachmentPath.filename,
-                webCore,
-              });
-              return { status: 'saved' };
-            } catch (error) {
-              // Match the sandbox leg: cancellation is not a failure, and a
-              // server-authored reason (billing copy, expiry) beats the
-              // generic retry copy.
-              if (isAbort(error)) return { status: 'cancelled' };
-              return {
-                status: 'failed',
-                ...(error instanceof Error && error.message.length > 0
-                  ? { message: error.message }
-                  : {}),
-              };
-            }
-          }}
-          testId={testId}
-        />
-      );
+      return {
+        key: `attachment:${chatId}:${attachmentPath.attachmentId}`,
+        run: async () => {
+          try {
+            await downloadCloudAttachment({
+              chatId,
+              attachmentId: attachmentPath.attachmentId,
+              filename: attachmentPath.filename,
+              webCore,
+            });
+            return { status: 'saved' };
+          } catch (error) {
+            // Match the sandbox leg: cancellation is not a failure, and a
+            // server-authored reason (billing copy, expiry) beats the
+            // generic retry copy.
+            if (isAbort(error)) return { status: 'cancelled' };
+            return {
+              status: 'failed',
+              ...(error instanceof Error && error.message.length > 0
+                ? { message: error.message }
+                : {}),
+            };
+          }
+        },
+      };
     }
-    return undefined;
+    return null;
   };
+  const download = downloadFor();
+  const downloadButton = (testId: string): JSX.Element | undefined =>
+    download === null ? undefined : (
+      // Keyed by the file it downloads: without this, React keeps one
+      // instance's busy/error state across a selection change, so a new file
+      // inherits the previous file's error or stays stuck disabled.
+      <RemoteControlFileDownloadButton
+        key={`${download.key}:${testId}`}
+        onDownload={download.run}
+        testId={testId}
+        {...(download.failureMessage === undefined
+          ? {}
+          : { failureMessage: download.failureMessage })}
+      />
+    );
+  // The saved deliverable viewer has no FileViewer header, so no ⋯ there.
+  const headerDownload = useRemoteControlFileDownload(
+    deliverableLocator === null ? download : null,
+  );
   // Share as artifact (CAN-8018): the shared control's capability gate
   // decides. Creation is desktop-only; `/chat` mounts a view-only host port
   // while `canopy-shared-artifacts` is on, so the control renders disabled
   // with its reason, and with the flag off nothing is added to the header.
   const sharedArtifactsHost = useSharedArtifactsHost();
-  // The top row hosts Share for this pane's layout (CAN-8222). A viewer
-  // with no top row (a repoless or standalone target, the overlay, a shed
-  // Share tier) keeps its own.
-  const topRowShareHosted = useTopRowShareHosted(
-    usePanelPlacement()?.layoutKey ?? null,
-  );
   const selectedRequestKey =
     selection.kind === 'file'
       ? `${selection.request.fileRootLocalId ?? ''}\u0000${selection.request.relativePath}`
@@ -658,15 +747,61 @@ export function RemoteControlCodeViewerPanel({
         >
           Saved copy
         </span>
-        {downloadAction('file-viewer-download')}
+        {downloadButton('file-viewer-download')}
       </>
     );
+  // Content headers end [Share] [⋯] after the view controls (CAN-8480). The
+  // ⋯ holds Download, offered only for cloud files: a paired desktop's file
+  // shows Share alone. A failed download shows inline ahead of them, never
+  // in the menu. Undefined when nothing fills it, so the header row isn't
+  // forced open by an empty fragment.
+  const headerDownloadActions: ActionMenuItem[] =
+    download === null
+      ? []
+      : [
+          {
+            key: 'download',
+            label: headerDownload.busy ? 'Downloading…' : 'Download',
+            icon: <DownloadIcon />,
+            // Shared with the saved-copy button, which never mounts beside
+            // this row: a saved deliverable gets a null descriptor.
+            testId: 'file-viewer-download',
+            busy: headerDownload.busy,
+            disabled: headerDownload.busy,
+            onSelect: headerDownload.start,
+          },
+        ];
+  const headerTrailingActions =
+    selection.kind === 'file' &&
+    (headerDownload.error !== null ||
+      sharedArtifactsHost !== null ||
+      headerDownloadActions.length > 0) ? (
+      <>
+        {headerDownload.error === null ? null : (
+          <div className="min-w-0 max-w-66 px-1">
+            <ErrorBanner
+              errorSource="file-viewer-header-download-error"
+              className=""
+              error={headerDownload.error}
+              testId="file-viewer-header-download-error"
+            />
+          </div>
+        )}
+        {sharedArtifactsHost === null ? null : (
+          <ShareAsArtifactButton file={selection.request} />
+        )}
+        <FileViewerMoreMenu
+          actions={headerDownloadActions}
+          fileKey={selectedRequestKey ?? ''}
+        />
+      </>
+    ) : undefined;
   const body =
     selection.kind === 'file' && deliverableLocator !== null ? (
       <RemoteControlSavedDeliverableViewer
         request={selection.request}
         reveal={selection.reveal}
-        unsupportedFileAction={downloadAction(
+        unsupportedFileAction={downloadButton(
           'file-viewer-download-unsupported',
         )}
         renderRichDocument={renderRichDocument}
@@ -712,17 +847,8 @@ export function RemoteControlCodeViewerPanel({
         {...(sandboxRoot?.kind === 'sandbox'
           ? { previewByteBudget: CLOUD_SANDBOX_PREVIEW_BYTE_BUDGET }
           : {})}
-        headerActions={
-          sharedArtifactsHost === null || topRowShareHosted ? (
-            downloadAction('file-viewer-download')
-          ) : (
-            <>
-              {downloadAction('file-viewer-download')}
-              <ShareAsArtifactButton file={selection.request} />
-            </>
-          )
-        }
-        unsupportedFileAction={downloadAction(
+        trailingHeaderActions={headerTrailingActions}
+        unsupportedFileAction={downloadButton(
           'file-viewer-download-unsupported',
         )}
         renderEditor={

@@ -18,14 +18,18 @@ import {
   type WorkEntryRowCompactAction,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
-import { BulletListIcon, EyeOffIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  BulletListIcon,
+  EyeOffIcon,
+  PlusIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import {
   BotsSectionMenu,
   botRowMenuItems,
   botsWriteFailureCopy,
   type BotsMenuProject,
 } from './bot-sidebar-menus';
-import { BOTS_COPY } from './bots-copy';
+import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
 const NO_PROJECTS: readonly BotsMenuProject[] = [];
 
@@ -61,6 +65,11 @@ export interface BotsSidebarSectionProps {
   readonly onOpenBot: (botId: string) => void;
   /** The header's list icon; omitted, the icon is absent. */
   readonly onOpenBotsList?: () => void;
+  /**
+   * The header's **+**, New Bot (BOTS-26). Omitted where the host offers no
+   * New Bot; like the Projects **+**, it shows without hover.
+   */
+  readonly onNewBot?: () => void;
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /**
@@ -187,6 +196,7 @@ export function BotsSidebarSection({
   selectedBotId,
   onOpenBot,
   onOpenBotsList,
+  onNewBot,
   statusFor,
   renderBotChildren,
   actions,
@@ -221,7 +231,7 @@ export function BotsSidebarSection({
           onClick: toggle,
         }}
         actions={
-          onOpenBotsList || writable ? (
+          onOpenBotsList || writable || onNewBot ? (
             <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
               {writable && actions !== undefined && (
                 <BotsSectionMenu
@@ -241,6 +251,18 @@ export function BotsSidebarSection({
                   revealOnItemHover={!touch}
                   coarsePointerTarget
                   onClick={onOpenBotsList}
+                />
+              )}
+              {onNewBot && (
+                <RailIconButton
+                  icon={PlusIcon}
+                  aria-label={NEW_BOT_COPY.newBot}
+                  title={NEW_BOT_COPY.newBot}
+                  data-testid="sidebar-bots-new"
+                  tone="section"
+                  hoverSurface
+                  coarsePointerTarget
+                  onClick={onNewBot}
                 />
               )}
             </span>

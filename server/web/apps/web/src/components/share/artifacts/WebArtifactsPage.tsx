@@ -67,7 +67,7 @@ export function WebArtifactsPage(): JSX.Element {
       capabilities: { view: true, create: false },
       viewer: { signedIn: true, organizationIds: [] },
       // Not exercised: the gallery mounts no viewer. Still valid values.
-      frame: { remoteAssets: false, openLink: ignoreLink },
+      frame: { network: 'none', openLink: ignoreLink },
       resolvePdfAssets: resolveWebPdfPreviewAssets,
       absoluteUrl: sharedArtifactAbsoluteUrl,
       copyText: copySharedArtifactText,

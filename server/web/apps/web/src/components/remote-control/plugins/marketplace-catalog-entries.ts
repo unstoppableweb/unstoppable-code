@@ -128,6 +128,7 @@ export function catalogMarketplaceInputs(
     id: catalog.id,
     name: catalog.name,
     plugins: catalog.plugins.map(cloudPlugin),
+    systemCatalog: true,
   }));
 }
 
@@ -253,7 +254,7 @@ export function pairedPluginAlternatives(
       (pairedIds.has(alternative.entryId) &&
         ((keepAddedCopies && alternative.addedWithItem === true) ||
           alternative.ref.type !== 'marketplace-plugin' ||
-          !officialMarketplaceProvider(alternative.ref.marketplaceId))),
+          alternative.official !== true)),
   );
 }
 

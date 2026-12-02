@@ -35,9 +35,7 @@ export const PUT = cloudRoute(
   'chats/[chatId]/capabilities',
   async (request: Request, context: RouteContext) => {
     return cloudLatencyContext(request, async () => {
-      const auth = await getCurrentSessionUser(request, {
-        allowAnonymous: true,
-      });
+      const auth = await getCurrentSessionUser(request);
       if (!auth.ok) return auth.response;
       const { chatId } = await context.params;
       const chat = await getOwnedChat(auth.user.id, chatId);

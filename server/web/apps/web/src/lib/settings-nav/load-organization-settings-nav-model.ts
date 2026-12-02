@@ -100,7 +100,8 @@ export async function readOrganizationSettingsNavData(
 
     return {
       detail,
-      aiGatewayEnabled: !isPersonal && aiGatewayEnabled,
+      // Personal's AI gateway is its owner's account gateway.
+      aiGatewayEnabled,
       billingEnabled: !isPersonal && billingEnabled,
       memoryEnabled: !isPersonal && memoryEnabled,
       digestsEnabled: !isPersonal && digestsEnabled,
@@ -159,12 +160,26 @@ export function buildOrganizationSettingsNavModel(
 ): OrganizationSettingsNavModel {
   const visibleTabs: OrganizationSettingsNavTab[] = ['feed'];
   if (data.detail.canViewUsageStats) visibleTabs.push('statistics');
+  const personal = data.detail.isPersonal === true;
   const identity = {
     viewerRole: data.detail.viewerRole,
     logoUrl: data.detail.logoUrl,
-    isPersonal: data.detail.isPersonal === true,
+    isPersonal: personal,
   };
-  if (data.detail.isPersonal === true) {
+  const settingsSubtabs = visibleOrganizationSettingsSubtabs({
+    viewerRole: data.detail.viewerRole,
+    aiGatewayEnabled: data.aiGatewayEnabled,
+    lapsed: data.orgLapsed,
+    billingEnabled: data.billingEnabled,
+    canViewUsageStats: data.detail.canViewUsageStats,
+    // The web page supplies the outside-agents card to owners of a
+    // non-Personal organization while the flag is on.
+    externalAgentsPolicy:
+      externalAgentsEnabled && data.detail.viewerRole === 'OWNER',
+    personal,
+  });
+  if (personal) {
+    if (settingsSubtabs.length > 0) visibleTabs.push('settings');
     return {
       id: data.detail.id,
       name: data.detail.name,
@@ -172,7 +187,7 @@ export function buildOrganizationSettingsNavModel(
       disabledTabs: [],
       billingNeedsAttention: false,
       ...identity,
-      settingsSubtabs: [],
+      settingsSubtabs,
     };
   }
   if (data.digestsEnabled) visibleTabs.push('digests');
@@ -198,17 +213,6 @@ export function buildOrganizationSettingsNavModel(
       : [],
     billingNeedsAttention: data.billingNeedsAttention,
     ...identity,
-    settingsSubtabs: visibleOrganizationSettingsSubtabs({
-      viewerRole: data.detail.viewerRole,
-      aiGatewayEnabled: data.aiGatewayEnabled,
-      lapsed: data.orgLapsed,
-      billingEnabled: data.billingEnabled,
-      canViewUsageStats: data.detail.canViewUsageStats,
-      githubConnected: data.detail.githubConnection.connected,
-      // The web page supplies the outside-agents card to owners of a
-      // non-Personal organization while the flag is on.
-      externalAgentsPolicy:
-        externalAgentsEnabled && data.detail.viewerRole === 'OWNER',
-    }),
+    settingsSubtabs,
   };
 }

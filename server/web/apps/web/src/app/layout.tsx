@@ -30,7 +30,6 @@ import {
   buildThemeStorageMigrationScript,
 } from '@/lib/theme-storage';
 import { buildBrandMetadata } from '@/lib/metadata';
-import { socialImageForBrand } from '@/lib/social-image';
 import './globals.css';
 import { buildSidebarWidthRestoreScript } from '@/components/remote-control/sidebar-rail-width';
 import { buildScrollbarModeScript } from '@canopy/ui-shared/lib/scrollbar-mode-script';
@@ -99,12 +98,8 @@ export async function generateMetadata(): Promise<Metadata> {
     getBrandForCurrentRequest(),
     getRequestOrigin(),
   ]);
-  // Every route without its own share image inherits the root card.
-  return buildBrandMetadata({
-    brand,
-    origin,
-    images: [socialImageForBrand(brand)],
-  });
+  // buildBrandMetadata supplies the root share card.
+  return buildBrandMetadata({ brand, origin });
 }
 
 export default async function RootLayout({

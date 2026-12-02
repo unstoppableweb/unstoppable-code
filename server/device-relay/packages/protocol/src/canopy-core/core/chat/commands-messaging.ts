@@ -7,6 +7,7 @@ import { SEND_WHILE_RUNNING_CHOICES } from '../../../remote-control/shell/input-
 import {
   CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
   CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
+  CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
   CoreChatCapabilityStateSchema,
   CoreChatModelConfigSchema,
 } from './commands-lifecycle';
@@ -76,8 +77,18 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * absent keeps the chat's (CAN-6092).
    */
   model: IdentifierSchema.optional(),
-  /** This message's thinking and speed settings; absent keeps the chat's. */
-  modelConfig: CoreChatModelConfigSchema.optional(),
+  /**
+   * This message's thinking and speed settings; absent keeps the chat's.
+   * Revision 4 also takes `thinkingLevel: null`, the reset to the default.
+   */
+  modelConfig: CoreChatModelConfigSchema.extend({
+    thinkingLevel: z.string().nullable().optional(),
+  }).optional(),
+  /**
+   * Revision 4: a resend whose first answer was lost; the runtime answers the
+   * turn it accepted under this key, if any, before anything else.
+   */
+  retryUncertain: z.literal(true).optional(),
   /** The account's workspace files the message mentions; a host without them refuses. */
   fileReferences: z
     .array(
@@ -108,19 +119,27 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * the runtime advertises it (CAN-6828).
    */
   expectedPrincipalId: IdentifierSchema.optional(),
-  /** Revision 2 or 3 output, sent only when the runtime advertises it. */
+  /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
   revision: z
     .union([
       z.literal(CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION),
       z.literal(CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION),
+      z.literal(CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION),
     ])
     .optional(),
 })
   .refine(
     (params) =>
       params.expectedPrincipalId === undefined ||
-      params.revision === CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
+      (params.revision ?? 0) >= CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
     { message: 'An expected principal needs revision 3.' },
+  )
+  .refine(
+    (params) =>
+      (params.modelConfig?.thinkingLevel !== null &&
+        params.retryUncertain === undefined) ||
+      params.revision === CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
+    { message: 'A thinking reset or an uncertain retry needs revision 4.' },
   )
   .refine(
     (params) =>
@@ -211,11 +230,32 @@ export const CoreChatQueueEntryUpdateParamsSchema =
     ]),
   });
 
+/**
+ * Revision 2 of `core.chat.queue.entry.force` (CAN-6924): Send now may stop
+ * the running turn first (`interruptTurnId`, its exact run source key, which
+ * the runtime checks atomically with the promotion), and may run a turn the
+ * runtime holds for background work on the settings that work started with
+ * (`settings: 'kept'`). Sent only when the runtime advertises it.
+ */
+export const CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION = 2;
+
 export const CoreChatQueueEntryForceParamsSchema = ChatCommandBaseSchema.extend(
   {
     entryId: IdentifierSchema,
     entryRevision: EntryRevisionSchema.optional(),
+    /** Revision 2: the running turn to stop first, by its run source key. */
+    interruptTurnId: z.string().trim().min(1).max(256).optional(),
+    /** Revision 2: run on the settings held background work started with. */
+    settings: z.literal('kept').optional(),
+    revision: z
+      .literal(CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION)
+      .optional(),
   },
+).refine(
+  (params) =>
+    (params.interruptTurnId === undefined && params.settings === undefined) ||
+    params.revision === CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
+  { message: 'interruptTurnId and settings need revision 2.' },
 );
 
 export const CoreChatTurnCancelParamsSchema = z

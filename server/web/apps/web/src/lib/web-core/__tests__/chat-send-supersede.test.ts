@@ -448,3 +448,69 @@ describe('core.chat.message.send across connections (CAN-4186)', () => {
     }
   });
 });
+
+describe('core.chat.message.send revision 4 (CAN-6924)', () => {
+  const params = {
+    scope: SCOPE,
+    commandId: COMMAND,
+    _meta: { idempotencyKey: COMMAND },
+    chatId: mockChat.chatId,
+    messageId: 'message-1',
+    text: 'Run the tests',
+    revision: 4,
+  };
+  const sendSchema =
+    CORE_INSTRUCTION_DEFINITIONS['core.chat.message.send'].params;
+  beforeEach(() => {
+    mockSendTurn.mockResolvedValue({
+      replayed: true,
+      acceptedStateVersion: '7',
+      turn: { turnId: 'turn-1', status: 'RUNNING' },
+      message: { id: 'message-of-turn-1' },
+    });
+  });
+
+  it("resets thinking to the model's default, as REST's null does", async () => {
+    const reset = { ...params, modelConfig: { thinkingLevel: null } };
+    expect(sendSchema.safeParse(reset).success).toBe(true);
+    expect(sendSchema.safeParse({ ...reset, revision: 3 }).success).toBe(false);
+    expect(await send(reset)).toMatchObject({ ok: true });
+    expect(mockSendTurn.mock.calls[0]?.[1]).toMatchObject({
+      thinkingEffort: null,
+    });
+    expect(mockSendTurn.mock.calls[0]?.[1]).not.toHaveProperty(
+      'retryUncertain',
+    );
+  });
+
+  it('looks for the accepted turn first on a resend whose answer was lost', async () => {
+    const retry = { ...params, retryUncertain: true };
+    expect(sendSchema.safeParse(retry).success).toBe(true);
+    expect(sendSchema.safeParse({ ...retry, revision: 2 }).success).toBe(false);
+    expect(await send(retry)).toMatchObject({
+      ok: true,
+      result: { outcome: 'already_applied', entityId: 'turn-1' },
+    });
+    expect(mockSendTurn).toHaveBeenCalledTimes(1);
+    expect(mockSendTurn.mock.calls[0]?.[1]).toMatchObject({
+      retryUncertain: true,
+    });
+  });
+
+  it('refuses a thinking reset on a conversation v1 chat', async () => {
+    mockAccess.mockResolvedValue({
+      actor: { isOwner: true, capabilities: ['VIEW', 'PROMPT'] },
+      chat: { ...mockChat, protocolVersion: 1 },
+    });
+    expect(
+      await send({ ...params, modelConfig: { thinkingLevel: null } }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'capability_unavailable',
+        details: { unsupported: ['modelConfig.thinkingLevel'] },
+      },
+    });
+    expect(mockSendTurn).not.toHaveBeenCalled();
+  });
+});

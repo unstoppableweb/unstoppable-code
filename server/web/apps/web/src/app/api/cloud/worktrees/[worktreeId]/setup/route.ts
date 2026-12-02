@@ -21,7 +21,7 @@ interface RouteContext {
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/setup',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { worktreeId } = await context.params;
     if (!isUuid(worktreeId)) return cloudWorktreeNotFoundResponse();

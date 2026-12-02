@@ -7,7 +7,56 @@ import { SegmentedControl } from '../primitives/SegmentedControl';
 import { SettingsSelect } from '../primitives/SettingsSelect';
 import { SettingsRowsRow } from './settings/SettingsRows';
 
-const ACCESS_LABEL = `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations`;
+/**
+ * Who the setting is about. With Bots on it covers every Bot (BOTS-26), so
+ * it reads "Allow project agents to message Bots"; off, it is the
+ * Orchestrator's setting exactly as before.
+ */
+export type AppAdvisorProjectAgentAccessSubject = 'orchestrator' | 'bots';
+
+interface AccessCopy {
+  readonly label: string;
+  readonly blockDescription: string;
+  readonly rowsLabel: string;
+  readonly rowsDescription: string;
+  readonly ownersDescription: string;
+  readonly noOwners: string;
+  readonly modes: Record<AppAdvisorProjectAgentAccessControlMode, string>;
+}
+
+const ACCESS_COPY: Record<AppAdvisorProjectAgentAccessSubject, AccessCopy> = {
+  orchestrator: {
+    label: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations`,
+    blockDescription: `Controls whether code and cowork agents can use ${ORCHESTRATOR_LABEL} tools and create automations that prompt ${ORCHESTRATOR_LABEL}.`,
+    rowsLabel: `${ORCHESTRATOR_LABEL} access`,
+    rowsDescription: `Whether code and cowork agents may message ${ORCHESTRATOR_LABEL} and create automations.`,
+    ownersDescription: `Agents in projects these owners own may use ${ORCHESTRATOR_LABEL}.`,
+    noOwners: `No owners selected, so no project agents can use ${ORCHESTRATOR_LABEL}.`,
+    modes: {
+      enabled: `Code and cowork agents can message, read, and watch ${ORCHESTRATOR_LABEL} chats, and can create automations that prompt ${ORCHESTRATOR_LABEL}.`,
+      'selected-owners': `Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch ${ORCHESTRATOR_LABEL} chats or create ${ORCHESTRATOR_LABEL} automations.`,
+      disabled: `Code and cowork agents can't message, read, or watch ${ORCHESTRATOR_LABEL} chats, or create automations that prompt ${ORCHESTRATOR_LABEL}. Automations that already exist keep running.`,
+    },
+  },
+  bots: {
+    label: 'Allow project agents to message Bots',
+    blockDescription:
+      'Controls whether code and cowork agents can use Bot tools and create automations that prompt a Bot. It applies to every Bot.',
+    rowsLabel: 'Bots access',
+    rowsDescription:
+      'Whether code and cowork agents may message Bots and create automations.',
+    ownersDescription: 'Agents in projects these owners own may use Bots.',
+    noOwners: 'No owners selected, so no project agents can use Bots.',
+    modes: {
+      enabled:
+        'Code and cowork agents can message, read, and watch Bot chats, and can create automations that prompt a Bot.',
+      'selected-owners':
+        'Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch Bot chats or create Bot automations.',
+      disabled:
+        "Code and cowork agents can't message, read, or watch Bot chats, or create automations that prompt a Bot. Automations that already exist keep running.",
+    },
+  },
+};
 
 export type AppAdvisorProjectAgentAccessOwner =
   | { kind: 'personal' }
@@ -45,6 +94,8 @@ export interface AppAdvisorProjectAgentAccessControlProps {
    * "Select owners" is chosen, the owners to pick from.
    */
   readonly layout?: 'block' | 'settings-rows';
+  /** `bots` while Bots is on; the Orchestrator's wording otherwise. */
+  readonly subject?: AppAdvisorProjectAgentAccessSubject;
 }
 
 const MODE_OPTIONS: readonly {
@@ -68,15 +119,6 @@ interface OwnerRow {
   readonly unavailable: boolean;
   readonly staleOrganizationId: string | null;
 }
-
-const MODE_DESCRIPTIONS: Record<
-  AppAdvisorProjectAgentAccessControlMode,
-  string
-> = {
-  enabled: `Code and cowork agents can message, read, and watch ${ORCHESTRATOR_LABEL} chats, and can create automations that prompt ${ORCHESTRATOR_LABEL}.`,
-  'selected-owners': `Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch ${ORCHESTRATOR_LABEL} chats or create ${ORCHESTRATOR_LABEL} automations.`,
-  disabled: `Code and cowork agents can't message, read, or watch ${ORCHESTRATOR_LABEL} chats, or create automations that prompt ${ORCHESTRATOR_LABEL}. Automations that already exist keep running.`,
-};
 
 function ownerKey(owner: AppAdvisorProjectAgentAccessOwner): string {
   return owner.kind === 'personal'
@@ -114,7 +156,9 @@ export function AppAdvisorProjectAgentAccessControl({
   saving = false,
   testIdPrefix = 'app-advisor-project-agent-access',
   layout = 'block',
+  subject = 'orchestrator',
 }: AppAdvisorProjectAgentAccessControlProps): JSX.Element {
+  const copy = ACCESS_COPY[subject];
   const optionOwnerKeys = new Set(
     ownerOptions.map(({ owner }) => ownerKey(owner)),
   );
@@ -225,7 +269,7 @@ export function AppAdvisorProjectAgentAccessControl({
           className="text-xs fg-secondary"
           data-testid={`${testIdPrefix}-no-owners`}
         >
-          No owners selected, so no project agents can use {ORCHESTRATOR_LABEL}.
+          {copy.noOwners}
         </div>
       ) : null}
     </>
@@ -235,12 +279,12 @@ export function AppAdvisorProjectAgentAccessControl({
     return (
       <>
         <SettingsRowsRow
-          label={`${ORCHESTRATOR_LABEL} access`}
-          description={`Whether code and cowork agents may message ${ORCHESTRATOR_LABEL} and create automations.`}
+          label={copy.rowsLabel}
+          description={copy.rowsDescription}
           dataTestId={testIdPrefix}
           control={
             <SettingsSelect<AppAdvisorProjectAgentAccessControlMode>
-              aria-label={`${ORCHESTRATOR_LABEL} access`}
+              aria-label={copy.rowsLabel}
               data-testid={`${testIdPrefix}-mode`}
               options={MODE_OPTIONS.map((option) => ({
                 value: option.value,
@@ -259,7 +303,7 @@ export function AppAdvisorProjectAgentAccessControl({
         {value.mode === 'selected-owners' ? (
           <SettingsRowsRow
             label="Owners"
-            description={`Agents in projects these owners own may use ${ORCHESTRATOR_LABEL}.`}
+            description={copy.ownersDescription}
             dataTestId={`${testIdPrefix}-owners`}
           >
             {ownersList}
@@ -276,14 +320,9 @@ export function AppAdvisorProjectAgentAccessControl({
       aria-busy={saving || undefined}
     >
       <SettingsRowsRow
-        label={ACCESS_LABEL}
+        label={copy.label}
         labelId={`${testIdPrefix}-label`}
-        description={
-          <>
-            Controls whether code and cowork agents can use {ORCHESTRATOR_LABEL}{' '}
-            tools and create automations that prompt {ORCHESTRATOR_LABEL}.
-          </>
-        }
+        description={copy.blockDescription}
         control={
           <SegmentedControl<AppAdvisorProjectAgentAccessControlMode>
             value={value.mode}
@@ -305,7 +344,7 @@ export function AppAdvisorProjectAgentAccessControl({
               },
             ]}
             onChange={handleModeChange}
-            label={ACCESS_LABEL}
+            label={copy.label}
             width="control"
             disabled={disabled || saving}
             dataTestId={`${testIdPrefix}-mode`}
@@ -317,7 +356,7 @@ export function AppAdvisorProjectAgentAccessControl({
         aria-live="polite"
         data-testid={`${testIdPrefix}-mode-description`}
       >
-        {MODE_DESCRIPTIONS[value.mode]}
+        {copy.modes[value.mode]}
       </div>
       {value.mode === 'selected-owners' ? ownersList : null}
     </div>

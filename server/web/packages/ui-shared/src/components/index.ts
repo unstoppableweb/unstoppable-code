@@ -112,6 +112,7 @@ export * from '../primitives/Field';
 export * from '../primitives/FormField';
 export * from './OneTimeCodeInput';
 export * from '../primitives/InlineTextInput';
+export * from './chat/ChatEmptyState';
 export * from './chat/InputDeliveryList';
 export * from './chat/SteeringTitle';
 export * from './chat/SteeringRequestTitle';
@@ -144,6 +145,7 @@ export * from './DataChoicesCard';
 export * from './settings/ValueRows';
 export * from './settings/SettingsButtonRow';
 export * from './settings/SettingsAddRow';
+export * from './settings/SettingsLoadMoreRow';
 export * from './settings/SettingsRowFailure';
 export * from './settings/SettingsListItemRow';
 export * from './settings/SettingsMarkLabel';
@@ -566,6 +568,7 @@ export * from './SidebarSelectionControls';
 export * from './SidebarAutoDeleteBadge';
 export * from './SourceBranchCommitHint';
 export * from './settings/GoogleSubscriptionRow';
+export * from './settings/ProviderRowAction';
 export * from './AgentAliasModelFields';
 
 export * from './OrchestratorSettingsFooter';
@@ -583,6 +586,7 @@ export {
   OLDER_FORMAT_CHAT_NOTICE_COPY,
 } from './OlderFormatChatNotice';
 export {
+  BotCreatorMark,
   BotGlyph,
   BotGlyphControl,
   BotGlyphPicker,
@@ -590,9 +594,12 @@ export {
   botTintColor,
   createBotIdentityDirectory,
   useBotIdentity,
+  useBotIdentityDirectory,
   type BotIdentity,
   type BotIdentityDirectory,
   type BotIdentitySource,
+  type BotCreatorMarkCopy,
+  type BotCreatorMarkProps,
 } from './bots';
 export * from './MediaEditOverlay';
 export * from './OrganizationFeedCard';

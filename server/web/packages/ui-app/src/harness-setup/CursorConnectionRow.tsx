@@ -10,6 +10,7 @@ import type {
 import {
   Button,
   DetailMoreMenu,
+  ProviderRowAction,
   SettingsButtonRow,
   SettingsMarkLabel,
   SettingsRowFailureActions,
@@ -24,7 +25,6 @@ import {
   useHarnessSetupHost,
   type HarnessSetupFailure,
 } from './host';
-import { ProviderRowAction } from './ProviderRowAction';
 
 type CursorClient = HarnessSetupClient['cursor'];
 
@@ -451,6 +451,9 @@ export function CursorConnectionRow({
     >
       <ProviderRowAction
         data-testid="cursor-change-account"
+        aria-label={
+          account === null ? 'Sign in to Cursor' : 'Change Cursor account'
+        }
         disabled={busy}
         onClick={(): void => {
           void state.changeAccount(account === null ? 'sign-in' : 'change');

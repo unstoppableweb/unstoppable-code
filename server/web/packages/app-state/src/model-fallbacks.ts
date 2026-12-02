@@ -84,12 +84,13 @@ export function creditsModelFallback(
 /**
  * The replaced default a new chat's composer warns about, while the chat
  * starts on the replacement: the default model, or for an Orchestrator chat
- * its own. The caller leaves out a chat whose model someone picked.
+ * its own, which with Labs › Bots on is the Default Bot model. The caller
+ * leaves out a chat whose model someone picked.
  */
 export function newChatModelFallback(
   fallbacks: readonly ModelPreferenceFallback[] | null,
   startingModel: string | undefined,
-  row: 'defaultModel' | 'orchestrator' = 'defaultModel',
+  row: 'defaultModel' | 'orchestrator' | 'defaultBot' = 'defaultModel',
 ): ModelFallbackNoticeFacts | null {
   if (startingModel === undefined) return null;
   const defaults = (fallbacks ?? []).filter((entry) => entry.row === row);

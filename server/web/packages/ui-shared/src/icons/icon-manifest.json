@@ -1759,6 +1759,20 @@
       "class": "approximate",
       "note": "Lucide sparkles, 2px stroke. Replaces auto_awesome; regular 20px, compact 14px."
     },
+    "speaker": {
+      "source": "lucide",
+      "name": "volume-2",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide volume-2, 2px stroke. Read aloud in the reply action row; regular 20px, compact 14px."
+    },
+    "voiceMode": {
+      "source": "lucide",
+      "name": "audio-lines",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide audio-lines, 2px stroke. Voice mode in the composer and the voice agent's replies; regular 20px, compact 14px."
+    },
     "split": {
       "source": "lucide",
       "name": "columns-2",
@@ -2054,14 +2068,14 @@
       "name": "LiteLLMLogo",
       "fill": 0,
       "class": "identity",
-      "note": "Repository logo; LiteLLM monogram from BerriAI/litellm (MIT) commit 35e501974e227acccd203289737c6d31857e764c ui/litellm-dashboard/public/assets/logos/litellm_monogram.svg, svgo-optimized, in its brand blue with a white backing behind the cut-out train so it reads on dark backgrounds. AI gateway preset tile."
+      "note": "Repository logo; LiteLLM monogram from BerriAI/litellm (MIT) commit 35e501974e227acccd203289737c6d31857e764c ui/litellm-dashboard/public/assets/logos/litellm_monogram.svg, svgo-optimized; the train alone (the tile's outline with its pieces cut out, evenodd), monochrome in currentColor. AI gateway preset row."
     },
     "requesty": {
       "source": "repo",
       "name": "RequestyLogo",
       "fill": 0,
       "class": "identity",
-      "note": "Repository logo; Requesty mark from requestyai/n8n-requesty (MIT) commit b46aff0f842d28665ebc16d8e6c978abfb827d89 icons/requesty.svg, bubble and prompt only, svgo-optimized. AI gateway preset tile."
+      "note": "Repository logo; Requesty mark from requestyai/n8n-requesty (MIT) commit b46aff0f842d28665ebc16d8e6c978abfb827d89 icons/requesty.svg, bubble and prompt only, svgo-optimized; one monochrome currentColor shape with the prompt cut out (evenodd). AI gateway preset row."
     },
     "watching": {
       "source": "lucide",

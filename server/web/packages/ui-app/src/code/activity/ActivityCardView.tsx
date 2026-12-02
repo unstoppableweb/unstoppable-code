@@ -1,18 +1,55 @@
 'use client';
 
-import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+  type JSX,
+  type KeyboardEventHandler,
+  type PointerEventHandler,
+  type ReactNode,
+} from 'react';
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
+  isKeyboardDragListener,
+  isPointerDragListener,
+} from './SortableSection';
+import {
+  ControlButton,
   ActivityItemDensityContext,
   DEFAULT_MENU_ROW_STYLE,
+  MenuDivider,
   MenuItem,
   MenuItemIcon,
+  MenuItemTrailing,
+  MenuLabel,
   MenuRowStyleProvider,
   Menu,
   type MenuRowStyle,
   HeaderActionDefaultToneContext,
   EmptyStateRow,
+  TabContextMenu,
 } from '@canopy/ui-shared/components';
-import { PlusMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  EyeOffIcon,
+  MoreHorizontalIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { Divider } from '@canopy/ui-shared/components';
 
 /**
@@ -20,18 +57,31 @@ import { Divider } from '@canopy/ui-shared/components';
  * worktree (summary, changes, pull request, runs), `setup` is what the agent
  * works with (servers, scripts, hooks, plugins), and `add` collects the
  * sections that are empty but still offer an action; those live behind the
- * card's Add row instead of taking rows of their own.
+ * card's More row instead of taking rows of their own.
  */
 export type ActivityCardRowGroup = 'work' | 'setup' | 'add';
+
+/**
+ * Pointer activation for reordering Activity sections, in the stacked panel
+ * and the card's rows alike. This must stay distance-based: a
+ * `delay` constraint makes dnd-kit cancel the drag as soon as the pointer
+ * travels past `tolerance` before the delay elapses, so a normal
+ * press-and-drag-immediately never activates (the long-press variant shipped
+ * in 82ed49a590 broke reordering). The small distance threshold is what keeps
+ * plain header and row clicks, and header-action clicks, from starting a drag.
+ */
+export const ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT = {
+  distance: 4,
+} as const;
 
 export interface ActivityCardRow {
   readonly key: string;
   readonly group: ActivityCardRowGroup;
-  /**
-   * The block the section belongs to when it has content. An empty section
-   * picked from the + menu shows there.
-   */
+  /** The block the section joins once it has content. */
   readonly block: Exclude<ActivityCardRowGroup, 'add'>;
+  /** The section's plain name, for menus and screen readers. */
+  readonly label: string;
+  /** The row's text: the section name, or an empty section's action. */
   readonly title: ReactNode;
   readonly icon: ReactNode;
   /** Short state after the name (`2`, `9h ago`, `+133 -8`). */
@@ -44,6 +94,12 @@ export interface ActivityCardRow {
    * whole body would be one button (Generate summary, Add MCP server) use it.
    */
   readonly onActivate?: () => void;
+  /**
+   * The empty section's body is only its action, and the host keeps that
+   * body mounted, hidden. Picked from More, the card asks it to run
+   * (`onRunAction`).
+   */
+  readonly bodyIsAction?: boolean;
 }
 
 export interface ActivityCardViewProps {
@@ -57,7 +113,22 @@ export interface ActivityCardViewProps {
    * row then expands in place as before.
    */
   readonly onOpenSection?: (key: string) => boolean;
+  /**
+   * Moves `activeKey` to where `overKey` sits, both rows of one block. Absent,
+   * the rows don't drag.
+   */
+  readonly onReorder?: (activeKey: string, overKey: string) => void;
+  /** Sections the person hid; More lists them under Hidden. */
+  readonly hiddenKeys?: ReadonlySet<string>;
+  /** Hides or shows a section. Absent, rows offer no Hide. */
+  readonly onHiddenChange?: (key: string, hidden: boolean) => void;
+  /** Asks an empty section's hidden body to run its action. */
+  readonly onRunAction?: (key: string) => void;
+  /** More opened, so the host can load the bodies its actions live in. */
+  readonly onMoreOpen?: () => void;
 }
+
+const NO_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * The card's rows: the menu's 32px row and 16px icon, with small text and the
@@ -100,18 +171,89 @@ function SectionRow({
   row,
   expanded,
   opensInPanel,
+  sortable,
   onActivate,
+  onHide,
 }: {
   readonly row: ActivityCardRow;
   readonly expanded: boolean;
   /** The row opens its section elsewhere, so it has no expanded state. */
   readonly opensInPanel: boolean;
+  /** The row can be dragged within its block. */
+  readonly sortable: boolean;
   readonly onActivate: () => void;
+  /** Hides the row from the card, from its right-click menu. */
+  readonly onHide?: () => void;
 }): JSX.Element {
   const bodyId = useId();
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const {
+    attributes,
+    listeners,
+    setActivatorNodeRef,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: row.key, disabled: !sortable });
+  const style: CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.4 : 1,
+  };
+  // Pointer dragging starts on the row (after the activation distance, so a
+  // click still opens it). Keyboard reordering uses a separate
+  // focus-revealed handle, so the row button keeps plain Space/Enter.
+  const sortablePointerDown = listeners?.onPointerDown;
+  const onPointerDown: PointerEventHandler<HTMLDivElement> | undefined =
+    sortable && isPointerDragListener(sortablePointerDown)
+      ? (event): void => sortablePointerDown(event)
+      : undefined;
+  const sortableKeyDown = listeners?.onKeyDown;
+  const onKeyDown: KeyboardEventHandler<HTMLButtonElement> | undefined =
+    isKeyboardDragListener(sortableKeyDown)
+      ? (event): void => sortableKeyDown(event)
+      : undefined;
   return (
-    <div data-testid={`activity-card-section-${row.key}`}>
-      <div className="flex items-center gap-0.5">
+    <div
+      ref={setNodeRef}
+      style={style}
+      className="relative"
+      data-testid={`activity-card-item-${row.key}`}
+    >
+      {sortable ? (
+        <ControlButton
+          ref={setActivatorNodeRef}
+          presentation="section-keyboard-reorder"
+          {...attributes}
+          aria-label={`Reorder ${row.label}`}
+          onKeyDown={onKeyDown}
+        >
+          {`Reorder ${row.label}`}
+        </ControlButton>
+      ) : null}
+      {/* Only the row itself drags: an expanded body below it keeps its own
+          pointer gestures (text selection, file drags). */}
+      <div
+        className="flex items-center gap-0.5"
+        onPointerDown={onPointerDown}
+        onContextMenu={
+          onHide
+            ? (event): void => {
+                event.preventDefault();
+                // The context-menu key and Shift+F10 report no pointer
+                // position; open at the row instead.
+                const rect = event.currentTarget.getBoundingClientRect();
+                const fromKeyboard = event.clientX === 0 && event.clientY === 0;
+                setMenuAt(
+                  fromKeyboard
+                    ? { x: rect.left, y: rect.bottom }
+                    : { x: event.clientX, y: event.clientY },
+                );
+              }
+            : undefined
+        }
+      >
         <MenuItem
           asButton
           selected={expanded}
@@ -127,7 +269,7 @@ function SectionRow({
             <span className="min-w-0 flex-1 truncate">{row.title}</span>
             {row.value ? (
               <span
-                className="min-w-0 shrink-2 truncate text-right fg-tertiary"
+                className="min-w-0 shrink-2 truncate text-right tabular-nums fg-tertiary"
                 data-testid={`activity-card-value-${row.key}`}
               >
                 {row.value}
@@ -137,6 +279,24 @@ function SectionRow({
         </MenuItem>
         {expanded && row.headerAction ? (
           <div className="flex shrink-0 items-center">{row.headerAction}</div>
+        ) : null}
+        {onHide && menuAt ? (
+          <TabContextMenu
+            x={menuAt.x}
+            y={menuAt.y}
+            focusOnOpen
+            dataTestId={`activity-card-menu-${row.key}`}
+            onClose={(): void => setMenuAt(null)}
+            items={[
+              {
+                key: 'hide',
+                label: 'Hide from card',
+                icon: <EyeOffIcon aria-hidden="true" />,
+                testId: `activity-card-hide-${row.key}`,
+                onSelect: onHide,
+              },
+            ]}
+          />
         ) : null}
       </div>
       {expanded ? (
@@ -158,14 +318,20 @@ function SectionRow({
 
 /**
  * The card's last row, below a divider: everything the empty sections offer,
- * in one menu.
+ * then the sections the person hid, each with Show, in one menu.
  */
-function AddMenu({
-  rows,
+function MoreMenu({
+  add,
+  hidden,
   onChoose,
+  onShow,
+  onOpen,
 }: {
-  readonly rows: readonly ActivityCardRow[];
+  readonly add: readonly ActivityCardRow[];
+  readonly hidden: readonly ActivityCardRow[];
   readonly onChoose: (row: ActivityCardRow) => void;
+  readonly onShow: (row: ActivityCardRow) => void;
+  readonly onOpen?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -178,13 +344,16 @@ function AddMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        data-testid="activity-card-add"
-        onClick={(): void => setOpen((current) => !current)}
+        data-testid="activity-card-more"
+        onClick={(): void => {
+          if (!open) onOpen?.();
+          setOpen(!open);
+        }}
       >
         <MenuItemIcon tone="tertiary">
-          <PlusMediumIcon aria-hidden="true" />
+          <MoreHorizontalIcon aria-hidden="true" />
         </MenuItemIcon>
-        <span className="min-w-0 flex-1 truncate">Add</span>
+        <span className="min-w-0 flex-1 truncate">More</span>
       </MenuItem>
       <Menu
         id={menuId}
@@ -192,13 +361,13 @@ function AddMenu({
         onOpenChange={setOpen}
         anchorRef={triggerRef}
         placement="bottom-left"
-        data-testid="activity-card-add-menu"
-        aria-label="Add"
+        data-testid="activity-card-more-menu"
+        aria-label="More"
         className="w-56"
       >
         {/* The card's row style reaches through the portal; reset it. */}
         <MenuRowStyleProvider value={DEFAULT_MENU_ROW_STYLE}>
-          {rows.map((row) => (
+          {add.map((row) => (
             <MenuItem
               key={row.key}
               data-testid={`activity-card-row-${row.key}`}
@@ -211,6 +380,40 @@ function AddMenu({
               <span className="min-w-0 flex-1 truncate">{row.title}</span>
             </MenuItem>
           ))}
+          {hidden.length > 0 ? (
+            <>
+              {add.length > 0 ? <MenuDivider /> : null}
+              <MenuLabel>Hidden</MenuLabel>
+              {hidden.map((row) => (
+                <MenuItem
+                  key={row.key}
+                  aria-label={`Show ${row.label}`}
+                  data-testid={`activity-card-show-${row.key}`}
+                  // Show keeps More open, so several sections can come back
+                  // in one visit. Focus moves to a neighbouring row first,
+                  // since this one leaves the list.
+                  onClick={(event): void => {
+                    event.preventDefault();
+                    const item = event.currentTarget;
+                    const neighbour = [
+                      item.nextElementSibling,
+                      item.previousElementSibling,
+                    ].find(
+                      (element): element is HTMLElement =>
+                        element instanceof HTMLElement &&
+                        element.getAttribute('role') === 'menuitem',
+                    );
+                    neighbour?.focus();
+                    onShow(row);
+                  }}
+                >
+                  <MenuItemIcon tone="tertiary">{row.icon}</MenuItemIcon>
+                  <span className="min-w-0 flex-1 truncate">{row.label}</span>
+                  <MenuItemTrailing>Show</MenuItemTrailing>
+                </MenuItem>
+              ))}
+            </>
+          ) : null}
         </MenuRowStyleProvider>
       </Menu>
     </>
@@ -221,7 +424,8 @@ function AddMenu({
  * The Activity card's content: one list of rows, what happened in this
  * worktree (summary, changes, pull request, runs) and then what the agent
  * works with (servers, scripts, hooks, plugins), with no headings. Below a
- * divider, Add offers what can still be added. A row opens its section in a
+ * divider, More offers what can still be added and the sections the person
+ * hid. A row opens its section in a
  * panel when the host can (`onOpenSection`), else expands it in place. The
  * host owns the surface around it and its toggle.
  */
@@ -230,17 +434,34 @@ export function ActivityCardView({
   expandedKeys,
   onToggleExpanded,
   onOpenSection,
+  onReorder,
+  hiddenKeys = NO_KEYS,
+  onHiddenChange,
+  onRunAction,
+  onMoreOpen,
 }: ActivityCardViewProps): JSX.Element {
-  const add = rows.filter((row) => row.group === 'add');
-  // An add item for an empty section without a one-step action shows that
-  // section expanded, in its block, with its own action ready.
-  const [shownEmptyKey, setShownEmptyKey] = useState<string | null>(null);
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    }),
+  );
+  const shownRows = rows.filter((row) => !hiddenKeys.has(row.key));
+  const hiddenRows = onHiddenChange
+    ? rows.filter((row) => hiddenKeys.has(row.key))
+    : [];
+  // More offers what an empty section can do, and choosing one only runs it:
+  // the section joins the card once it has content. An empty section with no
+  // action has nothing to offer there.
+  const add = shownRows.filter(
+    (row) =>
+      row.group === 'add' &&
+      (row.onActivate !== undefined || row.bodyIsAction === true),
+  );
   const inBlock = (block: 'work' | 'setup'): ActivityCardRow[] =>
-    rows.filter(
-      (row) =>
-        row.block === block &&
-        (row.group === block || row.key === shownEmptyKey),
-    );
+    shownRows.filter((row) => row.group === block);
   // A row runs its one-step action, else opens its section in a panel, else
   // expands it here.
   const activate = (row: ActivityCardRow): void => {
@@ -251,7 +472,43 @@ export function ActivityCardView({
     if (onOpenSection?.(row.key) === true) return;
     onToggleExpanded(row.key);
   };
-  const listed = [...inBlock('work'), ...inBlock('setup')];
+  const work = inBlock('work');
+  const setup = inBlock('setup');
+  const listed = [...work, ...setup];
+  // A row moves only within its block: the block follows from the section.
+  const handleDragEnd = ({ active, over }: DragEndEvent): void => {
+    if (!over || !onReorder) return;
+    const activeKey = String(active.id);
+    const overKey = String(over.id);
+    const blockOf = (key: string): string | undefined =>
+      shownRows.find((row) => row.key === key)?.block;
+    if (activeKey === overKey || blockOf(activeKey) !== blockOf(overKey)) {
+      return;
+    }
+    onReorder(activeKey, overKey);
+  };
+  const renderBlock = (blockRows: readonly ActivityCardRow[]): JSX.Element => (
+    <SortableContext
+      items={blockRows.map((row) => row.key)}
+      strategy={verticalListSortingStrategy}
+    >
+      {blockRows.map((row) => (
+        <SectionRow
+          key={row.key}
+          row={row}
+          expanded={expandedKeys.has(row.key)}
+          opensInPanel={onOpenSection !== undefined}
+          sortable={onReorder !== undefined}
+          onActivate={(): void => activate(row)}
+          onHide={
+            onHiddenChange
+              ? (): void => onHiddenChange(row.key, true)
+              : undefined
+          }
+        />
+      ))}
+    </SortableContext>
+  );
   return (
     // Sections opened here draw plain rows at the card's size, and their
     // header controls take the card's neutral ink.
@@ -264,39 +521,41 @@ export function ActivityCardView({
           <div className="px-2">
             <EmptyStateRow
               testId="activity-card-empty"
-              title="Nothing has happened here yet."
+              // Rows with content the person hid don't count as nothing.
+              title={
+                hiddenRows.some((row) => row.group !== 'add')
+                  ? 'Every section with content is hidden.'
+                  : 'Nothing has happened here yet.'
+              }
             />
           </div>
         ) : (
           <div className="flex flex-col" data-testid="activity-card-overview">
-            {listed.map((row) => (
-              <SectionRow
-                key={row.key}
-                row={row}
-                expanded={expandedKeys.has(row.key)}
-                opensInPanel={onOpenSection !== undefined}
-                onActivate={(): void => activate(row)}
-              />
-            ))}
+            <DndContext
+              sensors={sensors}
+              collisionDetection={closestCenter}
+              onDragEnd={handleDragEnd}
+            >
+              {renderBlock(work)}
+              {renderBlock(setup)}
+            </DndContext>
           </div>
         )}
-        {add.length > 0 ? (
+        {add.length > 0 || hiddenRows.length > 0 ? (
           <>
             {/* Inset to the rows' 8px padding, so it starts at their icons
                   and ends with their labels; 4px of space above and below. */}
             <div className="px-2 py-1">
               <Divider />
             </div>
-            <AddMenu
-              rows={add}
+            <MoreMenu
+              add={add}
+              hidden={hiddenRows}
+              onOpen={onMoreOpen}
+              onShow={(row): void => onHiddenChange?.(row.key, false)}
               onChoose={(row): void => {
-                if (row.onActivate) {
-                  row.onActivate();
-                  return;
-                }
-                if (onOpenSection?.(row.key) === true) return;
-                setShownEmptyKey(row.key);
-                if (!expandedKeys.has(row.key)) onToggleExpanded(row.key);
+                if (row.onActivate) row.onActivate();
+                else onRunAction?.(row.key);
               }}
             />
           </>

@@ -103,7 +103,8 @@ export interface SettingsBrand {
 
 /**
  * The viewer's workspace context. Browsing settings never changes it; only
- * explicitly choosing an organization (opening, creating or joining it) does.
+ * explicitly choosing an organization (in the combined rail's picker, or by
+ * opening, creating or joining it) does.
  */
 export interface SettingsWorkspaceContext {
   /** The workspace-context feature is on for this viewer. */
@@ -115,9 +116,18 @@ export interface SettingsWorkspaceContext {
    * Select the organization in the main sidebar as soon as the host's
    * membership list includes it, so a just-created or just-joined
    * organization is selected once its refresh lands. Best-effort: a host
-   * drops a request it cannot satisfy and never reports it as a failure.
+   * drops a request it cannot satisfy, and `onSettled` says whether the
+   * organization was selected.
    */
-  readonly selectOrganization: (organizationId: string) => void;
+  readonly selectOrganization: (
+    organizationId: string,
+    onSettled?: (selected: boolean) => void,
+  ) => void;
+  /**
+   * Select the Personal context, replacing any pending organization request.
+   * Best-effort, like `selectOrganization`.
+   */
+  readonly selectPersonal: () => void;
 }
 
 export interface SettingsLogger {

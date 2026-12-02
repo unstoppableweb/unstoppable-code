@@ -23,16 +23,14 @@ import {
   type CreditsCheckoutHandle,
   type UnlockDialogProgress,
 } from '@canopy/ui-app/credits';
-import { modelUnlockSignInPrompt, useGuestGate } from '@/components/guest-gate';
+import { useGuestGate } from '@/components/guest-gate';
 import type { RemoteControlWorkspaceEntity } from '@/components/remote-control/remote-control-types';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 import type { CloudModelCatalogOwner } from '@/lib/cloud-client/cloud-model-catalog-owner';
 import {
-  buildModelUnlockReturnPath,
   takeModelUnlockReturn,
   type PendingModelUnlock,
 } from '@/lib/cloud/model-unlock-intent';
-import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
 import type { CloudModelLibraryRefusal } from './use-cloud-workspaces';
 import {
   recordModelLibraryEvent,
@@ -626,36 +624,12 @@ export function useModelLibraryRecovery({
         ...(refusal.modelId === undefined ? {} : { modelId: refusal.modelId }),
         ...(refusal.chatId === undefined ? {} : { chatId: refusal.chatId }),
       };
-      if (refusal.recovery === 'sign_in') {
-        recordModelLibraryEvent(
-          'billing:model_recovery_view',
-          access,
-          'proxy_error',
-          pending.modelId,
-        );
-        guestGate.interceptSignIn(
-          modelUnlockSignInPrompt(
-            access === 'needs_sign_in_then_purchase' ? access : 'needs_sign_in',
-            buildModelUnlockReturnPath(
-              pending,
-              refusal.chatId !== undefined && isCloudLocalId(refusal.chatId)
-                ? cloudExternalIdOf(refusal.chatId)
-                : undefined,
-            ),
-          ),
-          undefined,
-          refusal.chatId === undefined
-            ? { kind: 'new-task' }
-            : { kind: 'chat', chatId: refusal.chatId },
-        );
-        return;
-      }
       // The picker let this through, so what it holds is stale: refresh it
       // while the checkout opens. A failed refresh changes nothing here.
       void refreshAccess().catch(() => undefined);
       startPurchase(pending, 'proxy_error');
     },
-    [access, guestGate, refreshAccess, startPurchase],
+    [refreshAccess, startPurchase],
   );
 
   const host = useMemo<ModelLibraryHost>(

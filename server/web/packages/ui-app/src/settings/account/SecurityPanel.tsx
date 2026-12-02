@@ -457,9 +457,11 @@ function UnlinkConfirm({
         size="compact"
         variant="destructive"
         onClick={unlink.remove}
-        disabled={unlink.removing}
+        loading={unlink.removing}
+        loadingLabel="Removing…"
+        loadingSpinnerOnly
       >
-        {unlink.removing ? 'Removing…' : 'Remove'}
+        Remove
       </Button>
       <Button
         size="compact"
@@ -718,9 +720,11 @@ export function PasswordSection({
                 form={PASSWORD_FORM_ID}
                 size="compact"
                 variant="primary"
-                disabled={submitting}
+                loading={submitting}
+                loadingLabel="Saving…"
+                loadingSpinnerOnly
               >
-                {submitting ? 'Saving…' : 'Save password'}
+                Save password
               </Button>
             </>
           }

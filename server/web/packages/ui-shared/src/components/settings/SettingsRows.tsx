@@ -230,6 +230,13 @@ function playRowEnter(row: HTMLElement): void {
  * Plays {@link playRowEnter} on each row added to the group after it
  * mounted. The observer starts once the first rows are in, so they show as
  * they are.
+ *
+ * A row that only swaps its element (a provider row going from its row to
+ * its "Downloading…" row and back) is not a new row: React removes the old
+ * element and adds the new one in the same commit, so an addition paired
+ * with a removal in the same batch is a swap in place and does not open
+ * from nothing. Without this the row collapsed and grew back, as if it had
+ * left the list for a moment (Daniil, 2026-11-30).
  */
 function useRowEnterMotion(
   group: RefObject<HTMLDivElement | null>,
@@ -239,10 +246,21 @@ function useRowEnterMotion(
     const element = group.current;
     if (!enabled || !element) return undefined;
     const observer = new MutationObserver((records) => {
+      let swapped = 0;
+      for (const record of records) {
+        for (const node of record.removedNodes) {
+          if (node instanceof HTMLElement) swapped += 1;
+        }
+      }
       for (const record of records) {
         for (const node of record.addedNodes) {
-          if (node instanceof HTMLElement && node.parentElement === element)
-            playRowEnter(node);
+          if (!(node instanceof HTMLElement) || node.parentElement !== element)
+            continue;
+          if (swapped > 0) {
+            swapped -= 1;
+            continue;
+          }
+          playRowEnter(node);
         }
       }
     });
@@ -460,6 +478,10 @@ function RowLine({
           no farther from its block than the block sits from the dividers. */}
       <div
         className={`flex ${control ? 'min-h-10' : 'only:min-h-10'} justify-between gap-x-6 gap-y-2 max-sm:flex-wrap ${align === 'center' ? 'items-center' : 'items-start'}`}
+        // Marks the label-and-control line for the shared stylesheet, which
+        // lets a label naming a button or dropdown pass the pointer through
+        // (`[data-settings-row-line]` in canopy-tokens-core.css).
+        data-settings-row-line=""
         onClick={onRowClick}
       >
         <div

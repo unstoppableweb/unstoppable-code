@@ -27,6 +27,7 @@ import {
   clampAgentVisualHeight,
   parseAgentVisualFrameMessage,
   pickAgentVisualHeightHint,
+  type AgentVisualNetworkAccess,
   type AgentVisualTheme,
 } from '../../lib/agent-visual-html';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
@@ -128,10 +129,10 @@ export interface AgentVisualFrameProps {
    */
   frameUrl?: string;
   /**
-   * Whether the visual may load CDN scripts, styles and fonts. Defaults to
-   * true; hosts pass `allowsAgentVisualRemoteAssets(capabilities)`.
+   * What the visual may load from the network (`AgentVisualNetworkAccess`).
+   * Defaults to `cdn`.
    */
-  remoteAssets?: boolean;
+  network?: AgentVisualNetworkAccess;
   testIds: AgentVisualFrameTestIds;
 }
 
@@ -280,7 +281,7 @@ export function AgentVisualFrame(
     theme: AgentVisualTheme;
     title: string;
     frameUrl: string | undefined;
-    remoteAssets: boolean;
+    network: AgentVisualNetworkAccess;
     /** Counts rebuilds, so a served frame is loaded again for each. */
     version: number;
     agentSrcDoc: string;
@@ -302,7 +303,7 @@ export function AgentVisualFrame(
     status !== 'unresponsive' &&
     status !== 'navigated';
 
-  const remoteAssets = props.remoteAssets !== false;
+  const network = props.network ?? 'cdn';
   // A live frame takes theme changes by message, without reloading; a frame
   // that is not mounted is rebuilt so its next mount starts in the current theme.
   if (
@@ -310,11 +311,11 @@ export function AgentVisualFrame(
     source.current.document !== props.document ||
     source.current.retry !== retry ||
     source.current.frameUrl !== props.frameUrl ||
-    source.current.remoteAssets !== remoteAssets ||
+    source.current.network !== network ||
     (!mounted && source.current.theme !== props.theme)
   ) {
     const agentSrcDoc = buildAgentVisualSrcDoc(props.document, props.theme, {
-      remoteAssets,
+      network,
     });
     source.current = {
       document: props.document,
@@ -322,7 +323,7 @@ export function AgentVisualFrame(
       theme: props.theme,
       title: props.title,
       frameUrl: props.frameUrl,
-      remoteAssets,
+      network,
       version: (source.current?.version ?? 0) + 1,
       agentSrcDoc,
       srcDoc:
@@ -330,7 +331,7 @@ export function AgentVisualFrame(
           ? buildAgentVisualWrapperSrcDoc(agentSrcDoc, {
               title: props.title,
               appearance: props.theme.appearance,
-              remoteAssets,
+              network,
             })
           : undefined,
     };

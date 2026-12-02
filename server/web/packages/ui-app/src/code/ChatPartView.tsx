@@ -155,6 +155,8 @@ export interface ChatPartViewProps {
   readonly turnTimerTrailing?: ReactNode;
   /** The finished reply's text, for the timer row's Copy button. */
   readonly turnTimerCopyText?: string;
+  /** The finished reply's read aloud action, after Copy (CAN-8467). */
+  readonly turnTimerReadAloud?: ReactNode;
   /** The turn's plan, whose Copy plan replaces the reply's Copy (CAN-5354). */
   readonly turnTimerPlanCopy?: PlanCopyState;
   /** Clean chat look: the running turn's live line, in the timer row's slot. */
@@ -830,6 +832,7 @@ function ChatPartContent({
   turnTimerTrailing,
   turnTimerLiveLine,
   turnTimerCopyText,
+  turnTimerReadAloud,
   turnTimerPlanCopy,
 }: ChatPartViewProps): JSX.Element | null {
   const deliverableInteraction = useContext(DeliverableInteractionContext);
@@ -1268,6 +1271,9 @@ function ChatPartContent({
           stampAccessory={turnTimerStampAccessory}
           {...(turnTimerCopyText !== undefined
             ? { copyText: turnTimerCopyText }
+            : {})}
+          {...(turnTimerReadAloud != null
+            ? { readAloud: turnTimerReadAloud }
             : {})}
           {...(turnTimerPlanCopy !== undefined
             ? { planCopy: turnTimerPlanCopy }

@@ -37,6 +37,7 @@ import { PageSearchField, PageSearchRow } from './PageSearchRow';
 import { SearchEmptyState } from '../primitives/SearchField';
 import { Skeleton } from '../primitives/Skeleton';
 import { Stack } from '../primitives/Stack';
+import { OverlayScrollArea } from '../primitives/OverlayScrollArea';
 import { Surface } from '../primitives/Surface';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { TabBar } from '../primitives/TabBar';
@@ -138,6 +139,12 @@ export interface MoreWorktreesPageProps {
   readonly emptyMessage?: string;
   readonly initialTab?: MoreWorktreesTab;
   readonly testIdPrefix?: string;
+  /**
+   * A host's top bar (desktop's shared 40px strip). It sits inside the
+   * page's one scroller and scrolls away with the header, so the strip never
+   * crops the page and the page keeps a single scrollbar.
+   */
+  readonly topBar?: ReactNode;
 }
 
 const SECTIONS: readonly {
@@ -192,6 +199,7 @@ export function MoreWorktreesPage({
   emptyMessage,
   initialTab = 'all',
   testIdPrefix = 'more-worktrees',
+  topBar,
 }: MoreWorktreesPageProps): JSX.Element {
   const [chosenTab, setTab] = useState<MoreWorktreesTab>(initialTab);
   const [query, setQuery] = useState('');
@@ -211,139 +219,142 @@ export function MoreWorktreesPage({
     (item) => (tab === 'all' || item.state === tab) && matches(item, needle),
   );
   return (
-    <Surface
-      variant="panel"
-      extent="parent"
-      className="min-h-0 overflow-y-auto"
-      data-testid={`${testIdPrefix}-page`}
-    >
-      <PageColumn width="content" as="main">
-        <PageHeader
-          title={
-            // The Chats section is a project named for its rows: `More
-            // chats`, not `More Chats chats`.
-            projectName.toLowerCase() === unitLabelPlural.toLowerCase() ? (
-              <>More {unitLabelPlural.toLowerCase()}</>
-            ) : (
-              <>
-                More <span className={REPLAY_MASK_CLASS}>{projectName}</span>{' '}
-                {unitLabelPlural.toLowerCase()}
-              </>
-            )
-          }
-          description={
-            counts.earlier > 0
-              ? `Earlier ${unitLabelPlural.toLowerCase()}, and ${unitLabelPlural.toLowerCase()} you hid, archived or deleted.`
-              : `${unitLabelPlural} you hid, archived or deleted.`
-          }
-          {...(actions === undefined ? {} : { actions })}
-          tabs={
-            <TabBar<MoreWorktreesTab>
-              label="Show"
-              value={tab}
-              onChange={setTab}
-              items={[
-                { id: 'all', label: 'All', count: total },
-                // Only chat projects have earlier rows; the tab shows then.
-                ...(counts.earlier > 0
-                  ? [
-                      {
-                        id: 'earlier' as const,
-                        label: 'Earlier',
-                        count: counts.earlier,
-                      },
-                    ]
-                  : []),
-                { id: 'hidden', label: 'Hidden', count: counts.hidden },
-                { id: 'archived', label: 'Archived', count: counts.archived },
-                { id: 'deleted', label: 'Deleted', count: counts.deleted },
-              ]}
-            />
-          }
-        />
-        <Stack gap="section">
-          <PageSearchRow>
-            <PageSearchField
-              value={query}
-              onValueChange={setQuery}
-              placeholder="Search by name or branch"
-              aria-label="Search by name or branch"
-              data-testid={`${testIdPrefix}-search`}
-            />
-          </PageSearchRow>
-          {notices}
-          {items === null ? (
-            <DelayedLoadingPlaceholder slowNote="Still loading…">
-              <MoreWorktreesSkeleton testIdPrefix={testIdPrefix} />
-            </DelayedLoadingPlaceholder>
-          ) : total === 0 ? (
-            <div
-              className="py-6 text-center text-s fg-secondary"
-              data-testid={`${testIdPrefix}-empty`}
-            >
-              {emptyMessage ??
-                `${unitLabelPlural} you hide, archive or delete show up here.`}
-            </div>
-          ) : visible.length === 0 && needle !== '' ? (
-            <SearchEmptyState
-              title={
+    <Surface variant="panel" extent="parent" className="flex min-h-0 flex-col">
+      {/* The scrollbar floats over the page and takes no width, so the
+          centered column never moves when the page starts to scroll. */}
+      <OverlayScrollArea
+        className="min-h-0 flex-1"
+        viewportProps={{ 'data-testid': `${testIdPrefix}-page` }}
+      >
+        {topBar}
+        <PageColumn width="content" as="main">
+          <PageHeader
+            title={
+              // The Chats section is a project named for its rows: `More
+              // chats`, not `More Chats chats`.
+              projectName.toLowerCase() === unitLabelPlural.toLowerCase() ? (
+                <>More {unitLabelPlural.toLowerCase()}</>
+              ) : (
                 <>
-                  No {unitLabelPlural.toLowerCase()} match &ldquo;
-                  {query.trim()}&rdquo;
+                  More <span className={REPLAY_MASK_CLASS}>{projectName}</span>{' '}
+                  {unitLabelPlural.toLowerCase()}
                 </>
-              }
-              actionLabel="Clear search"
-              onAction={(): void => setQuery('')}
-              testId={`${testIdPrefix}-no-matches`}
-              actionTestId={`${testIdPrefix}-clear-search`}
-            />
-          ) : visible.length === 0 ? (
-            <div
-              className="py-6 text-center text-s fg-secondary"
-              data-testid={`${testIdPrefix}-no-matches`}
-            >
-              Nothing here
-            </div>
-          ) : (
-            SECTIONS.map(({ state, title: sectionTitle }) => {
-              const sectionItems = visible.filter(
-                (item) => item.state === state,
-              );
-              if (sectionItems.length === 0) return null;
-              // A section with no card menu keeps no room for one, so its
-              // actions sit at the cards' edge instead of beside a gap.
-              const reserveMenu = sectionItems.some(
-                (item) => (item.menuActions?.length ?? 0) > 0,
-              );
-              return (
-                <Stack
-                  key={state}
-                  gap="item"
-                  as="section"
-                  data-testid={`${testIdPrefix}-section-${state}`}
-                >
-                  <span className="flex items-center gap-1.5">
-                    <Heading level={2} variant="section">
-                      {sectionTitle}
-                    </Heading>
-                    <Count value={sectionItems.length} />
-                  </span>
-                  <Stack gap="inline">
-                    {sectionItems.map((item) => (
-                      <MoreWorktreeCard
-                        key={item.id}
-                        item={item}
-                        reserveMenu={reserveMenu}
-                        testIdPrefix={testIdPrefix}
-                      />
-                    ))}
+              )
+            }
+            description={
+              counts.earlier > 0
+                ? `Earlier ${unitLabelPlural.toLowerCase()}, and ${unitLabelPlural.toLowerCase()} you hid, archived or deleted.`
+                : `${unitLabelPlural} you hid, archived or deleted.`
+            }
+            {...(actions === undefined ? {} : { actions })}
+            tabs={
+              <TabBar<MoreWorktreesTab>
+                label="Show"
+                value={tab}
+                onChange={setTab}
+                items={[
+                  { id: 'all', label: 'All', count: total },
+                  // Only chat projects have earlier rows; the tab shows then.
+                  ...(counts.earlier > 0
+                    ? [
+                        {
+                          id: 'earlier' as const,
+                          label: 'Earlier',
+                          count: counts.earlier,
+                        },
+                      ]
+                    : []),
+                  { id: 'hidden', label: 'Hidden', count: counts.hidden },
+                  { id: 'archived', label: 'Archived', count: counts.archived },
+                  { id: 'deleted', label: 'Deleted', count: counts.deleted },
+                ]}
+              />
+            }
+          />
+          <Stack gap="section">
+            <PageSearchRow>
+              <PageSearchField
+                value={query}
+                onValueChange={setQuery}
+                placeholder="Search by name or branch"
+                aria-label="Search by name or branch"
+                data-testid={`${testIdPrefix}-search`}
+              />
+            </PageSearchRow>
+            {notices}
+            {items === null ? (
+              <DelayedLoadingPlaceholder slowNote="Still loading…">
+                <MoreWorktreesSkeleton testIdPrefix={testIdPrefix} />
+              </DelayedLoadingPlaceholder>
+            ) : total === 0 ? (
+              <div
+                className="py-6 text-center text-s fg-secondary"
+                data-testid={`${testIdPrefix}-empty`}
+              >
+                {emptyMessage ??
+                  `${unitLabelPlural} you hide, archive or delete show up here.`}
+              </div>
+            ) : visible.length === 0 && needle !== '' ? (
+              <SearchEmptyState
+                title={
+                  <>
+                    No {unitLabelPlural.toLowerCase()} match &ldquo;
+                    {query.trim()}&rdquo;
+                  </>
+                }
+                actionLabel="Clear search"
+                onAction={(): void => setQuery('')}
+                testId={`${testIdPrefix}-no-matches`}
+                actionTestId={`${testIdPrefix}-clear-search`}
+              />
+            ) : visible.length === 0 ? (
+              <div
+                className="py-6 text-center text-s fg-secondary"
+                data-testid={`${testIdPrefix}-no-matches`}
+              >
+                Nothing here
+              </div>
+            ) : (
+              SECTIONS.map(({ state, title: sectionTitle }) => {
+                const sectionItems = visible.filter(
+                  (item) => item.state === state,
+                );
+                if (sectionItems.length === 0) return null;
+                // A section with no card menu keeps no room for one, so its
+                // actions sit at the cards' edge instead of beside a gap.
+                const reserveMenu = sectionItems.some(
+                  (item) => (item.menuActions?.length ?? 0) > 0,
+                );
+                return (
+                  <Stack
+                    key={state}
+                    gap="item"
+                    as="section"
+                    data-testid={`${testIdPrefix}-section-${state}`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Heading level={2} variant="section">
+                        {sectionTitle}
+                      </Heading>
+                      <Count value={sectionItems.length} />
+                    </span>
+                    <Stack gap="inline">
+                      {sectionItems.map((item) => (
+                        <MoreWorktreeCard
+                          key={item.id}
+                          item={item}
+                          reserveMenu={reserveMenu}
+                          testIdPrefix={testIdPrefix}
+                        />
+                      ))}
+                    </Stack>
                   </Stack>
-                </Stack>
-              );
-            })
-          )}
-        </Stack>
-      </PageColumn>
+                );
+              })
+            )}
+          </Stack>
+        </PageColumn>
+      </OverlayScrollArea>
     </Surface>
   );
 }

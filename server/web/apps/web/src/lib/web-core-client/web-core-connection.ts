@@ -11,7 +11,7 @@
 // lease and fences every later reply and frame.
 //
 // Cloud chat transcripts read through it (CAN-6092), and cloud terminals
-// run on it with `canopy-cloud-durable-terminals` on (CAN-6094); CAN-6092
+// run on it while the realtime push stream is on (CAN-6094); CAN-6092
 // (the rest of chats) and CAN-6093 (projects, files, Git, PRs, scripts)
 // move the rest onto `invoker`, adding their operations to
 // WEB_CORE_CLIENT_DEFINITIONS. The Workflows page lists the workflows a
@@ -59,6 +59,7 @@ import {
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SECRET_QUERY_DEFINITIONS,
+  CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
   CORE_CHAT_TASK_QUERY_DEFINITIONS,
   CORE_CHAT_TASK_STREAM_DEFINITIONS,
   CORE_CATALOG_INVOCABLE_QUERY_DEFINITIONS,
@@ -80,6 +81,8 @@ import {
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_SANDBOX_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_TEMPLATE_SHARE_QUERY_DEFINITIONS,
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_INSTRUCTIONS,
   WORKER_ARTIFACT_INSTRUCTION_DEFINITIONS,
@@ -127,6 +130,7 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
   queries: {
     // A cloud chat's Secrets chip (agent secret requests).
     ...CORE_CHAT_SECRET_QUERY_DEFINITIONS,
+    ...CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
     // Cloud chat reads (CAN-6092).
     'core.chat.snapshot.get': CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
     'core.chat.transcript.page':
@@ -204,6 +208,8 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
     // The composer's slash rows and the Host tab's sandbox routes (CAN-6093).
     ...CORE_CATALOG_INVOCABLE_QUERY_DEFINITIONS,
     ...CORE_WORKSPACE_SANDBOX_QUERY_DEFINITIONS,
+    // The project settings dialog's Share tab (CAN-6924).
+    ...CORE_WORKSPACE_TEMPLATE_SHARE_QUERY_DEFINITIONS,
     // A cloud repository worktree's Changed files and diff (CAN-6093).
     'worker.git.diff.get':
       WORKER_GIT_CHANGE_QUERY_DEFINITIONS['worker.git.diff.get'],
@@ -216,8 +222,12 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
   },
   instructions: {
     ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+    // The project settings dialog's Share tab (CAN-6924).
+    ...CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS,
     // Task stops, Keep running and wake resume (CAN-6107).
     ...CORE_CHAT_AGENT_TASK_INSTRUCTION_DEFINITIONS,
+    // A cloud chat's New Task and tab + (CAN-6924).
+    'core.chat.create': CORE_INSTRUCTION_DEFINITIONS['core.chat.create'],
     // A cloud chat's Stop and model (CAN-6092).
     'core.chat.turn.cancel':
       CORE_INSTRUCTION_DEFINITIONS['core.chat.turn.cancel'],
@@ -425,6 +435,8 @@ export interface WebCoreInvoker extends CoreCoworkInvoker {
     options?: {
       readonly headers?: Readonly<Record<string, string>>;
       readonly signal?: AbortSignal;
+      /** An instruction whose request outlives the page (CAN-6924). */
+      readonly keepalive?: boolean;
     },
   ): Promise<CanopyCoreRelayLikeReply>;
 }
@@ -641,6 +653,9 @@ const unavailableMethod = (method: string): CanopyErrorPayload => ({
   retry: NEVER,
 });
 
+/** How long a close lets the writes already sent land (CAN-6924). */
+export const WEB_CORE_CLOSE_WRITE_WAIT_MS = 1_000;
+
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -673,6 +688,8 @@ class WebCoreConnectionOwner implements WebCoreConnection {
   } | null = null;
   private lease: CanopyClientLease<CanopyClient> | null = null;
   private closing: Promise<void> | null = null;
+  /** Instructions in flight, which a close lets land before it ends them. */
+  private readonly writes = new Set<Promise<void>>();
   private readonly fetch: NonNullable<WebCoreConnectionOptions['fetch']>;
   private readonly definitions: WebCoreClientDefinitions;
   private readonly clientDefinitions: WebCoreClientDefinitions;
@@ -728,12 +745,27 @@ class WebCoreConnectionOwner implements WebCoreConnection {
     this.publish({ ...this.snapshot, state: 'closed', error: CLOSED });
     this.listeners.clear();
     const { lease } = this;
+    const writes = [...this.writes];
     this.closing = (async (): Promise<void> => {
+      // A write sent as its owner tears down (a queued-edit hold release)
+      // lands before the connection ends, waited for at most a second.
+      if (writes.length > 0) {
+        const landed = new AbortController();
+        void Promise.all(writes).then(() => landed.abort());
+        await pause(WEB_CORE_CLOSE_WRITE_WAIT_MS, landed.signal);
+      }
       // Bounded by the lease's release timeout; the connections end after it.
       await lease?.release(reason).catch(ignore);
       this.lifetime.abort();
     })();
     return this.closing;
+  }
+
+  private write<T>(call: Promise<T>): Promise<T> {
+    const settled = call.then(ignore, ignore);
+    this.writes.add(settled);
+    void settled.then(() => this.writes.delete(settled));
+    return call;
   }
 
   readonly invoker: WebCoreInvoker = {
@@ -751,11 +783,17 @@ class WebCoreConnectionOwner implements WebCoreConnection {
           : null;
       if (!kind) return { ok: false, error: unavailableMethod(method) };
       const sent = withRevision(client, method, params);
+      const { keepalive, ...queryOptions } = options;
       try {
         const value =
           kind === 'query'
-            ? await client.query(method, sent, options)
-            : await client.instruction(method, sent, options);
+            ? await client.query(method, sent, queryOptions)
+            : await this.write(
+                client.instruction(method, sent, {
+                  ...queryOptions,
+                  ...(keepalive === true ? { keepalive } : {}),
+                }),
+              );
         return this.closing
           ? { ok: false, error: CLOSED }
           : { ok: true, value };

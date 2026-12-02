@@ -202,7 +202,7 @@ const DESKTOP_KEY_PREFIX = 'csk_';
  * The caller and brand of a web core request, or the refusal to send.
  *
  * - A browser sends its cookie session; the bearer header is ignored. Guests
- *   are refused (v1 gap: guest cloud chats stay on the REST path).
+ *   are refused as a signed-out caller is (CAN-6924).
  * - A desktop opens a connection (`connectionId` undefined) with its desktop
  *   key as `Bearer csk_…`, checked as the auth-link exchange checks it, and
  *   only an `OAUTH_DESKTOP` key qualifies. Every later request carries the
@@ -248,7 +248,7 @@ async function resolveUncached(
     return connectionId === undefined
       ? resolveDesktopKey(request)
       : jsonError(401, 'Unauthorized');
-  const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   const principalId = webCorePrincipalId(auth.user);
   if (principalId === null) return jsonError(403, 'Forbidden');

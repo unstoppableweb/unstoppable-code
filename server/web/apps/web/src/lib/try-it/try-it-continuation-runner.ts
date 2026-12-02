@@ -223,7 +223,7 @@ async function reconcile(
   record: WebTryItContinuation,
   accountKey: string,
   current: () => boolean,
-): Promise<boolean | 'unknown'> {
+): Promise<boolean | 'unknown' | 'v1'> {
   const chatId = record.destinationChatId ?? record.sourceChatId;
   let cursor: string | undefined;
   const visited = new Set<string>();
@@ -238,14 +238,14 @@ async function reconcile(
     );
     if (!current()) return 'unknown';
     if (!response.ok) {
+      // A v1 destination can't take the turn and its transcript isn't read on
+      // the web (CAN-6924): the caller stops before staging anything.
       if (
         cursor === undefined &&
         response.status === 409 &&
         (await isLegacyProtocolMismatch(response))
       )
-        return current()
-          ? reconcileLegacy(record, accountKey, chatId, current)
-          : 'unknown';
+        return 'v1';
       return [403, 404, 410].includes(response.status) ? false : 'unknown';
     }
     const body: unknown = await response.json();
@@ -324,54 +324,6 @@ async function isLegacyProtocolMismatch(response: Response): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * V1 has no turns list. Its owner-only transcript's matching USER row is the
- * receipt; an unreadable transcript never stands in for an empty one.
- */
-async function reconcileLegacy(
-  record: WebTryItContinuation,
-  accountKey: string,
-  chatId: string,
-  current: () => boolean,
-): Promise<boolean | 'unknown'> {
-  let body: unknown;
-  try {
-    const response = await fetchBackendUrl(
-      `/cloud/chats/${encodeURIComponent(chatId)}/messages`,
-      { cache: 'no-store' },
-    );
-    if (!current()) return 'unknown';
-    if (!response.ok)
-      return [403, 404, 410].includes(response.status) ? false : 'unknown';
-    body = await response.json();
-  } catch {
-    return 'unknown';
-  }
-  if (!current() || !isRecord(body) || !Array.isArray(body.messages))
-    return 'unknown';
-  const messages: unknown[] = body.messages;
-  if (
-    !messages.every(
-      (message) =>
-        isRecord(message) &&
-        typeof message.role === 'string' &&
-        ['USER', 'ASSISTANT', 'SYSTEM', 'TOOL'].includes(message.role) &&
-        (message.clientRequestId === undefined ||
-          (typeof message.clientRequestId === 'string' &&
-            message.clientRequestId.length > 0)),
-    )
-  )
-    return 'unknown';
-  return messages.some(
-    (message) =>
-      isRecord(message) &&
-      message.role === 'USER' &&
-      message.clientRequestId === record.requestId,
-  )
-    ? settleReceipt(record, accountKey, chatId, current)
-    : false;
 }
 
 const running = new Map<string, Promise<void>>();
@@ -502,6 +454,10 @@ async function run(
   try {
     const receipt = await reconcile(record, accountKey, current);
     if (receipt === true || !current()) return;
+    if (receipt === 'v1') {
+      await fail('handoff-blocked');
+      return;
+    }
     const destination = record.destinationChatId ?? sourceChatId;
     const response = await fetchBackendUrl(
       `/cloud/chats/${encodeURIComponent(destination)}`,

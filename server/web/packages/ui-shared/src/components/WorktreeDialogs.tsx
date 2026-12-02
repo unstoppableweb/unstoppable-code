@@ -15,7 +15,8 @@ import { Fact, FactList } from '../primitives/FactList';
 import { Button } from '../primitives/Button';
 import { DialogModal } from '../primitives/DialogModal';
 import { FormField } from '../primitives/FormField';
-import { ListRow } from '../primitives/ListRow';
+import { ChoiceField } from '../primitives/Choice';
+import { ChoiceList } from '../primitives/ChoiceList';
 import { TextInput } from '../primitives/Field';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 
@@ -183,10 +184,12 @@ export interface PipelinePickerEntry {
 export interface PipelinePickerDialogTestIds {
   readonly dialog?: string;
   readonly entry?: (id: string) => string;
+  readonly run?: string;
 }
 
 export interface PipelinePickerDialogProps {
   readonly entries: readonly PipelinePickerEntry[];
+  /** A returned promise keeps the dialog busy; a rejection shows the error. */
   readonly onRun: (id: string) => void | Promise<void>;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
@@ -203,16 +206,35 @@ export function PipelinePickerDialog({
   testIds,
   notice,
 }: PipelinePickerDialogProps): JSX.Element {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [runFailed, setRunFailed] = useState(false);
   const titleId = useId();
   const close = running ? (): void => undefined : onClose;
+  const selected = entries.find(
+    (entry) => entry.id === selectedId && entry.disabled !== true,
+  );
+  const run = (): void => {
+    if (!selected || running) return;
+    setRunFailed(false);
+    const result = onRun(selected.id);
+    if (!(result instanceof Promise)) {
+      onClose();
+      return;
+    }
+    setRunning(true);
+    void result.then(onClose, () => {
+      setRunning(false);
+      setRunFailed(true);
+    });
+  };
   return (
     <RowEventBoundary>
       <DialogModal
         variant="confirm"
         onClose={close}
         closeOnBackdrop={!running}
+        closeButtonDisabled={running}
         title="Dispatch workflow"
         titleId={titleId}
         dataTestId={testIds?.dialog}
@@ -221,34 +243,36 @@ export function PipelinePickerDialog({
       >
         <div className="flex flex-col gap-4 pt-3">
           {notice}
-          {entries.length === 0 && (
+          {entries.length === 0 ? (
             <p className="text-s fg-secondary">No workflows to dispatch.</p>
+          ) : (
+            <ChoiceList
+              kind="radio"
+              aria-label="Workflows"
+              height="bounded"
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                run();
+              }}
+            >
+              {entries.map((entry) => (
+                <ChoiceField
+                  key={entry.id}
+                  layout="row"
+                  kind="radio"
+                  label={entry.name}
+                  checked={entry.id === selectedId}
+                  disabled={entry.disabled === true || running}
+                  // Enter runs from a row; keep focus there while it works.
+                  focusableWhenDisabled={running}
+                  onChange={() => setSelectedId(entry.id)}
+                  end={entry.statusLabel || undefined}
+                  data-testid={testIds?.entry?.(entry.id)}
+                />
+              ))}
+            </ChoiceList>
           )}
-          <Stack gap="tight">
-            {entries.map((entry) => (
-              <ListRow
-                key={entry.id}
-                disabled={entry.disabled === true || running}
-                onClick={() => {
-                  setRunFailed(false);
-                  const result = onRun(entry.id);
-                  if (result instanceof Promise) {
-                    setRunning(true);
-                    void result.then(onClose, () => {
-                      setRunning(false);
-                      setRunFailed(true);
-                    });
-                  } else {
-                    onClose();
-                  }
-                }}
-                data-testid={testIds?.entry?.(entry.id)}
-                trailing={entry.statusLabel || undefined}
-              >
-                {entry.name}
-              </ListRow>
-            ))}
-          </Stack>
           {runFailed && (
             <ErrorBanner
               errorSource="pipeline-picker-dialog"
@@ -256,9 +280,20 @@ export function PipelinePickerDialog({
               error="Couldn't start the workflow. Try again."
             />
           )}
-          <div className="flex justify-end">
+          <div className="flex justify-end gap-2">
             <Button size="compact" onClick={close} disabled={running}>
               Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="compact"
+              onClick={run}
+              disabled={!selected}
+              loading={running}
+              loadingLabel="Running…"
+              data-testid={testIds?.run}
+            >
+              Run
             </Button>
           </div>
         </div>

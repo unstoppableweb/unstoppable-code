@@ -100,7 +100,10 @@ export type SlackLinkComputer = z.infer<typeof slackLinkComputerSchema>;
 
 export const slackAccountLinkSchema = z.looseObject({
   linkId: z.string().min(1),
-  /** The Slack workspace's name, as Slack reported it at sign-in. */
+  /**
+   * The Slack workspace's name, as Slack last reported it; empty when Slack
+   * hasn't reported one. Never show `workspaceId` in its place.
+   */
   workspaceName: z.string(),
   /** The Slack workspace whose bot install authorized the link. */
   workspaceId: z.string().min(1),

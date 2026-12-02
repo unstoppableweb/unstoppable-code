@@ -93,6 +93,7 @@ function RepoRulesStatusCardBody({
   const [blocked, setBlocked] = useState<readonly RepoRulesBlocked[]>([]);
   const [turningOff, setTurningOff] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
   const generation = useRef(0);
 
   useEffect(() => {
@@ -116,7 +117,7 @@ function RepoRulesStatusCardBody({
       .catch(() => {
         if (generation.current === current) setState({ kind: 'error' });
       });
-  }, [client, workspaceId, refreshToken]);
+  }, [client, workspaceId, refreshToken, reload]);
 
   useEffect(() => {
     const responses = generation;
@@ -145,6 +146,8 @@ function RepoRulesStatusCardBody({
             ? cause.message
             : "Couldn't turn off Cursor rules.",
         );
+        // A failed turn-off may still be saved (outcomeUnknown); show what is.
+        setReload((count) => count + 1);
       });
   };
 

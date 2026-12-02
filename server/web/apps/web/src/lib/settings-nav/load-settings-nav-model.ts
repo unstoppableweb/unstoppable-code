@@ -7,7 +7,6 @@ import { isCanopyBillingEnabledForBrowserUser } from '@/lib/feature-flags/billin
 import { isCloudGitConnectOffered } from '@/lib/cloud/cloud-git-enabled';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
 import { LEGACY_FREE_ACCESS } from '@/lib/billing/legacy-wire-constants';
-import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
 import type { OrganizationSettingsNavModel, SettingsNavModel } from './types';
 
 /**
@@ -26,7 +25,6 @@ export async function loadSettingsNavModel(
     externalAgentsEnabled,
     labsEnabled,
     aiGatewayEnabled,
-    customizeEnabled,
     providerApiKeys,
     delegationEnabled,
     slackEnabled,
@@ -41,7 +39,6 @@ export async function loadSettingsNavModel(
       .then((module) => module.listsAccountLabs(user))
       .catch(() => false),
     isAiGatewaySettingsAvailable(user),
-    isRemoteControlAvailable(),
     isCloudProviderKeysEnabled(user),
     isCloudManagedDelegationEnabledFor(user),
     import('@/lib/slack/link/offered')
@@ -65,8 +62,6 @@ export async function loadSettingsNavModel(
       // compat: names the Billing item "AI Credits" on shipped hosts.
       freeAccess: LEGACY_FREE_ACCESS,
       labsEnabled,
-      pluginsEnabled: customizeEnabled,
-      mcpEnabled: customizeEnabled,
       delegationEnabled,
       // Every web account sets chat detail here; desktop has it in Display.
       appearanceEnabled: true,

@@ -25,6 +25,7 @@ import {
 } from 'jose';
 import { isSlackId } from '@/lib/slack/bot-installs';
 import { readField } from '@/lib/slack/response';
+import { cleanSlackTeamName } from '@/lib/slack/team-name';
 import { hashLinkSecret, linkSecretsEqual } from './tokens';
 
 export const SLACK_OIDC_ISSUER = 'https://slack.com';
@@ -39,9 +40,6 @@ export const SLACK_ID_TOKEN_ALGORITHM = 'RS256';
 const TOKEN_EXCHANGE_TIMEOUT_MS = 10_000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const CLOCK_TOLERANCE_SECONDS = 5;
-const TEAM_NAME_MAX_LENGTH = 120;
-// eslint-disable-next-line no-control-regex -- strips control characters from a display name
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 const CLAIM_TEAM_ID = 'https://slack.com/team_id';
 const CLAIM_USER_ID = 'https://slack.com/user_id';
@@ -146,15 +144,6 @@ export type SlackIdTokenResult =
 function stringClaim(payload: JWTPayload, claim: string): string | undefined {
   const value: unknown = payload[claim];
   return typeof value === 'string' ? value : undefined;
-}
-
-/** A display team name: trimmed, control characters removed, at most 120. */
-export function cleanSlackTeamName(value: string | undefined): string {
-  return (value ?? '')
-    .replace(CONTROL_CHARACTERS, '')
-    .trim()
-    .slice(0, TEAM_NAME_MAX_LENGTH)
-    .trim();
 }
 
 /** Verifies the id_token and reads the Slack identity from it alone. */

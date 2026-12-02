@@ -11,8 +11,13 @@ import {
   useMenuRowStyle,
 } from './MenuItem';
 import { NestedMenuFlyout } from './NestedMenuFlyout';
+import { Tooltip } from './Tooltip';
 import { HoverCard } from './HoverCard';
-import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../lib/replay-privacy';
 import { Notice } from './Notice';
 import { LoadingIndicator } from './LoadingIndicatorStyle';
 
@@ -80,6 +85,12 @@ interface ActionMenuItemBase<K extends string> {
    * recorded. Applies to action rows.
    */
   readonly replayBlockLabel?: boolean;
+  /**
+   * The label is a user-authored title (a sidebar group's name): masked in
+   * session replays, and the row's click is not autocaptured, so its text
+   * never reaches analytics. Applies to action and label rows.
+   */
+  readonly userAuthoredLabel?: boolean;
   /**
    * Every row leads with an icon, so the labels line up down the menu. A run
    * of similar rows in one group (Close, Close others, Close to the right)
@@ -219,13 +230,41 @@ export function ActionMenuShortcut({
 }
 
 /** A non-interactive label row, in the menu's row text style. */
-export function ActionMenuLabelRow({ label }: { label: string }): JSX.Element {
+export function ActionMenuLabelRow({
+  label,
+  userAuthored = false,
+}: {
+  label: string;
+  userAuthored?: boolean;
+}): JSX.Element {
   const rowStyle = useMenuRowStyle();
   return (
     <div
-      className={`px-2 py-1 ${rowStyle.textStyle === 'small' ? 'text-xs' : 'text-s'} fg-tertiary`}
+      className={`px-2 py-1 ${rowStyle.textStyle === 'small' ? 'text-xs' : 'text-s'} fg-tertiary${userAuthored ? ` ${REPLAY_MASK_CLASS}` : ''}`}
     >
       {label}
+    </div>
+  );
+}
+
+/**
+ * A row whose label is a user-authored title: PostHog's click autocapture
+ * skips it, so a click anywhere on the row never sends the name
+ * (`$el_text`), while the label's mask class hides it from replays. The
+ * wrapper adds no box (`contents`), so the row lays out and is found by the
+ * menu's keyboard navigation as any other row.
+ */
+function ActionMenuUserAuthoredRow({
+  userAuthored,
+  children,
+}: {
+  userAuthored: boolean;
+  children: JSX.Element;
+}): JSX.Element {
+  if (!userAuthored) return children;
+  return (
+    <div role="none" className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}>
+      {children}
     </div>
   );
 }
@@ -238,7 +277,25 @@ export function ActionMenuRichTooltip<K extends string>({
   item: ActionMenuItem<K>;
   children: JSX.Element;
 }): JSX.Element {
-  if (!item.richTooltip) return children;
+  if (!item.richTooltip) {
+    if (!item.tooltip) return children;
+    return (
+      <Tooltip
+        replayBlock
+        label={item.tooltip}
+        clamp={false}
+        disabled={!item.tooltip}
+        className="w-full"
+      >
+        <span
+          tabIndex={item.disabled && item.tooltip ? 0 : undefined}
+          className="w-full"
+        >
+          {children}
+        </span>
+      </Tooltip>
+    );
+  }
   return (
     <HoverCard
       content={item.richTooltip}
@@ -268,7 +325,10 @@ export function ActionMenuItems<K extends string>({
             <MenuLabel>{item.sectionLabel}</MenuLabel>
           )}
           {item.kind === 'label' ? (
-            <ActionMenuLabelRow label={item.label} />
+            <ActionMenuLabelRow
+              label={item.label}
+              userAuthored={item.userAuthoredLabel === true}
+            />
           ) : item.kind === 'submenu' ? (
             <NestedMenuFlyout
               label={item.label}
@@ -282,35 +342,38 @@ export function ActionMenuItems<K extends string>({
           ) : (
             // A row folded into a submenu (Split PR in More) keeps the hover
             // card that explains why it is disabled, as top-level rows do.
-            <ActionMenuRichTooltip item={item}>
-              <MenuItem
-                disabled={item.disabled}
-                title={item.tooltip}
-                tone={item.tone}
-                data-testid={item.testId}
-                role={item.role}
-                aria-checked={
-                  item.role === 'menuitemradio'
-                    ? item.checked === true
-                    : undefined
-                }
-                aria-busy={item.busy === true ? true : undefined}
-                onClick={(event): void => {
-                  event.preventDefault();
-                  onSelect(item);
-                }}
-              >
-                <MenuItemIcon>{actionMenuRowIcon(items, index)}</MenuItemIcon>
-                {/* A row is one line: a label too long for the menu ends in
-                    an ellipsis instead of wrapping out of its 32px row. */}
-                <span
-                  className={`min-w-0 truncate ${item.replayBlockLabel === true ? REPLAY_BLOCK_CLASS : ''}`}
+            <ActionMenuUserAuthoredRow
+              userAuthored={item.userAuthoredLabel === true}
+            >
+              <ActionMenuRichTooltip item={item}>
+                <MenuItem
+                  disabled={item.disabled}
+                  tone={item.tone}
+                  data-testid={item.testId}
+                  role={item.role}
+                  aria-checked={
+                    item.role === 'menuitemradio'
+                      ? item.checked === true
+                      : undefined
+                  }
+                  aria-busy={item.busy === true ? true : undefined}
+                  onClick={(event): void => {
+                    event.preventDefault();
+                    onSelect(item);
+                  }}
                 >
-                  {item.label}
-                </span>
-                <ActionMenuShortcut shortcut={item.shortcut} />
-              </MenuItem>
-            </ActionMenuRichTooltip>
+                  <MenuItemIcon>{actionMenuRowIcon(items, index)}</MenuItemIcon>
+                  {/* A row is one line: a label too long for the menu ends in
+                      an ellipsis instead of wrapping out of its 32px row. */}
+                  <span
+                    className={`min-w-0 truncate ${item.replayBlockLabel === true ? REPLAY_BLOCK_CLASS : ''}${item.userAuthoredLabel === true ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                  >
+                    {item.label}
+                  </span>
+                  <ActionMenuShortcut shortcut={item.shortcut} />
+                </MenuItem>
+              </ActionMenuRichTooltip>
+            </ActionMenuUserAuthoredRow>
           )}
           {item.sectionStatus && (
             <ActionMenuStatusLine

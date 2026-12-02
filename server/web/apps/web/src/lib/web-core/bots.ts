@@ -83,4 +83,16 @@ export const WEB_CORE_BOT_OPERATIONS = {
     async () => unavailable(),
     permanentlyUnavailable,
   ),
+  'core.bots.monitors.list': defineWebCoreOperation(
+    'core.bots.monitors.list',
+    BOT_QUERY_DEFINITIONS['core.bots.monitors.list'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.monitors.stop': defineWebCoreOperation(
+    'core.bots.monitors.stop',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.stop'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
 };

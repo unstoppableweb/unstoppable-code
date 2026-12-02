@@ -20,11 +20,14 @@ import {
   CORE_CATALOG_SNAPSHOT_GET_SERVED_BY_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
   CORE_CONFIG_QUERY_DEFINITIONS,
+  CatalogCapabilityCatalogSchema,
   CatalogCloudModelsSchema,
   CoreCloudRecordSchema,
   type CanopyErrorPayload,
   type CanopyWorkspaceScope,
+  type CatalogCapabilityCatalog,
   type CatalogCloudModels,
   type CatalogEntry,
 } from '@canopy/protocol/canopy-core';
@@ -182,7 +185,7 @@ async function capabilityCatalogEntries(
   workspaceId: string | undefined,
   at: string,
   options: { readonly servedBy: boolean; readonly compatibility?: boolean },
-): Promise<CatalogEntry[]> {
+) {
   const { loadCloudCapabilityCatalog, capabilityEntries } = await cloud();
   const response = await loaded(
     loadCloudCapabilityCatalog(
@@ -191,7 +194,10 @@ async function capabilityCatalogEntries(
       }),
     ),
   );
-  return capabilityEntries(response.catalog, at, options);
+  return {
+    entries: capabilityEntries(response.catalog, at, options),
+    response,
+  };
 }
 
 const snapshotGet = defineWebCoreOperation(
@@ -235,11 +241,15 @@ const snapshotGet = defineWebCoreOperation(
       CORE_CATALOG_SNAPSHOT_GET_DESKTOP_UPLOADS_REVISION
         ? await (await cloud()).readThisDesktopUploads(session)
         : null;
+    let capabilityCatalog: CatalogCapabilityCatalog | undefined;
     if ([...CAPABILITY_KINDS].some(wants)) {
       if (scope.organizationId !== undefined && scope.workspaceId === undefined)
         throw invalid('Capabilities are scoped by a workspace.');
-      const capabilities = (
-        await capabilityCatalogEntries(session, scope.workspaceId, at, {
+      const read = await capabilityCatalogEntries(
+        session,
+        scope.workspaceId,
+        at,
+        {
           servedBy:
             (params.revision ?? 0) >=
             CORE_CATALOG_SNAPSHOT_GET_SERVED_BY_REVISION,
@@ -247,8 +257,17 @@ const snapshotGet = defineWebCoreOperation(
           compatibility:
             (params.revision ?? 0) >=
             CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
-        })
-      ).filter((entry) => wants(entry.kind));
+        },
+      );
+      // Revision 7 (CAN-6924): the route's body, as it serializes it.
+      if (
+        (params.revision ?? 0) >=
+        CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION
+      )
+        capabilityCatalog = CatalogCapabilityCatalogSchema.parse(
+          JSON.parse(JSON.stringify(read.response)),
+        );
+      const capabilities = read.entries.filter((entry) => wants(entry.kind));
       entries.push(
         ...(uploads === null
           ? capabilities
@@ -258,14 +277,23 @@ const snapshotGet = defineWebCoreOperation(
     const served = params.includeUnavailable
       ? entries
       : entries.filter((entry) => entry.availability === 'available');
+    // Without the read's time, so an unchanged catalog keeps its revision.
+    const untimed = served.map((entry) => ({
+      ...entry,
+      createdAt: '',
+      updatedAt: '',
+    }));
     return {
-      // Without the read's time, so an unchanged catalog keeps its revision.
+      // Revision 7's catalog changes the revision too; earlier ones hash as before.
       revision: contentRevision(
-        served.map((entry) => ({ ...entry, createdAt: '', updatedAt: '' })),
+        capabilityCatalog === undefined
+          ? untimed
+          : { entries: untimed, capabilityCatalog },
       ),
       entries: served,
       generatedAt: at,
       ...(cloudModels === undefined ? {} : { cloudModels }),
+      ...(capabilityCatalog === undefined ? {} : { capabilityCatalog }),
       ...(uploads === null ? {} : { thisDesktopUploads: true as const }),
     };
   },
@@ -425,7 +453,7 @@ const selectionGet = defineWebCoreOperation(
           new Date().toISOString(),
           { servedBy: false },
         )
-      )
+      ).entries
         .filter((entry) => entry.availability === 'available')
         .map((entry) => entry.entryId),
     );

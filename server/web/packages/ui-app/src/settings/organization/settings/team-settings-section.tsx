@@ -60,7 +60,7 @@ interface TeamSettingsSectionProps {
 
 /**
  * One organization Settings page (General, Policies, Project defaults,
- * Connectors, Integrations, Usage, AI gateway or Billing). Each is its own settings rail row, deep-linkable as `?tab=`, so
+ * Integrations, Usage, AI gateway or Billing). Each is its own settings rail row, deep-linkable as `?tab=`, so
  * an admin lands on a short themed page instead of scrolling past unrelated
  * sections to reach the one they came for.
  */
@@ -184,8 +184,6 @@ export function TeamSettingsSection({
             )}
           </>
         );
-      case 'connectors':
-        return <ConnectorsSection detail={detail} />;
       case 'project-defaults':
         return (
           <ProjectDefaultsSection
@@ -206,12 +204,18 @@ export function TeamSettingsSection({
         );
       case 'ai-gateway':
         return <OrganizationAiGatewaySection detail={detail} />;
+      // Connectors merged into Integrations (CAN-8437). The connectors'
+      // search opens the page, so they come first.
+      case 'connectors':
       case 'integrations':
         return (
-          <TeamGitHubConnectionSection
-            detail={detail}
-            onDetailChange={onDetailChange}
-          />
+          <>
+            <ConnectorsSection detail={detail} />
+            <TeamGitHubConnectionSection
+              detail={detail}
+              onDetailChange={onDetailChange}
+            />
+          </>
         );
     }
   };

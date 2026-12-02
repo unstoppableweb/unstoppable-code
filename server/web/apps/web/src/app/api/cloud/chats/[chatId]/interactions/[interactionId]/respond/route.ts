@@ -16,10 +16,7 @@ interface RouteContext {
 
 /**
  * Answers one question or tool approval the chat's agent waits on
- * (CAN-4162). Questions follow the send rule (the owner, a guest owner
- * included, or a `PROMPT` member); approvals need a signed-in owner or
- * `PROMPT` member, so the anonymous opt-in covers questions only. Anyone else
- * gets 404. The first answer wins: a later or repeated one gets 409
+ * (CAN-4162), for the owner or a `PROMPT` member. Anyone else gets 404. The first answer wins: a later or repeated one gets 409
  * `INTERACTION_ALREADY_RESOLVED`, and the tool never runs without an approval.
  */
 export const POST = cloudRoute(
@@ -33,10 +30,7 @@ export const POST = cloudRoute(
       await request.json().catch(() => null),
     );
     if (!answer.success) return jsonError(400, 'invalid answer');
-    const auth =
-      answer.data.kind === 'approval'
-        ? await getCurrentSessionUser(request)
-        : await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const access = await resolveCloudChatAccess(auth.user, chatId);
     if (!access?.actor.capabilities.includes('PROMPT')) {

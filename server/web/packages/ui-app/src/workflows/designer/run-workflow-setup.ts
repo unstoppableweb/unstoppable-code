@@ -57,7 +57,7 @@ export const RUN_WORKFLOW_REFUSALS = {
   notObject:
     'The inputs are a JSON object of text, numbers and true or false, like {"branch": "main"}.',
   expression:
-    'A value filled in when the step runs could break these inputs once it is. Set the whole input from an expression in More inputs instead.',
+    'An expression here could break these inputs when the step runs. Set the whole input from an expression in More inputs instead.',
 } as const;
 
 /**

@@ -17,6 +17,7 @@ import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-ma
 import { readAiGatewayPageData } from '@/lib/model-gateway/page-data';
 import { readModelProvidersPageData } from '@/lib/model-provider-keys/page-data';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
+import { canAccessAiGatewaySettings } from '@canopy/protocol/settings/organization-permissions';
 import { loggerFor } from '@/lib/logger';
 import { listOrganizationsForUser } from '@/lib/teams/team-service';
 import { loadSettingsNavModel } from '@/lib/settings-nav/load-settings-nav-model';
@@ -447,9 +448,19 @@ async function loadOrganizationSettingsPageData(
     );
   }
   const [team, aiGatewayEnabled] = await Promise.all([
-    reader.readTeam(false),
+    reader.readTeam(true),
     isAiGatewaySettingsEnabled(settingsFlagUser(reader.viewer)),
   ]);
+  // Personal's only Settings page is AI gateway.
+  if (
+    team.status === 'ok' &&
+    team.data.isPersonal === true &&
+    !canAccessAiGatewaySettings({
+      aiGatewayEnabled,
+      viewerRole: team.data.detail.viewerRole,
+    })
+  )
+    return SETTINGS_NOT_FOUND;
   const outcome = withKind('organization.settings', mapTeam(team));
   return outcome.status === 'ok'
     ? settingsReadOk({

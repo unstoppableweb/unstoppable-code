@@ -117,7 +117,7 @@ export function SidebarSelectionToolbar({
         className="w-full"
       >
         <div className="flex h-9 items-center gap-px px-1 pointer-coarse:h-11">
-          <span className="min-w-0 flex-1 truncate pl-1.5 text-xs tabular-nums fg-secondary">
+          <span className="min-w-0 flex-1 truncate-fade pl-1.5 text-xs tabular-nums fg-secondary">
             {visible ? count : lastCount} selected
           </span>
           {more.length > 0 && (

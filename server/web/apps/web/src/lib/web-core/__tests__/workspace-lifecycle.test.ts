@@ -176,9 +176,14 @@ describe('core.workspace.create owner and first project (CAN-6114)', () => {
           typed,
         ),
       );
+      // Under REST's code, so the page keeps the sentence (CAN-6924).
       expect(got).toMatchObject({
         ok: false,
-        error: { kind: 'not_found', message: 'Organization not found' },
+        error: {
+          kind: 'not_found',
+          message: 'Organization not found',
+          details: { cloudCode: 'organization_not_found' },
+        },
       });
       expect(deps.createCoworkWorkspace).not.toHaveBeenCalled();
       expect(deps.createRepositoryWorkspace).not.toHaveBeenCalled();
@@ -375,7 +380,14 @@ describe('core.worktree.create takes what the web REST create sends (CAN-6114)',
       const { deps, typed } = worktreeSetup();
       expect(
         await outcome(createWebCoreWorktree(SESSION, params, typed)),
-      ).toMatchObject({ ok: false, error: { kind: 'invalid_argument' } });
+      ).toMatchObject({
+        ok: false,
+        // REST answers it coded, so the page shows its copy (CAN-6924).
+        error: {
+          kind: 'invalid_argument',
+          details: { cloudCode: expect.stringMatching(/^cloud-worktree-/) },
+        },
+      });
       expect(deps.withIdempotency).not.toHaveBeenCalled();
       expect(deps.createWorktree).not.toHaveBeenCalled();
     }

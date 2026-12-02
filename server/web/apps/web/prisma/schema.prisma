@@ -553,6 +553,10 @@ model User {
   /// "Updates to things I've installed" emails. On by default, including the
   /// users that existed before the column (the migration default backfills).
   installUpdateEmailsEnabled    Boolean                        @default(true) @map("install_update_emails_enabled")
+  /// "Artifacts shared with me" emails, sent when someone shares an artifact
+  /// with a team or organization the user is in. On by default, including the
+  /// users that existed before the column (the migration default backfills).
+  artifactShareEmailsEnabled    Boolean                        @default(true) @map("artifact_share_emails_enabled")
   /// Account → Appearance → "Chat detail" (`detailed`, `recent` or
   /// `compact`, from `@canopy/protocol/chat-detail`). Null until the user
   /// chooses, which reads as the default level.
@@ -12897,6 +12901,9 @@ model SlackBotInstall {
   id                 Int       @id @default(autoincrement())
   teamId             String    @map("team_id") @db.VarChar(32)
   appId              String    @map("app_id") @db.VarChar(32)
+  /// The workspace's name, from `oauth.v2.access` at install or from
+  /// `auth.test` for an older install (CAN-8455); `null` until one reports it.
+  teamName           String?   @map("team_name") @db.VarChar(120)
   botUserId          String    @map("bot_user_id") @db.VarChar(32)
   // encryptSecret envelopes, AAD bound to purpose, team id, app id and kind.
   botTokenEnc        String?   @map("bot_token_enc") @db.Text

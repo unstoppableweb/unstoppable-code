@@ -16,6 +16,7 @@ import {
   CORE_APPROVAL_REQUEST_LIST_SCHEMA_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_SCHEMA_REVISION,
+  CORE_CHAT_CREATE_SCHEMA_REVISION,
   CORE_CHAT_FORK_SCHEMA_REVISION,
   CORE_CHAT_UPDATE_SCHEMA_REVISION,
   CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION,
@@ -65,7 +66,11 @@ import {
   type SecretSubmitOutcome,
 } from '@/lib/cloud-client/secret-submit-outcome';
 import { clientCloudErrorCode } from '@/lib/cloud-client/transport/send-error';
-import { CloudRequestError, ownKeyLimitOf } from './cloud-request-error';
+import {
+  CloudRequestError,
+  GENERIC_FAILURE_MESSAGE,
+  ownKeyLimitOf,
+} from './cloud-request-error';
 import { noteProviderKeyRefusal } from '@/lib/cloud/provider-key-errors';
 import {
   CloudWorktreeActionError,
@@ -130,11 +135,15 @@ export function cloudRequestErrorFromWebCore(
       retryAfterSeconds,
       repository.retryable,
     );
+  // A refusal with no code the page reads shows REST's generic copy: the
+  // route's flat `{ error: string }` body has no envelope, so REST never shows
+  // its text (CAN-6924). Coded refusals keep their message.
+  const uncoded = code === null && typeof details?.cloudCode !== 'string';
   return new CloudRequestError(
     status,
     code,
     payload.details,
-    payload.message,
+    uncoded ? GENERIC_FAILURE_MESSAGE : payload.message,
     retryAfterSeconds,
     false,
     ownKeyLimitOf(details?.cloudCode, details?.resetsAt),
@@ -276,6 +285,111 @@ export async function savePluginSelectionsOverWebCore(
   return isRecord(result) && isRecord(result.capabilities)
     ? result.capabilities
     : null;
+}
+
+/** A create as `POST /cloud/workspaces/<id>/chats` takes it from the page. */
+export interface CloudChatCreateBody {
+  /** The chat's claim, kept across retries; absent mints one per attempt. */
+  readonly externalId?: string;
+  /** A repository row's CloudWorktree. */
+  readonly worktreeId?: string;
+  /** Set for a tab of that task. */
+  readonly taskChatExternalId?: string;
+  readonly sidebarItemGroupId?: string;
+  readonly modelDefinitionId?: string;
+  readonly modelSelectionMode?: 'AUTO';
+  /** null is the explicit default. */
+  readonly thinkingLevel?: string | null;
+  readonly fastMode?: boolean;
+  readonly pluginSelections?: unknown;
+}
+
+/**
+ * `POST /cloud/workspaces/<id>/chats`, answering its `chat` and `itemGroups`
+ * (CAN-6924): through `core.chat.create`'s revision 2 on an advertising
+ * connection, else the route. The route's codes ride the refusal, so
+ * provisioning, credits and model refusals read as they do on REST.
+ */
+export async function createChat(
+  connection: WebCoreConnection | null,
+  workspaceExternalId: string,
+  body: CloudChatCreateBody,
+  headers: Readonly<Record<string, string>>,
+): Promise<{ readonly chat: unknown; readonly itemGroups?: unknown }> {
+  const answer = (value: unknown) => ({
+    chat: isRecord(value) ? value.chat : undefined,
+    ...(isRecord(value) && value.itemGroups !== undefined
+      ? { itemGroups: value.itemGroups }
+      : {}),
+  });
+  const { pluginSelections } = body;
+  if (
+    connection === null ||
+    (connection.schemaRevision?.('core.chat.create') ?? 1) <
+      CORE_CHAT_CREATE_SCHEMA_REVISION
+  )
+    return answer(
+      (
+        await requestJson(
+          `/cloud/workspaces/${encodeURIComponent(workspaceExternalId)}/chats`,
+          {
+            method: 'POST',
+            headers: { ...JSON_HEADERS, ...headers },
+            body: JSON.stringify(body),
+          },
+        )
+      ).body,
+    );
+  // The tab id is the claim, so a fresh command key per retry is safe.
+  const tabId = body.externalId ?? crypto.randomUUID();
+  const commandId = crypto.randomUUID();
+  const modelConfig = {
+    ...(body.thinkingLevel === undefined
+      ? {}
+      : { thinkingLevel: body.thinkingLevel }),
+    ...(body.fastMode === undefined ? {} : { fastMode: body.fastMode }),
+  };
+  const result = await webCoreRequest(
+    connection,
+    'core.chat.create',
+    {
+      projectId: workspaceExternalId,
+      worktreeId: body.taskChatExternalId ?? tabId,
+      commandId,
+      _meta: { idempotencyKey: commandId },
+      revision: CORE_CHAT_CREATE_SCHEMA_REVISION,
+      action: {
+        type: 'chat.create_tab',
+        tabId,
+        ...(body.modelDefinitionId === undefined
+          ? {}
+          : { model: body.modelDefinitionId }),
+        ...(Object.keys(modelConfig).length === 0 ? {} : { modelConfig }),
+        ...(pluginSelections === undefined ? {} : { pluginSelections }),
+        ...(body.sidebarItemGroupId === undefined
+          ? {}
+          : { sidebarItemGroupId: body.sidebarItemGroupId }),
+        ...(body.modelSelectionMode === 'AUTO'
+          ? { modelSelectionMode: 'auto' }
+          : {}),
+        ...(body.worktreeId === undefined
+          ? {}
+          : { cloudWorktreeId: body.worktreeId }),
+      },
+    },
+    headers,
+  );
+  // Another chat holds the tab id: refused, as nothing was created.
+  if (isRecord(result) && result.outcome === 'conflict')
+    throw new CloudRequestError(
+      409,
+      null,
+      undefined,
+      typeof result.reason === 'string'
+        ? result.reason
+        : 'Another chat already uses this id.',
+    );
+  return answer(result);
 }
 
 const APPROVALS = CORE_APPROVAL_QUERY_DEFINITIONS['core.approval.request.list'];

@@ -396,6 +396,24 @@ export const CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE =
   'canopy_account_proxy_switch';
 
 /**
+ * One side of a voice mode turn (CAN-8468): what the person said, or the
+ * voice agent's spoken reply, which renderers show with a voice glyph. It
+ * rides a `system` message, so the chat's own agent never receives it and
+ * it never counts as the chat's last user or assistant message; a request
+ * the voice agent hands off reaches that agent as a normal user message.
+ */
+export interface VoiceTurnBlock {
+  type: 'voice_turn';
+  speaker: 'user' | 'agent';
+  text: string;
+  timestamp: number;
+  /** The voice mode session it belongs to. */
+  sessionId: string;
+  /** An agent turn that handed off: the handed-off message's id. */
+  handoffId?: string;
+}
+
+/**
  * A quiet line where the account proxy moved the chat to another account
  * (CAN-4021): the account that reached a limit or failed, and the account
  * that took over. Labels are often emails, so renderers block them from
@@ -615,6 +633,7 @@ export type PersistedChatBlock =
     }
   | { type: 'hook_info'; triggerName: string; timestamp: number }
   | { type: 'automation_info'; activityName?: string; timestamp: number }
+  | VoiceTurnBlock
   | CompactionInfoBlock
   | ClaudeTerminalSyncWarningBlock
   | AccountProxySwitchBlock
@@ -758,6 +777,12 @@ export interface PersistedChatMessage {
   blocks: PersistedChatBlock[];
   timestamp: number;
   userMessageSource?: PersistedUserMessageSource;
+  /**
+   * A remote sender's prompt whose provider handoff has not yet passed its
+   * pairing check (CAN-7877). Chat naming skips it, so a refused send's text
+   * never reaches the title model; the successful handoff clears it.
+   */
+  handoffPending?: true;
   autoResume?: AutoResumeMetadata;
   /**
    * Public sender attribution for a user message another agent sent: a Canopy
@@ -766,6 +791,12 @@ export interface PersistedChatMessage {
    * the transcript.
    */
   agentSent?: AgentSentInfo;
+  /**
+   * Host-only (CAN-8335): another computer's window or a hosted controller
+   * sent this input. Its turn, and a continuation of it, is refused this
+   * computer's host-only actions. Never projected to a controller.
+   */
+  remoteInput?: true;
   /**
    * Claude-only grouping link: the `tool_use` id of the parent agent call
    * whose output this message belongs to. Preserved for backward compatibility

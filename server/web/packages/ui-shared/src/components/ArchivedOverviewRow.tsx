@@ -1,5 +1,6 @@
 'use client';
 
+import { Tooltip } from '../primitives/Tooltip';
 import { ListRowFrame } from '../primitives/ListRow';
 import { archivedOverviewRowClassName } from '../primitives/control-button-shared';
 export { ARCHIVED_ROW_ACTIONS_RESERVE_WIDE } from '../primitives/control-button-shared';
@@ -118,19 +119,36 @@ export function OverviewListRow({
   const body = (
     <>
       {leading}
-      <span
-        className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs leading-snug fg-primary/75`}
-        title={titleTooltip ?? title}
+      <Tooltip
+        label={titleTooltip ?? title}
+        clamp
+        replayBlock
+        disabled={!(titleTooltip ?? title)}
+        className="min-w-0 max-w-full flex-1"
+        allowShrink
       >
-        {title}
-      </span>
+        <span
+          tabIndex={onOpen ? undefined : 0}
+          className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs leading-snug fg-primary/75`}
+        >
+          {title}
+        </span>
+      </Tooltip>
       {trailing}
-      <span
-        className="shrink-0 text-2xs tabular-nums fg-secondary"
-        title={dateTooltip}
+      <Tooltip
+        replayBlock
+        label={dateTooltip}
+        clamp={false}
+        disabled={!dateTooltip}
+        className="min-w-0 max-w-full"
       >
-        {date}
-      </span>
+        <span
+          tabIndex={onOpen ? undefined : 0}
+          className="shrink-0 text-2xs tabular-nums fg-secondary"
+        >
+          {date}
+        </span>
+      </Tooltip>
     </>
   );
   return (

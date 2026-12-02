@@ -18,7 +18,7 @@ interface RouteContext {
 export const GET = cloudRoute(
   'worktrees/[worktreeId]/subagent-roots',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { worktreeId } = await context.params;
     const result = await loadWorktreeSubagentRoots(auth.user.id, worktreeId);

@@ -23,6 +23,8 @@ export interface WorkspaceContextOrganizations {
    * desktop; its actions need a signed-in account.
    */
   switcherEnabled: boolean;
+  /** Organization digests are on: the switcher offers an organization's Digests. */
+  organizationDigestsEnabled?: boolean;
   loaded: boolean;
   organizations: readonly WorkspaceContextOrganization[];
   /**

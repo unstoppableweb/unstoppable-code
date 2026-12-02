@@ -46,6 +46,8 @@ export async function generateMetadata({
     description: profile.identity.bio ?? undefined,
     canonicalPath: PROFILE_PUBLIC_PATH(profile.identity.username),
     canonicalScope: 'app',
+    // The profile's stats card, from the sibling `opengraph-image.tsx`.
+    segmentImageFile: true,
   });
 }
 

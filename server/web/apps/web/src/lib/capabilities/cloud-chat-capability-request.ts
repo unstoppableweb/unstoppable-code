@@ -70,12 +70,7 @@ export async function resolveCapabilityProducerContext(
 ): Promise<CapabilityCallerContext | Response | null> {
   const brand = await requireBrandForRequest(request);
   if (brand instanceof Response) return brand;
-  // The one bridge caller that admits browser guests: `/api/cloud/capabilities/
-  // catalog` is on the cloud surface guests are scoped to, and it is the route
-  // that opts into `allowAnonymous` at the session gate too. `buildCapabilityCatalog`
-  // trims the catalog for them via `isGuestPrincipal`.
   const user = await getCanopyApiUserForWebSession(request, {
-    allowAnonymous: true,
     ...(sessionUser === undefined ? {} : { sessionUser }),
   });
   if (!user) return null;
@@ -100,7 +95,6 @@ export async function resolveOwnChatCapabilityProducerContext(
   if (catalogBrand === null)
     return resolveCapabilityProducerContext(request, sessionUser);
   const user = await getCanopyApiUserForWebSession(request, {
-    allowAnonymous: true,
     sessionUser,
   });
   return user ? { user, brandExternalId: catalogBrand } : null;

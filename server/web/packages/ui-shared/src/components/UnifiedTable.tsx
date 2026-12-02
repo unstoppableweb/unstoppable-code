@@ -830,7 +830,10 @@ export function UnifiedTable({
     [rows],
   );
   const columnCount = showLastUpdated ? COLUMN_COUNT : COLUMN_COUNT - 1;
-  const showMcpKind = availableKinds.has('mcp');
+  // While rows load, offer MCP server too: the Kind filter is as wide as its
+  // longest choice, so adding it on arrival would widen the filter.
+  const showMcpKind =
+    availableKinds.has('mcp') || (loading && rows.length === 0);
   const kindFilterOptions = useMemo(
     () => kindFilterOptionsFor(showCollectionKind, showMcpKind),
     [showCollectionKind, showMcpKind],

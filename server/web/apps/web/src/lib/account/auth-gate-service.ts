@@ -25,9 +25,9 @@ export interface CurrentAccountUser {
   /**
    * `true` for a browser guest minted through the Better Auth `anonymous`
    * plugin. Exposed on the principal (rather than re-read per call site) so
-   * every session gate can make the same decision: guests are scoped to the
-   * cloud chat surface and its personal credit balance read/stream, and rejected
-   * elsewhere — see the `allowAnonymous` option on `getCurrentSessionUser`.
+   * every session gate can make the same decision: guests are rejected unless
+   * a route opts in — see the `allowAnonymous` option on
+   * `getCurrentSessionUser`.
    */
   isAnonymous: boolean;
   inviteLimit: number;

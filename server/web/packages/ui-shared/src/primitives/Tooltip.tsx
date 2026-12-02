@@ -14,6 +14,7 @@ import {
   type JSX,
   type KeyboardEvent,
   type ReactNode,
+  type SyntheticEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { ABOVE_BROWSER_ATTRIBUTE } from '../lib/above-browser';
@@ -170,6 +171,10 @@ interface TooltipTargetProps {
 // `instanceof` check against this realm's would fail.
 function isDomNode(target: EventTarget): target is Node {
   return 'nodeType' in target && typeof target.nodeType === 'number';
+}
+
+function stopPropagation(event: SyntheticEvent): void {
+  event.stopPropagation();
 }
 
 function mergeDescribedBy(
@@ -658,6 +663,11 @@ export function Tooltip({
             onMouseLeave={interactive ? requestHide : undefined}
             onFocus={interactive ? handleFocus : undefined}
             onBlur={interactive ? handleBlur : undefined}
+            // React bubbles portal events up the component tree: a click or
+            // right-click on a pointer-interactive tip must not reach the
+            // row or button that hosts the trigger.
+            onClick={interactive ? stopPropagation : undefined}
+            onContextMenu={interactive ? stopPropagation : undefined}
             // With a shortcut the key cap sits in the corner: its top, bottom
             // and right insets are all the 4px vertical padding. A title and
             // description pair takes the roomier 10px by 6px inset.

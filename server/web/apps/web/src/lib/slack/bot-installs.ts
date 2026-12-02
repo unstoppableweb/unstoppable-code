@@ -9,8 +9,11 @@
 // pair under the store's per-install lock. The install has no user or
 // organization link (CAN-7606 owns linking). A reinstall replaces the tokens
 // and re-enables the row; a disable (`app_uninstalled`, `tokens_revoked`, a
-// rejected refresh token) clears them and keeps the row. Nothing here logs,
-// and no error message or return value carries a token.
+// rejected refresh token) clears them and keeps the row. The row also keeps
+// the workspace's name (CAN-8455), for the Slack settings card: the install
+// saves it, and the settings read fills it in once for an older install
+// (`fillSlackInstallTeamName`). Nothing here logs, and no error message or
+// return value carries a token.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -63,10 +66,14 @@ export interface LockedSlackBotInstall {
 /** Where installs are kept, as ciphertext; Postgres outside tests. */
 export interface SlackBotInstallStore {
   read(teamId: string, appId: string): Promise<SlackBotInstallRow | null>;
-  /** Creates the row, or replaces its tokens and re-enables it. */
+  /**
+   * Creates the row, or replaces its tokens and re-enables it. A `null`
+   * `teamName` keeps the stored name.
+   */
   upsert(record: {
     readonly teamId: string;
     readonly appId: string;
+    readonly teamName: string | null;
     readonly botUserId: string;
     readonly botTokenEnc: string;
     readonly refreshTokenEnc: string | null;
@@ -96,6 +103,8 @@ export interface SlackBotInstallStore {
 export interface SlackBotInstallInput {
   readonly teamId: string;
   readonly appId: string;
+  /** The workspace's name, cleaned; `null` when Slack sent none. */
+  readonly teamName: string | null;
   readonly botUserId: string;
   readonly botToken: string;
   /** Both set for a rotating token, both `null` for one that does not rotate. */
@@ -222,10 +231,27 @@ export async function saveSlackBotInstall(
   await store.upsert({
     teamId,
     appId,
+    teamName: install.teamName,
     botUserId,
     ...tokens,
     scopes: install.scopes,
     installedAt,
+  });
+}
+
+/**
+ * Saves the workspace's name on an install that has none yet. A name already
+ * saved (by the install or an earlier fill) is kept.
+ */
+export async function saveSlackInstallTeamNameIfMissing(
+  teamId: string,
+  appId: string,
+  teamName: string,
+): Promise<void> {
+  const { prisma } = await import('@/lib/prisma');
+  await prisma.slackBotInstall.updateMany({
+    where: { teamId, appId, teamName: null },
+    data: { teamName },
   });
 }
 
@@ -292,6 +318,8 @@ export const PRISMA_SLACK_BOT_INSTALL_STORE: SlackBotInstallStore = {
   },
   upsert: async (record) => {
     const { prisma } = await import('@/lib/prisma');
+    const teamName =
+      record.teamName === null ? {} : { teamName: record.teamName };
     const token = {
       botUserId: record.botUserId,
       botTokenEnc: record.botTokenEnc,
@@ -305,8 +333,13 @@ export const PRISMA_SLACK_BOT_INSTALL_STORE: SlackBotInstallStore = {
       where: {
         teamId_appId: { teamId: record.teamId, appId: record.appId },
       },
-      create: { teamId: record.teamId, appId: record.appId, ...token },
-      update: { ...token, disabledAt: null, disabledReason: null },
+      create: {
+        teamId: record.teamId,
+        appId: record.appId,
+        ...teamName,
+        ...token,
+      },
+      update: { ...teamName, ...token, disabledAt: null, disabledReason: null },
     });
   },
   disable: async (teamId, appId, reason, disabledAt) => {

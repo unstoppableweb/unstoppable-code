@@ -24,9 +24,8 @@ interface RouteContext {
  * (REG-2871 C2). Attachments are blob-backed, so unlike the sandbox file
  * routes there is no wake header and no spendability check here.
  *
- * Auth posture matches its POST/DELETE siblings: `cloudRoute` admits browser
- * guests (REG-2784), and this second resolution then default-denies them, so
- * the attachment family stays signed-in-only end to end.
+ * Auth posture matches its POST/DELETE siblings: signed-in only, as the
+ * whole `cloudRoute` family is.
  */
 export const GET = cloudRoute(
   'chats/[chatId]/attachments',

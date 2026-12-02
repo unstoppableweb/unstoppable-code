@@ -139,7 +139,9 @@ import {
 import { CLOUD_CHAT_CAPABILITIES } from '@/lib/canopy-client/cloud-capabilities';
 import { createWebReviewApprovalsClient } from '@/lib/canopy-client/web-review-approvals-client';
 import {
+  loadArtifactShareEmailPreference,
   loadInstallUpdateEmailPreference,
+  saveArtifactShareEmailPreference,
   saveInstallUpdateEmailPreference,
 } from '@/lib/canopy-client/account-notification-preferences';
 import type {
@@ -349,16 +351,17 @@ export interface CloudCanopyClientOptions {
   /**
    * Load paged protocol-v2 history through its turn-aware host projector.
    *
-   * Three-valued by design (REG-2981): a chunk loaded it, `undefined` means
-   * "this chat is protocol v1, use the legacy loader", and `null` means "this
-   * IS a v2 chat but its binding is unready or was replaced mid-load" — which
-   * must not fall through, because the legacy loader parses `before` as a
-   * number and a v2 cursor is opaque.
+   * A chunk loaded it. `'v1'` means a v1 chat, whose history isn't read on
+   * the web (CAN-6924). `undefined` means "no binding yet, protocol unknown":
+   * the REST history read, which serves v2 rows too. `null` means "this IS a
+   * v2 chat but its binding is unready or was replaced mid-load", which must
+   * not fall through (REG-2981): the REST read parses `before` as a number
+   * and a v2 cursor is opaque.
    */
   readonly loadConversationHistory?: (
     chatId: string,
     before: string | null,
-  ) => Promise<RemoteControlChatHistoryChunk | undefined | null>;
+  ) => Promise<RemoteControlChatHistoryChunk | 'v1' | undefined | null>;
   /**
    * Cloud shell state (see `buildCloudShellState`). Read on every access, never
    * captured: `use-cloud-workspaces` passes a live view so a chat patched into
@@ -1745,12 +1748,12 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         args.chatId,
         args.before,
       );
-      if (conversationHistory != null) return conversationHistory;
-      if (conversationHistory === null) {
-        // A v2 chat whose binding is unready or stale. Load nothing and keep
-        // the caller's cursor so the next attempt resumes from the same place;
-        // falling through would hydrate the v1 projection or throw on the
-        // opaque cursor.
+      if (conversationHistory === null || conversationHistory === 'v1') {
+        // `null`: a v2 chat whose binding is unready or stale. Load nothing
+        // and keep the caller's cursor so the next attempt resumes from the
+        // same place; falling through would throw on the opaque cursor.
+        // `'v1'`: a v1 chat reads no history on the web (CAN-6924), so no
+        // cursor either.
         const pending = this.targetFor(args.chatId);
         return {
           chatId: args.chatId,
@@ -1759,9 +1762,10 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
           worktreeLocalId: pending.worktreeLocalId,
           segment: 'historical',
           messages: [],
-          nextCursor: args.before,
+          nextCursor: conversationHistory === 'v1' ? null : args.before,
         };
       }
+      if (conversationHistory !== undefined) return conversationHistory;
       const loaded = args.before === null ? 50 : Number(args.before);
       if (!Number.isSafeInteger(loaded) || loaded < 0)
         throw new Error('Invalid history cursor');
@@ -2328,6 +2332,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     // Account-level, so it uses the session route rather than the cloud
     // workspace transport (CAN-2334).
     'account.installUpdateEmails.get': () => loadInstallUpdateEmailPreference(),
+    'account.artifactShareEmails.get': () => loadArtifactShareEmailPreference(),
   };
 
   private readonly commandHandlers: CommandHandlers = {
@@ -2858,6 +2863,8 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'turnFeedback.clear': reject('turnFeedback.clear'),
     'account.installUpdateEmails.set': (args) =>
       saveInstallUpdateEmailPreference({ enabled: args.enabled }),
+    'account.artifactShareEmails.set': (args) =>
+      saveArtifactShareEmailPreference({ enabled: args.enabled }),
   };
 
   private readonly subscribeHandlers: SubscribeHandlers = {

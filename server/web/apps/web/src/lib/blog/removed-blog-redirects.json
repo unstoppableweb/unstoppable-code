@@ -1,10 +1,5 @@
 [
   {
-    "source": "/blog/page/17",
-    "destination": "/blog",
-    "sheetRow": null
-  },
-  {
     "source": "/blog/categories/announcements/article/try-unstoppable-before-signing-up",
     "destination": "/support/accounts-and-billing/ai-credits-and-usage-limits",
     "sheetRow": null

@@ -1,3 +1,5 @@
+import { Tooltip } from '../primitives/Tooltip';
+
 import { useId, type JSX, type MouseEvent } from 'react';
 import { BellIcon, CheckIcon } from '../icons/AppIcons';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
@@ -214,29 +216,42 @@ export function SpaceNotificationMenuItems({
       data-testid={testIdFor?.('-notify')}
     >
       {spaceNotificationMenuChoices(state).map((row) => (
-        <MenuItem
+        <Tooltip
           key={row.key}
-          role="menuitemradio"
-          aria-checked={row.checked}
-          aria-busy={row.pending ? true : undefined}
-          disabled={row.disabled}
-          aria-describedby={`${descriptionIdPrefix}-${row.key}`}
-          touchTarget="coarse"
-          data-testid={testIdFor?.(`-${row.key}`)}
-          onClick={(event: MouseEvent<HTMLButtonElement>): void => {
-            event.stopPropagation();
-            if (row.selectable) onSelect(row.choice);
-          }}
+          label={row.description}
+          clamp={false}
+          replayBlock
+          disabled={!row.description}
+          className="w-full"
+          allowShrink
         >
-          <MenuItemIcon>
-            <SpaceNotificationMenuChoiceIndicator row={row} />
-          </MenuItemIcon>
-          {row.label}
-          {/* Read as the row's description; the row stays one line. */}
-          <span id={`${descriptionIdPrefix}-${row.key}`} hidden>
-            {row.description}
+          <span
+            className="w-full"
+            tabIndex={row.disabled && row.description ? 0 : undefined}
+          >
+            <MenuItem
+              role="menuitemradio"
+              aria-checked={row.checked}
+              aria-busy={row.pending ? true : undefined}
+              disabled={row.disabled}
+              aria-describedby={`${descriptionIdPrefix}-${row.key}`}
+              touchTarget="coarse"
+              data-testid={testIdFor?.(`-${row.key}`)}
+              onClick={(event: MouseEvent<HTMLButtonElement>): void => {
+                event.stopPropagation();
+                if (row.selectable) onSelect(row.choice);
+              }}
+            >
+              <MenuItemIcon>
+                <SpaceNotificationMenuChoiceIndicator row={row} />
+              </MenuItemIcon>
+              {row.label}
+              <span id={`${descriptionIdPrefix}-${row.key}`} hidden>
+                {row.description}
+              </span>
+            </MenuItem>
           </span>
-        </MenuItem>
+        </Tooltip>
       ))}
       {status && (
         <SpaceNotificationMenuStatusLine

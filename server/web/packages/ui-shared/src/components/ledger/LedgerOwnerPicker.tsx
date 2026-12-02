@@ -123,6 +123,8 @@ export function LedgerOwnerPicker({
     ) : (
       <Tooltip
         label={disabledReason}
+        clamp={false}
+        replayBlock
         allowShrink
         className={variant === 'field' ? 'w-full' : undefined}
       >

@@ -6,6 +6,7 @@ import {
   siteCanonicalUrl,
   type CanonicalScope,
 } from '@/lib/seo/site-origin';
+import { socialImageForBrand } from '@/lib/social-image';
 
 /** A share image that both OpenGraph and Twitter metadata accept. */
 export type ShareImage =
@@ -68,8 +69,17 @@ export interface BuildBrandMetadataOptions {
    * is emitted for LLM crawlers and parity with the corpus.
    */
   keywords?: readonly string[];
-  /** OpenGraph and Twitter preview images, as URLs or sized descriptors. */
+  /**
+   * OpenGraph and Twitter preview images, as URLs or sized descriptors.
+   * Defaults to the brand's root share card when omitted or empty.
+   */
   images?: readonly ShareImage[];
+  /**
+   * The route segment has its own `opengraph-image` file. Config images
+   * replace a file image, so none are emitted and Next.js uses the file for
+   * both `og:image` and `twitter:image`. Ignored when `images` is non-empty.
+   */
+  segmentImageFile?: boolean;
 }
 
 function withoutBrandTitleSuffixes(
@@ -123,8 +133,13 @@ export function buildAbsoluteBrandTitle(
  *
  * Emits brand-resolved OpenGraph + Twitter card metadata plus an absolute
  * `metadataBase` so links unfurl on Slack / iMessage / X / Discord / LinkedIn.
- * Callers pass `images`; the root layout and homepage pass the versioned root
- * share card from `socialImageForBrand`.
+ *
+ * Every result carries a share image. Next.js replaces a parent segment's
+ * `openGraph` and `twitter` objects instead of merging them, so a route that
+ * set its own titles without images used to drop the root card and unfurl as
+ * a large card with an empty image slot. Callers without a page-specific image
+ * get the versioned root card from `socialImageForBrand`; a segment with its
+ * own `opengraph-image` file passes `segmentImageFile` instead.
  */
 export function buildBrandMetadata({
   brand,
@@ -144,8 +159,15 @@ export function buildBrandMetadata({
   tags,
   keywords,
   images,
+  segmentImageFile = false,
 }: BuildBrandMetadataOptions): Metadata {
   const siteName = brand.web.title;
+  const shareImages =
+    images !== undefined && images.length > 0
+      ? [...images]
+      : segmentImageFile
+        ? undefined
+        : [socialImageForBrand(brand)];
   const resolvedDescription = description ?? brand.web.description;
   const composedTitle = title
     ? absoluteTitle
@@ -186,7 +208,7 @@ export function buildBrandMetadata({
             modifiedTime,
             authors,
             tags: tags === undefined ? undefined : [...tags],
-            ...(images?.length ? { images: [...images] } : {}),
+            ...(shareImages === undefined ? {} : { images: shareImages }),
           }
         : {
             type: 'website',
@@ -194,13 +216,13 @@ export function buildBrandMetadata({
             title: composedTitle,
             description: resolvedDescription,
             url: canonical ?? url ?? metadataBase,
-            ...(images?.length ? { images: [...images] } : {}),
+            ...(shareImages === undefined ? {} : { images: shareImages }),
           },
     twitter: {
       card: 'summary_large_image',
       title: composedTitle,
       description: resolvedDescription,
-      ...(images?.length ? { images: [...images] } : {}),
+      ...(shareImages === undefined ? {} : { images: shareImages }),
     },
     robots: {
       index,

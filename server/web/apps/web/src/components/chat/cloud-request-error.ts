@@ -72,7 +72,7 @@ export function ownKeyLimitOf(
  * error for diagnostics; the sentence a person reads never names a URL, an
  * HTTP status or an internal noun.
  */
-const GENERIC_FAILURE_MESSAGE = 'Something went wrong. Try again.';
+export const GENERIC_FAILURE_MESSAGE = 'Something went wrong. Try again.';
 
 // `readRetryAfterSeconds` moved to `@canopy/protocol/settings/cloud-retry-after`
 // so the shared GitHub repository client reads the header the same way.

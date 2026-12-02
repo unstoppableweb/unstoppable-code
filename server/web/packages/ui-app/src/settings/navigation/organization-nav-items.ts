@@ -1,7 +1,6 @@
 import {
   BarChart3,
   Boxes,
-  ConnectorsIcon,
   CreditCard,
   Database,
   FeedIcon,
@@ -17,6 +16,7 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { AI_CREDITS_LABEL } from '@canopy/ui-shared';
 import {
+  canonicalOrganizationSettingsSubtab,
   LAPSED_LIVE_TABS,
   organizationSettingsNavTabForRoute,
   type OrganizationSettingsNavTab,
@@ -171,16 +171,10 @@ export const ORGANIZATION_SETTINGS_SUBTAB_ITEMS: readonly OrganizationSettingsSu
       icon: SkillIcon,
     },
     {
-      key: 'connectors',
-      label: 'Connectors',
-      description: 'Tools the organization holds and shares with its projects.',
-      icon: ConnectorsIcon,
-    },
-    {
       key: 'integrations',
       label: 'Integrations',
       description:
-        'Accounts the organization connects for everyone, such as GitHub.',
+        'Accounts and tools the organization connects and shares with its projects.',
       icon: PluginsIcon,
     },
     {
@@ -206,12 +200,13 @@ export const ORGANIZATION_SETTINGS_SUBTAB_ITEMS: readonly OrganizationSettingsSu
     },
   ];
 
-/** The item for a Settings page. */
+/** The item for a Settings page; Connectors names Integrations, its home. */
 export function organizationSettingsSubtabItem(
   key: OrganizationSettingsSubtab,
 ): OrganizationSettingsSubtabItem {
+  const page = canonicalOrganizationSettingsSubtab(key);
   const item = ORGANIZATION_SETTINGS_SUBTAB_ITEMS.find(
-    (candidate) => candidate.key === key,
+    (candidate) => candidate.key === page,
   );
   if (!item) throw new Error(`Unknown organization settings page: ${key}`);
   return item;
@@ -223,18 +218,22 @@ export function organizationSettingsSubtabHref(
   key: OrganizationSettingsSubtab,
 ): string {
   const base = `/organization/${orgId}/settings`;
-  return key === 'general' ? base : `${base}?tab=${key}`;
+  const page = canonicalOrganizationSettingsSubtab(key);
+  return page === 'general' ? base : `${base}?tab=${page}`;
 }
 
 /**
  * The Settings page a request shows: the requested one when the viewer gets
  * it, otherwise the first one they get. A stale or hidden `?tab=` falls back
- * rather than 404ing. `null` when the viewer gets none.
+ * rather than 404ing, and `?tab=connectors` opens Integrations. `null` when
+ * the viewer gets none.
  */
 export function resolveOrganizationSettingsSubtab(
   requested: OrganizationSettingsSubtab | null,
   visible: readonly OrganizationSettingsSubtab[],
 ): OrganizationSettingsSubtab | null {
-  if (requested !== null && visible.includes(requested)) return requested;
+  const page =
+    requested === null ? null : canonicalOrganizationSettingsSubtab(requested);
+  if (page !== null && visible.includes(page)) return page;
   return visible[0] ?? null;
 }

@@ -1,3 +1,4 @@
+import { Tooltip } from '../../primitives/Tooltip';
 import { CodeBlock } from '../../primitives/CodeBlock';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import {
@@ -321,18 +322,30 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
         onExpandedChange={onExpandedChange}
         headerStatus={
           nested ? (
-            <span
-              data-testid="delegated-agent-lineage"
-              // The parent's description is conversation content.
-              className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate fg-secondary`}
-              title={
+            <Tooltip
+              label={
                 snapshot.parentDelegationId
                   ? `Parent: ${snapshot.parentDescription ?? snapshot.parentDelegationId}`
                   : 'Parent: This chat'
               }
+              clamp
+              replayBlock
+              disabled={
+                !(snapshot.parentDelegationId
+                  ? `Parent: ${snapshot.parentDescription ?? snapshot.parentDelegationId}`
+                  : 'Parent: This chat')
+              }
+              className="min-w-0 max-w-full"
+              allowShrink
             >
-              {`Depth ${snapshot.depth ?? 1} · Parent: ${snapshot.parentDescription ?? snapshot.parentDelegationId ?? 'This chat'}`}
-            </span>
+              <span
+                data-testid="delegated-agent-lineage"
+                // The parent's description is conversation content.
+                className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate fg-secondary`}
+              >
+                {`Depth ${snapshot.depth ?? 1} · Parent: ${snapshot.parentDescription ?? snapshot.parentDelegationId ?? 'This chat'}`}
+              </span>
+            </Tooltip>
           ) : undefined
         }
         headerTrailing={

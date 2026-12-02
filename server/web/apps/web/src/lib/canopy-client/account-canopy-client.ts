@@ -17,7 +17,9 @@ import type {
 import { TOP_UP_ERROR } from '@canopy/app-state/billing';
 import { backendApiUrl } from '@/lib/backend-api/base';
 import {
+  loadArtifactShareEmailPreference,
   loadInstallUpdateEmailPreference,
+  saveArtifactShareEmailPreference,
   saveInstallUpdateEmailPreference,
 } from '@/lib/canopy-client/account-notification-preferences';
 import { safeFetch } from '@/lib/remote-control/safe-fetch';
@@ -208,6 +210,8 @@ class AccountCanopyClient implements CanopyClient {
       ),
     'account.installUpdateEmails.get': () =>
       loadInstallUpdateEmailPreference(this.fetchImpl),
+    'account.artifactShareEmails.get': () =>
+      loadArtifactShareEmailPreference(this.fetchImpl),
   };
 
   private readonly commandHandlers: AccountCommandHandlers = {
@@ -221,6 +225,11 @@ class AccountCanopyClient implements CanopyClient {
       ),
     'account.installUpdateEmails.set': (args) =>
       saveInstallUpdateEmailPreference(
+        { enabled: args.enabled },
+        this.fetchImpl,
+      ),
+    'account.artifactShareEmails.set': (args) =>
+      saveArtifactShareEmailPreference(
         { enabled: args.enabled },
         this.fetchImpl,
       ),

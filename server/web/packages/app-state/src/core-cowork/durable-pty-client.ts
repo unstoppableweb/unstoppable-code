@@ -13,9 +13,10 @@
 // goes through `worker.terminal.write`, one call at a time, and is never
 // resent (write is idempotency `none`).
 //
-// The web core offers these operations only to users with the
-// `canopy-cloud-durable-terminals` flag on; `/chat` evaluates it on the
-// server, and the runtime constructs this client only when it is on.
+// `/chat` constructs this client only for a signed-in user whose web core
+// connection is on with the realtime push stream (the
+// `canopy-cloud-durable-terminals` flag that also gated it is retired,
+// CAN-6924).
 // ---------------------------------------------------------------------------
 
 import {

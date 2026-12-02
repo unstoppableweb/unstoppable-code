@@ -17,9 +17,6 @@
  * - the status region: {@link WorktreeTopBarProps.statusContent} (desktop:
  *   `PrStatusBar`) or, when absent, the built-in read-only branch/base summary
  *   plus the capability-gated native `Open ▾` (the portal path);
- * - {@link WorktreeTopBarProps.shareAction}: the one labeled Share for the
- *   focused file or browser tab (CAN-8222), first in the right cluster, so it
- *   sits between `Open in` and the pins and Launch; it sheds at 380px;
  * - the launch cluster: {@link WorktreeTopBarProps.launchControl} (desktop:
  *   `WorktreeLaunchButton`) or, when absent, the built-in Launch/Stop pair
  *   driven by the script props (the portal path);
@@ -73,7 +70,6 @@ import { useCapabilities } from '@canopy/app-state';
 import { isFeatureSurfaceAvailable } from '@canopy/app-core/gating';
 import type { ActivityPanelHostActions } from '../activity/ActivityPanel';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { HEADER_PRIORITY } from '../pull-requests/PullRequestActions';
 import {
   WorktreeTopBarPins,
   type WorktreeTopBarPinnedAction,
@@ -110,12 +106,6 @@ export interface WorktreeTopBarProps {
    * bar renders its built-in Launch/Stop pair from the script props below.
    */
   readonly launchControl?: ReactNode;
-  /**
-   * The top row's Share for the focused file or browser tab (CAN-8222),
-   * first in the right cluster. It may render nothing; the slot then takes
-   * no space and leaves no gap or no-drag patch.
-   */
-  readonly shareAction?: ReactNode;
   /** Trailing slot at the bar's right edge (desktop: `SaveLayoutDefaultControl`). */
   readonly trailingAccessory?: ReactNode;
   /**
@@ -194,7 +184,6 @@ export function WorktreeTopBar({
   statusContent,
   launchControl,
   trailingAccessory,
-  shareAction,
   pinnedActions,
   statusActions,
   primaryAction,
@@ -371,15 +360,6 @@ export function WorktreeTopBar({
         )}
       </div>
       <div className="electron-drag flex shrink-0 items-center gap-2 pr-2.25">
-        {shareAction != null && (
-          // Hidden while it holds no button, so an empty slot adds no gap.
-          <div
-            data-testid="worktree-top-share"
-            className={`electron-no-drag ${HEADER_PRIORITY.share} [&:not(:has(button))]:hidden`}
-          >
-            {shareAction}
-          </div>
-        )}
         <WorktreeTopBarPins pins={pins} />
         {launchControl ?? (
           <div className="flex items-center gap-1.5">

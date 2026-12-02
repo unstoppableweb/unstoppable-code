@@ -9,7 +9,11 @@ import {
 } from '../../lib/replay-privacy';
 import { TOOL_APPROVAL_WAITING_LABEL } from './tool-approval-wait';
 import { TURN_FILE_ROW_CLASS_NAME } from './turn-file-styles';
-import { ShareActionButton, type ShareActionState } from '../ShareActionButton';
+import {
+  InlineShareActionSpace,
+  ShareActionButton,
+  type ShareActionState,
+} from '../ShareActionButton';
 
 const filenameSegments = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
@@ -41,7 +45,9 @@ export interface TurnFileChipViewProps {
   /**
    * The file's Share button (CAN-8222): the state's glyph and `Share`, with
    * who can open its artifact in the tooltip (CAN-8230). Absent while
-   * unknown or where the host can't share files.
+   * unknown or where the host can't share files. Hosts give it only to a
+   * card that is about this one file, never to a row in a card with several
+   * files (CAN-8327).
    */
   readonly share?: {
     readonly state: ShareActionState;
@@ -50,6 +56,12 @@ export interface TurnFileChipViewProps {
     /** Opens the share panel, anchored to the Share button when given. */
     readonly onShare: (anchor: HTMLButtonElement | null) => void;
   };
+  /**
+   * The host can share this file but doesn't know its state yet: the Share
+   * button's space is kept empty, so the state arriving while the chat
+   * scrolls doesn't move the row (CAN-8327). `share` wins once given.
+   */
+  readonly shareReserved?: boolean;
   /** The chip's element, for a host that reads its state near the viewport. */
   readonly elementRef?: Ref<HTMLDivElement>;
 }
@@ -131,6 +143,7 @@ export const TurnFileChipView = memo(function TurnFileChipView({
   reveal,
   presentation = 'row',
   share,
+  shareReserved = false,
   elementRef,
 }: TurnFileChipViewProps): JSX.Element {
   const id = useId();
@@ -145,7 +158,8 @@ export const TurnFileChipView = memo(function TurnFileChipView({
   // A waiting chip is not working on anything yet, so it is never busy.
   const busy = !isWaiting && (opening || pending);
   const disabled = opening || pending;
-  const shareShown = share !== undefined && !pending && !hostStatus;
+  const shareSlotShown =
+    (share !== undefined || shareReserved) && !pending && !hostStatus;
   const revealShown = reveal !== undefined && !pending;
   const describedBy = [
     shownLocation ? locationId : undefined,
@@ -208,18 +222,22 @@ export const TurnFileChipView = memo(function TurnFileChipView({
       )}
       {/* The row's actions sit together at its end, above the open button,
           never inside it: each is its own tab stop and never opens the file. */}
-      {(shareShown || revealShown) && (
+      {(shareSlotShown || revealShown) && (
         <span className="relative z-10 ml-auto flex min-w-0 max-w-1/2 shrink-0 items-center gap-1">
-          {shareShown && (
+          {shareSlotShown && (
             <span className="flex min-w-0">
-              <ShareActionButton
-                placement="inline"
-                ariaLabel={share.ariaLabel}
-                shareState={share.state}
-                buttonRef={shareButtonRef}
-                dataTestId="turn-file-chip-share-state"
-                onClick={(): void => share.onShare(shareButtonRef.current)}
-              />
+              {share === undefined ? (
+                <InlineShareActionSpace dataTestId="turn-file-chip-share-space" />
+              ) : (
+                <ShareActionButton
+                  placement="inline"
+                  ariaLabel={share.ariaLabel}
+                  shareState={share.state}
+                  buttonRef={shareButtonRef}
+                  dataTestId="turn-file-chip-share-state"
+                  onClick={(): void => share.onShare(shareButtonRef.current)}
+                />
+              )}
             </span>
           )}
           {revealShown && (

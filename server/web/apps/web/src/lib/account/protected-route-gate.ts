@@ -9,7 +9,6 @@ import {
   CALLBACK_URL_PARAM,
   resolveActivatedPendingTarget,
 } from '@/lib/callback-url';
-import { parseChatRoutePathname } from '@/lib/chat-route';
 import { isSignedOutComposerEnabledForAnonymous } from '@/lib/feature-flags/signed-out-composer';
 import { isPublicMarketplacePath } from '@/lib/routes/public-routes';
 
@@ -64,15 +63,6 @@ function activatedPendingRedirectPath(currentPath: string | null): string {
  */
 function isChatPath(currentPath: string | null): boolean {
   return currentPath?.split('?')[0] === CHAT_PAGE;
-}
-
-/**
- * The surface a signed-in browser guest is scoped to: `/chat` and its own
- * chats' `/chat/<chatId>` URLs (REG-3030). The chat page, not this gate,
- * refuses a chat the guest does not own.
- */
-function isGuestChatSurface(currentPath: string | null): boolean {
-  return parseChatRoutePathname(currentPath) !== null;
 }
 
 /**
@@ -150,17 +140,13 @@ export async function gateProtectedRoute({
     redirect(protectedRouteLoginPath(currentPath));
   }
 
-  // A guest that wandered off the chat surface is sent to sign in rather than
-  // shown a surface whose APIs will all reject it (`allowAnonymous` defaults to
-  // false). `protectedRouteLoginPath` supplies a `callbackURL`, which is also
-  // what stops the proxy's "already signed in -> /" bounce from swallowing the
-  // redirect: that bounce is cookie-only and cannot tell a guest cookie from a
-  // real one.
-  if (
-    user.isAnonymous &&
-    !isGuestChatSurface(currentPath) &&
-    !isPublicMarketplace(currentPath)
-  ) {
+  // A guest is sent to sign in rather than shown a surface whose APIs all
+  // reject it: guests have no cloud surface either (CAN-6924), so /chat is no
+  // exception. Signing in merges the guest. `protectedRouteLoginPath` supplies
+  // a `callbackURL`, which is also what stops the proxy's "already signed in
+  // -> /" bounce from swallowing the redirect: that bounce is cookie-only and
+  // cannot tell a guest cookie from a real one.
+  if (user.isAnonymous && !isPublicMarketplace(currentPath)) {
     redirect(protectedRouteLoginPath(currentPath));
   }
 

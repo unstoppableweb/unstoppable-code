@@ -129,6 +129,8 @@ export interface ConversationQueueRoute {
     readonly binding: ConversationBinding;
     readonly turnId: string;
     readonly holdId: string;
+    /** Released as the page hides: the request must outlive the page. */
+    readonly keepalive?: boolean;
   }): Promise<void> | null;
 }
 
@@ -484,17 +486,13 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     }
   };
   /**
-   * Set while the page hides or the store tears down: holds then release
-   * with REST's keepalive request, which outlives the page.
+   * Set while the page hides: holds then release with a keepalive request,
+   * which outlives the page. A teardown's release is an ordinary one, which
+   * the web core connection's close lets land (CAN-6924).
    */
   private keepaliveRelease = false;
   private readonly releaseEditHolds = (): void => {
-    this.keepaliveRelease = true;
-    try {
-      for (const hold of this.editHolds) hold.dispose();
-    } finally {
-      this.keepaliveRelease = false;
-    }
+    for (const hold of this.editHolds) hold.dispose();
     this.editHolds.clear();
     if (this.editHoldListeners && typeof window !== 'undefined') {
       window.removeEventListener('focus', this.checkEditHolds);
@@ -1025,14 +1023,13 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       acquire: () => request({ operation: 'acquire', clientKey }),
       renew: (holdId) => request({ operation: 'renew', holdId }),
       release: (holdId) =>
-        (this.keepaliveRelease ||
-        this.revoked ||
-        this.options.isAccountAuthorized?.() === false
+        (this.revoked || this.options.isAccountAuthorized?.() === false
           ? null
           : this.options.queueRoute?.releaseHold({
               binding,
               turnId,
               holdId,
+              keepalive: this.keepaliveRelease,
             })) ??
         this.options.transport.releaseCapturedEditHold(
           binding,

@@ -71,7 +71,6 @@ export const GET = cloudRoute(
       // is refused, so the browser stops reconnecting (CAN-7895).
       const auth = await measureCloudLatency('auth', {}, () =>
         getCurrentSessionUser(request, {
-          allowAnonymous: true,
           disableCookieCache: true,
         }),
       );
@@ -91,7 +90,6 @@ export const GET = cloudRoute(
         access.actor.isOwner || access.actor.capabilities.includes('PROMPT');
       const sessionUser = async (): Promise<{ id: number } | null> => {
         const refreshed = await getCurrentSessionUser(request, {
-          allowAnonymous: true,
           disableCookieCache: true,
           // A recheck never extends the session (CAN-7895).
           disableRefresh: true,

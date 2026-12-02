@@ -193,7 +193,10 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       'active',
       'done',
     ],
-    notes: PROJECT_DISCOVERY_NOTES,
+    notes: [
+      ...PROJECT_DISCOVERY_NOTES,
+      'A row for a task a Bot created carries createdBy { kind: "bot", botId }, kept after the Bot stops monitoring it.',
+    ],
   },
   {
     type: 'projects.list_task_chats',
@@ -435,6 +438,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       'Always creates a new task and founding chat; taskCreated and chatCreated are true. Repeated calls are new creations, not retries.',
       'A code project gets a new worktree whose Git setup finishes in the background; the initial message waits for setup, so its receipt can be queued. branchName, baseBranch and baseTaskId apply only to code projects.',
       'After an error, discover any created task or chat before retrying: creation and initial-message acceptance are separate commits.',
+      "When a Bot creates the task, the task records that Bot and the receipt adds monitoring: started (the Bot gets the task's finished turns and its archive in its Primary chat, batched for up to a minute) or not_started with a message, such as the 100-monitor limit. The task is created either way.",
     ],
   },
   {

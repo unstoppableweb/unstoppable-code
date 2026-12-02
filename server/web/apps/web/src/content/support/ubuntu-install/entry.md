@@ -2,6 +2,7 @@
 title: 'Install and troubleshoot the app on Ubuntu'
 description: 'Verify and install Unstoppable Code on Ubuntu, trust its signing key, get updates through APT, and solve common installation problems.'
 date: 2026-11-05
+updated: 2026-11-25
 author: anna-nhan
 category: getting-started
 keywords:
@@ -300,6 +301,96 @@ the download page. The key's name is
 `Unstoppable Code Release Signing <release-signing@unstoppabledomains.com>`.
 If it does not match, stop and contact support. Installing the current `.deb`
 sets up the keyring for you; no manual key import is needed.
+
+## Install updates automatically (optional)
+
+Ubuntu installs its own security updates every day with unattended-upgrades.
+You can let it install Unstoppable Code updates on the same schedule. You need
+administrator access once, and stable version 1.19.0 or newer installed as a
+`.deb`, with the signed Unstoppable Code APT repository enabled.
+
+Automatic updates are on by default in Ubuntu Desktop. Check the settings:
+
+```sh
+sudo apt-config dump APT::Periodic::Enable APT::Periodic::Update-Package-Lists APT::Periodic::Unattended-Upgrade
+```
+
+The `Update-Package-Lists` and `Unattended-Upgrade` lines must end in `"1";`.
+If they don't, run `sudo dpkg-reconfigure -plow unattended-upgrades` and answer
+**Yes**. You can also turn on automatic security updates in Software & Updates.
+Then check the effective settings again:
+
+```sh
+sudo apt-config dump APT::Periodic::Enable APT::Periodic::Update-Package-Lists APT::Periodic::Unattended-Upgrade
+```
+
+If either interval still does not end in `"1";`, stop and contact your
+administrator before continuing.
+
+If an `Enable` line appears, it must end in `"1";` too. No `Enable` line means
+APT's daily update script is enabled by default. Check the timers and services:
+
+```sh
+sudo systemctl show -p Id -p LoadState -p ActiveState -p UnitFileState apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+```
+
+Both timers must show `LoadState=loaded`, `ActiveState=active` and
+`UnitFileState=enabled`. Both services must show `LoadState=loaded`, with
+neither `masked` nor `masked-runtime` for `UnitFileState`.
+If `Enable` is `"0";` or any of these checks fails, stop and contact your
+administrator before continuing.
+
+To turn on automatic app updates, run:
+
+```sh
+echo 'Unattended-Upgrade::Origins-Pattern:: "origin=Unstoppable,label=Unstoppable Code,codename=stable,site=releases.unstoppable.ai";' \
+  | sudo tee /etc/apt/apt.conf.d/52unstoppable-code-desktop-unattended-upgrades \
+  && sudo chmod 0644 /etc/apt/apt.conf.d/52unstoppable-code-desktop-unattended-upgrades
+```
+
+This adds the app's repository to the sources unattended-upgrades installs
+from. Ubuntu's own sources stay as they are. To check that the file is readable, run:
+
+```sh
+apt-config dump Unattended-Upgrade::Origins-Pattern
+```
+
+It shows the line you added. If it reports `Permission denied` for that file,
+run the enable command again to fix its permissions.
+
+Then check the effective setting:
+
+```sh
+sudo apt-config dump Unattended-Upgrade::Origins-Pattern
+```
+
+If the app's pattern is missing from this output, stop and contact your
+administrator before continuing.
+
+To see what the next daily run would install, without installing anything, run:
+
+```sh
+sudo apt-get update --error-on=any && sudo env LC_ALL=C LANGUAGE=C unattended-upgrades --dry-run --debug
+```
+
+If the refresh fails, fix the reported problem and run the command again.
+
+When an app update is available, `unstoppable-code-desktop` appears after
+`Packages that will be upgraded`.
+
+Updates then install once a day, without a password prompt. If the app is
+open while an update installs, quit and reopen it when your agents are idle.
+It then runs the new version. If the app is closed, it opens on the new
+version next time. Updates wait while the computer runs on battery or uses a
+metered connection.
+
+To turn automatic app updates off, delete the file:
+
+```sh
+sudo rm /etc/apt/apt.conf.d/52unstoppable-code-desktop-unattended-upgrades
+```
+
+Removing the app does not delete this file, so delete it yourself.
 
 ## Troubleshoot common problems
 

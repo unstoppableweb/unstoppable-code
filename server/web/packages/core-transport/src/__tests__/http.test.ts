@@ -101,6 +101,42 @@ describe('connectCanopyHttp', () => {
     });
   });
 
+  it('posts a keepalive message with keepalive, outside the connection signal, so a page leaving or a close does not cancel it (CAN-6924)', async () => {
+    const inits: { readonly id: unknown; readonly init?: RequestInit }[] = [];
+    const connection = await connectCanopyHttp({
+      endpoint: ENDPOINT,
+      fetch: (path, init) => {
+        if (path === ENDPOINT) return Promise.resolve(created());
+        if (path.endsWith('/events'))
+          return Promise.resolve(new Response(null, { status: 404 }));
+        const body: unknown =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        inits.push({
+          id:
+            typeof body === 'object' && body !== null
+              ? Reflect.get(body, 'id')
+              : undefined,
+          init,
+        });
+        return Promise.resolve(new Response(null, { status: 202 }));
+      },
+    });
+    const message = (id: number): CanopyJsonRpcMessage => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'core.chat.queue.entry.update',
+      params: {},
+    });
+    await connection.send(message(1), { keepalive: true });
+    await connection.send(message(2));
+    const [kept, plain] = inits;
+    expect(kept).toMatchObject({ id: 1, init: { keepalive: true } });
+    expect(kept?.init?.signal).toBeUndefined();
+    expect(plain?.init?.keepalive).toBeUndefined();
+    expect(plain?.init?.signal).toBe(connection.signal);
+    connection.close();
+  });
+
   it('refuses for good when the deployment serves no web core, and keeps another 5xx retryable (CAN-7958)', async () => {
     const refusal = (status: number): Promise<unknown> =>
       connectCanopyHttp({

@@ -1,6 +1,6 @@
 'use client';
 
-import { ChangedFileRowSurface } from '@canopy/ui-shared/components';
+import { ChangedFileRowSurface, Tooltip } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -256,18 +256,27 @@ function FileRow({
           : undefined
       }
     >
-      {/* The full path on the truncated text, not the row: a row's help is a
-          shared tooltip, a cut-off value keeps its native title. */}
-      <div
-        className="flex min-w-0 flex-1 items-baseline text-s"
-        data-testid={openDataTestId}
-        title={tooltip}
+      {/* Keep full paths readable on hover and keyboard focus. A selectable
+          row is already the tab stop, so the path adds no second one. */}
+      <Tooltip
+        replayBlock
+        label={tooltip}
+        clamp={false}
+        disabled={!tooltip}
+        className="min-w-0 max-w-full flex-1"
+        allowShrink
       >
-        <span className="min-w-0 shrink truncate fg-secondary">{dir}</span>
-        <span className="max-w-full shrink-0 truncate fg-primary/80">
-          {name}
+        <span
+          tabIndex={select ? undefined : 0}
+          className="flex min-w-0 flex-1 items-baseline text-s"
+          data-testid={openDataTestId}
+        >
+          <span className="min-w-0 shrink truncate fg-secondary">{dir}</span>
+          <span className="max-w-full shrink-0 truncate fg-primary/80">
+            {name}
+          </span>
         </span>
-      </div>
+      </Tooltip>
       {file.binary === true ? (
         <span
           className={`shrink-0 text-2xs fg-secondary ${

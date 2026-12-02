@@ -13,9 +13,7 @@ import { getCurrentSessionUser } from '@/lib/session-user';
 export async function respondCloudCuratedMcpServers(
   request: Request,
 ): Promise<Response> {
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   const brand = await requireBrandForRequest(request);
   if (brand instanceof Response) return brand;

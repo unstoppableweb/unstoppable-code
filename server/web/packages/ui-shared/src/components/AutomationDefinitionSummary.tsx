@@ -50,11 +50,22 @@ const TARGET_CONTEXT_LABELS: Record<TargetContext, string> = {
   app_advisor: ORCHESTRATOR_LABEL,
 };
 
-/** Shared "Runs in" wording for automation target contexts (CAN-3734). */
+/**
+ * Shared "Runs in" wording for automation target contexts (CAN-3734).
+ * `botName` names the Bot an Orchestrator-target action picked (CAN-8615,
+ * from `botTargetName`); without it that context reads as the Orchestrator.
+ */
 export function formatAutomationTargetContexts(
   contexts: readonly TargetContext[],
+  botName?: string,
 ): string {
-  return contexts.map((context) => TARGET_CONTEXT_LABELS[context]).join(' or ');
+  return contexts
+    .map((context) =>
+      context === 'app_advisor' && botName !== undefined
+        ? botName
+        : TARGET_CONTEXT_LABELS[context],
+    )
+    .join(' or ');
 }
 
 export const AUTOMATION_TARGET_UNVERIFIED_NOTE =
@@ -155,16 +166,19 @@ export function AutomationTargetRequirementLine({
 export function AutomationTargetContextsLine({
   contexts,
   verified,
+  botName,
 }: {
   contexts: readonly TargetContext[];
   verified: boolean;
+  /** The picked Bot's name for the Orchestrator context (CAN-8615). */
+  botName?: string;
 }): JSX.Element {
   return (
     <Stack gap="tight" data-testid="automation-summary-runs-in">
       <p className="text-xs fg-secondary">
         {contexts.length === 0
           ? AUTOMATION_TARGET_NONE_LABEL
-          : `Runs in ${formatAutomationTargetContexts(contexts)}`}
+          : `Runs in ${formatAutomationTargetContexts(contexts, botName)}`}
       </p>
       {!verified && (
         <p

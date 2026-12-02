@@ -1,11 +1,12 @@
 'use client';
 
 import { useMemo, useState, type FormEvent, type JSX } from 'react';
-import { Pencil, Trash2, Users } from '@canopy/ui-shared/icons/AppIcons';
+import { Pencil, Trash2 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   Button,
   ChoiceList,
   ChoiceField,
+  DetailMoreMenu,
   FormField,
   DialogModal,
   ErrorBanner,
@@ -17,7 +18,11 @@ import type {
   OrganizationSubTeam,
 } from '@canopy/protocol/settings';
 import { canManageSubTeams } from '@canopy/protocol/settings/organization-permissions';
-import { useSettingsClient, useSettingsPrivacy } from '../host';
+import {
+  SettingsConfirmDialog,
+  useSettingsClient,
+  useSettingsPrivacy,
+} from '../host';
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { joinClassNames } from './join-class-names';
 import {
@@ -71,6 +76,9 @@ export function TeamSubTeamsSection({
     useState<OrganizationSubTeam | null>(null);
   const [renaming, setRenaming] = useState<OrganizationSubTeam | null>(null);
   const [busyTeamId, setBusyTeamId] = useState<string | null>(null);
+  // Deleting a team cannot be undone, so the menu item asks first.
+  const [confirmingDelete, setConfirmingDelete] =
+    useState<OrganizationSubTeam | null>(null);
 
   const manage = canManageSubTeams(detail.viewerRole);
   const manageStructure = manage;
@@ -123,12 +131,14 @@ export function TeamSubTeamsSection({
       );
     } finally {
       setBusyTeamId(null);
+      // Closes on failure too, so the error shows on the page.
+      setConfirmingDelete(null);
     }
   };
 
   return (
-    // The panel is the list itself: the page header above carries the name,
-    // description, and New team.
+    // The panel is the list itself: the page header above carries the title
+    // and New team.
     <section
       className="flex flex-col gap-4"
       data-testid="team-subteams-section"
@@ -160,9 +170,12 @@ export function TeamSubTeamsSection({
             type="submit"
             variant="secondary"
             size="compact"
-            disabled={submitting || !newName.trim()}
+            disabled={!newName.trim()}
+            loading={submitting}
+            loadingLabel="Creating…"
+            loadingSpinnerOnly
           >
-            {submitting ? 'Creating…' : 'Create'}
+            Create
           </Button>
           <Button variant="secondary" size="compact" onClick={closeCreateForm}>
             Cancel
@@ -183,7 +196,7 @@ export function TeamSubTeamsSection({
                 data-testid="team-subteam-row"
                 className="flex flex-wrap items-center justify-between gap-3"
               >
-                <div className="min-w-0">
+                <div className="flex min-w-0 flex-col gap-0.5">
                   <p className="truncate text-s font-medium fg-primary">
                     {team.name}
                   </p>
@@ -194,41 +207,46 @@ export function TeamSubTeamsSection({
                 </div>
                 {manage && (
                   <div className="flex items-center gap-2">
+                    {/* Editing who is in the team is the row's main action,
+                        so it stays on the row; the rarer Rename and Delete
+                        sit behind ⋯. */}
                     <Button
-                      variant="secondary"
+                      variant="ghost"
                       size="compact"
                       onClick={() => setEditingMembership(team)}
                       data-testid="team-subteam-members"
                     >
-                      <Users size={13} />
-                      Members
+                      Edit members
                     </Button>
                     {/* Rename and delete are gated server-side; membership
                         editing above is not, because removal is a deliberate
                         wind-down exemption. */}
                     {manageStructure && (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="compact"
-                          iconOnly
-                          onClick={() => setRenaming(team)}
-                          aria-label={`Rename ${team.name}`}
-                        >
-                          <Pencil size={13} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="compact"
-                          iconOnly
-                          onClick={() => void handleDelete(team)}
-                          disabled={busyTeamId === team.id}
-                          aria-label={`Delete ${team.name}`}
-                          data-testid="team-subteam-delete"
-                        >
-                          <Trash2 size={13} />
-                        </Button>
-                      </>
+                      <DetailMoreMenu
+                        name={team.name}
+                        variant="ghost"
+                        placement="bottom-right"
+                        triggerTestId="team-subteam-more"
+                        menuTestId="team-subteam-more-menu"
+                        items={[
+                          {
+                            id: 'rename',
+                            label: 'Rename',
+                            icon: <Pencil size="sm" aria-hidden />,
+                            testId: 'team-subteam-rename',
+                            onSelect: () => setRenaming(team),
+                          },
+                          {
+                            id: 'delete',
+                            label: 'Delete',
+                            icon: <Trash2 size="sm" aria-hidden />,
+                            testId: 'team-subteam-delete',
+                            disabled: busyTeamId === team.id,
+                            destructive: true,
+                            onSelect: () => setConfirmingDelete(team),
+                          },
+                        ]}
+                      />
                     )}
                   </div>
                 )}
@@ -259,6 +277,19 @@ export function TeamSubTeamsSection({
             setEditingMembership(null);
             onDetailChange(updated);
           }}
+        />
+      )}
+      {confirmingDelete !== null && (
+        <SettingsConfirmDialog
+          title={`Delete ${confirmingDelete.name}?`}
+          message="Its members stay in the organization. This can't be undone."
+          confirmLabel="Delete team"
+          busyLabel="Deleting…"
+          busy={busyTeamId === confirmingDelete.id}
+          destructive
+          dataTestId="confirm-delete-subteam"
+          onConfirm={() => void handleDelete(confirmingDelete)}
+          onCancel={() => setConfirmingDelete(null)}
         />
       )}
     </section>
@@ -342,9 +373,12 @@ function RenameSubTeamDialog({
             type="submit"
             variant="primary"
             size="compact"
-            disabled={submitting || !name.trim()}
+            disabled={!name.trim()}
+            loading={submitting}
+            loadingLabel="Saving…"
+            loadingSpinnerOnly
           >
-            {submitting ? 'Saving…' : 'Save'}
+            Save
           </Button>
         </div>
       </form>
@@ -459,10 +493,12 @@ function SubTeamMembershipDialog({
             variant="primary"
             size="compact"
             onClick={() => void handleSave()}
-            disabled={submitting}
+            loading={submitting}
+            loadingLabel="Saving…"
+            loadingSpinnerOnly
             data-testid="subteam-membership-save"
           >
-            {submitting ? 'Saving…' : 'Save'}
+            Save
           </Button>
         </div>
       </div>

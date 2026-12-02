@@ -181,8 +181,14 @@ export function RemoteControlSharedResourceDetailPage({
         }
       : undefined,
   );
-  // Shared by you renders exactly these rows; when it lists the audiences,
-  // the header leaves out the audience and who-can-see note (CAN-5224).
+  const sharingInHeader = kind === 'pipeline';
+  const sharing = sharedByYou && (
+    <RemoteControlSharedByYou
+      resource={{ ...sharedByYou, origin }}
+      presentation={sharingInHeader ? 'dialog' : undefined}
+    />
+  );
+  // Shared by you owns the audience details when the viewer can see its row.
   const audienceListedBelow =
     sharedByYou !== undefined &&
     sharedByYouAudienceCount(sharedByYou.facts, personalOrganizationId) > 0;
@@ -228,19 +234,22 @@ export function RemoteControlSharedResourceDetailPage({
           }}
           headerActions={
             isMarketplaceShareLinkKind(kind) ? (
-              <RemoteControlSharedResourceMoreMenu
-                name={name}
-                unshare={unshare}
-                audienceFacts={sharedByYou?.facts}
-                origin={origin}
-                copy={sharedResourceCopyTarget({
-                  kind,
-                  origin,
-                  install,
-                  sharedByYou,
-                  personalOrganizationId,
-                })}
-              />
+              <>
+                <RemoteControlSharedResourceMoreMenu
+                  name={name}
+                  unshare={unshare}
+                  audienceFacts={sharedByYou?.facts}
+                  origin={origin}
+                  copy={sharedResourceCopyTarget({
+                    kind,
+                    origin,
+                    install,
+                    sharedByYou,
+                    personalOrganizationId,
+                  })}
+                />
+                {sharingInHeader && sharing}
+              </>
             ) : undefined
           }
         >
@@ -313,10 +322,8 @@ export function RemoteControlSharedResourceDetailPage({
           )}
 
           <div className="pt-8">{children}</div>
-          {sharedByYou && (
-            <div className="pt-8 empty:hidden">
-              <RemoteControlSharedByYou resource={{ ...sharedByYou, origin }} />
-            </div>
+          {!sharingInHeader && sharing && (
+            <div className="pt-8 empty:hidden">{sharing}</div>
           )}
           {/* Related last, after every other section. */}
           {related !== null && <div className="pt-8">{related}</div>}

@@ -25,7 +25,7 @@ export async function respondModelRoutingAvailability(
 export async function loadModelRoutingAvailability(
   request: Request,
 ): Promise<CloudModelRoutingAvailabilityState | Response> {
-  const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   if (!(await isModelRoutingEnabledForBrowserUser(auth.user))) return 'hidden';
   const [wallet, orgFunded] = await Promise.all([

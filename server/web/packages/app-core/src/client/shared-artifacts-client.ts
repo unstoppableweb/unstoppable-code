@@ -13,6 +13,7 @@ import type {
   SharedArtifactReportReason,
   SharedArtifactSiteRefusalReason,
   SharedArtifactSource,
+  SharedArtifactSourceLookup,
 } from '@canopy/protocol/shared-artifacts';
 
 /** A `core.sharedArtifact.*` error code, written in full. */
@@ -38,7 +39,7 @@ export interface SharedArtifactPosterImage {
 }
 
 /** The publish source locator (CAN-8018); defined with the protocol constants. */
-export type { SharedArtifactSource };
+export type { SharedArtifactSource, SharedArtifactSourceLookup };
 
 /** The takedown or restore an org manager or platform admin applies. */
 export type SharedArtifactTakedownAction =
@@ -146,10 +147,12 @@ export interface SharedArtifactsClient {
   /**
    * The source this host last published `artifactId` from, for the current
    * account (CAN-8227): the reverse of `findBySource`, so the Artifacts
-   * gallery's "Update from file or folder" can publish it again. Resolves
-   * `null` when this host has no entry naming the artifact.
+   * gallery's "Update from file or folder" can publish it again. With no
+   * usable entry it resolves `source: null` and a reason (CAN-8323):
+   * `chatVisual` when the artifact was only shared from chat visuals here,
+   * otherwise `notFound`.
    */
-  findSource?(artifactId: string): Promise<SharedArtifactSource | null>;
+  findSource?(artifactId: string): Promise<SharedArtifactSourceLookup>;
   /**
    * The `<title>` of the page `source` shares (CAN-8219): an HTML file, or
    * a site folder's `index.html`, trimmed with whitespace collapsed. Null

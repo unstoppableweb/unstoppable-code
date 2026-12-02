@@ -60,9 +60,7 @@ export async function respondCloudModels(request: Request): Promise<Response> {
 export async function loadCloudModels(
   request: Request,
 ): Promise<CloudModelCatalogResponse | Response> {
-  const auth = await getCurrentSessionUser(request, {
-    allowAnonymous: true,
-  });
+  const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   const searchParams = new URL(request.url).searchParams;
   const workspaceId = searchParams.get('workspaceId');
@@ -110,7 +108,7 @@ export async function loadCloudModels(
     ? await resolvePolicyOwner(auth.user, verifiedOwner)
     : undefined;
   const modelLibrary = await createModelLibraryAccessResolver(
-    { id: auth.user.id, isGuest: auth.user.isAnonymous },
+    { id: auth.user.id, isGuest: false },
     () => isModelLibraryRequiresPurchaseForBrowserUser(auth.user),
   )(verifiedOwner ?? { kind: 'personal' });
   return loadCloudModelCatalogForUser(auth.user.id, {
@@ -118,7 +116,7 @@ export async function loadCloudModels(
     // `byok/` row as an ordinary credits model. Desktop never asks.
     providerKeyModels:
       searchParams.get(CLOUD_MODELS_PROVIDER_KEY_PARAM) === '1',
-    // Any locked owner, guest or not, runs the allowlisted default when no
+    // Any locked owner runs the allowlisted default when no
     // model is named, so that is the default this listing displays. The
     // persona default would be a locked row the client then sends back.
     guestDisplayDefault: modelLibrary !== 'unlocked',

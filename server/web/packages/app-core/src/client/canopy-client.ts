@@ -35,6 +35,7 @@ import type { FeedbackReportClient } from '@canopy/protocol/feedback-report';
 import type { ProviderKeysClient } from './provider-keys-client';
 import type { SharedArtifactsClient } from './shared-artifacts-client';
 import type { HarnessSetupClient } from './harness-setup-client';
+import type { VoiceFeaturesClient } from './voice-features-client';
 import type { SharedMultiRepoClient } from './shared-multi-repo-client';
 import type {
   OnboardingTipsCommandMap,
@@ -149,7 +150,11 @@ import type {
   TurnFeedbackListResponse,
   TurnFeedbackRateRequest,
 } from '@canopy/protocol/turn-feedback';
-import type { InstallUpdateEmailPreference } from '@canopy/protocol/account-notifications';
+import type {
+  ArtifactShareEmailPreference,
+  ArtifactShareEmailPreferenceState,
+  InstallUpdateEmailPreference,
+} from '@canopy/protocol/account-notifications';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import type { StarSourceRepositoryResult } from '@canopy/protocol/onboarding';
 import type {
@@ -539,6 +544,18 @@ export interface QueryMap
   'account.installUpdateEmails.get': {
     args: Record<string, never>;
     result: InstallUpdateEmailPreference;
+  };
+  /**
+   * The account's "Artifacts shared with me" email preference (CAN-8390).
+   * Resolves `{ available: false }` when the setting does not exist for the
+   * account (shared artifacts off, signed out, guest, local-only build, or a
+   * server without the resource). Rejects on any other failure (offline,
+   * malformed response) so callers show a locked state and never persist a
+   * default. Gated by `CanopyCapabilities.artifactShareEmails`.
+   */
+  'account.artifactShareEmails.get': {
+    args: Record<string, never>;
+    result: ArtifactShareEmailPreferenceState;
   };
   /**
    * Organization projects (CAN-2944). The catalog for one workspace context
@@ -1186,6 +1203,16 @@ export interface CommandMap
     args: { readonly enabled: boolean };
     result: InstallUpdateEmailPreference;
   };
+  /**
+   * Save the "Artifacts shared with me" email preference (CAN-8390).
+   * Resolves with the value the server stored, which callers render instead
+   * of the requested value. Rejects on any failure, an unavailable setting
+   * included. Gated by `CanopyCapabilities.artifactShareEmails`.
+   */
+  'account.artifactShareEmails.set': {
+    args: { readonly enabled: boolean };
+    result: ArtifactShareEmailPreference;
+  };
   /** Per-user catalog preference for one project (CAN-2944). */
   'orgProjects.setPreference': {
     args: {
@@ -1328,6 +1355,11 @@ export interface CanopyClient {
    * `capabilities.harnessSetup`.
    */
   readonly harnessSetup?: HarnessSetupClient;
+  /**
+   * Desktop voice features: read aloud and its voices (CAN-8467). Present
+   * only when the host reports `capabilities.voiceFeatures`.
+   */
+  readonly voiceFeatures?: VoiceFeaturesClient;
   /**
    * The Bot registry for the shared Bots surfaces. Present only when the
    * host reports `capabilities.bots`.

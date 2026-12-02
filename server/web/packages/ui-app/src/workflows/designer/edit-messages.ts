@@ -118,13 +118,13 @@ export function workflowDesignerRefusalMessage(
     case 'reads-other-job':
       return `${CANT[action]}: this job doesn’t wait for “${refusal.jobId}”. Add it to the job’s dependencies first.`;
     case 'computed-read':
-      return `${CANT[action]}: it reads steps or jobs by a name worked out while it runs. Edit it in YAML instead.`;
+      return `${CANT[action]}: it finds steps or jobs by a name it builds while running. Edit it in YAML instead.`;
     case 'entry-off':
       return `${CANT[action]}: the workflow doesn’t start from ${ENTRY_NAMES[refusal.entry]}. Turn it on in the trigger first.`;
     case 'entry-data':
       return `${CANT[action]}: this step reads what ${ENTRY_NAMES[refusal.reads]} gives it, which ${ENTRY_NAMES[refusal.entry]} doesn’t.`;
     case 'entry-from-workflow':
-      return `${CANT[action]}: another workflow can start this one, and its runs look like that workflow’s, so steps can’t be limited by how it started. Edit it in YAML instead.`;
+      return `${CANT[action]}: another workflow can start this one, so a step can’t check how it started. Edit it in YAML instead.`;
     case 'reads-as-entries':
       return `${CANT[action]}: it reads as a choice of how the workflow starts. Use “Runs when started from” for that.`;
     case 'reads-differently':
@@ -227,7 +227,7 @@ export function workflowTriggerRefusalMessage(
     case 'no-entry':
       return 'Keep at least one way to start this workflow.';
     case 'scheduled':
-      return 'Schedules start this workflow as a run, so Run stays on while it has any.';
+      return 'This workflow has schedules, so Run stays on.';
     case 'hooked':
       return 'A worktree hook starts this workflow as a run, so Run stays on.';
     case 'starters-unknown':

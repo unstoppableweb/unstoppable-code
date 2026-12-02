@@ -1383,6 +1383,31 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   useAsSystemDefaultBrowser?: boolean;
   voiceDictationEnabled: boolean;
   /**
+   * The Kokoro voice read aloud speaks with, such as `af_heart` (CAN-8467).
+   * Absent, or a voice this version doesn't install, means the default.
+   */
+  voiceReadAloudVoice?: string;
+  /**
+   * How fast read aloud speaks, as a multiple of the voice's normal pace,
+   * from 0.75 to 2 (CAN-8467). Absent means 1.
+   */
+  voiceSpeakingSpeed?: number;
+  /**
+   * The model voice mode's voice agent replies with (CAN-8468). Absent
+   * means it follows the quick-tasks model (`summaryModel`).
+   */
+  voiceAgentModel?: ChatModel;
+  /**
+   * Whether the voice agent asks before handing work to the chat's agent
+   * (CAN-8468). Absent means it hands off directly and says so.
+   */
+  voiceHandoffAsksFirst?: boolean;
+  /**
+   * The microphone voice mode listens with, as the window's opaque device
+   * id (CAN-8468). Absent means the system default.
+   */
+  voiceMicrophoneDeviceId?: string;
+  /**
    * Windows-only: closing the last window hides to the tray instead of
    * quitting, so background work and scheduled notifications survive
    * (CAN-1967 phase 4). macOS already keeps the app alive on window close by

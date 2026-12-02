@@ -188,6 +188,19 @@ export function viewToRemoteControlChatMessage(
     ...(view.attachments !== undefined && view.attachments.length > 0
       ? { attachments: view.attachments }
       : {}),
+    // A custom Bot's silent reply and chip project, read from its history
+    // (CAN-8412); absent for every other chat.
+    ...(role === 'assistant' && view.silent === true
+      ? {
+          silent: true,
+          ...(view.silentInput === undefined
+            ? {}
+            : { silentInput: view.silentInput }),
+        }
+      : {}),
+    ...(role === 'user' && view.contextProjectId !== undefined
+      ? { contextProjectId: view.contextProjectId }
+      : {}),
     createdAtMs,
     updatedAtMs: createdAtMs,
   };

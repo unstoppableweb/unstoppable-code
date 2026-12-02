@@ -21,8 +21,11 @@ import {
   serializeSharedArtifactSiteBundle,
   sharedArtifactContentPath,
   sharedArtifactPosterPath,
+  sharedArtifactSharePath,
   sharedArtifactUploadPath,
 } from '@canopy/protocol/shared-artifacts';
+import type { EmailSendRequested } from '@canopy/email-events';
+import { createEmailRenderer } from '@canopy/email-templates';
 import type { WebCoreAuth, WebCoreSession } from '@/lib/web-core/connections';
 import { fakeStore, uuidFor } from './fake-store';
 import {
@@ -38,6 +41,9 @@ const mockFlagOff = new Set<number>();
 const mockAnonymousFlag = { on: true };
 const mockAfter: Promise<unknown>[] = [];
 const mockIdempotency = new Map<string, { digest: string; outcome: string }>();
+const mockEmails: EmailSendRequested[] = [];
+const mockRejectEmail = new Set<string>();
+const mockFailAfterRun = { on: false };
 
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/auth', () => ({}));
@@ -98,6 +104,16 @@ jest.mock('@/lib/feature-flags/shared-artifacts', () => ({
 jest.mock('@/lib/brand', () => ({
   ...jest.requireActual('@/lib/brand'),
   requireBrandForRequest: async () => ({ id: 'canopy' }),
+}));
+// The real sender and event builder run; only the transport is replaced.
+jest.mock('@/lib/email/email-transport-composition', () => ({
+  ...jest.requireActual('@/lib/email/email-transport-composition'),
+  submitEmailEvent: async (event: EmailSendRequested) => {
+    if (event.recipients.some((r) => mockRejectEmail.has(r.email)))
+      return { status: 'failed', reason: 'error' };
+    mockEmails.push(event);
+    return { status: 'accepted' };
+  },
 }));
 jest.mock('next/server', () => ({
   ...jest.requireActual('next/server'),
@@ -175,6 +191,8 @@ jest.mock('@/lib/web-core/idempotency', () => {
         return operation.result.parse(JSON.parse(stored.outcome));
       }
       const outcome = await fakePrisma.$transaction(run);
+      // A transaction that fails after its writes ran (and their hooks).
+      if (mockFailAfterRun.on) throw new Error('commit failed');
       mockIdempotency.set(id, { digest, outcome: JSON.stringify(outcome) });
       return outcome;
     },
@@ -184,6 +202,13 @@ jest.mock('@/lib/web-core/idempotency', () => {
 // Imported after the mocks.
 /* eslint-disable import/first */
 import { webCoreGrants } from '@/lib/web-core/manifest';
+import { GET as getChatVisualFrame } from '@/app/api/v1/chat-visual-frame/route';
+import { GET as getSharedArtifactFrame } from '@/app/api/v1/shared-artifact-frame/route';
+import {
+  CHAT_VISUAL_FRAME_PATH,
+  SHARED_ARTIFACT_FRAME_PATH,
+  isAllowedArtifactImage,
+} from '@/lib/canopy-client/chat-visual-links';
 import { callWebCoreOperation } from '@/lib/web-core/in-process';
 import { WebCoreError } from '@/lib/web-core/operations';
 import {
@@ -212,6 +237,13 @@ import {
   revokeSharedArtifactGrantsOnTeamDeparture,
 } from '@/lib/shared-artifacts/departure';
 import { runSharedArtifactGc } from '@/lib/shared-artifacts/gc';
+import {
+  deliverSharedArtifactShared,
+  type SharedArtifactShareNotice,
+} from '@/lib/shared-artifacts/share-notify-service';
+import { SHARED_ARTIFACT_SHARED_EMAIL_FIELDS } from '@/lib/shared-artifacts/share-email';
+import * as artifactShareEmailsSessionRoute from '@/app/api/account/notification-preferences/artifact-share-emails/route';
+import * as artifactShareEmailsV1Route from '@/app/api/v1/account/notification-preferences/artifact-share-emails/route';
 import {
   sharedArtifactBudgetShortfalls,
   sharedArtifactReadBudget,
@@ -260,6 +292,9 @@ function seed(): void {
   mockAnonymousFlag.on = true;
   mockIdempotency.clear();
   mockAfter.length = 0;
+  mockEmails.length = 0;
+  mockRejectEmail.clear();
+  mockFailAfterRun.on = false;
   // Every read cap is reset, so a case that fails or times out holding read
   // slots can't answer later cases 503.
   sharedArtifactContentReadPodLimiter.reset();
@@ -1793,6 +1828,108 @@ describeOnEveryBackend('upload route', () => {
       kind: 'failed_precondition',
       code: code('publicationDisabled'),
     });
+  });
+});
+
+describe('viewer frame shells (CAN-8411)', () => {
+  // The artifact viewer's frame loads its shell from SHARED_ARTIFACT_FRAME_PATH
+  // and inherits the shell's policy, so this header is what lets a published
+  // page reach https. The chat visual shell must keep its strict policy: CDN
+  // scripts, styles and fonts only, no images from the network and no fetch.
+  const FRAME_TAIL = "sandbox allow-scripts; frame-ancestors 'self'";
+  const CDN =
+    'https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com';
+  const shell = async (
+    get: (request: Request) => Promise<Response>,
+    path: string,
+  ) => get(new Request(`https://example.com${path}`));
+
+  it('serves the chat visual shell with the CDN-only policy', async () => {
+    const response = await shell(getChatVisualFrame, CHAT_VISUAL_FRAME_PATH);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-security-policy')).toBe(
+      [
+        "default-src 'none'",
+        `script-src 'unsafe-inline' 'unsafe-eval' ${CDN}`,
+        `style-src 'unsafe-inline' ${CDN}`,
+        `font-src data: ${CDN}`,
+        'img-src data: blob:',
+        'media-src data: blob:',
+        'worker-src blob:',
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "object-src 'none'",
+        "manifest-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        FRAME_TAIL,
+      ].join('; '),
+    );
+  });
+
+  it('serves the artifact shell with https loads, and nothing else widened', async () => {
+    expect(SHARED_ARTIFACT_FRAME_PATH).not.toBe(CHAT_VISUAL_FRAME_PATH);
+    const response = await shell(
+      getSharedArtifactFrame,
+      SHARED_ARTIFACT_FRAME_PATH,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-security-policy')).toBe(
+      [
+        "default-src 'none'",
+        "script-src 'unsafe-inline' 'unsafe-eval' https:",
+        "style-src 'unsafe-inline' https:",
+        'font-src data: https:',
+        'img-src data: blob: https:',
+        'media-src data: blob: https:',
+        'worker-src blob:',
+        'connect-src https:',
+        "frame-src 'none'",
+        "object-src 'none'",
+        "manifest-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        FRAME_TAIL,
+      ].join('; '),
+    );
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+});
+
+describe('markdown artifact images (CAN-8411)', () => {
+  // Markdown images load in the app page, so a request to any Canopy host
+  // would carry the viewer's cookies. Only https images off Canopy's sites
+  // (this page's, the API's, each brand's) load.
+  const PAGE = 'https://www.canopy.dev/share/artifacts/a';
+  const allowed = (url: string) => isAllowedArtifactImage(url, PAGE);
+
+  it('loads an https image from another site', () => {
+    expect(allowed('https://images.example.org/a.png')).toBe(true);
+    expect(allowed('https://notcanopy.dev/a.png')).toBe(true);
+  });
+
+  it('refuses every host on a Canopy site, however it is written', () => {
+    for (const url of [
+      'https://www.canopy.dev/invite/x/accept',
+      'https://api.canopy.dev/a.png',
+      'https://canopy.dev/a.png',
+      'https://CANOPY.DEV./a.png',
+      'https://cdn.unstoppable.ai/a.png',
+      'https://app.unstoppable.ai/a.png',
+    ])
+      expect(allowed(url)).toBe(false);
+  });
+
+  it('refuses http, credentials and anything that is not a URL', () => {
+    for (const url of [
+      'http://images.example.org/a.png',
+      'https://user:pass@images.example.org/a.png',
+      'data:image/png;base64,AAAA',
+      'images/a.png',
+    ])
+      expect(allowed(url)).toBe(false);
   });
 });
 
@@ -4225,5 +4362,427 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
         expect(all).not.toContain(row.posterEncryptedDataKey);
     }
     expect(all).not.toMatch(/"poster(ObjectKey|EncryptedDataKey|Hash)"/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Share emails: a create for, or a move to, a team or organization emails
+// the people who did not reach the previous owner. Nothing else does.
+// ---------------------------------------------------------------------------
+
+describeOnEveryBackend('share emails', () => {
+  const TEAM_B = 21;
+  const address = (id: number) => `user${id}@example.com`;
+
+  async function drain(): Promise<void> {
+    while (mockAfter.length > 0) await Promise.all(mockAfter.splice(0));
+  }
+
+  /** Every recipient emailed since the last call, sorted, then forgotten. */
+  async function emailed(): Promise<string[]> {
+    await drain();
+    for (const event of mockEmails) expect(event.recipients).toHaveLength(1);
+    const recipients = mockEmails
+      .flatMap((event) => event.recipients.map((r) => r.email))
+      .sort();
+    mockEmails.length = 0;
+    return recipients;
+  }
+
+  const to = (...ids: number[]) => ids.map(address).sort();
+
+  function noticeFor(
+    artifactId: string,
+    previousOwner: SharedArtifactShareNotice['previousOwner'] = null,
+  ): SharedArtifactShareNotice {
+    const row = artifactRow(artifactId);
+    return {
+      artifactId,
+      actorUserId: ALICE,
+      newOwner: {
+        ownerType: row.ownerType,
+        ownerUserId: row.ownerUserId,
+        ownerOrganizationTeamId: row.ownerOrganizationTeamId,
+        ownerOrganizationId: row.ownerOrganizationId,
+        governingOrganizationId: row.governingOrganizationId,
+      },
+      previousOwner,
+    };
+  }
+
+  const move = (
+    userId: number,
+    artifactId: string,
+    audience: Audience,
+    key?: string,
+  ) =>
+    call(
+      userId,
+      'core.sharedArtifact.updateAudience',
+      { artifactId, audience },
+      'desktop-key',
+      key,
+    );
+
+  it('emails the other members of a new team or organization artifact, one event each, and renders', async () => {
+    const teamArtifact = await publish(ALICE, TEAM_AUDIENCE);
+    await drain();
+    expect(mockEmails.map((e) => e.recipients[0]?.email)).toEqual(to(BOB));
+    const [event] = mockEmails;
+    if (event === undefined || event.payload.template !== 'generic-template')
+      throw new Error('expected a generic email');
+    expect(event.payload.templateKey).toBe('shared-artifact-shared');
+    const data = JSON.parse(event.payload.templateDataJson);
+    // Contract pin: exactly the worker's four fields, a path its schema takes.
+    expect(Object.keys(data)).toEqual([...SHARED_ARTIFACT_SHARED_EMAIL_FIELDS]);
+    expect(data).toEqual({
+      sharerName: `User ${ALICE}`,
+      artifactTitle: 'Report',
+      audienceName: `Team ${TEAM}`,
+      sharePath: sharedArtifactSharePath(teamArtifact.id),
+    });
+    expect(data.sharePath).toMatch(/^\/share\/artifacts\/[0-9a-f-]{36}$/);
+    expect(event.payload.businessKey).toBe(
+      `shared-artifact-shared:${teamArtifact.id}:team:${uuidFor('t', TEAM)}:${uuidFor('u', BOB)}`,
+    );
+    expect(event.payload.businessKey.length).toBeLessThan(200);
+    // The worker's own generic template resolver renders the payload.
+    const rendered = await createEmailRenderer({
+      brandDisplayName: 'Canopy',
+      publicBaseUrl: 'https://example.com',
+      subjectPrefix: null,
+    }).render(event);
+    expect(rendered.subject).toContain(`shared Report with Team ${TEAM}`);
+    expect(rendered.html).toContain(
+      `https://example.com${sharedArtifactSharePath(teamArtifact.id)}`,
+    );
+    expect(rendered.html).toContain(
+      'https://example.com/account/notifications',
+    );
+    expect(await emailed()).toEqual(to(BOB));
+
+    const orgArtifact = await publish(ALICE, ORG_AUDIENCE);
+    expect(await emailed()).toEqual(to(BOB, CAROL, DAVE));
+    expect(orgArtifact.shareScope).toBe('organization');
+  });
+
+  it('emails the organization for an org-owned public link (D14)', async () => {
+    setOrgPublic(true);
+    const staged = await upload(ALICE, HTML);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.commit', {
+        uploadId: staged.id,
+        mode: {
+          type: 'create',
+          title: 'Report',
+          audience: ORG_AUDIENCE,
+          public: true,
+        },
+      }),
+    );
+    expect(await emailed()).toEqual(to(BOB, CAROL, DAVE));
+  });
+
+  it('emails only the newly reached on every move, and nobody on a no-op', async () => {
+    const artifact = await publish(ALICE, PRIVATE);
+    expect(await emailed()).toEqual([]);
+    ok(await move(ALICE, artifact.id, TEAM_AUDIENCE));
+    expect(await emailed()).toEqual(to(BOB));
+    ok(await move(ALICE, artifact.id, TEAM_AUDIENCE));
+    expect(await emailed()).toEqual([]);
+    // Team → organization: outside the team, the org Admin included.
+    ok(await move(ALICE, artifact.id, ORG_AUDIENCE));
+    expect(await emailed()).toEqual(to(CAROL, DAVE));
+    // Organization → team: everyone in the team reached the organization.
+    ok(await move(ALICE, artifact.id, TEAM_AUDIENCE));
+    expect(await emailed()).toEqual([]);
+    // Team A → team B: members of B who were not in A.
+    fakeStore.addTeam({
+      id: TEAM_B,
+      organizationId: ORG,
+      members: [ALICE, CAROL],
+    });
+    ok(
+      await move(ALICE, artifact.id, {
+        scope: 'team',
+        teamId: uuidFor('t', TEAM_B),
+      }),
+    );
+    expect(await emailed()).toEqual(to(CAROL));
+  });
+
+  it('emails nobody on a replay or on a write that fails after its hook ran', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    await emailed();
+    ok(await move(ALICE, artifact.id, ORG_AUDIENCE, 'same-key'));
+    expect(await emailed()).toEqual(to(CAROL, DAVE));
+    ok(await move(ALICE, artifact.id, ORG_AUDIENCE, 'same-key'));
+    expect(await emailed()).toEqual([]);
+
+    const failing = await publish(ALICE, PRIVATE);
+    mockFailAfterRun.on = true;
+    await expect(move(ALICE, failing.id, ORG_AUDIENCE)).rejects.toThrow();
+    const staged = await upload(ALICE, HTML).catch(() => null);
+    expect(staged).toBeNull();
+    mockFailAfterRun.on = false;
+    expect(await emailed()).toEqual([]);
+  });
+
+  it('emails nobody on a revise, a republish, setPublic, a takedown or a restore', async () => {
+    setOrgPublic(true);
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    await emailed();
+    const revision = await upload(ALICE, HTML, {
+      type: 'revision',
+      artifactId: artifact.id,
+    });
+    ok(
+      await call(ALICE, 'core.sharedArtifact.commit', {
+        uploadId: revision.id,
+        mode: { type: 'revise', title: 'Renamed' },
+      }),
+    );
+    const grant = ok(
+      await call(ALICE, 'core.sharedArtifact.grant.create', {
+        artifactId: artifact.id,
+        automation: { id: 'a1', label: 'Nightly' },
+      }),
+    ).grant;
+    const bytes = Buffer.from('<p>auto</p>');
+    const staged = ok(
+      await stage(ALICE, bytes, {
+        type: 'revision',
+        artifactId: artifact.id,
+        grantId: grant.id,
+      }),
+    ).upload;
+    expect(
+      (
+        await handleSharedArtifactUpload(
+          uploadRequest(staged.uploadPath, bytes, `key-${ALICE}`),
+          staged.id,
+        )
+      ).status,
+    ).toBe(204);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.republish', {
+        artifactId: artifact.id,
+        grantId: grant.id,
+        uploadId: staged.id,
+        automationId: 'a1',
+      }),
+    );
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: artifact.id,
+        public: true,
+      }),
+    );
+    ok(
+      await call(
+        DAVE,
+        'core.sharedArtifact.takedown',
+        {
+          artifactId: artifact.id,
+          action: { type: 'take_down', reason: 'spam' },
+        },
+        'browser',
+      ),
+    );
+    ok(
+      await call(
+        DAVE,
+        'core.sharedArtifact.takedown',
+        { artifactId: artifact.id, action: { type: 'restore' } },
+        'browser',
+      ),
+    );
+    expect(await emailed()).toEqual([]);
+  });
+
+  it('opts out through either preference route, gated on the flag, and skips the opted out', async () => {
+    const v1 = (userId: number, method: 'GET' | 'PATCH', body?: string) =>
+      (method === 'GET'
+        ? artifactShareEmailsV1Route.GET
+        : artifactShareEmailsV1Route.PATCH)(
+        new Request('https://example.com/x', {
+          method,
+          headers: {
+            authorization: `Bearer key-${userId}`,
+            'content-type': 'application/json',
+          },
+          body,
+        }),
+      );
+    const web = (userId: number, method: 'GET' | 'PATCH', body?: string) =>
+      (method === 'GET'
+        ? artifactShareEmailsSessionRoute.GET
+        : artifactShareEmailsSessionRoute.PATCH)(
+        new Request('https://example.com/x', {
+          method,
+          headers: { 'x-test-session': String(userId) },
+          body,
+        }),
+      );
+
+    expect(await (await v1(BOB, 'GET')).json()).toEqual({ enabled: true });
+    const saved = await v1(BOB, 'PATCH', '{"enabled":false}');
+    expect(await saved.json()).toEqual({ enabled: false });
+    expect(await (await web(BOB, 'GET')).json()).toEqual({ enabled: false });
+    expect((await web(BOB, 'PATCH', '{"enabled":"no"}')).status).toBe(400);
+    expect((await v1(BOB, 'PATCH', '{nope')).status).toBe(400);
+    // Shared artifacts off for the caller reads as a missing route.
+    mockFlagOff.add(CAROL);
+    expect((await v1(CAROL, 'GET')).status).toBe(404);
+    expect((await web(CAROL, 'PATCH', '{"enabled":false}')).status).toBe(404);
+    mockFlagOff.delete(CAROL);
+
+    await publish(ALICE, ORG_AUDIENCE);
+    expect(await emailed()).toEqual(to(CAROL, DAVE));
+    expect(await (await web(BOB, 'PATCH', '{"enabled":true}')).json()).toEqual({
+      enabled: true,
+    });
+    await publish(ALICE, ORG_AUDIENCE);
+    expect(await emailed()).toEqual(to(BOB, CAROL, DAVE));
+  });
+
+  it('skips every excluded member and sends one email per person', async () => {
+    const INACTIVE = 41;
+    const SERVICE = 42;
+    const ANONYMOUS = 43;
+    const OPTED_OUT = 44;
+    const NO_EMAIL = 45;
+    const FLAG_OFF = 46;
+    const ORPHAN = 47;
+    fakeStore.addUser({ id: INACTIVE, status: 'INACTIVE' });
+    fakeStore.addUser({ id: SERVICE, isServiceAccount: true });
+    fakeStore.addUser({ id: ANONYMOUS, isAnonymous: true });
+    fakeStore.addUser({ id: OPTED_OUT, artifactShareEmailsEnabled: false });
+    fakeStore.addUser({ id: NO_EMAIL, email: '' });
+    fakeStore.addUser({ id: FLAG_OFF });
+    fakeStore.addUser({ id: ORPHAN });
+    mockFlagOff.add(FLAG_OFF);
+    for (const id of [
+      INACTIVE,
+      SERVICE,
+      ANONYMOUS,
+      OPTED_OUT,
+      NO_EMAIL,
+      FLAG_OFF,
+    ]) {
+      fakeStore.addMember(ORG, id);
+      fakeStore.t.organizationTeamUser.push({
+        organizationTeamId: TEAM,
+        userId: id,
+      });
+    }
+    // A refunded seat: still on the team, no longer in the organization.
+    fakeStore.t.organizationTeamUser.push({
+      organizationTeamId: TEAM,
+      userId: ORPHAN,
+    });
+    // A second membership row for the same person.
+    fakeStore.addMember(ORG, BOB);
+
+    await publish(ALICE, TEAM_AUDIENCE);
+    expect(await emailed()).toEqual(to(BOB));
+    await publish(ALICE, ORG_AUDIENCE);
+    expect(await emailed()).toEqual(to(BOB, CAROL, DAVE));
+  });
+
+  it('emails nobody in an organization that is no longer visible', async () => {
+    const artifact = await publish(ALICE, ORG_AUDIENCE);
+    await emailed();
+    const org = fakeStore.t.organization.find((o) => o.id === ORG);
+    if (!org) throw new Error('no org');
+    org.deletedAt = new Date();
+    const counts = await deliverSharedArtifactShared(noticeFor(artifact.id));
+    expect(counts.sent).toBe(0);
+    expect(await emailed()).toEqual([]);
+  });
+
+  it('pages recipients and keeps going past a failed send', async () => {
+    for (const id of [50, 51, 52, 53]) {
+      fakeStore.addUser({ id });
+      fakeStore.addMember(ORG, id);
+    }
+    const artifact = await publish(ALICE, ORG_AUDIENCE);
+    expect(await emailed()).toEqual(to(BOB, CAROL, DAVE, 50, 51, 52, 53));
+
+    mockRejectEmail.add(address(CAROL));
+    const counts = await deliverSharedArtifactShared(noticeFor(artifact.id), {
+      pageSize: 2,
+    });
+    expect(counts).toMatchObject({ sent: 6, failed: 1 });
+    expect(await emailed()).toEqual(to(BOB, DAVE, 50, 51, 52, 53));
+
+    // The commit still answers normally when a send fails.
+    expect((await publish(ALICE, ORG_AUDIENCE)).shareScope).toBe(
+      'organization',
+    );
+    expect(await emailed()).toEqual(to(BOB, DAVE, 50, 51, 52, 53));
+  });
+
+  it('sends nothing for a share that was taken down, unshared or moved again', async () => {
+    const takenDown = await publish(ALICE, ORG_AUDIENCE);
+    const unshared = await publish(ALICE, ORG_AUDIENCE);
+    const moved = await publish(ALICE, ORG_AUDIENCE);
+    await emailed();
+    ok(
+      await call(
+        DAVE,
+        'core.sharedArtifact.takedown',
+        {
+          artifactId: takenDown.id,
+          action: { type: 'take_down', reason: 'spam' },
+        },
+        'browser',
+      ),
+    );
+    ok(
+      await call(ALICE, 'core.sharedArtifact.unshare', {
+        artifactId: unshared.id,
+      }),
+    );
+    const movedNotice = noticeFor(moved.id);
+    ok(await move(ALICE, moved.id, TEAM_AUDIENCE));
+    await emailed();
+    for (const notice of [
+      noticeFor(takenDown.id),
+      { ...noticeFor(moved.id), artifactId: unshared.id },
+      movedNotice,
+    ])
+      expect((await deliverSharedArtifactShared(notice)).sent).toBe(0);
+    expect(await emailed()).toEqual([]);
+  });
+
+  it('falls back for a nameless sharer and an empty title, and caps a long title', async () => {
+    const artifact = await publish(ALICE, ORG_AUDIENCE);
+    await emailed();
+    const alice = fakeStore.t.user.find((u) => u.id === ALICE);
+    if (!alice) throw new Error('no alice');
+    alice.name = '   ';
+    artifactRow(artifact.id).title = '';
+    await deliverSharedArtifactShared(noticeFor(artifact.id));
+    await drain();
+    const fallback = mockEmails.map((e) =>
+      e.payload.template === 'generic-template'
+        ? JSON.parse(e.payload.templateDataJson)
+        : null,
+    );
+    expect(fallback[0]).toMatchObject({
+      sharerName: 'A teammate',
+      artifactTitle: 'Untitled',
+    });
+    mockEmails.length = 0;
+
+    artifactRow(artifact.id).title = `${'x'.repeat(300)}`;
+    await deliverSharedArtifactShared(noticeFor(artifact.id));
+    const [event] = mockEmails;
+    if (event === undefined || event.payload.template !== 'generic-template')
+      throw new Error('expected a generic email');
+    expect(
+      JSON.parse(event.payload.templateDataJson).artifactTitle,
+    ).toHaveLength(256);
   });
 });

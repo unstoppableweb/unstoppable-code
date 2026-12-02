@@ -131,6 +131,7 @@ import {
   setChatAutoModelOverWebCore,
   withdrawFirstMessageOverWebCore,
   savePluginSelectionsOverWebCore,
+  createChat,
   servesCloudModels,
   setChatModelOverWebCore,
   updateWorktreeOverWebCore,
@@ -1696,6 +1697,30 @@ function cloudAttachmentSourceSessionId(source: string): string | null {
 
 const CLOUD_FORK_FAILED_MESSAGE = "Couldn't fork this chat. Try again.";
 
+/**
+ * Whether a chat's last turn offers Fork: an owned chat the shell lists, and
+ * not an older-format (v1) one, which can't be forked (CAN-6924).
+ */
+export function offersCloudFork(
+  cloud: {
+    readonly sharedChatsById: Readonly<Record<string, unknown>>;
+    readonly v1ChatIds: readonly string[];
+    readonly shellState: {
+      readonly chatSummaries: readonly { readonly chatId: string }[];
+    } | null;
+  },
+  chatId: string,
+): boolean {
+  const external = cloudExternalIdOf(chatId);
+  return (
+    !cloud.sharedChatsById[chatId] &&
+    !cloud.v1ChatIds.some((id) => cloudExternalIdOf(id) === external) &&
+    cloud.shellState?.chatSummaries.some(
+      (summary) => cloudExternalIdOf(summary.chatId) === external,
+    ) === true
+  );
+}
+
 export function cloudForkFailureMessage(failure: unknown): string {
   return failure instanceof CloudRequestError &&
     failure.code === TERMINAL_CHAT_STATE_CHANGED_CODE
@@ -1994,7 +2019,7 @@ function modelCatalogDataFrom(
 }
 
 /** What the server asked for when it refused an explicit model selection. */
-export type CloudModelLibraryRecovery = 'sign_in' | 'add_credits';
+export type CloudModelLibraryRecovery = 'add_credits';
 
 export interface CloudModelLibraryRefusal {
   readonly recovery: CloudModelLibraryRecovery;
@@ -2007,18 +2032,15 @@ const MODEL_LOCKED_CODE = 'model_locked';
 
 /**
  * The recovery a refused model selection names, or `null` for any other
- * failure. A guest's refusal is the route's plain unauthorized answer, so it
- * is only read as one on a request that named a model.
+ * failure.
  */
 export function modelLibraryRecoveryOf(
   error: unknown,
-  isGuest: boolean,
 ): CloudModelLibraryRecovery | null {
   if (!(error instanceof CloudRequestError)) return null;
-  if (error.status === 403 && error.code === MODEL_LOCKED_CODE) {
-    return 'add_credits';
-  }
-  return isGuest && error.status === 401 ? 'sign_in' : null;
+  return error.status === 403 && error.code === MODEL_LOCKED_CODE
+    ? 'add_credits'
+    : null;
 }
 
 /**
@@ -2742,42 +2764,6 @@ async function fetchAllSharedContainerPages(
   return containers;
 }
 
-/** Retry transient read failures without retaining work after navigation. */
-async function fetchChatBootstrap(
-  chatExternalId: string,
-  signal: AbortSignal,
-  priority?: RequestPriority,
-): Promise<CloudChatBootstrap> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await fetchJson<CloudChatBootstrap>(
-        `/cloud/chats/${encodeURIComponent(chatExternalId)}/messages`,
-        { signal, ...(priority === undefined ? {} : { priority }) },
-      );
-    } catch (error) {
-      const retryable =
-        error instanceof CloudRequestError
-          ? [408, 500, 502, 503, 504].includes(error.status)
-          : error instanceof TypeError;
-      if (signal.aborted || !retryable || attempt >= 2) throw error;
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = (): void => {
-          clearTimeout(timer);
-          reject(error);
-        };
-        const timer = setTimeout(
-          () => {
-            signal.removeEventListener('abort', onAbort);
-            resolve();
-          },
-          500 * 2 ** attempt,
-        );
-        signal.addEventListener('abort', onAbort, { once: true });
-      });
-    }
-  }
-}
-
 /**
  * Whether the rail lists no cloud project (CAN-6093): only while the web core
  * is offline or reading the projects again before any listing was confirmed
@@ -2898,7 +2884,6 @@ export async function fetchBootstrapTranscripts(
       activate: (chatId: string, priority?: RequestPriority) => void,
     ) => void;
     lazy?: boolean;
-    discoverProtocol?: boolean;
     /**
      * Account scope (`conversationDiscoveryScope`) for sharing discovery
      * answers with the chats' conversation bindings. Omitted, every chat is
@@ -2943,13 +2928,6 @@ export async function fetchBootstrapTranscripts(
   const taskMessagesByChat: Record<string, readonly CoreMessage[]> = {};
   const taskErrorsByChat: Record<string, readonly CloudAgentTaskError[]> = {};
   const terminalSessionsByChat: Record<string, TerminalCloudChat> = {};
-  const workspaceExternalIdByChat = new Map(
-    workspaces.flatMap((workspace) =>
-      workspace.chats.map(
-        (chat) => [chat.externalId, workspace.externalId] as const,
-      ),
-    ),
-  );
   const activeStreamsByChat: Record<string, string | undefined> = {};
   const unknownStreamLivenessByChat: Record<string, true> = {};
   const degradedBootstrapByChat: Record<string, true> = {};
@@ -3011,69 +2989,21 @@ export async function fetchBootstrapTranscripts(
       delete unreadByChat[chat.externalId];
     };
     try {
-      const protocolVersion = options?.discoverProtocol
-        ? await discoverChatProtocol(
-            chat,
-            signal,
-            options.discoveryScope,
-            priority,
-            options.trustListedProtocol === true &&
-              options.refusedListedV2?.has(chat.externalId) !== true,
-          )
-        : 1;
-      // Only a discovered answer names the protocol: the undiscovered default
-      // must not mark a chat read-only as v1 (CAN-7747).
-      if (options?.discoverProtocol)
-        options.onProtocolDiscovered?.(chat.externalId, protocolVersion);
-      if (protocolVersion === 2) {
-        release();
-        v2ChatsByExternalId[chat.externalId] = true;
-        messagesByChat[chat.externalId] = [];
-        return;
-      }
-      const chatBootstrap = await fetchChatBootstrap(
-        chat.externalId,
+      const protocolVersion = await discoverChatProtocol(
+        chat,
         signal,
+        options?.discoveryScope,
         priority,
+        options?.trustListedProtocol === true &&
+          options.refusedListedV2?.has(chat.externalId) !== true,
       );
+      options?.onProtocolDiscovered?.(chat.externalId, protocolVersion);
       release();
-      if (chatBootstrap.activeTurnId)
-        activeTurnIdsByChat[chat.externalId] = chatBootstrap.activeTurnId;
-      messagesByChat[chat.externalId] = chatBootstrap.messages;
-      toolActivityByChat[chat.externalId] = chatBootstrap.toolActivity ?? [];
-      harnessWarningsByChat[chat.externalId] =
-        chatBootstrap.harnessWarnings ?? [];
-      compactionsByChat[chat.externalId] = chatBootstrap.compactions ?? [];
-      taskMessagesByChat[chat.externalId] = chatBootstrap.taskMessages ?? [];
-      taskErrorsByChat[chat.externalId] = chatBootstrap.taskErrors ?? [];
-      if (chatBootstrap.terminalSession !== undefined) {
-        terminalSessionsByChat[chat.externalId] = {
-          ...chatBootstrap.terminalSession,
-          workspaceExternalId:
-            workspaceExternalIdByChat.get(chat.externalId) ?? '',
-        };
-      }
-      const answeredModelDefinitionId = latestAnsweredModelDefinitionId(
-        chatBootstrap.messages,
-      );
-      if (
-        chatBootstrap.executionHarness !== undefined &&
-        answeredModelDefinitionId !== undefined
-      ) {
-        executionHarnessBindingsByChat[chat.externalId] = {
-          modelDefinitionId: answeredModelDefinitionId,
-          harness: chatBootstrap.executionHarness,
-        };
-      }
-      // A discovered v1 chat is read-only and its stream is never resumed
-      // (CAN-7747), so nothing would clear a live marker recorded here.
-      if (options?.discoverProtocol === true) {
-        // Read-only: no live-stream or unknown-liveness marker.
-      } else if (chatBootstrap.activeStream !== undefined) {
-        activeStreamsByChat[chat.externalId] = chatBootstrap.activeStream.after;
-      } else if (chatBootstrap.livenessUnknown === true) {
-        unknownStreamLivenessByChat[chat.externalId] = true;
-      }
+      // A v2 chat's transcript comes from its conversation binding. A v1 chat
+      // is read-only and its history isn't read on the web (CAN-7747,
+      // CAN-6924): the older-format notice shows over an empty transcript.
+      messagesByChat[chat.externalId] = [];
+      if (protocolVersion === 2) v2ChatsByExternalId[chat.externalId] = true;
     } catch {
       hold(chat);
     } finally {
@@ -3863,16 +3793,10 @@ function capabilitySelectionsKey(selections: Record<string, unknown>): string {
   ]);
 }
 
-/** Chat collection of one cloud workspace, addressed by its Core external id. */
-function chatsPathFor(workspaceExternalId: string): string {
-  return `/cloud/workspaces/${encodeURIComponent(workspaceExternalId)}/chats`;
-}
-
 export interface UseCloudWorkspacesInput {
   readonly trashEnabled?: boolean;
   /** Resolved `canopy-cloud-agents` flag. False keeps the hook fully inert. */
   readonly enabled: boolean;
-  readonly isGuest?: boolean;
   readonly accountKey?: string;
   readonly authGeneration?: string;
   readonly organizationIds?: readonly string[];
@@ -4051,7 +3975,6 @@ function whenBrowserIdle(work: () => void): () => void {
 
 export function useCloudWorkspaces({
   enabled,
-  isGuest = false,
   accountKey,
   authGeneration,
   trashEnabled = false,
@@ -4146,7 +4069,6 @@ export function useCloudWorkspaces({
   }, [onModelLibraryRefusal]);
   const organizationAccount = useWorkspaceContextOrganizations();
   const organizationOperationsEligible =
-    !isGuest &&
     accountKey !== undefined &&
     String(organizationAccount.accountId) === accountKey &&
     organizationAccount.personalOrganizationId !== null;
@@ -4649,9 +4571,9 @@ export function useCloudWorkspaces({
     [],
   );
   // Pull requests of repository worktrees (REG-3025): only with the caller's
-  // Cloud Git gate, never for a guest (the routes refuse guests anyway).
+  // Cloud Git gate.
   const pullRequests = useCloudPullRequests({
-    enabled: enabled && cloudGitEnabled && !isGuest,
+    enabled: enabled && cloudGitEnabled,
     scopeKey: `${accountKey ?? ''}:${String(authGeneration)}`,
     isMultiRepoWorktree,
     webCore: webCoreRef,
@@ -7514,8 +7436,6 @@ export function useCloudWorkspaces({
                     earlyActivationsRef.current = [];
                     setEarlyActivatedChatIds([]);
                   },
-                  discoverProtocol:
-                    accountKey !== undefined && authGeneration !== undefined,
                   trustListedProtocol: webCoreEnabledRef.current,
                   refusedListedV2: new Set(
                     [...refusedListedV2Ref.current].map(cloudExternalIdOf),
@@ -7913,7 +7833,7 @@ export function useCloudWorkspaces({
     return reloadRevisionRef.current;
   }, []);
   // A chat the listing named v2 is v1 after all (CAN-6744): stop treating it
-  // as v2 and read it again, discovering it, so its v1 transcript loads.
+  // as v2 and read it again, discovering it, so it is named v1.
   const recordRefusedListedV2 = useCallback(
     (chatId: string): void => {
       setRefusedListedV2((current) =>
@@ -8809,7 +8729,6 @@ export function useCloudWorkspaces({
               answeredHarness,
             ),
           );
-          if (isGuest) return;
           const connection = webCoreUnlessRefused(webCoreRef.current);
           const target = webCoreChatTarget(shellStateRef.current, chatId);
           // `chat.set_model` takes no null model: clearing stays on the PATCH.
@@ -8895,7 +8814,7 @@ export function useCloudWorkspaces({
         setSendError(CLOUD_MODEL_RECONCILE_FAILED);
       });
     },
-    [awaitRebuild, chainChatOperation, isGuest, patchShellState],
+    [awaitRebuild, chainChatOperation, patchShellState],
   );
 
   // Usage has no durable row to PATCH, so it patches the projection directly;
@@ -8995,16 +8914,21 @@ export function useCloudWorkspaces({
     [answerRecorder],
   );
 
-  // REG-2981. `undefined` authorizes the legacy v1 loader, so it is returned
-  // ONLY when this chat is definitively not v2. A v2-capable resource that is
-  // still discovering its binding, or was replaced mid-load, returns `null`
-  // instead: falling through would parse the opaque v2 cursor as a number
-  // (`Invalid history cursor`) or hydrate the timestamp-ordered v1 projection.
+  // REG-2981. `'v1'`: a chat bound or discovered as v1 reads no history on
+  // the web (CAN-6924). `undefined` sends a chat with no binding yet, whose
+  // protocol is unknown, to the REST history read, which serves v2 rows too:
+  // a v2 pane can ask before its binding registers. A bound v2 resource still
+  // discovering its binding, or replaced mid-load, returns `null`: falling
+  // through would parse the opaque v2 cursor as a number.
   const loadConversationHistory = useCallback(async (chatId: string) => {
     const bound = boundConversationsRef.current.get(chatId);
+    if (
+      bound?.view.binding?.protocolVersion === 1 ||
+      protocolVersionByChatRef.current[chatId] === 1
+    )
+      return 'v1' as const;
     if (bound === undefined) return undefined;
     if (bound.view.binding == null) return null;
-    if (bound.view.binding.protocolVersion !== 2) return undefined;
     await bound.resource.loadOlder();
     const current = boundConversationsRef.current.get(chatId);
     if (current?.resource !== bound.resource) {
@@ -9013,7 +8937,7 @@ export function useCloudWorkspaces({
     const view = current.resource.getSnapshot();
     const binding = view.binding;
     if (binding == null) return null;
-    if (binding.protocolVersion !== 2) return undefined;
+    if (binding.protocolVersion !== 2) return 'v1' as const;
     return {
       chatId,
       scope: 'worktree' as const,
@@ -9087,18 +9011,17 @@ export function useCloudWorkspaces({
           // long after this render committed.
 
           createCloudCanopyClient({
-            feedbackReportsSupported: !isGuest && accountKey !== undefined,
-            marketplaceSourcesSupported: !isGuest && accountKey !== undefined,
+            feedbackReportsSupported: accountKey !== undefined,
+            marketplaceSourcesSupported: accountKey !== undefined,
             marketplaceSourceAddContext: {
               isCurrent: () =>
                 sourceAddIdentityRef.current === modelLibraryIdentity,
               canCleanup: () =>
-                !isGuest &&
                 accountKey !== undefined &&
                 sourceAddIdentityRef.current === modelLibraryIdentity,
             },
             billingFeePercent,
-            ...(isGuest || accountKey === undefined
+            ...(accountKey === undefined
               ? {}
               : { reviewApprovalsUserId: accountKey }),
             providerApiKeysSupported: providerApiKeys,
@@ -9180,7 +9103,6 @@ export function useCloudWorkspaces({
       bootstrapReady,
       accountKey,
       modelLibraryIdentity,
-      isGuest,
       billingFeePercent,
       organizationOperationsEligible,
       terminalRuntime,
@@ -9955,8 +9877,8 @@ export function useCloudWorkspaces({
     for (const [chatId, cursor] of client.exportStreamCursors()) {
       previousStreams.set(chatId, cursor);
     }
-    // Only v1 bootstraps report live streams, and a v1 chat is read-only on
-    // the web (CAN-7747), so none is resumed from them. If liveness could not
+    // No bootstrap reports a live stream: a v1 chat is read-only on the web
+    // (CAN-7747) and its history isn't read (CAN-6924). If liveness could not
     // be read, preserve the previous attachment; only a definitive terminal
     // answer is authoritative enough to drop it.
     const resumeStreams = new Map<string, string | undefined>();
@@ -11167,7 +11089,7 @@ export function useCloudWorkspaces({
   // had every tab closed (D2): it is read (read-only) and followed only while
   // its create is pending; a settled one is left alone from then on.
   useEffect(() => {
-    if (!enabled || isGuest || accountBootstrapShell === null) return;
+    if (!enabled || accountBootstrapShell === null) return;
     const targets = new Map<
       string,
       { readonly workspaceId: string; readonly chatId?: string }
@@ -11273,7 +11195,7 @@ export function useCloudWorkspaces({
     return (): void => {
       controller.abort();
     };
-  }, [accountKey, accountBootstrapShell, enabled, isGuest]);
+  }, [accountKey, accountBootstrapShell, enabled]);
 
   // Follows belong to this page and account: a reload resumes them from
   // storage and the listing, never from a page that is gone.
@@ -11341,7 +11263,7 @@ export function useCloudWorkspaces({
 
   // Archive, recovery and setup of repository worktrees (REG-3022 C7).
   const worktreeLifecycleState = useCloudWorktreeLifecycle({
-    enabled: enabled && !isGuest,
+    enabled,
     accountKey,
     shellState,
     shellStateRef,
@@ -11748,14 +11670,9 @@ export function useCloudWorkspaces({
         });
       if (command === null) return refuse('cloud-repository-request-invalid');
       if (!command.ok) return refuse(command.code);
-      // The hook is inert while cloud is off, and guests never own one. The
-      // claim is the account's, so a create needs a signed-in account key.
-      if (
-        !enabled ||
-        isGuest ||
-        accountKey === undefined ||
-        accountKey.trim() === ''
-      ) {
+      // The hook is inert while cloud is off. The claim is the account's, so
+      // a create needs a signed-in account key.
+      if (!enabled || accountKey === undefined || accountKey.trim() === '') {
         return refuse('cloud-repository-disabled');
       }
       const userKey = accountKey;
@@ -11833,7 +11750,6 @@ export function useCloudWorkspaces({
     [
       accountKey,
       enabled,
-      isGuest,
       projectCreatedWorkspace,
       recordWorkspaceExecution,
       requestReload,
@@ -11908,7 +11824,6 @@ export function useCloudWorkspaces({
       const modelBody = (
         workspaceExternalId: string,
       ): { modelDefinitionId?: string } => {
-        if (isGuest) return {};
         // Same reasoning as the task create below: pin the model the composer
         // displayed, so a persona-default change on Core between catalog load
         // and send cannot move the new tab to a model nobody saw.
@@ -12258,12 +12173,11 @@ export function useCloudWorkspaces({
           // The policy fallback is LAST: a member's own pick and the New Task
           // payload or persisted chat model all outrank it, and it is
           // undefined unless the persona default is actually blocked.
-          const modelDefinitionId = isGuest
-            ? projectedModel
-            : (modelByChatRef.current.get(chatId) ??
-              payloadModel ??
-              projectedModel ??
-              policyFallbackModelRef.current);
+          const modelDefinitionId =
+            modelByChatRef.current.get(chatId) ??
+            payloadModel ??
+            projectedModel ??
+            policyFallbackModelRef.current;
           const payloadThinking = payloadThinkingUpdate(payload);
           const rememberedThinking = thinkingByChatRef.current.get(chatId);
           const selectedModel = projectedSummary?.availableModels?.find(
@@ -12336,9 +12250,7 @@ export function useCloudWorkspaces({
               isRecord(payload) && 'content' in payload
                 ? payload.content
                 : text,
-            ...(sharedRecipient ||
-            isGuest ||
-            requestedModelDefinitionId === undefined
+            ...(sharedRecipient || requestedModelDefinitionId === undefined
               ? {}
               : { modelDefinitionId: requestedModelDefinitionId }),
             ...(sharedRecipient || thinkingLevel === undefined
@@ -12734,7 +12646,7 @@ export function useCloudWorkspaces({
               ...(sidebarItemGroupId === undefined
                 ? {}
                 : { sidebarItemGroupId }),
-              ...(isGuest || autoSelected || modelDefinitionId === undefined
+              ...(autoSelected || modelDefinitionId === undefined
                 ? {}
                 : { modelDefinitionId }),
               ...(autoSelected ? { modelSelectionMode: 'AUTO' } : {}),
@@ -13041,51 +12953,46 @@ export function useCloudWorkspaces({
           // most often races a sandbox bind — the workspace POST that precedes it
           // returns 201 the moment the row exists, not the moment the sandbox is
           // ready.
-          let body: {
-            itemGroups?: unknown;
-            chat: {
-              externalId: string;
-              capabilitySelections?: RemoteControlChatTabPluginSelections;
-              capabilityBundles?: CloudChatSummary['capabilityBundles'];
-            };
-            warnings?: unknown;
-          };
+          let created: Awaited<ReturnType<typeof createChat>>;
+          const createModelId = autoSelected ? undefined : modelDefinitionId;
           try {
-            body = await fetchJsonWhileProvisioning<typeof body>(
-              chatsPathFor(workspaceExternalId),
+            const connection = webCoreUnlessRefused(webCoreRef.current);
+            created = await retryWhileProvisioning(
+              () =>
+                createChat(
+                  connection,
+                  workspaceExternalId,
+                  // No title: an untitled chat is what lets its first turn name it
+                  // (`nameChatFromPrompt`). The projection renders "New task" until
+                  // then, so the row is never blank.
+                  //
+                  // The policy fallback rides along for the same reason it rides the
+                  // send: this route refuses an absent override when the persona
+                  // default is org-blocked, so without it an enforcing org cannot
+                  // create a chat at all. `undefined` in every other case.
+                  {
+                    ...(claimedChatId === undefined
+                      ? {}
+                      : { externalId: claimedChatId }),
+                    ...(typeof payload.sidebarItemGroupId === 'string'
+                      ? { sidebarItemGroupId: payload.sidebarItemGroupId }
+                      : {}),
+                    ...(createModelId === undefined
+                      ? {}
+                      : { modelDefinitionId: createModelId }),
+                    ...(autoSelected
+                      ? { modelSelectionMode: 'AUTO' as const }
+                      : {}),
+                    ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+                    ...(payload.pluginSelections === undefined
+                      ? {}
+                      : { pluginSelections: payload.pluginSelections }),
+                    ...(fastMode === undefined ? {} : { fastMode }),
+                  },
+                  WEB_CLIENT_SURFACE_HEADERS,
+                ),
               'background-workspace-sandbox',
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...WEB_CLIENT_SURFACE_HEADERS,
-                },
-                // No title: an untitled chat is what lets its first turn name it
-                // (`nameChatFromPrompt`). The projection renders "New task" until
-                // then, so the row is never blank.
-                //
-                // The policy fallback rides along for the same reason it rides the
-                // send: this route refuses an absent override when the persona
-                // default is org-blocked, so without it an enforcing org cannot
-                // create a chat at all. `undefined` in every other case.
-                body: JSON.stringify({
-                  externalId: claimedChatId,
-                  ...(typeof payload.sidebarItemGroupId === 'string'
-                    ? { sidebarItemGroupId: payload.sidebarItemGroupId }
-                    : {}),
-                  // A guest sends only a model it picked itself: with none,
-                  // the server pins the guest default.
-                  modelDefinitionId: autoSelected
-                    ? undefined
-                    : isGuest
-                      ? selectedModel
-                      : modelDefinitionId,
-                  ...(autoSelected ? { modelSelectionMode: 'AUTO' } : {}),
-                  thinkingLevel,
-                  pluginSelections: payload.pluginSelections,
-                  ...(fastMode === undefined ? {} : { fastMode }),
-                }),
-              },
+              null,
             );
           } catch (error) {
             if (
@@ -13106,7 +13013,7 @@ export function useCloudWorkspaces({
             const recovery =
               selectedModel === undefined && !autoSelected
                 ? null
-                : modelLibraryRecoveryOf(error, isGuest);
+                : modelLibraryRecoveryOf(error);
             if (recovery !== null) {
               onModelLibraryRefusalRef.current?.({
                 recovery,
@@ -13117,44 +13024,46 @@ export function useCloudWorkspaces({
             }
             throw error;
           }
-          if (body.itemGroups !== undefined) {
+          const chat = created.chat;
+          const createdSummary = readChatSummary(chat);
+          // Unreadable: nothing more specific to say than a failed create.
+          if (!isRecord(chat) || createdSummary === null)
+            throw new Error(CLOUD_TASK_CREATE_FAILED_MESSAGE);
+          if (created.itemGroups !== undefined) {
             const workspaceLocalId = cloudWorkspaceLocalId(workspaceExternalId);
             applyCloudGroups(
               workspaceLocalId,
-              cloudItemGroupStateSchema.parse(body.itemGroups),
+              cloudItemGroupStateSchema.parse(created.itemGroups),
             );
             publishCloudItemGroupChange(workspaceLocalId);
           }
           if (creditRecoveryChatIdRef.current !== null) {
             dismissCreditRecovery();
           }
-          const createdSelections = isRecord(body.chat.capabilitySelections)
-            ? body.chat.capabilitySelections
+          const createdSelections = isRecord(chat.capabilitySelections)
+            ? chat.capabilitySelections
             : isRecord(payload.pluginSelections) &&
-                body.chat.capabilityBundles === undefined &&
+                chat.capabilityBundles === undefined &&
                 capabilitySelectionsKey(payload.pluginSelections) ===
                   capabilitySelectionsKey({})
               ? payload.pluginSelections
               : undefined;
           if (createdSelections !== undefined) {
             createdCapabilitySelectionsRef.current.set(
-              toCloudChatLocalId(body.chat.externalId),
+              toCloudChatLocalId(createdSummary.externalId),
               capabilitySelectionsKey(createdSelections),
             );
           }
           if (
-            (await settleCreatedChat(
-              workspaceExternalId,
-              body.chat,
-              create,
-            )) === 'archived'
+            (await settleCreatedChat(workspaceExternalId, chat, create)) ===
+            'archived'
           ) {
             return commandError(commandId, CLOUD_TASK_PROJECT_ARCHIVED);
           }
           // The shell opens this chat and then sends New Task's message to it;
           // the chat loads until that send has put the message on screen.
           if (payloadFirstMessageText(payload) !== null) {
-            const createdChatId = toCloudChatLocalId(body.chat.externalId);
+            const createdChatId = toCloudChatLocalId(createdSummary.externalId);
             firstSendChatIdsRef.current.add(createdChatId);
             setTranscriptPendingChatIds((current) =>
               current.includes(createdChatId)
@@ -13174,7 +13083,7 @@ export function useCloudWorkspaces({
             queuedWhileReconnecting: false,
             // The shell matches this against the projected worktree ids, which
             // are `cloud:task:<externalId>`.
-            result: { id: cloudWorktreeLocalId(body.chat.externalId) },
+            result: { id: cloudWorktreeLocalId(createdSummary.externalId) },
           };
         } finally {
           create.release();
@@ -13299,25 +13208,19 @@ export function useCloudWorkspaces({
         try {
           let body: { chat: unknown };
           try {
-            body = await fetchJson<{ chat: unknown }>(
-              chatsPathFor(workspaceExternalId),
+            body = await createChat(
+              webCoreUnlessRefused(webCoreRef.current),
+              workspaceExternalId,
               {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...WEB_CLIENT_SURFACE_HEADERS,
-                },
-                body: JSON.stringify({
-                  ...tabBinding,
-                  externalId:
-                    optimisticChatId === null
-                      ? undefined
-                      : cloudExternalIdOf(optimisticChatId),
-                  // See the task-chat create above: an absent override is refused
-                  // outright when the persona default is org-blocked.
-                  ...modelBody(workspaceExternalId),
-                }),
+                ...tabBinding,
+                ...(optimisticChatId === null
+                  ? {}
+                  : { externalId: cloudExternalIdOf(optimisticChatId) }),
+                // See the task-chat create above: an absent override is refused
+                // outright when the persona default is org-blocked.
+                ...modelBody(workspaceExternalId),
               },
+              WEB_CLIENT_SURFACE_HEADERS,
             );
           } catch (error) {
             if (isInsufficientCreditsRefusal(error)) {
@@ -13451,7 +13354,7 @@ export function useCloudWorkspaces({
           // Auto needs unlocked access; the picker locks the row from the
           // access it holds, which can be stale by the time this lands.
           const refused = (error: unknown): never => {
-            const recovery = modelLibraryRecoveryOf(error, isGuest);
+            const recovery = modelLibraryRecoveryOf(error);
             if (recovery !== null) {
               onModelLibraryRefusalRef.current?.({ recovery, chatId });
             }
@@ -13605,7 +13508,7 @@ export function useCloudWorkspaces({
             } else {
               modelByChatRef.current.set(chatId, projected);
             }
-            const recovery = modelLibraryRecoveryOf(error, isGuest);
+            const recovery = modelLibraryRecoveryOf(error);
             if (recovery !== null) {
               onModelLibraryRefusalRef.current?.({
                 recovery,
@@ -14137,7 +14040,6 @@ export function useCloudWorkspaces({
       echoSentFirstMessage,
       readCloudWorktreeCreation,
       reportHeldFirstMessageCreditRefusal,
-      isGuest,
       recordCompletedCommand,
       loadFileDirectory,
       publishFileRoots,

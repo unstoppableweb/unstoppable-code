@@ -48,17 +48,22 @@ import {
 } from '@canopy/ui-shared/components';
 import { WorktreeSortableStateContext } from '../sortable-state-context';
 import {
+  applySidebarItemGroupLocalCollapse,
+  currentSidebarItemGroupLocalCollapse,
   resolveSidebarItemGroupDrop,
   sidebarItemGroupMultiMoves,
   stepSidebarItemGroupKeyboardDrag,
+  toggleSidebarItemGroupLocalCollapse,
   type SidebarItemGroupBlock,
   type SidebarItemGroupDrop,
   type SidebarItemGroupDropTarget,
   type SidebarItemGroupKeyboardDragState,
+  type SidebarItemGroupLocalCollapse,
 } from './sidebar-item-groups-model';
 import type { SidebarSortMode } from './sidebar-ordering';
 import { findSelectedPinHosts } from './sticky-selected-item';
 import {
+  SidebarGroupedRowsList,
   SidebarRowsList,
   type SidebarRowListPosition,
 } from './WindowedSidebarRows';
@@ -67,10 +72,15 @@ import {
   type SidebarListRowGap,
 } from './SidebarList';
 
-/** Desktop supplies existing owner commands; shared rendering holds no authority. */
+/**
+ * Desktop supplies existing owner commands; shared rendering holds no
+ * authority. An owner that takes membership changes only (a paired
+ * computer's groups, CAN-8093) leaves out `create` and `update`: its lists
+ * offer no New group, Edit group or editor, and collapse in this window only.
+ */
 export interface CodeSidebarItemGroupCommands {
-  create: (itemId: string) => Promise<GroupData>;
-  update: (
+  create?: (itemId: string) => Promise<GroupData>;
+  update?: (
     groupId: string,
     patch: Pick<
       SidebarItemGroupUpdateRequest,
@@ -275,6 +285,7 @@ function GroupBlock({
       <SidebarItemGroup
         readOnly={commands === undefined}
         canCreate={canCreate}
+        canEdit={commands?.update !== undefined}
         onEditorChange={onEditorChange}
         group={group}
         groups={groups}
@@ -289,13 +300,13 @@ function GroupBlock({
               onRetainedToggle(group.id);
               return;
             }
-            if (commands)
+            if (commands?.update)
               void commands.update(group.id, { collapsed: !group.collapsed });
             else onReadOnlyToggle?.(group.id);
           },
           onCreate: (): void => onCreate(group.id),
           onUngroup: (): void => commands?.ungroup(group.id),
-          onSave: (patch) => commands?.update(group.id, patch),
+          onSave: (patch) => commands?.update?.(group.id, patch),
         }}
       >
         {children}
@@ -433,6 +444,8 @@ export function codeSidebarItemGroupRowMenu(
   block: SidebarItemGroupBlock,
   id: string,
 ): WorktreeMenuItem[] {
+  // Absent for an owner that takes membership changes only.
+  const { create, update } = commands;
   // Row menus list groups where the nav shows them; unrendered groups go last.
   const navIndex = (id: string): number => {
     const index = blocks.findIndex((block) => block.group?.id === id);
@@ -473,24 +486,25 @@ export function codeSidebarItemGroupRowMenu(
     return sidebarItemGroupBulkMenu({
       groups: navGroups,
       currentGroupIds: movable.map(({ block }) => block.group?.id),
-      onNewGroup: (): void => {
-        const [first, ...rest] = movableIds;
-        if (first === undefined) return;
-        void commands
-          .create(first)
-          .then((group): void => {
-            // The rest follow the first row into the new group, in order.
-            for (const move of sidebarItemGroupMultiMoves(blocks, rest, {
-              groupId: group.id,
-              ...(membershipOnly ? {} : { after: first }),
-              membershipOnly,
-            }))
-              commands.moveItem(move.itemId, move.drop);
-            // On a row in the new group: the right-clicked one may be pinned.
-            edit(group.id, first);
-          })
-          .catch(onError);
-      },
+      onNewGroup:
+        create &&
+        ((): void => {
+          const [first, ...rest] = movableIds;
+          if (first === undefined) return;
+          void create(first)
+            .then((group): void => {
+              // The rest follow the first row into the new group, in order.
+              for (const move of sidebarItemGroupMultiMoves(blocks, rest, {
+                groupId: group.id,
+                ...(membershipOnly ? {} : { after: first }),
+                membershipOnly,
+              }))
+                commands.moveItem(move.itemId, move.drop);
+              // On a row in the new group: the right-clicked one may be pinned.
+              edit(group.id, first);
+            })
+            .catch(onError);
+        }),
       onMove: moveAll,
       onRemove: (): void => moveAll(null),
     });
@@ -500,22 +514,25 @@ export function codeSidebarItemGroupRowMenu(
     currentGroupId: block.group?.id,
     unitLabel,
     eligible: block.units.find((unit) => unit.rootId === id)?.pinned !== true,
-    onNewGroup: (): void => {
-      void commands
-        .create(id)
-        .then((group): void => edit(group.id, id))
-        .catch(onError);
-    },
+    onNewGroup:
+      create &&
+      ((): void => {
+        void create(id)
+          .then((group): void => edit(group.id, id))
+          .catch(onError);
+      }),
     onMove: (groupId): void =>
       commands.moveItem(id, {
         groupId,
         membershipOnly: mode !== 'manual',
       }),
-    onEdit: (groupId): void => edit(groupId, id),
-    onToggle: (groupId): void => {
-      const group = groups.find((group) => group.id === groupId);
-      if (group) void commands.update(groupId, { collapsed: !group.collapsed });
-    },
+    onEdit: update && ((groupId): void => edit(groupId, id)),
+    onToggle:
+      update &&
+      ((groupId): void => {
+        const group = groups.find((group) => group.id === groupId);
+        if (group) void update(groupId, { collapsed: !group.collapsed });
+      }),
     onRemove: (): void =>
       commands.moveItem(id, {
         groupId: null,
@@ -550,7 +567,17 @@ export function CodeSidebarItemGroups({
   dragEnabled: requestedDragEnabled = true,
   unitLabel = { singular: 'worktree', plural: 'worktrees' },
   onRetainedGroupToggle,
+  localCollapse,
 }: {
+  /**
+   * Holds this window's collapse of groups the list can't write (no
+   * `commands.update`) for a host that reads it as well, such as to know
+   * which rows show. Without it the list keeps that collapse itself.
+   */
+  localCollapse?: {
+    readonly value: SidebarItemGroupLocalCollapse;
+    readonly onChange: (next: SidebarItemGroupLocalCollapse) => void;
+  };
   /**
    * Where a group kept past the cap for its selected row sends its toggle,
    * such as the host's More page. Without it the toggle expands as usual.
@@ -625,41 +652,32 @@ export function CodeSidebarItemGroups({
   selectionCount?: number;
   renderStatus: (block: SidebarItemGroupBlock) => ReactNode;
 }): JSX.Element {
-  const [localCollapse, setLocalCollapse] = useState<
-    ReadonlyMap<string, { base: GroupData; collapsed: boolean }>
-  >(new Map());
-  const validCollapse = new Map(
-    [...localCollapse].filter(
-      ([id, value]) =>
-        commands === undefined &&
-        ownerBlocks.some(
-          (block) => block.id === id && block.group === value.base,
-        ),
-    ),
+  const [ownCollapse, setOwnCollapse] = useState<SidebarItemGroupLocalCollapse>(
+    new Map(),
   );
-  if (validCollapse.size !== localCollapse.size)
-    setLocalCollapse(validCollapse);
-  const blocks = ownerBlocks.map((block) => {
-    const local = validCollapse.get(block.id);
-    if (!block.group || !local) return block;
-    const ids = block.units.flatMap((unit) => [...unit.itemIds]);
-    return {
-      ...block,
-      group: { ...block.group, collapsed: local.collapsed },
-      visibleItemIds: local.collapsed
-        ? ids.filter((id) => id === selectedItemId)
-        : ids,
-    };
-  });
+  // Only a list that can't write its groups' collapse keeps one here.
+  const validCollapse: SidebarItemGroupLocalCollapse =
+    commands?.update === undefined
+      ? currentSidebarItemGroupLocalCollapse(
+          localCollapse?.value ?? ownCollapse,
+          ownerBlocks,
+        )
+      : new Map();
+  if (localCollapse === undefined && validCollapse.size !== ownCollapse.size)
+    setOwnCollapse(validCollapse);
+  const blocks = applySidebarItemGroupLocalCollapse(
+    ownerBlocks,
+    validCollapse,
+    selectedItemId,
+  );
   const toggleReadOnly = (id: string): void => {
-    const base = ownerBlocks.find((block) => block.id === id)?.group;
-    if (!base || commands !== undefined) return;
-    setLocalCollapse(
-      new Map(validCollapse).set(id, {
-        base,
-        collapsed: !(validCollapse.get(id)?.collapsed ?? base.collapsed),
-      }),
+    if (commands?.update !== undefined) return;
+    const next = toggleSidebarItemGroupLocalCollapse(
+      validCollapse,
+      ownerBlocks,
+      id,
     );
+    if (next) (localCollapse?.onChange ?? setOwnCollapse)(next);
   };
   const dragEnabled = requestedDragEnabled && commands !== undefined;
   const GroupContainer = dragEnabled ? DraggableGroupBlock : GroupBlock;
@@ -1174,11 +1192,51 @@ export function CodeSidebarItemGroups({
     rootIds.forEach((id, index) => {
       rowPositions.set(id, { setSize: rootIds.length, posInSet: index + 1 });
     });
-  // One block: a group with its rows, or a run of ungrouped rows.
-  const renderBlock = (block: SidebarItemGroupBlock): ReactNode => {
+  // The units a block shows: any with a visible row.
+  // A group collapsing from its stuck header scrolls the header back to
+  // where it was clicked, in a layout effect of the commit that collapses
+  // it: the block stays rendered for that commit, wherever its head now is.
+  const expandedLastCommit = useRef<ReadonlySet<string>>(new Set());
+  const justCollapsed = new Set(
+    blocks
+      .filter(
+        (block) =>
+          block.group?.collapsed === true &&
+          expandedLastCommit.current.has(block.id),
+      )
+      .map((block) => block.id),
+  );
+  useLayoutEffect(() => {
+    expandedLastCommit.current = new Set(
+      blocks
+        .filter((block) => block.group !== undefined && !block.group.collapsed)
+        .map((block) => block.id),
+    );
+  });
+  // Worked out once a render: the windowed list asks for each rendered unit.
+  const shownByBlock = new Map(
+    blocks.map((block) => {
+      const visible = new Set(block.visibleItemIds);
+      return [
+        block.id,
+        block.units.filter((unit) =>
+          unit.itemIds.some((id) => visible.has(id)),
+        ),
+      ] as const;
+    }),
+  );
+  const shownUnits = (
+    block: SidebarItemGroupBlock,
+  ): SidebarItemGroupBlock['units'] => shownByBlock.get(block.id) ?? [];
+  // One block: a group with its rows, or a run of ungrouped rows. A windowed
+  // list passes the rows it renders as `content`.
+  const renderBlock = (
+    block: SidebarItemGroupBlock,
+    content?: ReactNode,
+  ): ReactNode => {
     const rows = (
       <>
-        {block.units.map((unit) => renderUnit(block, unit))}
+        {content ?? block.units.map((unit) => renderUnit(block, unit))}
         {block.group && !block.group.collapsed && block.units.length === 0 && (
           <div
             className={`py-1 ${SIDEBAR_ROW_TEXT_INSET_CLASSNAME} pr-2 text-s fg-quaternary`}
@@ -1190,7 +1248,7 @@ export function CodeSidebarItemGroups({
       </>
     );
     const children =
-      itemGap === 'none' ? (
+      itemGap === 'none' || content !== undefined ? (
         rows
       ) : (
         <div
@@ -1290,36 +1348,69 @@ export function CodeSidebarItemGroups({
         className={`flex min-w-0 flex-col ${SIDEBAR_ROW_GAP_CLASS_NAMES[rowGap]}`}
         data-testid="sidebar-code-item-groups"
       >
-        <SidebarRowsList
-          role="presentation"
-          rowKeys={blocks.map((block) => block.id)}
-          rowCount={rootIds.length}
-          renderAll={!atRest}
-          windowed={windowRows}
-          keepRenderedKeys={blocks
-            .filter(
-              (block) =>
-                block.id === editorId ||
-                editingGroupIds.has(block.id) ||
-                block.id === keyboardDrop?.groupId ||
-                (source?.kind === 'group' && block.id === source.id) ||
-                block.units.some((unit) =>
-                  unit.itemIds.some((id) => keptItemIds.has(id)),
-                ),
-            )
-            .map((block) => block.id)}
-          rowGap={rowGap}
-          renderRow={(index): ReactNode => {
-            const block = blocks[index];
-            return block === undefined ? null : renderBlock(block);
-          }}
-        />
+        {windowRows ? (
+          <SidebarGroupedRowsList
+            blocks={blocks.map((block) => ({
+              key: block.id,
+              header: block.group !== undefined,
+              unitKeys: shownUnits(block).map((unit) => unit.rootId),
+            }))}
+            renderAll={!atRest}
+            keepRenderedKeys={[
+              ...blocks
+                .filter(
+                  (block) =>
+                    block.id === editorId ||
+                    editingGroupIds.has(block.id) ||
+                    block.id === keyboardDrop?.groupId ||
+                    (source?.kind === 'group' && block.id === source.id) ||
+                    justCollapsed.has(block.id),
+                )
+                .map((block) => block.id),
+              // A kept row's unit, or its block when the row is hidden in a
+              // collapsed group (a keyboard move's slot beside it).
+              ...blocks.flatMap((block) => {
+                const shown = shownUnits(block);
+                return block.units
+                  .filter((unit) =>
+                    unit.itemIds.some((id) => keptItemIds.has(id)),
+                  )
+                  .map((unit) =>
+                    shown.includes(unit) ? unit.rootId : block.id,
+                  );
+              }),
+            ]}
+            rowGap={rowGap}
+            itemGap={itemGap}
+            renderBlock={(index, content): ReactNode => {
+              const block = blocks[index];
+              return block === undefined ? null : renderBlock(block, content);
+            }}
+            renderUnit={(blockIndex, unitIndex): ReactNode => {
+              const block = blocks[blockIndex];
+              const unit = block && shownUnits(block)[unitIndex];
+              return block && unit ? renderUnit(block, unit) : null;
+            }}
+          />
+        ) : (
+          <SidebarRowsList
+            role="presentation"
+            rowKeys={blocks.map((block) => block.id)}
+            windowed={false}
+            keepRenderedKeys={[]}
+            rowGap={rowGap}
+            renderRow={(index): ReactNode => {
+              const block = blocks[index];
+              return block === undefined ? null : renderBlock(block);
+            }}
+          />
+        )}
         <div className="sr-only" role="status" aria-live="polite">
           {source
             ? `Moving ${source.kind === 'group' ? 'group' : movingLabel}. Use arrows to choose a destination, Space to drop, Escape to cancel.`
             : ''}
         </div>
-        {commands && editorGroup && (
+        {commands?.update && editorGroup && (
           <SidebarItemGroupEditor
             onEditorChange={onEditorChange}
             group={editorGroup}
@@ -1332,7 +1423,7 @@ export function CodeSidebarItemGroups({
                 current === editorGroup.id ? null : current,
               )
             }
-            onSave={(patch) => commands.update(editorGroup.id, patch)}
+            onSave={(patch) => commands.update?.(editorGroup.id, patch)}
           />
         )}
       </div>

@@ -46,8 +46,6 @@ export const SHARED_ARTIFACT_COPY = {
   sitePageNotFoundTitle: 'Page not found',
   sitePageNotFoundBody: 'This artifact doesn’t have a page at this address.',
   sitePageNotFoundAction: 'Go to the first page',
-  imageBlocked: (alt: string): string =>
-    alt.trim() === '' ? 'Image not loaded' : `Image not loaded: ${alt}`,
   // The viewer's header (CAN-8229)
   // "Share" is the verb, "artifact" the noun (CAN-8222): the byline says
   // who shared it, not who made the artifact.
@@ -245,12 +243,13 @@ export const SHARED_ARTIFACT_COPY = {
   galleryUpdateFromSource: 'Update from file or folder',
   galleryStopSharing: 'Stop sharing',
   galleryStopSharingConfirm: 'Stop sharing',
-  // A chat visual never changes, so it is never a source to update from:
-  // every artifact shared from one lands here, so the message leads with
-  // that case. Toasts show three lines, so it stays short enough to be read
-  // whole without opening the toast (CAN-8246).
-  gallerySourceMissing:
-    'Chat visuals can’t be updated. For a file or folder, open it on this computer and choose Share.',
+  // Update found no source, so each reason gets its own message (CAN-8323).
+  // Each fits in two of the toast's three lines, so an edit has room to grow.
+  gallerySourceMissing: {
+    chatVisual: 'Artifacts shared from a chat visual can’t be updated.',
+    notFound:
+      'Couldn’t find the file or folder here. Open it and choose Share.',
+  },
   galleryUpdatingBadge: 'Updating…',
   galleryPartialFailure:
     'Couldn’t load some artifacts, so this list may be incomplete. Try again.',

@@ -1,3 +1,5 @@
+import { Tooltip } from '../../../../primitives/Tooltip';
+
 import type { JSX } from 'react';
 import type {
   SubagentWorktreeFile,
@@ -42,12 +44,21 @@ function FileRow({
 }): JSX.Element {
   return (
     <li className="flex min-w-0 items-center gap-2 text-xs">
-      <span
-        className="min-w-0 flex-1 truncate font-mono fg-secondary"
-        title={file.path}
+      <Tooltip
+        label={file.path}
+        clamp={false}
+        replayBlock
+        disabled={!file.path}
+        className="min-w-0 max-w-full flex-1"
+        allowShrink
       >
-        {file.path}
-      </span>
+        <span
+          tabIndex={0}
+          className="min-w-0 flex-1 truncate font-mono fg-secondary"
+        >
+          {file.path}
+        </span>
+      </Tooltip>
       <FileChangeMetadata
         status={file.status}
         insertions={file.additions}
@@ -101,18 +112,24 @@ export function SubagentWorktreeDetails({
           {subagentCheckoutLabel(summary.checkout)}
         </Fact>
         <Fact label={SUBAGENT_WORKTREE_STARTED_FROM}>
-          <span
-            className="flex min-w-0 items-center gap-1.5"
-            title={summary.startingSubject}
+          <Tooltip
+            label={summary.startingSubject}
+            clamp
+            replayBlock
+            disabled={!summary.startingSubject}
+            className="min-w-0 max-w-full"
+            allowShrink
           >
-            <GitCommitIcon size={12} aria-hidden />
-            <span className="font-mono">{startingRevision}</span>
-            {summary.startingBranch ? (
-              <span className="truncate fg-tertiary">
-                {subagentStartingBranchLabel(summary.startingBranch)}
-              </span>
-            ) : null}
-          </span>
+            <span tabIndex={0} className="flex min-w-0 items-center gap-1.5">
+              <GitCommitIcon size={12} aria-hidden />
+              <span className="font-mono">{startingRevision}</span>
+              {summary.startingBranch ? (
+                <span className="truncate fg-tertiary">
+                  {subagentStartingBranchLabel(summary.startingBranch)}
+                </span>
+              ) : null}
+            </span>
+          </Tooltip>
         </Fact>
         <Fact label={SUBAGENT_WORKTREE_CHANGES}>
           <span className="flex flex-wrap items-center gap-x-1.5">

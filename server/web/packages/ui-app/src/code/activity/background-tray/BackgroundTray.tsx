@@ -66,10 +66,18 @@ import {
   type BackgroundTrayWatcher,
   type DeleteBackgroundTrayWatcher,
 } from './WatcherRow';
+import {
+  BotMonitorRow,
+  BotMonitorsUncheckedRow,
+  botMonitorRowKey,
+  botMonitorTrayRowCount,
+  type BackgroundTrayBotMonitors,
+} from './BotMonitorRow';
 export type {
   BackgroundTrayWatcher,
   DeleteBackgroundTrayWatcher,
 } from './WatcherRow';
+export type { BackgroundTrayBotMonitors } from './BotMonitorRow';
 import {
   CompletedWorkDialog,
   CompletedWorkTrigger,
@@ -115,6 +123,11 @@ export interface BackgroundTrayProps {
   readonly runs?: readonly BackgroundTrayRun[];
   readonly watchers?: readonly BackgroundTrayWatcher[];
   readonly onDeleteWatcher?: DeleteBackgroundTrayWatcher;
+  /**
+   * A Bot chat's active Bot monitors (CAN-8332), listed under Watching
+   * beside its watchers; absent outside a Bot's chats or while Bots is off.
+   */
+  readonly botMonitors?: BackgroundTrayBotMonitors;
   /** Opens a subagent's chat; absent, agent inspectors offer no Open chat. */
   readonly onOpenAgent?: (target: SubagentChatTarget) => void;
   /** Stops one delegate; resolves `true` once the host accepted it. */
@@ -154,6 +167,7 @@ export interface BackgroundTrayProps {
   readonly composerQueue?: {
     readonly count: number;
     readonly panel: ReactNode;
+    readonly waitingForBackgroundWork?: boolean;
   };
   /** `grouped`: pills after the work kinds, such as a Claude Mod's band. */
   readonly composerExtraKinds?: readonly ComposerWorkExtraKind[];
@@ -244,6 +258,7 @@ export function BackgroundTray({
   runs = [],
   watchers = [],
   onDeleteWatcher,
+  botMonitors,
   onOpenAgent,
   onStopAgent,
   onViewTree,
@@ -334,9 +349,10 @@ export function BackgroundTray({
     dot,
     labelled,
   } = summarizeDrawer(live, agents, runs, unlistedDelegations);
+  const watchingCount = watchers.length + botMonitorTrayRowCount(botMonitors);
   const summary = [
     workSummary,
-    watchers.length > 0 ? `${watchers.length} watching` : null,
+    watchingCount > 0 ? `${watchingCount} watching` : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -518,6 +534,26 @@ export function BackgroundTray({
       listRef={listRef}
     />
   ));
+  if (botMonitors?.status === 'failed')
+    watcherRows.push(
+      <BotMonitorsUncheckedRow
+        key={`${chatId}:bot-monitors`}
+        listRef={listRef}
+      />,
+    );
+  else if (botMonitors)
+    for (const monitor of botMonitors.monitors)
+      watcherRows.push(
+        <BotMonitorRow
+          key={`${chatId}:${botMonitorRowKey(monitor)}`}
+          monitor={monitor}
+          onStop={botMonitors.onStop}
+          {...(botMonitors.onOpenTask
+            ? { onOpenTask: botMonitors.onOpenTask }
+            : {})}
+          listRef={listRef}
+        />,
+      );
   const groups: ReadonlyArray<{ group: TrayGroup; rows: ReactNode[] }> = [
     {
       group: 'needs-you' as const,
@@ -612,7 +648,7 @@ export function BackgroundTray({
         <ul className={DRAWER_ROW_LIST_CLASS}>{executionRows}</ul>
       ) : null,
     watching:
-      watchingRuns.length + watchers.length > 0 ? (
+      watchingRuns.length + watchingCount > 0 ? (
         <ul className={DRAWER_ROW_LIST_CLASS}>
           {watchingRuns.map(runRow)}
           {watcherRows}
@@ -646,12 +682,14 @@ export function BackgroundTray({
     agents,
     runs,
     watchers,
+    botMonitors,
     unlistedDelegations,
   });
   if (grouped)
     return renderSurface(
       <ComposerWorkDrawer
         queuedCount={composerQueue?.count ?? 0}
+        queuedWaitingForBackgroundWork={composerQueue?.waitingForBackgroundWork}
         queuedPanel={composerQueue?.panel}
         background={{
           count: counts.items,
@@ -847,11 +885,18 @@ export function backgroundTrayCounts({
   agents = NO_AGENTS,
   runs = [],
   watchers = [],
+  botMonitors,
   unlistedDelegations = 0,
 }: Pick<
   BackgroundTrayProps,
-  'tasks' | 'agents' | 'runs' | 'watchers' | 'unlistedDelegations'
+  | 'tasks'
+  | 'agents'
+  | 'runs'
+  | 'watchers'
+  | 'botMonitors'
+  | 'unlistedDelegations'
 >): BackgroundTrayCounts {
+  const watching = watchers.length + botMonitorTrayRowCount(botMonitors);
   const agentTaskIds = new Set(agents.map((agent) => agent.taskId));
   const live = tasks.filter(
     (task) =>
@@ -865,7 +910,7 @@ export function backgroundTrayCounts({
       agents.length +
       (unlistedDelegations > 0 ? 1 : 0) +
       runs.length +
-      watchers.length,
+      watching,
     needsYou:
       summary.approvalAgents.length +
       summary.needsInputRuns.length +
@@ -875,7 +920,7 @@ export function backgroundTrayCounts({
       summary.runningRuns.filter((run) => run.kind !== 'pipeline').length,
     watching:
       summary.runningRuns.filter((run) => run.kind === 'github').length +
-      watchers.length,
+      watching,
     pullRequests: runs.filter((run) => run.kind === 'github-pr').length,
   };
 }

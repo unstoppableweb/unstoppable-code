@@ -8097,6 +8097,42 @@ export async function getOwnedChatRow(
   };
 }
 
+/**
+ * Core's refusal of a session that isn't conversation v2: what a send to an
+ * older-format chat answers, and what a fork or continue of one answers
+ * (CAN-6924).
+ */
+export function conversationProtocolMismatch(metadata: {
+  readonly sessionId: string;
+  readonly protocolVersion: number;
+}): CoreApiError {
+  return new CoreApiError(
+    409,
+    'Conversation protocol v2 is not active for this session',
+    'AGENT_CONVERSATION_PROTOCOL_MISMATCH',
+    { code: 'AGENT_CONVERSATION_PROTOCOL_MISMATCH', metadata },
+  );
+}
+
+/**
+ * The owned row, refused when it is an older-format (v1) chat (CAN-6924):
+ * before a stale worktree session is rehomed, which would start another v1
+ * session. The column is 1 or 2 (a CHECK constraint); only 1 refuses, so a
+ * v2 chat never does. Core's protocol read after admission stays the
+ * authority.
+ */
+function refusingOlderFormat<T extends { readonly protocolVersion: number }>(
+  row: T,
+  sourceSessionId: string,
+): T {
+  if (row.protocolVersion === 1)
+    throw conversationProtocolMismatch({
+      sessionId: sourceSessionId,
+      protocolVersion: 1,
+    });
+  return row;
+}
+
 /** The conversation protocol Core recorded for a continuation source. */
 async function continuationSourceProtocolVersion(
   accountId: string,
@@ -8223,7 +8259,10 @@ export async function continueCloudChat(
   const source = await continueStaleWorktreeChat(
     userId,
     chatExternalId,
-    await getOwnedChatRow(userId, chatExternalId),
+    refusingOlderFormat(
+      await getOwnedChatRow(userId, chatExternalId),
+      expectedSourceSessionId,
+    ),
   );
   // Continuing forks a new Core session, which inherits the source session's
   // sandbox: a repository chat continues only in its worktree (REG-3022).
@@ -8334,11 +8373,16 @@ export async function continueCloudChat(
         source.accountId,
         expectedSourceSessionId,
       );
+      // An older-format chat can't continue (CAN-6924): nothing is forked.
+      if (protocolVersion !== 2)
+        throw conversationProtocolMismatch({
+          sessionId: expectedSourceSessionId,
+          protocolVersion,
+        });
       try {
         return await forkUnder(continueKey, protocolVersion);
       } catch (error) {
-        if (protocolVersion !== 2 || !isIdempotencyKeyConflict(error))
-          throw error;
+        if (!isIdempotencyKeyConflict(error)) throw error;
         const holder = await continuationKeyHolder(
           source.accountId,
           continueKey,
@@ -8598,7 +8642,10 @@ export async function forkCloudChat(
   const source = await continueStaleWorktreeChat(
     userId,
     chatExternalId,
-    await getOwnedChatRow(userId, chatExternalId),
+    refusingOlderFormat(
+      await getOwnedChatRow(userId, chatExternalId),
+      expectedSourceSessionId,
+    ),
   );
   // A branch fork claims a chat row and forks a Core session, which inherits
   // the source session's sandbox: a repository chat's fork runs in the same
@@ -8749,14 +8796,19 @@ export async function forkCloudChat(
       // Resolve the guest pin HERE, on the fresh-create branch only — this is
       // the one path that actually writes `claimData`, and the only one whose
       // outcome depends on the value. See `resolveClaimModelDefinitionId`.
-      const modelDefinitionId = await resolveClaimModelDefinitionId();
-      // The fork keeps Core's protocol for the source session: a v2 chat's
-      // fork stays writable on the web (CAN-7747), and a retry of this claim
-      // re-sends the protocol its row recorded.
+      // A v2 chat's fork stays v2 (CAN-7747), and a retry of this claim
+      // re-sends the protocol its row recorded. An older-format chat can't
+      // be forked (CAN-6924): refused before any row or Core session.
       const protocolVersion = await continuationSourceProtocolVersion(
         source.accountId,
         expectedSourceSessionId,
       );
+      if (protocolVersion !== 2)
+        throw conversationProtocolMismatch({
+          sessionId: expectedSourceSessionId,
+          protocolVersion,
+        });
+      const modelDefinitionId = await resolveClaimModelDefinitionId();
       const created = await prisma.$transaction(async (tx) => {
         await assertLiveWorkspaceForWrite(tx, source.workspaceId, userId);
         const currentSource = await tx.cloudChat.findUnique({

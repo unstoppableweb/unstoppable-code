@@ -1,11 +1,9 @@
 import { cloudTrashGate, parseRemovalMode } from '@/lib/cloud/cloud-trash-gate';
 import { setChatLifecycle } from '@/lib/cloud/cloud-lifecycle-service';
 import { CloudLifecycleConflictError } from '@/lib/cloud/cloud-errors';
-import { AUTH_GATE_ERRORS } from '@/lib/account-api-contracts';
 import { cloudRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import {
-  CloudGuestModelSelectionError,
   CloudNotFoundError,
   CloudInvalidModelError,
   MAX_CHAT_TITLE_LENGTH,
@@ -40,7 +38,6 @@ export const GET = cloudRoute(
     // Past the cookie cache: a chat's recovery read after the server ended
     // the session is refused (CAN-7895).
     const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
       disableCookieCache: true,
     });
     if (!auth.ok) return auth.response;
@@ -78,9 +75,7 @@ export const GET = cloudRoute(
 export const PATCH = cloudRoute(
   'chats/[chatId]',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
 
@@ -147,11 +142,6 @@ export const PATCH = cloudRoute(
       if (error instanceof CloudInvalidModelError) {
         return jsonError(400, error.message);
       }
-      // The `auth.user.isAnonymous` gate above is the fast path; the service is
-      // the authority, so its refusal maps to the same unauthorized answer.
-      if (error instanceof CloudGuestModelSelectionError) {
-        return jsonError(401, AUTH_GATE_ERRORS.unauthorized);
-      }
       if (error instanceof ModelPolicyDeniedError) {
         return Response.json(
           { error: { code: error.code, message: error.message } },
@@ -173,9 +163,7 @@ export const PATCH = cloudRoute(
 export const DELETE = cloudRoute(
   'chats/[chatId]',
   async (request: Request, context: RouteContext) => {
-    const auth = await getCurrentSessionUser(request, {
-      allowAnonymous: true,
-    });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const { chatId } = await context.params;
 

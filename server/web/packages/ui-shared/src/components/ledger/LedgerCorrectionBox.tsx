@@ -1,5 +1,7 @@
 'use client';
 
+import { Tooltip } from '../../primitives/Tooltip';
+
 import { useEffect, useId, useRef, type JSX, type KeyboardEvent } from 'react';
 import { countLedgerCodePoints } from '../../lib/ledger-display';
 import { Button } from '../../primitives/Button';
@@ -74,27 +76,36 @@ export function LedgerCorrectionBox({
       {/* The person writing is the one on this device. */}
       <LedgerActorAvatar kind="user" name={personName} size="small" localUser />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        <TextArea
-          rows={1}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder="Add a correction"
-          aria-label="Add a correction"
-          aria-describedby={
-            [problem ? problemId : null, blocked ? reasonId : null, countId]
-              .filter(Boolean)
-              .join(' ') || undefined
-          }
-          ref={inputRef}
-          // Read-only while saving, not disabled: disabling the focused
-          // field would drop keyboard focus to the page.
-          disabled={blocked}
-          readOnly={saving}
-          title={reason}
-          data-testid="ledger-correction-input"
+        <Tooltip
+          replayBlock
+          label={reason}
+          clamp={false}
+          disabled={!reason}
           className="w-full"
-        />
+        >
+          <span tabIndex={blocked ? 0 : undefined} className="w-full">
+            <TextArea
+              rows={1}
+              value={value}
+              onChange={(event) => onChange(event.target.value)}
+              onKeyDown={onKeyDown}
+              placeholder="Add a correction"
+              aria-label="Add a correction"
+              aria-describedby={
+                [problem ? problemId : null, blocked ? reasonId : null, countId]
+                  .filter(Boolean)
+                  .join(' ') || undefined
+              }
+              ref={inputRef}
+              // Read-only while saving, not disabled: disabling the focused
+              // field would drop keyboard focus to the page.
+              disabled={blocked}
+              readOnly={saving}
+              data-testid="ledger-correction-input"
+              className="w-full"
+            />
+          </span>
+        </Tooltip>
         {/* The error sits first under the field, before its help text. */}
         {problem !== null && (
           <FieldError

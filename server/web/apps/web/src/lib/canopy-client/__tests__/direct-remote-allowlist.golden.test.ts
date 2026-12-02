@@ -542,6 +542,7 @@ const QUERY_SCENARIOS: QueryScenarios = {
   'appAdvisor.settings.get': [opaque('advisor')],
   'turnFeedback.list': [args({ clientChatId: 'chat-1' })],
   'account.installUpdateEmails.get': [args({})],
+  'account.artifactShareEmails.get': [args({})],
   'orgProjects.catalog': [opaque('catalog')],
   'personalOrganization.projects': [opaque('projects')],
   'personalOrganization.operationStatus': [opaque('status')],
@@ -839,6 +840,7 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'turnFeedback.detail': [opaque('detail')],
   'turnFeedback.clear': [opaque('clear')],
   'account.installUpdateEmails.set': [args({ enabled: true })],
+  'account.artifactShareEmails.set': [args({ enabled: true })],
   'orgProjects.setPreference': [opaque('preference')],
   'orgProjects.setupStart': [opaque('setup')],
   'orgProjects.setupCancel': [opaque('cancel')],
@@ -2282,8 +2284,44 @@ describe('browser controller allowlist (golden)', () => {
     };
     emit(recorder, C.claudeModSurfacePush, status);
     emit(recorder, C.claudeModSurfacePush, { ...status, chatId: 'other' });
+    // A Mod's composer request, or its withdrawal, from a controller never
+    // reaches the web composer: only the computer's own windows answer one.
+    // Both request shapes: the desktop windows' broadcast (no answererId) and
+    // one addressed to a client. A composer-activity log line still reaches
+    // the chat.
+    const broadcast: ClaudeModSurfacePushEvent = {
+      ...CHAT,
+      push: {
+        kind: 'composer-request',
+        requestId: 'r0',
+        request: { kind: 'read' },
+        expiresAt: 1_800_000_000_000,
+      },
+    };
+    const request: ClaudeModSurfacePushEvent = {
+      ...CHAT,
+      push: {
+        kind: 'composer-request',
+        requestId: 'r1',
+        request: { kind: 'read' },
+        expiresAt: 1_800_000_000_000,
+        answererId: 'tab-1',
+      },
+    };
+    const withdraw: ClaudeModSurfacePushEvent = {
+      ...CHAT,
+      push: { kind: 'composer-withdraw', requestId: 'r1' },
+    };
+    const activity: ClaudeModSurfacePushEvent = {
+      ...CHAT,
+      push: { kind: 'composer-activity', action: 'read', plugin: null },
+    };
+    emit(recorder, C.claudeModSurfacePush, broadcast);
+    emit(recorder, C.claudeModSurfacePush, request);
+    emit(recorder, C.claudeModSurfacePush, withdraw);
+    emit(recorder, C.claudeModSurfacePush, activity);
     stop();
-    expect(received).toEqual([status.push]);
+    expect(received).toEqual([status.push, activity.push]);
     expect(
       recorder.observations
         .filter((observation) => observation.via === 'transport')

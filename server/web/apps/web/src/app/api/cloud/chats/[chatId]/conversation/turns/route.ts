@@ -30,7 +30,7 @@ export const POST = cloudRoute(
   async (request: Request, context: RouteContext) => {
     return cloudLatencyContext(request, async () => {
       const auth = await measureCloudLatency('auth', {}, () =>
-        getCurrentSessionUser(request, { allowAnonymous: true }),
+        getCurrentSessionUser(request),
       );
       if (!auth.ok) return auth.response;
 

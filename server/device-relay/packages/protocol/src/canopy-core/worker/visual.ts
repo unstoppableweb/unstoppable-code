@@ -6,6 +6,10 @@ import {
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
+import {
+  MAX_SHARED_ARTIFACT_BYTES,
+  SHARED_ARTIFACT_MEDIA_TYPES,
+} from '../../shared-artifacts';
 
 /** `worker.visual.render` is its own grant: rendering runs an untrusted page (CAN-6040). */
 export const WORKER_VISUAL_GRANTS = {
@@ -38,6 +42,8 @@ export const WORKER_VISUAL_LIMITS = Object.freeze({
   /** The largest side of an encoded first screen, as a poster allows. */
   firstScreenMaxSide: 1_280,
   firstScreenImageMaxBytes: 512 * 1024,
+  /** An image to scale (CAN-8322) is at most an artifact's own limit. */
+  imageMaxBytes: MAX_SHARED_ARTIFACT_BYTES,
 });
 
 /**
@@ -54,6 +60,37 @@ const width = z
   .int()
   .min(WORKER_VISUAL_LIMITS.minWidth)
   .max(WORKER_VISUAL_LIMITS.maxWidth);
+
+/** Encoded sizes in pixels, tried largest first. */
+const FirstScreenSizesSchema = z
+  .array(
+    z.strictObject({
+      width: z
+        .number()
+        .int()
+        .min(1)
+        .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
+      height: z
+        .number()
+        .int()
+        .min(1)
+        .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
+    }),
+  )
+  .min(1)
+  .max(WORKER_VISUAL_LIMITS.firstScreenSizes);
+
+const FirstScreenMaxBytesSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes);
+
+const FirstScreenDeadlineSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(WORKER_VISUAL_LIMITS.firstScreenDeadlineMs);
 
 /** Rendering is per machine: a scope selects only the authority and target. */
 export const WorkerVisualScopeSchema = CanopyWorkspaceScopeSchema.pick({
@@ -95,6 +132,27 @@ export const WorkerVisualRenderParamsSchema = z.discriminatedUnion('mode', [
       .max(WORKER_VISUAL_LIMITS.imageBudgetBytes),
   }),
   /**
+   * An image scaled within the first of `sizes` that fits `maxBytes`, its
+   * aspect kept, encoded as PNG (CAN-8322, an image artifact's poster). The
+   * render engine decodes, scales and encodes it, so the caller never
+   * decodes it.
+   */
+  z.strictObject({
+    scope: WorkerVisualScopeSchema,
+    mode: z.literal('image'),
+    image: z.strictObject({
+      mediaType: z.enum(SHARED_ARTIFACT_MEDIA_TYPES.image),
+      base64: z
+        .string()
+        .min(1)
+        .max(Math.ceil(WORKER_VISUAL_LIMITS.imageMaxBytes / 3) * 4),
+    }),
+    sizes: FirstScreenSizesSchema,
+    maxBytes: FirstScreenMaxBytesSchema,
+    /** Absolute budget, including any wait for a free render slot. */
+    deadlineMs: FirstScreenDeadlineSchema,
+  }),
+  /**
    * The document's first screen at a fixed viewport, without measuring or
    * growing the frame (CAN-8231), encoded as PNG within the first of `sizes`
    * that fits `maxBytes`.
@@ -114,34 +172,10 @@ export const WorkerVisualRenderParamsSchema = z.discriminatedUnion('mode', [
         .min(WORKER_VISUAL_LIMITS.minHeight)
         .max(WORKER_VISUAL_LIMITS.maxHeight),
     }),
-    sizes: z
-      .array(
-        z.strictObject({
-          width: z
-            .number()
-            .int()
-            .min(1)
-            .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
-          height: z
-            .number()
-            .int()
-            .min(1)
-            .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
-        }),
-      )
-      .min(1)
-      .max(WORKER_VISUAL_LIMITS.firstScreenSizes),
-    maxBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes),
+    sizes: FirstScreenSizesSchema,
+    maxBytes: FirstScreenMaxBytesSchema,
     /** Absolute budget, including any wait for a free render slot. */
-    deadlineMs: z
-      .number()
-      .int()
-      .min(0)
-      .max(WORKER_VISUAL_LIMITS.firstScreenDeadlineMs),
+    deadlineMs: FirstScreenDeadlineSchema,
   }),
 ]);
 
@@ -179,6 +213,15 @@ const ImageSchema = z.strictObject({
   height: count,
   bytes: count.max(WORKER_VISUAL_LIMITS.imageBudgetBytes),
 });
+
+const EncodedPngSchema = z
+  .strictObject({
+    base64: z
+      .string()
+      .max(Math.ceil(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes / 3) * 4),
+    bytes: count.max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes),
+  })
+  .nullable();
 
 export const WorkerVisualRenderResultSchema = z.discriminatedUnion('mode', [
   z.strictObject({
@@ -224,16 +267,16 @@ export const WorkerVisualRenderResultSchema = z.discriminatedUnion('mode', [
     mode: z.literal('firstScreen'),
     status,
     /** Null unless `status` is `ok`, and when no size fits `maxBytes`. */
-    png: z
-      .strictObject({
-        base64: z
-          .string()
-          .max(
-            Math.ceil(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes / 3) * 4,
-          ),
-        bytes: count.max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes),
-      })
-      .nullable(),
+    png: EncodedPngSchema,
+  }),
+  z.strictObject({
+    mode: z.literal('image'),
+    status,
+    /**
+     * Null unless `status` is `ok`, and when the image doesn't decode or no
+     * size fits `maxBytes`.
+     */
+    png: EncodedPngSchema,
   }),
 ]);
 
@@ -248,8 +291,9 @@ export const WorkerVisualRenderErrorSchema = CanopyErrorPayloadSchema.extend({
 });
 
 /**
- * `worker.visual.render` measures or previews a prepared visual, or captures
- * a document's first screen (CAN-8231), in the host's render engine. It writes nothing. A host without a render engine
+ * `worker.visual.render` measures or previews a prepared visual, captures a
+ * document's first screen (CAN-8231) or scales an image (CAN-8322), in the
+ * host's render engine. It writes nothing. A host without a render engine
  * does not serve it, so a call there fails with `capability_unavailable`.
  */
 export const WORKER_VISUAL_QUERY_DEFINITIONS = defineCanopyQueryRegistry(

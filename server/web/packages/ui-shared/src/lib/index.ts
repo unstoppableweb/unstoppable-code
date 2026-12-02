@@ -47,6 +47,7 @@ export * from './marketplace-card-subtitle';
 export * from './customize-row-copy';
 export * from './marketplace-share';
 export * from './installed-item-status';
+export * from './orchestrator-start-model-copy';
 export * from './installed-share-copy';
 export * from './useInstalledItemStatuses';
 export * from './mcp-delete-cleanup';

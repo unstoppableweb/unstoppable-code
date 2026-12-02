@@ -1,3 +1,5 @@
+import { Tooltip } from '../../primitives/Tooltip';
+
 import {
   forwardRef,
   type JSX,
@@ -304,32 +306,37 @@ export const TurnWorkHeader = forwardRef<
           label={
             // Proportional figures: nothing follows the ticking time, so its
             // width changing moves nothing.
-            <span title={title} data-turn-step-count={stepCount}>
-              {starting ? (
-                <>
-                  <span role="status" aria-live="polite">
-                    {inSetup ? (
-                      <>
-                        {TURN_SETUP_LABEL_PREFIX}
-                        <span className={REPLAY_MASK_CLASS}>
-                          {setup.projectName ??
-                            TURN_SETUP_FALLBACK_PROJECT_NAME}
-                        </span>
-                      </>
-                    ) : (
-                      label
-                    )}
-                  </span>
-                  {inSetup ? (
-                    <span aria-hidden="true" data-turn-setup-clock="">
-                      {` · ${formatTurnElapsed(seconds ?? 0)}`}
+            <Tooltip replayBlock label={title} clamp={false} disabled={!title}>
+              <span
+                tabIndex={!foldable && title ? 0 : undefined}
+                data-turn-step-count={stepCount}
+              >
+                {starting ? (
+                  <>
+                    <span role="status" aria-live="polite">
+                      {inSetup ? (
+                        <>
+                          {TURN_SETUP_LABEL_PREFIX}
+                          <span className={REPLAY_MASK_CLASS}>
+                            {setup.projectName ??
+                              TURN_SETUP_FALLBACK_PROJECT_NAME}
+                          </span>
+                        </>
+                      ) : (
+                        label
+                      )}
                     </span>
-                  ) : null}
-                </>
-              ) : (
-                label
-              )}
-            </span>
+                    {inSetup ? (
+                      <span aria-hidden="true" data-turn-setup-clock="">
+                        {` · ${formatTurnElapsed(seconds ?? 0)}`}
+                      </span>
+                    ) : null}
+                  </>
+                ) : (
+                  label
+                )}
+              </span>
+            </Tooltip>
           }
           detail={detail}
           expandable={foldable}

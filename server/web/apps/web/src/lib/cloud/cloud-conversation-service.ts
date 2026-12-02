@@ -12,6 +12,7 @@ import type {
 import {
   assertCloudModelSelectableForUser,
   chatTranscriptChain,
+  conversationProtocolMismatch,
   knownChatTranscriptChain,
   readChatToolActivity,
   type ChatToolActivityRead,
@@ -98,15 +99,7 @@ export async function discoverOwnedConversation(
 async function assertV2(chat: OwnedChat): Promise<void> {
   const binding = await discoverOwnedConversation(chat);
   if (binding.protocolVersion !== 2) {
-    throw new CoreApiError(
-      409,
-      'Conversation protocol v2 is not active for this session',
-      'AGENT_CONVERSATION_PROTOCOL_MISMATCH',
-      {
-        code: 'AGENT_CONVERSATION_PROTOCOL_MISMATCH',
-        metadata: binding,
-      },
-    );
+    throw conversationProtocolMismatch(binding);
   }
 }
 

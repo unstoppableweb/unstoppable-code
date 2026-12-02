@@ -78,6 +78,7 @@ function messageView(
   message: RemoteControlChatMessage,
   projectId: string,
   workEntryId: string,
+  customBot: boolean,
 ): RemoteControlChatMessageView {
   return {
     scope: 'app_advisor',
@@ -93,6 +94,15 @@ function messageView(
       ? {}
       : { presentationOrder: message.presentationOrder }),
     ...(message.parts === undefined ? {} : { parts: message.parts }),
+    // A custom Bot's silent replies and chip project (CAN-8412); the
+    // Orchestrator's transcript stays as it was.
+    ...(customBot && message.silent === true ? { silent: true } : {}),
+    ...(customBot && message.silentInput !== undefined
+      ? { silentInput: message.silentInput }
+      : {}),
+    ...(customBot && message.contextProjectId !== undefined
+      ? { contextProjectId: message.contextProjectId }
+      : {}),
   };
 }
 
@@ -193,7 +203,12 @@ export function useDirectOrchestrator(input: {
         before: null,
       });
       const views = chunk.messages.map((message) =>
-        messageView(message, projectId, workEntryId),
+        messageView(
+          message,
+          projectId,
+          workEntryId,
+          botId !== APP_ADVISOR_BOT_ID,
+        ),
       );
       update((current) => ({
         ...current,

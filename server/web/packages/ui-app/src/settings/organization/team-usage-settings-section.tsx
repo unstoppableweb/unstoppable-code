@@ -196,8 +196,7 @@ function UsageStatsCard({
           Statistics
         </Heading>
         <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-          Choose the minimum role that can open the statistics dashboard. It
-          only ever shows aggregated counts and cost — never message content.
+          The dashboard shows totals and cost, never message content.
         </p>
       </div>
       <div className={SETTINGS_CARD_GROUP_CLASS}>

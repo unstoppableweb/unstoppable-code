@@ -4,6 +4,8 @@ import type {
   BotArchiveStep,
   BotCreateParams,
   BotDeleteParams,
+  BotMonitor,
+  BotMonitorStopParams,
   BotOperationErrorReason,
   BotPlacementPinsSetParams,
   BotPlacementUpdateParams,
@@ -13,7 +15,10 @@ import type {
   BotUpdateParams,
 } from '@canopy/protocol/canopy-core/core';
 
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+
 import type { Unsubscribe } from '../events/domain-events';
+import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
 
 /**
  * The Bot registry as the shared Bots surfaces read it (BOTS-08).
@@ -49,6 +54,51 @@ export type BotsWriteResult =
   | { readonly ok: false; readonly reason: BotsWriteFailureReason };
 
 /**
+ * The person's New Bot dialog (BOTS-26). One request per Create, keyed so a
+ * replay after an unknown outcome returns the Bot already created.
+ * `instructions` is sent only when the person changed the prefilled
+ * template; without it the new Bot's home starts from the same template.
+ */
+export interface BotsNewBotRequest {
+  readonly idempotencyKey: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly glyph?: BotGlyph;
+  /** Project ids to pin the new Bot to, in order. */
+  readonly pins: readonly string[];
+  readonly instructions?: string;
+}
+
+/**
+ * `instructionsSaved: false`: the Bot exists, but the person's instructions
+ * were not written; replaying the same request saves them.
+ */
+export type BotsNewBotResult =
+  | {
+      readonly ok: true;
+      readonly bot: BotRecord;
+      readonly instructionsSaved: boolean;
+    }
+  | { readonly ok: false; readonly reason: BotsWriteFailureReason };
+
+/**
+ * The person's Bot settings Save for a custom Bot's name, description, avatar
+ * and pinned projects (BOTS-26). Only the parts that changed are sent; the
+ * revision is the one the dialog shows, so an edit made elsewhere meanwhile
+ * is refused (`revision_conflict`) rather than overwritten.
+ */
+export interface BotsEditRequest {
+  readonly botId: string;
+  readonly expectedRevision: number;
+  readonly idempotencyKey: string;
+  readonly name?: string;
+  readonly description?: string | null;
+  readonly glyph?: BotGlyph;
+  /** Project ids to pin the Bot to, in order. */
+  readonly pins?: readonly string[];
+}
+
+/**
  * An archive or unarchive (BOTS-56). A failure carries the registry's own
  * sentence when it sent one: for `archive_incomplete`, which activity could
  * not be stopped and that the Bot was not archived. `offline` means the
@@ -73,6 +123,31 @@ export type BotsArchiveProgress =
   | { readonly status: 'unavailable' };
 
 /**
+ * Every live Bot's task monitors (BOTS-21): `ready` with the active rows,
+ * `failed` when the host serves monitors but could not read them (the
+ * monitor store or the relay failed), or `unavailable` when the host does
+ * not serve them (Bots off, or a host without monitors).
+ */
+export type BotMonitorsSnapshot =
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'failed' }
+  | { readonly status: 'ready'; readonly monitors: readonly BotMonitor[] };
+
+/** A monitored task: its project and its worktree or Work Entry id. */
+export interface BotMonitoredTask {
+  readonly projectId: string;
+  readonly taskId: string;
+}
+
+/**
+ * The person's Stop monitoring. `not_monitoring`: there was no such monitor.
+ * `offline`: the outcome is unknown; stopping again is harmless.
+ */
+export type BotMonitorStopOutcome =
+  | { readonly ok: true; readonly state: 'stopped' | 'not_monitoring' }
+  | { readonly ok: false; readonly reason: BotsWriteFailureReason };
+
+/**
  * Host adapter for the Bot registry (`core.bots.*`). Present only on hosts
  * that report `capabilities.bots`; shared UI renders nothing for Bots when
  * it is absent. Writes go through the registry authority with optimistic
@@ -86,6 +161,32 @@ export interface BotsClient {
    * through this client.
    */
   create(params: BotCreateParams): Promise<BotsWriteResult>;
+  /**
+   * The person's New Bot (BOTS-26): `core.bots.create` as the person, then
+   * the instructions they edited. Absent where the host has no route for the
+   * person's own create (the web over Remote Control, for now); shared UI
+   * then offers no New Bot.
+   */
+  readonly newBot?: (request: BotsNewBotRequest) => Promise<BotsNewBotResult>;
+  /**
+   * The person's Bot settings Save (BOTS-26): `core.bots.update` and
+   * `core.bots.pins.set` as the person. Absent where the host has no route
+   * for the person's own edit (the web over Remote Control, for now); shared
+   * UI then shows Bot settings read-only.
+   */
+  readonly editBot?: (request: BotsEditRequest) => Promise<BotsWriteResult>;
+  /**
+   * The person's Delete in Bot settings (BOTS-26): stops everything the Bot
+   * is doing first, as Archive does, and deletes it only when all of it
+   * stopped. Never the default Bot. Absent where the host has no route for
+   * the person's own delete.
+   */
+  readonly deleteBot?: (botId: string) => Promise<BotsArchiveResult>;
+  /**
+   * A custom Bot's instructions and chat retention, read and saved as the
+   * Orchestrator's are (BOTS-26). Absent where the host cannot read them.
+   */
+  readonly botSettings?: (botId: string) => OrchestratorSettingsDraftClient;
   /** `core.bots.update`: name, description, glyph, `showInSidebar`, `pinnedToTop`. */
   update(params: BotUpdateParams): Promise<BotsWriteResult>;
   /** `core.bots.pins.set`: the ordered project pins of one Bot. */
@@ -123,6 +224,24 @@ export interface BotsClient {
   archiveProgress(
     params: BotArchiveProgressParams,
   ): Promise<BotsArchiveProgress>;
+  /**
+   * `core.bots.monitors.list` (BOTS-21): every live Bot's task monitors, for
+   * the sidebar creator mark and the monitor listings. Absent on hosts that
+   * do not serve monitors; the mark then shows no monitoring state.
+   */
+  monitors?(): Promise<BotMonitorsSnapshot>;
+  /**
+   * `core.bots.monitors.stop`: the person's Stop monitoring, under its own
+   * narrow grant `core.bots.monitors.write`. It never starts a monitor.
+   */
+  stopMonitor?(params: BotMonitorStopParams): Promise<BotMonitorStopOutcome>;
+  /**
+   * Opens a monitored task (a worktree or Work Entry) from a monitor
+   * listing. Present only where this window can show that task; the
+   * listings then offer no Open. Navigation only: it reads and writes
+   * nothing.
+   */
+  openMonitoredTask?(target: BotMonitoredTask): void;
   /**
    * Notify after the snapshot may have changed: a registry revision, the
    * `bots` experiment turning on or off, or the paired computer's

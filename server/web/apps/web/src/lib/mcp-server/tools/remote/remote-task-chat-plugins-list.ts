@@ -5,7 +5,7 @@ import {
   type RemoteControlChatTabPluginSelections,
   type RemoteControlPluginCatalog,
 } from '@canopy/protocol/remote-control/shell';
-import { readModelCatalogPayload } from '@/lib/model-catalog/read-model-catalog';
+import { readModelCatalogPayload } from '@canopy/protocol/models';
 import { z } from 'zod';
 import type { ConnectedHostRoute } from '../../host-tool';
 import type {

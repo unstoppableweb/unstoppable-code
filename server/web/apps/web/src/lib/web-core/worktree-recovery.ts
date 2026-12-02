@@ -89,8 +89,8 @@ function field(value: unknown, key: string): unknown {
 /**
  * A route's refusal as a typed one: its status as the kind and its retry, as
  * `fromResponse` reads them, and its error code (nested or top-level), its
- * recovery and its allowlisted details in `details`, so a client can tell the
- * route's codes apart.
+ * recovery, its reset date and its allowlisted details in `details`, so a
+ * client can tell the route's codes apart.
  */
 export async function refusal(
   response: Response,
@@ -104,6 +104,8 @@ export async function refusal(
   const error = field(body, 'error');
   const cloudCode = field(error, 'code') ?? field(body, 'code');
   const recovery = field(error, 'recovery');
+  // The own-key cap's reset date, which the client shows (CAN-6924).
+  const resetsAt = field(error, 'resetsAt');
   const cloudDetails = json(field(error, 'details'));
   if (typeof cloudCode !== 'string') return new WebCoreError(payload);
   return new WebCoreError({
@@ -115,6 +117,7 @@ export async function refusal(
         ? cloudDetails
         : {}),
       ...(typeof recovery === 'string' ? { recovery } : {}),
+      ...(typeof resetsAt === 'string' ? { resetsAt } : {}),
       reason: 'cloud_refused',
       cloudCode,
     },

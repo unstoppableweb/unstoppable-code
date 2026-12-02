@@ -47,8 +47,7 @@ export const POST = cloudRoute(
     if (!body.success) return refusal(400, 'invalid secret submission');
     if (body.data.action === 'decline' && body.data.values !== undefined)
       return refusal(400, 'invalid secret submission');
-    // Guests get the sign-in refusal below rather than a bare 401.
-    const auth = await getCurrentSessionUser(request, { allowAnonymous: true });
+    const auth = await getCurrentSessionUser(request);
     if (!auth.ok) return auth.response;
     const access = await resolveCloudSecretAccess(auth.user, chatId);
     switch (access.kind) {

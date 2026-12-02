@@ -812,8 +812,13 @@ export function EmptyState({
    */
   subtitle?: ReactNode;
   action?: ReactNode;
-  /** Quiet placeholders use supporting ink for the title and icon. */
-  tone?: 'default' | 'quiet';
+  /**
+   * Quiet placeholders use supporting ink for the title and icon. `subtle`
+   * steps both lines down one ink (secondary title, tertiary subtitle), for
+   * a hint in an empty surface the person is about to fill, such as a new
+   * chat (Daniil, 2026-11-30).
+   */
+  tone?: 'default' | 'quiet' | 'subtle';
   /** Keep explanatory empty-state titles at regular body weight when needed. */
   titleWeight?: 'normal' | 'medium';
   /** `none` drops the page-level vertical inset for a host that centers it. */
@@ -851,18 +856,22 @@ export function EmptyState({
               the page (Daniil, 2026-11-26). */}
           <Stack gap="tight" align="center">
             <h3
-              className={`max-w-xs text-s text-balance ${titleWeight === 'normal' ? 'font-normal' : 'font-medium'} ${tone === 'quiet' ? 'fg-quaternary' : 'fg-primary'}`}
+              className={`max-w-xs text-s text-balance ${titleWeight === 'normal' ? 'font-normal' : 'font-medium'} ${tone === 'quiet' ? 'fg-quaternary' : tone === 'subtle' ? 'fg-secondary' : 'fg-primary'}`}
             >
               {title}
             </h3>
             {typeof subtitle === 'string' ? (
               subtitle ? (
-                <p className="max-w-xs text-xs text-balance fg-secondary">
+                <p
+                  className={`max-w-xs text-xs text-balance ${tone === 'subtle' ? 'fg-tertiary' : 'fg-secondary'}`}
+                >
                   {subtitle}
                 </p>
               ) : null
             ) : subtitle ? (
-              <div className="max-w-xs text-xs text-balance fg-secondary">
+              <div
+                className={`max-w-xs text-xs text-balance ${tone === 'subtle' ? 'fg-tertiary' : 'fg-secondary'}`}
+              >
                 {subtitle}
               </div>
             ) : null}

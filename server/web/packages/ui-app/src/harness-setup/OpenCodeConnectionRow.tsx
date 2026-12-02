@@ -6,6 +6,7 @@ import type { HarnessOpenCodeStatus } from '@canopy/protocol/remote-control/harn
 import {
   Button,
   DetailMoreMenu,
+  ProviderRowAction,
   SettingsButtonRow,
   SettingsMarkLabel,
   SettingsRowFailureActions,
@@ -19,7 +20,6 @@ import {
   useHarnessSetupHost,
   type HarnessSetupFailure,
 } from './host';
-import { ProviderRowAction } from './ProviderRowAction';
 
 /**
  * The OpenCode provider row: Connect downloads OpenCode, and "Sign in to a
@@ -244,7 +244,7 @@ export function OpenCodeConnectionRow({
                     data-testid="opencode-provider-login"
                     onClick={() => setLogin(true)}
                   >
-                    Manage providers
+                    Manage
                   </ProviderRowAction>
                   <DetailMoreMenu
                     name="OpenCode"

@@ -9,10 +9,16 @@ import {
   EmptyStateRow,
   ErrorBanner,
   Notice,
+  SearchEmptyState,
+  SearchField,
   Skeleton,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import type { OrganizationConnection } from '@canopy/protocol/canopy-core';
+import {
+  SHARED_CONNECTION_PROJECT_CHANGES_MAX,
+  SHARED_CONNECTION_PROJECT_USES_MAX,
+  type OrganizationConnection,
+} from '@canopy/protocol/canopy-core';
 import { useSettingsClient } from '../../host';
 import {
   useSettingsErrorCopy,
@@ -22,6 +28,7 @@ import {
 } from '../../errors';
 import { listOrganizationProjects } from '../team-api';
 import {
+  connectionProjectChanges,
   initialChosenProjects,
   saveConnectionProjects,
   type ConnectionProject,
@@ -91,6 +98,26 @@ const SAVE_KNOWN: readonly KnownSettingsError[] = [
   },
 ];
 
+/** Past this many projects the list is long enough to search. */
+const PROJECT_SEARCH_MIN = 8;
+
+function matchesProjectSearch(
+  project: ConnectionProject,
+  query: string,
+): boolean {
+  const needle = query.trim().toLocaleLowerCase();
+  return needle === '' || project.name.toLocaleLowerCase().includes(needle);
+}
+
+/** Projects using the connection that the dialog doesn't list. */
+function unlistedUsing(
+  connection: OrganizationConnection,
+  listed: readonly ConnectionProject[],
+): number {
+  const ids = new Set(listed.map((project) => project.id));
+  return connection.projects.filter((project) => !ids.has(project.id)).length;
+}
+
 function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false;
   for (const id of a) if (!b.has(id)) return false;
@@ -139,6 +166,7 @@ export function ConnectionProjectsDialog({
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<SettingsFailure | null>(null);
+  const [query, setQuery] = useState('');
   const connectionId = connection.id;
 
   useEffect(() => {
@@ -174,6 +202,21 @@ export function ConnectionProjectsDialog({
     baseline !== null &&
     (mode !== (baseline.connection.organizationDefault ? 'every' : 'chosen') ||
       !sameSet(chosen, baseline.initial));
+  // One update carries a bounded number of project changes. Select all in a
+  // very large organization can build more; saving that would be refused
+  // and reload away every pending choice, so it is held back here instead.
+  const tooManyChanges =
+    baseline !== null &&
+    connectionProjectChanges(baseline.projects, chosen, baseline.initial)
+      .length > SHARED_CONNECTION_PROJECT_CHANGES_MAX;
+  // The server also caps the active projects that use it, counting ones
+  // this list doesn't show; those keep their use, so they count here too.
+  // A floor, as `projects` is itself capped, but enough to hold back a save
+  // the server would refuse for the ticks made here.
+  const tooManyUses =
+    baseline !== null &&
+    chosen.size + unlistedUsing(baseline.connection, baseline.projects) >
+      SHARED_CONNECTION_PROJECT_USES_MAX;
 
   const chooseMode = (next: ConnectionProjectsMode): void => {
     // The selected option again changes nothing, so clearings stand.
@@ -192,6 +235,32 @@ export function ConnectionProjectsDialog({
       const next = new Set(current);
       if (next.has(projectId)) next.delete(projectId);
       else next.add(projectId);
+      return next;
+    });
+  };
+
+  // A query only filters while the field that shows it is offered: a
+  // reload to a shorter list hides the field, and must not leave rows
+  // hidden behind a search nobody can see or clear.
+  const searchable = projects !== null && projects.length > PROJECT_SEARCH_MIN;
+  const activeQuery = searchable ? query : '';
+  const searching = activeQuery.trim() !== '';
+  const shown =
+    projects?.filter((project) => matchesProjectSearch(project, activeQuery)) ??
+    [];
+  const shownChosen = shown.filter((project) => chosen.has(project.id)).length;
+
+  /**
+   * Ticks or clears every project the list shows: all of them, or the
+   * matches of a search. Projects the search hides keep their ticks.
+   */
+  const setShown = (use: boolean): void => {
+    setSaveError(null);
+    setChosen((current) => {
+      const next = new Set(current);
+      for (const project of shown)
+        if (use) next.add(project.id);
+        else next.delete(project.id);
       return next;
     });
   };
@@ -263,7 +332,7 @@ export function ConnectionProjectsDialog({
             variant="primary"
             loading={saving}
             loadingLabel="Saving…"
-            disabled={!changed || saving}
+            disabled={!changed || tooManyChanges || tooManyUses || saving}
             onClick={(): void => void save()}
             data-testid="organization-connector-projects-save"
           >
@@ -325,27 +394,79 @@ export function ConnectionProjectsDialog({
               testId="organization-connector-projects-empty"
             />
           ) : (
-            <ChoiceList
-              aria-label="Projects"
-              height="bounded"
-              data-testid="organization-connector-projects-list"
-            >
-              {projects.map((project) => (
-                <ChoiceField
-                  key={project.id}
-                  layout="row"
-                  checked={chosen.has(project.id)}
+            <>
+              {searchable && (
+                <SearchField
+                  size="sm"
+                  aria-label="Search projects"
+                  placeholder="Search projects"
+                  value={query}
+                  onValueChange={setQuery}
                   disabled={saving}
-                  onChange={(): void => toggle(project.id)}
-                  data-testid={`organization-connector-projects-row-${project.id}`}
-                  label={
-                    <span className={`block truncate ${REPLAY_MASK_CLASS}`}>
-                      {project.name}
-                    </span>
-                  }
+                  data-testid="organization-connector-projects-search"
                 />
-              ))}
-            </ChoiceList>
+              )}
+              <div className="flex min-h-7 items-center justify-between gap-3">
+                <p
+                  className="text-xs tabular-nums fg-secondary"
+                  aria-live="polite"
+                  data-testid="organization-connector-projects-count"
+                >
+                  {chosen.size} of {projects.length} selected
+                </p>
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="compact"
+                    variant="ghost"
+                    disabled={saving || shownChosen === shown.length}
+                    onClick={(): void => setShown(true)}
+                    data-testid="organization-connector-projects-select-all"
+                  >
+                    {searching ? 'Select matches' : 'Select all'}
+                  </Button>
+                  <Button
+                    size="compact"
+                    variant="ghost"
+                    disabled={saving || shownChosen === 0}
+                    onClick={(): void => setShown(false)}
+                    data-testid="organization-connector-projects-clear-all"
+                  >
+                    {searching ? 'Clear matches' : 'Clear all'}
+                  </Button>
+                </div>
+              </div>
+              {shown.length === 0 ? (
+                <SearchEmptyState
+                  title="No projects match your search"
+                  actionLabel="Clear search"
+                  onAction={(): void => setQuery('')}
+                  testId="organization-connector-projects-no-results"
+                  actionTestId="organization-connector-projects-clear-search"
+                />
+              ) : (
+                <ChoiceList
+                  aria-label="Projects"
+                  height="bounded"
+                  data-testid="organization-connector-projects-list"
+                >
+                  {shown.map((project) => (
+                    <ChoiceField
+                      key={project.id}
+                      layout="row"
+                      checked={chosen.has(project.id)}
+                      disabled={saving}
+                      onChange={(): void => toggle(project.id)}
+                      data-testid={`organization-connector-projects-row-${project.id}`}
+                      label={
+                        <span className={`block truncate ${REPLAY_MASK_CLASS}`}>
+                          {project.name}
+                        </span>
+                      }
+                    />
+                  ))}
+                </ChoiceList>
+              )}
+            </>
           )}
         </div>
         <Notice data-testid="organization-connector-projects-access">
@@ -354,6 +475,27 @@ export function ConnectionProjectsDialog({
           private ones, never get it from here. Projects created later, private
           ones too, get it while it&apos;s on for every project.
         </Notice>
+        {tooManyUses ? (
+          <Notice
+            intent="attention"
+            data-testid="organization-connector-projects-too-many-uses"
+          >
+            A connection can be used in up to{' '}
+            {SHARED_CONNECTION_PROJECT_USES_MAX.toLocaleString()} projects.
+            Clear some to save.
+          </Notice>
+        ) : (
+          tooManyChanges && (
+            <Notice
+              intent="attention"
+              data-testid="organization-connector-projects-too-many"
+            >
+              You can change up to{' '}
+              {SHARED_CONNECTION_PROJECT_CHANGES_MAX.toLocaleString()} projects
+              at a time. Change fewer, save, then change the rest.
+            </Notice>
+          )
+        )}
         <ErrorBanner
           errorSource="organization-connector-projects-save"
           testId="organization-connector-projects-error"

@@ -8,20 +8,26 @@
 // the conversation routes; and the editor's hold acquires, renews and
 // releases as an update `lock`, timed by Core's clock from the receipt. The
 // binding keeps its outbox, queue state and retry rules; only the request
-// changes. These stay on REST: a send the web core cannot carry (a connection
-// without revision 2, non-text content, a thinking reset), the Retry of a
-// send whose answer was lost (REST's recovery replays it), a Send now that
-// stops the running turn or runs on kept settings (the web core's force
-// carries neither), reorder (the web core refuses a move), and a hold
-// released as the page hides or the binding tears down (a keepalive request).
-// While the connection is offline a send is refused, not posted over REST,
-// and one made during its first connect waits for it to settle (CAN-7248).
+// changes. Revision 4 of the send carries a thinking reset and the Retry of
+// a send whose answer was lost, and revision 2 of the force a Send now that
+// stops the running turn or runs on kept settings (CAN-6924). These stay on
+// REST: a send or edit the web core cannot carry (non-text content, or a
+// connection without those revisions). Reorder is local: it moves only sends
+// Core has not accepted, and neither REST nor the web core reorders a queue.
+// A hold released as the page hides goes as a keepalive request, which
+// outlives the page; one released as the binding tears down is an ordinary
+// request, which the connection's close lets land; while the connection is
+// not online the release goes over REST (CAN-6924). While the connection is
+// offline a send is refused, not posted over REST, and one made during its
+// first connect waits for it to settle (CAN-7248).
 // ---------------------------------------------------------------------------
 
 import { secretRequestCapabilityHeaders } from '@/lib/cloud-client/agent-secret-requests';
 import { CLOUD_TURN_DELIVERY_ATTEMPT_HEADER } from '@/lib/backend-api/request-headers';
 import {
   CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
+  CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
+  CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
   CORE_INSTRUCTION_DEFINITIONS,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
@@ -193,16 +199,21 @@ export function webCoreQueueRoute(
             retryable: false,
           }),
         );
+      const advertised =
+        to.connection.schemaRevision?.('core.chat.message.send') ?? 1;
+      // Revision 4 carries the Retry of a send whose answer was lost (looked
+      // up by its key first, as REST's route does, so the replay keeps its
+      // first bundle) and a null effort, the thinking reset (CAN-6924).
+      const needsRevision4 =
+        input.retryUncertain === true || thinkingEffort === null;
       if (
-        // Retry of a send whose answer was lost: REST's route asks Core for
-        // the accepted turn before it reconciles capabilities again, so the
-        // replay keeps its first bundle rather than conflicting on its key.
-        input.retryUncertain === true ||
-        (to.connection.schemaRevision?.('core.chat.message.send') ?? 1) <
-          CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION ||
+        advertised < CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION ||
+        (needsRevision4 &&
+          advertised < CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION) ||
         typeof content !== 'string' ||
-        // A null effort resets thinking, which the web core's send cannot.
-        (thinkingEffort !== undefined && typeof thinkingEffort !== 'string')
+        (thinkingEffort !== undefined &&
+          thinkingEffort !== null &&
+          typeof thinkingEffort !== 'string')
       )
         return null;
       const key = input.clientRequestId;
@@ -236,7 +247,10 @@ export function webCoreQueueRoute(
         ...(input.fileReferences === undefined
           ? {}
           : { fileReferences: input.fileReferences }),
-        revision: CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
+        ...(input.retryUncertain === true ? { retryUncertain: true } : {}),
+        revision: needsRevision4
+          ? CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION
+          : CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
       });
       // Anything the web core's send cannot carry keeps REST's.
       if (!params.success) return null;
@@ -300,14 +314,20 @@ export function webCoreQueueRoute(
     },
 
     command({ binding, turnId, operation, input }) {
-      if (
-        input.interruptTurnId !== undefined ||
-        input.runOnKeptSettings === true ||
-        (operation === 'edit' && typeof input.content !== 'string')
-      )
+      if (operation === 'edit' && typeof input.content !== 'string')
         return null;
       const to = target(binding.chatId);
       if (to === null) return null;
+      // Send now that stops the running turn or runs on kept settings needs
+      // the force's revision 2 (CAN-6924); an older web core keeps REST's.
+      const sendNow =
+        input.interruptTurnId !== undefined || input.runOnKeptSettings === true;
+      if (
+        sendNow &&
+        (to.connection.schemaRevision?.('core.chat.queue.entry.force') ?? 1) <
+          CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION
+      )
+        return null;
       // The revision is fixed on the command with its id, so a retry under
       // the same key sends the same params (an edit that applied but lost
       // its answer replays rather than reading as key reuse).
@@ -335,6 +355,17 @@ export function webCoreQueueRoute(
           .request(METHOD[operation], {
             ...scoped(to, turnId, commandId),
             ...(entryRevision === undefined ? {} : { entryRevision }),
+            ...(sendNow
+              ? {
+                  ...(input.interruptTurnId === undefined
+                    ? {}
+                    : { interruptTurnId: input.interruptTurnId }),
+                  ...(input.runOnKeptSettings === true
+                    ? { settings: 'kept' }
+                    : {}),
+                  revision: CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
+                }
+              : {}),
             ...(operation === 'edit'
               ? {
                   mutation: {
@@ -456,9 +487,12 @@ export function webCoreQueueRoute(
       })();
     },
 
-    releaseHold({ binding, turnId, holdId }) {
+    releaseHold({ binding, turnId, holdId, keepalive }) {
       const to = target(binding.chatId);
-      if (to === null) return null;
+      // Unless online nothing is sent, so the store's REST release runs
+      // instead; it never follows a release that may have landed.
+      if (to === null || to.connection.getSnapshot().state !== 'online')
+        return null;
       const key = crypto.randomUUID();
       return (async () => {
         const reply = await to.connection.invoker.request(
@@ -467,6 +501,7 @@ export function webCoreQueueRoute(
             ...scoped(to, turnId, key),
             mutation: { kind: 'lock', locked: false, acquisitionId: holdId },
           },
+          keepalive === true ? { keepalive } : undefined,
         );
         if (!reply.ok) throw transportError(reply.error);
       })();
