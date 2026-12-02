@@ -19,13 +19,19 @@ import {
 } from '../shared/PluginSelector';
 import { RecommendedPluginsSettingsPanel } from '../worktree/RecommendedPluginsSettingsPanel';
 import { mergeChatPluginSelections } from '@/lib/chatPluginSelections';
-import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import {
+  countPluginSelections,
+  normalizePluginSelections,
+} from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { subtractPluginSelections } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   withSelectionOwnersRestored,
   type OrganizationLayerView,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
-import { Button } from '@canopy/ui-shared/components';
+import {
+  PLUGINS_PICKER_SAVE_ERROR,
+  PluginsPickerFooter,
+} from '@canopy/ui-app/capability';
 
 interface ChatPluginsModalProps {
   initial: ChatTabPluginSelections;
@@ -202,6 +208,32 @@ export function ChatPluginsModal({
     setAllowDeferredTools(deferredToolsAllowed);
   }, [deferredToolsAllowed]);
 
+  const unchanged =
+    !sanitizedSelections && allowDeferredTools === deferredToolsAllowed;
+  const handleSave = (): void => {
+    if (unchanged) return;
+    setSaving(true);
+    setSaveError(null);
+    // The picker keys rows by identity, so owners come back from
+    // what it showed and the organization layer (CAN-6235).
+    const saved = withSelectionOwnersRestored(
+      withAcceptedAuthRoutes(sanitizedSelections ?? selections, initial),
+      {
+        previous: pickerInitial,
+        ...(organization ? { organization } : {}),
+      },
+    );
+    void Promise.resolve(
+      appliedProjectDefaults
+        ? onSave(saved, allowDeferredTools, appliedProjectDefaults)
+        : onSave(saved, allowDeferredTools),
+    )
+      .catch(() => {
+        setSaveError(PLUGINS_PICKER_SAVE_ERROR);
+      })
+      .finally(() => setSaving(false));
+  };
+
   const showRecommended = Boolean(projectId && worktreeId);
 
   // DialogModal portals into `ownerDocument` (a popped-out composer's
@@ -212,7 +244,9 @@ export function ChatPluginsModal({
     <DialogModal
       onClose={onClose}
       title="Plugins"
-      maxWidth="2xl"
+      subtitle={`${String(countPluginSelections(sanitizedSelections ?? selections))} selected`}
+      maxWidth="4xl"
+      maxHeight="85vh"
       inset="flush"
       trapFocus
       restoreFocusRef={restoreFocusRef}
@@ -221,68 +255,20 @@ export function ChatPluginsModal({
       closeButtonDisabled={saving}
       ownerDocument={ownerDocument}
       footer={
-        <>
+        <PluginsPickerFooter
+          saving={saving}
+          disabled={unchanged}
+          onCancel={onClose}
+          onSave={handleSave}
+        >
           {showDeferredToolsToggle && (
-            <div className="mr-auto">
-              <DeferredPluginsControl
-                allowed={allowDeferredTools}
-                disabled={saving}
-                onChange={setAllowDeferredTools}
-              />
-            </div>
+            <DeferredPluginsControl
+              allowed={allowDeferredTools}
+              disabled={saving}
+              onChange={setAllowDeferredTools}
+            />
           )}
-          <Button
-            variant="secondary"
-            size="compact"
-            onClick={onClose}
-            disabled={saving}
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="compact"
-            onClick={() => {
-              if (
-                sanitizedSelections ||
-                allowDeferredTools !== deferredToolsAllowed
-              ) {
-                setSaving(true);
-                setSaveError(null);
-                // The picker keys rows by identity, so owners come back from
-                // what it showed and the organization layer (CAN-6235).
-                const saved = withSelectionOwnersRestored(
-                  withAcceptedAuthRoutes(
-                    sanitizedSelections ?? selections,
-                    initial,
-                  ),
-                  {
-                    previous: pickerInitial,
-                    ...(organization ? { organization } : {}),
-                  },
-                );
-                void Promise.resolve(
-                  appliedProjectDefaults
-                    ? onSave(saved, allowDeferredTools, appliedProjectDefaults)
-                    : onSave(saved, allowDeferredTools),
-                )
-                  .catch(() => {
-                    setSaveError(
-                      'Couldn’t update tools. Your current session and selections were kept.',
-                    );
-                  })
-                  .finally(() => setSaving(false));
-              }
-            }}
-            disabled={
-              saving ||
-              (!sanitizedSelections &&
-                allowDeferredTools === deferredToolsAllowed)
-            }
-          >
-            {saving ? 'Saving…' : 'Save'}
-          </Button>
-        </>
+        </PluginsPickerFooter>
       }
     >
       {/* The card records; `PluginSelector`'s table blocks its capability

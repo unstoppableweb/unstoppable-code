@@ -240,6 +240,55 @@ describe('core.config.document on the daemon module (CAN-7956)', () => {
     });
   });
 
+  it('refuses a malformed usageData patch on both paths, and keeps every stored opt-out through a partial one (CAN-8592)', async () => {
+    const daemon = start();
+    await update(daemon, 'opt-out', {
+      usageData: { productAnalytics: false, errorReports: false },
+    });
+    const journalPath = join(root, 'preferences.json.usage-data-denied.json');
+    const journal = (): unknown =>
+      JSON.parse(readFileSync(journalPath, 'utf8'));
+    const optedOut = { productAnalytics: false, errorReports: false };
+    expect(stored().usageData).toEqual(optedOut);
+    expect(journal()).toEqual(['productAnalytics', 'errorReports']);
+    const before = readFileSync(join(root, 'preferences.json'), 'utf8');
+
+    // A choice that is not a switch, or a section that is not a record,
+    // would normalize to on: refused before any byte.
+    const malformed: Array<[string, unknown]> = [
+      ['string', { productAnalytics: 'yes' }],
+      ['number', { errorReports: 1 }],
+      ['null-choice', { productAnalytics: null, errorReports: false }],
+      ['null', null],
+      ['array', [false]],
+      ['text', 'off'],
+    ];
+    for (const [name, usageData] of malformed)
+      for (const [path, send] of [
+        ['open', update],
+        ['owner', ownerUpdate],
+      ] as const)
+        await expect(
+          refusalOf(send(daemon, `${path}-${name}`, { usageData })),
+        ).resolves.toMatchObject({ kind: 'invalid_argument' });
+    expect(readFileSync(join(root, 'preferences.json'), 'utf8')).toBe(before);
+    expect(journal()).toEqual(['productAnalytics', 'errorReports']);
+
+    // A choice the patch omits keeps its stored value, and its revocation.
+    await update(daemon, 'partial', { usageData: { errorReports: true } });
+    expect(stored().usageData).toEqual({
+      productAnalytics: false,
+      errorReports: true,
+    });
+    expect(journal()).toEqual(['productAnalytics']);
+    await ownerUpdate(daemon, 'empty', { usageData: {}, fileAutoSave: true });
+    expect(stored()).toMatchObject({
+      fileAutoSave: true,
+      usageData: { productAnalytics: false, errorReports: true },
+    });
+    expect(journal()).toEqual(['productAnalytics']);
+  });
+
   it('refuses a stale expectedRevision without writing', async () => {
     const daemon = start();
     const first = await update(daemon, 'first', { fileAutoSave: true });
@@ -421,6 +470,71 @@ describe('core.config.legacyClientLocal.get and loadError.acknowledge (CAN-7956)
       JSON.stringify({ version: 99, preferences: { theme: 'later' } }),
     );
     await expect(legacy()).resolves.toEqual({ kind: 'pending', served: {} });
+  });
+
+  it('judges each answer on the read its values come from, whatever lands on disk before the answer (CAN-8592)', async () => {
+    const primary = join(root, 'preferences.json');
+    const legacyWrite = (theme: string): void =>
+      writeFileSync(
+        primary,
+        JSON.stringify({ version: 1, preferences: { theme } }),
+      );
+    /** Handlers whose every read is followed, before any answer, by `after`. */
+    const racing = (after: () => void): CoreConfigDocumentHandlers => {
+      const events = createConfigCommitEvents({ epoch: 'daemon-epoch' });
+      const preferences = createDaemonPreferences({
+        dataRoot: root,
+        codec,
+        usageDataKeys: USAGE,
+        syncDirectory: () => Promise.resolve('flushed'),
+        ownership: FLIPPED,
+        hooks: events.hooks,
+        log: { error: jest.fn() },
+      });
+      const { repository } = preferences;
+      return createCoreConfigDocumentHandlers({
+        preferences: {
+          ...preferences,
+          repository: {
+            ...repository,
+            readServed: async (view) => {
+              const served = await repository.readServed(view);
+              after();
+              return served;
+            },
+          },
+        },
+        events,
+      });
+    };
+    /** Both answers, each from `before`'s disk with `after` racing it. */
+    const answers = async (
+      before: () => void,
+      after: () => void,
+    ): Promise<unknown[]> => {
+      before();
+      const document = await racing(after).queries['core.config.document.get'](
+        {},
+        context('get'),
+      );
+      before();
+      const legacy = await racing(after).queries[
+        'core.config.legacyClientLocal.get'
+      ]({}, context('legacy'));
+      return [document.legacyClientLocal, legacy];
+    };
+    const remove = (): void => rmSync(primary, { force: true });
+
+    // Read with neither file: defaults, even once the app creates the primary.
+    await expect(answers(remove, () => legacyWrite('dusk'))).resolves.toEqual([
+      { kind: 'missing' },
+      { kind: 'missing' },
+    ]);
+    // Read from the primary: its values, even once the app removes it.
+    await expect(answers(() => legacyWrite('dawn'), remove)).resolves.toEqual([
+      { kind: 'read', values: { theme: 'dawn' } },
+      { kind: 'read', values: { theme: 'dawn' } },
+    ]);
   });
 
   it('acknowledges only the load error the person saw', async () => {

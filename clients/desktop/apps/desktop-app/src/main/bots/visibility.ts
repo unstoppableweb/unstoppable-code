@@ -60,9 +60,14 @@ export function createBotVisibility(dependencies: BotVisibilityDependencies): {
     const warning = { logged: false };
     for (const record of records)
       visible.push(await withVisiblePins(record, warning));
+    // With Bots off the default Bot lists as it did before it had a Primary
+    // (BOTS-20, N1): no reader shows or opens it. The registry keeps the name
+    // for when Bots turn on again, and main still protects the chat.
     return dependencies.isEnabled()
       ? visible
-      : visible.filter((record) => record.botId === APP_ADVISOR_BOT_ID);
+      : visible
+          .filter((record) => record.botId === APP_ADVISOR_BOT_ID)
+          .map((record) => ({ ...record, primaryChatId: null }));
   }
 
   async function readVisibleBot(botId: string): Promise<BotRecord> {

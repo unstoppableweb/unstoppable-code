@@ -1,4 +1,11 @@
-import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type JSX,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
   reportClientAppError,
@@ -8,8 +15,10 @@ import {
   ErrorBanner,
   Notice,
   NoticeButton,
+  SettingsMarkLabel,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
+import { RocketLaunchIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { brandText } from '@/lib/brand';
 import { SettingsRow } from './SettingsLayout';
 
@@ -45,6 +54,7 @@ export function RendererCodeCacheRow(): JSX.Element {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [restartUnavailable, setRestartUnavailable] = useState(false);
   const enabledRef = useRef(enabled);
+  const descriptionId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -112,9 +122,18 @@ export function RendererCodeCacheRow(): JSX.Element {
 
   return (
     <SettingsRow
-      label={LABEL}
+      label={
+        <SettingsMarkLabel
+          mark={<RocketLaunchIcon size="md" className="shrink-0" />}
+          title={LABEL}
+          subtitle={
+            <span id={descriptionId}>
+              Windows open sooner after the first launch.
+            </span>
+          }
+        />
+      }
       htmlFor={TOGGLE_ID}
-      description="Windows open sooner after the first launch."
       dataTestId="settings-renderer-code-cache"
       control={
         <ToggleSwitch
@@ -122,6 +141,7 @@ export function RendererCodeCacheRow(): JSX.Element {
           checked={enabled}
           disabled={!loaded || saving}
           label={LABEL}
+          describedBy={descriptionId}
           onChange={handleToggle}
           dataTestId="renderer-code-cache-toggle"
         />

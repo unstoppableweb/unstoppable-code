@@ -2,6 +2,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   ApprovalAutoResolvedEvent,
   ApprovalMode,
+  ApprovalPromptDecision,
   ApprovalRequestEvent,
   ApprovalResolvedDefaultRequest,
   ChatActiveSessions,
@@ -22,7 +23,6 @@ import type {
   ChatStateSnapshot,
   ChatTabsFile,
   ChatTranscriptPageRequest,
-  ModelRegistrySnapshot,
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
@@ -42,13 +42,17 @@ type TranscriptPage = Awaited<
   ReturnType<ChatBackendChatApi['getTranscriptPage']>
 >;
 import {
+  buildOneWindowApprovalResponse,
   buildOneWindowCancelRequest,
   buildOneWindowModelChangeRequest,
   buildOneWindowModelSelectionPatchEnvelope,
+  buildOneWindowModesPatchEnvelope,
+  buildOneWindowPluginSelectionsPatchEnvelope,
   buildOneWindowReadStateCommandEnvelope,
   buildOneWindowSendCommandEnvelope,
   buildPairedTranscriptPageRequest,
   pairedComputerUnavailable,
+  pairedPluginSelections,
   parsePairedDeviceProject,
   parsePairedDeviceScope,
   parsePairedDeviceTarget,
@@ -64,9 +68,15 @@ import {
   qualifyTabsFile,
   sanitizePairedTranscriptPage,
   translateSendCommandResult,
+  type PairedChatModeSetting,
   type PairedReadStateCommandType,
 } from './translate';
 import type { PairedFenceToken } from './account-generation';
+import {
+  pluginCatalogFromResult,
+  type RemoteControlChatTabPluginSelections,
+  type RemoteControlPluginCatalog,
+} from '@canopy/protocol/remote-control/shell';
 
 export interface PairedComputerChatBackendOptions {
   readonly getApi: () => PairedComputersApi | null;
@@ -76,11 +86,6 @@ export interface PairedComputerChatBackendOptions {
   ) => void;
   readonly onDeviceReconnectEpoch?: (deviceId: string) => void;
   readonly onConnectionCleared?: (deviceId?: string) => void;
-  readonly onModelCatalog?: (
-    deviceId: string,
-    snapshot: ModelRegistrySnapshot,
-  ) => void;
-  readonly onModelCatalogFailed?: (deviceId: string) => void;
   readonly onModelCatalogCleared?: (deviceId?: string) => void;
   readonly onDeviceReconnected?: (
     deviceId: string,
@@ -122,13 +127,30 @@ export interface PairedComputerChatBackendOptions {
 export interface PairedComputerChatBackendCore {
   readonly backend: ChatBackend;
   readonly setInterest: (declaration: ChatInterestDeclaration) => Promise<void>;
-  readonly loadModelCatalog: (deviceId: string) => Promise<void>;
   readonly reacquireRemoteControlOffDevices: () => void;
   /**
    * Stops retrying an open scope whose snapshot read failed, once its view
    * closed (CAN-7949).
    */
   readonly forgetFailedOpenScope: (scope: ChatGetStateRequest) => void;
+  /**
+   * A paired computer's plugin catalog for one of its projects (CAN-8379),
+   * read only where it announces `pluginCatalog`. Its ids are that
+   * computer's: they go back only to it, in its chat's plugin patch.
+   */
+  readonly readPluginCatalog: (
+    projectId: string,
+  ) => Promise<RemoteControlPluginCatalog>;
+  /**
+   * A paired chat's plugin selections as that computer saved them
+   * (CAN-8379), in the hosted shape, for the picker's draft only: they never
+   * reach this window's chat tab, so nothing here resolves them.
+   */
+  readonly readPluginSelections: (req: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }) => Promise<RemoteControlChatTabPluginSelections>;
   /**
    * Once the account is confirmed the same: replays the pushes held while
    * it was unconfirmed, in order, and reads every computer's approvals.
@@ -162,6 +184,22 @@ export interface PairedComputerChatBackendCore {
       req: PairedChatModelSelectionMode,
     ) => Promise<ChatCommandResult>;
     /**
+     * One thinking level or speed, under the fence of the person's pick
+     * (CAN-8142).
+     */
+    readonly setMode: (
+      fence: PairedFenceToken,
+      req: PairedChatModeChange,
+    ) => Promise<ChatCommandResult>;
+    /**
+     * A chat's plugin selections from that computer's catalog, under the
+     * fence of the person's Save (CAN-8379).
+     */
+    readonly setPluginSelections: (
+      fence: PairedFenceToken,
+      req: PairedChatPluginSelectionsChange,
+    ) => Promise<ChatCommandResult>;
+    /**
      * A read or attention acknowledgement of a chat this window showed,
      * under the fence of that view (CAN-7866).
      */
@@ -169,7 +207,26 @@ export interface PairedComputerChatBackendCore {
       fence: PairedFenceToken,
       req: PairedReadStateRequest,
     ) => Promise<PairedReadStateOutcome>;
+    /**
+     * A tool approval's answer, under the fence of the person's press
+     * (CAN-8566). Resolves whether the paired computer settled it. The
+     * `approvals` members stay refused, so nothing answers without a press.
+     */
+    readonly respondApproval: (
+      fence: PairedFenceToken,
+      req: PairedApprovalResponse,
+    ) => Promise<boolean>;
   };
+}
+
+/** A paired tool approval's answer, in this window's qualified ids. */
+export interface PairedApprovalResponse {
+  readonly requestId: string;
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly decision: ApprovalPromptDecision;
+  readonly policyRevision?: number;
 }
 
 /** A paired chat's model change, in this window's qualified ids. */
@@ -189,6 +246,22 @@ export interface PairedChatModelSelectionMode {
   readonly worktreeId: string;
   readonly chatId: string;
   readonly mode: 'auto' | 'manual';
+}
+
+/** A paired chat's plugin selections, in this window's qualified ids. */
+export interface PairedChatPluginSelectionsChange {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly selections: RemoteControlChatTabPluginSelections;
+}
+
+/** A paired chat's thinking level or speed, in this window's qualified ids. */
+export interface PairedChatModeChange {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly setting: PairedChatModeSetting;
 }
 
 /** A chat this window showed, and what it saw of it (CAN-7866). */
@@ -237,8 +310,6 @@ interface HeldDevice {
   holdPromise: Promise<PairedComputerState>;
   declaredScopes: ChatGetStateRequest[];
   declaredInterest: ChatInterestDeclaration | null;
-  modelCatalogLoaded: boolean;
-  modelCatalogPromise: Promise<void> | null;
   reconnectInFlight: boolean;
   reconnectQueued: boolean;
   approvalSyncSeq: number;
@@ -419,17 +490,6 @@ function isBooleanPayload(value: unknown): value is boolean {
 
 function isChatCancelResultPayload(value: unknown): value is ChatCancelResult {
   return isRecord(value);
-}
-
-function isModelRegistrySnapshotPayload(
-  value: unknown,
-): value is ModelRegistrySnapshot {
-  return (
-    isRecord(value) &&
-    Array.isArray(value.claude) &&
-    Array.isArray(value.codex) &&
-    Array.isArray(value.ollama)
-  );
 }
 
 function isApprovalMode(value: unknown): value is ApprovalMode {
@@ -744,46 +804,6 @@ export function createPairedComputerChatBackendCore(
       });
   }
 
-  function loadModelCatalogForDevice(device: HeldDevice): Promise<void> {
-    if (device.disposed || device.modelCatalogLoaded) {
-      return Promise.resolve();
-    }
-    if (device.modelCatalogPromise !== null) {
-      return device.modelCatalogPromise;
-    }
-    if (
-      device.state !== null &&
-      device.state.status === 'connected' &&
-      !device.state.capabilities.includes('composer')
-    ) {
-      return Promise.resolve();
-    }
-    const read = invokeDevice(
-      device.api,
-      device.deviceId,
-      'model-registry:get',
-      [],
-      isModelRegistrySnapshotPayload,
-    )
-      .then((snapshot) => {
-        if (device.disposed) return;
-        device.modelCatalogLoaded = true;
-        options.onModelCatalog?.(device.deviceId, snapshot);
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-        if (device.disposed) return;
-        options.onModelCatalogFailed?.(device.deviceId);
-      })
-      .finally(() => {
-        if (device.modelCatalogPromise === read) {
-          device.modelCatalogPromise = null;
-        }
-      });
-    device.modelCatalogPromise = read;
-    return read;
-  }
-
   function sendDeclaredScopesToDevice(device: HeldDevice): Promise<void> {
     if (device.disposed || device.state?.status !== 'connected') {
       return Promise.resolve();
@@ -834,9 +854,6 @@ export function createPairedComputerChatBackendCore(
           options.onDeviceReconnected?.(device.deviceId, scopes);
         }
         await syncPendingApprovalsForDevice(device);
-        if (!device.modelCatalogLoaded) {
-          await loadModelCatalogForDevice(device);
-        }
       } finally {
         device.reconnectInFlight = false;
         if (device.reconnectQueued && !device.disposed) {
@@ -873,7 +890,6 @@ export function createPairedComputerChatBackendCore(
         void sendDeclaredScopesToDevice(device);
         void sendDeclaredInterestToDevice(device);
         void syncPendingApprovalsForDevice(device);
-        void loadModelCatalogForDevice(device);
       }
       return;
     }
@@ -1148,8 +1164,6 @@ export function createPairedComputerChatBackendCore(
       holdPromise,
       declaredScopes: [...persistedScopes],
       declaredInterest: persistedInterest,
-      modelCatalogLoaded: false,
-      modelCatalogPromise: null,
       reconnectInFlight: false,
       reconnectQueued: false,
       approvalSyncSeq: 0,
@@ -1367,6 +1381,42 @@ export function createPairedComputerChatBackendCore(
     );
   }
 
+  function respondApprovalWithFence(
+    fence: PairedFenceToken,
+    req: PairedApprovalResponse,
+  ): Promise<boolean> {
+    const target = parsePairedDeviceTarget(req);
+    const payload = buildOneWindowApprovalResponse({
+      target,
+      requestId: req.requestId,
+      decision: req.decision,
+      policyRevision: req.policyRevision,
+    });
+    return dispatchToDevice(
+      fence,
+      target.deviceId,
+      'answerApprovals',
+      'approval:respond',
+      [payload],
+      isBooleanPayload,
+    );
+  }
+
+  function setModeWithFence(
+    fence: PairedFenceToken,
+    req: PairedChatModeChange,
+  ): Promise<ChatCommandResult> {
+    const target = parsePairedDeviceTarget(req);
+    return dispatchToDevice(
+      fence,
+      target.deviceId,
+      'modes',
+      'chat:command',
+      [buildOneWindowModesPatchEnvelope({ target, setting: req.setting })],
+      isChatCommandResultPayload,
+    );
+  }
+
   function setModelSelectionModeWithFence(
     fence: PairedFenceToken,
     req: PairedChatModelSelectionMode,
@@ -1380,6 +1430,68 @@ export function createPairedComputerChatBackendCore(
       [buildOneWindowModelSelectionPatchEnvelope({ target, mode: req.mode })],
       isChatCommandResultPayload,
     );
+  }
+
+  function setPluginSelectionsWithFence(
+    fence: PairedFenceToken,
+    req: PairedChatPluginSelectionsChange,
+  ): Promise<ChatCommandResult> {
+    const target = parsePairedDeviceTarget(req);
+    const envelope = buildOneWindowPluginSelectionsPatchEnvelope({
+      target,
+      selections: req.selections,
+    });
+    if (envelope === null)
+      return Promise.reject(
+        new Error("These plugins can't be chosen from this window."),
+      );
+    return dispatchToDevice(
+      fence,
+      target.deviceId,
+      'settings',
+      'chat:command',
+      [envelope],
+      isChatCommandResultPayload,
+    );
+  }
+
+  async function readPluginCatalog(
+    projectId: string,
+  ): Promise<RemoteControlPluginCatalog> {
+    const project = parsePairedDeviceProject(projectId);
+    return withHeldDevice(project.deviceId, 'pluginCatalog', async (device) => {
+      const raw = await invokeDevice(
+        device.api,
+        project.deviceId,
+        'plugin-catalog:list',
+        [{ projectId: project.projectId }],
+        isRecord,
+      );
+      return requireConfirmedAccount(pluginCatalogFromResult(raw));
+    });
+  }
+
+  async function readPluginSelections(req: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }): Promise<RemoteControlChatTabPluginSelections> {
+    const target = parsePairedDeviceTarget(req);
+    return withHeldDevice(target.deviceId, 'chats', async (device) => {
+      const raw = await invokeDevice(
+        device.api,
+        target.deviceId,
+        'chat:get-state',
+        [{ projectId: target.projectId, worktreeId: target.worktreeId }],
+        isChatStateSnapshotPayload,
+      );
+      const tab = raw.tabsFile.tabs.find((entry) => entry.id === target.chatId);
+      const selections =
+        tab === undefined ? null : pairedPluginSelections(tab.pluginSelections);
+      if (selections === null)
+        throw new Error("That computer's plugin selections couldn't be read.");
+      return requireConfirmedAccount(selections);
+    });
   }
 
   async function cancelWithFence(
@@ -1498,7 +1610,6 @@ export function createPairedComputerChatBackendCore(
         }
         const snapshot = qualifyChatStateSnapshot(scope.deviceId, raw);
         recordSnapshotRuntime(snapshot);
-        void loadModelCatalogForDevice(device);
         void syncPendingApprovalsForDevice(device);
         return snapshot;
       }).then(
@@ -1775,6 +1886,10 @@ export function createPairedComputerChatBackendCore(
           const fence = fences[i];
           const outcome = settled[i];
           if (!fence || !outcome) continue;
+          // One computer's list, read to settle one card: a failed read is
+          // not an empty list (CAN-8566).
+          if (outcome.status === 'rejected' && targetDeviceId !== null)
+            throw outcome.reason;
           if (outcome.status === 'rejected') {
             reportClientAppError(outcome.reason);
             continue;
@@ -1917,16 +2032,6 @@ export function createPairedComputerChatBackendCore(
     await Promise.all(writes);
   }
 
-  async function loadModelCatalog(deviceId: string): Promise<void> {
-    const api = options.getApi();
-    if (api === null) return;
-    await withHeldDevice(deviceId, 'composer', (device) =>
-      loadModelCatalogForDevice(device),
-    ).catch((error: unknown) => {
-      if (!isCapabilityUnavailable(error)) reportClientAppError(error);
-    });
-  }
-
   function reacquireRemoteControlOffDevices(): void {
     if (options.getApi() === null) return;
     // A computer whose first hold failed never reported remote-control-off,
@@ -2050,11 +2155,15 @@ export function createPairedComputerChatBackendCore(
       cancel: cancelWithFence,
       changeModel: changeModelWithFence,
       setModelSelectionMode: setModelSelectionModeWithFence,
+      setMode: setModeWithFence,
+      setPluginSelections: setPluginSelectionsWithFence,
       acknowledgeReadState: acknowledgeReadStateWithFence,
+      respondApproval: respondApprovalWithFence,
     },
+    readPluginCatalog,
+    readPluginSelections,
     releaseHeldUpdates,
     setInterest,
-    loadModelCatalog,
     reacquireRemoteControlOffDevices,
     forgetFailedOpenScope,
     closeAll,

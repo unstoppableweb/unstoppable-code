@@ -20,15 +20,17 @@ const file = (
 ): SpeechModelFile => ({ path: `${directory}/${name}`, sizeBytes, sha256 });
 
 function entry(
-  model: Omit<SpeechModelManifestEntry, 'sizeBytes'>,
+  model: Omit<SpeechModelManifestEntry, 'sizeBytes' | 'source'>,
 ): SpeechModelManifestEntry {
   return {
     ...model,
+    source: 'recognition',
     sizeBytes: model.files.reduce((total, f) => total + f.sizeBytes, 0),
   };
 }
 
 const MEDIUM = 'medium-streaming-en/quantized_26_11_02';
+const VOICE_MODE_MEDIUM = 'medium-streaming-en/quantized_26_07_30';
 const SMALL = 'small-streaming-en/quantized_26_11_02';
 
 export const MOONSHINE_MEDIUM_STREAMING_EN = entry({
@@ -147,16 +149,80 @@ export const MOONSHINE_SMALL_STREAMING_EN = entry({
   ],
 });
 
+/**
+ * The recognition model voice mode's speech engine reads (CAN-8468). The
+ * engine (`@moonshine-ai/moonshine-wasm` 0.1.6, its newest release) loads
+ * one `frontend.ort`, which `quantized_26_11_02` splits into a model and its
+ * weights, so voice mode pins the version before the split. Sizes and
+ * sha256 were taken from Moonshine's own server over HTTPS, without
+ * redirects, on 2026-12-01.
+ */
+export const MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE = entry({
+  id: 'moonshine-medium-streaming-en-quantized_26_07_30',
+  displayName: 'English (medium)',
+  architecture: 'medium-streaming',
+  language: 'en',
+  license: 'MIT',
+  files: [
+    file(
+      VOICE_MODE_MEDIUM,
+      'adapter.ort',
+      3651296,
+      '3f2a287def57cc094367a0eec3c4f5fc36a32ec420e86764b696920991b20281',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'cross_kv.ort',
+      11643776,
+      '642f6e21cd305be79342207c6f9e6b681d469d55bc48c72b27b84846fb71fd1e',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'decoder_kv.ort',
+      146972408,
+      '193bb366492b74fc4ad338c6778e8d8eb916aaa11b5aa264f9057f4db7759486',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'encoder.ort',
+      94705376,
+      '12915e76ebac7dd287c5ea63965d06103a53ba1ce242a4a34f318f3958c60c37',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'frontend.ort',
+      47467576,
+      '100a4cbc1e96f4f5586330ff60d5f6240813dbb399a0b9c6a187a9491ab716cc',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'streaming_config.json',
+      513,
+      '28e83b7a28e91472692a035e0dae3116422ae43aeb2bef5ed822c44ce89b88af',
+    ),
+    file(
+      VOICE_MODE_MEDIUM,
+      'tokenizer.bin',
+      249974,
+      '6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d',
+    ),
+  ],
+});
+
 /** Every model this version knows, by id. */
 export const SPEECH_MODEL_MANIFEST: Readonly<
   Record<string, SpeechModelManifestEntry>
 > = {
   [MOONSHINE_MEDIUM_STREAMING_EN.id]: MOONSHINE_MEDIUM_STREAMING_EN,
   [MOONSHINE_SMALL_STREAMING_EN.id]: MOONSHINE_SMALL_STREAMING_EN,
+  [MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE.id]:
+    MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE,
 };
 
 /**
- * The model this version installs. `medium-streaming` is the default (D2);
- * switching to `small-streaming` is a change here, not in the helper.
+ * The model this version installs for Linux dictation. `medium-streaming`
+ * is the default (D2); switching to `small-streaming` is a change here, not
+ * in the helper. Elsewhere the store's recognition model serves only voice
+ * mode, which installs {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE}.
  */
 export const DEFAULT_SPEECH_MODEL = MOONSHINE_MEDIUM_STREAMING_EN;

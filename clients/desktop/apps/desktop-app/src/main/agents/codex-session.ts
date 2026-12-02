@@ -234,7 +234,10 @@ import { BUILTIN_APP_PLUGIN_NAME } from '../plugins/codex-plugin-compat';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  logMainProcessError,
+  logMainProcessWarn,
+} from '../lib/main-process-logging';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
   getFileCommentsInSession,
@@ -1626,8 +1629,14 @@ export class CodexProvider implements AgentProvider {
         client?.getAppliedThinkingLevel(turnId),
       getSteeringTarget: () => client?.getSteeringTarget(),
       getSteeringWorkingDirectory: () => opts.cwd,
-      submitSteeringInput: (text, attemptId, userMessageId, target) =>
-        client?.submitSteeringInput(text, attemptId, target, userMessageId) ??
+      submitSteeringInput: (text, attemptId, userMessageId, target, handoff) =>
+        client?.submitSteeringInput(
+          text,
+          attemptId,
+          target,
+          userMessageId,
+          handoff,
+        ) ??
         Promise.resolve({
           kind: 'rejected',
           attemptId,
@@ -2069,33 +2078,40 @@ export class CodexProvider implements AgentProvider {
         if (admission && typeof admission.then === 'function') {
           sideAdmissions.push(admission);
         }
-        void (async (): Promise<void> => {
-          const interruptedUserMessageId = activeTurn?.userMessageId;
-          const detectedAt = Date.now();
-          const usageResumeAccountEmail =
-            peekProviderAccountIdentity('codex')?.accountEmail;
-          const workspace = await resolveWorkspaceRecordingSnapshot(
-            opts.projectId,
-          );
-          await recordUsageLimitedChat(
-            buildUsageLimitedEntry({
-              interruptedUserMessageId,
-              projectId: opts.projectId,
-              worktreeId: opts.worktreeId,
-              chatId: opts.chatId,
-              provider: 'codex',
-              detectedAt,
-              usageResumeAccountEmail,
-              resumeReason,
-              ...(typeof quota.resetsAt === 'number'
-                ? { resetsAt: quota.resetsAt }
-                : {}),
-              workspaceName: workspace.name,
-              ...(workspace.type ? { workspaceType: workspace.type } : {}),
-              chatTitle: '',
-            }),
-          );
-        })();
+        // Recorded before this event, and so before the turn ends, reaches
+        // the chat: the notice reads the record again once the turn ends
+        // (CAN-8413). A failed write never holds the event back.
+        sideAdmissions.push(
+          (async (): Promise<void> => {
+            const interruptedUserMessageId = activeTurn?.userMessageId;
+            const detectedAt = Date.now();
+            const usageResumeAccountEmail =
+              peekProviderAccountIdentity('codex')?.accountEmail;
+            const workspace = await resolveWorkspaceRecordingSnapshot(
+              opts.projectId,
+            );
+            await recordUsageLimitedChat(
+              buildUsageLimitedEntry({
+                interruptedUserMessageId,
+                projectId: opts.projectId,
+                worktreeId: opts.worktreeId,
+                chatId: opts.chatId,
+                provider: 'codex',
+                detectedAt,
+                usageResumeAccountEmail,
+                resumeReason,
+                ...(typeof quota.resetsAt === 'number'
+                  ? { resetsAt: quota.resetsAt }
+                  : {}),
+                workspaceName: workspace.name,
+                ...(workspace.type ? { workspaceType: workspace.type } : {}),
+                chatTitle: '',
+              }),
+            );
+          })().catch((error: unknown) => {
+            logMainProcessError('Failed to record a usage-limited chat', error);
+          }),
+        );
       }
       if (resumeReason === 'authentication' && accountScope === 'native') {
         // A stale credential can keep the cached status at signed in while

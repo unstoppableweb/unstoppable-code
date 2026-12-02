@@ -19,6 +19,7 @@
 /* eslint-disable react-refresh/only-export-components -- exports the pure
    `resolveUsagePanelSizeMode` resolver alongside the component for direct
    unit testing (same posture as the panel registry module). */
+import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import { memo, useEffect, useRef, useState, type JSX } from 'react';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
@@ -206,7 +207,13 @@ export const UsagePanel = memo(function UsagePanel({
   // provider accounts, so the active chat has no account of its own here.
   const runsOnLocalAccounts =
     useScopeCapabilities({ projectId }).subscriptionProviders === true;
-  const cloudActiveChat = variant === 'active-chat' && !runsOnLocalAccounts;
+  // A task on another computer runs its chats there, on whichever account or
+  // AI Credits route that computer chose, so this computer's usage doesn't
+  // apply (CAN-8568; CAN-8588 shows its usage).
+  const pairedActiveChat =
+    variant === 'active-chat' && isPairedComputerTask(projectId);
+  const cloudActiveChat =
+    variant === 'active-chat' && !runsOnLocalAccounts && !pairedActiveChat;
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const { updatedAt, refreshing, refresh } = useUsageRefresh({
@@ -255,9 +262,10 @@ export const UsagePanel = memo(function UsagePanel({
   const antigravityEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
   );
-  const activeProvider = cloudActiveChat
-    ? null
-    : resolveActiveProvider(variant, activeChatProvider);
+  const activeProvider =
+    cloudActiveChat || pairedActiveChat
+      ? null
+      : resolveActiveProvider(variant, activeChatProvider);
   const showOpenCode =
     opencodeEnabled &&
     usage.openCodeAccounts !== undefined &&
@@ -289,14 +297,26 @@ export const UsagePanel = memo(function UsagePanel({
         data-testid="usage-panel-cards"
         className={`flex min-h-0 flex-1 flex-col gap-6 overflow-auto py-3 ${padX}`}
       >
-        <UsageUpdatedLine
-          updatedAt={updatedAt}
-          nowMs={nowMs}
-          refreshing={refreshing}
-          onRefresh={refresh}
-        />
+        {/* The other computer's usage isn't this computer's to refresh. */}
+        {!pairedActiveChat && (
+          <UsageUpdatedLine
+            updatedAt={updatedAt}
+            nowMs={nowMs}
+            refreshing={refreshing}
+            onRefresh={refresh}
+          />
+        )}
         <InterruptedSessionsNotice />
-        {cloudActiveChat ? (
+        {pairedActiveChat ? (
+          <p
+            data-testid="usage-panel-paired-chat"
+            className="text-s fg-secondary text-pretty"
+          >
+            {
+              "This chat runs on the other computer. Its usage isn't available here."
+            }
+          </p>
+        ) : cloudActiveChat ? (
           <p
             data-testid="usage-panel-cloud-chat"
             className="text-s fg-secondary"

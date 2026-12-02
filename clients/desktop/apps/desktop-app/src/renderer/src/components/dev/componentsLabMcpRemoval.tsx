@@ -166,10 +166,11 @@ export function McpRemovalSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel title={scenario}>
         <p className="text-pretty">
-          Open repair, select a discovered ID, inspect, then review the
-          destructive confirmation. An empty ID disables inspection; type an
-          invalid ID to see validation. Hover, press, and keyboard-focus the
-          real controls. Busy fixtures settle after three seconds.
+          Open repair, choose a listed server, check it, then review the
+          destructive confirmation. No choice disables Check server; choose
+          Enter its ID and type an invalid ID to see validation. Hover, press,
+          and keyboard-focus the real controls. Busy fixtures settle after three
+          seconds.
         </p>
         <McpRemovalRepair key={scenario} client={client} />
       </SpecimenPanel>

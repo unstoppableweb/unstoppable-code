@@ -111,7 +111,14 @@ import {
   lastAcknowledgedShownPairedChat,
   noteShownPairedChat,
 } from './chat/shown-paired-chat';
-import { subscribeChatPanelVisibility } from '@/lib/worktree-layout-prefs';
+import {
+  isWorktreeChatPage,
+  subscribeChatPanelVisibility,
+} from '@/lib/worktree-layout-prefs';
+import {
+  isWorktreeSurfaceCovered,
+  subscribeWorktreeSurfaceCover,
+} from '@/lib/worktreeSurfaceCover';
 import { setVisibleContext } from '@/lib/osNotifications';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { subscribeStandaloneChatArchiveOverlay } from './standaloneChatVisibility';
@@ -457,6 +464,19 @@ function computeVisibleContext(state: ChatState): {
 
 let disposeVisibleContextSync: (() => void) | null = null;
 
+/**
+ * Entering a page that shows the selected task's chat is seeing it. App runs
+ * this once the page's panels commit, so the chat panel's visibility is
+ * current.
+ */
+export function acknowledgeWorktreeChatPageEntry(
+  previousPage: string,
+  page: string,
+): void {
+  if (!isWorktreeChatPage(page) || isWorktreeChatPage(previousPage)) return;
+  useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+}
+
 export function initializeVisibleContextSync(): () => void {
   if (disposeVisibleContextSync) {
     return disposeVisibleContextSync;
@@ -561,7 +581,21 @@ export function initializeVisibleContextSync(): () => void {
     else state.acknowledgeShownPairedChat();
   });
 
+  // Closing an archive or shared-container page shows the task's chat again
+  // (CAN-8362). One can close as the next opens in the same action (Past
+  // shares), so the read waits a tick and acknowledges only if still shown.
+  let surfaceCovered = isWorktreeSurfaceCovered();
+  const unsubscribeSurfaceCover = subscribeWorktreeSurfaceCover(() => {
+    const wasCovered = surfaceCovered;
+    surfaceCovered = isWorktreeSurfaceCovered();
+    if (!wasCovered || surfaceCovered) return;
+    setTimeout(() => {
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+    }, 0);
+  });
+
   disposeVisibleContextSync = (): void => {
+    unsubscribeSurfaceCover();
     unsubscribeShownPairedPanel();
     unsubscribeChatStore();
     unsubscribeAppAdvisorDockCover();

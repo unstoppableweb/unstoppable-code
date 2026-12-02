@@ -27,6 +27,10 @@ import {
   isWorkspaceLayoutMode,
   normalizeStringArray,
   normalizePromotionalNotifications,
+  VOICE_ID_PATTERN,
+  VOICE_SPEAKING_SPEED_MAX,
+  VOICE_MICROPHONE_ID_MAX_LENGTH,
+  VOICE_SPEAKING_SPEED_MIN,
   type PreferencesData,
 } from '@canopy/protocol/preferences';
 import {
@@ -94,6 +98,7 @@ import {
   normalizeProviderModelConfigDefaults,
   normalizeLastResolvedLaneByScope,
   isLocalModelChoice,
+  normalizePersistableModelSelection,
   normalizePersistableModelSelectionOrDefault,
   normalizeTaskModelSelectionOrDefault,
   normalizeUserSelectedModel,
@@ -1061,6 +1066,27 @@ function normalizeDomainPreferenceFields(
       : {}),
     ...(typeof data?.closeToTrayDisclosedAt === 'string'
       ? { closeToTrayDisclosedAt: data.closeToTrayDisclosedAt }
+      : {}),
+    ...(typeof data?.voiceReadAloudVoice === 'string' &&
+    VOICE_ID_PATTERN.test(data.voiceReadAloudVoice)
+      ? { voiceReadAloudVoice: data.voiceReadAloudVoice }
+      : {}),
+    ...(typeof data?.voiceSpeakingSpeed === 'number' &&
+    data.voiceSpeakingSpeed >= VOICE_SPEAKING_SPEED_MIN &&
+    data.voiceSpeakingSpeed <= VOICE_SPEAKING_SPEED_MAX
+      ? { voiceSpeakingSpeed: data.voiceSpeakingSpeed }
+      : {}),
+    ...(() => {
+      const model = normalizePersistableModelSelection(data?.voiceAgentModel);
+      return model === null ? {} : { voiceAgentModel: model };
+    })(),
+    ...(typeof data?.voiceHandoffAsksFirst === 'boolean'
+      ? { voiceHandoffAsksFirst: data.voiceHandoffAsksFirst }
+      : {}),
+    ...(typeof data?.voiceMicrophoneDeviceId === 'string' &&
+    data.voiceMicrophoneDeviceId.length > 0 &&
+    data.voiceMicrophoneDeviceId.length <= VOICE_MICROPHONE_ID_MAX_LENGTH
+      ? { voiceMicrophoneDeviceId: data.voiceMicrophoneDeviceId }
       : {}),
     mcpHttpAuthDefaultHandler:
       data?.mcpHttpAuthDefaultHandler === 'canopy' ||

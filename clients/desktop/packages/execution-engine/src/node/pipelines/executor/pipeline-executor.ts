@@ -10,6 +10,15 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { readLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { resolveLocalSandboxDisposition } from '@canopy/core-platform/local-sandbox/settings';
+import {
+  createLocalSandboxStore,
+  LocalSandboxStateError,
+  readSandboxWorktree,
+} from '@canopy/core-platform/local-sandbox/store';
+import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import { validateId } from '@canopy/execution-engine/node/lib/validation';
 import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import { normalizeAgentModelConfig } from '@canopy/execution-engine/execution-types';
 import type { UsageInitiationSource } from '@canopy/execution-engine/types/observability';
@@ -243,11 +252,16 @@ async function resolveReplayScopeAndTarget(
     ExecutionOptions,
     'runtime' | 'cwd' | 'scope' | 'projectId' | 'worktreeId'
   >,
-  run: { executionId: string; parentExecutionId: string | undefined },
+  run: {
+    executionId: string;
+    parentExecutionId: string | undefined;
+    prepareWorkspace?: boolean;
+  },
 ): Promise<{
   scope: PipelineExecutionScope;
   target: ResolvedPipelineExecutionTarget;
   cwd: string;
+  globalWorkspaceDir: string | undefined;
 }> {
   const scope =
     state.scope ??
@@ -272,20 +286,40 @@ async function resolveReplayScopeAndTarget(
     );
   }
   await validateResolvedExecutionTarget(options.runtime, target);
+  const sourceScratch = getGlobalExecutionWorkspaceDir(
+    options.runtime.executionsDir,
+    state.id,
+  );
+  const keptWorkspace =
+    state.global_workspace_dir === sourceScratch
+      ? undefined
+      : state.global_workspace_dir;
+  const globalWorkspaceDir =
+    target.scope === 'global'
+      ? (keptWorkspace ??
+        (state.cwd === sourceScratch ||
+        state.global_workspace_dir === sourceScratch
+          ? getGlobalExecutionWorkspaceDir(
+              options.runtime.executionsDir,
+              run.executionId,
+            )
+          : topLevelGlobalWorkspaceDir({
+              scope,
+              target,
+              parentExecutionId: run.parentExecutionId,
+              projectId: state.project_id,
+              worktreeId: state.worktree_id,
+              executionsDir: options.runtime.executionsDir,
+              executionId: run.executionId,
+            })))
+      : undefined;
+  if (globalWorkspaceDir !== undefined && run.prepareWorkspace !== false)
+    await fsp.mkdir(globalWorkspaceDir, { recursive: true });
   return {
     scope,
     target,
-    cwd: await resolveTopLevelGlobalCwd({
-      scope,
-      target,
-      parentExecutionId: run.parentExecutionId,
-      projectId: state.project_id,
-      worktreeId: state.worktree_id,
-      executionsDir: options.runtime.executionsDir,
-      executionId: run.executionId,
-      globalWorkspaceDir: state.global_workspace_dir,
-      cwd: cwdForResolvedTarget(target, options.cwd),
-    }),
+    cwd: globalWorkspaceDir ?? cwdForResolvedTarget(target, options.cwd),
+    globalWorkspaceDir,
   };
 }
 
@@ -351,18 +385,83 @@ function topLevelGlobalWorkspaceDir(
   );
 }
 
-async function resolveTopLevelGlobalCwd(
-  facts: TopLevelGlobalRunFacts & {
-    executionsDir: string;
-    executionId: string;
-    globalWorkspaceDir?: string;
-    cwd: string;
-  },
-): Promise<string> {
-  const workspaceDir = topLevelGlobalWorkspaceDir(facts);
-  if (workspaceDir === undefined) return facts.cwd;
-  await fsp.mkdir(workspaceDir, { recursive: true });
-  return workspaceDir;
+async function readParentWorkflowScratch(
+  executionsDir: string,
+  parentExecutionId: string,
+): Promise<string | undefined> {
+  const parent = await loadExecutionState(parentExecutionId, executionsDir);
+  if (!parent || (parent.target?.scope ?? parent.scope) !== 'global') return;
+  const scratch =
+    parent.global_workspace_dir ??
+    getGlobalExecutionWorkspaceDir(executionsDir, parent.id);
+  if (scratch !== parent.cwd) return;
+  try {
+    return (await fsp.stat(scratch)).isDirectory() ? scratch : undefined;
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )
+      return;
+    throw error;
+  }
+}
+
+async function bindPipelineSandbox(
+  target: ResolvedPipelineExecutionTarget,
+  executionsDir: string,
+  executionId: string,
+  globalWorkspaceDir: string | undefined,
+  parentExecutionId?: string,
+): Promise<string | undefined> {
+  const dataRoot = getCanopyDataDir();
+  if (!(await readLocalSandboxEnabled(dataRoot))) return globalWorkspaceDir;
+  const kind =
+    target.scope === 'global'
+      ? 'global-workflow'
+      : target.scope === 'worktree'
+        ? 'worktree'
+        : 'directory-workflow';
+  const disposition = resolveLocalSandboxDisposition(true, kind);
+  if (disposition === 'unbound') return globalWorkspaceDir;
+  if (disposition === 'refused')
+    throw new LocalSandboxStateError(
+      'sandbox_worktree_required',
+      'Choose a worktree to run this workflow with Local sandbox.',
+    );
+  const store = createLocalSandboxStore({ dataRoot });
+  if (target.scope === 'worktree') {
+    const { workspace_id: projectId, worktree_id: worktreeId } = target;
+    const { createdAt: worktreeCreatedAt, rootDir } = await readSandboxWorktree(
+      dataRoot,
+      projectId,
+      worktreeId,
+    );
+    await store.trusted.bindOwner(
+      {
+        kind: 'job',
+        projectId,
+        worktreeId,
+        worktreeCreatedAt,
+        ownerId: executionId,
+      },
+      rootDir,
+    );
+    return;
+  }
+  const scratch =
+    globalWorkspaceDir ??
+    (parentExecutionId === undefined
+      ? undefined
+      : await readParentWorkflowScratch(executionsDir, parentExecutionId)) ??
+    getGlobalExecutionWorkspaceDir(executionsDir, executionId);
+  await store.trusted.bindOwner(
+    { kind: 'global-job', ownerId: executionId },
+    scratch,
+  );
+  return scratch;
 }
 
 async function cleanupExecutionTempDir(
@@ -3087,7 +3186,8 @@ export async function executePipeline(
     options,
   );
   const executionId = options.executionId ?? createPipelineExecutionId();
-  const globalWorkspaceDir = topLevelGlobalWorkspaceDir({
+  validateId(executionId, 'executionId');
+  const topLevelScratch = topLevelGlobalWorkspaceDir({
     scope: resolvedExecution.scope,
     target: resolvedExecution.target,
     parentExecutionId: options.parentExecutionId,
@@ -3097,11 +3197,25 @@ export async function executePipeline(
     executionId,
     globalWorkspaceDir: options.globalWorkspaceDir,
   });
+  const globalWorkspaceDir = await bindPipelineSandbox(
+    resolvedExecution.target,
+    options.runtime.executionsDir,
+    executionId,
+    resolvedExecution.target.scope === 'global'
+      ? (options.globalWorkspaceDir ?? topLevelScratch)
+      : undefined,
+    options.parentExecutionId,
+  );
   const executionOptions: ExecutionOptions = {
     ...options,
     scope: resolvedExecution.scope,
     target: resolvedExecution.target,
     cwd: globalWorkspaceDir ?? options.cwd,
+    globalWorkspaceDir:
+      globalWorkspaceDir ===
+      getGlobalExecutionWorkspaceDir(options.runtime.executionsDir, executionId)
+        ? undefined
+        : globalWorkspaceDir,
   };
   const pluginCollectionState = await resolveExecutionPluginCollections(
     normalizedPipeline,
@@ -3739,6 +3853,7 @@ export async function rerunPipelineExecution(
   assertRerunnableExecution(sourceState);
 
   const executionId = options.executionId ?? randomUUID();
+  validateId(executionId, 'executionId');
   const rerunEventInput = buildRerunEventInput(sourceState);
   const rerunPipelineSnapshot = options.pipelineOverride
     ? normalizePipeline(options.pipelineOverride, {
@@ -3776,8 +3891,21 @@ export async function rerunPipelineExecution(
     },
     options,
     // A rerun is a new top-level run with its own folder.
-    { executionId, parentExecutionId: undefined },
+    { executionId, parentExecutionId: undefined, prepareWorkspace: false },
   );
+  const globalWorkspaceDir = await bindPipelineSandbox(
+    replayTarget.target,
+    options.runtime.executionsDir,
+    executionId,
+    replayTarget.globalWorkspaceDir,
+  );
+  const cwd = globalWorkspaceDir ?? replayTarget.cwd;
+  const topLevelScratch = getGlobalExecutionWorkspaceDir(
+    options.runtime.executionsDir,
+    executionId,
+  );
+  if (globalWorkspaceDir !== undefined)
+    await fsp.mkdir(globalWorkspaceDir, { recursive: true });
   const materializedEventData = await materializeEventData(
     rerunEventInput,
     options.runtime.executionsDir,
@@ -3821,7 +3949,7 @@ export async function rerunPipelineExecution(
       childPipelineAuthorizations:
         options.childPipelineAuthorizations ??
         sourceState.child_pipeline_authorizations,
-      cwd: replayTarget.cwd,
+      cwd,
       scope: replayTarget.scope,
       target: replayTarget.target,
       executionCheckoutRoot: replayExecutionCheckoutRoot(sourceState, options),
@@ -3838,9 +3966,10 @@ export async function rerunPipelineExecution(
         ? { pipelineSource: sourceState.pipeline_source }
         : {}),
       // A rerun works in the source run's kept workspace (CAN-6317).
-      ...(sourceState.global_workspace_dir === undefined
-        ? {}
-        : { globalWorkspaceDir: sourceState.global_workspace_dir }),
+      ...(globalWorkspaceDir !== undefined &&
+      globalWorkspaceDir !== topLevelScratch
+        ? { globalWorkspaceDir }
+        : {}),
       env: {
         ...stripReplayManagedEnv(sourceState.env),
         ...stripExecutorManagedEnv(options.env),
@@ -3942,7 +4071,7 @@ export async function rerunPipelineExecution(
   return executeState(state, {
     ...options,
     executionId,
-    cwd: replayTarget.cwd,
+    cwd,
     scope: replayTarget.scope,
     target: replayTarget.target,
     pipelinePackageOverlay,

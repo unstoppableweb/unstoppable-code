@@ -159,20 +159,24 @@ export function RemoteControlPairing({
         error={error}
         testId={`${testIdPrefix}-error`}
       />
-      <div className="flex items-center justify-end gap-2">
-        {actions.map((action, index) => (
-          <Button
-            key={action.testId ?? index}
-            variant={action.primary === true ? 'primary' : 'secondary'}
-            size="lg"
-            disabled={action.disabled === true}
-            onClick={action.onSelect}
-            data-testid={action.testId}
-          >
-            {action.label}
-          </Button>
-        ))}
-      </div>
+      {/* No actions, no row: an empty row would still take the stack's gap
+          and leave more space under the step than over it. */}
+      {actions.length === 0 ? null : (
+        <div className="flex items-center justify-end gap-2">
+          {actions.map((action, index) => (
+            <Button
+              key={action.testId ?? index}
+              variant={action.primary === true ? 'primary' : 'secondary'}
+              size="lg"
+              disabled={action.disabled === true}
+              onClick={action.onSelect}
+              data-testid={action.testId}
+            >
+              {action.label}
+            </Button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -314,12 +318,16 @@ function ChooseComputer({
       ) : step.searching ? (
         <StatusLine testId={statusTestId}>Looking for computers…</StatusLine>
       ) : (
-        <EmptyState
-          testId={`${testIdPrefix}-empty`}
-          inset="none"
-          title="No computers ready to pair"
-          subtitle={step.emptyHint}
-        />
+        // Room above and below the message, so it sits in the dialog
+        // rather than against its header (Daniil, 2026-11-30).
+        <div className="py-8">
+          <EmptyState
+            testId={`${testIdPrefix}-empty`}
+            inset="none"
+            title="No computers ready to pair"
+            subtitle={step.emptyHint}
+          />
+        </div>
       )}
     </>
   );

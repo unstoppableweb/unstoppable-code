@@ -50,6 +50,7 @@ import {
   SidebarItemGroupRefusalError,
 } from '../services/sidebar-item-groups-service';
 import {
+  BOT_GROUPS_UNAVAILABLE_MESSAGE,
   resolveTask,
   type PipelineHostOwnerCheck,
 } from './host-task-resolution';
@@ -147,8 +148,13 @@ async function runMoveToGroup(
   assertTargetOwner: PipelineHostOwnerCheck,
   signal: AbortSignal,
 ): Promise<PipelineHostActionResult> {
-  const { target, scope } = await resolveTask(inputs.task);
+  const { target, scope } = await resolveTask(inputs.task, caller);
   await assertTargetOwner(caller, target);
+  if (scope === null)
+    throw new PipelineHostRefusal(
+      'unsupported_action',
+      BOT_GROUPS_UNAVAILABLE_MESSAGE,
+    );
   // The executor has already reported a withdrawn step; don't start a sidebar change after it.
   signal.throwIfAborted();
   const outputs = await applyGroupTarget(

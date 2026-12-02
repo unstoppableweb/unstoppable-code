@@ -1,4 +1,5 @@
 /** Process-local dispatch capabilities; never serialized or accepted from clients. */
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { ChatTurnStateScope } from './chat-turn-state-handoff';
 import {
   evaluateTurnAdmission,
@@ -29,10 +30,26 @@ export const CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE =
 export const CHAT_ANSWER_WAIT_CLOSED_MESSAGE =
   'This question is no longer waiting for an answer.';
 
+/** A paired main window's sidebar edit whose pairing went (CAN-8093). */
+export const SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE =
+  'The paired session no longer authorizes this change.';
+
 export class ChatSendAuthorizationRevokedError extends Error {
   constructor(message = CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE) {
     super(message);
     this.name = 'ChatSendAuthorizationRevokedError';
+  }
+}
+
+/**
+ * A same-id replay of a send whose prompt the queue removed after a refusal
+ * (CAN-7877). It can never be sent, so the queue retires its row, as for a
+ * revoked remote row, instead of retrying it.
+ */
+export class ChatSendPromptWithdrawnError extends Error {
+  constructor() {
+    super('This message was withdrawn. Send it again.');
+    this.name = 'ChatSendPromptWithdrawnError';
   }
 }
 
@@ -43,6 +60,64 @@ export function assertChatPairingAuthorized(
   if (canCommit?.() === false) {
     throw new ChatSendAuthorizationRevokedError(message);
   }
+}
+
+/**
+ * A provider event's commit held to its sender's pairing (CAN-7877): spread
+ * into `ingestProviderEvent`, it refuses the commit once the pairing is gone.
+ * With no check (a local send) it adds nothing.
+ */
+export function pairingCheckAtPublish(
+  canCommit: ChatPairingCheck | undefined,
+): {
+  beforePublish?: () => void;
+} {
+  return canCommit
+    ? { beforePublish: (): void => assertChatPairingAuthorized(canCommit) }
+    : {};
+}
+
+/**
+ * The provider handoff of a send held to its sender's pairing (CAN-7877): the
+ * last check before anything leaves this computer. A refused check throws and
+ * `send` never runs; with no check (a local send) `send` runs as before.
+ */
+export function handOffWithPairingCheck<Result>(
+  canCommit: ChatPairingCheck | undefined,
+  send: () => Result,
+): Result {
+  assertChatPairingAuthorized(canCommit);
+  return send();
+}
+
+/**
+ * A paired main window's sidebar edit whose pairing went (CAN-8093): an
+ * expected refusal with its own fixed copy, so stable IPC carries its
+ * sentence instead of reporting a defect or generic input copy.
+ */
+export function assertSidebarChangeAuthorized(
+  canCommit: ChatPairingCheck | undefined,
+): void {
+  if (canCommit?.() === false)
+    throw classifyError(
+      new ChatSendAuthorizationRevokedError(
+        SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE,
+      ),
+      'input.remote_sidebar_change_refused',
+    );
+}
+
+/** A remote controller's tracked plan change, held to its pairing (CAN-8632). */
+export function assertPlanChangeAuthorized(
+  canCommit: ChatPairingCheck | undefined,
+): void {
+  if (canCommit?.() === false)
+    throw classifyError(
+      new ChatSendAuthorizationRevokedError(
+        SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE,
+      ),
+      'input.remote_plan_change_refused',
+    );
 }
 
 /** A symbol registry must validate this value; structural shape is not authority. */

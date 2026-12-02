@@ -3,6 +3,7 @@ import {
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/desktop-shared/types';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
@@ -192,13 +193,29 @@ function makeAdmission(
       // its turns are refused at dispatch (`assertCustomBotActive`).
       if (
         record?.kind !== 'custom' ||
-        record.deletedAt !== null ||
-        record.archive?.state === 'archived' ||
+        !isBotLive(record) ||
         (primary !== undefined &&
           (record.primaryChatId !== primary.chatId ||
             record.primaryRevision !== primary.revision))
       )
         throw new DiscoveryError('not_found', 'Bot was not found.');
+    }
+    // An effect bound to the Orchestrator's Primary (BOTS-20) holds only while
+    // Bots are on and the registry still names that Primary at its revision.
+    if (botId === APP_ADVISOR_BOT_ID && primary !== undefined) {
+      const record = isBotsExperimentEnabled()
+        ? getBotRegistryStore()
+            .snapshot()
+            .find((candidate) => candidate.botId === botId)
+        : undefined;
+      if (
+        record?.primaryChatId !== primary.chatId ||
+        record.primaryRevision !== primary.revision
+      )
+        throw new DiscoveryError(
+          'not_found',
+          'The target chat is not available.',
+        );
     }
     return true;
   };

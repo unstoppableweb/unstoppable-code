@@ -9,27 +9,32 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { join, posix } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import {
   SpeechModelInstallError,
   type CoreDictationHost,
+  type SpeechModelFile,
   type SpeechModelInstallProgress,
-  type SpeechModelManifestEntry,
+  type StoredSpeechModel,
 } from '@canopy/core-runtime/dictation';
 
 /*
- * Stores the Linux dictation helper's speech models (CAN-7231):
+ * Stores speech models: the recognition model the Linux dictation helper
+ * and voice features share (CAN-7231), and the synthesis model voice
+ * features speak with (CAN-8467):
  *
  *   <models dir>/<model id>/            a verified model, with .verified.json
  *   <models dir>/.staging/<model id>/   a download in progress
  *
  * Files download into staging, each is checked against its pinned sha256,
- * and only then does the directory move into place in one rename. The helper
- * is only ever given a directory whose marker matches this version's
- * manifest, so a partial or corrupt download never reaches it.
+ * and only then does the directory move into place in one rename. A
+ * recognition model's files sit directly in its directory; a synthesis
+ * model's keep their paths (`kokoro/…`, `en_us/…`). Nothing is ever given a
+ * directory whose marker doesn't match this version's manifest, so a
+ * partial or corrupt download never reaches the helper or the engine.
  */
 
 /** The marker that says a directory holds a verified copy of one model. */
@@ -47,9 +52,12 @@ export type SpeechModelFetch = (
 ) => Promise<Response>;
 
 export interface DesktopDictationHostOptions {
-  /** Whether this host runs a helper that needs a model: Linux only. */
-  readonly supported: boolean;
-  /** `<data dir>/dictation/models`. */
+  /**
+   * Whether a feature on this host needs the store's model now: Linux
+   * dictation, or voice features while they are on.
+   */
+  readonly supported: () => boolean;
+  /** `<data dir>/dictation/models`, shared by every speech model. */
   readonly modelsDir: string;
   /** The download location, or null when this build has none. */
   readonly baseUrl: string | null;
@@ -71,8 +79,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function fileName(path: string): string {
-  const name = posix.basename(path);
+function checkName(name: string): string {
   if (!FILE_NAME.test(name)) {
     throw new SpeechModelInstallError(
       'storage',
@@ -80,6 +87,21 @@ function fileName(path: string): string {
     );
   }
   return name;
+}
+
+/**
+ * Where `file` sits in the model's directory: its name alone for a
+ * recognition model, its whole path for a synthesis model. Every path
+ * segment must be a plain file name, so nothing lands outside the
+ * directory.
+ */
+function installedPath(
+  model: Pick<StoredSpeechModel, 'source'>,
+  file: Pick<SpeechModelFile, 'path'>,
+): string {
+  if (model.source === 'recognition')
+    return checkName(posix.basename(file.path));
+  return join(...file.path.split('/').map(checkName));
 }
 
 function checkId(id: string): string {
@@ -201,9 +223,7 @@ export function createDesktopDictationHost(
     return null;
   }
 
-  async function isInstalled(
-    entry: SpeechModelManifestEntry,
-  ): Promise<boolean> {
+  async function isInstalled(entry: StoredSpeechModel): Promise<boolean> {
     if (!MODEL_ID.test(entry.id)) return false;
     const directory = join(modelsDir, entry.id);
     const marker = await readMarker(directory);
@@ -222,7 +242,8 @@ export function createDesktopDictationHost(
       // The marker's own check stands for the content; a missing or
       // truncated file still disqualifies the directory.
       if (
-        (await sizeOf(join(directory, fileName(file.path)))) !== file.sizeBytes
+        (await sizeOf(join(directory, installedPath(entry, file)))) !==
+        file.sizeBytes
       ) {
         return false;
       }
@@ -373,7 +394,7 @@ export function createDesktopDictationHost(
   }
 
   async function install(
-    entry: SpeechModelManifestEntry,
+    entry: StoredSpeechModel,
     { signal, onProgress }: Parameters<CoreDictationHost['install']>[1],
   ): Promise<void> {
     if (!baseUrl) {
@@ -398,7 +419,7 @@ export function createDesktopDictationHost(
     // start from there.
     let received = 0;
     for (const file of entry.files) {
-      const name = fileName(file.path);
+      const name = installedPath(entry, file);
       const done = await sizeOf(join(staging, name));
       const partial = await sizeOf(join(staging, name + PARTIAL_SUFFIX));
       received +=
@@ -443,7 +464,7 @@ export function createDesktopDictationHost(
     try {
       for (const file of entry.files) {
         if (signal.aborted) throw abortError();
-        const name = fileName(file.path);
+        const name = installedPath(entry, file);
         const finished = join(staging, name);
         // A file only gets its final name after its sha256 matched.
         if ((await sizeOf(finished)) === file.sizeBytes) continue;
@@ -455,6 +476,7 @@ export function createDesktopDictationHost(
           offset = 0;
         }
         if (offset < file.sizeBytes) {
+          await mkdir(dirname(partial), { recursive: true });
           await download(
             joinUrl(baseUrl, file.path),
             partial,
@@ -532,8 +554,8 @@ export function createDesktopDictationHost(
   }
 
   return {
-    supported: () => options.supported,
-    sourceConfigured: () => options.supported && baseUrl !== null,
+    supported: () => options.supported(),
+    sourceConfigured: () => options.supported() && baseUrl !== null,
     isInstalled,
     installedModelIds: async () => {
       // A directory counts only when its marker names it: a model some

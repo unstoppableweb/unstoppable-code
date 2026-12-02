@@ -11,14 +11,23 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
+  isBotId,
   isBotProjectId,
+  projectIdForBotId,
+  type BotId,
 } from '@canopy/protocol/chat-targets';
+import type { BotRecord } from '@canopy/protocol/canopy-core';
+import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   PipelineHostRefusal,
   type MoveToGroupInputs,
 } from '@canopy/execution-engine/pipelines/host-actions';
 import type { SidebarItemGroupScope } from '@canopy/protocol/sidebar';
 import type { PipelineHostActionCaller } from '@canopy/execution-engine/node/pipelines/executor/types';
+import {
+  ADVISOR_ACCESS_DISABLED,
+  ADVISOR_ACCESS_DISABLED_MESSAGE,
+} from '../lib/app-advisor-project-agent-access';
 import {
   readWorkspaceConfigDetailed,
   readWorkspaceWorktreesDetailed,
@@ -35,7 +44,7 @@ export type PipelineHostTarget =
       taskId?: string;
       workspaceType: WorkspaceType;
     }
-  | { kind: 'bot'; botId: typeof APP_ADVISOR_BOT_ID; taskId: string };
+  | { kind: 'bot'; botId: BotId; taskId: string };
 
 /**
  * Owner-policy seam. Throw `PipelineHostRefusal` to refuse; a cross-owner
@@ -48,7 +57,15 @@ export type PipelineHostOwnerCheck = (
 
 export interface ResolvedTask {
   target: PipelineHostTarget;
-  scope: SidebarItemGroupScope;
+  /** Null where sidebar groups aren't available: a custom Bot's tasks. */
+  scope: SidebarItemGroupScope | null;
+}
+
+/** A Bot a workflow step may target: registered, visible and active. */
+export interface ResolvedHostBot {
+  botId: BotId;
+  /** Where its Work Entries and chat tabs live. */
+  projectId: string;
 }
 
 export interface ResolvedHostProject {
@@ -69,6 +86,24 @@ export function projectUnavailable(projectId: string): string {
 export function botUnavailable(botId: string): string {
   return `Bot \`${botId}\` isn't available to this pipeline`;
 }
+
+export const BOTS_OFF_MESSAGE = 'Bots are turned off in Labs.';
+
+/** Custom Bots only work while the `bots` Labs experiment is on. */
+export function botsOffRefusal(botId: string): string {
+  return `${botUnavailable(botId)}. ${BOTS_OFF_MESSAGE}`;
+}
+
+export function botDeleted(botId: string, name: string): string {
+  return `Bot "${name}" (\`${botId}\`) was deleted`;
+}
+
+export function botArchived(botId: string, name: string): string {
+  return `Bot "${name}" (\`${botId}\`) is archived`;
+}
+
+export const BOT_GROUPS_UNAVAILABLE_MESSAGE =
+  "Sidebar groups aren't available in a Bot's workspace yet";
 
 export function taskNotInBot(taskId: string, botId: string): string {
   return `Task \`${taskId}\` isn't in bot \`${botId}\``;
@@ -166,24 +201,133 @@ export async function hostProjectWorktreeCreatedAt(
   return (await findWorktree(project.workspaceId, taskId))?.createdAt ?? null;
 }
 
-/** Throws `PipelineHostRefusal('not_found')` for any miss. */
-export async function resolveTask(
-  task: MoveToGroupInputs['task'],
-): Promise<ResolvedTask> {
-  if (task.kind === 'bot') {
-    // Default Bot only: the current pipeline task contract pins this bot id.
-    if (task.botId !== APP_ADVISOR_BOT_ID) {
-      throw new PipelineHostRefusal('not_found', botUnavailable(task.botId));
-    }
-    if (!(await hasWorkEntry(APP_ADVISOR_PROJECT_ID, task.taskId))) {
+export interface HostBotResolverDeps {
+  isEnabled: () => boolean;
+  /** The registry's records, loaded without a write. */
+  readRecords: () => Promise<readonly BotRecord[]>;
+  /**
+   * An agent-originated run's Bot access (the Orchestrator access setting of
+   * the agent's project); throws a typed refusal when it is off.
+   */
+  assertAccess: (caller: PipelineHostActionCaller) => Promise<void>;
+}
+
+/**
+ * Resolves a step's `bot_id` (BOTS-15). The default Bot resolves as before,
+ * without reading the registry. A custom Bot needs the `bots` Labs
+ * experiment on and an active registry record; the run's access is checked
+ * before the registry is read, so a refused agent learns nothing about the
+ * Bot. Every miss is a typed `PipelineHostRefusal` naming the Bot; nothing
+ * falls back to the default Bot.
+ */
+export function createHostBotResolver(
+  deps: HostBotResolverDeps,
+): (
+  botId: string,
+  caller?: PipelineHostActionCaller,
+) => Promise<ResolvedHostBot> {
+  return async (botId, caller) => {
+    if (botId === APP_ADVISOR_BOT_ID)
+      return { botId: APP_ADVISOR_BOT_ID, projectId: APP_ADVISOR_PROJECT_ID };
+    if (!isBotId(botId))
+      throw new PipelineHostRefusal('not_found', botUnavailable(botId));
+    // Labs off: every custom Bot ID reads the same, existing or not.
+    if (!deps.isEnabled())
+      throw new PipelineHostRefusal('not_found', botsOffRefusal(botId));
+    if (caller !== undefined) await deps.assertAccess(caller);
+    const record = (await deps.readRecords()).find(
+      (candidate) => candidate.botId === botId,
+    );
+    if (record?.kind !== 'custom')
+      throw new PipelineHostRefusal('not_found', botUnavailable(botId));
+    if (record.deletedAt !== null)
       throw new PipelineHostRefusal(
         'not_found',
-        taskNotInBot(task.taskId, APP_ADVISOR_BOT_ID),
+        botDeleted(botId, record.name),
+      );
+    // BOTS-56: from the moment an archive starts, the Bot starts nothing new.
+    if (record.archive !== undefined)
+      throw new PipelineHostRefusal(
+        'not_found',
+        botArchived(botId, record.name),
+      );
+    return { botId, projectId: projectIdForBotId(botId) };
+  };
+}
+
+/**
+ * The Bot access check of an agent-originated run: an agent in a project
+ * whose Orchestrator access is off reaches no Bot. Person-started and
+ * Bot-originated runs have no such setting.
+ */
+async function assertPipelineBotAccess(
+  caller: PipelineHostActionCaller,
+): Promise<void> {
+  const origin = caller.agentOrigin;
+  if (origin === undefined || isBotProjectId(origin.projectId)) return;
+  const owner = parseWorkspaceContext(caller.executionContext ?? 'personal');
+  if (owner === null)
+    throw new PipelineHostRefusal(
+      'owner_context_unavailable',
+      "This pipeline's owner can't be checked right now. Try again.",
+    );
+  const [{ requireBotAccess }, { DiscoveryError }] = await Promise.all([
+    import('../project-discovery/bots/target'),
+    import('../project-discovery/errors'),
+  ]);
+  try {
+    await requireBotAccess({ kind: 'pipeline', owner, agentOrigin: origin });
+  } catch (error) {
+    if (
+      error instanceof DiscoveryError &&
+      error.code === ADVISOR_ACCESS_DISABLED
+    )
+      throw new PipelineHostRefusal(
+        'advisor_access_disabled',
+        ADVISOR_ACCESS_DISABLED_MESSAGE,
+      );
+    throw error;
+  }
+}
+
+/** The production resolver: main's Labs gate and Bot registry. */
+export async function resolveHostBot(
+  botId: string,
+  caller?: PipelineHostActionCaller,
+): Promise<ResolvedHostBot> {
+  const [{ isBotsExperimentEnabled }, { getBotRegistryStore }] =
+    await Promise.all([
+      import('../bots/gate'),
+      import('../bots/registry-store'),
+    ]);
+  return createHostBotResolver({
+    isEnabled: isBotsExperimentEnabled,
+    readRecords: async () => {
+      const store = getBotRegistryStore();
+      await store.loadForRead();
+      return store.snapshot();
+    },
+    assertAccess: assertPipelineBotAccess,
+  })(botId, caller);
+}
+
+/** Throws a typed `PipelineHostRefusal` for any miss. */
+export async function resolveTask(
+  task: MoveToGroupInputs['task'],
+  caller?: PipelineHostActionCaller,
+  resolveBot: typeof resolveHostBot = resolveHostBot,
+): Promise<ResolvedTask> {
+  if (task.kind === 'bot') {
+    const bot = await resolveBot(task.botId, caller);
+    if (!(await hasWorkEntry(bot.projectId, task.taskId))) {
+      throw new PipelineHostRefusal(
+        'not_found',
+        taskNotInBot(task.taskId, bot.botId),
       );
     }
     return {
-      target: { kind: 'bot', botId: APP_ADVISOR_BOT_ID, taskId: task.taskId },
-      scope: { appAdvisor: true },
+      target: { kind: 'bot', botId: bot.botId, taskId: task.taskId },
+      scope: bot.botId === APP_ADVISOR_BOT_ID ? { appAdvisor: true } : null,
     };
   }
 

@@ -207,6 +207,9 @@ const WORKLOAD_PROFILES = Object.freeze({
     turnCardsSharingTurns: 12,
     pipelineDefinitions: 50,
     pipelineDefinitionSamples: 5,
+    // Chained jobs of 10 steps (CAN-4224): 400 steps, and the Designer's
+    // 4,000-step cap.
+    workflowDesignerJobs: 40,
     delegationCyclesDelegates: 3,
     delegationCyclesChildSteps: 60,
     delegationCyclesChildStepMs: 500,
@@ -400,6 +403,7 @@ const WORKLOAD_PROFILES = Object.freeze({
     turnCardsSharingTurns: 40,
     pipelineDefinitions: 400,
     pipelineDefinitionSamples: 20,
+    workflowDesignerJobs: 400,
     delegationCyclesDelegates: 4,
     delegationCyclesChildSteps: 80,
     delegationCyclesChildStepMs: 600,
@@ -593,6 +597,7 @@ const WORKLOAD_PROFILES = Object.freeze({
     turnCardsSharingTurns: 60,
     pipelineDefinitions: 1500,
     pipelineDefinitionSamples: 40,
+    workflowDesignerJobs: 400,
     delegationCyclesDelegates: 6,
     delegationCyclesChildSteps: 100,
     delegationCyclesChildStepMs: 600,
@@ -711,6 +716,13 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   turnCardsSharingTurns: Object.freeze(['turn-cards-sharing']),
   pipelineDefinitions: Object.freeze(['pipeline-definitions']),
   pipelineDefinitionSamples: Object.freeze(['pipeline-definitions']),
+  workflowDesignerJobs: Object.freeze([
+    'workflow-designer-tree',
+    'workflow-designer-list',
+    'workflow-designer-step-open',
+    'workflow-designer-tree-direct',
+    'workflow-designer-list-direct',
+  ]),
   delegationCyclesDelegates: DELEGATION_RESTART_CYCLES_SCENARIOS,
   delegationCyclesChildSteps: DELEGATION_RESTART_CYCLES_SCENARIOS,
   delegationCyclesChildStepMs: DELEGATION_RESTART_CYCLES_SCENARIOS,
@@ -824,6 +836,11 @@ export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   'owned-automations-list',
   'pipeline-definitions',
   'attachments-list-scroll',
+  'workflow-designer-tree',
+  'workflow-designer-list',
+  'workflow-designer-step-open',
+  'workflow-designer-tree-direct',
+  'workflow-designer-list-direct',
   ...CODE_REVIEW_REGISTRY_SCENARIOS,
   ...W5_STORE_SCENARIOS,
 ]);
@@ -934,6 +951,11 @@ export const SCENARIO_NAMES = Object.freeze([
   'owned-automations-list',
   'pipeline-definitions',
   'attachments-list-scroll',
+  'workflow-designer-tree',
+  'workflow-designer-list',
+  'workflow-designer-step-open',
+  'workflow-designer-tree-direct',
+  'workflow-designer-list-direct',
   ...CODE_REVIEW_REGISTRY_SCENARIOS,
   ...W5_STORE_SCENARIOS,
 ]);
@@ -1484,7 +1506,7 @@ export function performanceUsage() {
 
 Options:
   --profile <smoke|baseline|stress|counters> Workload size (default baseline); counters runs the smoke-sized work-counter ratchet
-  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,attachments-list-scroll,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
+  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,attachments-list-scroll,workflow-designer-tree,workflow-designer-list,workflow-designer-step-open,workflow-designer-tree-direct,workflow-designer-list-direct,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
   --output <path>                    JSON result path
   --label <text>                     Human-readable run label
   --repeat <n>                       Run every scenario n times, each a fresh launch, and keep every sample (default 1)

@@ -2,6 +2,7 @@ import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure
 import {
   type ChangeEvent,
   type JSX,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -25,10 +26,14 @@ import {
   Button,
   Checkbox,
   FieldError,
+  FORM_FIELD_DESCRIPTION_CLASS,
+  FORM_FIELD_LABEL_CLASS,
   Notice,
+  SegmentedControl,
   TextArea,
   TextInput,
 } from '@canopy/ui-shared/components';
+import { CloseIcon, PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { SettingsSegmentedControl } from '@/components/settings/SettingsLayout';
 import { brandText } from '@/lib/brand';
 
@@ -63,6 +68,15 @@ interface EnvironmentVariableEditorProps {
   readOnly?: boolean;
   /** Test id passed through for renderer tests. */
   testId?: string;
+  /**
+   * The section's own heading. With it the editor leads with one row: the
+   * heading and `description` on the left, a compact Key-Value / Bulk switch
+   * on the right, then the variables (Daniil, 2026-11-30). Without it the
+   * switch spans the editor, as before.
+   */
+  title?: string;
+  /** Under `title`, such as where the values are kept. */
+  description?: ReactNode;
   onVariablesChange: (entries: UserEnvironmentEntryView[]) => void;
   onUiModeChange?: (mode: UserEnvironmentUiMode) => void;
   /**
@@ -291,6 +305,8 @@ export function EnvironmentVariableEditor({
   encryptionStatus = 'inline',
   readOnly,
   testId,
+  title,
+  description,
   onVariablesChange,
   onUiModeChange,
   onValidationChange,
@@ -434,6 +450,22 @@ export function EnvironmentVariableEditor({
     [emitEntriesFromBulk],
   );
 
+  const modeOptions = (
+    [
+      ['key-value', 'Key-Value'],
+      ['bulk', 'Bulk'],
+    ] as const
+  ).map(([mode, label]) => {
+    const blocked = uiMode !== mode && activeMessage !== null;
+    return {
+      value: mode,
+      label,
+      dataTestId: `environment-editor-mode-${mode}`,
+      unavailable: blocked,
+      tooltip: blocked ? MODE_SWITCH_BLOCKED_MESSAGE : undefined,
+    };
+  });
+
   return (
     <div
       className="flex flex-col gap-3"
@@ -443,46 +475,48 @@ export function EnvironmentVariableEditor({
         <EncryptionStatusBanner encryptionAvailable={encryptionAvailable} />
       )}
 
-      {/* The Settings segmented picker, as tabs: the editor below is the
-          view each one names. While the current view has an error the other
-          tab stays visible but unavailable, and says why. */}
-      <SettingsSegmentedControl<UserEnvironmentUiMode>
-        semantics="tabs"
-        label="Editor mode"
-        value={uiMode}
-        onChange={handleModeChange}
-        disabled={readOnly === true}
-        dataTestId="environment-editor-mode"
-        options={(
-          [
-            ['key-value', 'Key-Value'],
-            ['bulk', 'Bulk'],
-          ] as const
-        ).map(([mode, label]) => {
-          const blocked = uiMode !== mode && activeMessage !== null;
-          return {
-            value: mode,
-            label,
-            dataTestId: `environment-editor-mode-${mode}`,
-            unavailable: blocked,
-            tooltip: blocked ? MODE_SWITCH_BLOCKED_MESSAGE : undefined,
-          };
-        })}
-      />
+      {title === undefined ? (
+        // The Settings segmented picker, as tabs: the editor below is the
+        // view each one names. While the current view has an error the
+        // other tab stays visible but unavailable, and says why.
+        <SettingsSegmentedControl<UserEnvironmentUiMode>
+          semantics="tabs"
+          label="Editor mode"
+          value={uiMode}
+          onChange={handleModeChange}
+          disabled={readOnly === true}
+          dataTestId="environment-editor-mode"
+          options={modeOptions}
+        />
+      ) : (
+        // The section's heading row: what it is on the left, the view
+        // switch, sized to its two words, on the right.
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className={FORM_FIELD_LABEL_CLASS}>{title}</span>
+            {description ? (
+              <span className={FORM_FIELD_DESCRIPTION_CLASS}>
+                {description}
+              </span>
+            ) : null}
+          </div>
+          <SegmentedControl<UserEnvironmentUiMode>
+            semantics="tabs"
+            label="Editor mode"
+            width="content"
+            value={uiMode}
+            onChange={handleModeChange}
+            disabled={readOnly === true}
+            dataTestId="environment-editor-mode"
+            options={modeOptions}
+          />
+        </div>
+      )}
 
       <div>
         {uiMode === 'key-value' ? (
           <Stack gap="item" data-testid="environment-editor-key-value">
-            {rows.length === 0 ? (
-              <p
-                className="text-s fg-secondary"
-                data-testid="environment-editor-empty"
-              >
-                {
-                  'No environment variables. Click "Add variable" to define one.'
-                }
-              </p>
-            ) : (
+            {rows.length === 0 ? null : (
               <div className="grid grid-cols-[1fr_1.5fr_auto_auto] gap-x-2 gap-y-2">
                 <div className="col-span-4 grid grid-cols-subgrid items-center text-xs font-medium fg-secondary">
                   <span data-testid="environment-editor-header-key">Key</span>
@@ -511,13 +545,18 @@ export function EnvironmentVariableEditor({
             )}
 
             <Button
-              className="self-start"
+              // The quiet form's plus sits on the fields' left edge.
+              className={
+                title === undefined ? 'self-start' : '-ml-2.5 self-start'
+              }
               size="compact"
-              variant="secondary"
+              variant={title === undefined ? 'secondary' : 'ghost'}
+              leadingIcon={title !== undefined}
               onClick={handleAddRow}
               data-testid="environment-editor-add-row"
               disabled={readOnly === true}
             >
+              {title === undefined ? null : <PlusIcon size="sm" aria-hidden />}
               Add variable
             </Button>
           </Stack>
@@ -587,7 +626,7 @@ function EncryptionStatusBanner({
 export function EnvironmentEncryptionStatusText(): JSX.Element {
   return (
     <span data-testid="environment-editor-encryption-status">
-      Values are encrypted at rest using the OS keychain.
+      Encrypted with the OS keychain.
     </span>
   );
 }
@@ -688,15 +727,18 @@ function KeyValueRow({
             data-testid={`environment-editor-secret-${row.id}`}
           />
         </div>
+        {/* An icon, not a word: in a narrow dialog the Key and Value
+            fields need the width (Daniil, 2026-11-30). */}
         <Button
           size="compact"
-          variant="secondary"
+          variant="ghost"
+          iconOnly
           onClick={() => onRemove(row.id)}
           aria-label={`Remove ${row.key || 'variable'}`}
           data-testid={`environment-editor-remove-${row.id}`}
           disabled={disabled}
         >
-          Remove
+          <CloseIcon size="sm" aria-hidden />
         </Button>
       </div>
       {hasError && (

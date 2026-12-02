@@ -113,14 +113,15 @@ export function useSharedArtifactUpdate({
         return;
       markUpdating(artifact.id, true);
       try {
-        const source = await client.findSource(artifact.id);
-        if (source === null) {
+        const found = await client.findSource(artifact.id);
+        if (found.source === null) {
           notify({
             tone: 'warning',
-            message: SHARED_ARTIFACT_COPY.gallerySourceMissing,
+            message: SHARED_ARTIFACT_COPY.gallerySourceMissing[found.reason],
           });
           return;
         }
+        const { source } = found;
         // A public link asks first: its viewers see the new version at once.
         if (artifact.public.enabled) {
           setError(null);

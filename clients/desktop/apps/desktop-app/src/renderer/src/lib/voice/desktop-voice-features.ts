@@ -1,0 +1,338 @@
+import type {
+  ReadAloudSnapshot,
+  ReadAloudTurnState,
+  VoiceFeaturesClient,
+  VoicePreferences,
+} from '@canopy/app-core/client';
+import { toSpokenUtterances } from '@canopy/app-core/conversation';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import {
+  DEFAULT_VOICE_ID,
+  DEFAULT_VOICE_SPEAKING_SPEED,
+} from '@canopy/protocol/preferences';
+import {
+  CLAUDE_MODELS,
+  CODEX_MODELS,
+  OLLAMA_MODELS,
+  getModelDisplayName,
+  type VoiceApi,
+  type VoiceCallApi,
+} from '@canopy/desktop-shared/types';
+import { createDesktopVoiceMode } from './desktop-voice-mode';
+import { VoiceAudioEngine } from '@canopy/desktop-shared/voice-call/audio-engine';
+import {
+  READ_ALOUD_PORT_MESSAGE,
+  type ReadAloudEvent,
+  type ReadAloudFailure,
+} from '@canopy/desktop-shared/voice-call/read-aloud';
+
+const IDLE: ReadAloudTurnState = { phase: 'idle' };
+
+/** What a failed read aloud says beside its button. */
+export function readAloudFailureMessage(
+  reason: ReadAloudFailure,
+  detail: string | undefined,
+): string {
+  switch (reason) {
+    case 'disabled':
+      return 'Read aloud is off.';
+    case 'download_failed':
+      return detail
+        ? `Couldn't get the voice ready. ${detail}`
+        : "Couldn't get the voice ready. Try again.";
+    case 'engine_failed':
+      return "Couldn't read this aloud. Try again.";
+  }
+}
+
+/** The audio of one session, played on this computer's speakers. */
+interface Player {
+  readonly sessionId: string;
+  close(): void;
+}
+
+export interface DesktopVoiceFeaturesDeps {
+  readonly api: Pick<VoiceApi, 'readAloud' | 'voiceModel' | 'speechModel'>;
+  /** Voice mode's calls (`voice-call:local`). */
+  readonly voiceCall: VoiceCallApi;
+  /** This computer can run voice mode (not on Linux yet). */
+  readonly voiceModeAvailable: boolean;
+  /** This computer's microphones; injected in tests. */
+  listMicrophones?(): Promise<readonly MediaDeviceInfo[]>;
+  /** The voice flag now, and its changes. */
+  enabled(): boolean;
+  subscribeEnabled(listener: () => void): () => void;
+  loadPreferences(): Promise<PreferencesData>;
+  savePreferences(patch: Partial<PreferencesData>): Promise<unknown>;
+  newSessionId(): string;
+  /** A player for `sessionId`'s audio port; injected in tests. */
+  createPlayer?(
+    sessionId: string,
+    lastId: string,
+    onPlayed: () => void,
+  ): Player;
+}
+
+/**
+ * Waits for `sessionId`'s audio port (the preload posts it as a window
+ * message), then plays what arrives on it. Every phrase that finishes is
+ * acknowledged back, which paces synthesis; when `lastId` finishes,
+ * `onPlayed` runs once.
+ */
+function createSpeakerPlayer(
+  sessionId: string,
+  lastId: string,
+  onPlayed: () => void,
+): Player {
+  let engine: VoiceAudioEngine | null = null;
+  let closed = false;
+  const onMessage = (event: MessageEvent<unknown>): void => {
+    // Only this window's own preload posts the port.
+    if (event.source !== window || closed) return;
+    const data = event.data;
+    if (
+      typeof data !== 'object' ||
+      data === null ||
+      !('type' in data) ||
+      data.type !== READ_ALOUD_PORT_MESSAGE ||
+      !('sessionId' in data) ||
+      data.sessionId !== sessionId
+    )
+      return;
+    const [port] = event.ports;
+    if (!port || engine) return;
+    engine = new VoiceAudioEngine({
+      output: 'speakers',
+      maxQueuedSeconds: Number.POSITIVE_INFINITY,
+      report: (report): void => {
+        if (report.type === 'utterance-done' && report.id === lastId)
+          onPlayed();
+      },
+    });
+    engine.attachSpeech(port);
+    void engine.resume();
+  };
+  window.addEventListener('message', onMessage);
+  return {
+    sessionId,
+    close(): void {
+      if (closed) return;
+      closed = true;
+      window.removeEventListener('message', onMessage);
+      void engine?.close();
+      engine = null;
+    },
+  };
+}
+
+/**
+ * Desktop's `client.voiceFeatures` (CAN-8467). Read aloud keeps one session
+ * in this window: the reply's Markdown becomes spoken utterances here, main
+ * gets the voices ready and starts the engine, and the audio plays through
+ * this window's speakers. Main stops a session when another window starts
+ * one, and this window hears `stopped`.
+ */
+export function createDesktopVoiceFeatures(
+  deps: DesktopVoiceFeaturesDeps,
+): VoiceFeaturesClient {
+  const listeners = new Set<() => void>();
+  let snapshot: ReadAloudSnapshot = { key: null, state: IDLE };
+  const baseVoiceMode = createDesktopVoiceMode({
+    api: deps.voiceCall,
+    models: deps.api,
+    microphoneId: async () =>
+      (await deps.loadPreferences()).voiceMicrophoneDeviceId ?? null,
+  });
+  const voiceMode: VoiceFeaturesClient['voiceMode'] = {
+    ...baseVoiceMode,
+    start: (composer) => {
+      // Voice mode takes over the speakers from any reply being read.
+      stop();
+      baseVoiceMode.start(composer);
+    },
+  };
+  let session: { readonly id: string; readonly player: Player } | null = null;
+  let unsubscribeEvents: (() => void) | null = null;
+
+  const publish = (next: ReadAloudSnapshot): void => {
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+
+  const endSession = (state: ReadAloudTurnState): void => {
+    const ending = session;
+    session = null;
+    ending?.player.close();
+    publish(
+      state.phase === 'idle'
+        ? { key: null, state: IDLE }
+        : { key: snapshot.key, state },
+    );
+  };
+
+  const onEvent = (event: ReadAloudEvent): void => {
+    if (event.type !== 'state' || event.sessionId !== session?.id) return;
+    const key = snapshot.key;
+    switch (event.state) {
+      case 'preparing': {
+        const progress = event.progress;
+        const percent =
+          progress && progress.totalBytes > 0
+            ? Math.min(
+                100,
+                Math.floor(
+                  (progress.receivedBytes / progress.totalBytes) * 100,
+                ),
+              )
+            : null;
+        publish({ key, state: { phase: 'preparing', percent } });
+        return;
+      }
+      case 'loading':
+        publish({ key, state: { phase: 'loading' } });
+        return;
+      case 'playing':
+        publish({ key, state: { phase: 'playing' } });
+        return;
+      case 'stopped':
+        endSession(IDLE);
+        return;
+      case 'failed':
+        endSession({
+          phase: 'failed',
+          message: readAloudFailureMessage(event.reason, event.message),
+        });
+        return;
+    }
+  };
+
+  const ensureEvents = (): void => {
+    unsubscribeEvents ??= deps.api.readAloud.onEvent(onEvent);
+  };
+
+  const stop = (): void => {
+    const current = session;
+    if (!current) return;
+    endSession(IDLE);
+    void deps.api.readAloud.stop(current.id);
+  };
+
+  const start = (key: string, text: string): void => {
+    stop();
+    // Read aloud and voice mode share the speakers: one or the other.
+    voiceMode.stop();
+    const sentences = toSpokenUtterances(text);
+    if (sentences.length === 0) return;
+    ensureEvents();
+    const id = deps.newSessionId();
+    const lastId = `${id}-${sentences.length - 1}`;
+    const onPlayed = (): void => {
+      if (session?.id !== id) return;
+      endSession(IDLE);
+      void deps.api.readAloud.played(id);
+    };
+    const player = deps.createPlayer
+      ? deps.createPlayer(id, lastId, onPlayed)
+      : createSpeakerPlayer(id, lastId, onPlayed);
+    session = { id, player };
+    publish({ key, state: { phase: 'loading' } });
+    deps.api.readAloud.start({ sessionId: id, sentences }).catch((error) => {
+      reportClientAppError(error);
+      if (session?.id === id)
+        endSession({
+          phase: 'failed',
+          message: readAloudFailureMessage('engine_failed', undefined),
+        });
+    });
+  };
+
+  return {
+    enabled: () => deps.enabled(),
+    voiceModeAvailable: deps.voiceModeAvailable,
+    subscribeEnabled: (listener) => deps.subscribeEnabled(listener),
+    readAloud: {
+      snapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener);
+        return (): void => {
+          listeners.delete(listener);
+        };
+      },
+      toggle(key, text) {
+        const playing =
+          snapshot.key === key &&
+          session !== null &&
+          snapshot.state.phase !== 'idle' &&
+          snapshot.state.phase !== 'failed';
+        if (playing) stop();
+        else start(key, text);
+      },
+    },
+    voiceMode,
+    async microphones() {
+      const devices = await (deps.listMicrophones
+        ? deps.listMicrophones()
+        : navigator.mediaDevices.enumerateDevices());
+      return devices
+        .filter(
+          (device) =>
+            device.kind === 'audioinput' &&
+            device.deviceId !== '' &&
+            device.deviceId !== 'default' &&
+            device.deviceId !== 'communications',
+        )
+        .map((device, index) => ({
+          id: device.deviceId,
+          // Labels stay empty until the app has used the microphone once.
+          label: device.label || `Microphone ${index + 1}`,
+        }));
+    },
+    agentModels() {
+      return Promise.resolve(
+        [...CLAUDE_MODELS, ...CODEX_MODELS, ...OLLAMA_MODELS].map((id) => ({
+          id,
+          label: getModelDisplayName(id),
+        })),
+      );
+    },
+    model: {
+      status: () => deps.api.voiceModel.status(),
+      install: () => deps.api.voiceModel.install(),
+      cancel: () => deps.api.voiceModel.cancel(),
+      remove: () => deps.api.voiceModel.remove(),
+    },
+    preferences: {
+      async get(): Promise<VoicePreferences> {
+        const preferences = await deps.loadPreferences();
+        return {
+          voice: preferences.voiceReadAloudVoice ?? DEFAULT_VOICE_ID,
+          speed: preferences.voiceSpeakingSpeed ?? DEFAULT_VOICE_SPEAKING_SPEED,
+          agentModel: preferences.voiceAgentModel ?? null,
+          handoffAsksFirst: preferences.voiceHandoffAsksFirst === true,
+          microphoneId: preferences.voiceMicrophoneDeviceId ?? null,
+        };
+      },
+      async set(patch): Promise<void> {
+        await deps.savePreferences({
+          ...(patch.voice !== undefined
+            ? { voiceReadAloudVoice: patch.voice }
+            : {}),
+          ...(patch.speed !== undefined
+            ? { voiceSpeakingSpeed: patch.speed }
+            : {}),
+          // Null clears a choice back to its default.
+          ...(patch.agentModel !== undefined
+            ? { voiceAgentModel: patch.agentModel ?? undefined }
+            : {}),
+          ...(patch.handoffAsksFirst !== undefined
+            ? { voiceHandoffAsksFirst: patch.handoffAsksFirst }
+            : {}),
+          ...(patch.microphoneId !== undefined
+            ? { voiceMicrophoneDeviceId: patch.microphoneId ?? undefined }
+            : {}),
+        });
+      },
+    },
+  };
+}

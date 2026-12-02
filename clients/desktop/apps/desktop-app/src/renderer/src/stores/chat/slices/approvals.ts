@@ -28,6 +28,8 @@ import {
   isCapabilityUnavailable,
   type ChatBackendScope,
 } from '../backend';
+import { dispatchPairedApprovalResponse } from '../paired-computer';
+import type { PairedFenceToken } from '../paired-computer/account-generation';
 
 /**
  * Keeps a still-live card at its current revision after a refused answer,
@@ -49,18 +51,18 @@ function refreshedApproval(
   };
 }
 
+/** `'unread'` when the live check failed. */
 async function liveApprovalEvent(
   scope: ChatBackendScope,
   requestId: string,
-): Promise<ApprovalRequestEvent | undefined> {
+): Promise<ApprovalRequestEvent | 'unread' | undefined> {
   try {
     return (await chatBackendFor(scope).approvals.pendingRequests(scope)).find(
       (event) => event.requestId === requestId,
     );
   } catch (cause) {
-    // The card is removed as before; record that the live check failed.
     reportClientAppError(cause);
-    return undefined;
+    return 'unread';
   }
 }
 
@@ -286,29 +288,63 @@ export const createApprovalsSlice: StateCreator<
     // durably before it sent the event, and chat durability is main-owned.
   },
 
-  respondToApproval: async (requestId, decision): Promise<void> => {
+  respondToApproval: async (
+    requestId,
+    decision,
+    pairedFence,
+  ): Promise<void> => {
     const pending = get().pendingApprovals[requestId];
     if (!pending) {
       return;
     }
+    // A paired computer's approval is answered only by a press, under the
+    // fence it minted, and a secret one only denied (CAN-8566).
+    const paired = isPairedComputerId(pending.projectId);
+    const fence: PairedFenceToken | undefined = paired
+      ? pairedFence
+      : undefined;
+    if (
+      paired &&
+      (fence === undefined ||
+        (decision.behavior === 'allow' &&
+          (pending.secretInput !== undefined ||
+            pending.details.kind === 'browser-file-request')))
+    )
+      return;
+    const request = {
+      requestId,
+      projectId: pending.projectId,
+      worktreeId: pending.worktreeId,
+      chatId: pending.chatId,
+      decision,
+      ...(pending.policyRevision !== undefined
+        ? { policyRevision: pending.policyRevision }
+        : {}),
+    };
     let resolved: boolean;
     try {
-      resolved = await chatBackendFor(pending).approvals.respond({
-        requestId,
-        projectId: pending.projectId,
-        worktreeId: pending.worktreeId,
-        chatId: pending.chatId,
-        decision,
-        ...(pending.policyRevision !== undefined
-          ? { policyRevision: pending.policyRevision }
-          : {}),
-      });
-    } catch {
+      resolved =
+        fence !== undefined
+          ? await dispatchPairedApprovalResponse(fence, request)
+          : await chatBackendFor(pending).approvals.respond(request);
+    } catch (error) {
+      // An answer its computer didn't answer in time may have settled
+      // there: the view is read again under the unconfirmed notice. Loaded
+      // here, since the module reads the store this slice is part of.
+      if (fence !== undefined)
+        void import('../paired-call-timeout').then((timeouts) =>
+          timeouts.isPairedCallTimeout(error)
+            ? timeouts.showUnconfirmedPairedChange(fence, pending)
+            : undefined,
+        );
       return;
     }
     if (!resolved) {
       const live = await liveApprovalEvent(pending, requestId);
-      if (live) {
+      // A paired card stays until its computer's list confirms it settled:
+      // the next press asks again under its own fence (CAN-8566).
+      if (live === 'unread' && fence !== undefined) return;
+      if (live !== undefined && live !== 'unread') {
         set((state) => refreshedApproval(state, live));
         return;
       }
@@ -381,7 +417,7 @@ export const createApprovalsSlice: StateCreator<
     }
     if (!resolved) {
       const live = await liveApprovalEvent(pending, requestId);
-      if (live) {
+      if (live !== undefined && live !== 'unread') {
         set((state) => refreshedApproval(state, live));
         return;
       }

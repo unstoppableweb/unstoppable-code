@@ -6,6 +6,9 @@ import {
   type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
 
+/** A package manifest or blob that isn't the package it was read as. */
+export class PipelinePackageInvalidError extends Error {}
+
 export function hashPipelinePackageYaml(rawPipeline: string): string {
   return createHash('sha256').update(rawPipeline).digest('hex');
 }
@@ -25,7 +28,7 @@ export function assertValidPipelinePackage(
 ): asserts manifestValue is PipelinePackageManifestV1 {
   const validation = validatePipelinePackageManifest(manifestValue);
   if (!validation.ok) {
-    throw new Error(
+    throw new PipelinePackageInvalidError(
       `Invalid pipeline package: ${validation.errors.join('; ')}`,
     );
   }
@@ -35,7 +38,7 @@ export function assertValidPipelinePackage(
     expectedDigest !== undefined &&
     (!isPipelinePackageDigest(expectedDigest) || expectedDigest !== digest)
   ) {
-    throw new Error('Pipeline package digest mismatch');
+    throw new PipelinePackageInvalidError('Pipeline package digest mismatch');
   }
 }
 

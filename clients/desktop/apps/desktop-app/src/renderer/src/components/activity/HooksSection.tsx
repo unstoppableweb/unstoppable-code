@@ -467,9 +467,12 @@ export interface DesktopHooksSectionModel extends HooksSectionHostModel {
 export function useHooksSectionHostModel({
   projectId,
   worktreeId,
+  active = true,
 }: {
   projectId: string;
   worktreeId: string;
+  /** False where the scope serves no Hooks: then it follows no watchers. */
+  active?: boolean;
 }): DesktopHooksSectionModel {
   const { project, pausedHookKeys } = useProjectsStore(
     useShallow((state) => {
@@ -511,13 +514,14 @@ export function useHooksSectionHostModel({
   const [infoEntry, setInfoEntry] = useState<HookEntry | null>(null);
 
   useEffect(() => {
+    if (!active) return undefined;
     const watchersStore = useAppAdvisorWatchersStore.getState();
     const unsubscribe = watchersStore.subscribeBridge();
     if (!watchersStore.hydrated && !watchersStore.loading) {
       void watchersStore.hydrate();
     }
     return unsubscribe;
-  }, []);
+  }, [active]);
 
   const entries = project
     ? buildHookEntries(project, worktreeId, appliedProjectWorktreeHooks)

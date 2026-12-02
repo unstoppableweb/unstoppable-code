@@ -17,6 +17,7 @@ import {
   type ModelPickerAutoOption,
   type ModelPickerGatewayTab,
   type ModelPickerManagedHarness,
+  type ModelPickerMenuProps,
   type ModelPickerOptionState,
   type ModelPickerRowFact,
   type ModelPickerSelectionContext,
@@ -111,6 +112,13 @@ export interface RemoteControlModelPickerProps {
    * set up there. Offered beside a provider's setup reason.
    */
   readonly onRefreshModels?: () => void;
+  /**
+   * What to say in place of a list with nothing to pick, such as while the
+   * catalog is still on its way or failed to load, with a way to retry.
+   */
+  readonly emptyCatalog?: NonNullable<
+    ModelPickerMenuProps['harnessTabs']
+  >['emptyCatalog'];
   /** Why the work owner's AI gateway models are missing, with where to fix it. */
   readonly gatewayNotice?: {
     /** The state in a few words, shown ahead of the message. */
@@ -243,6 +251,7 @@ export function RemoteControlModelPicker({
   rowReadiness,
   onSelect,
   onRefreshModels,
+  emptyCatalog,
   gatewayNotice,
 }: RemoteControlModelPickerProps): JSX.Element {
   const catalog = useMemo(
@@ -413,6 +422,21 @@ export function RemoteControlModelPicker({
     [...modelRoutes].find(([, routes]) =>
       routes.some((route) => route.id === rawSelectedModelId),
     )?.[0] ?? rawSelectedModelId;
+  // A chat locked to OpenCode keeps its billing source: whether it runs on
+  // a native OpenCode entry or a hosted route (CAN-8352).
+  const openCodeNative = useMemo(() => {
+    if (capturedHarness !== 'opencode' || !currentModel) return undefined;
+    const current =
+      selectedMetadata.metadataRow ??
+      catalog.find((entry) => entry.id === rawSelectedModelId);
+    return current ? optionSource(current) === 'opencode' : undefined;
+  }, [
+    capturedHarness,
+    currentModel,
+    selectedMetadata,
+    catalog,
+    rawSelectedModelId,
+  ]);
   const resolveRoute = useCallback(
     (
       option: ModelCatalogOption,
@@ -433,9 +457,21 @@ export function RemoteControlModelPicker({
         : (capturedHarness ??
           selection?.harness ??
           (keepSelectedHarness ? selectedHarness : undefined));
+      const sameBilling =
+        harness === 'opencode' && openCodeNative !== undefined
+          ? routes.find(
+              (route) =>
+                (optionSource(route) === 'opencode') === openCodeNative &&
+                (optionHarness(route) === harness ||
+                  route.harnessChoices?.some(
+                    (choice) => choice.harness === harness,
+                  ) === true),
+            )
+          : undefined;
       const route =
         (harness
-          ? routes.find((route) => optionHarness(route) === harness)
+          ? (sameBilling ??
+            routes.find((route) => optionHarness(route) === harness))
           : (routes.find((route) => route.id === rawSelectedModelId) ??
             routes.find((route) => route.isDefault))) ??
         routes.find((route) => route.id === option.id) ??
@@ -444,6 +480,7 @@ export function RemoteControlModelPicker({
     },
     [
       capturedHarness,
+      openCodeNative,
       selectedHarness,
       selectedModelId,
       modelRoutes,
@@ -957,6 +994,7 @@ export function RemoteControlModelPicker({
           ? { runnableHarnesses: runnable }
           : {}),
         ...(onRefreshModels ? { onRecheckHarnesses: onRefreshModels } : {}),
+        ...(emptyCatalog ? { emptyCatalog } : {}),
         supportedModelIds,
         favoriteModelAliases,
       }}

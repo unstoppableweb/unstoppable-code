@@ -37,12 +37,15 @@ import {
   savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
-  APP_ADVISOR_PROJECT_ID,
   type AutomationAction,
   type AutomationMutationResponse,
   type ScheduledActivity,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotProjectId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -112,7 +115,9 @@ function actionTarget(action: ChatAutomationAction): {
     case 'standalone_prompt':
       return { projectId: action.chatProjectId };
     case 'app_advisor_prompt':
-      return { projectId: APP_ADVISOR_PROJECT_ID };
+      return {
+        projectId: projectIdForBotId(action.botId ?? APP_ADVISOR_BOT_ID),
+      };
     case 'worktree_session_prompt':
       return { projectId: action.workspaceId, worktreeId: action.worktreeId };
   }

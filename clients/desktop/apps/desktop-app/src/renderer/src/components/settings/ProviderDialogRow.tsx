@@ -8,11 +8,21 @@ import {
 interface ProviderDialogProps {
   /** The provider's name: the row already says which account it uses. */
   readonly title: string;
+  /** One line under the title, when the provider needs saying what it is. */
+  readonly subtitle?: ReactNode;
   /** The opening row's test id; the dialog's is `<dataTestId>-dialog`. */
   readonly dataTestId: string;
   readonly onClose: () => void;
   /** The provider's settings, as plain rows on the dialog's own surface. */
   readonly children: ReactNode;
+  /**
+   * The dialog's actions while a step in it needs completing, such as
+   * Connect for a server's address and key: Cancel first, the completing
+   * action last. Left out, the dialog has no footer.
+   */
+  readonly footer?: ReactNode;
+  /** The footer's action is running: the dialog can't be closed until it settles. */
+  readonly busy?: boolean;
 }
 
 /**
@@ -22,15 +32,22 @@ interface ProviderDialogProps {
  */
 export function ProviderDialog({
   title,
+  subtitle,
   dataTestId,
   onClose,
   children,
+  footer,
+  busy = false,
 }: ProviderDialogProps): JSX.Element {
   return (
     <DialogModal
       title={title}
+      subtitle={subtitle}
       maxWidth="xl"
       onClose={onClose}
+      closeOnBackdrop={!busy}
+      closeButtonDisabled={busy}
+      footer={footer}
       dataTestId={`${dataTestId}-dialog`}
     >
       <div className="flex flex-col gap-6">{children}</div>

@@ -14,7 +14,11 @@ import type {
   ChatInputAdmission,
   ChatSteeringCapabilities,
 } from '@canopy/protocol/remote-control/shell';
-import type { ChatInputSubmitResult, SteeringTarget } from '../agents/types';
+import type {
+  ChatInputSubmitResult,
+  SteeringTarget,
+  TypedSteeringHandoff,
+} from '../agents/types';
 import type { CodexTurnLifecycleObservation } from '../agents/codex-turn-lifecycle';
 import type { CodexContractGuard } from '../agents/provider-contract-guard';
 import {
@@ -2432,6 +2436,14 @@ function emitPendingDeferredCompletions(
   });
 }
 
+/** A remote steer's pairing check refused it before turn/steer was written. */
+class CodexSteerHandoffRefusedError extends Error {
+  constructor() {
+    super('The steering handoff was refused before it was sent');
+    this.name = 'CodexSteerHandoffRefusedError';
+  }
+}
+
 export class CodexAppServerClient implements CodexInteractiveOwner {
   private readonly inputGeneration = randomUUID();
   private readonly steeringInputs = new Map<string, SteeringInputCorrelation>();
@@ -4169,6 +4181,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     softTimeout?: { onLateResponse: (outcome: CodexLateSteerResponse) => void },
     target?: SteeringTarget,
     shadowBinding?: { submissionId?: string; userMessageId?: string },
+    /** A remote steer's check, run right before turn/steer is written (CAN-7947). */
+    handoff?: TypedSteeringHandoff,
   ): Promise<
     | { kind: 'steered' }
     | { kind: 'refused'; refusal: ChatInputRefusal }
@@ -4236,9 +4250,28 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           ...(clientUserMessageId ? { clientUserMessageId } : {}),
           input: [{ type: 'text', text, text_elements: [] }],
         },
-        softTimeout && clientUserMessageId ? { softTimeout } : undefined,
+        {
+          ...(softTimeout && clientUserMessageId ? { softTimeout } : {}),
+          ...(handoff
+            ? {
+                beforeSend: (): void => {
+                  if (!handoff.canHandoff())
+                    throw new CodexSteerHandoffRefusedError();
+                },
+              }
+            : {}),
+        },
       );
     } catch (error) {
+      // Refused before the write, so the provider never saw it.
+      if (error instanceof CodexSteerHandoffRefusedError) {
+        if (clientUserMessageId)
+          this.steeringInputs.delete(clientUserMessageId);
+        return {
+          kind: 'refused',
+          refusal: chatInputRefusal('handoff-interrupted'),
+        };
+      }
       // Internal (uncorrelated) steers keep propagating every error.
       if (!clientUserMessageId) throw error;
       if (
@@ -4325,6 +4358,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     attemptId: string,
     target?: SteeringTarget,
     userMessageId?: string,
+    handoff?: TypedSteeringHandoff,
   ): Promise<ChatInputSubmitResult> {
     // No event: the identity belongs to an attempt that is still in flight.
     if (this.steeringInputs.has(attemptId))
@@ -4408,6 +4442,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           submissionId: attemptId,
           ...(userMessageId ? { userMessageId } : {}),
         },
+        handoff,
       );
       if (outcome.kind === 'refused')
         return {
@@ -9157,6 +9192,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       softTimeout?: {
         onLateResponse: (outcome: CodexLateSteerResponse) => void;
       };
+      beforeSend?: () => void;
     },
   ): Promise<AppServerRequestResponse<TMethod>> {
     if (this.pendingTurnStartGeneration !== null) {

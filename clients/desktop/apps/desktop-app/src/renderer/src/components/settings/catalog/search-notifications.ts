@@ -93,4 +93,12 @@ export const NOTIFICATIONS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[]
       scrollTo: 'install-update-emails-toggle',
       shown: (facts) => facts.hostedAccount && facts.installUpdateEmails,
     },
+    {
+      id: 'notifications-artifact-share-emails',
+      label: 'Artifacts shared with me',
+      tabId: 'notifications',
+      keywords: 'Email mail artifacts shared with me team organization share',
+      scrollTo: 'artifact-share-emails-toggle',
+      shown: (facts) => facts.hostedAccount && facts.artifactShareEmails,
+    },
   ];

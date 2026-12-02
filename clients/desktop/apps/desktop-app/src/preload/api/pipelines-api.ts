@@ -88,6 +88,9 @@ type ResumePipelineOptions = Partial<
   >
 >;
 
+type PipelineExecutionReplayResult = IPCResult<ExecutionState> &
+  Pick<Extract<PipelineExecutionStartResult, { success: false }>, 'errorCode'>;
+
 export interface PipelinesAPI {
   listCurated(
     request?: ListCuratedPipelinesRequest,
@@ -141,13 +144,13 @@ export interface PipelinesAPI {
   resume(
     executionId: string,
     options: ResumePipelineOptions,
-  ): Promise<IPCResult<ExecutionState>>;
+  ): Promise<PipelineExecutionReplayResult>;
   resumeAutomation(
     executionId: string,
     options: ResumePipelineOptions,
-  ): Promise<IPCResult<ExecutionState>>;
-  retryExecution(executionId: string): Promise<IPCResult<ExecutionState>>;
-  rerunExecution(executionId: string): Promise<IPCResult<ExecutionState>>;
+  ): Promise<PipelineExecutionReplayResult>;
+  retryExecution(executionId: string): Promise<PipelineExecutionReplayResult>;
+  rerunExecution(executionId: string): Promise<PipelineExecutionReplayResult>;
   cancelExecution(executionId: string): Promise<IPCResult<ExecutionState>>;
   retryMatrixJob(request: RetryMatrixJobRequest): Promise<ExecutionState>;
   cancelMatrixVariant(

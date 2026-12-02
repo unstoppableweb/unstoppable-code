@@ -22,7 +22,10 @@ import {
 import { useLayoutEffect, useRef, useState, type JSX } from 'react';
 import type { AppAdvisorDockRect } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { projectIdForBotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import {
   BotGlyph,
   Heading,
@@ -142,9 +145,9 @@ function AppAdvisorDockTopBar(): JSX.Element {
                 />
               )}
               {/* A custom Bot starts new chats from its tab strip's +.
-                  Its own Archived and deleted and Settings views are not
-                  built yet, and these open the Orchestrator's, so they stay
-                  hidden for it rather than switching Bots. */}
+                  Its own Archived and deleted view is not built yet, and
+                  these open the Orchestrator's, so they stay hidden for it
+                  rather than switching Bots. */}
               {customBot === null && (
                 <>
                   <TitlebarIconButton
@@ -159,14 +162,22 @@ function AppAdvisorDockTopBar(): JSX.Element {
                     data-testid="app-advisor-dock-archived"
                     onClick={(): void => openDocked({ archivedOverview: {} })}
                   />
-                  <TitlebarIconButton
-                    icon={SettingsIcon}
-                    aria-label={`${ORCHESTRATOR_LABEL} settings`}
-                    data-testid="app-advisor-dock-settings"
-                    onClick={(): void => openDocked({ openSettings: true })}
-                  />
                 </>
               )}
+              {/* Names the Bot this header shows, a custom Bot (BOTS-26) or
+                  the Orchestrator: the Bot page opens that Bot's settings
+                  and keeps showing it (CAN-7405). */}
+              <TitlebarIconButton
+                icon={SettingsIcon}
+                aria-label={`${customBot?.name ?? ORCHESTRATOR_LABEL} settings`}
+                data-testid="app-advisor-dock-settings"
+                onClick={(): void =>
+                  openDocked({
+                    botId: customBot?.botId ?? APP_ADVISOR_BOT_ID,
+                    openSettings: true,
+                  })
+                }
+              />
               {/* Pin, rename, archive, delete and groups stay in the
                   separate window's nav for now (see the step 1 plan). */}
               <TitlebarIconButton

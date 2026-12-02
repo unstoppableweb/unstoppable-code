@@ -74,9 +74,9 @@ export interface AccountNavItem {
  *
  * AI gateway sits directly above Billing: it is the other source of the
  * models agents run on, beside the AI credits Billing sells.
- * Plugins and MCP servers follow External agents: they say what agents load,
- * and they are read-only views of what is managed in Customize. Delegation
- * follows them: it says how far agents in cloud chats may hand work on.
+ * Plugins and MCP servers are not listed: Customize manages them, and their
+ * routes open it (CAN-8438). Delegation follows External agents: it says how
+ * far agents in cloud chats may hand work on.
  *
  * Labs comes last: it holds features still being tried, not settings of
  * the account itself.
@@ -215,8 +215,9 @@ export function visibleAccountNavItems(
     if (item.key === 'integrations') return flags.integrationsEnabled;
     if (item.key === 'externalAgents')
       return flags.externalAgentsEnabled === true;
-    if (item.key === 'plugins') return flags.pluginsEnabled === true;
-    if (item.key === 'mcp') return flags.mcpEnabled === true;
+    // Managed in Customize (CAN-8438): their routes open it, and the items
+    // stay only to name an old route's header.
+    if (item.key === 'plugins' || item.key === 'mcp') return false;
     if (item.key === 'delegation') return flags.delegationEnabled === true;
     if (item.key === 'labs') return flags.labsEnabled === true;
     if (item.key === 'appearance') return flags.appearanceEnabled === true;

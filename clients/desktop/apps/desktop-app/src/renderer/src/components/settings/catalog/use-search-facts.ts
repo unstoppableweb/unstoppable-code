@@ -12,6 +12,7 @@ import { desktopMemorySyncClient } from '@/client/ipc-local-memory-client';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { useAiCreditsAvailability } from '@/hooks/useAiCreditsAvailability';
 import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
+import { useDesktopSharedArtifactsEnabled } from '@/hooks/useDesktopSharedArtifactsHost';
 import { getBrandHostedServicesUrl } from '@/lib/brand';
 import { useClaudeTuiChatsEnabled } from '@/lib/claude-tui-chats';
 import { useTelemetrySharingAvailable } from '@/lib/cloud-account';
@@ -37,7 +38,7 @@ import { useOfferedProviders } from '../useProviderConnections';
 import type { SettingsSearchFacts } from './types';
 
 /** Labs choices with rows of their own, outside the Labs box. */
-const LABS_OWN_ROW_IDS = ['sidebar', 'activity-card'] as const;
+const LABS_OWN_ROW_IDS = ['sidebar'] as const;
 
 const NO_IDS: ReadonlySet<string> = new Set();
 
@@ -95,6 +96,7 @@ function readMemorySyncSwitchShown(): Promise<boolean> {
  */
 export function useSettingsSearchFacts(): SettingsSearchFacts {
   const digests = useFlag(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key);
+  const voice = useFlag(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key);
   const orgProjects = useFlag(
     CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
   );
@@ -107,6 +109,7 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
   );
   const hostedAccount = useHostedAccountSignedIn();
   const capabilities = useOptionalCanopyClient()?.capabilities;
+  const sharedArtifacts = useDesktopSharedArtifactsEnabled();
   const codeGraph = useCodeGraphExperimentEnabled();
   const claudeTuiChats = useClaudeTuiChatsEnabled();
   const claudeMods = useClaudeMods().state?.enabled === true;
@@ -141,6 +144,11 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     hostedAccount,
     digests,
     installUpdateEmails: capabilities?.installUpdateEmails === true,
+    // An approximation: the row's real visibility comes from its server
+    // read, which search cannot see. Shared artifacts on is the same flag
+    // that read checks, so the two agree unless the read fails or differs.
+    artifactShareEmails:
+      capabilities?.artifactShareEmails === true && sharedArtifacts,
     orgProjects,
     ledger,
     learnFromChats,
@@ -150,6 +158,7 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     claudeMods: capabilities?.claudeModAdmission === true && claudeMods,
     macOS: window.platform === 'darwin',
     dictation: isVoiceDictationPlatform(localPlatform()),
+    voice,
     launchAtLogin: launchAtLoginRendererPlatform() !== 'linux',
     tips: tips.ready && tips.retired,
     telemetrySharing,

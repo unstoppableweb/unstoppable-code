@@ -1376,13 +1376,17 @@
 .canopy-panel-tab-title:where([data-tab-style='fill'] *) {
   white-space: nowrap;
   overflow: hidden;
-  /* A title too long for its tab fades out over its last 8px instead of
-     ending in "…", so a narrow tab keeps more of its letters. */
+  /* A title too long for its tab fades out over its last 16px instead of
+     ending in "…", so a narrow tab keeps more of its letters. The ramp is
+     eased like `.truncate-fade`'s, so the letters dissolve smoothly. */
   -webkit-mask-image: var(
     --canopy-panel-title-no-mask,
     linear-gradient(
       to right,
-      #000 calc(100% - var(--canopy-panel-title-fade, 8px)),
+      #000 calc(100% - var(--canopy-panel-title-fade, 16px)),
+      rgb(0 0 0 / 0.84) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.75),
+      rgb(0 0 0 / 0.5) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.5),
+      rgb(0 0 0 / 0.16) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.25),
       transparent
     )
   );
@@ -1390,7 +1394,10 @@
     --canopy-panel-title-no-mask,
     linear-gradient(
       to right,
-      #000 calc(100% - var(--canopy-panel-title-fade, 8px)),
+      #000 calc(100% - var(--canopy-panel-title-fade, 16px)),
+      rgb(0 0 0 / 0.84) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.75),
+      rgb(0 0 0 / 0.5) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.5),
+      rgb(0 0 0 / 0.16) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.25),
       transparent
     )
   );
@@ -2117,10 +2124,20 @@
   overflow: hidden;
   -webkit-mask-image: linear-gradient(
     to right,
-    #000 calc(100% - 8px),
+    #000 calc(100% - var(--canopy-panel-title-fade, 16px)),
+    rgb(0 0 0 / 0.84) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.75),
+    rgb(0 0 0 / 0.5) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.5),
+    rgb(0 0 0 / 0.16) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.25),
     transparent
   );
-  mask-image: linear-gradient(to right, #000 calc(100% - 8px), transparent);
+  mask-image: linear-gradient(
+    to right,
+    #000 calc(100% - var(--canopy-panel-title-fade, 16px)),
+    rgb(0 0 0 / 0.84) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.75),
+    rgb(0 0 0 / 0.5) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.5),
+    rgb(0 0 0 / 0.16) calc(100% - var(--canopy-panel-title-fade, 16px) * 0.25),
+    transparent
+  );
 }
 
 /* The end slot only takes room from the title while it shows something: the

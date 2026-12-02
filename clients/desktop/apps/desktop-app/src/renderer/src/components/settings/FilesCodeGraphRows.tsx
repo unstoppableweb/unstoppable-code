@@ -51,9 +51,9 @@ function isCodeGraphMode(value: string): value is CodeGraphPreferenceMode {
 }
 
 /**
- * Settings › Files › Code Graph: where code graphs are generated (every
+ * Settings › Code Graph: where code graphs are generated (every
  * project, the projects you pick, or nowhere), and the project picker while
- * "Selected projects" is chosen. Two rows of the Files group.
+ * "Selected projects" is chosen. Two rows of the Code Graph page.
  *
  * Every save sends the *complete* `codeGraph` object (mode, selection and
  * the generation timeout together): the preferences write path shallow-merges

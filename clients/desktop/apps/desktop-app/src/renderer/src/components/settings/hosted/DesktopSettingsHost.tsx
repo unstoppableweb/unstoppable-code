@@ -72,7 +72,10 @@ import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled
 import { brand } from '@/lib/brand';
 import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
-import { selectOrganizationWhenListed } from '@/lib/selectOrganizationWhenListed';
+import {
+  selectOrganizationWhenListed,
+  selectPersonalContext,
+} from '@/lib/selectOrganizationWhenListed';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkspaceContext } from '@/stores/workspaceContextStore';
 import { DesktopDataSharingOptIn } from '../DesktopDataSharingOptIn';
@@ -672,6 +675,7 @@ function useDesktopSettingsWorkspaceContext(): SettingsWorkspaceContext {
       accountKey,
       workspaceContext,
       selectOrganization: selectOrganizationWhenListed,
+      selectPersonal: selectPersonalContext,
     }),
     [enabled, accountKey, workspaceContext],
   );

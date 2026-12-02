@@ -5,6 +5,7 @@ import type {
   PipelineTriggerType,
 } from '@canopy/execution-engine/types/pipeline';
 import { getTriggerInputDefs } from '@canopy/execution-engine/types/pipeline';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isPipelineInputValue } from '@canopy/execution-engine/pipelines/json-values';
 import type { NormalizedPipeline } from '@canopy/execution-engine/pipelines/types';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
@@ -195,21 +196,36 @@ export function initializeInputValues(
   return values;
 }
 
+const NO_BOT_INPUTS: ReadonlySet<string> = new Set();
+
 /**
  * Initialize form values from input definitions, then overlay caller seeds
  * for input names the pipeline actually declares (own properties only — a
  * seed named `toString`/`constructor` must not pass via the prototype
  * chain). Everything remains user-editable; unknown seed names are dropped.
+ * Bot inputs (`workflowBotInputs`) left empty start on the Orchestrator.
  */
 export function seedInitialInputValues(
   defs: Record<string, PipelineInputDef>,
   initialInputs: Record<string, string> | undefined,
+  botInputs: ReadonlySet<string> = NO_BOT_INPUTS,
 ): Record<string, string> {
   const values = initializeInputValues(defs);
-  if (!initialInputs) return values;
-  for (const [name, value] of Object.entries(initialInputs)) {
-    if (Object.prototype.hasOwnProperty.call(defs, name)) {
-      values[name] = value;
+  if (initialInputs) {
+    for (const [name, value] of Object.entries(initialInputs)) {
+      if (Object.prototype.hasOwnProperty.call(defs, name)) {
+        values[name] = value;
+      }
+    }
+  }
+  // A Bot input shows as the Bot picker, never as a raw id (CAN-8615). The
+  // picker shows the Orchestrator for an empty value, so the run sends it.
+  for (const name of botInputs) {
+    if (
+      Object.prototype.hasOwnProperty.call(defs, name) &&
+      (values[name]?.trim() ?? '') === ''
+    ) {
+      values[name] = APP_ADVISOR_BOT_ID;
     }
   }
   return values;

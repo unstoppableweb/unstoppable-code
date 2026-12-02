@@ -464,6 +464,23 @@ export function createBackgroundCapabilityResolver(
       if (!result.allow) return result;
     }
     for (const ref of value.mcpServerRefs ?? []) {
+      // An organization's connector is one of its project's shared
+      // connections (CAN-6246), never a device or account server with the
+      // same key, so neither inventory lists it. Like an organization skill,
+      // the run must be in that organization's context; the turn then binds
+      // only a connection the destination project shares.
+      if (ref.owner?.type === 'organization') {
+        const result = await authorize({
+          owner: {
+            type: 'organization',
+            id: ref.owner.organizationId,
+            name: null,
+          },
+          subject: { kind: 'mcp', name: 'A shared connection' },
+        });
+        if (!result.allow) return result;
+        continue;
+      }
       const subjectName = await mcpServerName(ref);
       if (typeof subjectName !== 'string')
         return !subjectName.allow && subjectName.reason === 'missing-dependency'

@@ -2,10 +2,7 @@ import { isPlanFileWrite } from '@canopy/protocol/plan-tool-input';
 import { projectRemoteControlPlanReview } from './remote-control-plan-review';
 import { latchFirstTaskSubmitted } from '../notifications/campaigns/activation-signals';
 import { requestAppAdvisorPresentation } from '../app-advisor/advisor-presentation';
-import {
-  readAutoResumeMetadata,
-  type AutoResumeMetadata,
-} from '@canopy/protocol/remote-control/shell';
+import { type AutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
 import { hasChatContinuationSession } from '@canopy/desktop-shared/lib/chat-model-selection';
 import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
 import {
@@ -62,10 +59,7 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import {
-  chatAgentSent,
-  type AgentSentInfo,
-} from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { type AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -186,6 +180,7 @@ import {
 } from '../agents/session-manager';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getChatStateService } from './chat-state-service';
+import { buildUserMessage } from './chat-user-prompt-record';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
 import {
   normalizeProviderEventIngestResult,
@@ -1893,48 +1888,15 @@ function buildPersistedUserMessage(
   userMessageId: string,
   timestamp: number,
 ): PersistedChatMessage {
-  const attachmentPromptContexts = getAttachmentPromptContexts(request);
-  const autoResume = readAutoResumeMetadata(
-    'autoResume' in request ? request.autoResume : undefined,
-  );
-  return {
-    id: userMessageId,
-    role: 'user',
-    // A message an external MCP agent sent stays the person's own.
-    ...(autoResume ? { autoResume } : {}),
-    userMessageSource: autoResume
-      ? 'auto_resume'
-      : 'agentSent' in request && chatAgentSent(request.agentSent)
-        ? 'agent'
-        : 'watcherFired' in request && request.watcherFired
-          ? 'watcher'
-          : 'initiationSource' in request && request.initiationSource === 'hook'
-            ? 'hook'
-            : 'human',
-    ...('agentSent' in request && request.agentSent
-      ? { agentSent: request.agentSent }
-      : {}),
+  // The same record every other writer stores for this request (CAN-8459).
+  return buildUserMessage(
+    {
+      ...request,
+      userMessageId,
+      attachmentPromptContexts: getAttachmentPromptContexts(request),
+    },
     timestamp,
-    blocks: [
-      ...(request.fileReferences?.length
-        ? [
-            {
-              type: 'file_references' as const,
-              references: request.fileReferences,
-            },
-          ]
-        : []),
-      { type: 'text', text: request.text },
-    ],
-    attachmentPaths: request.attachmentPaths,
-    ...(attachmentPromptContexts?.length ? { attachmentPromptContexts } : {}),
-    ...(autoResume && !autoResume.resendsUserMessage
-      ? {}
-      : { inputMode: request.inputMode ?? 'typed' }),
-    ...('watcherFired' in request && request.watcherFired
-      ? { watcherFired: request.watcherFired }
-      : {}),
-  };
+  );
 }
 
 function upsertMessage(
@@ -2800,12 +2762,15 @@ async function sendWorktreeChatMessageNow(
     ) {
       throw new Error('App Advisor legacy global chats are read-only.');
     }
-    // A custom Bot's Primary scope ('home') is not a Work Entry (D15,
-    // canopy#22); every other Bot scope must be one (R1-D02).
+    // A Bot's Primary scope ('home') is not a Work Entry (D15, canopy#22)
+    // and takes a send only for the Bot's current Primary (BOTS-20 slice 3);
+    // every other Bot scope must be a Work Entry (R1-D02).
     const botId = botIdForProjectId(request.projectId);
-    const { isBotPrimaryScopeTask } = await import('../bots/primary-chat');
+    const { isCurrentBotPrimary } = await import('../bots/primary-chat');
     const primaryScope =
-      botId !== null && isBotPrimaryScopeTask(botId, request.worktreeId);
+      botId !== null &&
+      request.chatId !== undefined &&
+      isCurrentBotPrimary(botId, request.worktreeId, request.chatId);
     if (!primaryScope) {
       const entryIds = await listWorkEntryIds(request.projectId);
       if (!entryIds.includes(request.worktreeId)) {

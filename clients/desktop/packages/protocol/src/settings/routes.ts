@@ -45,6 +45,17 @@ export const ORGANIZATION_SETTINGS_SUBTABS = [
 export type OrganizationSettingsSubtab =
   (typeof ORGANIZATION_SETTINGS_SUBTABS)[number];
 
+/**
+ * The page a Settings subtab shows. Connectors merged into Integrations
+ * (CAN-8437); `connectors` stays a known subtab so old `?tab=connectors`
+ * links and clients still land, on Integrations.
+ */
+export function canonicalOrganizationSettingsSubtab(
+  subtab: OrganizationSettingsSubtab,
+): OrganizationSettingsSubtab {
+  return subtab === 'connectors' ? 'integrations' : subtab;
+}
+
 export const ORGANIZATION_MEMORY_VIEWS = ['facts', 'graph', 'ops'] as const;
 
 export type OrganizationMemoryView = (typeof ORGANIZATION_MEMORY_VIEWS)[number];
@@ -311,7 +322,11 @@ function parseOrganizationSegments(
       const tab = search.get('tab');
       return parseSettingsRoute(
         isOrganizationSubtab(tab)
-          ? { ...base, page: 'settings', subtab: tab }
+          ? {
+              ...base,
+              page: 'settings',
+              subtab: canonicalOrganizationSettingsSubtab(tab),
+            }
           : { ...base, page: 'settings' },
       );
     }

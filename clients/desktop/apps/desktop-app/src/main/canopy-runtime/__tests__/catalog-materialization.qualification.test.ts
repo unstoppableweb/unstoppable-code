@@ -51,10 +51,24 @@ import {
   type DescribedMcpServer,
 } from '../../mcp/mcp-materialization';
 import { pluginCatalogRevision } from '../../plugins/plugin-catalog-revision';
+import type * as ReaderLease from '@canopy/execution-engine/node/plugins/plugin-copy-reader-lease';
 
 jest.mock('../../lib/main-process-logging', () => ({
   logMainProcessWarn: jest.fn(),
 }));
+// Once a case reads a catalog naming a plugin copy, every later catalog read
+// in this process publishes a reader lease into its data root without
+// waiting for the write (CAN-7843), so it can land while the teardown removes
+// that root. Nothing here reads leases; catalog-read-health-golden covers them.
+jest.mock(
+  '@canopy/execution-engine/node/plugins/plugin-copy-reader-lease',
+  () => ({
+    ...jest.requireActual<typeof ReaderLease>(
+      '@canopy/execution-engine/node/plugins/plugin-copy-reader-lease',
+    ),
+    publishPluginCopyReaderLease: jest.fn(),
+  }),
+);
 
 const scope = { workspaceId: 'ws', worktreeId: 'wt', chatId: 'chat' };
 const origin = { kind: 'client', sourceId: 'test' } as const;

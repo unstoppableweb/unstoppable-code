@@ -322,7 +322,7 @@ export function PanelTabContextMenu({
             icon: <PanelSplitDirectionIcon direction={direction} />,
             testId: `panel-tab-context-split-${direction}`,
             // Same predicate as the move: a split the store would refuse
-            // (a chat leaving the chat group) is not offered.
+            // is not offered.
             disabled:
               !canMoveTabToSplit ||
               !store().canMovePanel(

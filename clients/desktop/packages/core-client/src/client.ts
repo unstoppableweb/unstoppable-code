@@ -86,6 +86,8 @@ interface CallOptions {
   readonly headers?: Readonly<Record<string, string>>;
   /** Internal: sent as the transport's `background`. */
   readonly background?: boolean;
+  /** Sent as the transport's `keepalive`. */
+  readonly keepalive?: boolean;
 }
 interface PendingCall {
   respond(response: Response): void;
@@ -96,6 +98,8 @@ interface RequestSpec<T> {
   readonly headers?: Readonly<Record<string, string>>;
   /** Sent as the transport's `background`. */
   readonly background?: boolean;
+  /** Sent as the transport's `keepalive`. */
+  readonly keepalive?: boolean;
   readonly deadlineAt?: number;
   readonly definition?: Definition;
   accept(response: Response): T;
@@ -596,7 +600,9 @@ class ClientSession {
             method: name.data,
             params,
           },
-          spec.headers === undefined && spec.background === undefined
+          spec.headers === undefined &&
+            spec.background === undefined &&
+            spec.keepalive === undefined
             ? undefined
             : {
                 ...(spec.headers === undefined
@@ -605,6 +611,9 @@ class ClientSession {
                 ...(spec.background === undefined
                   ? {}
                   : { background: spec.background }),
+                ...(spec.keepalive === undefined
+                  ? {}
+                  : { keepalive: spec.keepalive }),
               },
         )
         .catch((error: unknown) => {
@@ -637,6 +646,9 @@ class ClientSession {
       ...(options.background === undefined
         ? {}
         : { background: options.background }),
+      ...(options.keepalive === undefined
+        ? {}
+        : { keepalive: options.keepalive }),
       accept: (response) => {
         if ('error' in response)
           throw this.responseError(prepared.definition, response);

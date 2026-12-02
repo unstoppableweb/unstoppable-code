@@ -246,6 +246,10 @@ export {
 } from './code/file/FileReadOnlyCode';
 export { DiffViewer, type DiffViewerProps } from './code/file/DiffViewer';
 export {
+  FileViewerMoreMenu,
+  type FileViewerMoreMenuProps,
+} from './code/file/FileViewerMoreMenu';
+export {
   FindableFileViewer,
   type FindableFileViewerProps,
 } from './find/FindableFileViewer';
@@ -282,9 +286,9 @@ export {
   type RichDocumentRenderKind,
 } from './code/file/file-kind';
 export { toDiffFileStatus } from './code/file/diff-status';
+export { ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT } from './code/activity/ActivityCardView';
 export {
   ActivityPanel,
-  ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
   type ActivityPanelProps,
   type ActivityPanelHostActions,
   type ScriptsSectionHostModel,
@@ -350,6 +354,7 @@ export {
   backgroundTrayCounts,
   type BackgroundTrayCounts,
   type BackgroundTrayProps,
+  type BackgroundTrayBotMonitors,
   type BackgroundTrayWatcher,
   type DeleteBackgroundTrayWatcher,
 } from './code/activity/background-tray/BackgroundTray';

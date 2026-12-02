@@ -59,7 +59,7 @@ export type PipelineViewModeControlsProps =
       readonly onViewChange: (view: ReadView) => void;
     }
   | {
-      /** An editable pipeline toggles Flow, Designer, List and Raw. */
+      /** An editable pipeline toggles Designer, Map, Jobs and YAML. */
       readonly mode: 'edit';
       readonly view: MainView;
       readonly onViewChange: (view: MainView) => void;
@@ -87,11 +87,11 @@ const READ_VIEW_OPTIONS: readonly SegmentedControlOption<ReadView>[] = [
 const EDIT_VIEW_OPTIONS: readonly SegmentedControlOption<MainView>[] = [
   DESIGNER_OPTION,
   MAP_OPTION,
-  { value: 'list', label: 'List', dataTestId: 'pipeline-mode-visual' },
+  { value: 'list', label: 'Jobs', dataTestId: 'pipeline-mode-visual' },
   { value: 'raw', label: 'YAML', dataTestId: 'pipeline-mode-raw' },
 ];
 
-/** The segmented view switch: Designer/Map/Details when read-only, else Designer/Map/List/YAML. */
+/** The segmented view switch: Designer/Map/Details when read-only, else Designer/Map/Jobs/YAML. */
 export function PipelineViewModeControls(
   props: PipelineViewModeControlsProps,
 ): JSX.Element {

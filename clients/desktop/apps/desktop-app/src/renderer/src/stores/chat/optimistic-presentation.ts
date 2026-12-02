@@ -150,7 +150,8 @@ export function retireRemovedPendingTurn(
  * state, so the running turn's reply stays under that turn's own prompt, as a
  * reload shows it; the prompt comes back when its own turn starts. The head
  * of the queue while no turn runs is the turn starting now, which Core also
- * lists as queued: it stays, with its timer and Stop (CAN-6592). A prompt the
+ * lists as queued: it stays, with its timer and Stop (CAN-6592), unless main
+ * holds it for background work, so it isn't starting (CAN-8465). A prompt the
  * transcript already holds for good is never taken out.
  */
 export function withdrawQueuedSends(
@@ -159,7 +160,8 @@ export function withdrawQueuedSends(
 ): ChatTab {
   const turnRuns = tab.status === 'streaming';
   for (const [index, row] of rows.entries()) {
-    if (index === 0 && !turnRuns) continue;
+    if (index === 0 && !turnRuns && row.blockedByBackgroundWork !== true)
+      continue;
     const id = row.supersedesUserMessageId;
     if (
       id === undefined ||

@@ -148,6 +148,7 @@ export const SETTINGS_SECTION_ROUTES = Object.freeze({
   files: 'app://settings/files',
   'plan-detection': 'app://settings/plan-detection',
   dictation: 'app://settings/dictation',
+  voice: 'app://settings/voice',
   codex: 'app://settings/codex',
   claude: 'app://settings/claude',
   ollama: 'app://settings/ollama',

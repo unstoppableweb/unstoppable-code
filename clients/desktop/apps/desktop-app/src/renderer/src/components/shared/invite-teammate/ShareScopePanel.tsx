@@ -6,6 +6,7 @@ import { ShareLayoutRow } from '@canopy/ui-app/sharing';
 import {
   LAYOUT_ROW_LABEL,
   LAYOUT_UPDATE_LABEL,
+  PREVIEW_TIMED_OUT_LABEL,
   PREVIEW_UNAVAILABLE_LABEL,
   START_PAGE_WITHHELD_LABEL,
   artifactBudgetExceededLabel,
@@ -78,7 +79,9 @@ export function ShareScopePanel({
           role="status"
           data-testid="shared-container-invite-modal-preview-unavailable"
         >
-          {PREVIEW_UNAVAILABLE_LABEL}
+          {share.previewTimedOut
+            ? PREVIEW_TIMED_OUT_LABEL
+            : PREVIEW_UNAVAILABLE_LABEL}
         </p>
       </div>
     );

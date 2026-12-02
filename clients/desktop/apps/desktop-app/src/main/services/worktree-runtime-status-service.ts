@@ -668,11 +668,24 @@ export function handleChatTabsWritten(
 ): void {
   const summary = deriveWorktreeChatBadgesSummary(data);
   const key = statusKey(workspaceId, worktreeId);
+  const previous = persistedStatuses.get(key);
+  const hasUnread = summary.unreadChats.length > 0;
+  const awaitingApproval = summary.approvalChats.length > 0;
   persistedStatuses.set(key, {
-    hasUnread: summary.unreadChats.length > 0,
-    awaitingApproval: summary.approvalChats.length > 0,
+    hasUnread,
+    awaitingApproval,
     lastActivityAt: Date.now(),
   });
+  // A paired main window reads these badges from the session snapshot, so a
+  // change must stale it here: the worktrees.json mirror that would otherwise
+  // signal it is skipped for work entries and refused while records are
+  // read-only (CAN-8353).
+  if (
+    previous?.hasUnread !== hasUnread ||
+    previous.awaitingApproval !== awaitingApproval
+  ) {
+    requestDesktopSessionSnapshotInvalidation('runtime-status.chat-badges');
+  }
 }
 
 export function resetWorktreeRuntimeStatusServiceForTests(): void {

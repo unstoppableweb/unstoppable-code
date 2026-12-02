@@ -517,6 +517,13 @@ export function createDesktopProjectBotPort(
             ...(call.toolUseId ? { requestKey: call.toolUseId } : {}),
           });
         }
+        case 'bots.monitor.list':
+        case 'bots.monitor.start':
+        case 'bots.monitor.stop': {
+          const { dispatchBotMonitorAction } =
+            await import('../project-discovery/bots/monitor');
+          return dispatchBotMonitorAction(action, caller, { chat: source });
+        }
         default: {
           const { dispatchBotAction } =
             await import('../project-discovery/bots');

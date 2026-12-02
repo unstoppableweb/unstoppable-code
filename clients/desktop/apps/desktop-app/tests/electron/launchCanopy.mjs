@@ -13,7 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -31,7 +31,7 @@ import {
   groupIsRetained,
   killProcessTree,
   listPosixProcesses,
-  parsePosixProcessList,
+  listPosixProcessesSync,
   posixProcessGroupIsOwned,
   processGroupExists,
   readRetainedRoot,
@@ -613,7 +613,7 @@ export function registerSupervisedProcessTree(
   });
 }
 
-// Daemons specs keep across an app quit (CAN-5862), by root PID and `ps`
+// Daemons specs keep across an app quit (CAN-5862), by root PID and process
 // start time. Only killRetainedDaemons and the exit guard below end them: a
 // relaunched app's supervisor doesn't track a daemon it didn't start.
 const retainedDaemons = new Map();
@@ -633,13 +633,7 @@ function killRetainedDaemonsSync() {
   if (retainedDaemons.size === 0) return;
   let rows;
   try {
-    rows = parsePosixProcessList(
-      execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,lstart='], {
-        encoding: 'utf8',
-        env: { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
-        timeout: 5_000,
-      }),
-    );
+    rows = listPosixProcessesSync();
   } catch {
     return;
   }
@@ -816,8 +810,9 @@ export function w5StartupClaimIsQuiescent(userDataDir, stat = lstatSync) {
 
 const PROCESS_STATE_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/;
 
-/** `ps` rows with run state; the environment matches `listPosixProcesses` so start times compare equal with the sidecar. */
+/** Match the supervisor's start identity when coordinating a runtime crash. */
 export async function listPosixProcessStates() {
+  if (process.platform === 'darwin') return listPosixProcesses();
   const { stdout } = await execFileAsync(
     'ps',
     ['-axo', 'pid=,ppid=,pgid=,stat=,lstart='],

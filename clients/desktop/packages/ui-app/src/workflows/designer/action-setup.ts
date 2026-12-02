@@ -156,7 +156,7 @@ export const ACTION_SETUP_REFUSALS = {
   workflowExpression:
     'To choose the workflow when the step runs, set it from an expression in More inputs.',
   rowExpression:
-    'A value filled in when the step runs could break these rows once it is. Set the whole input from an expression in More inputs instead.',
+    'An expression in a row could break these rows when the step runs. Set the whole input from an expression in More inputs instead.',
 } as const;
 
 function textOf(value: WorkflowStepInputValue | undefined): string | null {

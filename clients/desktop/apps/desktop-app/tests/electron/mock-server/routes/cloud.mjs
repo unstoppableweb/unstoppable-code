@@ -2908,6 +2908,54 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // "Artifacts shared with me" emails: its own resource, like the real v1
+  // route. Available and on by default; `artifactShareEmails.unavailable`
+  // answers 404 as the real route does with shared artifacts off. The
+  // scenario keeps what was written.
+  if (
+    pathname ===
+      '/api/v1/account/notification-preferences/artifact-share-emails' &&
+    (method === 'GET' || method === 'PATCH')
+  ) {
+    if (!hasValidAuth(request)) {
+      jsonResponse(response, 401, { error: 'Invalid API key.' });
+      return true;
+    }
+    const scenarioKey = keyFromBearer(request);
+    const scenario = getScenario(scenarioKey);
+    const configured = scenario.cloud?.artifactShareEmails ?? {};
+    if (configured.unavailable === true) {
+      jsonResponse(response, 404, { error: 'Not found' });
+      return true;
+    }
+    const current = {
+      enabled:
+        typeof configured.enabled === 'boolean' ? configured.enabled : true,
+    };
+    if (method === 'GET') {
+      recordScenarioActivity(scenarioKey, 'artifactShareEmailsRead');
+      jsonResponse(response, 200, current);
+      return true;
+    }
+    const body = await readJsonBody(request);
+    const keys = body && typeof body === 'object' ? Object.keys(body) : [];
+    if (
+      keys.length !== 1 ||
+      keys[0] !== 'enabled' ||
+      typeof body.enabled !== 'boolean'
+    ) {
+      jsonResponse(response, 400, { error: 'Send enabled as a boolean' });
+      return true;
+    }
+    recordScenarioActivity(scenarioKey, 'artifactShareEmailsPatch');
+    const persisted = { enabled: body.enabled };
+    if (scenarioKey && scenario.cloud) {
+      scenario.cloud.artifactShareEmails = { ...configured, ...persisted };
+    }
+    jsonResponse(response, 200, persisted);
+    return true;
+  }
+
   if (
     pathname === '/api/v1/canopy/account/digest-preferences' &&
     (method === 'GET' || method === 'PATCH')

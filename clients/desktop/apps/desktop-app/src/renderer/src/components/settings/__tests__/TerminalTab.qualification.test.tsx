@@ -65,6 +65,14 @@ async function mount(
 }
 
 describe('Terminal settings in every window (CAN-4148)', () => {
+  // Each test imports TerminalTab after `jest.resetModules()`. The first
+  // import also compiles its whole renderer graph, which on a cold transform
+  // cache takes longer than a test's 5 s budget by itself, so the first test
+  // timed out on loaded CI runners. Compile it once here, under its own budget.
+  beforeAll(async () => {
+    await import('../TerminalTab');
+  }, 60_000);
+
   beforeEach(() => {
     jest.resetModules();
     jest.doMock('react', () => React);

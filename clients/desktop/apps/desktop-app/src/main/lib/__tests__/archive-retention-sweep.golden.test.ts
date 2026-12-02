@@ -61,6 +61,10 @@ jest.mock('../../ledger/lifecycle', () => ({
   },
 }));
 
+jest.mock('../../bots/gate', () => ({
+  isBotsExperimentEnabled: (): boolean => true,
+}));
+
 jest.setTimeout(30_000);
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -319,3 +323,42 @@ async function waitFor(condition: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+it('keeps a custom Bot’s deleted chat for its own saved retention window', async () => {
+  const { getBotRegistryStore } = await import('../../bots/registry-store');
+  const { updateBotSettings } = await import('../../bots/bot-settings');
+  const { projectIdForBotId } = await import('@canopy/protocol/chat-targets');
+  const bot = await getBotRegistryStore().create({ name: 'Long retention' });
+  await updateBotSettings(bot.botId, { archiveRetentionDays: 30 });
+  const projectId = projectIdForBotId(bot.botId);
+  const retentionDays =
+    await retention.resolveContainerRetentionDays(projectId);
+  expect(retentionDays).toBe(30);
+  await mkdir(paths.getArchivedContainerDir(projectId, 'saved-chat'), {
+    recursive: true,
+  });
+  await archives.commitArchivedContainer(
+    manifest('saved-chat', {
+      projectId,
+      retentionDays,
+      ...retention.createArchivedContainerTiming(retentionDays, NOW),
+    }),
+  );
+  expect(
+    await retention.purgeExpiredArchivedContainersForWorkspace(
+      projectId,
+      NOW + 8 * DAY_MS,
+    ),
+  ).toBe(0);
+  expect(
+    (await archives.listArchivedContainerManifests(projectId)).map(
+      (entry) => entry.id,
+    ),
+  ).toEqual(['saved-chat']);
+  expect(
+    await retention.purgeExpiredArchivedContainersForWorkspace(
+      projectId,
+      NOW + 31 * DAY_MS,
+    ),
+  ).toBe(1);
+});

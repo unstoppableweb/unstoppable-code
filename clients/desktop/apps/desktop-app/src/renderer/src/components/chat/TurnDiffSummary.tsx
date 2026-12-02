@@ -1,8 +1,8 @@
 import {
   ControlButton,
+  InlineShareActionSpace,
   SHARE_ACTION_LABEL,
   ShareActionButton,
-  ShareStateCaption,
   type ShareActionState,
 } from '@canopy/ui-shared/components';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
@@ -49,11 +49,14 @@ import {
   useSharedArtifactShareControl,
   useSharedArtifactSourceShareState,
 } from '@canopy/ui-app/shared-artifacts';
-import { useChangedFileShareSource } from '@/lib/shared-artifacts/workspace-file-share-source';
+import {
+  mayShareWorkspaceFile,
+  useChangedFileShareSourceState,
+} from '@/lib/shared-artifacts/workspace-file-share-source';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import {
   requestShare,
-  useShareHostAvailable,
+  useArtifactShareHostAvailable,
 } from '@/stores/shareRequestStore';
 
 /** Where a turn's changed files are shared from; null where they can't be. */
@@ -63,10 +66,12 @@ type ChangedFileShareScope = {
 } | null;
 
 /**
- * A changed file's artifact source and who can open it (CAN-8241), as its
- * chip shows it for a created or presented file. The state is undefined
+ * The one-file header's artifact source and who can open it (CAN-8241). A
+ * card with more than one file shows no share state (CAN-8327). The state is undefined
  * while unknown, for a deleted file, or a file that can't be shared; it is
- * only ever read for a resolved source.
+ * only ever read for a resolved source. `reserved` says the file may be
+ * shared, so its state's space is kept until the state arrives (CAN-8327);
+ * only a file outside its repository's root gives it back, once.
  */
 function useChangedFileShareState(
   scope: ChangedFileShareScope,
@@ -75,14 +80,20 @@ function useChangedFileShareState(
 ): {
   readonly source: SharedArtifactSource | null;
   readonly state: ShareActionState | undefined;
+  readonly reserved: boolean;
 } {
-  const source = useChangedFileShareSource(
-    file.status === 'deleted' ? null : scope,
-    file,
-    active,
-  );
-  const state = useSharedArtifactSourceShareState(source, active);
-  return { source, state };
+  const sourceScope = file.status === 'deleted' ? null : scope;
+  const resolved = useChangedFileShareSourceState(sourceScope, file, active);
+  const state = useSharedArtifactSourceShareState(resolved.source, active);
+  const reserved =
+    sourceScope !== null &&
+    mayShareWorkspaceFile(
+      sourceScope.projectId,
+      sourceScope.worktreeId,
+      file.path,
+    ) &&
+    (resolved.source !== null || !resolved.settled);
+  return { source: resolved.source, state, reserved };
 }
 
 /** Opens the share panel for a changed file, anchored to its Share button. */
@@ -105,26 +116,6 @@ function shareChangedFile(
 
 /** How far outside the viewport a one-file header reads its share state. */
 const SHARE_STATE_LOAD_MARGIN = '1200px';
-
-/**
- * A changed-file row's share state: the glyph and the audience alone. A row
- * is one whole-row button, so it can't hold a Share button (CAN-8222).
- */
-function ChangedFileShareState({
-  state,
-}: {
-  readonly state: ShareActionState;
-}): JSX.Element {
-  return (
-    <span className="flex min-w-0 max-w-2/5 shrink-0">
-      <ShareStateCaption
-        state={state}
-        text={state.label}
-        dataTestId="turn-changed-file-share-state"
-      />
-    </span>
-  );
-}
 
 /** The one-file header's Share button (CAN-8222). */
 function ChangedFileShareButton({
@@ -271,12 +262,19 @@ function SingleDiffFile({
         {filename}
       </ControlButton>
       <LineCounts insertions={file.insertions} deletions={file.deletions} />
-      {share.state !== undefined && share.source !== null && (
+      {share.state !== undefined && share.source !== null ? (
         <ChangedFileShareButton
           source={share.source}
           state={share.state}
           filename={filename}
         />
+      ) : (
+        share.reserved && (
+          // The Share button's space until its state arrives (CAN-8327).
+          <span className="flex min-w-0 max-w-2/5 shrink-0">
+            <InlineShareActionSpace dataTestId="turn-changed-file-share-space" />
+          </span>
+        )
       )}
     </span>
   );
@@ -288,18 +286,14 @@ const FileCard = memo(function FileCard({
   onHover,
   onMove,
   onMouseLeave,
-  shareScope,
 }: {
   file: ChangedFileInfo;
   onOpen: (file: ChangedFileInfo) => void;
   onHover: (file: ChangedFileInfo, el: HTMLElement, clientX: number) => void;
   onMove: (el: HTMLElement, clientX: number) => void;
   onMouseLeave: () => void;
-  /** Rows mount only in view, so each reads its own share state. */
-  shareScope: ChangedFileShareScope;
 }): JSX.Element {
   const baseName = getBaseName(file.path);
-  const shareState = useChangedFileShareState(shareScope, file).state;
   const onClick = (): void => onOpen(file);
   const onMouseEnter = (event: React.MouseEvent<HTMLButtonElement>): void =>
     onHover(file, event.currentTarget, event.clientX);
@@ -321,7 +315,6 @@ const FileCard = memo(function FileCard({
       onMouseLeave={onMouseLeave}
       presentation="turn-file-row"
       aria-label={file.path}
-      aria-description={shareState?.label}
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <FileTypeIcon filename={baseName} />
@@ -337,7 +330,6 @@ const FileCard = memo(function FileCard({
           </span>
         </span>
       </span>
-      {shareState && <ChangedFileShareState state={shareState} />}
       <LineCounts insertions={file.insertions} deletions={file.deletions} />
     </ControlButton>
   );
@@ -398,9 +390,11 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     );
   }, [pendingFiles, fileTarget, turnDiff, files]);
   const approvalWait = useToolApprovalWait();
-  // Changed files show who can open their artifact where this window can
-  // share them (CAN-8241), like the chips beside them.
-  const shareControl = useSharedArtifactShareControl(useShareHostAvailable());
+  // A one-file header shows who can open its artifact where this window can
+  // share it (CAN-8241). A card with more files shows none (CAN-8327).
+  const shareControl = useSharedArtifactShareControl(
+    useArtifactShareHostAvailable(),
+  );
   const chatReadOnly = useWorkspaceIsReadOnly();
   const shareProjectId = fileTarget?.projectId;
   const shareWorktreeId = fileTarget?.worktreeId;
@@ -604,7 +598,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
             onHover={handleCardMouseEnter}
             onMove={updatePreviewSide}
             onMouseLeave={handleCardMouseLeave}
-            shareScope={shareScope}
           />
         ) : null;
       },
@@ -616,7 +609,6 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     handleCardMouseEnter,
     updatePreviewSide,
     handleCardMouseLeave,
-    shareScope,
   ]);
 
   if (isPairedScope || totalCount === 0) return null;

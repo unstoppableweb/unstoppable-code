@@ -11,7 +11,9 @@ import { preferencesNormalizationEnvironment } from './normalization-environment
  * names no model. Stored in `defaultBotProvider` / `defaultBotModelByProvider`
  * with the chat default's shape, and read only while the `bots` Labs
  * experiment is on (decision N1); with it off the Orchestrator keeps
- * `appAdvisorModel` and `appAdvisorThinkingLevel`.
+ * `appAdvisorModel` and `appAdvisorThinkingLevel`. It is the person's own
+ * setting (BOTS-26): it inherits the Orchestrator's choice once and a later
+ * Orchestrator change never reaches it.
  */
 type DefaultBotModelKeys = Pick<
   PreferencesData,
@@ -72,32 +74,42 @@ export function seedDefaultBotModelPreferences(
 }
 
 /**
- * Until Bots get their own Default Bot model setting (BOTS-26), the
- * Orchestrator's model is the only way to change it: once seeded, a save
- * that changes the effective `appAdvisorModel` or `appAdvisorThinkingLevel`
- * is mirrored into the Bot map. Those keys are projected from
- * `taskModels.orchestrator`, so this compares the projected values, whatever
- * key the save named (the Models tab writes `taskModels`; "Same as default"
- * follows the default model). An unseeded map stays unseeded (the seed reads
- * the saved value later).
+ * The patch that makes `selection` the Default Bot model (Settings › Models,
+ * or the Orchestrator settings with Bots on). An unseeded map starts from
+ * what the seed would write, so the Orchestrator's entry is kept beside the
+ * choice and the seed then has nothing left to do. `null` means write
+ * nothing: the catalog cannot name the model's provider.
  */
-export function mirrorOrchestratorChoiceIntoDefaultBot(
-  existing: DefaultBotModelSource,
-  normalized: DefaultBotModelSource & DefaultBotModelKeys,
-): void {
-  const map = normalized.defaultBotModelByProvider;
-  if (existing.defaultBotModelByProvider === undefined || map === undefined)
-    return;
-  if (
-    normalized.appAdvisorModel === existing.appAdvisorModel &&
-    normalized.appAdvisorThinkingLevel === existing.appAdvisorThinkingLevel
-  )
-    return;
-  const provider = placeDefaultBotChoice(map, {
-    model: normalized.appAdvisorModel,
-    thinkingLevel: normalized.appAdvisorThinkingLevel,
-  });
-  if (provider !== undefined) normalized.defaultBotProvider = provider;
+export function defaultBotChoicePatch(
+  preferences: DefaultBotModelSource &
+    Pick<PreferencesData, 'defaultBotProvider'>,
+  selection: ProviderModelSelection,
+): DefaultBotModelKeys | null {
+  const map = structuredClone(
+    preferences.defaultBotModelByProvider ??
+      seedDefaultBotModelPreferences(preferences)?.defaultBotModelByProvider ??
+      preferences.defaultChatModelByProvider,
+  );
+  const provider = placeDefaultBotChoice(map, selection);
+  if (provider === undefined) return null;
+  return { defaultBotProvider: provider, defaultBotModelByProvider: map };
+}
+
+/**
+ * The model and thinking level new Bot chats start on, as the settings show
+ * it: the seeded selection, or until the seed runs the Orchestrator's
+ * choice, which is what the seed will write.
+ */
+export function readDefaultBotModel(
+  preferences: DefaultBotModelSource &
+    Pick<PreferencesData, 'defaultBotProvider'>,
+): ProviderModelSelection {
+  return (
+    readSeededDefaultBotSelection(preferences) ?? {
+      model: preferences.appAdvisorModel,
+      thinkingLevel: preferences.appAdvisorThinkingLevel,
+    }
+  );
 }
 
 /**

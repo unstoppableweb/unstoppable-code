@@ -1,7 +1,19 @@
 import { toAppError } from '@canopy/protocol/app-errors';
-import { chmodSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmodSync, constants as fsConstants, readFileSync } from 'node:fs';
+import * as childProcess from 'node:child_process';
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { getEventListeners } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connectCanopyClient } from '@canopy/core-client/node';
@@ -65,6 +77,20 @@ jest.mock('../ipc/register', () => ({
   },
 }));
 
+// CAN-8378: a passthrough, so the cancel rows can see and stub Git's helper
+// listing. The promisify hook is kept, so promisified callers are unchanged.
+jest.mock('node:child_process', () => {
+  const actual = jest.requireActual<typeof childProcess>('node:child_process');
+  const custom = Symbol.for('nodejs.util.promisify.custom');
+  const promisified: unknown = Reflect.get(actual.execFile, custom);
+  return {
+    ...actual,
+    execFile: Object.assign(jest.fn(actual.execFile), {
+      [custom]: promisified,
+    }),
+  };
+});
+
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
 import { createDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import {
@@ -94,6 +120,12 @@ import {
   registerWorkspaceTypes,
 } from '../lib/workspace-registry';
 import { diffScopeAdmitted } from '../lib/worktree-health';
+import {
+  cloneRepoWithLiveProgress,
+  cloneRepoWithProgress,
+  gitChangeSetReads,
+  materializeGitCommitRaw,
+} from '../lib/git';
 import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import {
   startCanopyDaemon,
@@ -167,6 +199,696 @@ it('classifies refused start-polling and full-read requests as input.not_accepte
   expect(
     await refused(() => readFull({}, { outputFile: '/etc/hosts' })),
   ).toMatchObject({ code: 'input.not_accepted' });
+});
+
+// CAN-8378: cancelling a Git read with a signal also ends what Git started.
+(POSIX ? describe : describe.skip)('cancelled Git reads (CAN-8378)', () => {
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** SIGKILLs `pid` only while its command line is still one this fixture started. */
+  const killOwn = (pid: number, command: RegExp): void => {
+    if (pid <= 0 || !alive(pid)) return;
+    try {
+      const line = childProcess.execFileSync(
+        '/bin/ps',
+        ['-o', 'command=', '-p', `${pid}`],
+        { encoding: 'utf8' },
+      );
+      if (command.test(line)) process.kill(pid, 'SIGKILL');
+    } catch {
+      /* It exited. */
+    }
+  };
+  const waitUntil = async (done: () => boolean, ms: number): Promise<void> => {
+    for (let waited = 0; waited < ms && !done(); waited += 50) await delay(50);
+  };
+  const nameStatus = {
+    kind: 'diff-name-status',
+    range: { kind: 'worktree', base: 'HEAD' },
+  } as const;
+  const { execFile: realExecFile } =
+    jest.requireActual<typeof childProcess>('node:child_process');
+  /** The read rejected with Node's own abort error, caused by the caller's reason. */
+  const expectCancelled = async (
+    reading: Promise<unknown>,
+    reason: Error,
+  ): Promise<void> => {
+    const error: unknown = await reading.then(
+      () => undefined,
+      (rejection: unknown) => rejection,
+    );
+    expect(error).toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+    expect(error).toHaveProperty('cause', reason);
+    expect(Reflect.get(Object(error), 'cause')).toBe(reason);
+  };
+  const settlesWithin = (
+    reading: Promise<unknown>,
+    ms: number,
+  ): Promise<boolean> =>
+    Promise.race([
+      reading.then(
+        () => true,
+        () => true,
+      ),
+      delay(ms).then(() => false),
+    ]);
+  // A stub a row queued but never reached must not leak into the next row.
+  afterEach(() =>
+    jest
+      .mocked(childProcess.execFile)
+      .mockReset()
+      .mockImplementation(realExecFile),
+  );
+  /** `stray`: the hook first leaves a reparented `sleep 30` holding Git's stderr. */
+  type Hook = { ignoreTerm?: boolean; ms?: number; stray?: boolean };
+  /** A committed checkout; a `hook` records its pid and blocks Git for `ms` (30 s). */
+  async function checkout(hook?: Hook & { pidFile: string }): Promise<string> {
+    const repo = await mkdtemp(join(tmpdir(), 'git-cancel-'));
+    git(repo, ['init', '-q']);
+    await writeFile(join(repo, 'a.txt'), 'a\n');
+    git(repo, ['add', '.']);
+    git(repo, [
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-qm',
+      'a',
+    ]);
+    if (hook !== undefined) {
+      const path = join(repo, '.git', 'fsmonitor-hook');
+      const script = `${hook.ignoreTerm ? "process.on('SIGTERM', () => {}); " : ''}require('fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, ${hook.ms ?? 30_000})`;
+      await writeFile(
+        path,
+        `#!/bin/sh\n${hook.stray ? `(/bin/sleep 30 </dev/null >/dev/null & echo $! > ${JSON.stringify(`${hook.pidFile}.stray`)})\n` : ''}exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)} ${JSON.stringify(hook.pidFile)}\n`,
+        { mode: 0o755 },
+      );
+      git(repo, ['config', 'core.fsmonitor', path]);
+    }
+    return repo;
+  }
+  /** Starts a read blocked by the hook, then runs `body` once the hook is up. */
+  async function whileHookRuns(
+    body: (run: {
+      controller: AbortController;
+      reading: Promise<string>;
+      hookPid: number;
+    }) => Promise<void>,
+    hook: Hook = {},
+  ): Promise<void> {
+    const scratch = await mkdtemp(join(tmpdir(), 'git-cancel-hook-'));
+    const pidFile = join(scratch, 'hook.pid');
+    const repo = await checkout({ ...hook, pidFile });
+    const controller = new AbortController();
+    const reading = gitChangeSetReads(repo, controller.signal).read(nameStatus);
+    reading.catch(() => undefined);
+    let hookPid = 0;
+    try {
+      await waitUntil(() => {
+        hookPid = Number(
+          readFileSync(pidFile, { encoding: 'utf8', flag: 'a+' }) || 0,
+        );
+        return hookPid > 0;
+      }, 10_000);
+      expect(hookPid).toBeGreaterThan(0);
+      await body({ controller, reading, hookPid });
+    } finally {
+      controller.abort();
+      killOwn(hookPid, /node/);
+      killOwn(
+        Number(
+          readFileSync(`${pidFile}.stray`, { encoding: 'utf8', flag: 'a+' }) ||
+            0,
+        ),
+        /sleep/,
+      );
+      await rm(scratch, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }
+
+  it('ends the core.fsmonitor hook Git started, listing helpers with /bin/ps', async () => {
+    const launched = jest.mocked(childProcess.execFile);
+    launched.mockClear();
+    await whileHookRuns(async ({ controller, reading, hookPid }) => {
+      controller.abort();
+      await expect(reading).rejects.toThrow();
+      await waitUntil(() => !alive(hookPid), 5_000);
+      expect(alive(hookPid)).toBe(false);
+      expect(launched.mock.calls.map(([file]) => file)).toContain('/bin/ps');
+    });
+  });
+
+  it('kills a hook that ignores SIGTERM after the grace period', async () => {
+    await whileHookRuns(
+      async ({ controller, reading, hookPid }) => {
+        controller.abort();
+        await expect(reading).rejects.toThrow();
+        await delay(1_000);
+        expect(alive(hookPid)).toBe(true);
+        await waitUntil(() => !alive(hookPid), 6_000);
+        expect(alive(hookPid)).toBe(false);
+      },
+      { ignoreTerm: true },
+    );
+  });
+
+  it('sends no SIGKILL to a helper whose start time changed (a reused PID)', async () => {
+    const launched = jest.mocked(childProcess.execFile);
+    launched.mockClear();
+    await whileHookRuns(
+      async ({ controller, reading, hookPid }) => {
+        controller.abort();
+        await expect(reading).rejects.toThrow();
+        await waitUntil(() => launched.mock.calls.length > 0, 2_000);
+        // The re-read before SIGKILL reports another process under the hook's PID.
+        let compared = (): void => undefined;
+        const reRead = new Promise<void>((resolve) => {
+          compared = resolve;
+        });
+        launched.mockImplementationOnce((_file, _args, _options, callback) =>
+          realExecFile(
+            '/bin/echo',
+            [`${hookPid} 1 Thu Jan  1 00:00:00 1970`],
+            (_error, stdout) => {
+              callback?.(null, stdout, '');
+              compared();
+            },
+          ),
+        );
+        const kill = jest.spyOn(process, 'kill');
+        try {
+          await reRead;
+          expect(kill).not.toHaveBeenCalledWith(hookPid, 'SIGKILL');
+          expect(alive(hookPid)).toBe(true);
+        } finally {
+          kill.mockRestore();
+        }
+      },
+      { ignoreTerm: true },
+    );
+  });
+
+  it('signals nothing when Git exited before its helper listing returned (a reused root PID)', async () => {
+    const bystander = realExecFile('/bin/sleep', ['30'], () => undefined);
+    const bystanderPid = bystander.pid ?? 0;
+    const kill = jest.spyOn(process, 'kill');
+    try {
+      await whileHookRuns(
+        async ({ controller, reading, hookPid }) => {
+          const gitPid = Number(
+            childProcess.execFileSync(
+              '/bin/ps',
+              ['-o', 'ppid=', '-p', `${hookPid}`],
+              { encoding: 'utf8' },
+            ),
+          );
+          let delivered = (): void => undefined;
+          const listed = new Promise<void>((resolve) => {
+            delivered = resolve;
+          });
+          // The listing returns after Git exited and names a bystander as Git's child, as a reused PID would.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementationOnce((_file, _args, _options, callback) =>
+              realExecFile('/bin/sleep', ['3'], () => {
+                callback?.(
+                  null,
+                  `${bystanderPid} ${gitPid} Thu Jan  1 00:00:00 1970\n`,
+                  '',
+                );
+                delivered();
+              }),
+            );
+          controller.abort();
+          await listed;
+          expect(kill).not.toHaveBeenCalledWith(
+            bystanderPid,
+            expect.anything(),
+          );
+          expect(alive(bystanderPid)).toBe(true);
+          await expect(reading).rejects.toThrow();
+        },
+        { ms: 1_500 },
+      );
+    } finally {
+      kill.mockRestore();
+      bystander.kill();
+    }
+  });
+
+  it('rejects a cancelled stdin-fed call with the cancel, not the stdin EPIPE', async () => {
+    const repo = await checkout();
+    const destination = await mkdtemp(join(tmpdir(), 'git-cancel-raw-'));
+    // About 410 KB of object ids, more than any platform's pipe or socket buffer holds, so the stdin write is still pending.
+    await Promise.all(
+      Array.from({ length: 10_000 }, (_, index) =>
+        writeFile(join(repo, `f${index}.txt`), `${index}\n`),
+      ),
+    );
+    git(repo, ['add', '.']);
+    // 10,000 loose objects would start a background `git gc` that races the cleanup.
+    git(repo, [
+      '-c',
+      'gc.auto=0',
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-qm',
+      'many',
+    ]);
+    git(repo, ['config', 'remote.origin.promisor', 'true']);
+    const commit = git(repo, ['rev-parse', 'HEAD']);
+    const controller = new AbortController();
+    const reason = new Error('cancelled by the caller');
+    let stdinError: unknown;
+    // The fetch stands in for a Git that closes stdin after 0.5 s; the helper listing is held for 2 s.
+    jest
+      .mocked(childProcess.execFile)
+      .mockImplementation((file, args, options, callback) => {
+        if (Array.from(args ?? []).includes('--stdin')) {
+          queueMicrotask(() => controller.abort(reason));
+          const standIn = realExecFile(
+            '/bin/sh',
+            ['-c', 'sleep 0.5; exec /bin/sleep 30 0<&-'],
+            options,
+            callback,
+          );
+          standIn.stdin?.on('error', (error) => {
+            stdinError = Reflect.get(error, 'code');
+          });
+          return standIn;
+        }
+        if (file === '/bin/ps')
+          return realExecFile('/bin/sleep', ['2'], () =>
+            callback?.(null, '', ''),
+          );
+        return realExecFile(file, args, options, callback);
+      });
+    try {
+      await expectCancelled(
+        materializeGitCommitRaw(repo, commit, {
+          resolveDestination: (path) => join(destination, path),
+          signal: controller.signal,
+        }),
+        reason,
+      );
+      // The stdin write really failed, so the cancel won over a real EPIPE.
+      expect(stdinError).toBe('EPIPE');
+    } finally {
+      await rm(destination, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("ends the tree on Windows: System32's taskkill, /PID <git> /T /F, then the cancel rejection", async () => {
+    const launched = jest.mocked(childProcess.execFile);
+    launched.mockClear();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const systemRoot = process.env.SystemRoot;
+    try {
+      await whileHookRuns(async ({ controller, reading, hookPid }) => {
+        const gitPid = Number(
+          childProcess.execFileSync(
+            '/bin/ps',
+            ['-o', 'ppid=', '-p', `${hookPid}`],
+            {
+              encoding: 'utf8',
+            },
+          ),
+        );
+        // taskkill /T /F ends git.exe before Node's own abort can.
+        launched.mockImplementationOnce((_file, _args, _options, callback) => {
+          killOwn(gitPid, /git/);
+          return realExecFile('/bin/sleep', ['0.3'], () =>
+            callback?.(null, '', ''),
+          );
+        });
+        const reason = new Error('cancelled by the caller');
+        process.env.SystemRoot = 'C:\\Windows';
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        try {
+          controller.abort(reason);
+        } finally {
+          if (platform) Object.defineProperty(process, 'platform', platform);
+        }
+        await expectCancelled(reading, reason);
+        expect(launched.mock.calls).toEqual([
+          [
+            'C:\\Windows\\System32\\taskkill.exe',
+            ['/PID', `${gitPid}`, '/T', '/F'],
+            expect.anything(),
+            expect.any(Function),
+          ],
+        ]);
+      });
+    } finally {
+      if (systemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = systemRoot;
+    }
+  });
+
+  it('rejects a cancelled read that Git finished while its helpers were ended', async () => {
+    let listing: childProcess.ChildProcess | undefined;
+    try {
+      await whileHookRuns(
+        async ({ controller, reading }) => {
+          // The listing is held, so Node never ends Git: the hook exits after 1.5 s and Git exits 0.
+          // Git's ChildProcess isn't observable: execFileAsync uses the real promisify hook.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementationOnce((_file, _args, _options, callback) => {
+              listing = realExecFile('/bin/sleep', ['10'], () =>
+                callback?.(null, '', ''),
+              );
+              return listing;
+            });
+          const reason = new Error('cancelled by the caller');
+          controller.abort(reason);
+          expect(await settlesWithin(reading, 8_000)).toBe(true);
+          expect(listing?.exitCode).toBeNull();
+          await expectCancelled(reading, reason);
+        },
+        { ms: 1_500 },
+      );
+    } finally {
+      listing?.kill();
+    }
+  });
+
+  it('settles a cancelled read when Git exits during the helper listing and a stray helper holds its stderr', async () => {
+    let listing: childProcess.ChildProcess | undefined;
+    try {
+      await whileHookRuns(
+        async ({ controller, reading }) => {
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementationOnce((_file, _args, _options, callback) => {
+              listing = realExecFile('/bin/sleep', ['10'], () =>
+                callback?.(null, '', ''),
+              );
+              return listing;
+            });
+          const reason = new Error('cancelled by the caller');
+          controller.abort(reason);
+          expect(await settlesWithin(reading, 6_000)).toBe(true);
+          await expectCancelled(reading, reason);
+        },
+        { ms: 1_500, stray: true },
+      );
+    } finally {
+      listing?.kill();
+    }
+  });
+
+  it('settles a read cancelled after Git exited while a stray helper holds its stderr', async () => {
+    await whileHookRuns(
+      async ({ controller, reading, hookPid }) => {
+        const gitPid = Number(
+          childProcess.execFileSync(
+            '/bin/ps',
+            ['-o', 'ppid=', '-p', `${hookPid}`],
+            { encoding: 'utf8' },
+          ),
+        );
+        // Git exits 0 once the hook ends, but the stray keeps the read open.
+        await waitUntil(() => !alive(gitPid), 6_000);
+        expect(alive(gitPid)).toBe(false);
+        const reason = new Error('cancelled by the caller');
+        controller.abort(reason);
+        expect(await settlesWithin(reading, 6_000)).toBe(true);
+        await expectCancelled(reading, reason);
+      },
+      { ms: 1_500, stray: true },
+    );
+  });
+
+  it("cancels a progress clone on Windows: System32's taskkill, /PID <git> /T /F, then the cancel rejection", async () => {
+    const launched = jest.mocked(childProcess.execFile);
+    const sockets: Socket[] = [];
+    // A remote that accepts and never answers keeps the clone running.
+    const server = createServer((socket) => sockets.push(socket));
+    await new Promise<void>((listening) =>
+      server.listen(0, '127.0.0.1', listening),
+    );
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    const destination = await mkdtemp(join(tmpdir(), 'git-cancel-clone-'));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const systemRoot = process.env.SystemRoot;
+    const controller = new AbortController();
+    const cloning = cloneRepoWithProgress(
+      `git://127.0.0.1:${port}/repo`,
+      join(destination, 'repo'),
+      {
+        nonInteractive: true,
+        signal: controller.signal,
+        onProgress: () => undefined,
+      },
+    );
+    cloning.catch(() => undefined);
+    try {
+      await waitUntil(() => sockets.length > 0, 10_000);
+      launched.mockClear();
+      let ended = '';
+      // taskkill /T /F ends Git's tree; Git's group stands in for it here.
+      launched.mockImplementationOnce((_file, args, _options, callback) => {
+        const pid = Number(Array.from(args ?? [])[1]);
+        ended = childProcess.execFileSync(
+          '/bin/ps',
+          ['-o', 'command=', '-p', `${pid}`],
+          { encoding: 'utf8' },
+        );
+        process.kill(-pid, 'SIGKILL');
+        return realExecFile('/bin/sleep', ['0.1'], () =>
+          callback?.(null, '', ''),
+        );
+      });
+      process.env.SystemRoot = 'C:\\Windows';
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      try {
+        controller.abort();
+      } finally {
+        if (platform) Object.defineProperty(process, 'platform', platform);
+      }
+      expect(launched.mock.calls).toEqual([
+        [
+          'C:\\Windows\\System32\\taskkill.exe',
+          ['/PID', expect.stringMatching(/^\d+$/), '/T', '/F'],
+          expect.anything(),
+          expect.any(Function),
+        ],
+      ]);
+      // The pid taskkill got is the clone's Git.
+      expect(ended).toContain(join(destination, 'repo'));
+      await expect(cloning).rejects.toThrow('Clone cancelled or timed out');
+    } finally {
+      if (systemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = systemRoot;
+      for (const socket of sockets) socket.destroy();
+      server.close();
+      await cloning.catch(() => undefined);
+      await rm(destination, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * A clone from an `ext::` remote whose helper leaves a stray in Git's process
+   * group holding Git's stderr (a `sleep`, or a `perl` that ignores SIGTERM),
+   * then exits 1 after 1 s or, with `block`, keeps Git waiting.
+   */
+  async function withExtClone(
+    clone: (url: string, destination: string) => Promise<void>,
+    helper: { ignoresTerm?: boolean; block?: boolean },
+    body: (run: {
+      cloning: Promise<void>;
+      gitPid: number;
+      strayPid: number;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), 'git-cancel-ext-'));
+    const strayFile = join(dir, 'stray.pid');
+    const stray = helper.ignoresTerm
+      ? `/usr/bin/perl -e '$SIG{TERM} = "IGNORE"; open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 30' ${JSON.stringify(strayFile)} </dev/null >/dev/null &`
+      : `(/bin/sleep 30 </dev/null >/dev/null & echo $! > ${JSON.stringify(strayFile)})`;
+    await writeFile(
+      join(dir, 'remote'),
+      `#!/bin/sh\n${stray}\n${helper.block ? 'exec /bin/sleep 30' : '/bin/sleep 1; exit 1'}\n`,
+      { mode: 0o755 },
+    );
+    const config = [
+      'GIT_CONFIG_COUNT',
+      'GIT_CONFIG_KEY_0',
+      'GIT_CONFIG_VALUE_0',
+    ];
+    const saved = config.map((name) => process.env[name]);
+    Object.assign(process.env, {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'protocol.ext.allow',
+      GIT_CONFIG_VALUE_0: 'always',
+    });
+    const destination = join(dir, 'repo');
+    const cloning = clone(`ext::${join(dir, 'remote')}`, destination);
+    cloning.catch(() => undefined);
+    const strayPid = (): number =>
+      Number(readFileSync(strayFile, { encoding: 'utf8', flag: 'a+' }) || 0);
+    try {
+      let gitPid = 0;
+      await waitUntil(() => {
+        // The clone's own Git is the process whose command line names the destination.
+        gitPid = Number(
+          childProcess
+            .execFileSync('/bin/ps', ['-A', '-o', 'pid=,command='], {
+              encoding: 'utf8',
+            })
+            .split('\n')
+            .find((line) => line.includes(destination))
+            ?.trim()
+            .split(/\s+/)[0] ?? 0,
+        );
+        return gitPid > 0 && strayPid() > 0;
+      }, 10_000);
+      expect(gitPid).toBeGreaterThan(0);
+      await body({ cloning, gitPid, strayPid: strayPid() });
+    } finally {
+      config.forEach((name, index) => {
+        if (saved[index] === undefined) delete process.env[name];
+        else process.env[name] = saved[index];
+      });
+      killOwn(strayPid(), /sleep|perl/);
+      await cloning.catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  /** Runs `abort` with `process.platform` set to win32 and SystemRoot to C:\Windows. */
+  const asWindows = (abort: () => void): void => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const systemRoot = process.env.SystemRoot;
+    process.env.SystemRoot = 'C:\\Windows';
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      abort();
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      if (systemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = systemRoot;
+    }
+  };
+  const progressClone =
+    (signal: AbortSignal) =>
+    (url: string, destination: string): Promise<void> =>
+      cloneRepoWithProgress(url, destination, {
+        nonInteractive: true,
+        signal,
+        onProgress: () => undefined,
+      });
+  const liveClone =
+    (signal: AbortSignal) =>
+    (url: string, destination: string): Promise<void> =>
+      cloneRepoWithLiveProgress(url, destination, {
+        signal,
+        onProgress: () => undefined,
+      });
+
+  it("ends a progress clone's group after its Git exited, and settles", async () => {
+    const controller = new AbortController();
+    await withExtClone(
+      progressClone(controller.signal),
+      {},
+      async ({ cloning, gitPid, strayPid }) => {
+        await waitUntil(() => !alive(gitPid), 10_000);
+        expect(alive(gitPid)).toBe(false);
+        controller.abort();
+        expect(await settlesWithin(cloning, 6_000)).toBe(true);
+        await expect(cloning).rejects.toThrow('Clone cancelled or timed out');
+        await waitUntil(() => !alive(strayPid), 2_000);
+        expect(alive(strayPid)).toBe(false);
+      },
+    );
+  });
+
+  it("ends a live-progress clone's group after its Git exited, and settles", async () => {
+    const controller = new AbortController();
+    await withExtClone(
+      liveClone(controller.signal),
+      {},
+      async ({ cloning, gitPid, strayPid }) => {
+        await waitUntil(() => !alive(gitPid), 10_000);
+        expect(alive(gitPid)).toBe(false);
+        controller.abort();
+        expect(await settlesWithin(cloning, 6_000)).toBe(true);
+        await expect(cloning).rejects.toThrow('Clone cancelled');
+        await waitUntil(() => !alive(strayPid), 2_000);
+        expect(alive(strayPid)).toBe(false);
+      },
+    );
+  });
+
+  it('SIGKILLs a same-group helper that ignored SIGTERM after a live-progress clone was cancelled', async () => {
+    const controller = new AbortController();
+    await withExtClone(
+      liveClone(controller.signal),
+      { ignoresTerm: true, block: true },
+      async ({ cloning, strayPid }) => {
+        controller.abort();
+        // The helper outlives SIGTERM, so only the grace's SIGKILL lets the clone settle.
+        expect(await settlesWithin(cloning, 8_000)).toBe(true);
+        await expect(cloning).rejects.toThrow('Clone cancelled');
+        await waitUntil(() => !alive(strayPid), 2_000);
+        expect(alive(strayPid)).toBe(false);
+      },
+    );
+  });
+
+  it('launches no taskkill on Windows for a clone whose Git exited, and settles', async () => {
+    const launched = jest.mocked(childProcess.execFile);
+    for (const clone of [progressClone, liveClone]) {
+      const controller = new AbortController();
+      await withExtClone(
+        clone(controller.signal),
+        {},
+        async ({ cloning, gitPid }) => {
+          await waitUntil(() => !alive(gitPid), 10_000);
+          expect(alive(gitPid)).toBe(false);
+          launched.mockClear();
+          asWindows(() => controller.abort());
+          expect(launched).not.toHaveBeenCalled();
+          expect(await settlesWithin(cloning, 6_000)).toBe(true);
+        },
+      );
+    }
+  });
+
+  it('starts no helper listing and sends no kill when the signal aborts after the read settled', async () => {
+    const repo = await checkout();
+    const controller = new AbortController();
+    const launched = jest.mocked(childProcess.execFile);
+    const kill = jest.spyOn(process, 'kill');
+    const listeners = getEventListeners(controller.signal, 'abort').length;
+    try {
+      await gitChangeSetReads(repo, controller.signal).read(nameStatus);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(
+        listeners,
+      );
+      launched.mockClear();
+      // A listener left behind would launch the listing synchronously here.
+      controller.abort();
+      expect(launched).not.toHaveBeenCalled();
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 type Outcome = { result: unknown } | { error: Record<string, unknown> };
@@ -434,6 +1156,176 @@ describe('activity:file-diff', () => {
       ).toMatchSnapshot(`missing base ${source}`);
     }
   });
+
+  // A paired desktop reads these diffs too (CAN-7777): a symlink in the
+  // checkout never hands it a file outside the worktree.
+  posixIt(
+    'never reads through a symlink to a file outside the worktree',
+    async () => {
+      const worktree = fixture.worktreePath(SINGLE_WS);
+      const outside = join(fixture.dir, 'outside-the-worktree');
+      // 15 bytes, so its base64 shows up whole inside a data URL.
+      const secret = 'outside secret\n';
+      await mkdir(outside, { recursive: true });
+      await writeFile(join(outside, 'secret.txt'), secret);
+      await writeFile(join(outside, 'secret.png'), secret);
+      // A link outside, reached through the folder link: it must read as
+      // a missing image does, so nothing outside can be told apart.
+      await symlink('secret.png', join(outside, 'alias.png'));
+      const links = {
+        'link-file.txt': join(outside, 'secret.txt'),
+        'link-image.png': join(outside, 'secret.png'),
+        'link-dir': outside,
+      };
+      for (const [name, target] of Object.entries(links))
+        await symlink(target, join(worktree, name));
+      try {
+        for (const filePath of [
+          'link-file.txt',
+          'link-image.png',
+          'link-dir/secret.txt',
+          'link-dir/secret.png',
+        ])
+          for (const source of ['uncommitted', 'combined'] as const) {
+            const read = JSON.stringify(
+              await fileDiff({
+                projectId: SINGLE_WS,
+                worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+                filePath,
+                source,
+              }),
+            );
+            const leaked =
+              read.includes('outside secret') ||
+              read.includes(Buffer.from(secret).toString('base64'));
+            expect({ filePath, source, leaked }).toEqual({
+              filePath,
+              source,
+              leaked: false,
+            });
+          }
+        // A symlink reads as its target, as Git stores it.
+        expect(
+          JSON.stringify(
+            await fileDiff({
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+              filePath: 'link-file.txt',
+              source: 'uncommitted',
+            }),
+          ),
+        ).toContain('outside-the-worktree/secret.txt');
+        for (const source of ['uncommitted', 'combined']) {
+          // The same answer but for the path the reply echoes.
+          const read = async (filePath: string): Promise<string> =>
+            JSON.stringify(
+              await fileDiff({
+                projectId: SINGLE_WS,
+                worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+                filePath,
+                source,
+              }),
+            ).replaceAll(filePath, '<path>');
+          expect(await read('link-dir/alias.png')).toBe(
+            await read('link-dir/missing.png'),
+          );
+        }
+        // So does one named like an image, rather than an empty image.
+        for (const source of ['uncommitted', 'combined'])
+          expect(
+            await fileDiff({
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+              filePath: 'link-image.png',
+              source,
+            }),
+          ).toMatchObject({
+            result: { binary: false, newValue: join(outside, 'secret.png') },
+          });
+      } finally {
+        for (const name of Object.keys(links))
+          await rm(join(worktree, name), { force: true });
+      }
+    },
+  );
+
+  posixIt(
+    'reads a symlink to a binary file as its path and never blocks on a named pipe (CAN-8656)',
+    async () => {
+      const worktree = fixture.worktreePath(SINGLE_WS);
+      const outside = join(fixture.dir, 'outside-binary');
+      await mkdir(outside, { recursive: true });
+      await writeFile(join(outside, 'secret.bin'), Buffer.from([80, 0, 75, 0]));
+      const link = join(worktree, 'link-binary.txt');
+      const pipe = join(worktree, 'pipe.txt');
+      await symlink(join(outside, 'secret.bin'), link);
+      childProcess.execFileSync('mkfifo', [pipe]);
+      const read = (filePath: string, source: string): Promise<unknown> =>
+        fileDiff({
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath,
+          source,
+        });
+      try {
+        for (const source of ['uncommitted', 'combined']) {
+          // The binary check never follows the link: the diff is its path.
+          expect(await read('link-binary.txt', source)).toMatchObject({
+            result: {
+              binary: false,
+              newValue: join(outside, 'secret.bin'),
+            },
+          });
+          // A read that blocks on the pipe loses to the timer, which stops
+          // once the read settles.
+          const timer = new AbortController();
+          const blocked = delay(10_000, 'blocked', { signal: timer.signal });
+          const settled = await Promise.race([
+            read('pipe.txt', source),
+            blocked,
+          ]).finally(() => timer.abort());
+          await blocked.catch(() => undefined);
+          expect(settled).toMatchObject({
+            result: { binary: false, newValue: '' },
+          });
+        }
+      } finally {
+        // Release a read a failing run left waiting on the pipe.
+        const writer = await open(pipe, fsConstants.O_RDWR).catch(() => null);
+        await writer?.close();
+        await rm(pipe, { force: true });
+        await rm(link, { force: true });
+      }
+    },
+  );
+
+  posixIt(
+    'refuses a repository folder that resolves outside the worktree before Git runs (CAN-8656)',
+    async () => {
+      const link = join(fixture.worktreePath(MULTI_WS), 'repos', 'elsewhere');
+      await symlink(fixture.worktreePath(SINGLE_WS), link);
+      const ids = {
+        projectId: MULTI_WS,
+        worktreeId: diffGoldenWorktreeUuid(MULTI_WS),
+        repoId: 'elsewhere',
+        filePath: 'edit.txt',
+      };
+      const refused = { error: { message: 'Invalid repoId' } };
+      try {
+        for (const source of sources)
+          expect(await fileDiff({ ...ids, source })).toMatchObject(refused);
+        expect(
+          await turnFileDiff({
+            ...ids,
+            startTree: fixture.turn.startTree,
+            endTree: fixture.turn.endTree,
+          }),
+        ).toMatchObject(refused);
+      } finally {
+        await rm(link, { force: true });
+      }
+    },
+  );
 
   it('keeps request validation messages', async () => {
     for (const request of [

@@ -27,6 +27,7 @@ import { isCoworkChatTarget } from '@/lib/cowork';
 import { useShallow } from 'zustand/shallow';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useChatStore } from '@/stores/chatStore';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
@@ -157,6 +158,9 @@ export function CommandPalette({
     [contentResults, isInContext],
   );
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
+  // The task the window shows, on any computer, owns the panel grid the
+  // panel commands act on (CAN-8568).
+  const shownWorktree = useChatStore(activeChatSelection);
   // A task on another computer shown here hides its unsupported commands
   // (CAN-7769), so the list rebuilds when the shown task changes.
   const shownProjectId = useChatStore(shownTaskProjectId);
@@ -214,11 +218,8 @@ export function CommandPalette({
   const { skills } = useSkillList();
 
   const panelWorktreeKey =
-    selectedWorktree && !isCoworkChatTarget(selectedWorktree.projectId)
-      ? makeWorktreePanelKey(
-          selectedWorktree.projectId,
-          selectedWorktree.worktreeId,
-        )
+    shownWorktree && !isCoworkChatTarget(shownWorktree.projectId)
+      ? makeWorktreePanelKey(shownWorktree.projectId, shownWorktree.worktreeId)
       : null;
   const panelViewModel = usePanelLayoutViewModel(panelWorktreeKey);
 
@@ -311,7 +312,7 @@ export function CommandPalette({
   const commands = useMemo(() => {
     const baseCommands = buildBaseCommands(selectedWorktree, shownProjectId);
     const projectCommands = buildProjectCommands(projects);
-    const panelCommands = buildPanelCommands(selectedWorktree, panelViewModel);
+    const panelCommands = buildPanelCommands(shownWorktree, panelViewModel);
     const contextCommands = buildContextSwitchCommands(
       orgProjectsEnabled,
       workspaceContext,
@@ -339,6 +340,7 @@ export function CommandPalette({
     statisticsPageAvailable,
     projects,
     selectedWorktree,
+    shownWorktree,
     shownProjectId,
     panelViewModel,
     orgProjectsEnabled,

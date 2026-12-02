@@ -39,6 +39,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import type {
   CoworkWorkEntriesFile,
   CoworkWorkEntryData,
+  TaskCreator,
   CoworkWorkEntryChatSummary,
   CoworkWorkEntryMeta,
   CoworkWorkEntrySummary,
@@ -298,6 +299,7 @@ function entryMetaFromSummary(
       ? { unreadChats: summary.unreadChats }
       : {}),
     ...(hasActiveChat ? { hasActiveChat: true } : {}),
+    ...(entry.createdBy ? { createdBy: entry.createdBy } : {}),
   };
 }
 
@@ -1026,6 +1028,8 @@ interface CreateWorkEntryOptions {
   seedPanelLayoutMode?: boolean;
   assertCanCommit?: () => void;
   botAdmission?: BotEffectAdmission;
+  /** BOTS-21: the creating Bot, from the trusted caller only. */
+  createdBy?: TaskCreator;
 }
 
 interface CreatedWorkEntry {
@@ -1209,6 +1213,7 @@ export async function createWorkEntry(
       ...(title ? { title } : {}),
       createdAt,
       lastTouchedAt: createdAt,
+      ...(options?.createdBy ? { createdBy: options.createdBy } : {}),
     };
     const emptySummary: CoworkWorkEntrySummary = {
       version: 1,

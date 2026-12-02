@@ -7,16 +7,23 @@ import {
 } from '@canopy/desktop-shared/lib/labs-experiments';
 import {
   EARLY_ACCESS_EXPERIMENT_ID,
+  LOCAL_SANDBOX_EXPERIMENT_ID,
   isLabsExperimentAvailability,
   labsExperimentChoiceRequestSchema,
   labsExperimentChoiceResultSchema,
   labsExperimentChoicesSchema,
+  localLabsChoicesFileSchema,
   migrateExtractedLabsChoices,
   resolveLabsExperiment,
   type LabsExperimentAvailability,
   type LabsExperimentChoiceRequest,
 } from '@canopy/protocol/experiments';
-import { readFileSync, statSync } from 'node:fs';
+import {
+  LocalLabsChoicesWriteUncertainError,
+  trackDesktopLocalSandboxAvailabilityWrite,
+  writeLocalLabsChoices,
+} from '@canopy/core-platform/local-sandbox/labs-choice';
+import { lstatSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
@@ -29,15 +36,21 @@ import { resolveLabsAvailabilityWithSource } from '../feature-flags/labs-availab
 import { writeFileAtomically } from '../lib/atomic-file';
 import { setExperimentalFeaturesEnabled } from '../lib/experimental-features';
 import {
+  getDataDir,
   getLabsExperimentAvailabilityCachePath,
   getLabsExperimentChoicesPath,
   getLabsExperimentPendingSyncPath,
 } from '../lib/paths';
 
-const choicesFileSchema = z.strictObject({
-  version: z.literal(1),
-  accounts: z.record(z.string(), labsExperimentChoicesSchema),
-});
+function accountOnly(
+  choices: Record<string, boolean>,
+): Record<string, boolean> {
+  return Object.fromEntries(
+    Object.entries(choices).filter(
+      ([id]) => id !== LOCAL_SANDBOX_EXPERIMENT_ID,
+    ),
+  );
+}
 const availabilityFileSchema = z.strictObject({
   version: z.literal(1),
   contexts: z.record(
@@ -51,7 +64,7 @@ const pendingSyncFileSchema = z.strictObject({
   version: z.literal(1),
   accounts: z.record(z.string(), z.array(z.string())),
 });
-type ChoicesFile = z.output<typeof choicesFileSchema>;
+type ChoicesFile = z.output<typeof localLabsChoicesFileSchema>;
 type AvailabilityFile = z.output<typeof availabilityFileSchema>;
 export interface LabsAccountSession {
   scope: string;
@@ -63,9 +76,14 @@ export interface LabsExperimentsDependencies {
   availabilityPath: string;
   pendingSyncPath: string;
   read(path: string): unknown;
-  write(path: string, data: string): Promise<void>;
+  write(
+    path: string,
+    data: string,
+    options?: { recoverByDisablingSandbox?: boolean },
+  ): Promise<void>;
   availability(): LabsAvailabilityState;
   availabilityFallback?: LabsAvailabilityFallbackPolicy;
+  trackSandboxAvailabilityWrite?(write: Promise<void>): void;
   fetchChoices(session: LabsAccountSession): Promise<unknown>;
   putChoice(
     session: LabsAccountSession,
@@ -105,6 +123,10 @@ export class LabsExperimentsService {
   private loads = new Set<Promise<void>>();
   private writeVersions = new Map<string, number>();
   private persistence: Promise<unknown> = Promise.resolve();
+  private localSandboxChoice: boolean | undefined;
+  private savedSandboxAvailability: LabsExperimentAvailability | undefined;
+  private sandboxAvailabilityWrite: Promise<void> | undefined;
+  private invalidChoicesFile: boolean;
   private snapshot: LabsExperimentsSnapshot;
 
   constructor(
@@ -115,14 +137,24 @@ export class LabsExperimentsService {
     validateLabsExperiments(entries, true);
     this.session = { ...session };
     const rawChoices = deps.read(deps.choicesPath);
-    const parsedChoices = choicesFileSchema.safeParse(rawChoices);
-    const cachedAccounts = parsedChoices.data?.accounts ?? {};
+    const parsedChoices = localLabsChoicesFileSchema.safeParse(rawChoices);
+    this.invalidChoicesFile =
+      rawChoices !== undefined && !parsedChoices.success;
+    this.localSandboxChoice =
+      parsedChoices.data?.desktop?.[LOCAL_SANDBOX_EXPERIMENT_ID];
+    this.savedSandboxAvailability =
+      parsedChoices.data?.desktop?.localSandboxAvailability;
+    const cachedAccounts =
+      parsedChoices.data?.accounts ??
+      localLabsChoicesFileSchema.omit({ desktop: true }).safeParse(rawChoices)
+        .data?.accounts ??
+      {};
     // The old choice is already durable. Materialize the same preference in
     // its own scope before any later mutation of Early access can change it.
     this.accounts = Object.fromEntries(
       Object.entries(cachedAccounts).map(([scope, choices]) => [
         scope,
-        migrateExtractedLabsChoices(choices),
+        migrateExtractedLabsChoices(accountOnly(choices)),
       ]),
     );
     if (
@@ -132,7 +164,14 @@ export class LabsExperimentsService {
       this.accounts[session.scope] = migrateExtractedLabsChoices({});
     const rawPendingSync = deps.read(deps.pendingSyncPath);
     const parsedPendingSync = pendingSyncFileSchema.safeParse(rawPendingSync);
-    this.pendingSync = parsedPendingSync.data?.accounts ?? {};
+    this.pendingSync = Object.fromEntries(
+      Object.entries(parsedPendingSync.data?.accounts ?? {}).map(
+        ([scope, ids]) => [
+          scope,
+          ids.filter((id) => id !== LOCAL_SANDBOX_EXPERIMENT_ID),
+        ],
+      ),
+    );
     if (rawPendingSync !== undefined && !parsedPendingSync.success)
       deps.diagnostic(
         new Error(
@@ -147,18 +186,15 @@ export class LabsExperimentsService {
     );
     this.choicesReady = this.hasLocalChoices(session);
     this.snapshot = this.evaluate();
+    this.syncSandboxAvailability();
     deps.mirror(this.snapshot.earlyAccessEnabled);
     if (
       (parsedChoices.success || rawChoices === undefined) &&
       JSON.stringify(cachedAccounts) !== JSON.stringify(this.accounts)
     ) {
-      const write = deps.write.bind(deps);
-      const data = JSON.stringify({ version: 1, accounts: this.accounts });
       // Serialize this durable upgrade ahead of normal saves. The initial
       // effective value is unchanged from the already durable old preference.
-      void this.queuePersistence(() => write(deps.choicesPath, data)).catch(
-        (error) => deps.diagnostic(error),
-      );
+      void this.persistChoices().catch((error) => deps.diagnostic(error));
     }
   }
   getSnapshot(): LabsExperimentsSnapshot {
@@ -287,15 +323,21 @@ export class LabsExperimentsService {
       );
     const session = this.session;
     const generation = this.generation;
-    this.writeVersions.set(
-      session.scope,
-      (this.writeVersions.get(session.scope) ?? 0) + 1,
-    );
-    const previous = this.writes.get(session.scope) ?? Promise.resolve();
+    const { experimentId, enabled } = request.data;
+    const deviceLocal = experimentId === LOCAL_SANDBOX_EXPERIMENT_ID;
+    const disablingSandbox = deviceLocal && !enabled;
+    if (!deviceLocal)
+      this.writeVersions.set(
+        session.scope,
+        (this.writeVersions.get(session.scope) ?? 0) + 1,
+      );
+    const previous = deviceLocal
+      ? Promise.resolve()
+      : (this.writes.get(session.scope) ?? Promise.resolve());
     const write = previous
       .catch(() => undefined)
       .then(async (): Promise<LabsExperimentsSnapshot> => {
-        this.assertGeneration(generation);
+        if (!deviceLocal) this.assertGeneration(generation);
         const current = this.snapshot.experiments.find(
           (entry) => entry.id === request.data.experimentId,
         );
@@ -304,7 +346,7 @@ export class LabsExperimentsService {
             'invalid_payload',
             'Unknown experiment.',
           );
-        if (!this.snapshot.ready || !session.ready)
+        if (!disablingSandbox && (!this.snapshot.ready || !session.ready))
           throw new LabsExperimentError(
             'surface_unavailable',
             'Experiment state is not ready.',
@@ -315,10 +357,11 @@ export class LabsExperimentsService {
             'Experiment is unavailable.',
           );
         if (
-          current.availability === 'hidden' ||
-          (current.requiresEarlyAccess &&
-            request.data.enabled &&
-            !this.snapshot.earlyAccessEnabled)
+          !disablingSandbox &&
+          (current.availability === 'hidden' ||
+            (current.requiresEarlyAccess &&
+              enabled &&
+              !this.snapshot.earlyAccessEnabled))
         )
           throw new LabsExperimentError(
             'missing_capability',
@@ -326,9 +369,17 @@ export class LabsExperimentsService {
           );
         // The local commit is the save for every scope; the account service
         // is synchronized in the background and never gates the switch.
-        const { experimentId, enabled } = request.data;
+        if (deviceLocal) {
+          await this.queuePersistence(async (): Promise<void> => {
+            await this.writeChoices(this.accounts, enabled, !enabled);
+            this.localSandboxChoice = enabled;
+            this.publish();
+          });
+          return this.getSnapshot();
+        }
         await this.queuePersistence(async (): Promise<void> => {
           this.assertGeneration(generation);
+          this.assertReadableChoices();
           if (session.signedIn)
             // Mark it pending on disk before the choice lands: a spare pending
             // id only re-sends the current value, while a choice without one
@@ -341,18 +392,15 @@ export class LabsExperimentsService {
               }),
             );
           try {
-            await this.deps.write(
-              this.deps.choicesPath,
-              JSON.stringify({
-                version: 1,
-                accounts: {
-                  ...this.accounts,
-                  [session.scope]: {
-                    ...this.accountChoices(session.scope),
-                    [experimentId]: enabled,
-                  },
+            await this.writeChoices(
+              {
+                ...this.accounts,
+                [session.scope]: {
+                  ...this.accountChoices(session.scope),
+                  [experimentId]: enabled,
                 },
-              }),
+              },
+              this.localSandboxChoice,
             );
           } catch (error) {
             // A failed save must not leave its id to re-send the old value.
@@ -385,6 +433,7 @@ export class LabsExperimentsService {
         this.assertGeneration(generation);
         return this.getSnapshot();
       });
+    if (deviceLocal) return write;
     this.writes.set(session.scope, write);
     void write
       .finally(() => {
@@ -435,7 +484,7 @@ export class LabsExperimentsService {
     server: Record<string, boolean>,
   ): Record<string, boolean> {
     const local = this.accountChoices(scope);
-    const merged = { ...server };
+    const merged = accountOnly(server);
     for (const id of this.pendingSync[scope] ?? [])
       if (Object.prototype.hasOwnProperty.call(local, id))
         merged[id] = local[id] ?? false;
@@ -548,12 +597,98 @@ export class LabsExperimentsService {
     this.persistence = pending;
     return pending;
   }
+  private assertReadableChoices(): void {
+    if (this.invalidChoicesFile)
+      throw new LabsExperimentError(
+        'surface_unavailable',
+        'Saved experiment choices could not be read.',
+      );
+  }
+  private async writeChoices(
+    accounts: Record<string, Record<string, boolean>>,
+    localSandbox: boolean | undefined,
+    recoverByDisablingSandbox = false,
+  ): Promise<void> {
+    if (!recoverByDisablingSandbox) this.assertReadableChoices();
+    const localSandboxAvailability = localSandbox
+      ? this.sandboxAvailability()
+      : undefined;
+    const choices: ChoicesFile = {
+      version: 1,
+      accounts,
+      ...(localSandbox === undefined
+        ? {}
+        : {
+            desktop: {
+              [LOCAL_SANDBOX_EXPERIMENT_ID]: localSandbox,
+              localSandboxAvailability,
+            },
+          }),
+    };
+    try {
+      if (recoverByDisablingSandbox)
+        await this.deps.write(this.deps.choicesPath, JSON.stringify(choices), {
+          recoverByDisablingSandbox: true,
+        });
+      else
+        await this.deps.write(this.deps.choicesPath, JSON.stringify(choices));
+    } catch (error) {
+      if (error instanceof LocalLabsChoicesWriteUncertainError) {
+        if (error.installed) {
+          this.invalidChoicesFile = false;
+          this.localSandboxChoice =
+            error.installed.desktop?.[LOCAL_SANDBOX_EXPERIMENT_ID];
+          this.savedSandboxAvailability =
+            error.installed.desktop?.localSandboxAvailability;
+          this.publish();
+        } else {
+          this.invalidChoicesFile = true;
+        }
+      }
+      throw error;
+    }
+    this.invalidChoicesFile = false;
+    this.savedSandboxAvailability = localSandboxAvailability;
+  }
+  private sandboxAvailability(): LabsExperimentAvailability | undefined {
+    if (!this.snapshot.ready) return this.savedSandboxAvailability;
+    const entry = this.snapshot.experiments.find(
+      ({ id }) => id === LOCAL_SANDBOX_EXPERIMENT_ID,
+    );
+    return entry?.listed && entry.blockedBy === undefined
+      ? entry.availability
+      : 'hidden';
+  }
+  private needsSandboxAvailabilitySave(): boolean {
+    return (
+      !this.invalidChoicesFile &&
+      this.localSandboxChoice === true &&
+      this.sandboxAvailability() !== this.savedSandboxAvailability
+    );
+  }
+  private syncSandboxAvailability(): void {
+    if (this.sandboxAvailabilityWrite || !this.needsSandboxAvailabilitySave())
+      return;
+    const pending = this.queuePersistence(async () => {
+      while (this.needsSandboxAvailabilitySave())
+        await this.writeChoices(this.accounts, this.localSandboxChoice);
+    });
+    this.sandboxAvailabilityWrite = pending;
+    void pending.then(
+      () => {
+        this.sandboxAvailabilityWrite = undefined;
+        this.syncSandboxAvailability();
+      },
+      (error: unknown) => {
+        this.sandboxAvailabilityWrite = undefined;
+        this.deps.diagnostic(error);
+      },
+    );
+    this.deps.trackSandboxAvailabilityWrite?.(pending);
+  }
   private persistChoices(): Promise<void> {
     return this.queuePersistence(() =>
-      this.deps.write(
-        this.deps.choicesPath,
-        JSON.stringify({ version: 1, accounts: this.accounts }),
-      ),
+      this.writeChoices(this.accounts, this.localSandboxChoice),
     );
   }
   private evaluate(): LabsExperimentsSnapshot {
@@ -577,9 +712,11 @@ export class LabsExperimentsService {
         this.deps.availabilityFallback,
       );
     const choice = (id: string): boolean | null =>
-      Object.prototype.hasOwnProperty.call(choices, id)
-        ? (choices[id] ?? null)
-        : null;
+      id === LOCAL_SANDBOX_EXPERIMENT_ID
+        ? (this.localSandboxChoice ?? null)
+        : Object.prototype.hasOwnProperty.call(choices, id)
+          ? (choices[id] ?? null)
+          : null;
     const early = this.entries.find(
       (entry) => entry.id === EARLY_ACCESS_EXPERIMENT_ID,
     );
@@ -595,6 +732,7 @@ export class LabsExperimentsService {
     const own = (entry: LabsExperiment): boolean =>
       ready &&
       resolveLabsExperiment({
+        experimentId: entry.id,
         availability: availability(entry).availability,
         choice: choice(entry.id),
         earlyAccessEnabled,
@@ -631,6 +769,7 @@ export class LabsExperimentsService {
           ...(!ready
             ? { listed: false, enabled: false }
             : resolveLabsExperiment({
+                experimentId: entry.id,
                 availability: resolved.availability,
                 choice: choice(entry.id),
                 earlyAccessEnabled,
@@ -645,6 +784,7 @@ export class LabsExperimentsService {
   private publish(): void {
     this.revision++;
     this.snapshot = this.evaluate();
+    this.syncSandboxAvailability();
     try {
       this.deps.mirror(this.snapshot.earlyAccessEnabled);
     } catch (error) {
@@ -662,10 +802,17 @@ export class LabsExperimentsService {
 
 function readCache(path: string): unknown {
   try {
-    if (statSync(path).size > 512 * 1024) return null;
+    const file = lstatSync(path);
+    if (!file.isFile() || file.nlink !== 1 || file.size > 512 * 1024)
+      return null;
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )
       return undefined;
     return null;
   }
@@ -687,14 +834,23 @@ export function labsExperimentStorageDependencies(): Pick<
   | 'pendingSyncPath'
   | 'read'
   | 'write'
+  | 'trackSandboxAvailabilityWrite'
   | 'mirror'
 > {
+  const dataRoot = getDataDir();
+  const choicesPath = getLabsExperimentChoicesPath();
   return {
-    choicesPath: getLabsExperimentChoicesPath(),
+    choicesPath,
     pendingSyncPath: getLabsExperimentPendingSyncPath(),
     availabilityPath: getLabsExperimentAvailabilityCachePath(),
     read: readCache,
-    write: async (path, data): Promise<void> => {
+    trackSandboxAvailabilityWrite: (write) =>
+      trackDesktopLocalSandboxAvailabilityWrite(dataRoot, write),
+    write: async (path, data, options): Promise<void> => {
+      if (path === choicesPath) {
+        await writeLocalLabsChoices(dataRoot, JSON.parse(data), options);
+        return;
+      }
       await mkdir(dirname(path), { recursive: true });
       await writeFileAtomically(path, data, {
         durable: true,

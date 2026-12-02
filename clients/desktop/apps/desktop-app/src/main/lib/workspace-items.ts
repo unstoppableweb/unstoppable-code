@@ -20,9 +20,9 @@
  * `standalone-workspace-files.ts`); `main/ipc/workspace-items.ts` dispatches
  * per workspace type.
  */
-import { randomUUID } from 'node:crypto';
-import { open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { constants } from 'node:fs';
+import { access, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   assertStorageWriteAllowed,
@@ -37,7 +37,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
-import { createDirectoryDurably, renameWithRetry } from './atomic-file';
+import { createDirectoryDurably } from './atomic-file';
+import { installItemFile } from './item-file-install';
 import { isErrnoException } from './type-guards';
 import {
   getDataDir,
@@ -63,37 +64,6 @@ const STORE = {
 /** Refuses a write once Electron main no longer owns the kind's store. */
 export function assertWorkspaceItemWriteAllowed(kind: WorkspaceItemKind): void {
   assertStorageWriteAllowed(STORE[kind], 'electron_main', STORAGE_OWNERSHIP);
-}
-
-/**
- * Installs `data` at `target`: a complete, synced sibling is renamed over it,
- * then the folder is flushed. The sibling's name stays short so an item name
- * near the limit still fits.
- */
-async function installItemFile(target: string, data: string): Promise<void> {
-  const temp = join(dirname(target), `.${randomUUID()}.write-tmp`);
-  // The rename replaces the target's inode, so a replaced file keeps its own
-  // mode explicitly; a new one is private to the user.
-  const mode = await stat(target).then(
-    (current) => current.mode & 0o777,
-    () => 0o600,
-  );
-  try {
-    // One handle from the exclusive create to the sync, so nothing swapped in
-    // at the temp's path is written, chmodded or synced.
-    const handle = await open(temp, 'wx', mode);
-    try {
-      await writeFile(handle, data, 'utf8');
-      await handle.chmod(mode);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await renameWithRetry(temp, target);
-  } finally {
-    await rm(temp, { force: true }).catch(() => undefined);
-  }
-  await flushDirectory(dirname(target));
 }
 
 interface WorkspaceItemsIndexFileShape {
@@ -135,6 +105,19 @@ function parseIndexEntry(value: unknown): WorkspaceItemIndexEntry | null {
     entry.originBranchName = value.originBranchName;
   }
   return entry;
+}
+
+/**
+ * The index's own entry for `id`: an ID such as `constructor` must never
+ * resolve to an inherited key (CAN-4735).
+ */
+function indexEntry(
+  index: Record<string, WorkspaceItemIndexEntry>,
+  id: string,
+): WorkspaceItemIndexEntry | undefined {
+  return Object.prototype.hasOwnProperty.call(index, id)
+    ? index[id]
+    : undefined;
 }
 
 async function readIndex(
@@ -278,7 +261,7 @@ async function listItems(
   for (const filename of fileNames) {
     const id = filename.slice(0, -3);
     const absolutePath = join(dir, filename);
-    let entry = index[id];
+    let entry = indexEntry(index, id);
 
     if (entry === undefined) {
       // Self-heal: adopt a hand-dropped markdown file (no origin).
@@ -359,7 +342,7 @@ async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
   await createDirectoryDurably(dir, { dataRoot: getDataDir() });
 
   const index = await readIndex(dir);
-  const existing = itemId !== undefined ? index[itemId] : undefined;
+  const existing = itemId !== undefined ? indexEntry(index, itemId) : undefined;
   // Fall back to the id-derived filename when the item exists on disk but
   // was never indexed (hand-dropped file edited before any list ran), so an
   // edit replaces the file instead of leaving a duplicate behind.
@@ -399,6 +382,14 @@ async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
     ))
   )
     await params.beforeRename?.(target.id);
+  // An edit the user may not make is refused before anything is written, as
+  // the in-place write was (CAN-4735); no file is a create.
+  if (target.absolutePath === existingAbsolutePath)
+    await access(target.absolutePath, constants.W_OK).catch(
+      (error: unknown) => {
+        if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
+      },
+    );
   await installItemFile(target.absolutePath, raw);
 
   const now = new Date().toISOString();
@@ -473,7 +464,7 @@ async function readItem(
   const content = kind === 'prompt' ? parseFrontmatterAndBody(raw).body : raw;
 
   const index = await readIndex(dir);
-  const entry = index[itemId];
+  const entry = indexEntry(index, itemId);
   const info = await stat(absolutePath);
   const worktreesById = await loadWorktreesById(workspaceId);
   const origin =
@@ -508,7 +499,7 @@ async function deleteItem(
   await createDirectoryDurably(dir, { dataRoot: getDataDir() });
   await rm(absolutePath, { force: true });
   const index = await readIndex(dir);
-  if (index[itemId] === undefined) {
+  if (indexEntry(index, itemId) === undefined) {
     await flushDirectory(dir);
     return;
   }

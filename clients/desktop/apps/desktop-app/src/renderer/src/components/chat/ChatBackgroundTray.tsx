@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/shallow';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import { useBackgroundTrayBotMonitors } from '@canopy/ui-app/bots';
 import {
   BackgroundTray,
   backgroundTrayCounts,
@@ -210,6 +212,10 @@ export function ChatBackgroundTray({
 }: ChatBackgroundTrayProps): JSX.Element | null {
   const { projectId, worktreeId, chatId } = target;
   const chatKey = chatBackgroundWorkKey(projectId, worktreeId, chatId);
+  // A Bot's chats list that Bot's active monitors beside their watchers.
+  const botMonitors = useBackgroundTrayBotMonitors(
+    botIdForProjectId(projectId),
+  );
   const processes = useActivityStore(
     useShallow((state): readonly BackgroundProcess[] => {
       const all = state.bgProcesses[`${projectId}/${worktreeId}`];
@@ -698,6 +704,7 @@ export function ChatBackgroundTray({
                     agents,
                     runs,
                     watchers: chatWatchers,
+                    botMonitors,
                     unlistedDelegations,
                   }),
                   sections,
@@ -716,6 +723,7 @@ export function ChatBackgroundTray({
       runs={runs}
       watchers={chatWatchers}
       onDeleteWatcher={deleteWatcher}
+      {...(botMonitors ? { botMonitors } : {})}
       onOpenAgent={subagentActions?.openSubagentChat}
       {...(delegationStop === true
         ? { onStopAgent: stopAgent, onStopAllDelegations: stopAll }

@@ -105,7 +105,7 @@ function failurePayload(failure?: Failure): CanopyErrorPayload {
     message: !code
       ? 'MCP reference rewrite failed.'
       : refused
-        ? 'Device MCP removal was refused before cleanup. Open Repair device MCP removal and inspect the server.'
+        ? "Couldn't delete this MCP server safely, so nothing changed. Use repair to check it and remove it."
         : invalid
           ? 'Invalid MCP reference rewrite request.'
           : 'MCP reference rewrite could not complete.',

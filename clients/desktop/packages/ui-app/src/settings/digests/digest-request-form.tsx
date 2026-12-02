@@ -244,12 +244,9 @@ export function DigestRequestForm({
 
   if (!available) return null;
 
+  // Whether the inputs allow a request; while one runs, the button reports it.
   const canSubmit =
-    !submitting &&
-    !outOfCredits &&
-    startDate !== '' &&
-    endDate !== '' &&
-    !!maxDate;
+    !outOfCredits && startDate !== '' && endDate !== '' && !!maxDate;
 
   return (
     // Deliberately NOT the `bg-card` + `shadow-sm` treatment the archive rows
@@ -316,9 +313,12 @@ export function DigestRequestForm({
           type="submit"
           size="compact"
           disabled={!canSubmit}
+          loading={submitting}
+          loadingLabel="Requesting…"
+          loadingSpinnerOnly
           data-testid={`${testIdPrefix}-digest-request-submit`}
         >
-          {submitting ? 'Requesting…' : 'Request digest'}
+          Request digest
         </Button>
       </form>
 

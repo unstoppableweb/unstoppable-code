@@ -59,6 +59,8 @@ import {
   registerBotProposalHandlers,
 } from './ipc/bot-proposals';
 import { isBotsExperimentEnabled } from './bots/gate';
+import { registerBotCreateHandler } from './ipc/bot-create';
+import { registerBotSettingsHandlers } from './ipc/bot-settings';
 import {
   getBotProposalNoticeDelivery,
   getBotProposalService,
@@ -66,13 +68,21 @@ import {
 } from './bots/proposals-host';
 import { buildBotProposalView } from './bots/proposal-view';
 import { readVisibleBots } from './bots/visibility';
-import { admitBotWindowTarget } from './bots/bot-window-target';
+import {
+  admitBotWindowTarget,
+  botWindowLayout,
+  botWindowSelectionProjectId,
+  resolveBotWindowChat,
+} from './bots/bot-window-target';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from './canopy-runtime/desktop-runtime';
 import { createDesktopW5CachedWorkspaceServices } from './canopy-runtime/w5-cached-workspace-services';
-import { setDesktopCanopyRuntime } from './canopy-runtime/desktop-runtime-access';
+import {
+  getDesktopCanopyRuntime,
+  setDesktopCanopyRuntime,
+} from './canopy-runtime/desktop-runtime-access';
 import {
   disposeDesktopDaemonGitRoute,
   getDesktopDaemonGitRoute,
@@ -252,7 +262,6 @@ import {
 import {
   APP_ADVISOR_FLOATING_DEFAULT_SIZE,
   APP_ADVISOR_PROJECT_ID,
-  APP_ADVISOR_WORKTREE_ID,
   APPROVAL_MODES,
   CLIENT_FEATURE_FLAGS,
   IPC_CHANNELS,
@@ -260,6 +269,8 @@ import {
   clampAppAdvisorFloatingSize,
   type AppAdvisorDockResult,
   type AppAdvisorFloatingSize,
+  type AppAdvisorSelectChatCommand,
+  type AppAdvisorSelectEntryCommand,
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
@@ -463,6 +474,7 @@ import {
   type CanopyCloudAccountEntry,
 } from './lib/canopy-cloud-account-store';
 import { readChatArchivesFile } from './lib/chat-archives';
+import { readChatTabsFile } from './lib/chat-tabs-reader';
 import { syncWorktreeChatBadgesFromWrite } from './lib/chat-badge-sync';
 import { startChatStorageActivityDiagnostics } from './lib/chat-storage-activity-diagnostics';
 import {
@@ -3285,7 +3297,11 @@ async function sendAppAdvisorWindowRequestCommands(
   send: (
     command: AppAdvisorWindowCommand,
   ) => void = sendAppAdvisorWindowCommand,
-): Promise<{ readonly archivedChat: boolean }> {
+): Promise<{
+  readonly archivedChat: boolean;
+  readonly customBot: boolean;
+  readonly selectsBotChat: boolean;
+}> {
   let archivedChat = false;
   // BOTS-09: one renderer hosts every Bot. A named Bot is admitted first
   // (fail closed) and shown before anything else the request selects.
@@ -3310,20 +3326,20 @@ async function sendAppAdvisorWindowRequestCommands(
       return readSavedProjectName(projectId);
     },
   });
-  if (botTarget !== null)
-    send({
-      type: 'select_bot',
-      botId: botTarget.botId,
-      ...(botTarget.contextProject === undefined
-        ? {}
-        : { contextProject: botTarget.contextProject }),
-    });
+  // A chat or Task the request names lives in the workspace of the Bot it
+  // names, the default Bot's when it names none (CAN-8614).
+  const selectionProjectId = botWindowSelectionProjectId(botTarget);
+  const customBotSelection = selectionProjectId !== APP_ADVISOR_PROJECT_ID;
   if (request?.userMessageId && !request.chatId) {
     throw new Error('userMessageId requires chatId.');
   }
   if (request?.delegationId !== undefined && !request.chatId) {
     throw new Error('delegationId requires chatId.');
   }
+  const selections: (
+    | AppAdvisorSelectChatCommand
+    | AppAdvisorSelectEntryCommand
+  )[] = [];
   if (request?.chatId) {
     validateId(request.chatId, 'chatId');
     if (request.delegationId !== undefined) {
@@ -3332,30 +3348,22 @@ async function sendAppAdvisorWindowRequestCommands(
     if (request.userMessageId) {
       validateId(request.userMessageId, 'userMessageId');
     }
-    const resolution = await resolveWorkEntryForChat(
-      APP_ADVISOR_PROJECT_ID,
+    ({ archived: archivedChat } = await resolveBotWindowChat(
+      selectionProjectId,
       request.chatId,
-    );
-    const legacyArchives =
-      !resolution.entryId && !resolution.archivedInEntryId
-        ? await readChatArchivesFile(
-            APP_ADVISOR_PROJECT_ID,
-            APP_ADVISOR_WORKTREE_ID,
-          )
-        : null;
-    const isLegacyArchive =
-      legacyArchives?.archived.some(
-        (entry) => entry.tab.id === request.chatId,
-      ) === true;
-    if (
-      !resolution.entryId &&
-      !resolution.archivedInEntryId &&
-      !isLegacyArchive
-    ) {
-      throw new Error(`Unknown App Advisor chat ${request.chatId}.`);
-    }
-    archivedChat = !resolution.entryId;
-    send({
+      {
+        resolveWorkEntryForChat,
+        readLiveChatIds: async (projectId, scopeId) =>
+          (await readChatTabsFile(projectId, scopeId)).tabs
+            .filter((tab) => tab.kind !== 'file')
+            .map((tab) => tab.id),
+        readArchivedChatIds: async (projectId, scopeId) =>
+          (await readChatArchivesFile(projectId, scopeId)).archived.map(
+            (entry) => entry.tab.id,
+          ),
+      },
+    ));
+    selections.push({
       type: 'select_chat',
       chatId: request.chatId,
       ...(!archivedChat && request.delegationId !== undefined
@@ -3368,14 +3376,37 @@ async function sendAppAdvisorWindowRequestCommands(
   }
   if (request?.workEntryId) {
     validateId(request.workEntryId, 'workEntryId');
-    const entries = await listWorkEntries(APP_ADVISOR_PROJECT_ID);
+    const entries = await listWorkEntries(selectionProjectId);
     if (!entries.some((entry) => entry.id === request.workEntryId)) {
-      throw new Error(`Unknown App Advisor work entry ${request.workEntryId}.`);
+      throw new Error(
+        customBotSelection
+          ? `Unknown Bot Task ${request.workEntryId}.`
+          : `Unknown App Advisor work entry ${request.workEntryId}.`,
+      );
     }
+    selections.push({ type: 'select_entry', entryId: request.workEntryId });
+  }
+  // Settings name their Bot on `open_settings` instead: selecting it would
+  // move the window off the chat it shows (CAN-7405).
+  const opensSettings = request?.openSettings === true;
+  // A custom Bot's chat or Task rides on its `select_bot`, which shows the
+  // Bot on it instead of its Primary: a newer held selection replaces every
+  // held one, so separate commands could lose the Bot (CAN-8614).
+  // Admission refuses a custom Bot's chat or Task beside `openSettings`.
+  const botSelection = customBotSelection
+    ? selections[selections.length - 1]
+    : undefined;
+  if (botTarget !== null && !opensSettings)
     send({
-      type: 'select_entry',
-      entryId: request.workEntryId,
+      type: 'select_bot',
+      botId: botTarget.botId,
+      ...(botTarget.contextProject === undefined
+        ? {}
+        : { contextProject: botTarget.contextProject }),
+      ...(botSelection === undefined ? {} : { select: botSelection }),
     });
+  if (botSelection === undefined) {
+    for (const command of selections) send(command);
   }
   if (request?.archivedContainer) {
     const { containerId, tab, chatId, planId } = request.archivedContainer;
@@ -3409,8 +3440,11 @@ async function sendAppAdvisorWindowRequestCommands(
   if (request?.newWorkEntry === true) {
     send({ type: 'new_entry' });
   }
-  if (request?.openSettings === true) {
-    send({ type: 'open_settings' });
+  if (opensSettings) {
+    send({
+      type: 'open_settings',
+      ...(botTarget === null ? {} : { botId: botTarget.botId }),
+    });
   }
   if (request?.quickPrompt?.trim()) {
     const chatId = request.quickPromptChatId ?? randomUUID();
@@ -3508,7 +3542,11 @@ async function sendAppAdvisorWindowRequestCommands(
         : {}),
     });
   }
-  return { archivedChat };
+  return {
+    archivedChat,
+    customBot: customBotSelection,
+    selectsBotChat: botSelection !== undefined,
+  };
 }
 
 function sendChatWindowCommand(command: ChatWindowCommand): boolean {
@@ -4196,14 +4234,24 @@ async function openAppAdvisorWindow(
   const win = await createAppAdvisorWindowIfMissing(
     appAdvisorRequestedLayout(request),
   );
-  const { archivedChat } = await sendAppAdvisorWindowRequestCommands(request);
+  const { archivedChat, customBot, selectsBotChat } =
+    await sendAppAdvisorWindowRequestCommands(request);
   appAdvisorMinimized = false;
+  // A custom Bot never opens in the floating panel, which cannot show it,
+  // and its chat opens in its separate window when that shows (CAN-8614).
   const layout = await applyAppAdvisorWindowLayout(
     win,
-    appAdvisorRequestedLayout(request, {
-      archivedChat,
-      docked: appAdvisorHost?.placement === 'docked',
-    }),
+    botWindowLayout(
+      appAdvisorRequestedLayout(request, {
+        archivedChat,
+        docked: appAdvisorHost?.placement === 'docked',
+      }),
+      {
+        customBot,
+        selectsChat: selectsBotChat,
+        shown: isAppAdvisorVisible() ? currentAppAdvisorLayout() : null,
+      },
+    ),
   );
   if (layout === 'superseded') {
     // A close (or another open) replaced this one while the panel painted;
@@ -7190,6 +7238,42 @@ void app.whenReady().then(async (): Promise<void> => {
         projectNames: readBotProposalProjectNames,
       }),
     flushNotices: () => getBotProposalNoticeDelivery().flush(),
+  });
+  registerBotCreateHandler({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    isEnabled: isBotsExperimentEnabled,
+    runtime: getDesktopCanopyRuntime,
+    // Loaded on first use: Bot homes are not on the startup path.
+    readInstructions: async (botId) =>
+      (await import('./bots/bot-home')).readBotInstructions(botId),
+    saveInstructions: async (botId, request) =>
+      (await import('./bots/bot-home')).saveBotInstructions(botId, request),
+  });
+  registerBotSettingsHandlers({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    isEnabled: isBotsExperimentEnabled,
+    runtime: getDesktopCanopyRuntime,
+    // Loaded on first use: Bot homes and settings are not on the startup path.
+    readInstructions: async (botId) =>
+      (await import('./bots/bot-home')).readBotInstructions(botId),
+    saveInstructions: async (botId, request) =>
+      (await import('./bots/bot-home')).saveBotInstructions(botId, request),
+    readSettings: async (botId) =>
+      (await import('./bots/bot-settings')).readBotSettings(botId),
+    updateSettings: async (botId, patch) =>
+      (await import('./bots/bot-settings')).updateBotSettings(botId, patch),
   });
 
   getWakeLockService().setEnabled(preferences.keepSystemAwakeWhileAgentsActive);

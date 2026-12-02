@@ -30,6 +30,8 @@ import {
   ConfirmDialog,
   CopyDetailsButton,
   Notice,
+  SettingsAddRow,
+  Divider,
   SettingsButtonRow,
   SettingsSaveBar,
   FormField,
@@ -37,6 +39,7 @@ import {
   FieldError,
 } from '@canopy/ui-shared/components';
 import { Tooltip } from '@canopy/ui-shared';
+import { TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   environmentEditorBaseline,
   useEnvironmentsStore,
@@ -757,11 +760,6 @@ export function EnvironmentsDialogs({
   );
 }
 
-function environmentCountLabel(count: number): string {
-  if (count === 0) return 'No environments yet.';
-  return `${String(count)} environment${count === 1 ? '' : 's'}.`;
-}
-
 /** The runtimes the global defaults name, as one quiet line. */
 function globalDefaultsSummary(
   data: EnvironmentConfigView,
@@ -775,9 +773,11 @@ function globalDefaultsSummary(
 }
 
 /**
- * The Environments rows of a settings group: the row that names the list and
- * starts a new environment, then the global defaults, then every environment.
- * Each environment opens its detail page.
+ * The Environments rows of a settings group: New environment, then the
+ * global defaults, then every environment. Each environment opens its
+ * detail. The add row leads the list, though `SettingsAddRow` is documented
+ * as a list's last row: Daniil's call (2026-11-30), matching New preset.
+ * While the list cannot load, a row says so and offers Try again instead.
  */
 export function EnvironmentsRows({
   settings,
@@ -785,18 +785,12 @@ export function EnvironmentsRows({
   const { data, status, error, sortedEnvironments } = settings;
   return (
     <>
-      <SettingsRow
-        label="Environments"
-        description={
-          data
-            ? environmentCountLabel(data.environments.length)
-            : status === 'error'
-              ? `Couldn't load environments.${error ? ` ${error}` : ''}`
-              : undefined
-        }
-        dataTestId="environments-list"
-        control={
-          status === 'error' && !data ? (
+      {status === 'error' && !data ? (
+        <SettingsRow
+          label="Couldn't load environments."
+          description={error ?? undefined}
+          dataTestId="environments-list"
+          control={
             <Button
               size="compact"
               variant="secondary"
@@ -805,19 +799,16 @@ export function EnvironmentsRows({
             >
               Try again
             </Button>
-          ) : (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={settings.handleCreate}
-              disabled={!data}
-              data-testid="environments-new-environment"
-            >
-              New environment
-            </Button>
-          )
-        }
-      />
+          }
+        />
+      ) : (
+        <SettingsAddRow
+          label="New environment"
+          onClick={settings.handleCreate}
+          disabled={!data}
+          data-testid="environments-new-environment"
+        />
+      )}
       {data && (
         <SettingsButtonRow
           trailing="open"
@@ -855,8 +846,9 @@ export function EnvironmentsRows({
  * shows only for an environment that can ever be deleted.
  *
  * The config saves as a whole, so the footer's Save changes saves every
- * pending edit. Done closes the dialog and keeps unsaved edits pending; the
- * list's own save bar then offers them.
+ * pending edit; with nothing to save, the footer's one action is Done.
+ * Closing keeps unsaved edits pending; the list's own save bar then offers
+ * them.
  */
 export function EnvironmentDetailDialog({
   settings,
@@ -889,32 +881,13 @@ export function EnvironmentDetailDialog({
   return (
     <DialogModal
       title={openEnvironment.name}
-      subtitle="A named set of environment variables, given to what this app runs."
-      maxWidth="xl"
+      subtitle="Variables given to what this app runs."
+      // A compact dialog: one column of fields (Daniil, 2026-11-30).
+      maxWidth="md"
       onClose={settings.backToList}
       dataTestId={PAGE_TEST_ID}
       footer={
         <>
-          {builtIn ? null : (
-            <div className="mr-auto">
-              <Tooltip
-                label={deleteBlockedReason}
-                suppressed={deleteBlockedReason === null}
-              >
-                <Button
-                  size="compact"
-                  variant="ghost-destructive"
-                  onClick={() =>
-                    settings.setPendingDeleteId(openEnvironment.id)
-                  }
-                  disabled={deleteBlockedReason !== null}
-                  data-testid="environments-delete"
-                >
-                  Delete
-                </Button>
-              </Tooltip>
-            </div>
-          )}
           {validationMessage !== null && (
             <FieldError
               id="environments-validation"
@@ -931,33 +904,44 @@ export function EnvironmentDetailDialog({
               Saved.
             </span>
           )}
-          <Button
-            size="compact"
-            variant="secondary"
-            onClick={settings.backToList}
-            data-testid="environments-detail-done"
-          >
-            Done
-          </Button>
-          <Button
-            size="compact"
-            variant="primary"
-            onClick={() => {
-              void settings.handleSave();
-            }}
-            disabled={
-              !settings.dirty ||
-              saveStatus === 'saving' ||
-              validationMessage !== null ||
-              settings.status === 'loading'
-            }
-            data-testid="environments-save"
-          >
-            {saveStatus === 'saving' ? 'Saving…' : 'Save changes'}
-          </Button>
+          {/* One completing action, never two (Daniil, 2026-11-30): Save
+              changes while there are edits (or a save is running), Done
+              once there is nothing left to save. The × and Escape close
+              either way, keeping unsaved edits for the list's save bar. */}
+          {settings.dirty || saveStatus === 'saving' ? (
+            <Button
+              size="compact"
+              variant="primary"
+              onClick={() => {
+                void settings.handleSave();
+              }}
+              disabled={
+                saveStatus === 'saving' ||
+                validationMessage !== null ||
+                settings.status === 'loading'
+              }
+              data-testid="environments-save"
+            >
+              {saveStatus === 'saving' ? 'Saving…' : 'Save changes'}
+            </Button>
+          ) : (
+            <Button
+              size="compact"
+              variant="primary"
+              onClick={settings.backToList}
+              data-testid="environments-detail-done"
+            >
+              Done
+            </Button>
+          )}
         </>
       }
     >
+      {/* Sections split by dividers (Daniil, 2026-11-30): the name and
+          parent, the variables, where it is used, then Delete in its own
+          box. 20px around each divider, more than the space inside a
+          section, so each field's hints and actions read as its own. The
+          dialog still fits a 900px window unscrolled. */}
       <div className="flex flex-col gap-5" data-testid="environments-detail">
         <EnvironmentsStorageNotice settings={settings} />
         {saveStatus === 'error' && !storageNoticeFailure && (
@@ -978,61 +962,59 @@ export function EnvironmentDetailDialog({
             {saveError ?? "Couldn't save environment changes."}
           </Notice>
         )}
-        <FormField label="Name" id="environments-name">
-          <SettingsTextField
-            id="environments-name"
-            width="full"
-            value={openEnvironment.name}
-            onChange={settings.handleNameChange}
-            data-testid="environments-name-input"
-          />
-        </FormField>
-        <FormField
-          label="Inherits from"
-          description="Starts with that environment's variables. This one's replace matching keys."
-          id="environments-parent"
+        <div className="flex flex-col gap-4">
+          <FormField label="Name" id="environments-name">
+            <SettingsTextField
+              id="environments-name"
+              width="full"
+              value={openEnvironment.name}
+              onChange={settings.handleNameChange}
+              data-testid="environments-name-input"
+            />
+          </FormField>
+          <FormField label="Inherits from" id="environments-parent">
+            <ParentSelect
+              id="environments-parent"
+              environments={data.environments}
+              blockedIds={settings.cycleBlockedIds}
+              currentId={openEnvironment.id}
+              value={openEnvironment.parentId}
+              onChange={settings.handleParentChange}
+            />
+          </FormField>
+        </div>
+        <Divider />
+        {/* The section heads itself: "Variables" and where values are
+            kept on the left, the Key-Value / Bulk switch on the right
+            (Daniil, 2026-11-30). On the dialog itself, never a box. */}
+        <div
+          className="flex w-full min-w-0 flex-col gap-2"
+          data-testid="environments-variables-group"
         >
-          <ParentSelect
-            id="environments-parent"
-            environments={data.environments}
-            blockedIds={settings.cycleBlockedIds}
-            currentId={openEnvironment.id}
-            value={openEnvironment.parentId}
-            onChange={settings.handleParentChange}
+          {!secureStorageFailure && !encryptionAvailable ? (
+            <EnvironmentEncryptionUnavailableNotice />
+          ) : null}
+          <EnvironmentVariableEditor
+            encryptionStatus="host"
+            key={openEnvironment.id}
+            title="Variables"
+            {...(!secureStorageFailure && encryptionAvailable
+              ? { description: <EnvironmentEncryptionStatusText /> }
+              : {})}
+            variables={openEnvironment.variables}
+            uiMode={openEnvironment.uiMode}
+            encryptionAvailable={encryptionAvailable}
+            storageFailure={secureStorageFailure}
+            onVariablesChange={settings.handleVariablesChange}
+            onUiModeChange={settings.handleUiModeChange}
+            onValidationChange={settings.handleValidationChange}
+            testId="environments-variable-editor"
           />
-        </FormField>
-        <FormField
-          label="Variables"
-          description={
-            !secureStorageFailure && encryptionAvailable ? (
-              <EnvironmentEncryptionStatusText />
-            ) : undefined
-          }
-        >
-          <div className="flex w-full min-w-0 flex-col gap-2">
-            {!secureStorageFailure && !encryptionAvailable ? (
-              <EnvironmentEncryptionUnavailableNotice />
-            ) : null}
-            <SettingsGroup dataTestId="environments-variables-group">
-              <EnvironmentVariableEditor
-                encryptionStatus="host"
-                key={openEnvironment.id}
-                variables={openEnvironment.variables}
-                uiMode={openEnvironment.uiMode}
-                encryptionAvailable={encryptionAvailable}
-                storageFailure={secureStorageFailure}
-                onVariablesChange={settings.handleVariablesChange}
-                onUiModeChange={settings.handleUiModeChange}
-                onValidationChange={settings.handleValidationChange}
-                testId="environments-variable-editor"
-              />
-            </SettingsGroup>
-          </div>
-        </FormField>
+        </div>
         {inheritsVariables ? (
           <FormField
             label="With inherited variables"
-            description="What a process gets: inherited values first, then this environment's."
+            description="What a process gets."
           >
             <div className="flex w-full min-w-0 flex-col">
               <ResolvedVariablesList
@@ -1042,6 +1024,7 @@ export function EnvironmentDetailDialog({
             </div>
           </FormField>
         ) : null}
+        <Divider />
         <FormField label="Used by">
           <div className="flex w-full min-w-0 flex-col">
             <EnvironmentUsageList
@@ -1054,6 +1037,32 @@ export function EnvironmentDetailDialog({
             />
           </div>
         </FormField>
+        {/* Deleting is its own section at the end, after a divider like the
+            others: a quiet red action with its trash mark, built like Add
+            variable and on the same left edge (Daniil, 2026-11-30). A
+            default environment is never deletable, so it has no section. */}
+        {builtIn ? null : (
+          <>
+            <Divider />
+            <Tooltip
+              label={deleteBlockedReason}
+              suppressed={deleteBlockedReason === null}
+            >
+              <Button
+                className="-ml-2.5 self-start"
+                size="compact"
+                variant="ghost-destructive"
+                leadingIcon
+                onClick={() => settings.setPendingDeleteId(openEnvironment.id)}
+                disabled={deleteBlockedReason !== null}
+                data-testid="environments-delete"
+              >
+                <TrashIcon size="sm" aria-hidden />
+                Delete environment
+              </Button>
+            </Tooltip>
+          </>
+        )}
       </div>
     </DialogModal>
   );

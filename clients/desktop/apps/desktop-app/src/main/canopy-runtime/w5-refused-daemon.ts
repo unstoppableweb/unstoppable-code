@@ -47,9 +47,10 @@ export type W5RefusedDaemonOutcome =
 
 /**
  * CAN-8314: a stopped daemon publishes until its phased stop closes the W5
- * host and the control plane: typically 5-15 s, up to about 40 s when step
- * processes need their 5 s SIGKILL and the 15 s hard exit runs. 60 s covers
- * that with slack. Revisit if the daemon's stop phases change.
+ * host and the control plane and its preference writes settle (up to 10 s
+ * more, CAN-8592): typically 5-15 s, up to about 50 s when step processes
+ * need their 5 s SIGKILL and the 15 s hard exit runs. 60 s covers that.
+ * Revisit if the daemon's stop phases change.
  */
 const STOPPED_DAEMON_RELEASE_WAIT_MS = 60_000;
 

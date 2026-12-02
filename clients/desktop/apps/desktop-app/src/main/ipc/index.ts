@@ -116,6 +116,8 @@ import { registerDeepLinkHandlers } from './deep-link';
 import { registerFilePreviewHandlers } from './file-preview';
 import { registerOsNotificationHandlers } from './os-notifications';
 import { registerVoiceHandlers } from '../voice/preload-bridge';
+import { registerVoiceCallHandlers } from './voice-call';
+import { registerReadAloudHandlers } from './voice-read-aloud';
 import {
   registerSpeechModelHandlers,
   scheduleSpeechModelLaunchPrefetch,
@@ -451,11 +453,16 @@ export function registerAllIpcHandlers(
   }
   registerOsNotificationHandlers(getMainWindow);
   registerVoiceHandlers();
+  registerVoiceCallHandlers();
   registerSpeechModelHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveCaller,
   );
   scheduleSpeechModelLaunchPrefetch(canopyRuntime.dispatcher);
+  registerReadAloudHandlers(
+    canopyRuntime.dispatcher,
+    canopyRuntime.resolveCaller,
+  );
   registerTerminalHandlers(accessors);
   registerPanelLayoutHandlers(panelLayoutModePersistenceStore);
   setBrowserService(

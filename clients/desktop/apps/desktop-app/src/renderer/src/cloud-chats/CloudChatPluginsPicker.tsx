@@ -49,10 +49,13 @@ export function CloudChatPluginsPicker({
   target,
   onClose,
   returnFocusRef,
+  ownerDocument,
 }: {
   target: CloudChatThreadTarget;
   onClose: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** The composer's document, so a popped-out chat's picker opens there. */
+  ownerDocument?: Document;
 }): JSX.Element | null {
   const catalog = useCloudChatCatalog(target);
   if (catalog === null) return null;
@@ -64,6 +67,7 @@ export function CloudChatPluginsPicker({
       worktreeId={webCoreScopeId(target.worktreeId)}
       onClose={onClose}
       {...(returnFocusRef === undefined ? {} : { returnFocusRef })}
+      {...(ownerDocument === undefined ? {} : { ownerDocument })}
     />
   );
 }
@@ -75,6 +79,7 @@ function CatalogPicker({
   worktreeId,
   onClose,
   returnFocusRef,
+  ownerDocument,
 }: {
   catalog: CloudChatCatalog;
   /** The chat's store id, which its sends wait under. */
@@ -84,6 +89,7 @@ function CatalogPicker({
   worktreeId: string;
   onClose: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  ownerDocument?: Document;
 }): JSX.Element {
   // A save still in flight from the last open is read first, so a reopened
   // picker's draft starts from what it wrote (CAN-6331).
@@ -200,6 +206,7 @@ function CatalogPicker({
         }}
         hideTrigger
         {...(returnFocusRef === undefined ? {} : { returnFocusRef })}
+        {...(ownerDocument === undefined ? {} : { ownerDocument })}
         catalog={state.plugins}
         loadError={state.status === 'error'}
         loading={retrying}
@@ -230,6 +237,7 @@ function CatalogPicker({
         <CloudCopyConsentHost
           row={consent.row}
           accountId={accountId}
+          {...(ownerDocument === undefined ? {} : { ownerDocument })}
           onDone={(cloudEntryId): void => {
             const { resolve } = consent;
             setConsent(null);

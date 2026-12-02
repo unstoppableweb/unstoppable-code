@@ -57,7 +57,8 @@ import {
 } from './chatStore';
 import { usePanelLayoutStore } from './panelLayoutStore';
 import { releasePipelinePanelUiForOwner } from './pipelinePanelUiStore';
-import { useProjectsStore } from './projectsStore';
+import { useProjectsStore, wasLoadedAuthoritatively } from './projectsStore';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   awaitPendingRemovalHoldForE2e,
   useArchivedContainersStore,
@@ -69,6 +70,8 @@ import type { WorkspaceTemplateShareSummary } from '@canopy/protocol';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { webCoreCoworkProject } from '@/lib/cowork-directory';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
+import { readInstalledOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
+import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
 import { webCoreUnavailable } from './chat/web-core/web-core-chat-backend';
 
 /**
@@ -138,6 +141,54 @@ export class OrgDefaultChatsUnavailableError extends Error {
   }
 }
 
+/**
+ * Main has not registered this Cowork project, so its Work Entries cannot be
+ * read (CAN-8420): a context's Chats default not provisioned yet, or missing
+ * while its read is refused on a degraded startup handoff (the
+ * background-service notice covers that, CAN-7061 and CAN-7316), or a row
+ * only a projection-only projects load has read.
+ */
+export class CoworkProjectNotListedError extends Error {
+  readonly workspaceId: string;
+
+  constructor(workspaceId: string) {
+    super('Chats project not found');
+    this.name = 'CoworkProjectNotListedError';
+    this.workspaceId = workspaceId;
+  }
+}
+
+export function isListedChatProject(
+  chatProjects: readonly ChatProjectData[],
+  projectId: string,
+): boolean {
+  return chatProjects.some((project) => project.id === projectId);
+}
+
+/**
+ * Whether main is known not to have registered `projectId` as a Cowork
+ * workspace, so a Work Entry read would be refused (CAN-8420).
+ */
+function isKnownUnregisteredCoworkProject(
+  state: Pick<StandaloneChatState, 'chatProjects' | 'chatProjectsLoaded'>,
+  projectId: string,
+): boolean {
+  if (isListedChatProject(state.chatProjects, projectId)) return false;
+  const projects = useProjectsStore.getState();
+  const row = projects.projects.find((project) => project.id === projectId);
+  // A Cowork row only a projection-only (`stale`) load has read. A non-Cowork
+  // id is a caller defect: it is requested, so main reports it unclassified.
+  if (row !== undefined)
+    return row.type === 'cowork' && !wasLoadedAuthoritatively(projectId);
+  // Listed nowhere: only a context's Chats default is known to be missing.
+  // Any other id may be one main just created, so it is read as before.
+  return (
+    state.chatProjectsLoaded &&
+    projects.hasHydratedProjects &&
+    isDefaultCoworkWorkspaceId(projectId)
+  );
+}
+
 function organizationIdFromDefaultWorkspaceId(
   workspaceId: string,
 ): string | null {
@@ -167,6 +218,44 @@ export async function requireOrgDefaultChatsEligibility(
     throw new OrgDefaultChatsUnavailableError(workspaceId, { cause: error });
   }
   return organizationId;
+}
+
+/**
+ * Nothing listed to open (CAN-8420): refuse, classified, before any Work
+ * Entry request. An organization's Chats may still be provisioning, so its
+ * not-ready notice shows; when main's provisioning publishes it, the projects
+ * reload it sends shows it in Home, and the page opens it on Try again or its
+ * next initialize. Personal's is missing only while its read or provisioning
+ * is refused, which the background-service notice covers. Nothing here waits,
+ * so a refusal never acts after a context switch.
+ */
+function refuseUnlistedContextDefault(contextDefaultId: string): Error {
+  if (!isOrgDefaultCoworkWorkspaceId(contextDefaultId)) {
+    return classifyError(
+      new CoworkProjectNotListedError(contextDefaultId),
+      'external.service_unavailable',
+    );
+  }
+  const unavailable = new OrgDefaultChatsUnavailableError(contextDefaultId);
+  // As in createWorkEntryInProject: the organization's Chats is the active
+  // destination, so its notice and Try again show instead of Personal's.
+  useStandaloneChatStore.setState({
+    orgDefaultChatsError: {
+      projectId: contextDefaultId,
+      message: unavailable.message,
+    },
+  });
+  return classifyError(unavailable, 'external.service_unavailable');
+}
+
+/** A project that opens has no stale not-ready notice (CAN-8420). */
+function clearedOrgDefaultChatsError(
+  state: Pick<StandaloneChatState, 'orgDefaultChatsError'>,
+  projectId: string,
+): Partial<Pick<StandaloneChatState, 'orgDefaultChatsError'>> {
+  return state.orgDefaultChatsError?.projectId === projectId
+    ? { orgDefaultChatsError: null }
+    : {};
 }
 
 /** Apply an optional start-page patch; null removes the stored value. */
@@ -403,7 +492,9 @@ interface StandaloneChatState {
    * recent entry through the standard chatStore worktree selection.
    * `openPrimary` lands a custom Bot on its Primary scope, also when that
    * Bot is already shown on a Task (BOTS-09: its sidebar row, Bots list
-   * Open and ⌘K open the Primary chat); the default Bot ignores it.
+   * Open and ⌘K open the Primary chat). The default Bot lands on its
+   * Primary, and honors `openPrimary`, only while Bots is on and main has
+   * written that chat (BOTS-20); otherwise it opens as before.
    */
   initializeScoped: (
     workspaceId: string,
@@ -790,13 +881,20 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     legacyArchivedByProject: {},
 
     initializeScoped: async (workspaceId, options = {}): Promise<void> => {
-      const customBot =
-        workspaceId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(workspaceId);
-      const openPrimary = customBot && options.openPrimary === true;
+      const defaultBot = workspaceId === APP_ADVISOR_PROJECT_ID;
+      const customBot = !defaultBot && isBotProjectId(workspaceId);
       if (get().initialized && get().scopedWorkspaceId === workspaceId) {
         // The Bot is already shown: opening it again returns to its Primary
         // chat from a Task, which nothing else in the page leads back to.
-        if (openPrimary && get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID)
+        // The Orchestrator has one only while Bots is on (BOTS-20).
+        if (
+          options.openPrimary === true &&
+          get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID &&
+          (customBot ||
+            (defaultBot &&
+              (await readInstalledOrchestratorPrimaryChatId()) !== null)) &&
+          get().scopedWorkspaceId === workspaceId
+        )
           await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
         return;
       }
@@ -868,12 +966,22 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       set({ chatProjects: [synthesized], chatProjectsLoaded: true });
 
       // 4. List Work Entries, lazily creating/reusing the first empty entry.
-      // A custom Bot opens on its Primary chat, in its Bot-level Primary
-      // scope, which is never a Work Entry (D15); it creates no entry here.
+      // A Bot with a Primary opens on its Primary chat, in its Bot-level
+      // Primary scope, which is never a Work Entry (D15); it creates no entry
+      // here and its Work Entries stay listed as its Tasks. A custom Bot
+      // always has one. The Orchestrator has one only while Bots is on and
+      // main has written it (BOTS-20); otherwise it opens as before.
+      // Never rejects: a failed read answers null.
+      const orchestratorPrimaryRead = defaultBot
+        ? readInstalledOrchestratorPrimaryChatId()
+        : Promise.resolve(null);
       const listResponse = await window.api.workEntries.list({
         projectId: workspaceId,
       });
+      const orchestratorPrimaryChatId = await orchestratorPrimaryRead;
       if (get().scopedWorkspaceId !== workspaceId) return;
+      const hasPrimary = customBot || orchestratorPrimaryChatId !== null;
+      const openPrimary = hasPrimary && options.openPrimary === true;
       let entries = listResponse.entries;
       const remembered = openPrimary
         ? BOT_PRIMARY_SCOPE_ID
@@ -881,9 +989,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       let entryId: string | null =
         remembered !== undefined &&
         (entries.some((entry) => entry.id === remembered) ||
-          (customBot && remembered === BOT_PRIMARY_SCOPE_ID))
+          (hasPrimary && remembered === BOT_PRIMARY_SCOPE_ID))
           ? remembered
-          : customBot
+          : hasPrimary
             ? BOT_PRIMARY_SCOPE_ID
             : (entries[0]?.id ?? null);
       if (entryId === null) {
@@ -990,6 +1098,25 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           const hasNewerPreferredWorkEntry = (): boolean =>
             preferredWorkEntryVersion !== initializePreferredWorkEntryVersion;
 
+          // Main refuses Work Entry reads for an id no read registered, so
+          // open only a listed project (CAN-8420). An organization's Chats
+          // left active by its refusal before a context switch is not this
+          // context's to open.
+          const contextDefaultId = currentDefaultCoworkWorkspaceId();
+          if (
+            !isListedChatProject(get().chatProjects, activeProjectId) ||
+            (preferredProject === undefined &&
+              get().orgDefaultChatsError?.projectId === activeProjectId &&
+              activeProjectId !== contextDefaultId)
+          ) {
+            // As loadChatProjects falls back, so no other context's project
+            // or notice stays active.
+            set({ activeChatProjectId: contextDefaultId });
+            if (!isListedChatProject(get().chatProjects, contextDefaultId))
+              throw refuseUnlistedContextDefault(contextDefaultId);
+            continue;
+          }
+
           await window.api.standaloneChat.init(activeProjectId);
           if (hasNewerPreferredWorkEntry()) continue;
 
@@ -1040,7 +1167,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           await chatStore.syncActiveEmptyTabToDefaults();
           if (hasNewerPreferredWorkEntry()) continue;
 
-          set({
+          set((state) => ({
             workEntries: entries,
             activeWorkEntryId: entryId,
             loadingWorkEntryId: null,
@@ -1048,7 +1175,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             activeSummary: null,
             activeArchiveData: null,
             initialized: true,
-          });
+            ...clearedOrgDefaultChatsError(state, activeProjectId),
+          }));
           return;
         }
       })();
@@ -1069,16 +1197,17 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const response = await window.api.chatProject.list();
       const chatProjects = sortChatProjects(response.projects);
       const currentActiveId = get().activeChatProjectId;
-      // Fall back to the context's catch-all when it is listed. An
-      // organization's not yet provisioned here keeps Personal's as the
-      // displayed workspace only; project-less sends fail closed instead.
+      // Fall back to the context's catch-all only when it is listed: main
+      // refuses Work Entry reads for an id no read registered (CAN-8420).
+      // With neither listed (a degraded startup handoff on a fresh root, or
+      // an organization's Chats still provisioning) the id stays, and
+      // initialize opens nothing until a list delivers one.
       const contextDefaultId = currentDefaultCoworkWorkspaceId();
-      const fallbackId = contextDefaultId;
-      const activeChatProjectId = chatProjects.some(
-        (project) => project.id === currentActiveId,
-      )
-        ? currentActiveId
-        : fallbackId;
+      const activeChatProjectId =
+        !isListedChatProject(chatProjects, currentActiveId) &&
+        isListedChatProject(chatProjects, contextDefaultId)
+          ? contextDefaultId
+          : currentActiveId;
 
       set({
         chatProjects,
@@ -1352,8 +1481,13 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           return false;
         }
       }
+      // `loadChatProjects` keeps an active id it cannot replace with a listed
+      // default, so being active is not proof of being listed (CAN-8420): an
+      // unlisted id falls through to the not-found refusal below.
       if (
         get().activeChatProjectId === projectId &&
+        (webCoreProject !== undefined ||
+          isListedChatProject(get().chatProjects, projectId)) &&
         get().initialized &&
         (preferredEntryId === undefined ||
           get().activeWorkEntryId === preferredEntryId)
@@ -1455,7 +1589,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         return false;
       }
 
-      set({
+      set((state) => ({
         workEntries: entries,
         activeWorkEntryId: entryId,
         loadingWorkEntryId: null,
@@ -1463,7 +1597,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         activeSummary: null,
         activeArchiveData: null,
         initialized: true,
-      });
+        ...clearedOrgDefaultChatsError(state, projectId),
+      }));
       // Persist the unified MRU context so startup routing can restore this
       // cowork workspace + entry. `chatStore.selectWorktree` above already
       // writes the same context when it can navigate to the sidebar entry,
@@ -2172,11 +2307,15 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       if (next) {
         await get().selectWorkEntry(next.id);
       } else if (
-        projectId !== APP_ADVISOR_PROJECT_ID &&
-        isBotProjectId(projectId)
+        (projectId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(projectId)) ||
+        (projectId === APP_ADVISOR_PROJECT_ID &&
+          get().scopedWorkspaceId === APP_ADVISOR_PROJECT_ID &&
+          (await readInstalledOrchestratorPrimaryChatId()) !== null)
       ) {
-        // A custom Bot returns to its Primary chat, which is never a Work
-        // Entry (D15), instead of getting a new empty entry (BOTS-09).
+        // A Bot with a Primary chat returns to it, which is never a Work
+        // Entry (D15), instead of getting a new empty entry (BOTS-09). The
+        // Orchestrator has one only while Bots is on (BOTS-20).
+        if (get().activeChatProjectId !== projectId) return;
         await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
       } else {
         await get().createWorkEntry();
@@ -2636,10 +2775,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // main resolves only its own chats; a cloud chat opens from its task row.
       if (isWebCoreScope(activeProjectId)) return false;
       const destinationRequestId = ++coworkDestinationRequestId;
-      const resolved = await window.api.workEntries.resolveChat({
-        projectId: activeProjectId,
-        chatId,
-      });
+      // A custom Bot's Primary chats resolve to its Primary scope (CAN-8614).
+      const resolved = await resolveChatOwner(activeProjectId, chatId);
       if (
         coworkDestinationRequestId !== destinationRequestId ||
         get().activeChatProjectId !== activeProjectId
@@ -2782,6 +2919,16 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       }
       // Cloud projects list their tasks in their own sidebar rows.
       if (isWebCoreScope(projectId)) return;
+      // Main refuses an id no read registered (CAN-8420), so do not ask.
+      if (
+        !isBotProjectId(projectId) &&
+        isKnownUnregisteredCoworkProject(get(), projectId)
+      ) {
+        throw classifyError(
+          new CoworkProjectNotListedError(projectId),
+          'external.service_unavailable',
+        );
+      }
       const revision = workEntrySnapshotRevisions.get(projectId) ?? 0;
       const response = await window.api.workEntries.list({ projectId });
       if (revision !== (workEntrySnapshotRevisions.get(projectId) ?? 0)) {

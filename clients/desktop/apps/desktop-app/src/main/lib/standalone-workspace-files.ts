@@ -5,14 +5,21 @@ import {
 } from './cowork-folder-guard';
 import { constants as fsConstants } from 'node:fs';
 import {
+  access,
   copyFile,
+  lstat,
+  open,
   readFile,
   readdir,
   rm,
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { basename, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import {
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import type {
   ClipboardAttachmentData,
   StandaloneAttachmentMeta,
@@ -24,12 +31,25 @@ import type {
 import { normalizeCloudAttachmentFilenameStem } from '@canopy/protocol/cloud-attachments';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { guardBotEntry } from '../bots/bot-entry-guard';
-import { getBotHomeDirForProjectId, getCoworkWorkspaceRootDir } from './paths';
+import {
+  getBotHomeDirForProjectId,
+  getCoworkWorkspaceRootDir,
+  getDataDir,
+} from './paths';
+import { createDirectoryDurably } from './atomic-file';
+import { createWorkspaceItemStoreLocks } from '@canopy/core-runtime/node/workspace/workspace-note-items';
+import { type InstalledItemFile, installItemFile } from './item-file-install';
+import { logMainProcessWarn } from './main-process-logging';
+import { isRecord } from './type-guards';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isPathInside } from './path-safety';
 import { parseFrontmatterAndBody } from './frontmatter';
-import { replaceSharedContainerScopeItemId } from '../shared-containers/file-scope-store';
+import {
+  replaceSharedContainerScopeItemId,
+  type ScopeItemIdPreAdd,
+  undoSharedContainerScopePreAdd,
+} from '../shared-containers/file-scope-store';
 
 /**
  * Resolves the legacy chat-project id (`projectId`) to the migrated cowork
@@ -57,6 +77,8 @@ async function projectItemsDir(
   kind: 'notes' | 'prompts' | 'attachments',
 ): Promise<string> {
   const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), kind);
+  // Covers the hidden date record too: its folder is this folder's parent,
+  // and the record itself is opened without following a link (CAN-4735).
   await guardBotEntry(projectId, [dir]);
   return dir;
 }
@@ -68,6 +90,302 @@ function inferTitleFromMarkdown(id: string, content: string): string {
 
 async function ensureDir(path: string): Promise<void> {
   await ensureWorkspaceWriteDirectory(path);
+  // A folder under the data root is made durable up to it (CAN-4735); a
+  // user's own Cowork folder keeps only the item folder's flush.
+  const dataRoot = getDataDir();
+  if (isPathInside(dataRoot, path))
+    await createDirectoryDurably(path, { dataRoot });
+}
+
+/** Refuses a Cowork note or prompt write once Electron main no longer owns the Cowork folder (CAN-4735). */
+export function assertCoworkItemWriteAllowed(): void {
+  assertStorageWriteAllowed(
+    'cowork_managed_dir',
+    'electron_main',
+    STORAGE_OWNERSHIP,
+  );
+}
+
+function isoTime(value: unknown): string | undefined {
+  const time =
+    value instanceof Date
+      ? value
+      : typeof value === 'string'
+        ? new Date(value)
+        : undefined;
+  return time && !Number.isNaN(time.getTime()) ? time.toISOString() : undefined;
+}
+
+/**
+ * When each note or prompt was created, in a hidden record beside its folder
+ * (`.notes-dates.json`, `.prompts-dates.json`): a save replaces the file, so
+ * its birth time no longer dates it (CAN-4735). The items keep their format,
+ * and one with no entry is dated by its file. Each record is written only
+ * under its folder's lock.
+ */
+function itemDatesFile(dir: string): string {
+  return join(dirname(dir), `.${basename(dir)}-dates.json`);
+}
+
+/**
+ * One writer of a folder's date record at a time, in this process: every
+ * Cowork save and delete reads and writes the record under it, the fork's
+ * saves included. Order: the core provider's store lock (when held), then
+ * this one; nothing under it takes a provider lock (CAN-4735).
+ */
+const withItemDatesLock = createWorkspaceItemStoreLocks();
+
+/** Creation dates by item ID; a Map, so no ID resolves to an inherited key. */
+type ItemDates = Map<string, string>;
+
+/**
+ * The stored dates, or null when the record can't be used: unreadable, not
+ * a regular file, not JSON, or not version 1 with an items object. Only a
+ * regular file is opened, without following a link or waiting on a FIFO
+ * where the platform has those flags (Windows doesn't), and the open file
+ * must be the one checked.
+ */
+async function readItemDates(dir: string): Promise<ItemDates | null> {
+  let raw: string;
+  try {
+    const record = itemDatesFile(dir);
+    const checked = await lstat(record);
+    if (!checked.isFile()) return null;
+    const handle = await open(
+      record,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+    try {
+      const opened = await handle.stat();
+      if (
+        !opened.isFile() ||
+        opened.dev !== checked.dev ||
+        opened.ino !== checked.ino
+      )
+        return null;
+      raw = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    return ['ENOENT', 'ENOTDIR'].includes(String(errnoCode(error)))
+      ? new Map()
+      : null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  // Another format (a newer app's, an outside edit) is left as it is.
+  if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.items))
+    return null;
+  const dates: ItemDates = new Map();
+  for (const [id, entry] of Object.entries(parsed.items)) {
+    const createdAt = isRecord(entry) ? isoTime(entry.createdAt) : undefined;
+    if (createdAt) dates.set(id, createdAt);
+  }
+  return dates;
+}
+
+/**
+ * Records creation dates (undefined drops one) in `dates` and on disk; an
+ * empty record is removed. Never fails the write: the item is then dated by
+ * its file, and a record that cannot be read is left as it is. A new record
+ * is private to the user. Resolves whether the record on disk now holds
+ * these dates.
+ */
+async function recordItemDates(
+  dir: string,
+  dates: ItemDates | null,
+  changes: ReadonlyArray<readonly [string, string | undefined]>,
+): Promise<boolean> {
+  if (dates === null) return false;
+  try {
+    let changed = false;
+    for (const [id, createdAt] of changes) {
+      if (dates.get(id) === createdAt) continue;
+      changed = true;
+      if (createdAt === undefined) dates.delete(id);
+      else dates.set(id, createdAt);
+    }
+    if (!changed) return true;
+    if (dates.size === 0) {
+      await rm(itemDatesFile(dir), { force: true });
+      return true;
+    }
+    const items = Object.fromEntries(
+      Array.from(dates, ([id, createdAt]) => [id, { createdAt }]),
+    );
+    await installItemFile(
+      itemDatesFile(dir),
+      JSON.stringify({ version: 1, items }, null, 2),
+    );
+    return true;
+  } catch (error) {
+    logMainProcessWarn(
+      '[workspace-items] could not record an item creation date',
+      error,
+    );
+    return false;
+  }
+}
+
+/** Drops a removed Cowork item's creation date (CAN-4735); never fails. */
+export async function forgetItemDate(dir: string, id: string): Promise<void> {
+  await withItemDatesLock(itemDatesFile(dir), async () => {
+    await recordItemDates(dir, await readItemDates(dir).catch(() => null), [
+      [id, undefined],
+    ]);
+  });
+}
+
+/**
+ * Whether the item a save replaces has a file, and the date it keeps: its
+ * recorded one, else its file's. With no usable record there is none, so the
+ * save reports the new file's date, as reads will.
+ */
+async function replacedItemDates(
+  dir: string,
+  existingAbsolutePath: string | undefined,
+  itemId: string | undefined,
+): Promise<{
+  dates: ItemDates | null;
+  replacedExists: boolean;
+  createdAt: string | undefined;
+}> {
+  const dates = await readItemDates(dir);
+  const replaced =
+    itemId && existingAbsolutePath && isPathInside(dir, existingAbsolutePath)
+      ? await stat(existingAbsolutePath).catch(() => null)
+      : null;
+  return {
+    dates,
+    replacedExists: replaced !== null,
+    createdAt:
+      replaced && itemId && dates !== null
+        ? (dates.get(itemId) ?? replaced.birthtime.toISOString())
+        : undefined,
+  };
+}
+
+/**
+ * Saves one Cowork note or prompt file (CAN-4735). For a rename, the new ID
+ * joins the item's sharing selections and gets its date before the new file
+ * is installed, and the old ID is dropped from both only after the old file
+ * is removed, so a failure at any step leaves the surviving item excluded
+ * and dated. A failure before the new file lands takes the new ID back out of
+ * exactly what this save gave it. Resolves the creation date readers will
+ * see, if the record holds one: after a failed record write, read back.
+ */
+function installCoworkItem(
+  ...args: Parameters<typeof installCoworkItemUnlocked>
+): ReturnType<typeof installCoworkItemUnlocked> {
+  return withItemDatesLock(itemDatesFile(args[2]), () =>
+    installCoworkItemUnlocked(...args),
+  );
+}
+
+async function installCoworkItemUnlocked(
+  projectId: string,
+  kind: 'note' | 'prompt',
+  dir: string,
+  target: { id: string; absolutePath: string },
+  data: string,
+  itemId: string | undefined,
+  existingAbsolutePath: string | undefined,
+  onLanded?: (installed: InstalledItemFile) => void,
+): Promise<string | undefined> {
+  const { dates, replacedExists, createdAt } = await replacedItemDates(
+    dir,
+    existingAbsolutePath,
+    itemId,
+  );
+  const renamedFrom =
+    itemId !== undefined &&
+    existingAbsolutePath !== undefined &&
+    target.absolutePath !== existingAbsolutePath &&
+    isPathInside(dir, existingAbsolutePath)
+      ? itemId
+      : undefined;
+  // An edit the user may not make is refused before the record is touched.
+  if (replacedExists && renamedFrom === undefined)
+    await access(target.absolutePath, fsConstants.W_OK);
+  // A new file drops a stale date for its name.
+  let recordFailed = !(await recordItemDates(dir, dates, [
+    [target.id, createdAt],
+  ]));
+  const preAdds: ScopeItemIdPreAdd[] = [];
+  // An object, so the read after the install is not narrowed away.
+  const install = { landed: false };
+  try {
+    // Even with the old file gone: the new ID is reserved before anything
+    // lands, and a refusal (a full selection) fails the rename here.
+    if (renamedFrom !== undefined)
+      await replaceSharedContainerScopeItemId(
+        projectId,
+        kind,
+        renamedFrom,
+        target.id,
+        {
+          keepPrevious: true,
+          preAdd: true,
+          onPreAdded: (preAdd) => preAdds.push(preAdd),
+        },
+      );
+    await installItemFile(target.absolutePath, data, 'default', (installed) => {
+      install.landed = true;
+      onLanded?.(installed);
+    });
+  } catch (error) {
+    // Once the file landed (only its flush failed) the new ID stays, and
+    // joins the old one's selections again: the pre-add may have been
+    // skipped (no old file) or overwritten since. It only adds.
+    if (install.landed && renamedFrom !== undefined)
+      await replaceSharedContainerScopeItemId(
+        projectId,
+        kind,
+        renamedFrom,
+        target.id,
+        { keepPrevious: true },
+      ).catch((rejoinError: unknown) =>
+        logMainProcessWarn(
+          '[workspace-items] could not keep a landed rename excluded',
+          rejoinError,
+        ),
+      );
+    if (!install.landed && renamedFrom !== undefined) {
+      await undoSharedContainerScopePreAdd(
+        projectId,
+        kind,
+        target.id,
+        preAdds,
+      ).catch((undoError: unknown) =>
+        logMainProcessWarn(
+          '[workspace-items] could not undo a failed rename in sharing selections',
+          undoError,
+        ),
+      );
+      await recordItemDates(dir, dates, [[target.id, undefined]]);
+    }
+    throw error;
+  }
+  if (renamedFrom !== undefined && existingAbsolutePath !== undefined) {
+    await rm(existingAbsolutePath, { force: true });
+    await replaceSharedContainerScopeItemId(
+      projectId,
+      kind,
+      renamedFrom,
+      target.id,
+    );
+    if (!(await recordItemDates(dir, dates, [[renamedFrom, undefined]])))
+      recordFailed = true;
+  }
+  if (!recordFailed) return createdAt;
+  // A write can fail after its record landed, or a later write can carry an
+  // earlier one's dates, so the record says what readers will see.
+  return (await readItemDates(dir))?.get(target.id);
 }
 
 const PORTABLE_FILENAME_MAX_BYTES = 255;
@@ -292,6 +610,7 @@ export async function listNotes(
 ): Promise<StandaloneNoteMeta[]> {
   const dir = await projectItemsDir(projectId, 'notes');
   const ids = await listMarkdownIds(dir);
+  const created: ItemDates = (await readItemDates(dir)) ?? new Map();
 
   return Promise.all(
     ids.map(async (id) => {
@@ -303,7 +622,7 @@ export async function listNotes(
       return {
         id,
         title: inferTitleFromMarkdown(id, raw),
-        createdAt: info.birthtime.toISOString(),
+        createdAt: created.get(id) ?? info.birthtime.toISOString(),
         updatedAt: info.mtime.toISOString(),
       };
     }),
@@ -314,19 +633,18 @@ export async function readNote(
   projectId: string,
   noteId: string,
 ): Promise<StandaloneReadNoteResponse> {
-  const absolutePath = resolveWorkspacePath(
-    await projectItemsDir(projectId, 'notes'),
-    `${noteId}.md`,
-  );
-  const [content, info] = await Promise.all([
+  const dir = await projectItemsDir(projectId, 'notes');
+  const absolutePath = resolveWorkspacePath(dir, `${noteId}.md`);
+  const [content, info, created] = await Promise.all([
     readFile(absolutePath, 'utf8'),
     stat(absolutePath),
+    readItemDates(dir),
   ]);
   return {
     meta: {
       id: noteId,
       title: inferTitleFromMarkdown(noteId, content),
-      createdAt: info.birthtime.toISOString(),
+      createdAt: created?.get(noteId) ?? info.birthtime.toISOString(),
       updatedAt: info.mtime.toISOString(),
     },
     content,
@@ -338,7 +656,11 @@ async function saveNoteUnchecked(
   title: string,
   content: string,
   noteId?: string,
-  options?: { preserveId?: boolean },
+  options?: {
+    preserveId?: boolean;
+    /** Runs once the file is in place, before its flush (CAN-4735). */
+    onLanded?: (installed: InstalledItemFile) => void;
+  },
 ): Promise<StandaloneNoteMeta> {
   const dir = await projectItemsDir(projectId, 'notes');
   await ensureDir(dir);
@@ -354,21 +676,16 @@ async function saveNoteUnchecked(
           existingAbsolutePath,
         );
 
-  await writeFile(target.absolutePath, content, 'utf8');
-  if (
-    noteId &&
-    existingAbsolutePath &&
-    target.absolutePath !== existingAbsolutePath &&
-    isPathInside(dir, existingAbsolutePath)
-  ) {
-    await replaceSharedContainerScopeItemId(
-      projectId,
-      'note',
-      noteId,
-      target.id,
-    );
-    await rm(existingAbsolutePath, { force: true });
-  }
+  const createdAt = await installCoworkItem(
+    projectId,
+    'note',
+    dir,
+    target,
+    content,
+    noteId,
+    existingAbsolutePath,
+    options?.onLanded,
+  );
   const info = await stat(target.absolutePath);
   void import('../shared-containers/publish/scheduler')
     .then(({ getSharedContainerPublishScheduler }) =>
@@ -378,7 +695,7 @@ async function saveNoteUnchecked(
   return {
     id: target.id,
     title: title.trim() || inferTitleFromMarkdown(target.id, content),
-    createdAt: info.birthtime.toISOString(),
+    createdAt: createdAt ?? info.birthtime.toISOString(),
     updatedAt: info.mtime.toISOString(),
   };
 }
@@ -388,6 +705,7 @@ export async function listPrompts(
 ): Promise<StandalonePromptSnippetMeta[]> {
   const dir = await projectItemsDir(projectId, 'prompts');
   const ids = await listMarkdownIds(dir);
+  const created: ItemDates = (await readItemDates(dir)) ?? new Map();
 
   return Promise.all(
     ids.map(async (id) => {
@@ -403,7 +721,7 @@ export async function listPrompts(
           typeof frontmatter.title === 'string' && frontmatter.title.trim()
             ? frontmatter.title.trim()
             : id.replace(/-/g, ' '),
-        createdAt: info.birthtime.toISOString(),
+        createdAt: created.get(id) ?? info.birthtime.toISOString(),
         updatedAt: info.mtime.toISOString(),
       };
     }),
@@ -414,13 +732,12 @@ export async function readPrompt(
   projectId: string,
   promptId: string,
 ): Promise<StandaloneReadPromptResponse> {
-  const absolutePath = resolveWorkspacePath(
-    await projectItemsDir(projectId, 'prompts'),
-    `${promptId}.md`,
-  );
-  const [raw, info] = await Promise.all([
+  const dir = await projectItemsDir(projectId, 'prompts');
+  const absolutePath = resolveWorkspacePath(dir, `${promptId}.md`);
+  const [raw, info, created] = await Promise.all([
     readFile(absolutePath, 'utf8'),
     stat(absolutePath),
+    readItemDates(dir),
   ]);
   const { frontmatter, body } = parseFrontmatterAndBody(raw);
   return {
@@ -430,7 +747,7 @@ export async function readPrompt(
         typeof frontmatter.title === 'string' && frontmatter.title.trim()
           ? frontmatter.title.trim()
           : promptId.replace(/-/g, ' '),
-      createdAt: info.birthtime.toISOString(),
+      createdAt: created?.get(promptId) ?? info.birthtime.toISOString(),
       updatedAt: info.mtime.toISOString(),
     },
     content: body,
@@ -442,7 +759,11 @@ async function savePromptUnchecked(
   title: string,
   content: string,
   promptId?: string,
-  options?: { preserveId?: boolean },
+  options?: {
+    preserveId?: boolean;
+    /** Runs once the file is in place, before its flush (CAN-4735). */
+    onLanded?: (installed: InstalledItemFile) => void;
+  },
 ): Promise<StandalonePromptSnippetMeta> {
   const dir = await projectItemsDir(projectId, 'prompts');
   await ensureDir(dir);
@@ -460,21 +781,16 @@ async function savePromptUnchecked(
         );
 
   const raw = `---\ntitle: ${JSON.stringify(title.trim() || target.id)}\ntags: []\n---\n${content}`;
-  await writeFile(target.absolutePath, raw, 'utf8');
-  if (
-    promptId &&
-    existingAbsolutePath &&
-    target.absolutePath !== existingAbsolutePath &&
-    isPathInside(dir, existingAbsolutePath)
-  ) {
-    await replaceSharedContainerScopeItemId(
-      projectId,
-      'prompt',
-      promptId,
-      target.id,
-    );
-    await rm(existingAbsolutePath, { force: true });
-  }
+  const createdAt = await installCoworkItem(
+    projectId,
+    'prompt',
+    dir,
+    target,
+    raw,
+    promptId,
+    existingAbsolutePath,
+    options?.onLanded,
+  );
   const info = await stat(target.absolutePath);
   void import('../shared-containers/publish/scheduler')
     .then(({ getSharedContainerPublishScheduler }) =>
@@ -484,7 +800,7 @@ async function savePromptUnchecked(
   return {
     id: target.id,
     title: title.trim() || target.id,
-    createdAt: info.birthtime.toISOString(),
+    createdAt: createdAt ?? info.birthtime.toISOString(),
     updatedAt: info.mtime.toISOString(),
   };
 }
@@ -580,17 +896,19 @@ async function withBotWrite<T>(
 export async function saveNote(
   ...args: Parameters<typeof saveNoteUnchecked>
 ): ReturnType<typeof saveNoteUnchecked> {
-  return isBotProjectId(args[0])
-    ? withBotWrite(args[0], () => saveNoteUnchecked(...args))
-    : withCoworkWrite(args[0], () => saveNoteUnchecked(...args));
+  if (isBotProjectId(args[0]))
+    return withBotWrite(args[0], () => saveNoteUnchecked(...args));
+  assertCoworkItemWriteAllowed();
+  return withCoworkWrite(args[0], () => saveNoteUnchecked(...args));
 }
 
 export async function savePrompt(
   ...args: Parameters<typeof savePromptUnchecked>
 ): ReturnType<typeof savePromptUnchecked> {
-  return isBotProjectId(args[0])
-    ? withBotWrite(args[0], () => savePromptUnchecked(...args))
-    : withCoworkWrite(args[0], () => savePromptUnchecked(...args));
+  if (isBotProjectId(args[0]))
+    return withBotWrite(args[0], () => savePromptUnchecked(...args));
+  assertCoworkItemWriteAllowed();
+  return withCoworkWrite(args[0], () => savePromptUnchecked(...args));
 }
 
 export async function importAttachment(

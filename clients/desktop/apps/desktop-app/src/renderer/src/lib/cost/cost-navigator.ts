@@ -12,6 +12,7 @@ import type { CostScopeRef } from '@canopy/protocol/cost-view';
 import type { SubagentKind } from '@canopy/protocol';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
+  botChatDestination,
   openAutomationRunDestination,
   type AutomationRunDestination,
 } from '@/components/automations/resolveAutomationRunDestination';
@@ -74,7 +75,7 @@ function chatDestination(
   chatId: string,
 ): AutomationRunDestination {
   if (isBotProjectId(scope.projectId)) {
-    return { kind: 'app-advisor-chat', chatId };
+    return botChatDestination(scope.projectId, chatId);
   }
   if (isCoworkProject(scope.projectId)) {
     return { kind: 'cowork-chat', workspaceId: scope.projectId, chatId };

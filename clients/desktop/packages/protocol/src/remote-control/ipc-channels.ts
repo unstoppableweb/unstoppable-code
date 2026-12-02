@@ -214,6 +214,10 @@ export const REMOTE_IPC_CHANNELS = {
     'settings:load-install-update-email-preference',
   settingsSaveInstallUpdateEmailPreference:
     'settings:save-install-update-email-preference',
+  settingsLoadArtifactShareEmailPreference:
+    'settings:load-artifact-share-email-preference',
+  settingsSaveArtifactShareEmailPreference:
+    'settings:save-artifact-share-email-preference',
   settingsStarSourceRepository: 'settings:star-source-repository',
   sidebarItemGroupsCreate: 'sidebar-item-groups:create',
   sidebarItemGroupsMoveGroup: 'sidebar-item-groups:move-group',

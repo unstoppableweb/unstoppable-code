@@ -103,10 +103,13 @@ export function CreateTeamDialog({
             type="submit"
             variant="primary"
             size="compact"
-            disabled={submitting || !name.trim()}
+            disabled={!name.trim()}
+            loading={submitting}
+            loadingLabel="Creating…"
+            loadingSpinnerOnly
             data-testid="create-team-submit"
           >
-            {submitting ? 'Creating…' : 'Create organization'}
+            Create organization
           </Button>
         </div>
       </form>

@@ -396,32 +396,6 @@ describe('desktop plan writes (CAN-4165 PR 7b)', () => {
     });
   });
 
-  it('re-sends a write whose reply was lost once, under the same key', async () => {
-    const replies: unknown[] = [
-      {
-        ok: false,
-        error: {
-          kind: 'unavailable',
-          message: 'The relay is unavailable.',
-          retry: { kind: 'same_idempotency_key' },
-        },
-      },
-      { ok: true, value: { plan: PLAN } },
-    ];
-    const invoke = jest.fn<Promise<unknown>, [unknown]>(() =>
-      Promise.resolve(replies.shift()),
-    );
-    stubWindow('local', invoke);
-
-    await expect(
-      updateTrackedPlan({ ...SCOPE, planId: 'plan-1', content: '# Two' }),
-    ).resolves.toEqual(PLAN);
-    expect(invoke).toHaveBeenCalledTimes(2);
-    expect(keyOf(invoke.mock.calls[1]?.[0])).toBe(
-      keyOf(invoke.mock.calls[0]?.[0]),
-    );
-  });
-
   it('rejects a refusal with its own message, once, and never re-writes over the channel', async () => {
     const readOnly = jest.fn(() =>
       Promise.resolve({
@@ -628,7 +602,7 @@ describe('desktop plan writes (CAN-4165 PR 7b)', () => {
       },
     };
 
-    it('lands a 33rd write once a call slot frees, under the same key', async () => {
+    it('answers a 33rd write busy, without re-sending it once a call slot frees (CAN-8382)', async () => {
       // The relay's 32-call cap, with every slot held until the 33rd is turned away.
       let inFlight = 0;
       let holding = true;
@@ -653,10 +627,38 @@ describe('desktop plan writes (CAN-4165 PR 7b)', () => {
       const writes = Array.from({ length: 33 }, (_, index) =>
         updateTrackedPlan({ ...SCOPE, planId: `plan-${index}`, hidden: true }),
       );
-      await expect(Promise.all(writes)).resolves.toHaveLength(33);
-      expect(invoke).toHaveBeenCalledTimes(34);
-      const turnedAway = invoke.mock.calls[32]?.[0];
-      expect(keyOf(invoke.mock.calls[33]?.[0])).toBe(keyOf(turnedAway));
+      const settled = await Promise.allSettled(writes);
+      expect(
+        settled.filter((write) => write.status === 'fulfilled'),
+      ).toHaveLength(32);
+      expect(settled[32]).toMatchObject({
+        status: 'rejected',
+        reason: { message: 'Too many concurrent relay calls.' },
+      });
+      expect(invoke).toHaveBeenCalledTimes(33);
+    });
+
+    it('never re-sends a busy update after a newer edit, so the old payload does not land (CAN-8382)', async () => {
+      const NEWER: TrackedPlanData = { ...PLAN, content: '# Newer' };
+      let stored = PLAN;
+      let calls = 0;
+      const invoke = jest.fn((request: { params: { content?: unknown } }) => {
+        calls += 1;
+        if (calls === 1) {
+          // Turned away before dispatch; a newer edit lands meanwhile.
+          stored = NEWER;
+          return Promise.resolve(BUSY);
+        }
+        stored = { ...stored, content: String(request.params.content) };
+        return Promise.resolve({ ok: true, value: { plan: stored } });
+      });
+      stubWindow('local', invoke);
+      await expect(
+        updateTrackedPlan({ ...SCOPE, planId: 'plan-1', content: '# Old' }),
+      ).rejects.toThrow('Too many concurrent relay calls.');
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(stored).toEqual(NEWER);
+      expect(invoke).toHaveBeenCalledTimes(1);
     });
 
     it("backs a size-refused write's read-back off a busy relay, without re-sending the write", async () => {
@@ -690,16 +692,16 @@ describe('desktop plan writes (CAN-4165 PR 7b)', () => {
       untouched(channels);
     });
 
-    it('stops after three re-sends', async () => {
+    it('answers busy at once, sending each write once (CAN-8382)', async () => {
       const invoke = jest.fn(() => Promise.resolve(BUSY));
       stubWindow('local', invoke);
       await expect(
         deleteTrackedPlan({ ...SCOPE, planId: 'plan-1' }),
       ).rejects.toThrow('Too many concurrent relay calls.');
-      expect(invoke).toHaveBeenCalledTimes(4);
+      expect(invoke).toHaveBeenCalledTimes(1);
     });
 
-    it("backs a lost reply's same-key replay off a busy relay too, within the same bound", async () => {
+    it("backs a lost reply's read-back off a busy relay, within the same bound, without re-sending the write", async () => {
       const LOST = {
         ok: false,
         error: {
@@ -714,29 +716,19 @@ describe('desktop plan writes (CAN-4165 PR 7b)', () => {
         BUSY,
         { ok: true, value: { plan: PLAN } },
       ];
-      const lands = jest.fn<Promise<unknown>, [unknown]>(() =>
+      const lands = jest.fn<Promise<unknown>, [{ method: string }]>(() =>
         Promise.resolve(replies.shift()),
       );
       stubWindow('local', lands);
       await expect(
         updateTrackedPlan({ ...SCOPE, planId: 'plan-1', hidden: true }),
       ).resolves.toEqual(PLAN);
-      expect(lands).toHaveBeenCalledTimes(4);
-      expect(
-        new Set(lands.mock.calls.map(([request]) => keyOf(request))).size,
-      ).toBe(1);
-
-      let sends = 0;
-      const staysBusy = jest.fn<Promise<unknown>, [unknown]>(() => {
-        sends += 1;
-        return Promise.resolve(sends === 1 ? LOST : BUSY);
-      });
-      stubWindow('local', staysBusy);
-      await expect(
-        updateTrackedPlan({ ...SCOPE, planId: 'plan-1', hidden: true }),
-      ).rejects.toThrow('Too many concurrent relay calls.');
-      // The first send, the one replay, and its three re-sends.
-      expect(staysBusy).toHaveBeenCalledTimes(5);
+      expect(lands.mock.calls.map(([request]) => request.method)).toEqual([
+        'core.plan.update',
+        'core.plan.get',
+        'core.plan.get',
+        'core.plan.get',
+      ]);
     });
 
     it('never re-sends a write that was dispatched and failed, or refused for another reason', async () => {
@@ -906,35 +898,6 @@ describe('desktop detected-plan writes (CAN-4165 PR 7c)', () => {
     untouched(channels);
   });
 
-  it('re-sends a detected write whose reply was lost once, under the same key', async () => {
-    const replies: unknown[] = [
-      {
-        ok: false,
-        error: {
-          kind: 'unavailable',
-          message: 'The relay is unavailable.',
-          retry: { kind: 'same_idempotency_key' },
-        },
-      },
-      { ok: true, value: { detected: [DETECTED], newlyDetected: [] } },
-    ];
-    const invoke = jest.fn<Promise<unknown>, [unknown]>(() =>
-      Promise.resolve(replies.shift()),
-    );
-    stubWindow('local', invoke);
-    await expect(
-      scanDetectedPlans({
-        ...SCOPE,
-        chatId: 'chat-1',
-        candidatePaths: ['plan.md'],
-      }),
-    ).resolves.toEqual({ entries: [DETECTED], newlyDetected: [] });
-    expect(invoke).toHaveBeenCalledTimes(2);
-    expect(keyOf(invoke.mock.calls[1]?.[0])).toBe(
-      keyOf(invoke.mock.calls[0]?.[0]),
-    );
-  });
-
   it('rejects a refusal with its own message, once, and never re-writes over the channel', async () => {
     const readOnly = jest.fn(() =>
       Promise.resolve({
@@ -980,6 +943,45 @@ describe('desktop detected-plan writes (CAN-4165 PR 7c)', () => {
       jest.useRealTimers();
     }
     expect(busy).toHaveBeenCalledTimes(7);
+  });
+
+  it('never re-sends a detected status write the relay turns away busy, nor a scan (CAN-8382)', async () => {
+    const busy = jest.fn(() =>
+      Promise.resolve({
+        ok: false,
+        error: {
+          kind: 'resource_exhausted',
+          message: 'Too many concurrent relay calls.',
+          retry: { kind: 'after_refresh', resource: 'relay' },
+        },
+      }),
+    );
+    stubWindow('local', busy);
+    jest.useFakeTimers();
+    try {
+      const writes = [
+        ...[
+          { status: 'dismissed' as const },
+          { status: 'imported' as const, importedPlanId: 'plan-1' },
+          { bannerSeen: true, status: 'dismissed' as const },
+        ].map((patch) =>
+          updateDetectedPlan({ ...SCOPE, entryId: 'det-1', ...patch }),
+        ),
+        scanDetectedPlans({
+          ...SCOPE,
+          chatId: 'chat-1',
+          candidatePaths: ['plan.md'],
+        }),
+      ].map((write) =>
+        expect(write).rejects.toThrow('Too many concurrent relay calls.'),
+      );
+      // Past every busy schedule, so a re-send would have been counted.
+      await jest.advanceTimersByTimeAsync(8_000);
+      await Promise.all(writes);
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(busy).toHaveBeenCalledTimes(4);
   });
 
   it('reads the list back, without re-sending the write, when the relay refuses its reply for size', async () => {
@@ -1107,6 +1109,331 @@ describe('desktop detected-plan writes (CAN-4165 PR 7c)', () => {
       bannerSeen: true,
     });
     expect(remote).not.toHaveBeenCalled();
+  });
+});
+
+/*
+ * A dispatched keyed write the relay can't settle: core may have abandoned it
+ * and forgotten its key, so a same-key re-send could run its payload fresh
+ * after a newer write. The fake core here does that; core-plan-adapter's own
+ * in-process race (an attempt that fails after the deadline) isn't reproduced.
+ */
+describe('a plan write whose outcome is lost (CAN-8382)', () => {
+  const DEADLINE = {
+    ok: false,
+    error: {
+      kind: 'deadline_exceeded',
+      message: 'The relay deadline passed.',
+      retry: { kind: 'same_idempotency_key' },
+    },
+  };
+  const CLOSED = {
+    ok: false,
+    error: {
+      kind: 'unavailable',
+      message: 'The renderer relay connection closed.',
+      retry: { kind: 'same_idempotency_key' },
+    },
+  };
+  const BUSY = {
+    ok: false,
+    error: {
+      kind: 'resource_exhausted',
+      message: 'Too many concurrent relay calls.',
+      retry: { kind: 'after_refresh', resource: 'relay' },
+    },
+  };
+  const UNKNOWN = {
+    message: 'The relay deadline passed.',
+    cause: { kind: 'deadline_exceeded' },
+  };
+  interface Sent {
+    method: string;
+    params: Record<string, unknown>;
+  }
+  const writesOf = (invoke: jest.Mock<Promise<unknown>, [Sent]>): string[] =>
+    invoke.mock.calls
+      .map(([request]) => request.method)
+      .filter((method) => !/\.(get|list)$/.test(method));
+
+  it('never re-sends a timed-out update over a newer edit, and answers what is stored', async () => {
+    const NEWER: TrackedPlanData = {
+      ...PLAN,
+      content: '# Newer',
+      latestRevisionNumber: 2,
+    };
+    let stored = PLAN;
+    const invoke = jest.fn((request: Sent) => {
+      if (request.method === 'core.plan.get')
+        return Promise.resolve({ ok: true, value: { plan: stored } });
+      if (stored === PLAN) {
+        // Core abandons the update; a newer edit lands before the next call.
+        stored = NEWER;
+        return Promise.resolve(DEADLINE);
+      }
+      // A key core forgot runs as a fresh write of its payload.
+      stored = { ...stored, content: String(request.params.content) };
+      return Promise.resolve({ ok: true, value: { plan: stored } });
+    });
+    const channels = stubWindow('local', invoke);
+    await expect(
+      updateTrackedPlan({ ...SCOPE, planId: 'plan-1', content: '# Old' }),
+    ).resolves.toEqual(NEWER);
+    expect(stored).toEqual(NEWER);
+    expect(writesOf(invoke)).toEqual(['core.plan.update']);
+    untouched(channels);
+  });
+
+  it('keeps a timed-out update unknown when the relay then turns calls away busy', async () => {
+    let calls = 0;
+    const invoke = jest.fn<Promise<unknown>, [Sent]>(() =>
+      Promise.resolve(++calls === 1 ? DEADLINE : BUSY),
+    );
+    stubWindow('local', invoke);
+    await expect(
+      updateTrackedPlan({ ...SCOPE, planId: 'plan-1', hidden: true }),
+    ).rejects.toMatchObject(UNKNOWN);
+    expect(writesOf(invoke)).toEqual(['core.plan.update']);
+  });
+
+  it.each([
+    ['a timeout', DEADLINE],
+    ['a closed session', CLOSED],
+  ])(
+    'reads each write back after %s, sending it once, and answers what is stored',
+    async (_name, lost) => {
+      const STORED: TrackedPlanData = { ...PLAN, content: '# Stored' };
+      const DISMISSED = { ...DETECTED, status: 'dismissed' };
+      const invoke = jest.fn((request: Sent) => {
+        if (request.method === 'core.plan.get')
+          return Promise.resolve({
+            ok: true,
+            value: { plan: request.params.planId === 'gone' ? null : STORED },
+          });
+        if (request.method === 'core.plan.detected.list')
+          return Promise.resolve({
+            ok: true,
+            value: { detected: [DISMISSED] },
+          });
+        return Promise.resolve(lost);
+      });
+      const channels = stubWindow('local', invoke);
+      await expect(
+        createTrackedPlan({
+          ...SCOPE,
+          id: 'plan-1',
+          source: 'claude',
+          content: '# Plan',
+        }),
+      ).resolves.toEqual(STORED);
+      await expect(
+        updateTrackedPlan({ ...SCOPE, planId: 'plan-1', content: '# Two' }),
+      ).resolves.toEqual(STORED);
+      await expect(
+        scanDetectedPlans({
+          ...SCOPE,
+          chatId: 'chat-1',
+          candidatePaths: ['plan.md'],
+        }),
+      ).resolves.toEqual({ entries: [DISMISSED], newlyDetected: [] });
+      await expect(
+        updateDetectedPlan({ ...SCOPE, entryId: 'det-1', status: 'dismissed' }),
+      ).resolves.toEqual([DISMISSED]);
+      expect(writesOf(invoke)).toEqual([
+        'core.plan.create',
+        'core.plan.update',
+        'core.plan.detected.scan',
+        'core.plan.detected.update',
+      ]);
+      untouched(channels);
+    },
+  );
+
+  it.each([
+    ['an empty list, as a store it cannot read answers', []],
+    ['the entry without the sent change', [DETECTED]],
+    [
+      'the entry a newer write linked elsewhere',
+      [{ ...DETECTED, status: 'imported', importedPlanId: 'plan-2' }],
+    ],
+  ])(
+    'keeps a lost detected update unknown beside %s',
+    async (_case, detected) => {
+      const invoke = jest.fn((request: Sent) =>
+        Promise.resolve(
+          request.method === 'core.plan.detected.list'
+            ? { ok: true, value: { detected } }
+            : DEADLINE,
+        ),
+      );
+      const channels = stubWindow('local', invoke);
+      await expect(
+        updateDetectedPlan({
+          ...SCOPE,
+          entryId: 'det-1',
+          status: 'imported',
+          importedPlanId: 'plan-1',
+        }),
+      ).rejects.toMatchObject(UNKNOWN);
+      expect(writesOf(invoke)).toEqual(['core.plan.detected.update']);
+      untouched(channels);
+    },
+  );
+
+  it('keeps a lost scan unknown when the list reads back empty, as a store it cannot read answers', async () => {
+    const invoke = jest.fn((request: Sent) =>
+      Promise.resolve(
+        request.method === 'core.plan.detected.list'
+          ? { ok: true, value: { detected: [] } }
+          : DEADLINE,
+      ),
+    );
+    const channels = stubWindow('local', invoke);
+    await expect(
+      scanDetectedPlans({
+        ...SCOPE,
+        chatId: 'chat-1',
+        candidatePaths: ['plan.md'],
+      }),
+    ).rejects.toMatchObject(UNKNOWN);
+    expect(writesOf(invoke)).toEqual(['core.plan.detected.scan']);
+    untouched(channels);
+  });
+
+  describe('a lost import, on a fixed clock', () => {
+    const SENT = Date.parse('2026-12-01T12:00:00.000Z');
+    const imported = (
+      id: string,
+      at: number,
+      changes: Partial<TrackedPlanData> = {},
+    ): TrackedPlanData => ({
+      ...PLAN,
+      id,
+      source: 'imported',
+      sourceFilePath: 'docs/plan.md',
+      sourceRepoId: '__workspace_root__',
+      createdAt: new Date(at).toISOString(),
+      ...changes,
+    });
+    const OTHER_FILE = imported('imported-other-file', SENT, {
+      sourceFilePath: 'docs/other.md',
+    });
+    const lostImport = async (
+      stored: TrackedPlanData[],
+      repoId = '__workspace_root__',
+      worktreeRootRepoId?: string,
+    ): Promise<TrackedPlanData | null> => {
+      const invoke = jest.fn((request: Sent) =>
+        Promise.resolve(
+          request.method === 'core.plan.list'
+            ? { ok: true, value: { plans: stored } }
+            : DEADLINE,
+        ),
+      );
+      const channels = stubWindow('local', invoke);
+      const now = jest.spyOn(Date, 'now').mockReturnValue(SENT);
+      try {
+        return await importTrackedPlan(
+          { ...SCOPE, filePath: 'docs/plan.md', repoId },
+          worktreeRootRepoId,
+        );
+      } finally {
+        now.mockRestore();
+        expect(writesOf(invoke)).toEqual(['core.plan.import']);
+        untouched(channels);
+      }
+    };
+
+    it('reads back the one plan of that file and repository created since the send, and keeps several unknown', async () => {
+      const landed = imported('imported-new', SENT);
+      await expect(
+        lostImport([
+          imported('imported-before', SENT - 1),
+          imported('imported-other-repo', SENT, { sourceRepoId: 'web' }),
+          OTHER_FILE,
+          landed,
+        ]),
+      ).resolves.toMatchObject({ id: 'imported-new' });
+      // Main stores the legacy root sentinel as the root's id.
+      await expect(lostImport([landed], '__worktree__')).resolves.toMatchObject(
+        { id: 'imported-new' },
+      );
+      await expect(
+        lostImport([landed, imported('imported-also', SENT + 5)]),
+      ).rejects.toMatchObject(UNKNOWN);
+    });
+
+    it("reads back a single-repo workspace's import sent with its own id, which main stores as the root", async () => {
+      const landed = imported('imported-new', SENT);
+      await expect(lostImport([landed], 'proj', 'proj')).resolves.toMatchObject(
+        { id: 'imported-new' },
+      );
+      // Main stores the id as sent when it doesn't know the workspace's type.
+      await expect(
+        lostImport([{ ...landed, sourceRepoId: 'proj' }], 'proj', 'proj'),
+      ).resolves.toMatchObject({ id: 'imported-new' });
+      // In a multi-repo workspace the root is another repository.
+      await expect(lostImport([landed], 'proj')).rejects.toMatchObject(UNKNOWN);
+    });
+
+    it.each([
+      [
+        'a same-path import made just before the send',
+        imported('imported-before', SENT - 1),
+      ],
+      [
+        'a same-path import in another repository',
+        imported('imported-other-repo', SENT, { sourceRepoId: 'web' }),
+      ],
+    ])('keeps the outcome unknown beside %s', async (_case, plan) => {
+      await expect(lostImport([plan, OTHER_FILE])).rejects.toMatchObject(
+        UNKNOWN,
+      );
+    });
+  });
+
+  it('keeps an outcome it cannot confirm unknown: a create not stored, an update whose proposal is not stored, and any delete', async () => {
+    const invoke = jest.fn((request: Sent) =>
+      Promise.resolve(
+        request.method === 'core.plan.get'
+          ? {
+              ok: true,
+              value: { plan: request.params.planId === 'plan-1' ? PLAN : null },
+            }
+          : DEADLINE,
+      ),
+    );
+    const channels = stubWindow('local', invoke);
+    await expect(
+      createTrackedPlan({
+        ...SCOPE,
+        id: 'new',
+        source: 'claude',
+        content: '# Plan',
+      }),
+    ).rejects.toMatchObject(UNKNOWN);
+    // The stored plan carries only the older revision, not this proposal.
+    await expect(
+      updateTrackedPlan({
+        ...SCOPE,
+        planId: 'plan-1',
+        content: '# Proposal',
+        proposalRequestId: 'proposal-2',
+      }),
+    ).rejects.toMatchObject(UNKNOWN);
+    // core.plan.get answers null for a record it can't read too, so neither
+    // a stored plan nor a null one confirms a delete.
+    for (const planId of ['plan-1', 'unreadable'])
+      await expect(
+        deleteTrackedPlan({ ...SCOPE, planId }),
+      ).rejects.toMatchObject(UNKNOWN);
+    expect(writesOf(invoke)).toEqual([
+      'core.plan.create',
+      'core.plan.update',
+      'core.plan.delete',
+      'core.plan.delete',
+    ]);
+    untouched(channels);
   });
 });
 

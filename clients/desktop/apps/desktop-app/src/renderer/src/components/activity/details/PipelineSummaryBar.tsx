@@ -1,3 +1,5 @@
+import { Tooltip } from '@canopy/ui-shared/components';
+
 import { useState, type JSX } from 'react';
 import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
 import { formatTimingTimestamp } from '@/lib/pipelineTiming';
@@ -37,15 +39,24 @@ function SummaryField({
       data-testid={`pipeline-summary-field-${label.toLowerCase()}`}
     >
       <div className="truncate text-3xs font-medium fg-secondary">{label}</div>
-      <div
-        className={`mt-0.5 text-s fg-primary/80 ${
-          text === undefined ? 'whitespace-nowrap' : 'truncate'
-        }`}
-        title={text}
-        data-testid="pipeline-summary-field-value"
+      <Tooltip
+        replayBlock
+        label={text}
+        clamp={false}
+        disabled={!text}
+        className="min-w-0 max-w-full"
+        allowShrink
       >
-        {children}
-      </div>
+        <span
+          tabIndex={0}
+          className={`mt-0.5 text-s fg-primary/80 ${
+            text === undefined ? 'whitespace-nowrap' : 'truncate'
+          }`}
+          data-testid="pipeline-summary-field-value"
+        >
+          {children}
+        </span>
+      </Tooltip>
     </div>
   );
 }

@@ -135,6 +135,7 @@ export function PeopleWithAccessSection({
             budgetPush={share.budgetPush}
             onRetry={share.retryPublication}
             retrying={share.fileScopeSaving}
+            retryBlocked={share.retryBlocked}
           />
           {recipients.recipientsLoading &&
             recipients.recipients.length === 0 && (

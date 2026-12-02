@@ -60,6 +60,11 @@ export interface PreferencesRepositoryHooks<T> {
   onRecoveryLatched?(details: PreferencesLoadError): void;
   /** Recovery restored last-good over the primary; before the load error is set. */
   onRecovered?(restored: T): void;
+  /**
+   * A read no longer serves a restore it could not write (`readMayRecover`),
+   * so what readers were served is proven or settled otherwise.
+   */
+  onProvisionalResolved?(): void;
   /** Called synchronously when a save starts (its record write is in flight); returns a promise settling with `save`. */
   trackSave?(save: Promise<void>, change: PreferencesChange<T>): Promise<void>;
   /** Inside the save, when main's install has an unknown outcome, before the save rejects. */
@@ -80,6 +85,30 @@ export interface PreferencesRepositoryOptions<T extends object> {
   readonly log: PreferencesLog;
   /** The envelope version saves write; a readable version (T23). */
   readonly writeVersion?: number;
+  /**
+   * Whether a read may write the restore it finds due now. The daemon says
+   * no until its write latch admits writes, while another process may still
+   * write the family (CAN-8592). Such a read serves the last-good it would
+   * restore, in memory, with no backup, prune, primary or load error, and
+   * marks it provisional (`readServed`), never authority; a restore that is
+   * refused latches as before, which writes nothing. Saves never ask.
+   * Defaults to yes.
+   */
+  readonly readMayRecover?: () => boolean;
+}
+
+/**
+ * What a read served, judged inside that read (CAN-8592): `read`, a document
+ * it accepted or restored; `missing`, defaults with neither file; `pending`,
+ * a fallback, latched or provisional, that proves nothing.
+ */
+export type PreferencesReadOutcome = 'read' | 'missing' | 'pending';
+
+/** A read as served: `provisional` when it is a restore not yet written. */
+export interface PreferencesServedRead<T> {
+  readonly preferences: T;
+  readonly provisional: boolean;
+  readonly outcome: PreferencesReadOutcome;
 }
 
 export type StoredPreferencesPayloadRead =
@@ -95,6 +124,8 @@ export interface PreferencesRepository<T extends object> {
   /** The stored payload as written, no queue, no recovery, no refresh wait. */
   readStoredPayload(): Promise<StoredPreferencesPayloadRead>;
   read(view: PreferencesReadView): Promise<T>;
+  /** `read`, with whether it served a restore not yet written. */
+  readServed(view: PreferencesReadView): Promise<PreferencesServedRead<T>>;
   readAuthority(options?: {
     readonly includeServed?: boolean;
   }): Promise<PreferencesAuthorityRead<T>>;
@@ -125,6 +156,7 @@ export function createPreferencesRepository<T extends object>(
     hooks = {},
     log,
     writeVersion = PREFERENCES_ENVELOPE_WRITE_VERSION,
+    readMayRecover = (): boolean => true,
   } = options;
   if (!isReadablePreferencesEnvelopeVersion(writeVersion))
     throw new RangeError(
@@ -153,7 +185,13 @@ export function createPreferencesRepository<T extends object>(
   interface StoredPreferences {
     preferences: T;
     generation: number | null;
+    /** A restore served in memory that `readMayRecover` kept from writing. */
+    provisional?: true;
+    /** Defaults served because the read found neither file. */
+    absent?: true;
   }
+  /** Documents whose latest read served a provisional restore. */
+  const provisionalDocuments = new Set<string>();
 
   interface LastGoodPreferences extends StoredPreferences {
     status: 'ok';
@@ -296,6 +334,7 @@ export function createPreferencesRepository<T extends object>(
     rawContent: string | null,
     parsedContent: unknown,
     knownLastGood?: LastGoodPreferencesRead,
+    mayWrite = true,
   ): Promise<StoredPreferences> {
     const lastGood =
       knownLastGood ?? (await readLastGoodPreferencesFile(document));
@@ -306,6 +345,7 @@ export function createPreferencesRepository<T extends object>(
         rawContent,
         parsedContent,
         lastGood,
+        mayWrite,
       );
     } catch (failure) {
       const details =
@@ -358,6 +398,7 @@ export function createPreferencesRepository<T extends object>(
     rawContent: string | null,
     parsedContent: unknown,
     lastGood: LastGoodPreferencesRead,
+    mayWrite: boolean,
   ): Promise<StoredPreferences> {
     // Unreadable bytes and newer formats are not evidence we may replace.
     if (
@@ -377,6 +418,13 @@ export function createPreferencesRepository<T extends object>(
         message: `${error.message} The last known good preferences may be older than the latest save, so they were not restored.`,
       });
     }
+    // Due but not admitted: served as restored, written by a later read or save.
+    if (!mayWrite)
+      return {
+        preferences: lastGood.preferences,
+        generation: lastGood.generation,
+        provisional: true,
+      };
     const recoveryError = { ...error, restoredFromPath: lastGood.path };
     const backupPath = recoveryError.backupPath;
     if (!backupPath)
@@ -410,6 +458,8 @@ export function createPreferencesRepository<T extends object>(
       });
     }
     // The source is already good. Rewriting it adds a destructive failure stage.
+    // Its own notice tells readers to re-read, so no provisional one follows.
+    provisionalDocuments.delete(document.key);
     hooks.onRecovered?.(lastGood.preferences);
     loadError = recoveryError;
     return {
@@ -435,17 +485,38 @@ export function createPreferencesRepository<T extends object>(
     );
   }
 
+  /**
+   * Tracks whether the document's latest read served a provisional restore.
+   * Readers are told to re-read when one no longer does, whatever replaced it.
+   */
   async function readStoredPreferences(
     document: PreferencesDocument,
     validation: PreferencesReadView,
+    mayRecover = true,
+  ): Promise<StoredPreferences> {
+    const stored = await readStoredPreferencesFrom(
+      document,
+      validation,
+      mayRecover,
+    );
+    if (stored.provisional) provisionalDocuments.add(document.key);
+    else if (provisionalDocuments.delete(document.key))
+      hooks.onProvisionalResolved?.();
+    return stored;
+  }
+
+  async function readStoredPreferencesFrom(
+    document: PreferencesDocument,
+    validation: PreferencesReadView,
+    mayRecover: boolean,
   ): Promise<StoredPreferences> {
     const projectRecovery = ({
       preferences,
-      generation,
+      ...rest
     }: StoredPreferences): StoredPreferences => ({
+      ...rest,
       preferences:
         validation === 'runtime' ? codec.project(preferences) : preferences,
-      generation,
     });
     const fresh: StoredPreferences = {
       preferences: codec.defaults,
@@ -454,6 +525,20 @@ export function createPreferencesRepository<T extends object>(
     const failure = failedPreferencesRecoveries.get(document.key);
     if (failure)
       return projectRecovery({ preferences: failure.fallback, generation: 0 });
+    const recover = (
+      error: PreferencesLoadError,
+      rawContent: string | null,
+      parsedContent: unknown,
+      knownLastGood?: LastGoodPreferencesRead,
+    ): Promise<StoredPreferences> =>
+      recoverOrServeFallback(
+        document,
+        error,
+        rawContent,
+        parsedContent,
+        knownLastGood,
+        mayRecover,
+      );
     let raw: string;
 
     try {
@@ -463,8 +548,7 @@ export function createPreferencesRepository<T extends object>(
         const lastGood = await readLastGoodPreferencesFile(document);
         if (lastGood.status === 'ok') {
           return projectRecovery(
-            await recoverOrServeFallback(
-              document,
+            await recover(
               createPreferencesRecoveryError(
                 document,
                 'read',
@@ -493,12 +577,13 @@ export function createPreferencesRepository<T extends object>(
         }
         // Both missing: fresh install (Full Access, no global rules) whatever the
         // generation record says; it is not existence proof (CAN-4469 T1, Mike).
-        return projectRecovery(fresh);
+        return projectRecovery(
+          lastGood.status === 'absent' ? { ...fresh, absent: true } : fresh,
+        );
       }
 
       return projectRecovery(
-        await recoverOrServeFallback(
-          document,
+        await recover(
           createPreferencesRecoveryError(
             document,
             'read',
@@ -517,8 +602,7 @@ export function createPreferencesRepository<T extends object>(
       parsed = JSON.parse(raw);
     } catch (error) {
       return projectRecovery(
-        await recoverOrServeFallback(
-          document,
+        await recover(
           createPreferencesRecoveryError(
             document,
             'parse',
@@ -535,8 +619,7 @@ export function createPreferencesRepository<T extends object>(
       !isReadablePreferencesEnvelopeVersion(parsed.version)
     ) {
       return projectRecovery(
-        await recoverOrServeFallback(
-          document,
+        await recover(
           createPreferencesRecoveryError(
             document,
             'version',
@@ -551,8 +634,7 @@ export function createPreferencesRepository<T extends object>(
 
     if (!isRecord(parsed.preferences)) {
       return projectRecovery(
-        await recoverOrServeFallback(
-          document,
+        await recover(
           createPreferencesRecoveryError(
             document,
             'parse',
@@ -676,11 +758,39 @@ export function createPreferencesRepository<T extends object>(
     return { kind: 'unreadable' };
   }
 
-  function read(view: PreferencesReadView): Promise<T> {
-    return enqueuePreferencesOperation(
-      async () =>
-        (await readStoredPreferences(resolveDocument(), view)).preferences,
-    );
+  /**
+   * Inside the queued read, before the queue moves on: only a queued read
+   * latches, so a latch now is one whose fallback this read served.
+   */
+  function readOutcome(
+    document: PreferencesDocument,
+    provisional: boolean,
+    absent: boolean,
+  ): PreferencesReadOutcome {
+    if (provisional || failedPreferencesRecoveries.has(document.key))
+      return 'pending';
+    return absent ? 'missing' : 'read';
+  }
+  function readServed(
+    view: PreferencesReadView,
+  ): Promise<PreferencesServedRead<T>> {
+    return enqueuePreferencesOperation(async () => {
+      const document = resolveDocument();
+      const { preferences, provisional, absent } = await readStoredPreferences(
+        document,
+        view,
+        // Asked when the read runs: the answer may change while it waits.
+        readMayRecover(),
+      );
+      return {
+        preferences,
+        provisional: provisional === true,
+        outcome: readOutcome(document, provisional === true, absent === true),
+      };
+    });
+  }
+  async function read(view: PreferencesReadView): Promise<T> {
+    return (await readServed(view)).preferences;
   }
   async function hasPersistedDocument(
     document: PreferencesDocument,
@@ -799,6 +909,7 @@ export function createPreferencesRepository<T extends object>(
   return {
     readStoredPayload,
     read,
+    readServed,
     readAuthority,
     hasPersistedState,
     update,
@@ -814,6 +925,7 @@ export function createPreferencesRepository<T extends object>(
     migrationTimestamp: (): string => migrationTimestampFor(resolveDocument()),
     resetForTests: (): void => {
       failedPreferencesRecoveries.clear();
+      provisionalDocuments.clear();
       loadError = null;
       migrationTimestamps.clear();
     },

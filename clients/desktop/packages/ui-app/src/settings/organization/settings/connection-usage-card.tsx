@@ -149,7 +149,7 @@ export function ConnectionUsageCard({
   return (
     <SettingsCard
       title="Usage"
-      subtitle="Every call to the organization’s connections in the last 180 days, allowed or refused. What was sent and returned isn’t kept."
+      subtitle="Calls to the organization’s connections in the last 180 days. Their content isn’t kept."
       testId="organization-connectors-usage"
     >
       <div

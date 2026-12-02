@@ -81,8 +81,7 @@ export const WEB_CORE_PIPELINE_RUN_RELAY_OPERATIONS: ReadonlySet<string> =
 /**
  * What the renderer may call on the web core (CAN-4185 D5): cloud cowork
  * chats, reads and writes of their sandbox's files (CAN-6175 R9), durable
- * terminals in it (R10; the web core serves those only with
- * canopy-cloud-durable-terminals on) and cloud workflow runs. No entry
+ * terminals in it (R10) and cloud workflow runs. No entry
  * copy (the web core serves none), Git, scripts or pull requests.
  */
 export const WEB_CORE_RELAY_OPERATIONS: ReadonlySet<string> = new Set([

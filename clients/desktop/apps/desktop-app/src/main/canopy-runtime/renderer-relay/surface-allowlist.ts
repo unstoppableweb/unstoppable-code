@@ -39,8 +39,16 @@ const SURFACE_NARROWING: Readonly<
   main: null,
   'app-advisor': {
     // The Bot registry reads name a Bot sender in agent-sent titles (BOTS-10).
-    query: ['core.bots.get', 'core.bots.list', 'core.runtime.health.get'],
+    // A Bot's chats and its Workflows panel list that Bot's active monitors
+    // and the person's Stop monitoring (BOTS-21, CAN-8332).
+    query: [
+      'core.bots.get',
+      'core.bots.list',
+      'core.bots.monitors.list',
+      'core.runtime.health.get',
+    ],
     instruction: [
+      'core.bots.monitors.stop',
       'core.client.capabilities.register',
       'core.client.tools.register',
       'core.client.tools.unregister',

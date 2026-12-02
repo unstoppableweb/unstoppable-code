@@ -17,6 +17,7 @@ import {
   type ChatSendTurnOverride,
 } from '@canopy/desktop-shared/types';
 import {
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -86,6 +87,7 @@ import {
   isBotPrimaryScopeTask,
   NO_PRIMARY_CHAT_MESSAGE,
   resolveBotPrimaryAddress,
+  type BotPrimary,
 } from '../bots/primary-chat';
 
 /** The calling session, resolved only from a trusted main-process runtime. */
@@ -419,17 +421,6 @@ async function send(
       'not_found',
       'The target chat is not available.',
     );
-  if (action.type === 'bots.send_message') {
-    await runResolvedBotEffect(effectTarget, botAdmission, () => {
-      if (requireBot(action.botId).kind === 'custom') {
-        // The provider dispatcher cannot run custom Bots on this base. Support for custom Bots in the provider dispatcher is a separate change.
-        throw new AgentChatSendError(
-          'unsupported_action',
-          'This Bot cannot run yet.',
-        );
-      }
-    });
-  }
   const override = context.turnOverride;
   // D11: an agent-originated run never changes the target's authority.
   if (pipeline?.agentOrigin && override && changesAuthority(override))
@@ -489,6 +480,12 @@ async function send(
           caller,
         )
       : await resolveBotTarget(action, caller, botAdmission);
+  // A send bound to the Bot's Primary holds, up to its commit, only while the
+  // registry still names that Primary at its revision (BOTS-20 slice 3).
+  const sendAdmission =
+    'primary' in target && target.primary !== undefined
+      ? botAdmission?.withBot(target.address.botId, target.primary)
+      : botAdmission;
   // Matches discovery: an expired session is read-only (canSend: false).
   if (
     target.tab.readOnly ||
@@ -647,7 +644,7 @@ async function send(
       ReturnType<typeof watchers.reserveInlineChatWatchers>
     >;
     try {
-      reserved = await runResolvedBotEffect(effectTarget, botAdmission, () =>
+      reserved = await runResolvedBotEffect(effectTarget, sendAdmission, () =>
         watchers.reserveInlineChatWatchers({
           destination,
           recipient: { kind: 'root' },
@@ -726,16 +723,20 @@ async function send(
         request.chatId,
       );
       try {
-        await runResolvedBotEffect(effectTarget, botAdmission, () => undefined);
+        await runResolvedBotEffect(
+          effectTarget,
+          sendAdmission,
+          () => undefined,
+        );
       } catch (error) {
         definitelyRefused = true;
         throw error;
       }
-      await runResolvedBotEffect(effectTarget, botAdmission, (canCommitSend) =>
+      await runResolvedBotEffect(effectTarget, sendAdmission, (canCommitSend) =>
         withLegacyChatMessageCommand(
           envelope,
           () =>
-            runResolvedBotEffect(effectTarget, botAdmission, () =>
+            runResolvedBotEffect(effectTarget, sendAdmission, () =>
               sendWorktreeChatMessage(
                 // The retained Advisor path skips the command-to-request mapping,
                 // so the override's turn settings and automation facts apply here.
@@ -759,7 +760,7 @@ async function send(
               ),
             ),
           undefined,
-          { ...executionOptions, ...(botAdmission ? { canCommitSend } : {}) },
+          { ...executionOptions, ...(sendAdmission ? { canCommitSend } : {}) },
         ),
       );
     }
@@ -1029,7 +1030,7 @@ async function resolveBotTarget(
   projectType: 'cowork';
   scope: ChatReadScope;
   tab: PersistedChatTab;
-  primaryRevision?: number;
+  primary?: BotPrimary;
 }> {
   const { readBotEntries } = await import('../project-discovery/bots/target');
   const admission =
@@ -1052,7 +1053,13 @@ async function resolveBotTarget(
   await admitBotEffect(targetAdmission, () => undefined);
   const knownTask = (taskId: string): boolean =>
     isBotPrimaryScopeTask(bot.botId, taskId) || taskIds.has(taskId);
-  if (!knownTask(action.taskId) || !knownTask(address.taskId))
+  // Home takes a send only for the Bot's current Primary (BOTS-20 slice 3),
+  // never another chat left there, before anything is written.
+  if (
+    !knownTask(action.taskId) ||
+    !knownTask(address.taskId) ||
+    (address.taskId === BOT_PRIMARY_SCOPE_ID && resolved.kind !== 'primary')
+  )
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
@@ -1077,8 +1084,6 @@ async function resolveBotTarget(
       chatId: tab.id,
     },
     tab,
-    ...(resolved.kind === 'primary'
-      ? { primaryRevision: resolved.primary.revision }
-      : {}),
+    ...(resolved.kind === 'primary' ? { primary: resolved.primary } : {}),
   }));
 }

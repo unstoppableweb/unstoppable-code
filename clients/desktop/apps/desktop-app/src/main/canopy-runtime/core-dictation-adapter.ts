@@ -1,5 +1,6 @@
 import {
   createCoreDictationHandlers,
+  type CoreDictationHandlerOptions,
   type CoreDictationHandlers,
   type CoreDictationHost,
 } from '@canopy/core-runtime/dictation';
@@ -22,13 +23,23 @@ async function loadDesktopDictationHost(): Promise<CoreDictationHost> {
   return createDesktopDictationHost(desktopSpeechModelHostOptions());
 }
 
+/** The model this desktop installs (see `desktopSpeechModel`). */
+async function loadDesktopDictationOptions(): Promise<CoreDictationHandlerOptions> {
+  const { desktopSpeechModel } = await import('../voice/speech-model-source');
+  return { model: desktopSpeechModel() };
+}
+
 export function createCoreDictationAdapter(
   resolveHost: DictationHostResolver = loadDesktopDictationHost,
+  resolveOptions: () => Promise<CoreDictationHandlerOptions> = resolveHost ===
+  loadDesktopDictationHost
+    ? loadDesktopDictationOptions
+    : (): Promise<CoreDictationHandlerOptions> => Promise.resolve({}),
 ): Pick<CoreDictationHandlers, 'queries' | 'instructions'> {
   let handlers: Promise<CoreDictationHandlers> | null = null;
   const resolve = (): Promise<CoreDictationHandlers> => {
-    handlers ??= resolveHost().then(
-      (host) => createCoreDictationHandlers(host),
+    handlers ??= Promise.all([resolveHost(), resolveOptions()]).then(
+      ([host, options]) => createCoreDictationHandlers(host, options),
       (error: unknown) => {
         // Let the next call try loading the store again.
         handlers = null;

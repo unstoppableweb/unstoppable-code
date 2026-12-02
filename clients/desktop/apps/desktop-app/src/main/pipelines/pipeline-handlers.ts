@@ -51,12 +51,20 @@ import {
 } from './curated-pipeline-catalog';
 import { registerCuratedPipelineHandlers } from './curated-pipeline-handlers';
 import { randomUUID } from 'node:crypto';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
+import {
+  pipelineSandboxErrorCodeFromWorker,
+  type PipelineSandboxErrorCode,
+} from '@canopy/protocol/canopy-core';
 import {
   access,
   mkdir,
   readFile,
   realpath,
+  rmdir,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -179,6 +187,7 @@ import {
   type ScheduleSaveRefusal,
 } from '../automations/schedule-save-check';
 import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
+import { pipelineGroupsBotEntries } from '@canopy/desktop-shared/lib/schedule-bot-group';
 import {
   SCHEDULE_DISPATCH_REQUIRED_MESSAGE,
   SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE,
@@ -630,6 +639,30 @@ function pipelineAssetIdentity(input: {
 
 function formatPipelineExecutionError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function sandboxAdmissionErrorCode(
+  error: unknown,
+): PipelineSandboxErrorCode | undefined {
+  if (error instanceof LocalSandboxStateError) return error.code;
+  if (error instanceof CanopyOperationError)
+    return pipelineSandboxErrorCodeFromWorker(error.payload.code);
+  return undefined;
+}
+
+async function discardRefusedSharedSnapshot(file: string): Promise<void> {
+  try {
+    await unlink(file);
+    await rmdir(path.dirname(file));
+  } catch (error) {
+    const code =
+      error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY')
+      logMainProcessWarn(
+        'Could not discard the refused workflow snapshot.',
+        error,
+      );
+  }
 }
 
 type InstallRecoveryRefusal = PipelineDefinitionRecoveryRefusal & {
@@ -1226,8 +1259,13 @@ async function scheduleSaveRefusalFor(
   const stored = service.getStoredPipelineBySource('user', pipelineId);
   if (!stored.success || !stored.data) return null;
   // A save that leaves how schedules run alone (a rename, a step edit)
-  // never reads them.
-  if (!saveChangesScheduleTriggers(stored.data.content, next)) return null;
+  // never reads them, unless it starts Bot tasks in a sidebar group, which
+  // a schedule's custom Bot can't join (CAN-7401).
+  if (
+    !saveChangesScheduleTriggers(stored.data.content, next) &&
+    !pipelineGroupsBotEntries(next)
+  )
+    return null;
   let activities: ScheduledActivity[];
   const findsProjectPipeline = new Set<string>();
   try {
@@ -3074,10 +3112,24 @@ type RetryPipelineExecutionArgs = {
   onStepOutput?: ExecutionOptions['onStepOutput'];
 };
 
-type ReplayResult =
-  | { success: true; data: ExecutionState }
-  | { success: false; error: string }
-  | InstallRecoveryRefusal;
+type ReplayResult = PipelineExecutionStartResult;
+type ReplayRefusal = Extract<ReplayResult, { success: false }>;
+
+class PipelineReplayRefusal extends Error {
+  constructor(readonly result: ReplayRefusal) {
+    super(result.error);
+  }
+}
+
+function replayRefusal(error: unknown): ReplayRefusal {
+  if (error instanceof PipelineReplayRefusal) return error.result;
+  const errorCode = sandboxAdmissionErrorCode(error);
+  return {
+    success: false,
+    error: formatPipelineExecutionError(error),
+    ...(errorCode !== undefined && { errorCode }),
+  };
+}
 
 /**
  * Run a replay entry point's host side as a recovery control through core
@@ -3113,7 +3165,7 @@ async function replayThroughLocalWorker(
       control,
       async (_control, _signal, secrets) => {
         const result = await replay(secrets);
-        if (!result.success) throw new Error(result.error);
+        if (!result.success) throw new PipelineReplayRefusal(result);
         return { outcome: 'started', state: result.data };
       },
       'client',
@@ -3121,7 +3173,7 @@ async function replayThroughLocalWorker(
     );
     return { success: true, data: state };
   } catch (error) {
-    return { success: false, error: formatPipelineExecutionError(error) };
+    return replayRefusal(error);
   }
 }
 
@@ -3132,7 +3184,7 @@ export async function retryPipelineExecutionFromMain(
   try {
     validateId(args.executionId, 'executionId');
   } catch (error) {
-    return { success: false, error: formatPipelineExecutionError(error) };
+    return replayRefusal(error);
   }
   return replayThroughLocalWorker(
     {
@@ -3229,7 +3281,7 @@ async function retryOnLocalWorker(
     if (ownsExecutionReservation) {
       releaseExecutionReservation(executionId);
     }
-    return { success: false, error: formatPipelineExecutionError(error) };
+    return replayRefusal(error);
   }
 }
 
@@ -3651,6 +3703,7 @@ async function startPipelineExecutionFromMainInternal(args: {
   let releaseResourceGuard: (() => void) | null = null;
   const executionId = args.options.executionId ?? createPipelineExecutionId();
   let releaseStartReservation = false;
+  let sharedPipelineSource: SharedPipelineExecutionSource | undefined;
   try {
     if (args.executionReservationClaimed) {
       if (!isExecutionReservedBy(executionId, 'pipeline-start')) {
@@ -3806,7 +3859,6 @@ async function startPipelineExecutionFromMainInternal(args: {
       fromCheckout === null ? undefined : path.resolve(fromCheckout.filePath);
     let curatedPipelineSource: ExecutionOptions['curatedPipelineSource'];
     let curatedPipelinePackage: ExecutionOptions['pipelinePackage'];
-    let sharedPipelineSource: SharedPipelineExecutionSource | undefined;
     let sharedPipelinePackage: ExecutionOptions['pipelinePackage'];
 
     const curatedId =
@@ -3897,6 +3949,7 @@ async function startPipelineExecutionFromMainInternal(args: {
           ? { executionContext: sharedExecutionContext }
           : {}),
       });
+      sharedPipelineSource = cachedSharedPipeline.sharedPipelineSource;
       pipelineContent = cachedSharedPipeline.pipeline;
       executionResource = { owner: cachedSharedPipeline.owner };
       if (
@@ -3949,7 +4002,6 @@ async function startPipelineExecutionFromMainInternal(args: {
         executionOptions.childPipelineAuthorizations = authorizations;
       }
 
-      sharedPipelineSource = cachedSharedPipeline.sharedPipelineSource;
       sharedPipelinePackage = cachedSharedPipeline.pipelinePackage;
       pipelinePreferenceLocator = buildSharedPipelinePreferenceLocator(
         sharedPipeline.serverId,
@@ -4509,17 +4561,24 @@ async function startPipelineExecutionFromMainInternal(args: {
       data: handle.getState(),
     };
   } catch (error) {
+    const sandboxErrorCode = sandboxAdmissionErrorCode(error);
+    if (sandboxErrorCode && sharedPipelineSource)
+      await discardRefusedSharedSnapshot(
+        sharedPipelineSource.cachedPipelinePath,
+      );
     return {
       success: false,
       error: formatPipelineExecutionError(error),
-      ...(error instanceof SharedPipelinePinMismatchError
-        ? { errorCode: 'shared_pipeline_changed' as const }
-        : error instanceof PipelineNowOwnedError ||
-            error instanceof PipelineDefinitionRemovedError
-          ? { errorCode: error.code }
-          : error instanceof ScheduledWorkflowRefusal
-            ? { errorCode: SCHEDULED_WORKFLOW_REFUSAL_CODE }
-            : {}),
+      ...(sandboxErrorCode
+        ? { errorCode: sandboxErrorCode }
+        : error instanceof SharedPipelinePinMismatchError
+          ? { errorCode: 'shared_pipeline_changed' as const }
+          : error instanceof PipelineNowOwnedError ||
+              error instanceof PipelineDefinitionRemovedError
+            ? { errorCode: error.code }
+            : error instanceof ScheduledWorkflowRefusal
+              ? { errorCode: SCHEDULED_WORKFLOW_REFUSAL_CODE }
+              : {}),
     };
   } finally {
     releaseResourceGuard?.();
@@ -4661,7 +4720,7 @@ async function rerunOnLocalWorker(
     if (rerunExecutionId) {
       releaseExecutionReservation(rerunExecutionId);
     }
-    return { success: false, error: formatPipelineExecutionError(error) };
+    return replayRefusal(error);
   } finally {
     releaseResourceGuard?.();
   }
@@ -4722,10 +4781,7 @@ export function registerExecutionHandlers(
       _event: unknown,
       executionId: string,
       options: ResumePipelineOptions,
-    ) => Promise<
-      | { success: true; data: ExecutionState }
-      | { success: false; error: string }
-    >) =>
+    ) => Promise<ReplayResult>) =>
     async (
       _event: unknown,
       executionId: string,
@@ -4753,7 +4809,7 @@ export function registerExecutionHandlers(
           data: result.state,
         };
       } catch (error) {
-        return { success: false, error: formatPipelineExecutionError(error) };
+        return replayRefusal(error);
       }
     };
   registerIpcHandler(PIPELINE_CHANNELS.RESUME, resumeHandler('user'));

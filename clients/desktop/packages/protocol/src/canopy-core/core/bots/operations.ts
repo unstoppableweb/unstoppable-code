@@ -22,6 +22,10 @@ import {
   BotGetParamsSchema,
   BotListParamsSchema,
   BotListResultSchema,
+  BotMonitorStopParamsSchema,
+  BotMonitorStopResultSchema,
+  BotMonitorsListParamsSchema,
+  BotMonitorsListResultSchema,
   BotPlacementPinsSetParamsSchema,
   BotPlacementUpdateParamsSchema,
   BotResultSchema,
@@ -46,6 +50,12 @@ export const BOT_GRANTS = {
    * It never reaches a Bot's identity, pins, creation or deletion.
    */
   archiveWrite: 'core.bots.archive.write',
+  /**
+   * Stopping a Bot's monitor of a task only, through
+   * `core.bots.monitors.stop` (BOTS-21): the person's own Stop monitoring on
+   * a row the Bot created. It never starts a monitor or reaches a Bot.
+   */
+  monitorsWrite: 'core.bots.monitors.write',
 } as const;
 
 export const BotOperationErrorDetailsSchema = z.strictObject({
@@ -128,6 +138,18 @@ export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     placement: 'core-only',
     params: BotArchiveProgressParamsSchema,
     result: BotArchiveProgressResultSchema,
+    error: BotQueryErrorSchema,
+    idempotency: 'inherent',
+    requiredGrants: [BOT_GRANTS.read],
+  }),
+  // BOTS-21: every live Bot's monitors, for the creator mark and listings.
+  'core.bots.monitors.list': defineCanopyQuery({
+    plane: 'core',
+    domain: 'bots',
+    version: 1,
+    placement: 'core-only',
+    params: BotMonitorsListParamsSchema,
+    result: BotMonitorsListResultSchema,
     error: BotQueryErrorSchema,
     idempotency: 'inherent',
     requiredGrants: [BOT_GRANTS.read],
@@ -225,6 +247,18 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
       error: BotInstructionErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [BOT_GRANTS.archiveWrite],
+    }),
+    // BOTS-21: stopping converges, so a retry is harmless.
+    'core.bots.monitors.stop': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'bots',
+      version: 1,
+      placement: 'core-only',
+      params: BotMonitorStopParamsSchema,
+      result: BotMonitorStopResultSchema,
+      error: BotInstructionErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [BOT_GRANTS.monitorsWrite],
     }),
   },
 );

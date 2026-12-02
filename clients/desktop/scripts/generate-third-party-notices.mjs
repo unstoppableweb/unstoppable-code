@@ -35,6 +35,23 @@ const PACKAGE_ROOTS = [
 
 const MOONSHINE_RUNTIME_VERSION = 'v0.1.6';
 
+/**
+ * The desktop speech engine on every platform (CAN-8467) is Moonshine
+ * Voice's WebAssembly build, an npm production dependency. Its package
+ * notice covers only the package; moonshine.wasm compiles in ONNX Runtime
+ * and Moonshine's other components, whose notices are the Linux runtime's.
+ * Both must stay on one Moonshine Voice version.
+ */
+function assertMoonshineWasmPin() {
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const pinned = manifest.dependencies?.['@moonshine-ai/moonshine-wasm'];
+  if (`v${pinned}` !== MOONSHINE_RUNTIME_VERSION) {
+    throw new Error(
+      `package.json must pin @moonshine-ai/moonshine-wasm to ${MOONSHINE_RUNTIME_VERSION.slice(1)}, the Moonshine Voice version declared in BUNDLED_TOOLS (found ${String(pinned)}). Bump both together and re-vendor scripts/vendor/moonshine-voice and scripts/vendor/onnxruntime.`,
+    );
+  }
+}
+
 function assertMoonshineRuntimePin() {
   const pinPath = 'apps/canopy-dictate-linux/moonshine-runtime.txt';
   const pins = readFileSync(join(root, pinPath), 'utf8')
@@ -87,14 +104,16 @@ const BUNDLED_TOOLS = [
   // in apps/canopy-dictate-linux/moonshine-runtime.txt (read by build.sh), not
   // in package.json; assertMoonshineRuntimePin() keeps the two in step.
   {
-    label: 'Moonshine Voice (libmoonshine.so, Linux dictation runtime)',
+    label:
+      'Moonshine Voice (libmoonshine.so, Linux dictation runtime; moonshine.wasm, desktop speech engine)',
     version: MOONSHINE_RUNTIME_VERSION,
     source: `https://github.com/moonshine-ai/moonshine/tree/${MOONSHINE_RUNTIME_VERSION}`,
-    license: `MIT and bundled third-party licenses. Components compiled into libmoonshine.so keep their own licenses, listed under core/third-party/ in the upstream source at ${MOONSHINE_RUNTIME_VERSION}.`,
+    license: `MIT and bundled third-party licenses. Components compiled into libmoonshine.so and moonshine.wasm keep their own licenses, listed under core/third-party/ in the upstream source at ${MOONSHINE_RUNTIME_VERSION}.`,
     licensePath: 'scripts/vendor/moonshine-voice/LICENSE',
   },
   {
-    label: 'ONNX Runtime (libonnxruntime.so.1, Linux dictation runtime)',
+    label:
+      'ONNX Runtime (libonnxruntime.so.1, Linux dictation runtime; compiled into moonshine.wasm, desktop speech engine)',
     version: '1.23.2',
     source: 'https://github.com/microsoft/onnxruntime/tree/v1.23.2',
     license:
@@ -540,6 +559,7 @@ function renderNotices(
 }
 
 assertMoonshineRuntimePin();
+assertMoonshineWasmPin();
 const rootPackage = readJson(join(root, 'package.json'));
 const lock = { packages: installedPackages() };
 const packageNotices = buildPackageNotices(lock);

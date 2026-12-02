@@ -17,6 +17,7 @@ export {
   createBotIdentityDirectory,
   useBotColors,
   useBotIdentity,
+  useBotIdentityDirectory,
   type BotIdentity,
   type BotIdentityDirectory,
   type BotIdentitySource,
@@ -31,3 +32,8 @@ export type {
   BotGlyph as BotGlyphValue,
   BotColor,
 } from '@canopy/protocol/bot-glyph';
+export {
+  BotCreatorMark,
+  type BotCreatorMarkCopy,
+  type BotCreatorMarkProps,
+} from './BotCreatorMark';

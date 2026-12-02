@@ -158,6 +158,7 @@ import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
+import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
 
 const EMPTY_LEGACY_ARCHIVED: StandaloneChatMeta[] = [];
 const NO_MUTED_ENTRIES: ReadonlySet<string> = new Set();
@@ -822,6 +823,23 @@ function SidebarWorkEntryRowContent({
     [readUnreadRows],
   );
 
+  // BOTS-21: a Bot-created entry shows its creator; other rows are unchanged.
+  const creatorBotId = entry.createdBy?.botId;
+  const creatorSlot = useMemo(
+    () =>
+      creatorBotId === undefined ? undefined : (
+        <DesktopBotCreatorMark
+          botId={creatorBotId}
+          projectId={workspaceId}
+          taskId={entry.id}
+          {...(pinnedSurface === undefined
+            ? {}
+            : { testIdSuffix: pinnedSurface })}
+        />
+      ),
+    [creatorBotId, workspaceId, entry.id, pinnedSurface],
+  );
+
   const commitRename = useCallback(
     (value: string): void => {
       const trimmed = value.trim();
@@ -871,6 +889,7 @@ function SidebarWorkEntryRowContent({
         archiveDisabledReason={removalDisabledReason}
         renderMenu={renderMenu}
         renderUnreadPreview={renderUnreadPreview}
+        creatorSlot={creatorSlot}
       />
       {invitingTeammate && (
         <InviteTeammateModal
@@ -1845,7 +1864,7 @@ function SidebarCoworkWorkspaceRowImpl({
           presentation="workspace-label-toggle"
         >
           <span
-            className={`${POSTHOG_REPLAY_MASK_CLASS} min-w-0 truncate text-s font-normal leading-snug`}
+            className={`${POSTHOG_REPLAY_MASK_CLASS} min-w-0 truncate-fade text-s font-normal leading-snug`}
             title={item.name}
           >
             {item.name}

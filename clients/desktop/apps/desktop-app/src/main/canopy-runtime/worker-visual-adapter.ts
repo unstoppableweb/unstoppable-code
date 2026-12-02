@@ -8,7 +8,7 @@ import type { DesktopDomainAdapter } from './desktop-runtime';
 /** The render engine behind `worker.visual.render`; Electron main's offscreen service by default, tests inject one. */
 export type WorkerVisualHost = Pick<
   VisualPreviewService,
-  'measure' | 'preview' | 'firstScreen'
+  'measure' | 'preview' | 'firstScreen' | 'scaledImage'
 >;
 
 const desktopVisualHost: WorkerVisualHost = {
@@ -25,12 +25,28 @@ const desktopVisualHost: WorkerVisualHost = {
     (await import('../browser/visual-preview-service'))
       .getVisualPreviewService()
       .firstScreen(request),
+  scaledImage: async (request) =>
+    (await import('../browser/visual-preview-service'))
+      .getVisualPreviewService()
+      .scaledImage(request),
 };
+
+function encodedPng(
+  png: Uint8Array | null,
+): { base64: string; bytes: number } | null {
+  return png === null
+    ? null
+    : {
+        base64: Buffer.from(png).toString('base64'),
+        bytes: png.byteLength,
+      };
+}
 
 /**
  * `worker.visual.render` on the desktop dispatcher (CAN-6040): measures or
- * previews a prepared visual in Electron main's offscreen preview service and
- * returns its result unchanged. The dispatcher's cancellation reaches the run
+ * previews a prepared visual, captures a first screen or scales an image in
+ * Electron main's offscreen preview service and returns its result
+ * unchanged. The dispatcher's cancellation reaches the run
  * as its abort signal. The daemon has no render engine and does not serve the
  * operation (CAN-6216).
  */
@@ -43,6 +59,25 @@ export function createWorkerVisualAdapter(
         params: WorkerVisualRenderParams,
         context,
       ): Promise<WorkerVisualRenderResult> => {
+        if (params.mode === 'image') {
+          // An image artifact's poster (CAN-8322): the render decodes and
+          // scales it; this only turns its base64 back into bytes.
+          const result = await host.scaledImage({
+            image: {
+              mediaType: params.image.mediaType,
+              bytes: Buffer.from(params.image.base64, 'base64'),
+            },
+            sizes: params.sizes,
+            maxBytes: params.maxBytes,
+            deadlineMs: params.deadlineMs,
+            signal: context.signal,
+          });
+          return {
+            mode: 'image',
+            status: result.status,
+            png: encodedPng(result.png),
+          };
+        }
         const prepared = {
           html: params.prepared.html,
           // The render never reads them; host paths stay with the caller.
@@ -62,13 +97,7 @@ export function createWorkerVisualAdapter(
           return {
             mode: 'firstScreen',
             status: result.status,
-            png:
-              result.png === null
-                ? null
-                : {
-                    base64: Buffer.from(result.png).toString('base64'),
-                    bytes: result.png.byteLength,
-                  },
+            png: encodedPng(result.png),
           };
         }
         const appearance = params.appearance

@@ -210,18 +210,6 @@ export function DisplayTab(): JSX.Element {
             <AppWindowMirror refreshKey={`${uiScale}:${sidebarStyle}`} />
           ) : undefined
         }
-        // System follows the computer, so the picture shows both: light on
-        // one half, dark on the other, each in the chosen theme.
-        split={
-          colorMode === 'system'
-            ? {
-                scope: (mode) => ({
-                  'data-color-scope': mode,
-                  ...(theme === 'default' ? {} : { 'data-theme': theme }),
-                }),
-              }
-            : undefined
-        }
       />
       <SettingsGroup>
         <SettingsRow

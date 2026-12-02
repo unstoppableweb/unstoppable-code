@@ -154,6 +154,11 @@ async function intentFiles(): Promise<string[]> {
   }
 }
 
+// Node can take seconds to start on a loaded Windows runner. The test outlasts
+// the ready deadline, so a stuck holder is stopped and reported, not orphaned.
+const LOCK_HOLDER_READY_MS = 10_000;
+const LOCKED_TEST_MS = 30_000;
+
 /** Keeps `folder` from being removed until the returned release runs. */
 async function lockFolder(folder: string): Promise<() => Promise<void>> {
   if (process.platform !== 'win32') {
@@ -164,17 +169,69 @@ async function lockFolder(folder: string): Promise<() => Promise<void>> {
       });
   }
   // Windows ignores a folder's mode, but refuses to remove a process's
-  // working folder while it runs.
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], {
-    cwd: folder,
-    stdio: 'ignore',
-  });
-  await once(holder, 'spawn');
-  return async () => {
-    if (holder.exitCode !== null || holder.signalCode !== null) return;
+  // working folder while it runs. The child opens that folder during its own
+  // start, after `spawn` fires, so wait for it to report in from inside.
+  const holder = spawn(
+    process.execPath,
+    ['-e', "process.stdout.write('ready\\n'); setInterval(() => {}, 1e9);"],
+    { cwd: folder, stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  const stop = async (): Promise<void> => {
+    // A holder that never started, or already exited, has no exit to wait for.
+    if (
+      holder.pid === undefined ||
+      holder.exitCode !== null ||
+      holder.signalCode !== null
+    )
+      return;
+    // Listen first: a failed kill emits 'error', which rejects this wait
+    // instead of leaving a live holder behind.
     const exited = once(holder, 'exit');
     holder.kill();
     await exited;
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const settle = (error?: Error): void => {
+        clearTimeout(deadline);
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const deadline = setTimeout(
+        () =>
+          settle(
+            new Error(
+              `The folder lock holder was not ready within ${LOCK_HOLDER_READY_MS} ms`,
+            ),
+          ),
+        LOCK_HOLDER_READY_MS,
+      );
+      let output = '';
+      holder.stdout.setEncoding('utf8');
+      holder.stdout.on('data', (chunk: string) => {
+        output += chunk;
+        if (output.includes('ready\n')) settle();
+      });
+      holder.once('error', settle);
+      holder.once('exit', (code, signal) =>
+        settle(
+          new Error(
+            `The folder lock holder exited before it was ready (code ${code}, signal ${signal})`,
+          ),
+        ),
+      );
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return async () => {
+    if (holder.exitCode !== null || holder.signalCode !== null) {
+      throw new Error(
+        `The folder lock holder exited before release (code ${holder.exitCode}, signal ${holder.signalCode})`,
+      );
+    }
+    await stop();
   };
 }
 
@@ -1290,34 +1347,38 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
     expect(await intentFiles()).toEqual([]);
   });
 
-  it('logs a staging folder it cannot remove and finishes the rest of the rollback (CAN-7058)', async () => {
-    const id = 'staged-stuck';
-    const { data, stage } = await noteLinkedInstall(id, [
-      { path: 'tools/run.sh', bytes: 'run\n' },
-    ]);
-    await mkdir(join(data, 'assets', 'tools'), { recursive: true });
-    await writeFile(join(data, 'assets', 'tools', 'run.sh'), 'run\n');
-    const locked = join(data, 'assets', 'tools', stage, 'locked');
-    await mkdir(locked, { recursive: true });
-    await writeFile(join(locked, 'run.sh'), 'staged\n');
-    const release = await lockFolder(locked);
-    const warn = jest.spyOn(logging, 'logMainProcessWarn');
-    try {
-      await recoverInterruptedPipelineInstalls();
-    } finally {
-      await release();
-    }
+  it(
+    'logs a staging folder it cannot remove and finishes the rest of the rollback (CAN-7058)',
+    async () => {
+      const id = 'staged-stuck';
+      const { data, stage } = await noteLinkedInstall(id, [
+        { path: 'tools/run.sh', bytes: 'run\n' },
+      ]);
+      await mkdir(join(data, 'assets', 'tools'), { recursive: true });
+      await writeFile(join(data, 'assets', 'tools', 'run.sh'), 'run\n');
+      const locked = join(data, 'assets', 'tools', stage, 'locked');
+      await mkdir(locked, { recursive: true });
+      await writeFile(join(locked, 'run.sh'), 'staged\n');
+      const release = await lockFolder(locked);
+      const warn = jest.spyOn(logging, 'logMainProcessWarn');
+      try {
+        await recoverInterruptedPipelineInstalls();
+      } finally {
+        await release();
+      }
 
-    expect(warn).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ reason: 'staging_cleanup_failed' }),
-    );
-    await expect(
-      lstat(join(data, 'assets', 'tools', 'run.sh')),
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await intentFiles()).toEqual([]);
-    expect(isPipelineDefinitionClaimed(id)).toBe(false);
-  });
+      expect(warn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ reason: 'staging_cleanup_failed' }),
+      );
+      await expect(
+        lstat(join(data, 'assets', 'tools', 'run.sh')),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await intentFiles()).toEqual([]);
+      expect(isPipelineDefinitionClaimed(id)).toBe(false);
+    },
+    LOCKED_TEST_MS,
+  );
 
   it('removes staging folders before the record, so a record an exit leaves is finished by the next start (CAN-7058)', async () => {
     const id = 'staged-then-exit';

@@ -142,19 +142,22 @@ export async function getSharedCollectionForContext(
 export async function getCollectionPackage(
   collectionId: string,
   expectedPackageDigest: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<PipelinePackageDownload> {
   const snapshot = resourceContextEnabled()
     ? await resourceContextSnapshot()
     : undefined;
   if (snapshot !== undefined) {
-    await getSharedCollection(collectionId);
+    await getSharedCollection(collectionId, signal);
     await assertResourceContextSnapshot(snapshot);
   }
+  signal?.throwIfAborted();
   const query = new URLSearchParams({ expectedPackageDigest });
   const result = await withPackageVersionNegotiation((headers) =>
     requestCanopyCloudJson<PipelinePackageDownload>(
       `${PACKAGE_API_PREFIX}/collections/${encodeURIComponent(collectionId)}/package?${query.toString()}`,
-      { headers },
+      { headers, ...(signal ? { signal } : {}) },
     ),
   );
   if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
@@ -165,20 +168,23 @@ export async function getCollectionPackageBlob(
   collectionId: string,
   expectedPackageDigest: string,
   sha256: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const snapshot = resourceContextEnabled()
     ? await resourceContextSnapshot()
     : undefined;
   if (snapshot !== undefined) {
-    await getSharedCollection(collectionId);
+    await getSharedCollection(collectionId, signal);
     await assertResourceContextSnapshot(snapshot);
   }
+  signal?.throwIfAborted();
   const query = new URLSearchParams({ expectedPackageDigest });
   const result = new Uint8Array(
     await withPackageVersionNegotiation((headers) =>
       requestCanopyCloudBinary(
         `${PACKAGE_API_PREFIX}/collections/${encodeURIComponent(collectionId)}/package/blobs/${encodeURIComponent(sha256)}?${query.toString()}`,
-        { headers },
+        { headers, ...(signal ? { signal } : {}) },
       ),
     ),
   );
@@ -189,12 +195,14 @@ export async function getCollectionPackageBlob(
 export async function getPublicCollectionPackage(
   collectionId: string,
   expectedPackageDigest: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<PipelinePackageDownload> {
   const query = new URLSearchParams({ expectedPackageDigest });
   return withPackageVersionNegotiation((headers) =>
     requestCanopyCloudPublicJson<PipelinePackageDownload>(
       `${PACKAGE_API_PREFIX}/public-shares/collections/${encodeURIComponent(collectionId)}/package?${query.toString()}`,
-      { headers },
+      { headers, ...(signal ? { signal } : {}) },
     ),
   );
 }
@@ -203,13 +211,15 @@ export async function getPublicCollectionPackageBlob(
   collectionId: string,
   expectedPackageDigest: string,
   sha256: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const query = new URLSearchParams({ expectedPackageDigest });
   return new Uint8Array(
     await withPackageVersionNegotiation((headers) =>
       requestCanopyCloudPublicBinary(
         `${PACKAGE_API_PREFIX}/public-shares/collections/${encodeURIComponent(collectionId)}/package/blobs/${encodeURIComponent(sha256)}?${query.toString()}`,
-        { headers },
+        { headers, ...(signal ? { signal } : {}) },
       ),
     ),
   );

@@ -1,5 +1,5 @@
 import { type JSX, type ReactNode, useId, useState } from 'react';
-import { Button, Notice, ToggleSwitch } from '@canopy/ui-shared';
+import { Button, FieldButton, ToggleSwitch } from '@canopy/ui-shared';
 import {
   EyeIcon,
   EyeOffIcon,
@@ -23,12 +23,11 @@ import {
 } from '@/stores/accountProxyStore';
 import {
   SettingsGroup,
-  SettingsPage,
-  SettingsLoading,
   SettingsRow,
   SettingsSection,
   SettingsTextField,
 } from '../SettingsLayout';
+import { ProviderDialog } from '../ProviderDialogRow';
 import { AccountProxyAccountList } from './AccountProxyAccountList';
 import { ClaudeConnectorRoutingSettingNote } from '../ClaudeConnectorRoutingSettingNote';
 import {
@@ -58,24 +57,53 @@ function ErrorText({
   return <StatusLabel data-testid={testId}>{children}</StatusLabel>;
 }
 
-interface ConnectFormProps {
-  readonly initialUrl: string;
-  /** Offered when the form replaces a working connection (Change key). */
-  readonly onCancel?: () => void;
+/**
+ * What the server form is shown for: setting up a server, or entering the
+ * key of the saved one (missing on this device, or Change key). What was
+ * typed starts over each time the form comes back or changes purpose.
+ */
+type ConnectFormPurpose = 'setup' | 'key';
+
+/** The server form's parts: its rows, its failure line, and its actions. */
+interface ConnectForm {
+  /** Server URL and Management key, as rows for the section's box. */
+  readonly fields: JSX.Element;
+  /** A failure that is not about one field, as a line under the box. */
+  readonly failure: JSX.Element | null;
+  /** Cancel (when it replaces a working connection) and Connect. */
+  readonly actions: JSX.Element;
+  readonly connecting: boolean;
 }
 
 /**
- * Server URL and management key. A failed attempt keeps the previous
- * connection and puts the error under the field it belongs to.
+ * Server URL and management key, with Connect in the dialog's footer. A
+ * failed attempt keeps the previous connection and puts the error under the
+ * field it belongs to. Null while `purpose` is: the form isn't shown.
  */
-function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
+function useConnectForm(
+  purpose: ConnectFormPurpose | null,
+  initialUrl: string,
+  /** Offered when the form replaces a working connection (Change key). */
+  onCancel: (() => void) | undefined,
+): ConnectForm | null {
   const urlId = useId();
   const keyId = useId();
+  const [shownFor, setShownFor] = useState(purpose);
   const [url, setUrl] = useState(initialUrl);
   const [key, setKey] = useState('');
   const [keyVisible, setKeyVisible] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<AccountProxyError | null>(null);
+  // The form starts over when it is shown again or for another purpose, as
+  // a form mounted afresh would.
+  if (shownFor !== purpose) {
+    setShownFor(purpose);
+    setUrl(initialUrl);
+    setKey('');
+    setKeyVisible(false);
+    setError(null);
+  }
+  if (purpose === null) return null;
 
   const field = error ? accountProxyErrorField(error.code) : null;
   const message = error ? (
@@ -107,8 +135,8 @@ function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
     }
   };
 
-  return (
-    <SettingsGroup dataTestId="account-proxy-connect-form">
+  const fields = (
+    <>
       <SettingsRow
         label="Server URL"
         htmlFor={urlId}
@@ -116,14 +144,13 @@ function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
           field === 'url' && message ? (
             <ErrorText testId="account-proxy-url-error">{message}</ErrorText>
           ) : (
-            'The address your CLIProxyAPI server answers on.'
+            'Your CLIProxyAPI server.'
           )
         }
         control={
           <SettingsTextField
             id={urlId}
             width="wide"
-            mono
             value={url}
             onChange={(event): void => setUrl(event.target.value)}
             placeholder="https://proxy.example.com"
@@ -141,80 +168,87 @@ function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
           field === 'key' && message ? (
             <ErrorText testId="account-proxy-key-error">{message}</ErrorText>
           ) : (
-            'Lets this app list accounts and read their limits. Kept on this device.'
+            'Stays on this device.'
           )
         }
         control={
-          <>
-            <SettingsTextField
-              id={keyId}
-              width="wide"
-              type={keyVisible ? 'text' : 'password'}
-              value={key}
-              onChange={(event): void => setKey(event.target.value)}
-              placeholder="Paste the key"
-              autoComplete="off"
-              aria-invalid={field === 'key' || undefined}
-              data-testid="account-proxy-key-input"
-            />
-            <Button
-              size="compact"
-              variant="ghost"
-              iconOnly
-              aria-label={keyVisible ? 'Hide key' : 'Show key'}
-              onClick={(): void => setKeyVisible((value) => !value)}
-            >
-              {keyVisible ? (
-                <EyeOffIcon size="sm" aria-hidden />
-              ) : (
-                <EyeIcon size="sm" aria-hidden />
-              )}
-            </Button>
-          </>
+          // Show and Hide sit inside the field, so the key field is the URL
+          // field's width and the two line up (Daniil, 2026-11-30).
+          <SettingsTextField
+            id={keyId}
+            width="wide"
+            type={keyVisible ? 'text' : 'password'}
+            value={key}
+            onChange={(event): void => setKey(event.target.value)}
+            placeholder="Paste the key"
+            autoComplete="off"
+            aria-invalid={field === 'key' || undefined}
+            data-testid="account-proxy-key-input"
+            trailing={
+              <FieldButton
+                tone="ghost"
+                data-settings-control="field"
+                onClick={(): void => setKeyVisible((value) => !value)}
+                aria-label={keyVisible ? 'Hide key' : 'Show key'}
+                icon={
+                  keyVisible ? (
+                    <EyeOffIcon size="sm" aria-hidden />
+                  ) : (
+                    <EyeIcon size="sm" aria-hidden />
+                  )
+                }
+              />
+            }
+          />
         }
       />
-      <SettingsRow
-        label="Connect"
-        description={
-          field === 'connection' && message ? (
-            <ErrorText testId="account-proxy-connect-error">
-              {message}
-            </ErrorText>
-          ) : (
-            "Checks the server's version and lists its accounts."
-          )
-        }
-        control={
-          <>
-            {onCancel ? (
-              <Button size="compact" onClick={onCancel}>
-                Cancel
-              </Button>
-            ) : null}
-            <Button
-              size="compact"
-              variant="primary"
-              disabled={connecting || !url.trim() || !key.trim()}
-              onClick={(): void => {
-                void connect();
-              }}
-              data-testid="account-proxy-connect"
-            >
-              {connecting ? 'Connecting…' : 'Connect'}
-            </Button>
-          </>
-        }
-      />
-    </SettingsGroup>
+    </>
   );
+
+  const failure =
+    field === 'connection' && message ? (
+      <ErrorText testId="account-proxy-connect-error">{message}</ErrorText>
+    ) : null;
+
+  const actions = (
+    <>
+      {onCancel ? (
+        <Button
+          size="compact"
+          variant="secondary"
+          disabled={connecting}
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
+      ) : null}
+      <Button
+        size="compact"
+        variant="primary"
+        disabled={connecting || !url.trim() || !key.trim()}
+        onClick={(): void => {
+          void connect();
+        }}
+        data-testid="account-proxy-connect"
+      >
+        {connecting ? 'Connecting…' : 'Connect'}
+      </Button>
+    </>
+  );
+
+  return { fields, failure, actions, connecting };
 }
 
 function ConnectionSection({
   status,
+  form,
+  onChangeKey,
 }: {
   readonly status: AccountProxyStatus;
+  /** The key form, while the saved server's key is being entered. */
+  readonly form: ConnectForm | null;
+  readonly onChangeKey: () => void;
 }): JSX.Element | null {
-  const [changingKey, setChangingKey] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const connection = status.connection;
   if (!connection) return null;
@@ -224,25 +258,20 @@ function ConnectionSection({
   const host = accountProxyHost(connection.url);
   const keyRejected =
     status.error?.code === 'unauthorized' || status.error?.code === 'blocked';
-  if (changingKey || status.state === 'needs-key') {
+  if (form) {
     return (
       <SettingsSection
-        title={ACCOUNT_PROXY_SETTINGS_TITLE}
         description={
           status.state === 'needs-key'
             ? 'Add the management key to use this server on this device.'
-            : ACCOUNT_PROXY_PAGE_DESCRIPTION
+            : undefined
         }
         dataTestId="settings-account-proxy-section"
+        footer={form.failure}
       >
-        <ConnectForm
-          initialUrl={connection.url}
-          onCancel={
-            status.state === 'needs-key'
-              ? undefined
-              : (): void => setChangingKey(false)
-          }
-        />
+        <SettingsGroup dataTestId="account-proxy-connect-form">
+          {form.fields}
+        </SettingsGroup>
       </SettingsSection>
     );
   }
@@ -265,11 +294,7 @@ function ConnectionSection({
     </>
   );
   return (
-    <SettingsSection
-      title={ACCOUNT_PROXY_SETTINGS_TITLE}
-      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-      dataTestId="settings-account-proxy-section"
-    >
+    <SettingsSection dataTestId="settings-account-proxy-section">
       <SettingsGroup>
         <SettingsRow
           dataTestId="account-proxy-connection"
@@ -304,14 +329,14 @@ function ConnectionSection({
           description={
             keyRejected
               ? 'The server rejected the saved key. Enter the current key to reconnect.'
-              : 'Saved on this device only.'
+              : 'Stays on this device.'
           }
           control={
             <Button
               size="compact"
               variant={keyRejected ? 'primary' : undefined}
               data-testid="account-proxy-change-key"
-              onClick={(): void => setChangingKey(true)}
+              onClick={onChangeKey}
             >
               Change key
             </Button>
@@ -346,8 +371,8 @@ function RoutingSection({
   // nothing to keep, so the switch is off and explains where to change it.
   const serverKeepsSessions = serverAffinity !== false;
   const keepDescription = serverKeepsSessions
-    ? "Sends each chat's id so the server keeps the chat on one account until that account reaches a limit."
-    : 'This server sends each request to the next account. Turn on session affinity in its config to keep a chat on one account.';
+    ? 'Switches accounts only when one reaches a limit.'
+    : 'Session affinity is off in the proxy. Turn it on in its config to use this.';
   return (
     <SettingsSection
       title="Proxy routing"
@@ -415,33 +440,29 @@ const SWITCH_FAILED = "Couldn't change the account proxy setting. Try again.";
 const DISCONNECT_FAILED = "Couldn't disconnect the account proxy. Try again.";
 
 /**
- * The provider-terms warning. While the proxy is off it heads the proxy's
- * sections on Providers, so it carries their title.
+ * The provider-terms warning. While the proxy is off it heads the dialog,
+ * so Settings search for the proxy lands on it.
  */
 function TermsNotice({
-  titled = false,
+  searchTarget = false,
 }: {
-  readonly titled?: boolean;
+  readonly searchTarget?: boolean;
 }): JSX.Element {
-  const notice = (
-    <>
-      <Notice intent="attention" title="Check each provider's terms.">
-        Using a subscription outside the provider's own apps can break its
-        terms, and the provider can suspend the account.
-      </Notice>
-      <ClaudeConnectorRoutingSettingNote route="account-proxy" />
-    </>
-  );
-  return titled ? (
+  return (
     <SettingsSection
-      title={ACCOUNT_PROXY_SETTINGS_TITLE}
-      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-      dataTestId="settings-account-proxy-section"
+      dataTestId={searchTarget ? 'settings-account-proxy-section' : undefined}
     >
-      {notice}
+      {/* Quiet lines, not boxed notices (Daniil, 2026-11-30): the terms
+          caution in the warning ink, the connectors note under it. */}
+      <p className="text-caption text-pretty fg-warning">
+        Using a subscription outside its provider's apps can break their terms
+        and get it suspended.
+      </p>
+      <ClaudeConnectorRoutingSettingNote
+        route="account-proxy"
+        appearance="inline"
+      />
     </SettingsSection>
-  ) : (
-    <SettingsSection>{notice}</SettingsSection>
   );
 }
 
@@ -637,28 +658,107 @@ function TurnOnSection(): JSX.Element {
 }
 
 /**
- * Settings, Providers: the account proxy (CAN-4019), as sections at the end
- * of Providers while its flag is on. It is on unless the user turned it off:
- * its connection, the accounts it shares and how it routes, or the switch
- * that turns it back on.
+ * Settings, Providers: the account proxy (CAN-4019), in the dialog its
+ * Providers row opens while its flag is on. It is on unless the user turned
+ * it off: its connection, the accounts it shares and how it routes, or the
+ * switch that turns it back on. The server form's Connect is the dialog's
+ * footer action.
  */
-export function AccountProxyProviderSections(): JSX.Element | null {
+export function AccountProxyProviderDialog({
+  dataTestId,
+  onClose,
+}: {
+  /** The opening row's test id; the dialog's is `<dataTestId>-dialog`. */
+  readonly dataTestId: string;
+  readonly onClose: () => void;
+}): JSX.Element {
   const status = useAccountProxyStatus();
   const pageAvailable = useAccountProxyPageAvailable();
   const [mode, setMode] = useState<AccountProxyMode>('server');
+  const [changingKey, setChangingKey] = useState(false);
   const local = status?.connection?.kind === 'local';
   const connected =
     status?.available === true &&
     (local || status.state === 'connected' || status.state === 'error');
   useAccountProxyLiveRefresh(connected);
-  // The flag served off hides the sections at once, before main has
-  // reconciled the proxy's status.
-  if (!pageAvailable || !status) return null;
+  // Change key belongs to a saved server's connection: it ends with it, as
+  // it did when it lived in that section.
+  const serverConnection =
+    status?.available === true &&
+    status.state !== 'not-configured' &&
+    status.connection !== null &&
+    !local;
+  if (changingKey && !serverConnection) setChangingKey(false);
+  const shown = pageAvailable && status !== null;
+  const purpose: ConnectFormPurpose | null = !shown
+    ? null
+    : !status.available
+      ? null
+      : status.state === 'not-configured'
+        ? status.local.phase === 'unsupported' || mode === 'server'
+          ? 'setup'
+          : null
+        : serverConnection && (changingKey || status.state === 'needs-key')
+          ? 'key'
+          : null;
+  const keyNeeded = status?.state === 'needs-key';
+  const savedUrl =
+    status?.connection && status.connection.kind !== 'local'
+      ? status.connection.url
+      : '';
+  const form = useConnectForm(
+    purpose,
+    purpose === 'key' ? savedUrl : '',
+    purpose === 'key' && !keyNeeded
+      ? (): void => setChangingKey(false)
+      : undefined,
+  );
 
+  return (
+    <ProviderDialog
+      title={ACCOUNT_PROXY_SETTINGS_TITLE}
+      subtitle={ACCOUNT_PROXY_PAGE_DESCRIPTION}
+      dataTestId={dataTestId}
+      onClose={onClose}
+      footer={form?.actions}
+      busy={form?.connecting ?? false}
+    >
+      {/* The flag served off hides the sections at once, before main has
+          reconciled the proxy's status. */}
+      {shown ? (
+        <AccountProxySections
+          status={status}
+          mode={mode}
+          onModeChange={setMode}
+          form={form}
+          connected={connected}
+          onChangeKey={(): void => setChangingKey(true)}
+        />
+      ) : null}
+    </ProviderDialog>
+  );
+}
+
+function AccountProxySections({
+  status,
+  mode,
+  onModeChange,
+  form,
+  connected,
+  onChangeKey,
+}: {
+  readonly status: AccountProxyStatus;
+  readonly mode: AccountProxyMode;
+  readonly onModeChange: (next: AccountProxyMode) => void;
+  readonly form: ConnectForm | null;
+  readonly connected: boolean;
+  readonly onChangeKey: () => void;
+}): JSX.Element {
+  const local = status.connection?.kind === 'local';
   if (!status.available) {
     return (
       <>
-        <TermsNotice titled />
+        <TermsNotice searchTarget />
         {status.connection ? (
           <TurnedOnSection status={status} />
         ) : (
@@ -672,26 +772,28 @@ export function AccountProxyProviderSections(): JSX.Element | null {
     <>
       {status.state === 'not-configured' ? (
         <SettingsSection
-          title={ACCOUNT_PROXY_SETTINGS_TITLE}
-          description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
           dataTestId="settings-account-proxy-section"
+          footer={form?.failure}
         >
-          {status.local.phase === 'unsupported' ? (
-            <ConnectForm initialUrl="" />
-          ) : (
-            <>
-              <SettingsGroup>
-                <AccountProxyModeRow mode={mode} onChange={setMode} />
-                {mode === 'local' ? (
-                  <AccountProxyLocalSetup local={status.local} />
-                ) : null}
-              </SettingsGroup>
-              {mode === 'server' ? <ConnectForm initialUrl="" /> : null}
-            </>
-          )}
+          <SettingsGroup
+            dataTestId={form ? 'account-proxy-connect-form' : undefined}
+          >
+            {status.local.phase === 'unsupported' ? null : (
+              <AccountProxyModeRow mode={mode} onChange={onModeChange} />
+            )}
+            {form ? (
+              form.fields
+            ) : (
+              <AccountProxyLocalSetup local={status.local} />
+            )}
+          </SettingsGroup>
         </SettingsSection>
       ) : (
-        <ConnectionSection status={status} />
+        <ConnectionSection
+          status={status}
+          form={form}
+          onChangeKey={onChangeKey}
+        />
       )}
       <TermsNotice />
       <TurnedOnSection status={status} />
@@ -723,26 +825,5 @@ export function AccountProxyProviderSections(): JSX.Element | null {
       ) : null}
       {connected ? <RoutingSection status={status} /> : null}
     </>
-  );
-}
-
-/**
- * The old Multi-account proxy page. Its sections are on Providers and the
- * `account-proxy` section opens Providers; this stays only while
- * SettingsOverlay still names the page.
- */
-export function AccountProxyTab(): JSX.Element {
-  const status = useAccountProxyStatus();
-  return (
-    <SettingsPage
-      title={ACCOUNT_PROXY_SETTINGS_TITLE}
-      dataTestId="settings-tab-account-proxy"
-    >
-      {!status ? (
-        <SettingsLoading variant="spinner" />
-      ) : (
-        <AccountProxyProviderSections />
-      )}
-    </SettingsPage>
   );
 }

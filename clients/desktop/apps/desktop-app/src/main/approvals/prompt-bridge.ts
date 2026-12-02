@@ -39,6 +39,7 @@ export class ApprovalRequestEndedError extends Error {
 /** The window `getWindow` returns, and Remote Control bridges mirroring it, as one request's clients. */
 export function windowApprovalPort(
   getWindow: () => SendableBrowserWindow | null,
+  localWindowOnly = false,
 ): ApprovalClientPort<ApprovalRequestEvent> {
   return {
     presence: windowClientPresence(getWindow),
@@ -65,10 +66,11 @@ export function windowApprovalPort(
       if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
         return false;
       }
-      return (
-        Array.isArray(responder) &&
-        responder.includes(rendererContentsOf(window.webContents))
-      );
+      if (!Array.isArray(responder)) return false;
+      const contents = rendererContentsOf(window.webContents);
+      return localWindowOnly
+        ? responder[0] === contents
+        : responder.includes(contents);
     },
   };
 }
@@ -82,6 +84,7 @@ export async function requestApprovalDecision(options: {
   sessionKey: string;
   event: Omit<ApprovalRequestEvent, 'requestId' | 'policyRevision'>;
   getWindow: () => SendableBrowserWindow | null;
+  localWindowOnly?: boolean;
   revalidate: () => Promise<ApprovalRevalidation>;
   onAwaitingUser?: () => void;
   /** Called synchronously once the request is open, before it is delivered. */
@@ -89,7 +92,7 @@ export async function requestApprovalDecision(options: {
   timeoutMs?: number;
 }): Promise<ApprovalBridgeResult> {
   const { projectId, worktreeId, chatId } = options.event;
-  const port = windowApprovalPort(options.getWindow);
+  const port = windowApprovalPort(options.getWindow, options.localWindowOnly);
   // A request whose own window is absent at open is denied, as before the
   // broker: pipeline and worker sessions have no window to show it in.
   if (!port.presence.attached()) {

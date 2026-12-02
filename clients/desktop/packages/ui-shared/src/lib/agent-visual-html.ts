@@ -17,22 +17,40 @@ export const AGENT_VISUAL_CDN_HOSTS = [
 ] as const;
 
 /**
- * Build the visual's content security policy. With `remoteAssets` false (a
- * host whose `agentVisualRemoteAssets` capability is off) no CDN host is
- * allowed: CDN scripts and styles are dropped, and fonts come only from the
- * faces the host posts or the bundled fallbacks.
+ * What a visual's document may load from the network.
+ *
+ * - `none`: nothing. Fonts come only from the faces the host posts or the
+ *   bundled fallbacks.
+ * - `cdn`: scripts, styles and fonts from `AGENT_VISUAL_CDN_HOSTS` only, the
+ *   default for chat visuals on a host whose `agentVisualRemoteAssets`
+ *   capability is on. No images and no `fetch`: an agent's visual must not be
+ *   a way for a prompt-injected agent to send data out.
+ * - `web`: any `https:` script, style, font, image, media or `fetch`, for a
+ *   shared artifact the viewer opened on purpose. The artifact's own content
+ *   was already published, but a request can also carry what the viewer
+ *   types into the page, and a remote script stays live and its host can
+ *   change it later. The author's hosts
+ *   see each viewer's address. Frames, plugins, forms and `<base>` stay
+ *   blocked, and the opaque origin can't read Canopy's responses, though in
+ *   WebKit its requests still carry Canopy's cookies (docs/shared-artifacts.md,
+ *   Accepted trade-offs).
  */
-export function buildAgentVisualCsp(remoteAssets: boolean): string {
-  const cdnHosts = remoteAssets ? ` ${AGENT_VISUAL_CDN_HOSTS.join(' ')}` : '';
+export type AgentVisualNetworkAccess = 'none' | 'cdn' | 'web';
+
+/** Build the visual's content security policy for its network access. */
+export function buildAgentVisualCsp(network: AgentVisualNetworkAccess): string {
+  const web = network === 'web' ? ' https:' : '';
+  const cdn = network === 'cdn' ? ` ${AGENT_VISUAL_CDN_HOSTS.join(' ')}` : '';
+  const remote = `${web}${cdn}`;
   return [
     "default-src 'none'",
-    `script-src 'unsafe-inline' 'unsafe-eval'${cdnHosts}`,
-    `style-src 'unsafe-inline'${cdnHosts}`,
-    `font-src data:${cdnHosts}`,
-    'img-src data: blob:',
-    'media-src data: blob:',
+    `script-src 'unsafe-inline' 'unsafe-eval'${remote}`,
+    `style-src 'unsafe-inline'${remote}`,
+    `font-src data:${remote}`,
+    `img-src data: blob:${web}`,
+    `media-src data: blob:${web}`,
     'worker-src blob:',
-    "connect-src 'none'",
+    network === 'web' ? 'connect-src https:' : "connect-src 'none'",
     "frame-src 'none'",
     "object-src 'none'",
     "manifest-src 'none'",
@@ -41,15 +59,14 @@ export function buildAgentVisualCsp(remoteAssets: boolean): string {
   ].join('; ');
 }
 
-export const AGENT_VISUAL_CSP = buildAgentVisualCsp(true);
-
 /** Options shared by the documents that carry the visual's policy. */
 export interface AgentVisualDocumentOptions {
   /**
-   * Whether the visual may load CDN scripts, styles and fonts. Defaults to
-   * true; hosts pass `allowsAgentVisualRemoteAssets(capabilities)`.
+   * What the visual may load. Defaults to `cdn`; chat hosts pass
+   * `allowsAgentVisualRemoteAssets(capabilities) ? 'cdn' : 'none'`, and
+   * shared artifact viewers pass `web`.
    */
-  remoteAssets?: boolean;
+  network?: AgentVisualNetworkAccess;
 }
 
 export const AGENT_VISUAL_STRIPPED_HTTP_EQUIV: ReadonlySet<string> = new Set([
@@ -256,7 +273,7 @@ function stripLeadingDoctype(content: string): string {
 }
 
 function cspMeta(options: AgentVisualDocumentOptions | undefined): string {
-  const csp = buildAgentVisualCsp(options?.remoteAssets !== false);
+  const csp = buildAgentVisualCsp(options?.network ?? 'cdn');
   return `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
 }
 const DNS_PREFETCH_META =
@@ -858,10 +875,14 @@ const WRAPPER_FRAME_STYLE =
  * the page that holds it; a document the host serves does not. The host
  * serves this one with `buildAgentVisualShellHeaders`, frames it by URL, and
  * hands it the agent document when it asks (`AGENT_VISUAL_LOAD_METHOD`). It is
- * the same for every visual and holds nothing about any of them.
+ * the same for every visual and holds nothing about any of them. The shell's
+ * network access must match the document's: the agent frame inherits the
+ * shell's policy, and the stricter of the two wins.
  */
-export function buildAgentVisualShellDocument(): string {
-  return `<!doctype html>\n${cspMeta(undefined)}\n<meta charset="utf-8">\n<style>${WRAPPER_FRAME_STYLE}</style>\n<body><script>${AGENT_VISUAL_RELAY_SCRIPT}</script>`;
+export function buildAgentVisualShellDocument(
+  options?: AgentVisualDocumentOptions,
+): string {
+  return `<!doctype html>\n${cspMeta(options)}\n<meta charset="utf-8">\n<style>${WRAPPER_FRAME_STYLE}</style>\n<body><script>${AGENT_VISUAL_RELAY_SCRIPT}</script>`;
 }
 
 /**
@@ -871,10 +892,13 @@ export function buildAgentVisualShellDocument(): string {
  * opened outside the sandboxed frame, and `frame-ancestors`, so only its own
  * origin can frame it.
  */
-export function buildAgentVisualShellHeaders(): Record<string, string> {
+export function buildAgentVisualShellHeaders(
+  options?: AgentVisualDocumentOptions,
+): Record<string, string> {
+  const csp = buildAgentVisualCsp(options?.network ?? 'cdn');
   return {
     'Content-Type': 'text/html; charset=utf-8',
-    'Content-Security-Policy': `${AGENT_VISUAL_CSP}; sandbox ${AGENT_VISUAL_FRAME_SANDBOX}; frame-ancestors 'self'`,
+    'Content-Security-Policy': `${csp}; sandbox ${AGENT_VISUAL_FRAME_SANDBOX}; frame-ancestors 'self'`,
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Cross-Origin-Resource-Policy': 'same-origin',

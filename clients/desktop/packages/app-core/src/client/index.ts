@@ -7,6 +7,7 @@ export * from './billing-client';
 export * from './provider-keys-client';
 export * from './shared-artifacts-client';
 export * from './harness-setup-client';
+export * from './voice-features-client';
 export * from './review-approvals-client';
 export * from './external-agents-client';
 export * from './chat-workflow-capabilities';

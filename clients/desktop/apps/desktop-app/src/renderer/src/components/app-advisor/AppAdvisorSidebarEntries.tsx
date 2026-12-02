@@ -12,12 +12,17 @@
  * is not a chat yet. Pin, rename, archive and delete stay in the
  * Orchestrator's separate window for now (see
  * docs/planning/2026-11-09-orchestrator-normal-chat-layout).
+ *
+ * A custom Bot's row lists its Tasks the same way, from its own workspace,
+ * and choosing one opens that Bot on it (CAN-8614).
  */
 import { useEffect, useMemo, useState, type JSX } from 'react';
+import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
 import {
-  APP_ADVISOR_PROJECT_ID,
-  type CoworkWorkEntryMeta,
-} from '@canopy/desktop-shared/types';
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { WorkEntryRow } from '@canopy/ui-shared/components';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
@@ -29,8 +34,10 @@ import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 
 const ENTRY_REFRESH_MS = 1500;
 
-// Default Bot only: the docked Orchestrator nav lists its own entries.
-const ENTRY_KEY_PREFIX = `${APP_ADVISOR_PROJECT_ID}/`;
+/** The chat mirror key prefix of a Bot's entries. */
+function entryKeyPrefix(botId: BotId): string {
+  return `${projectIdForBotId(botId)}/`;
+}
 
 /** A chat: it has a message, or the person changed it (renamed, pinned). */
 function isListedEntry(entry: CoworkWorkEntryMeta): boolean {
@@ -71,10 +78,16 @@ function hasUnmirroredUnread(
   );
 }
 
+/**
+ * A Bot's listed chats: the Orchestrator's by default, or a custom Bot's
+ * Tasks from its own workspace (CAN-8614).
+ */
 export function useAppAdvisorSidebarEntries(
   enabled: boolean,
   docked: boolean,
+  botId: BotId = APP_ADVISOR_BOT_ID,
 ): readonly CoworkWorkEntryMeta[] {
+  const prefix = entryKeyPrefix(botId);
   const [entries, setEntries] = useState<CoworkWorkEntryMeta[]>([]);
   // A read in the separate Orchestrator window can change the list summary
   // without changing any of this window's mirror tabs.
@@ -82,17 +95,14 @@ export function useAppAdvisorSidebarEntries(
     (s) =>
       docked ||
       entries.some((entry) =>
-        hasUnmirroredUnread(
-          entry,
-          s.worktrees[`${ENTRY_KEY_PREFIX}${entry.id}`],
-        ),
+        hasUnmirroredUnread(entry, s.worktrees[`${prefix}${entry.id}`]),
       ),
   );
   // Changes when an Orchestrator chat is added, starts or stops, or turns
   // unread: the moments its list can change while its page is elsewhere.
   const chatsSignature = useChatSidebarStore((s) =>
     Object.keys(s.worktrees)
-      .filter((key) => key.startsWith(ENTRY_KEY_PREFIX))
+      .filter((key) => key.startsWith(prefix))
       .sort()
       .map(
         (key) =>
@@ -115,7 +125,7 @@ export function useAppAdvisorSidebarEntries(
       if (loading) return;
       loading = true;
       void window.api.workEntries
-        .list({ projectId: APP_ADVISOR_PROJECT_ID })
+        .list({ projectId: projectIdForBotId(botId) })
         .then((response): void => {
           if (!cancelled) {
             setEntries(orderEntries(response.entries.filter(isListedEntry)));
@@ -136,16 +146,19 @@ export function useAppAdvisorSidebarEntries(
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [enabled, docked, chatsSignature, pollEntries]);
+  }, [enabled, docked, chatsSignature, pollEntries, botId]);
 
   return entries;
 }
 
-function useEntryStatus(entry: CoworkWorkEntryMeta): {
+function useEntryStatus(
+  botId: BotId,
+  entry: CoworkWorkEntryMeta,
+): {
   working: boolean;
   unread: boolean;
 } {
-  const key = `${ENTRY_KEY_PREFIX}${entry.id}`;
+  const key = `${entryKeyPrefix(botId)}${entry.id}`;
   const working = useChatSidebarStore(
     (s) =>
       s.worktrees[key]?.tabs.some((tab) => tab.status === 'streaming') === true,
@@ -161,13 +174,15 @@ function useEntryStatus(entry: CoworkWorkEntryMeta): {
 }
 
 function AppAdvisorSidebarEntryRow({
+  botId,
   entry,
   selected,
 }: {
+  botId: BotId;
   entry: CoworkWorkEntryMeta;
   selected: boolean;
 }): JSX.Element {
-  const { working, unread } = useEntryStatus(entry);
+  const { working, unread } = useEntryStatus(botId, entry);
   return (
     <WorkEntryRow
       title={entry.title}
@@ -179,7 +194,13 @@ function AppAdvisorSidebarEntryRow({
       hasUnread={!selected && unread}
       pinnedToTop={entry.pinned === true}
       onOpen={(): void =>
-        useAppAdvisorStore.getState().openDocked({ workEntryId: entry.id })
+        useAppAdvisorStore
+          .getState()
+          .openDocked(
+            botId === APP_ADVISOR_BOT_ID
+              ? { workEntryId: entry.id }
+              : { botId, workEntryId: entry.id },
+          )
       }
     />
   );
@@ -188,10 +209,13 @@ function AppAdvisorSidebarEntryRow({
 export function AppAdvisorSidebarEntries({
   entries,
   docked,
+  botId = APP_ADVISOR_BOT_ID,
 }: {
   entries: readonly CoworkWorkEntryMeta[];
-  /** The Orchestrator page shows in this window: its chat is selected. */
+  /** This Bot's page shows in this window: its chat is selected. */
   docked: boolean;
+  /** The Bot whose chats these are; the Orchestrator by default. */
+  botId?: BotId;
 }): JSX.Element | null {
   const activeWorkEntryId = useAppAdvisorActiveEntryId();
   const selectedId = useMemo(
@@ -207,10 +231,29 @@ export function AppAdvisorSidebarEntries({
       {entries.map((entry) => (
         <AppAdvisorSidebarEntryRow
           key={entry.id}
+          botId={botId}
           entry={entry}
           selected={entry.id === selectedId}
         />
       ))}
     </div>
+  );
+}
+
+/**
+ * A custom Bot's Tasks under its sidebar row, listed and opened the way the
+ * Orchestrator's chats are (CAN-8614). `docked`: this Bot's page shows in
+ * this window.
+ */
+export function BotSidebarEntries({
+  botId,
+  docked,
+}: {
+  botId: BotId;
+  docked: boolean;
+}): JSX.Element | null {
+  const entries = useAppAdvisorSidebarEntries(true, docked, botId);
+  return (
+    <AppAdvisorSidebarEntries entries={entries} docked={docked} botId={botId} />
   );
 }

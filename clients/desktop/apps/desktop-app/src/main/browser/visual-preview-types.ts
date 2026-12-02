@@ -4,6 +4,8 @@
  * code; the service resolves lazily at the host boundary.
  */
 
+import type { SHARED_ARTIFACT_MEDIA_TYPES } from '@canopy/protocol/shared-artifacts';
+
 export type VisualAppearance = 'light' | 'dark';
 
 /** A document already prepared by the trusted preparer (images inlined). */
@@ -124,12 +126,39 @@ export interface VisualFirstScreenResult {
   readonly png: Uint8Array | null;
 }
 
+/** The image types a {@link VisualScaledImageRequest} carries. */
+export type VisualImageMediaType =
+  (typeof SHARED_ARTIFACT_MEDIA_TYPES.image)[number];
+
+/**
+ * An image scaled within the first of `sizes` that fits `maxBytes`, its
+ * aspect kept, as PNG (CAN-8322, an image artifact's poster). The sandboxed
+ * render decodes, scales and encodes it; main serves it the bytes as they
+ * are and only checks the PNG that comes back, so main never decodes it.
+ */
+export interface VisualScaledImageRequest {
+  readonly image: {
+    readonly mediaType: VisualImageMediaType;
+    /** Served to the render as they are, so never a shared buffer. */
+    readonly bytes: Uint8Array<ArrayBuffer>;
+  };
+  /** Encoded sizes in pixels, tried largest first. */
+  readonly sizes: VisualFirstScreenRequest['sizes'];
+  readonly maxBytes: number;
+  /** Absolute budget, including any wait for a free slot. */
+  readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
+}
+
 /** Every method settles with a status; none rejects. */
 export interface VisualPreviewService {
   preview(request: VisualPreviewRequest): Promise<VisualPreviewResult>;
   measure(request: VisualMeasureRequest): Promise<VisualMeasureResult>;
   firstScreen(
     request: VisualFirstScreenRequest,
+  ): Promise<VisualFirstScreenResult>;
+  scaledImage(
+    request: VisualScaledImageRequest,
   ): Promise<VisualFirstScreenResult>;
 }
 

@@ -21,6 +21,8 @@ import {
   type PipelineInputDef,
 } from '@canopy/execution-engine/types/pipeline';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import { scheduleBotGroupConflict } from '@canopy/desktop-shared/lib/schedule-bot-group';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 
 /** Why a save would stop or break its schedules, if it would. */
 export type ScheduleSaveRefusal =
@@ -118,6 +120,26 @@ export function scheduleSaveRefusal(
     );
   });
   if (enabled.length === 0) return null;
+  // CAN-7401: whatever else the save changes, a grouped Bot entry step never
+  // runs in a custom Bot. A Raw YAML edit that adds the group leaves the
+  // schedules alone, so each is checked here with the inputs it will run.
+  const botGrouped = enabled.filter(
+    (activity) =>
+      activity.action.type === 'worktree_pipeline' &&
+      scheduleBotGroupConflict(
+        next,
+        new Map(
+          Object.entries(
+            pendingInputs[activity.id] ?? activity.action.inputs ?? {},
+          ),
+        ),
+      ) !== undefined,
+  );
+  if (botGrouped.length > 0)
+    return {
+      kind: 'blocked',
+      message: `${listed(botGrouped)} ${botGrouped.length === 1 ? 'runs' : 'run'} in a custom Bot, but this workflow adds ${botGrouped.length === 1 ? 'its' : 'their'} tasks to a sidebar group, which only ${ORCHESTRATOR_LABEL} tasks can join. Pick ${ORCHESTRATOR_LABEL} as ${botGrouped.length === 1 ? 'its' : 'their'} Bot first.`,
+    };
   if (!saveChangesScheduleTriggers(previous, next)) return null;
   const after = getTriggerTypes(next.on);
   const event = scheduleRunEvent(after);

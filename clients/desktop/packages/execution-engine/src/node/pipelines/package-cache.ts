@@ -2,7 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { PipelinePackageManifestV1 } from '@canopy/protocol/pipelines';
-import { assertValidPipelinePackage } from './package-contract';
+import {
+  assertValidPipelinePackage,
+  PipelinePackageInvalidError,
+} from './package-contract';
 
 const SENTINEL = '.pipeline-package-digest';
 const STAGING_PREFIX = '.staging-';
@@ -198,9 +201,13 @@ async function installPackageDirectory(
     for (const [sha256, size] of Array.from(entriesByHash.entries())) {
       const bytes = await input.fetchBlob(sha256);
       if (bytes.byteLength !== size)
-        throw new Error(`Pipeline package blob ${sha256} has the wrong size`);
+        throw new PipelinePackageInvalidError(
+          `Pipeline package blob ${sha256} has the wrong size`,
+        );
       if (createHash('sha256').update(bytes).digest('hex') !== sha256)
-        throw new Error(`Pipeline package blob ${sha256} failed verification`);
+        throw new PipelinePackageInvalidError(
+          `Pipeline package blob ${sha256} failed verification`,
+        );
       const blobPath = path.join(staging, 'blobs', sha256);
       await fs.writeFile(blobPath, bytes, { flag: 'wx' });
       await fsyncFile(blobPath);

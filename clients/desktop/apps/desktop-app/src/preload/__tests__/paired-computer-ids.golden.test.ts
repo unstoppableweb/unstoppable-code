@@ -412,6 +412,10 @@ describe('paired computer ids stay off local IPC (CAN-8065)', () => {
       ['ipc-router.ts', 'the one router every preload API uses'],
       ['remote-bridge.ts', "the host's bridge window, with its own ids"],
       ['browser-view.ts', 'web pages in the in-app browser'],
+      [
+        'voice-call-media.ts',
+        'the isolated call media window, without project or chat ids',
+      ],
     ]);
     const root = path.resolve(__dirname, '..');
     const offenders: string[] = [];

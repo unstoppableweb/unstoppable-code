@@ -77,6 +77,10 @@ import {
   RpcPeer as DesktopRpcPeer,
   RpcPublicError,
 } from '../transport/rpc-peer';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
+import type * as BridgeWindowModule from '../host/bridge-window';
+import * as appErrorRecording from '@canopy/desktop-instrumentation/electron/main';
+import { AppErrorSchema, classifyError } from '@canopy/protocol/app-errors';
 import { ipcResultCorpus } from './helpers/ipc-result-corpus';
 import {
   ManualScheduler,
@@ -474,9 +478,23 @@ describe('handshake interop with the desktop', () => {
       ),
     ).toBe(true);
 
+    // Classified host failures (CAN-8365): text with its catalog code.
+    const classified = new Map<string, [string, string]>([
+      [
+        'editor-refusal',
+        ['Open it there.', 'input.remote_pipeline_editor_refused'],
+      ],
+      [
+        'restart-refusal',
+        ['Host text.', 'external.background_service_unavailable'],
+      ],
+      ['forged-refusal', ['Forged.', 'external.forged']],
+    ]);
     // Concurrent RPC in both directions over one session, including large
     // compressed multi-fragment messages and the allowlisted IPC corpus.
     const respond = (method: string, params: unknown): Promise<unknown> => {
+      const failure = classified.get(method);
+      if (failure) return Promise.reject(new RpcPublicError(...failure));
       if (method === 'typed-refusal') {
         return Promise.reject(
           Object.assign(new RpcPublicError('Safe refusal.'), {
@@ -528,9 +546,57 @@ describe('handshake interop with the desktop', () => {
       expect(JSON.stringify(refusal)).not.toContain('private-provider-detail');
       await expect(peer.request('legacy-refusal', {})).rejects.toMatchObject({
         message: 'Legacy refusal.',
+        code: undefined,
         operationFailure: undefined,
       });
+      // Browser and desktop controllers both receive the code with the text.
+      for (const [method, [message, code]] of classified)
+        await expect(peer.request(method, {})).rejects.toMatchObject({
+          message,
+          code,
+        });
     }
+    // The desktop controller shows its own copy for a code safe to show,
+    // carrying main's one record so the renderer doesn't record it again.
+    // A code that would act here (Restart app), a forged code and an older
+    // reply without one keep the host's text and carry no app error.
+    const report = jest
+      .spyOn(appErrorRecording, 'reportMainAppError')
+      .mockImplementation((value) => ({
+        error: { ...AppErrorSchema.parse(value), recordedBy: 'main' as const },
+        disposition: 'counted',
+      }));
+    const shown = async (method: string): Promise<unknown> =>
+      JSON.parse(
+        toIpcRejection(
+          'remote:call',
+          await desktopPeer
+            .request(method, {})
+            .catch((error: unknown) => error),
+        ).message,
+      );
+    expect(await shown('editor-refusal')).toMatchObject({
+      legacy: 'RpcRemoteError: Open it there.',
+      appError: {
+        code: 'input.remote_pipeline_editor_refused',
+        recordedBy: 'main',
+        copy: {
+          title: 'The Pipeline Editor takes messages only on this computer.',
+        },
+      },
+    });
+    for (const [method, legacy] of [
+      ['restart-refusal', 'Host text.'],
+      ['forged-refusal', 'Forged.'],
+      ['legacy-refusal', 'Legacy refusal.'],
+    ]) {
+      const rejection = await shown(method);
+      expect(rejection).toMatchObject({ legacy: `RpcRemoteError: ${legacy}` });
+      expect(rejection).not.toHaveProperty('appError');
+    }
+    // One main record per catalog code: the editor and restart refusals.
+    expect(report).toHaveBeenCalledTimes(2);
+    report.mockRestore();
     const corpus = ipcResultCorpus().map((entry) => entry.value);
     const big = {
       text: 'compressible line\n'.repeat(30_000),
@@ -1804,6 +1870,106 @@ describe('controller connection and pairing against a desktop host', () => {
       harness.controllerSessions.dispose();
       harness.host.dispose();
     }
+  });
+});
+
+// The host's hidden bridge, end to end over faked Electron IPC: the real
+// preload decodes a tunneled call's rejection carrier and replies on
+// remote-bridge:result; main sets a catalog code on RpcPublicError, which the
+// RPC peer sends as the failure's code. A non-catalog code never crosses.
+it("carries a bridged failure's app error code over remote-bridge:result", async () => {
+  type Listener = (event: { sender: unknown }, ...args: unknown[]) => void;
+  const mainListeners = new Map<string, Listener>();
+  const pageListeners = new Map<string, Listener>();
+  const handlers = new Map<string, () => Promise<unknown>>();
+  const webContents = {
+    id: 41,
+    on: (): void => undefined,
+    isDestroyed: (): boolean => false,
+    send: (channel: string, ...args: unknown[]): void =>
+      pageListeners.get(channel)?.({ sender: webContents }, ...args),
+  };
+  await jest.isolateModulesAsync(async () => {
+    jest.doMock('electron', () => ({
+      app: { isPackaged: false },
+      ipcMain: {
+        on: (channel: string, listener: Listener): void => {
+          mainListeners.set(channel, listener);
+        },
+      },
+      ipcRenderer: {
+        on: (channel: string, listener: Listener): void => {
+          pageListeners.set(channel, listener);
+        },
+        send: (channel: string, ...args: unknown[]): void =>
+          mainListeners.get(channel)?.({ sender: webContents }, ...args),
+        invoke: (channel: string): Promise<unknown> =>
+          (handlers.get(channel) ?? (() => Promise.resolve()))(),
+      },
+      BrowserWindow: class {
+        readonly webContents = webContents;
+        on(): void {}
+        isDestroyed(): boolean {
+          return false;
+        }
+        destroy(): void {}
+        loadURL(): Promise<void> {
+          jest.requireActual('../../../preload/remote-bridge');
+          return Promise.resolve();
+        }
+      },
+    }));
+    const { createBridgeWindow } = jest.requireActual<
+      typeof BridgeWindowModule
+    >('../host/bridge-window');
+    // Electron's renderer sees the handler's carrier behind its own prefix.
+    const rejectWith = (channel: string, carrier: string): void => {
+      handlers.set(channel, () =>
+        Promise.reject(
+          new Error(`Error invoking remote method '${channel}': ${carrier}`),
+        ),
+      );
+    };
+    rejectWith(
+      'pipelines:send',
+      String(
+        toIpcRejection(
+          'pipelines:send',
+          classifyError(
+            new Error('refused'),
+            'input.remote_pipeline_editor_refused',
+          ),
+        ),
+      ),
+    );
+    rejectWith(
+      'forged:call',
+      `CanopyIpcAppError: ${JSON.stringify({
+        v: 1,
+        legacy: 'Forged.',
+        appError: { code: 'external.forged' },
+      })}`,
+    );
+    const bridge = await createBridgeWindow({
+      controllerDeviceId: 'controller',
+      exactWorktreeBaseBranch: true,
+      preloadPath: 'remote-bridge.js',
+      isAuthorized: () => true,
+      oneWindow: false,
+      readsSendRefusal: true,
+    });
+    await expect(bridge.invoke('pipelines:send', [])).rejects.toMatchObject({
+      name: 'RpcPublicError',
+      code: 'input.remote_pipeline_editor_refused',
+    });
+    const forged: unknown = await bridge
+      .invoke('forged:call', [])
+      .catch((error: unknown) => error);
+    expect(forged).toMatchObject({
+      name: 'RpcPublicError',
+      message: 'Forged.',
+    });
+    expect(forged).toHaveProperty('code', undefined);
   });
 });
 

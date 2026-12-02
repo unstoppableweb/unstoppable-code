@@ -22,11 +22,12 @@ import type {
   Pipeline,
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
+import { getTriggerInputDefs } from '@canopy/execution-engine/types/pipeline';
 import {
-  getTriggerInputDefs,
-  getTriggerTypes,
-} from '@canopy/execution-engine/types/pipeline';
-import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
+  SCHEDULE_BOT_GROUP_MESSAGE,
+  scheduleBotGroupConflict,
+} from '@canopy/desktop-shared/lib/schedule-bot-group';
+import { workflowBotInputs } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
 import {
   WORKFLOW_SCHEDULE_STOP_TEXT,
   workflowScheduleAgentNotice,
@@ -50,19 +51,22 @@ import {
   type PipelineTriggerSchedules,
   type UnsavedChangesSaveResult,
 } from '@canopy/ui-app/workflows';
-import {
-  Button,
-  FormField,
-  Notice,
-  NoticeButton,
-  TextInput,
-} from '@canopy/ui-shared/components';
+import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { automationTrigger } from '@/lib/workflows/library-projection';
 import { storedAutomationActivity } from '@/lib/workflows/stored-automation-activity';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { ActivityFormBody } from '../../automations/form/ActivityFormBody';
 import { ScheduleDestinationFields } from './ScheduleDestinationFields';
+import {
+  ScheduleInputFields,
+  type ScheduleBotInput,
+} from './ScheduleInputFields';
+import {
+  inputDefaultText,
+  scheduleInputTrigger,
+  scheduleRequiredInputs,
+} from './scheduleInputs';
 import { usePipelineCloudRuns } from '../../activity/pipelineRunOn';
 import {
   activityToFormState,
@@ -84,22 +88,6 @@ import { scheduleRunsIn, type ScheduleRunsIn } from '@/lib/scheduleRunsIn';
 // A schedule's model alias that can't run (CAN-5782 follow-up). The row has
 // no model picker, so the fix is the workflow's default, or setting one in
 // its settings when it has none.
-
-/**
- * The trigger whose inputs a schedule's runs resolve (CAN-5782): `workflow`
- * for a definition that declares `workflow` without `dispatch`, else
- * `dispatch`, as the scheduler chooses the run's event.
- */
-function scheduleInputTrigger(
-  pipeline:
-    | { readonly on?: Parameters<typeof getTriggerTypes>[0] }
-    | null
-    | undefined,
-): 'dispatch' | 'workflow' {
-  return scheduleRunEvent(getTriggerTypes(pipeline?.on)) === 'workflow'
-    ? 'workflow'
-    : 'dispatch';
-}
 
 const USE_WORKFLOW_DEFAULT = "Use the workflow's default";
 
@@ -203,26 +191,6 @@ const SAVING_SCHEDULE = 'Saving this schedule…';
 /** Weekdays at 9:00 AM, the schedule a new one starts with. */
 const NEW_SCHEDULE_CRON = '0 9 * * 1-5';
 
-/** A declared input default as the text a schedule stores. */
-function inputDefaultText(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean')
-    return String(value);
-  return JSON.stringify(value);
-}
-
-/** The inputs a step reads (`inputs.project_id` and the like). */
-function inputsTheStepsRead(pipeline: Pipeline | null): ReadonlySet<string> {
-  if (!pipeline) return new Set();
-  const read = new Set<string>();
-  for (const match of JSON.stringify(pipeline.jobs).matchAll(
-    /inputs\.([A-Za-z0-9_-]+)/g,
-  ))
-    if (match[1]) read.add(match[1]);
-  return read;
-}
-
 /** The form a new schedule starts with, from another one's values. */
 function newScheduleState(
   info: PipelineInfo,
@@ -306,6 +274,18 @@ export interface WorkflowSchedulesSaveOptions {
   readonly check?: () => UnsavedChangesSaveResult | null;
 }
 
+/**
+ * What a schedules Save came to. `onSchedule` marks a failure whose message
+ * the refused schedule shows itself (CAN-8559), so the page doesn't repeat it.
+ */
+export type WorkflowSchedulesSaveResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly message?: string;
+      readonly onSchedule?: true;
+    };
+
 export interface WorkflowSchedulesApi {
   /**
    * The pipeline is a user workflow, so it takes schedules: they replace the
@@ -319,11 +299,11 @@ export interface WorkflowSchedulesApi {
   readonly agentGranted: boolean;
   /**
    * Saves each changed schedule; one that fails doesn't stop the others,
-   * and the first failure says why.
+   * and the first failure says why, on that schedule.
    */
   readonly saveAll: (
     options?: WorkflowSchedulesSaveOptions,
-  ) => Promise<UnsavedChangesSaveResult>;
+  ) => Promise<WorkflowSchedulesSaveResult>;
   /**
    * CAN-5782: the inputs, by schedule ID, of each saved schedule Save would
    * write right after the pipeline, which the pipeline save's schedule check
@@ -333,6 +313,14 @@ export interface WorkflowSchedulesApi {
     /** The definition the save sends, such as a Raw YAML candidate. */
     candidate?: Pipeline | null,
   ) => Promise<Record<string, Record<string, string>>>;
+  /**
+   * CAN-7401: why Save refuses `candidate` with this workflow's schedules,
+   * edited or not: one would run a grouped Bot entry step in a custom Bot.
+   * It shows the error on that schedule.
+   */
+  readonly botGroupRefusal: (
+    candidate: Pipeline | null | undefined,
+  ) => string | undefined;
   readonly discard: () => void;
   readonly triggers: PipelineTriggerSchedules | undefined;
   /**
@@ -522,7 +510,19 @@ export function useWorkflowSchedules({
     resetAliasId?: string;
   } | null>(null);
 
-  const required = useMemo(() => inputsTheStepsRead(pipeline), [pipeline]);
+  const required = useMemo(() => scheduleRequiredInputs(pipeline), [pipeline]);
+  // CAN-7401: a saved Bot schedule's owned workflow takes its Bot as an
+  // input; its Trigger tab shows the Bot picker for it, never the raw id.
+  const ownedChatWorkflow = records.some(
+    (record) => record.ownedPipeline !== undefined,
+  );
+  const botInputs = useMemo(
+    () =>
+      ownedChatWorkflow
+        ? workflowBotInputs(pipeline)
+        : new Map<string, ScheduleBotInput>(),
+    [ownedChatWorkflow, pipeline],
+  );
   const definitions = useMemo(
     () =>
       getTriggerInputDefs(pipeline?.on, scheduleInputTrigger(pipeline)) ?? {},
@@ -546,14 +546,9 @@ export function useWorkflowSchedules({
       const values = new Map(
         state.pipelineInputs.map((entry) => [entry.key, entry.value]),
       );
-      return declared.find(
-        (key) =>
-          required.has(key) &&
-          defaults[key] === undefined &&
-          !values.get(key)?.trim(),
-      );
+      return [...required].find((key) => !values.get(key)?.trim());
     },
-    [declared, defaults, required],
+    [required],
   );
 
   // Bumped by Discard, so a save waiting on preferences writes nothing the
@@ -565,19 +560,12 @@ export function useWorkflowSchedules({
     (state: FormState, candidate: Pipeline | null | undefined) => {
       if (candidate === undefined || candidate === null)
         return missingInput(state);
-      const reads = inputsTheStepsRead(candidate);
-      const defs =
-        getTriggerInputDefs(candidate.on, scheduleInputTrigger(candidate)) ??
-        {};
       const values = new Map(
         state.pipelineInputs.map((entry) => [entry.key, entry.value]),
       );
-      return Object.entries(defs).find(
-        ([key, definition]) =>
-          reads.has(key) &&
-          inputDefaultText(definition.default) === undefined &&
-          !values.get(key)?.trim(),
-      )?.[0];
+      return [...scheduleRequiredInputs(candidate)].find(
+        (key) => !values.get(key)?.trim(),
+      );
     },
     [missingInput],
   );
@@ -628,6 +616,30 @@ export function useWorkflowSchedules({
     },
     [missingInputUnder],
   );
+  // CAN-7401: Save's one check that no schedule of this workflow would run
+  // a grouped Bot entry step in a custom Bot, against the definition it
+  // saves. Every schedule counts, edited or not: a Raw YAML edit that adds a
+  // group leaves the schedules' drafts clean. A clean draft's form is its
+  // stored inputs. Main checks the same rule at the pipeline save and at
+  // each schedule write.
+  const botGroupRefusal = useCallback(
+    (candidate: Pipeline | null | undefined): string | undefined => {
+      const ran = candidate ?? pipeline;
+      for (const draft of drafts.current()) {
+        const state = drafts.latest(draft.key);
+        if (state === undefined) continue;
+        const values = new Map(
+          state.pipelineInputs.map((entry) => [entry.key.trim(), entry.value]),
+        );
+        if (scheduleBotGroupConflict(ran, values) === undefined) continue;
+        setRowError({ key: draft.key, message: SCHEDULE_BOT_GROUP_MESSAGE });
+        setExpandedKey(draft.key);
+        return SCHEDULE_BOT_GROUP_MESSAGE;
+      }
+      return undefined;
+    },
+    [drafts, pipeline],
+  );
   const pendingScheduleInputs = useCallback(
     async (
       candidate?: Pipeline | null,
@@ -669,7 +681,7 @@ export function useWorkflowSchedules({
       savedName,
       savedPipeline,
       check,
-    }: WorkflowSchedulesSaveOptions = {}): Promise<UnsavedChangesSaveResult> => {
+    }: WorkflowSchedulesSaveOptions = {}): Promise<WorkflowSchedulesSaveResult> => {
       const scheduleName = savedName ?? name;
       const generation = saveGenerationRef.current;
       setRowError(null);
@@ -684,18 +696,26 @@ export function useWorkflowSchedules({
       };
       // A draft that fails doesn't stop the others: each one the pipeline
       // save's schedule check read is still written (CAN-5782). The first
-      // failure is shown and returned once the rest are written.
-      let firstFailure: UnsavedChangesSaveResult | undefined;
+      // failure is shown on its schedule and returned once the rest are
+      // written.
+      let firstFailure: WorkflowSchedulesSaveResult | undefined;
       const failed = new Set<string>();
       const fail = (
         key: string,
-        result: UnsavedChangesSaveResult,
+        result: Extract<UnsavedChangesSaveResult, { ok: false }>,
         rowError?: { message: string; resetAliasId?: string },
       ): void => {
         failed.add(key);
         if (firstFailure !== undefined) return;
-        firstFailure = result;
         if (rowError) setRowError({ key, ...rowError });
+        // The schedule shows `rowError`, or the error its own save left.
+        const shown =
+          rowError?.message ??
+          drafts.current().find((entry) => entry.key === key)?.error?.message;
+        firstFailure =
+          shown !== undefined && shown === result.message
+            ? { ok: false, message: shown, onSchedule: true }
+            : result;
         setExpandedKey(key);
       };
       // Read the drafts as they are now, again after each pass: a schedule
@@ -1052,6 +1072,7 @@ export function useWorkflowSchedules({
           scope={automations.scope}
           declaredInputs={declared}
           requiredInputs={required}
+          botInputs={botInputs}
           error={
             rowError?.key === draft.key
               ? rowError.message
@@ -1123,6 +1144,7 @@ export function useWorkflowSchedules({
     [
       automations,
       awaitingKeys,
+      botInputs,
       cloudRuns,
       declared,
       drafts,
@@ -1327,6 +1349,7 @@ export function useWorkflowSchedules({
     agentGranted,
     saveAll,
     pendingScheduleInputs,
+    botGroupRefusal,
     discard,
     triggers,
     addSchedule,
@@ -1356,6 +1379,8 @@ interface ScheduleBodyProps {
   readonly scope: AutomationsPageBodyApi['scope'];
   readonly declaredInputs: readonly string[];
   readonly requiredInputs: ReadonlySet<string>;
+  /** The inputs the workflow's steps take as their Bot (CAN-7401). */
+  readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
   readonly error: string | null;
   /** Offered when a model alias choice blocks the save and has a default. */
   readonly onUseWorkflowDefault?: () => void;
@@ -1380,6 +1405,7 @@ function ScheduleBody({
   scope,
   declaredInputs,
   requiredInputs,
+  botInputs,
   error,
   onUseWorkflowDefault,
   running,
@@ -1451,30 +1477,14 @@ function ScheduleBody({
         />
       ) : null}
       {runOn}
-      {keys.length > 0 ? (
-        <div
-          className="flex flex-col gap-3"
-          data-testid="workflow-schedule-inputs"
-        >
-          <p className="text-xs font-medium fg-secondary">Runs with</p>
-          {keys.map((key) => (
-            <FormField
-              key={key}
-              label={requiredInputs.has(key) ? `${key} (required)` : key}
-            >
-              {(control) => (
-                <TextInput
-                  {...control}
-                  value={values.get(key) ?? ''}
-                  disabled={moving}
-                  onChange={(event): void => setInput(key, event.target.value)}
-                  data-testid={`workflow-schedule-input-${key}`}
-                />
-              )}
-            </FormField>
-          ))}
-        </div>
-      ) : null}
+      <ScheduleInputFields
+        keys={keys}
+        values={values}
+        requiredInputs={requiredInputs}
+        botInputs={botInputs}
+        disabled={moving}
+        onChange={setInput}
+      />
       {activity?.executionContext ? (
         <p
           className="text-xs fg-tertiary"

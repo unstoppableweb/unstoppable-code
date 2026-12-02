@@ -1,0 +1,230 @@
+/**
+ * A reply's text as read aloud (CAN-8467): Markdown becomes the sentences a
+ * listener needs, one short utterance at a time. Code blocks and tables are
+ * replaced by a short spoken note, links by their text (a bare address by
+ * "a link"), and formatting marks are dropped. Code names, acronyms and
+ * versions are respelled as words a listener understands, and a file path is
+ * read by its file name. The prose is never summarized, so every word of it
+ * is read.
+ */
+
+import { speakTerms } from './spoken-terms';
+
+/** Said in place of a fenced or indented code block. */
+export const SPOKEN_CODE_NOTE = 'Code skipped.';
+/** Said in place of a table. */
+export const SPOKEN_TABLE_NOTE = 'Table skipped.';
+/** Said in place of a web address. */
+export const SPOKEN_LINK_NOTE = 'a link';
+/** Said in place of an image. */
+export const SPOKEN_IMAGE_NOTE = 'an image';
+/** Said after the last sentence when a reply is longer than one session. */
+export const SPOKEN_TRUNCATED_NOTE = 'The rest of the reply is skipped.';
+
+/**
+ * The longest utterance handed to the speech engine, in characters. Kokoro
+ * reads about 500 phonemes at once; shorter utterances keep every word
+ * inside that and start sooner.
+ */
+export const SPOKEN_UTTERANCE_MAX = 220;
+/** The most utterances one reply is read in. */
+export const SPOKEN_UTTERANCES_MAX = 400;
+
+const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
+const URL = /\b(?:https?:\/\/|www\.)[^\s<>()]+[^\s<>().,;:!?'"]/gi;
+const LINK_TEXT_IS_URL = /^\s*(?:https?:\/\/|www\.)\S+\s*$/i;
+const SENTENCE_BEFORE = /[.!?…]["')\]]*\s+$/;
+const ABBREVIATIONS =
+  /\b(?:e\.g|i\.e|etc|vs|Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|No|approx|incl)\.$/i;
+
+/** Spoken text for one line of prose: links, images and marks resolved. */
+function speakInline(line: string): string {
+  const marked = line
+    // Images, then links: the text a reader sees.
+    .replace(
+      /!\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g,
+      (_match, alt: string) => (alt.trim() ? alt.trim() : SPOKEN_IMAGE_NOTE),
+    )
+    .replace(
+      /\[([^\]]+)\]\((?:[^()]|\([^()]*\))*\)/g,
+      (_match, text: string) =>
+        LINK_TEXT_IS_URL.test(text) ? SPOKEN_LINK_NOTE : text,
+    )
+    .replace(/<(https?:\/\/[^>]+)>/g, SPOKEN_LINK_NOTE)
+    .replace(URL, SPOKEN_LINK_NOTE)
+    // Straight quotes: the voices miss "I’d" and "it’s".
+    .replace(/[‘’ʼ]/g, "'")
+    .replace(/[“”]/g, '"')
+    // Inline code reads as its words.
+    .replace(/`+([^`]*)`+/g, spokenCode)
+    // HTML tags and emphasis marks.
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/(\*\*|__|~~)(.+?)\1/g, '$2')
+    .replace(/(^|[\s(])[*_]([^*_\s][^*_]*?)[*_](?=[\s).,;:!?]|$)/g, '$1$2')
+    // Dashes read as pauses; a dash between numbers is a range.
+    .replace(/(\d)\s*–\s*(?=\d)/g, '$1 to ')
+    .replace(/\s*[—–]\s*/g, ', ');
+  return (
+    speakTerms(marked, false)
+      // An aside in parentheses reads as a pause.
+      .replace(/\s\(([^()]*)\)/g, ', $1,')
+      .replace(/,(?:\s*,)+/g, ',')
+      .replace(/,+(?=\s*[.!?:;])/g, '')
+      .replace(/([.!?])\s*,+/g, '$1')
+      .replace(/^\s*,+|,\s*$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+}
+
+/**
+ * An inline code span as words. A capital that starts a sentence stays a
+ * capital, since that is how the sentence break is found.
+ */
+function spokenCode(
+  _match: string,
+  code: string,
+  offset: number,
+  whole: string,
+): string {
+  const spoken = speakTerms(code, true);
+  return SENTENCE_BEFORE.test(whole.slice(0, offset)) &&
+    /^[^A-Za-z]*[A-Z]/.test(code) &&
+    /^[^A-Za-z]*[a-z]/.test(spoken)
+    ? spoken.replace(/[a-z]/, (c) => c.toUpperCase())
+    : spoken;
+}
+
+/** Ends `text` with a full stop unless it already ends a sentence. */
+function closed(text: string): string {
+  return /[.!?…:;]["')\]]*$/.test(text) ? text : `${text}.`;
+}
+
+/** Block-level pieces of the reply, each a paragraph or a spoken note. */
+function blocks(markdown: string): string[] {
+  const out: string[] = [];
+  let paragraph: string[] = [];
+  let fence: string | null = null;
+  let table = false;
+  // Inside a list, indented lines are nested items or continuations, which
+  // are prose, never an indented code block.
+  let inList = false;
+  const flush = (): void => {
+    const text = speakInline(paragraph.join(' '));
+    if (text) out.push(text);
+    paragraph = [];
+  };
+  const note = (text: string): void => {
+    flush();
+    if (out[out.length - 1] !== text) out.push(text);
+  };
+  for (const raw of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+    const open = FENCE.exec(raw);
+    if (fence !== null) {
+      // A closing fence is the fence characters alone: an info string means
+      // the line is still code.
+      const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(raw)?.[1];
+      if (close && close[0] === fence[0] && close.length >= fence.length)
+        fence = null;
+      continue;
+    }
+    if (open?.[1]) {
+      fence = open[1];
+      inList = false;
+      note(SPOKEN_CODE_NOTE);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(raw)) {
+      if (!table) note(SPOKEN_TABLE_NOTE);
+      table = true;
+      continue;
+    }
+    table = false;
+    if (!inList && /^( {4}|\t)\S/.test(raw) && paragraph.length === 0) {
+      note(SPOKEN_CODE_NOTE);
+      continue;
+    }
+    const line = raw.trim();
+    if (!line || /^([-*_])(\s*\1){2,}$/.test(line)) {
+      flush();
+      continue;
+    }
+    // Headings, list items and quotes each read as their own sentence.
+    const item = /^(#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s?)(.*)$/.exec(line);
+    if (item) {
+      flush();
+      inList = /^([-*+]|\d+[.)])\s/.test(item[1] ?? '');
+      const text = speakInline((item[2] ?? '').replace(/^\[[ xX]\]\s+/, ''));
+      if (text) out.push(closed(text));
+      continue;
+    }
+    // A paragraph at the margin ends the list; an indented one continues it.
+    if (!/^\s/.test(raw)) inList = false;
+    paragraph.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** Splits a paragraph into sentences, keeping abbreviations whole. */
+function sentences(paragraph: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  const boundary = /[.!?…]+["')\]]*\s+(?=["'([]?[A-Z0-9])/g;
+  for (let match = boundary.exec(paragraph); match; ) {
+    const end = match.index + match[0].length;
+    const candidate = paragraph.slice(start, end).trim();
+    if (!ABBREVIATIONS.test(candidate)) {
+      parts.push(candidate);
+      start = end;
+    }
+    match = boundary.exec(paragraph);
+  }
+  const rest = paragraph.slice(start).trim();
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+/** Breaks a long sentence at clause marks, then at spaces. */
+function utterances(sentence: string): string[] {
+  if (sentence.length <= SPOKEN_UTTERANCE_MAX) return [sentence];
+  const out: string[] = [];
+  let current = '';
+  for (const clause of sentence.split(/(?<=[,;:—–])\s+/)) {
+    for (const word of clause.split(/\s+/)) {
+      const next = current ? `${current} ${word}` : word;
+      if (next.length > SPOKEN_UTTERANCE_MAX && current) {
+        out.push(current);
+        current = word;
+      } else {
+        current = next;
+      }
+    }
+    if (current.length > SPOKEN_UTTERANCE_MAX * 0.6) {
+      out.push(current);
+      current = '';
+    }
+  }
+  if (current) out.push(current);
+  // A single word longer than the limit is cut, never dropped.
+  return out.flatMap((piece) => {
+    const pieces: string[] = [];
+    for (let i = 0; i < piece.length; i += SPOKEN_UTTERANCE_MAX)
+      pieces.push(piece.slice(i, i + SPOKEN_UTTERANCE_MAX));
+    return pieces;
+  });
+}
+
+/**
+ * The utterances a reply is read in, in order, each at most
+ * {@link SPOKEN_UTTERANCE_MAX} characters. Empty when the reply has nothing
+ * to say. A reply longer than {@link SPOKEN_UTTERANCES_MAX} utterances ends
+ * with {@link SPOKEN_TRUNCATED_NOTE}.
+ */
+export function toSpokenUtterances(markdown: string): string[] {
+  const all = blocks(markdown).flatMap((block) =>
+    sentences(block).flatMap(utterances),
+  );
+  if (all.length <= SPOKEN_UTTERANCES_MAX) return all;
+  return [...all.slice(0, SPOKEN_UTTERANCES_MAX - 1), SPOKEN_TRUNCATED_NOTE];
+}

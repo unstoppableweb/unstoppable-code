@@ -166,6 +166,8 @@ const UPLOAD_CODE = z
     'worker.artifact.upload.unsupportedType',
     'worker.artifact.upload.digestMismatch',
     'worker.artifact.upload.busy',
+    // The web core's private store is not configured (CAN-6924).
+    'worker.artifact.upload.storageNotConfigured',
   ])
   .optional();
 

@@ -1,5 +1,6 @@
 import { BrowserWindow, ipcMain, type IpcMainEvent } from 'electron';
 import { RpcPublicError } from '../transport/rpc-peer';
+import { isAppErrorCode } from '@canopy/protocol/app-errors';
 import { CoworkFolderMissingSchema } from '@canopy/protocol/canopy-core';
 import { readRemoteOperationFailure } from '@canopy/protocol/remote-control';
 import {
@@ -236,6 +237,9 @@ export async function createBridgeWindow(options: {
           typeof message.message === 'string'
             ? message.message
             : 'Remote call failed.',
+          isAppErrorCode(message.appErrorCode)
+            ? message.appErrorCode
+            : undefined,
         );
         const operationFailure = readRemoteOperationFailure(message);
         if (operationFailure) Object.assign(error, { operationFailure });

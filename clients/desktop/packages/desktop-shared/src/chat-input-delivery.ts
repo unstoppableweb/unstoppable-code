@@ -170,7 +170,9 @@ export function isInputLedger(value: unknown): value is InputLedger {
           typeof row.queueIntent.commandId !== 'string' ||
           !row.queueIntent.commandId ||
           (row.queueIntent.epoch !== undefined &&
-            !nonnegativeInteger(row.queueIntent.epoch)))) ||
+            !nonnegativeInteger(row.queueIntent.epoch)) ||
+          (row.queueIntent.remote !== undefined &&
+            typeof row.queueIntent.remote !== 'boolean'))) ||
       (row.origin !== undefined &&
         row.origin !== 'desktop' &&
         row.origin !== 'portal') ||

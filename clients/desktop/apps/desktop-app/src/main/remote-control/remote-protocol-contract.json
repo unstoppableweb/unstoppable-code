@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 29,
+  "protocolVersion": 30,
   "tunneledChannels": [
     "account-proxy:changed",
     "account-proxy:connect",
@@ -781,6 +781,7 @@
     "settings:get-canopy-cloud-base-url",
     "settings:github-cli-status",
     "settings:github-permissions",
+    "settings:load-artifact-share-email-preference",
     "settings:load-canopy-cloud-account",
     "settings:load-canopy-cloud-ai-credits",
     "settings:load-canopy-cloud-entitlements",
@@ -791,6 +792,7 @@
     "settings:provider-carryover",
     "settings:refresh-canopy-cloud-enforced-settings",
     "settings:refresh-github-credentials",
+    "settings:save-artifact-share-email-preference",
     "settings:save-canopy-cloud-api-key",
     "settings:save-cloud-digest-preferences",
     "settings:save-github-pat",
@@ -948,6 +950,8 @@
     "usage-limited-chats:resume",
     "usage-limited-sessions:list",
     "usage-limited-sessions:resume",
+    "voice-call:event",
+    "voice-call:signal",
     "wake-lock:get-state",
     "wake-lock:state-changed",
     "work-entries:create",

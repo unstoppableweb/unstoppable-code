@@ -1572,6 +1572,7 @@ export class CodexAppServerConnection {
       signal?: AbortSignal;
       cancelInFlight?: boolean;
       softTimeout?: SoftRequestTimeout;
+      beforeSend?: () => void;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
   async request<TMethod extends AppServerRequestMethod>(
@@ -1584,6 +1585,11 @@ export class CodexAppServerConnection {
       signal?: AbortSignal;
       cancelInFlight?: boolean;
       softTimeout?: SoftRequestTimeout;
+      /**
+       * Runs at the last synchronous point before the request is written,
+       * after any wait for initialization; throwing sends nothing.
+       */
+      beforeSend?: () => void;
     } = {},
   ): Promise<unknown> {
     if (method !== 'thread/resume') {
@@ -1784,6 +1790,7 @@ export class CodexAppServerConnection {
       rejectOnOwnerFailure?: boolean;
       signal?: AbortSignal;
       cancelInFlight?: boolean;
+      beforeSend?: () => void;
     },
   ): Promise<unknown> {
     if (opts.signal?.aborted) {
@@ -1818,6 +1825,7 @@ export class CodexAppServerConnection {
     if (opts.signal?.aborted) {
       throw abortSignalError(opts.signal);
     }
+    opts.beforeSend?.();
     return this.sendRequest(method, params, opts);
   }
 

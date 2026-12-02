@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ensureE2eProcessSnapshot } from '../../../../scripts/build-e2e-process-snapshot.mjs';
 import { resetScenarios } from '../electron/seeders/index.mjs';
 import { SUPERVISOR_GRACE_MS } from './process-tree-supervisor.mjs';
 
@@ -72,6 +73,7 @@ export async function resetOwnedMockServer(
 }
 
 export async function ensureMockServer() {
+  ensureE2eProcessSnapshot();
   if (await isHealthy()) {
     await resetScenarios(PERFORMANCE_MOCK_BASE_URL);
     return { reused: true, stop: async () => undefined };

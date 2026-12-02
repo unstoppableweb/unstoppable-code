@@ -72,7 +72,7 @@ export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
       {
         viewer: { signedIn: true, organizationIds: [] },
         // Not exercised: desktop mounts no viewer. Still valid values.
-        frame: { remoteAssets: false, openLink: openExternal },
+        frame: { network: 'none', openLink: openExternal },
         resolvePdfAssets: resolveDesktopPdfPreviewAssets,
         absoluteUrl,
         copyText: copyTextToClipboard,

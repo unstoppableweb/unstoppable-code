@@ -16,7 +16,9 @@ import {
   type VisualFirstScreenResult,
   type VisualPreviewRequest,
   type VisualPreviewResult,
+  type VisualScaledImageRequest,
 } from '../../browser/visual-preview-types';
+import { captureSharedArtifactPoster } from '../../shared-artifacts/poster';
 import type { StageVisualDocument } from '../../lib/chat-visual-contracts';
 import { createShowVisualHost } from '../../canopy-tools/show-visual-host';
 import {
@@ -38,6 +40,22 @@ import {
 } from '../desktop-runtime';
 
 const mockState = { runtime: null as DesktopCanopyDispatcher | null };
+/** Every image main decodes itself; an image's poster must add none (CAN-8322). */
+const mockMainDecodes: number[] = [];
+
+jest.mock('electron', () => {
+  const actual = jest.requireActual<Record<string, object>>('electron');
+  return {
+    ...actual,
+    nativeImage: {
+      ...actual.nativeImage,
+      createFromBuffer: (bytes: Uint8Array): unknown => {
+        mockMainDecodes.push(bytes.byteLength);
+        return { isEmpty: (): boolean => true };
+      },
+    },
+  };
+});
 
 jest.mock('../desktop-runtime', () => ({
   ...jest.requireActual<Record<string, unknown>>('../desktop-runtime'),
@@ -99,10 +117,25 @@ const FIRST_SCREEN = {
   deadlineMs: 5000,
 } as const;
 
+/** An image to scale (CAN-8322), as the poster capture sends it. */
+const IMAGE_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 7, 7, 7]);
+const SCALED_IMAGE = {
+  scope: {},
+  mode: 'image',
+  image: { mediaType: 'image/png', base64: IMAGE_BYTES.toString('base64') },
+  sizes: [
+    { width: 640, height: 640 },
+    { width: 320, height: 320 },
+  ],
+  maxBytes: 512 * 1024,
+  deadlineMs: 5000,
+} as const;
+
 interface Recorded {
   measure: VisualMeasureRequest[];
   preview: VisualPreviewRequest[];
   firstScreen: VisualFirstScreenRequest[];
+  scaledImage: VisualScaledImageRequest[];
 }
 
 let root: string;
@@ -117,6 +150,9 @@ let previewAnswer: (
 let firstScreenAnswer: (
   request: VisualFirstScreenRequest,
 ) => Promise<VisualFirstScreenResult>;
+let scaledImageAnswer: (
+  request: VisualScaledImageRequest,
+) => Promise<VisualFirstScreenResult>;
 
 const renderHost: WorkerVisualHost = {
   measure: (request) => {
@@ -130,6 +166,10 @@ const renderHost: WorkerVisualHost = {
   firstScreen: (request) => {
     recorded.firstScreen.push(request);
     return firstScreenAnswer(request);
+  },
+  scaledImage: (request) => {
+    recorded.scaledImage.push(request);
+    return scaledImageAnswer(request);
   },
 };
 const stageHost: CoreChatVisualStageHost = {
@@ -167,7 +207,8 @@ function query(
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'visual-render-'));
-  recorded = { measure: [], preview: [], firstScreen: [] };
+  recorded = { measure: [], preview: [], firstScreen: [], scaledImage: [] };
+  mockMainDecodes.length = 0;
   staged = [];
   measureAnswer = (request): Promise<VisualMeasureResult> =>
     Promise.resolve({
@@ -179,6 +220,8 @@ beforeEach(() => {
     });
   previewAnswer = (): Promise<VisualPreviewResult> => Promise.resolve(PREVIEW);
   firstScreenAnswer = (): Promise<VisualFirstScreenResult> =>
+    Promise.resolve({ status: 'ok', png: FIRST_SCREEN_PNG });
+  scaledImageAnswer = (): Promise<VisualFirstScreenResult> =>
     Promise.resolve({ status: 'ok', png: FIRST_SCREEN_PNG });
   mockState.runtime = createDesktopRuntime({
     operationAdapter: createCoreOperationAdapter({
@@ -349,6 +392,112 @@ describe('worker.visual.render on the desktop dispatcher (CAN-6040)', () => {
         payload: { kind: 'invalid_argument' },
       });
     expect(recorded.firstScreen).toHaveLength(4);
+  });
+
+  it('scales an image (CAN-8322): its bytes reach the service decoded from base64 and its PNG comes back as base64', async () => {
+    await expect(query(SCALED_IMAGE)).resolves.toEqual({
+      mode: 'image',
+      status: 'ok',
+      png: {
+        base64: Buffer.from(FIRST_SCREEN_PNG).toString('base64'),
+        bytes: FIRST_SCREEN_PNG.byteLength,
+      },
+    });
+    const [request] = recorded.scaledImage;
+    expect({ ...request, signal: undefined }).toEqual({
+      image: { mediaType: 'image/png', bytes: IMAGE_BYTES },
+      sizes: SCALED_IMAGE.sizes,
+      maxBytes: 512 * 1024,
+      deadlineMs: 5000,
+      signal: undefined,
+    });
+    expect(request?.signal).toBeInstanceOf(AbortSignal);
+    for (const status of ['busy', 'timeout', 'error'] as const) {
+      scaledImageAnswer = (): Promise<VisualFirstScreenResult> =>
+        Promise.resolve({ status, png: null });
+      await expect(query(SCALED_IMAGE)).resolves.toEqual({
+        mode: 'image',
+        status,
+        png: null,
+      });
+    }
+    // Only an artifact's image types, at most its 8 MiB, within a poster's
+    // sizes, byte cap and deadline.
+    const image = SCALED_IMAGE.image;
+    for (const params of [
+      { ...SCALED_IMAGE, image: { ...image, mediaType: 'image/bmp' } },
+      { ...SCALED_IMAGE, image: { ...image, mediaType: 'text/html' } },
+      { ...SCALED_IMAGE, image: { ...image, base64: '' } },
+      {
+        ...SCALED_IMAGE,
+        image: {
+          ...image,
+          base64: 'A'.repeat(
+            Math.ceil(WORKER_VISUAL_LIMITS.imageMaxBytes / 3) * 4 + 4,
+          ),
+        },
+      },
+      { ...SCALED_IMAGE, image: { ...image, path: '/Users/x/a.png' } },
+      { ...SCALED_IMAGE, sizes: [{ width: 2000, height: 400 }] },
+      { ...SCALED_IMAGE, sizes: [] },
+      { ...SCALED_IMAGE, maxBytes: 512 * 1024 + 1 },
+      { ...SCALED_IMAGE, deadlineMs: 10_001 },
+    ])
+      await expect(query(params)).rejects.toMatchObject({
+        payload: { kind: 'invalid_argument' },
+      });
+    expect(recorded.scaledImage).toHaveLength(4);
+  });
+
+  it("an image artifact's poster is decoded and scaled by the render from its bytes, never in main (CAN-8322)", async () => {
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
+    /** A PNG header declaring `side` pixels square. */
+    const png = (side: number): Buffer => {
+      const bytes = Buffer.alloc(33);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
+      bytes.writeUInt32BE(13, 8);
+      bytes.write('IHDR', 12, 'latin1');
+      bytes.writeUInt32BE(side, 16);
+      bytes.writeUInt32BE(side, 20);
+      return bytes;
+    };
+    const images = [
+      { mediaType: 'image/png', bytes: png(1600) },
+      { mediaType: 'image/png', bytes: png(16_000) },
+      { mediaType: 'image/svg+xml', bytes: svg },
+    ] as const;
+    const posters = [];
+    for (const { mediaType, bytes } of images)
+      posters.push(
+        await captureSharedArtifactPoster({
+          kind: 'image',
+          mediaType,
+          bytes,
+          sha256: '0'.repeat(64),
+        }),
+      );
+    expect(mockMainDecodes).toEqual([]);
+    expect(posters.map((poster) => poster?.bytes)).toEqual(
+      images.map(() => FIRST_SCREEN_PNG),
+    );
+    expect(recorded.firstScreen).toEqual([]);
+    expect(
+      recorded.scaledImage.map(({ image, sizes, maxBytes }) => ({
+        image,
+        sizes,
+        maxBytes,
+      })),
+    ).toEqual(
+      images.map((image) => ({
+        image,
+        sizes: [
+          { width: 640, height: 640 },
+          { width: 480, height: 480 },
+          { width: 320, height: 320 },
+        ],
+        maxBytes: 512 * 1024,
+      })),
+    );
   });
 
   it('takes no host path: a request carrying unresolved image paths is refused', async () => {

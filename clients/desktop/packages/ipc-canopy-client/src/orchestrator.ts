@@ -407,11 +407,11 @@ export function createOrchestratorHandlers(
       worktreeId: scope.entryId,
     });
 
-  /** A custom Bot's Primary scope; null for the Orchestrator, which has none. */
-  const primaryScope = (projectId: string): ChatScope | null =>
-    projectId === APP_ADVISOR_PROJECT_ID
-      ? null
-      : { projectId, entryId: BOT_PRIMARY_SCOPE_ID };
+  /** A Bot's Primary scope, the Orchestrator's included (BOTS-20). */
+  const primaryScope = (projectId: string): ChatScope => ({
+    projectId,
+    entryId: BOT_PRIMARY_SCOPE_ID,
+  });
 
   /** The visible Bot's name and current Primary chat, else null. */
   const visibleBot = async (
@@ -430,6 +430,27 @@ export function createOrchestratorHandlers(
   };
 
   /**
+   * The Orchestrator with its Primary, or null: the computer must announce
+   * Bots and list a Primary for it, which its host does only while the Bots
+   * experiment is on (BOTS-20 slice 2). A failed read answers null, so the
+   * Orchestrator keeps its Work Entries as before.
+   */
+  const visibleOrchestrator = async (): Promise<{
+    name: string;
+    primaryChatId: string;
+  } | null> => {
+    if (deps.botsAnnounced?.() !== true) return null;
+    try {
+      const bot = await visibleBot(APP_ADVISOR_BOT_ID);
+      return bot === null || bot.primaryChatId === null
+        ? null
+        : { name: bot.name, primaryChatId: bot.primaryChatId };
+    } catch {
+      return null;
+    }
+  };
+
+  /**
    * The Work Entry (or a Bot's Primary scope) that holds `chatId`, or null.
    * The Primary scope resolves only the registry's current Primary: a tab
    * demoted by a Primary repair stays there unarchived, and the host refuses
@@ -443,8 +464,19 @@ export function createOrchestratorHandlers(
     const holds = (state: WireChatState): boolean =>
       state.tabsFile.tabs.some((tab) => tab.id === chatId && isChatTab(tab));
     const primary = primaryScope(projectId);
+    if (projectId === APP_ADVISOR_PROJECT_ID) {
+      // The Orchestrator's Work Entries first, so a chat in one reads as
+      // before; its Primary only while the computer lists it.
+      for (const entry of await listEntries(projectId)) {
+        if (holds(await readEntry({ projectId, entryId: entry.id })))
+          return entry.id;
+      }
+      return (await visibleOrchestrator())?.primaryChatId === chatId &&
+        holds(await readEntry(primary))
+        ? primary.entryId
+        : null;
+    }
     if (
-      primary !== null &&
       (await visibleBot(botId))?.primaryChatId === chatId &&
       holds(await readEntry(primary))
     )
@@ -494,12 +526,17 @@ export function createOrchestratorHandlers(
     }
     // A custom Bot lists only while the computer shows it with a Primary:
     // with the Bots experiment off the read answers the default Bot alone,
-    // and the host leaves out a Bot whose Primary it cannot repair.
-    const primary = primaryScope(projectId);
-    const bot = primary === null ? null : await visibleBot(args.botId);
-    if (primary !== null && (bot === null || bot.primaryChatId === null)) {
+    // and the host leaves out a Bot whose Primary it cannot repair. The
+    // Orchestrator always lists, with its Primary only while the computer
+    // names one (BOTS-20 slice 2).
+    const defaultBot = projectId === APP_ADVISOR_PROJECT_ID;
+    const bot = defaultBot
+      ? await visibleOrchestrator()
+      : await visibleBot(args.botId);
+    if (!defaultBot && (bot === null || bot.primaryChatId === null)) {
       return unsupported('appAdvisor.chats', BOT_NOT_VISIBLE);
     }
+    const primary = bot === null ? null : primaryScope(projectId);
     const botName = bot?.name ?? null;
     const entries = await listEntries(projectId);
     const chats: RemoteControlAppAdvisorChatSummary[] = [];
@@ -827,6 +864,12 @@ export function createOrchestratorHandlers(
           ...(payload.inputMode === undefined
             ? {}
             : { inputMode: payload.inputMode }),
+          // A custom Bot's project chip only; the Orchestrator's sends stay
+          // as before (CAN-8412).
+          ...(payload.contextProjectId === undefined ||
+          isDefaultBotTarget(payload.botId)
+            ? {}
+            : { contextProjectId: payload.contextProjectId }),
         },
       );
       if (

@@ -17,6 +17,7 @@ import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { useActivitySectionRevealStore } from '@/stores/activitySectionRevealStore';
 import { useActivityStore } from '@/stores/activityStore';
+import { useActivityCardStore } from '@/stores/activityCardStore';
 import { requestChangedFilesRefresh } from '@/stores/changedFilesRefreshRuntime';
 import {
   useActiveChatTabRenderState,
@@ -107,6 +108,7 @@ import { MemorySection } from './MemorySection';
 import { SettingsGearButton } from './RunOutputControls';
 import { useScriptsSectionHostModel } from './ScriptsSection';
 import { useAutoExpandActivityRail } from './useAutoExpandActivityRail';
+import { useActivitySectionOrder } from './useActivitySectionOrder';
 import { useHiddenRailContentMounted } from './useHiddenRailContentMounted';
 
 const LazyCostActivityPreviewSection = lazy(() =>
@@ -128,6 +130,7 @@ const LazyCostActivityRefreshAction = lazy(() =>
 const OUTPUT_UNLOAD_DEBOUNCE_MS = 5000;
 const outputUnloadTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const EMPTY_PROCESSES = [] as const;
+const NO_LOCAL_MCP = { servers: [], sharedConnections: [], loading: false };
 
 function parseWorktreeKey(
   key: string,
@@ -217,9 +220,10 @@ export function SharedActivityPanelAdapter({
   // Bots keep no cost. An account that bills every turn to AI
   // Credits (CAN-5028) sees the rail's cost in credits, never USD
   // (DesktopCostCurrencyProvider, CAN-6180).
-  const { costInsights } = useScopeCapabilities({
+  const scopeCapabilities = useScopeCapabilities({
     projectId: selectedWorktree?.projectId ?? '',
   });
+  const { costInsights } = scopeCapabilities;
   const costEntry =
     selectedWorktree &&
     !isBotProjectId(selectedWorktree.projectId) &&
@@ -249,12 +253,47 @@ export function SharedActivityPanelAdapter({
       projectId={costEntry?.projectId ?? null}
       worktreeId={costEntry?.worktreeId ?? null}
     >
-      <SharedActivityPanelAdapterContents
-        worktreeSelection={worktreeSelection}
-        layout={layout}
-        onOpenCardSection={onOpenCardSection}
-      />
+      {scopeServesActivitySection(scopeCapabilities, 'mcp-servers') ? (
+        <SharedActivityPanelAdapterWithLocalMcp
+          worktreeSelection={worktreeSelection}
+          layout={layout}
+          onOpenCardSection={onOpenCardSection}
+          mcpScope={{
+            projectId: selectedWorktree?.projectId ?? '',
+            worktreeId: selectedWorktree?.worktreeId ?? '',
+          }}
+        />
+      ) : (
+        <SharedActivityPanelAdapterContents
+          worktreeSelection={worktreeSelection}
+          layout={layout}
+          onOpenCardSection={onOpenCardSection}
+          detectedMcp={null}
+        />
+      )}
     </CostActivityScopeHost>
+  );
+}
+
+type LocalMcpModel = ReturnType<typeof useMcpServersActivityModel>;
+
+/**
+ * Runs this computer's MCP model for the rail. Mounted only for a scope that
+ * serves MCP servers, so a task on another computer runs none of it: no
+ * sign-in subscription, discovery or connection reload (CAN-7777).
+ */
+function SharedActivityPanelAdapterWithLocalMcp({
+  mcpScope,
+  ...props
+}: SharedActivityPanelAdapterProps & {
+  readonly mcpScope: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+  };
+}): JSX.Element {
+  const detectedMcp = useMcpServersActivityModel(mcpScope);
+  return (
+    <SharedActivityPanelAdapterContents {...props} detectedMcp={detectedMcp} />
   );
 }
 
@@ -262,7 +301,10 @@ function SharedActivityPanelAdapterContents({
   worktreeSelection,
   layout = 'stack',
   onOpenCardSection,
-}: SharedActivityPanelAdapterProps = {}): JSX.Element {
+  detectedMcp,
+}: SharedActivityPanelAdapterProps & {
+  readonly detectedMcp: LocalMcpModel | null;
+}): JSX.Element {
   const access = useWorkspaceAccess();
   // Early access shows section names in sentence case.
 
@@ -458,17 +500,19 @@ function SharedActivityPanelAdapterContents({
     ...chromeScope,
     processes,
   });
-  const detectedMcp = useMcpServersActivityModel(chromeScope);
   const mcpDetectedContent =
-    detectedMcp.notice !== undefined ||
-    detectedMcp.error != null ||
-    detectedMcp.servers.length > 0 ||
-    detectedMcp.sharedConnections.length > 0 ||
-    (detectedMcp.warnings?.length ?? 0) > 0;
+    detectedMcp !== null &&
+    (detectedMcp.notice !== undefined ||
+      detectedMcp.error != null ||
+      detectedMcp.servers.length > 0 ||
+      detectedMcp.sharedConnections.length > 0 ||
+      (detectedMcp.warnings?.length ?? 0) > 0);
+  const runsLocalMcp = detectedMcp !== null;
+  const mcpInitializing = detectedMcp?.initializing ?? false;
   useEffect(() => {
-    if (detectedMcp.initializing) return;
+    if (!runsLocalMcp || mcpInitializing) return;
     rememberMcpSectionContent(worktreeKey, mcpDetectedContent);
-  }, [detectedMcp.initializing, mcpDetectedContent, worktreeKey]);
+  }, [runsLocalMcp, mcpInitializing, mcpDetectedContent, worktreeKey]);
   // Detection restarts on every switch. Hold the last known answer until it
   // lands so the section neither flashes in empty nor offers "Add MCP server"
   // early; with nothing known yet, assume content. A shared connection
@@ -477,16 +521,18 @@ function SharedActivityPanelAdapterContents({
   const cloudMcp = useCloudMcpServersModel(chromeScope);
   const mcpHasContent = cloudMcp.active
     ? cloudMcp.loading || cloudMcp.servers.length > 0 || cloudMcp.error !== null
-    : detectedMcp.initializing
+    : detectedMcp?.initializing
       ? detectedMcp.sharedConnections.length > 0 ||
         (recallMcpSectionContent(worktreeKey) ?? true)
       : mcpDetectedContent;
   const mcpRefreshAction = (
     <RefreshButton
       onClick={(): void => {
-        void (cloudMcp.active ? cloudMcp.refresh() : detectedMcp.refresh());
+        void (cloudMcp.active ? cloudMcp.refresh() : detectedMcp?.refresh());
       }}
-      busy={cloudMcp.active ? cloudMcp.loading : detectedMcp.loading}
+      busy={
+        cloudMcp.active ? cloudMcp.loading : (detectedMcp?.loading ?? false)
+      }
       ariaLabel="Refresh MCP servers"
       dataTestId="mcp-servers-card-refresh"
     />
@@ -507,7 +553,7 @@ function SharedActivityPanelAdapterContents({
     hasProject: _hooksHasProject,
     headerAction: hooksPauseAllAction,
     ...hooksSection
-  } = useHooksSectionHostModel(chromeScope);
+  } = useHooksSectionHostModel({ ...chromeScope, active: loadsHooks });
   void _hooksHasProject;
   const { onOpenSettingsTab } = usePanelHostState();
   const scriptsHeaderAction = onOpenSettingsTab ? (
@@ -535,7 +581,7 @@ function SharedActivityPanelAdapterContents({
         <LazyCostActivityTotalLabel store={costActivity.store} />
       </Suspense>
     ) : null;
-  const localMcpChrome = useMcpServersHeaderChrome(detectedMcp);
+  const localMcpChrome = useMcpServersHeaderChrome(detectedMcp ?? NO_LOCAL_MCP);
   const cloudMcpChrome = useCloudMcpServersHeaderChrome(cloudMcp);
   const headerChrome = {
     summary: useSummaryHeaderChrome(selectedChromeScope),
@@ -685,9 +731,9 @@ function SharedActivityPanelAdapterContents({
                   ) : section.id === 'mcp-servers' ? (
                     cloudMcp.active ? (
                       <CloudMcpServersSectionBody model={cloudMcp} />
-                    ) : (
+                    ) : detectedMcp !== null ? (
                       <McpServersActivitySectionBody model={detectedMcp} />
-                    )
+                    ) : null
                   ) : (
                     section.render({
                       projectId: selectedWorktree.projectId,
@@ -741,8 +787,11 @@ function SharedActivityPanelAdapterContents({
       ? { summary: hostActions.onRefreshSummary }
       : {}),
     ...(mcpAddEnabled ? { 'mcp-servers': openMcpAdd } : {}),
-    ...(onOpenSettingsTab
-      ? { hooks: (): void => onOpenSettingsTab('hooks') }
+    ...(onOpenSettingsTab && access.mode !== 'read-only'
+      ? {
+          hooks: (): void => onOpenSettingsTab('hooks'),
+          scripts: (): void => onOpenSettingsTab('scripts'),
+        }
       : {}),
   };
   const prCount = useGitHubStore(
@@ -787,8 +836,8 @@ function SharedActivityPanelAdapterContents({
           'mcp-servers': String(
             cloudMcp.active
               ? cloudMcp.servers.length
-              : detectedMcp.servers.length +
-                  detectedMcp.sharedConnections.length,
+              : (detectedMcp?.servers.length ?? 0) +
+                  (detectedMcp?.sharedConnections.length ?? 0),
           ),
           scripts: String(scriptsSection.entries.length),
           hooks: String(hooksSection.entries.length),
@@ -815,11 +864,13 @@ function SharedActivityPanelAdapterContents({
           'mcp-servers': 'Add MCP server',
           plans: 'Import plan',
           'pipeline-runs': 'Dispatch workflow',
-          ...(onOpenSettingsTab ? { hooks: 'Add hook' } : {}),
+          ...(onOpenSettingsTab
+            ? { hooks: 'Add hook', scripts: 'Add script' }
+            : {}),
           plugins: 'Add plugins',
           notes: 'Add note',
           prompts: 'Add prompt',
-          attachments: 'Import attachment',
+          attachments: 'Add attachments',
         };
   const sectionOverrides: Readonly<
     Record<string, ActivityPanelSectionOverride>
@@ -1012,11 +1063,18 @@ function SharedActivityPanelAdapterContents({
       body: rendered.body,
     }));
 
-  const handleSectionOrderChange = (nextOrder: readonly string[]): void => {
-    if (!projectId) return;
-    const nextIds = nextOrder.filter(isActivitySectionId);
-    void reorderActivitySections(projectId, nextIds);
-  };
+  // Hiding applies to the card only; the stacked panel lists every section.
+  const hiddenCardSections = useActivityCardStore(
+    (state) => state.hiddenSections,
+  );
+  const cardHiddenSections = layout === 'card' ? hiddenCardSections : undefined;
+  const setCardSectionHidden = useActivityCardStore(
+    (state) => state.setSectionHidden,
+  );
+  const { order: shownSectionOrder, onChange: handleSectionOrderChange } =
+    useActivitySectionOrder(projectId, sectionOrder, (id, nextOrder) => {
+      void reorderActivitySections(id, nextOrder.filter(isActivitySectionId));
+    });
 
   if (!selectedWorktree) {
     return <div data-testid="activity-panel" />;
@@ -1039,9 +1097,13 @@ function SharedActivityPanelAdapterContents({
       hideTabs
       layout={layout}
       onOpenCardSection={onOpenCardSection}
+      cardHiddenSections={cardHiddenSections}
+      onCardSectionHiddenChange={
+        layout === 'card' ? setCardSectionHidden : undefined
+      }
       sectionOverrides={sectionOverrides}
       extraSections={extraSections}
-      sectionOrder={sectionOrder}
+      sectionOrder={shownSectionOrder}
       onSectionOrderChange={handleSectionOrderChange}
     />
   );

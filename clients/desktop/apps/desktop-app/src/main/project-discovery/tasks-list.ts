@@ -6,8 +6,10 @@ import {
 } from '@canopy/desktop-shared/lib/project-discovery';
 import type {
   CoworkWorkEntryData,
+  TaskCreator,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
+import { readTaskCreator } from '@canopy/desktop-shared/lib/task-creator';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
 import type { ProjectDiscoveryCaller } from './index';
 import { DiscoveryError } from './errors';
@@ -109,6 +111,12 @@ function assertProjectAvailable(
     );
 }
 
+/** BOTS-21: only a well-formed stored creator reaches a task row. */
+function creatorField(value: unknown): { createdBy?: TaskCreator } {
+  const createdBy = readTaskCreator(value);
+  return createdBy ? { createdBy } : {};
+}
+
 function worktreeBase(
   projectId: string,
   worktree: WorktreeData,
@@ -129,6 +137,7 @@ function worktreeBase(
       : {}),
     chatCount: 0,
     hasRunningChats: null,
+    ...creatorField(worktree.createdBy),
     kind: 'worktree',
     details: {
       kind: 'worktree',
@@ -165,6 +174,7 @@ export function workEntryBase(
     ...(lastActivityAt ? { lastActivityAt } : {}),
     chatCount: 0,
     hasRunningChats: null,
+    ...creatorField(entry.createdBy),
     kind: 'work_entry',
     details: {
       kind: 'work_entry',

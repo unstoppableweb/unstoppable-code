@@ -234,26 +234,70 @@ export function SidebarScrollArea({
           (node.matches(STICKY_RAIL_NODE_SELECTOR) ||
             node.querySelector(STICKY_RAIL_NODE_SELECTOR) !== null),
       );
+    // A windowed list mounting or unmounting a row as it scrolls: the row is
+    // placed absolutely, so nothing else moves, and it holds no rail node.
+    // A grouped list's block (a group with its header) is placed the same
+    // way. Its header is a rail node, but the rail reads only the selected
+    // row's group, and the selected row's block stays mounted.
+    const windowedRow = (node: Element): boolean =>
+      node.hasAttribute('data-index') &&
+      !node.matches(STICKY_RAIL_NODE_SELECTOR) &&
+      node.querySelector(
+        `${STICKY_RAIL_NODE_SELECTOR}, [data-sidebar-selected-item]`,
+      ) === null;
+    const windowedBlock = (node: Element): boolean =>
+      node.hasAttribute('data-head-index') &&
+      node.querySelector('[data-sidebar-selected-item]') === null;
+    const windowedRowsOnly = (record: MutationRecord): boolean =>
+      [...record.addedNodes, ...record.removedNodes].every(
+        (node) =>
+          node instanceof Element && (windowedRow(node) || windowedBlock(node)),
+      );
+    // Rows mounting, unmounting or moving can still move the selected row,
+    // whose pinned copy the host places from its offset: the selected row's
+    // place, its own and its block's `top`, is checked whenever windowed rows
+    // change. Reading the styles forces no layout.
+    let selectedPlace: string | null = null;
+    const selectedPlaceMoved = (): boolean => {
+      const selected = viewport.querySelector('[data-sidebar-selected-item]');
+      const place =
+        selected === null
+          ? null
+          : `${selected.closest<HTMLElement>('[data-head-index]')?.style.top ?? ''}|${selected.closest<HTMLElement>('[data-index]')?.style.top ?? ''}`;
+      const moved = place !== selectedPlace;
+      selectedPlace = place;
+      return moved;
+    };
+    selectedPlaceMoved();
     const mutationObserver =
       view && 'MutationObserver' in view
-        ? new view.MutationObserver((records) =>
+        ? new view.MutationObserver((records) => {
+            // Read on every batch, so a selection change refreshes it too.
+            const placeMoved = selectedPlaceMoved();
             scheduleLayout(
-              records.some(
-                (record) =>
-                  (record.type === 'attributes' &&
-                    [
-                      'data-sidebar-selected-item',
-                      'data-sidebar-item-group-id',
-                    ].includes(record.attributeName ?? '')) ||
-                  (record.type === 'childList' &&
-                    ((record.target instanceof Element &&
-                      record.target.closest('[data-sidebar-item-group-id]') !==
-                        null) ||
-                      touchesStickyRail(record.addedNodes) ||
-                      touchesStickyRail(record.removedNodes))),
-              ),
-            ),
-          )
+              (placeMoved &&
+                records.some(
+                  (record) =>
+                    record.type === 'childList' && windowedRowsOnly(record),
+                )) ||
+                records.some(
+                  (record) =>
+                    (record.type === 'attributes' &&
+                      [
+                        'data-sidebar-selected-item',
+                        'data-sidebar-item-group-id',
+                      ].includes(record.attributeName ?? '')) ||
+                    (record.type === 'childList' &&
+                      !windowedRowsOnly(record) &&
+                      ((record.target instanceof Element &&
+                        record.target.closest(
+                          '[data-sidebar-item-group-id]',
+                        ) !== null) ||
+                        touchesStickyRail(record.addedNodes) ||
+                        touchesStickyRail(record.removedNodes))),
+                ),
+            );
+          })
         : null;
 
     resizeObserver?.observe(viewport);

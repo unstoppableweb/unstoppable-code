@@ -96,6 +96,8 @@ import { createChatEventSubscription } from './api/chat-event-api';
 import { createCanopyClientTransport } from './api/canopy-client-transport-api';
 import { createTerminalWindowApi } from './api/terminal-window-api';
 import { createCodexSpeedApi } from './api/codex-speed-api';
+import { createVoiceCallApi } from './api/voice-call-api';
+import { createReadAloudApi, createVoiceModelApi } from './api/read-aloud-api';
 import { createW5RecoveryApi } from './api/w5-recovery-api';
 import { createBackgroundServiceApi } from './api/background-service-api';
 import { createPanelLayoutApi } from './api/panel-layout-api';
@@ -3491,6 +3493,13 @@ const canopyApi: CanopyApi = {
       IPC_CHANNELS.settingsSaveInstallUpdateEmailPreference,
       preference,
     ),
+  loadArtifactShareEmailPreference: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.settingsLoadArtifactShareEmailPreference),
+  saveArtifactShareEmailPreference: (preference) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.settingsSaveArtifactShareEmailPreference,
+      preference,
+    ),
   loadCanopyCloudMobileActivation: (options) =>
     ipcRenderer.invoke(IPC_CHANNELS.canopyCloudMobileActivationLoad, options),
   loadNativeAiCreditsAvailability: (scope) =>
@@ -4937,6 +4946,8 @@ const canopyApi: CanopyApi = {
       cancel: () => ipcRenderer.invoke(IPC_CHANNELS.voiceSpeechModelCancel),
       remove: () => ipcRenderer.invoke(IPC_CHANNELS.voiceSpeechModelRemove),
     },
+    voiceModel: createVoiceModelApi(ipcRenderer),
+    readAloud: createReadAloudApi(ipcRenderer),
   },
   terminal: {
     listProfiles: () => ipcRenderer.invoke(IPC_CHANNELS.terminalListProfiles),
@@ -5323,6 +5334,7 @@ const canopyApi: CanopyApi = {
     ? {}
     : { pairedComputers: createPairedComputersApi(ipcRenderer) }),
   codexSpeed: createCodexSpeedApi(ipcRenderer),
+  voiceCall: createVoiceCallApi(ipcRenderer),
   overlayLayer: {
     setBounds: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.overlayLayerSetBounds, request),
@@ -6489,6 +6501,8 @@ const canopyApi: CanopyApi = {
     },
   },
   // CAN-8304: main tells this computer's windows the Bot registry changed.
+  // CAN-7405: the New Bot dialog and Bot settings; main admits only this
+  // computer's windows.
   bots: {
     onChanged: (listener): (() => void) => {
       const handler = (): void => listener();
@@ -6497,6 +6511,13 @@ const canopyApi: CanopyApi = {
         ipcRenderer.removeListener(IPC_CHANNELS.botsChanged, handler);
       };
     },
+    create: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsCreate, request),
+    edit: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsEdit, request),
+    delete: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsDelete, request),
+    loadSettings: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, request),
+    saveSettings: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
   },
   // CAN-8133: main admits only this computer's own app windows.
   botProposals: {

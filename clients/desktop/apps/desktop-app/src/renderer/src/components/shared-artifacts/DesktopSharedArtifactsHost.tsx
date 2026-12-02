@@ -4,20 +4,9 @@ import { useDesktopSharedArtifactsHost } from '@/hooks/useDesktopSharedArtifacts
 
 /**
  * Mounts the desktop host port for the shared Share controls, the share
- * dialog and the Shared artifacts list. A window that can't confirm a share
- * (the App Advisor window) passes `enabled={false}` and offers none.
+ * dialog and the Shared artifacts list, in the main and Orchestrator windows.
  */
 export function DesktopSharedArtifactsHostProvider({
-  enabled,
-  children,
-}: {
-  readonly enabled: boolean;
-  readonly children: ReactNode;
-}): JSX.Element {
-  return enabled ? <HostProvider>{children}</HostProvider> : <>{children}</>;
-}
-
-function HostProvider({
   children,
 }: {
   readonly children: ReactNode;

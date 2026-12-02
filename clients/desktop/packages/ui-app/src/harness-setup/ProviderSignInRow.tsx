@@ -5,6 +5,7 @@ import type { HarnessProviderAuthStatus } from '@canopy/protocol/remote-control/
 import { subscriptionLabelForPlanType } from '@canopy/protocol/telemetry';
 import {
   DetailMoreMenu,
+  ProviderRowAction,
   SettingsMarkLabel,
   SettingsRowsRow,
   StatusLabel,
@@ -15,7 +16,6 @@ import {
   SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { ProviderRowAction } from './ProviderRowAction';
 
 /** A provider that signs in through its own command-line sign-in. */
 export type ProviderSignInRowProvider = 'claude' | 'codex';
@@ -136,6 +136,9 @@ export function ProviderSignInRow({
       onClick={onSignIn}
       disabled={status === null}
       data-testid={`auth-panel-${provider}-connect`}
+      aria-label={
+        status?.authenticated ? `Change ${name} account` : `Sign in to ${name}`
+      }
     >
       {status?.authenticated ? 'Change account' : 'Sign in'}
     </ProviderRowAction>

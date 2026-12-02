@@ -161,6 +161,15 @@ export function isPersistedChatBlock(
         typeof value.timestamp === 'number' &&
         Number.isFinite(value.timestamp)
       );
+    case 'voice_turn':
+      return (
+        (value.speaker === 'user' || value.speaker === 'agent') &&
+        typeof value.text === 'string' &&
+        typeof value.sessionId === 'string' &&
+        isOptionalString(value.handoffId) &&
+        typeof value.timestamp === 'number' &&
+        Number.isFinite(value.timestamp)
+      );
     case 'compaction_info':
       return (
         typeof value.timestamp === 'number' &&

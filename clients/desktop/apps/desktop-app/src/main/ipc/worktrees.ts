@@ -1,5 +1,9 @@
 import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
-import { usesExactWorktreeBaseCatalogue } from '../remote-control/host/bridge-window';
+import {
+  remoteBridgeCommitGuard,
+  usesExactWorktreeBaseCatalogue,
+} from '../remote-control/host/bridge-window';
+import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authorization';
 import { worktreeRemovalIntent } from '@canopy/protocol/remote-control/shell/worktree-recovery';
 import { withWorktreeGitRead } from '../lib/worktree-read-availability';
 import type { BrowserWindow } from 'electron';
@@ -300,7 +304,10 @@ export function registerWorktreeHandlers(
   registerIpcHandler(
     IPC_CHANNELS.worktreeSetHidden,
     async (event, request: SetWorktreeHiddenRequest): Promise<void> => {
+      const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
+      // A remote caller's pairing, checked as the dispatch starts (CAN-8093).
+      assertSidebarChangeAuthorized(canCommit);
       await guardedCommands(event).updateWorktree({
         workspaceId: request.projectId,
         worktreeId: request.worktreeId,
@@ -347,7 +354,10 @@ export function registerWorktreeHandlers(
   registerIpcHandler(
     IPC_CHANNELS.worktreeSetPinned,
     async (event, request: SetWorktreePinnedRequest): Promise<void> => {
+      const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
+      // A remote caller's pairing, checked as the dispatch starts (CAN-8093).
+      assertSidebarChangeAuthorized(canCommit);
       await guardedCommands(event).updateWorktree({
         workspaceId: request.projectId,
         worktreeId: request.worktreeId,

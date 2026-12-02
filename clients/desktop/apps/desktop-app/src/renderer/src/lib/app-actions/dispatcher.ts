@@ -54,7 +54,11 @@ import {
 import type { ShareTarget } from '@canopy/desktop-shared/lib/skill-share-nudge';
 import { loadChatShareLocalData } from '@/hooks/useChatShareData';
 import { resolveShareTarget } from '@/lib/invocableShareTarget';
-import { requestShare, useShareRequestStore } from '@/stores/shareRequestStore';
+import {
+  canServeShare,
+  requestShare,
+  useShareRequestStore,
+} from '@/stores/shareRequestStore';
 import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
 import { dispatchChatHarnessAction } from '@/lib/chat-harness-actions';
 import {
@@ -655,6 +659,7 @@ const SETTINGS_SECTIONS = new Set([
   'environment',
   'files',
   'dictation',
+  'voice',
   'codex',
   'claude',
   'ollama',
@@ -8266,7 +8271,7 @@ async function openShareDialogResult(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  if (useShareRequestStore.getState().hostCount === 0) {
+  if (!canServeShare(useShareRequestStore.getState(), action.target)) {
     return {
       ok: false,
       error: {
@@ -15359,6 +15364,9 @@ async function routeAction(
     case 'bots.create_task_chat':
     case 'bots.send_message':
     case 'bots.propose':
+    case 'bots.monitor.list':
+    case 'bots.monitor.start':
+    case 'bots.monitor.stop':
       // Bot discovery and history reads are resolved by the main-process bot
       // service; they never reach the renderer dispatcher.
       return {

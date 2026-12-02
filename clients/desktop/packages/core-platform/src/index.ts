@@ -1,6 +1,7 @@
 export * from './platform-services';
 export * from './endpoints';
 export { createChildServices } from './supervision/child';
+export { windowsExecutable } from './supervision/shared';
 export {
   deriveLocalAuthorityIdentity,
   observeLocalAuthorityRelocation,

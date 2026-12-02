@@ -442,7 +442,7 @@ export interface PanelLayoutState {
    * Whether {@link movePanel} would accept this move (pure query; same
    * guards, no mutation). Drives the group drop overlay, the tab-strip
    * insertion indicator, and the split menu items, so none of them offers a
-   * move the store would refuse (e.g. a chat leaving the chat group).
+   * move the store would refuse.
    */
   canMovePanel(
     worktreeKey: string,
@@ -619,16 +619,8 @@ export interface PanelLayoutState {
     options?: AdoptLayoutTabsOptions,
   ): boolean;
   /**
-   * Moves every chat tab that sits outside the {@link setPanelLayoutChatGroup}
-   * group into it (keeping their order, after its own tabs). A group the
-   * moves empty is kept (empty) under a fixed topology and closed otherwise,
-   * as closing its last tab would. A main layout without the group gets it
-   * back first; auxiliary layouts are exempt. The focused chat stays
-   * selected and focused. Returns whether anything moved.
-   */
-  relocateChatTabsToChatGroup(worktreeKey: string): boolean;
-  /**
-   * Closes every tab whose kind {@link setPanelLayoutExcludedKinds} excludes.
+   * Closes every tab whose kind {@link setPanelLayoutScopeExcludedKinds}
+   * excludes for this layout.
    * A group the removal empties is kept (empty) under a fixed topology and
    * closed otherwise. Returns whether anything was removed.
    */
@@ -695,37 +687,6 @@ function hasFixedTopology(worktreeKey: string): boolean {
   return fixedTopologyLayoutKeys.has(worktreeKey);
 }
 
-let chatPanelGroupId: string | null = null;
-
-/**
- * Host policy seam: when set, chat tabs live only in this group of any
- * layout that has it. Adding a chat elsewhere lands it here, moving or
- * splitting a chat out of it is refused, and merged-back chats return to it.
- * Layouts without the group (auxiliary windows) are unaffected. `null`
- * lifts the restriction.
- */
-export function setPanelLayoutChatGroup(groupId: string | null): void {
-  chatPanelGroupId = groupId;
-}
-
-let excludedPanelKinds: ReadonlySet<PanelKind> = new Set();
-let excludedKindsExempt: ((worktreeKey: string) => boolean) | null = null;
-
-/**
- * Host policy seam: panel kinds no layout may hold. Adding one is refused;
- * {@link PanelLayoutState.removeExcludedKindTabs} closes existing ones
- * (including tabs a fixed topology otherwise protects). Empty lifts it.
- * `exempt` names layouts the rule skips (one with no replacement for the
- * excluded kinds).
- */
-export function setPanelLayoutExcludedKinds(
-  kinds: readonly PanelKind[],
-  exempt?: (worktreeKey: string) => boolean,
-): void {
-  excludedPanelKinds = new Set(kinds);
-  excludedKindsExempt = exempt ?? null;
-}
-
 let scopeExcludedKinds:
   | ((worktreeKey: string) => ReadonlySet<PanelKind>)
   | null = null;
@@ -733,8 +694,9 @@ let scopeExcludedKinds:
 /**
  * Host policy seam: panel kinds one layout may not hold because its scope
  * can't serve them (a cloud chat scope has no local terminal, for one).
- * Enforced like {@link setPanelLayoutExcludedKinds}, per layout, and
- * `restoreLayout` also drops those tabs. `null` lifts it.
+ * Adding one is refused; {@link PanelLayoutState.removeExcludedKindTabs}
+ * closes existing ones (including tabs a fixed topology otherwise protects),
+ * and `restoreLayout` also drops them. `null` lifts it.
  */
 export function setPanelLayoutScopeExcludedKinds(
   resolve: ((worktreeKey: string) => ReadonlySet<PanelKind>) | null,
@@ -747,54 +709,7 @@ export function isPanelKindExcluded(
   worktreeKey: string,
   kind: PanelKind,
 ): boolean {
-  return (
-    (excludedPanelKinds.has(kind) &&
-      excludedKindsExempt?.(worktreeKey) !== true) ||
-    scopeExcludedKinds?.(worktreeKey).has(kind) === true
-  );
-}
-
-/** The chat group a chat must use in `layout`, or `null` when unrestricted. */
-export function restrictedChatGroupId(
-  layout: Pick<WorktreePanelLayout, 'groups'> | undefined,
-): string | null {
-  return chatPanelGroupId !== null &&
-    layout?.groups[chatPanelGroupId] !== undefined
-    ? chatPanelGroupId
-    : null;
-}
-
-/** Where a tab would go: a group (`center` docks, an edge splits it), a
- * root edge of the grid, or a brand-new group. */
-type TabDestination =
-  | { readonly groupId: string; readonly edge: PanelDropEdge }
-  | 'root-edge'
-  | 'new-group';
-
-/**
- * The chat-routing rule's one refusal predicate: whether putting `tab` at
- * `destination` would take a restricted chat out of the chat group (another
- * group, a split, a root edge, a new group). Every store path that moves,
- * splits, or places an existing tab asks this, and so do the drag and menu
- * affordances (through {@link PanelLayoutState.canMovePanel} and
- * `canMovePanelToRootEdge`), so what the UI offers and what the store does
- * always agree.
- */
-function refusesChatDestination(
-  layout: Pick<WorktreePanelLayout, 'groups'>,
-  tab: Pick<PanelTabDescriptor, 'kind'>,
-  destination: TabDestination,
-): boolean {
-  const chatGroupId =
-    tab.kind === 'chat' ? restrictedChatGroupId(layout) : null;
-  if (chatGroupId === null) {
-    return false;
-  }
-  return (
-    typeof destination === 'string' ||
-    destination.groupId !== chatGroupId ||
-    destination.edge !== 'center'
-  );
+  return scopeExcludedKinds?.(worktreeKey).has(kind) === true;
 }
 
 /**
@@ -1982,74 +1897,6 @@ function workDetachTab(
 }
 
 /**
- * Focuses `groupId` and makes sure it shows: another group's maximized view
- * is exited and a collapsed group expands. Focus alone would leave the group
- * hidden behind either.
- */
-function workRevealAndFocusGroup(
-  work: LayoutWork,
-  groupId: string,
-  fixedTopology: boolean,
-): void {
-  if (work.grid.hasMaximizedView() && work.maximizedGroupId !== groupId) {
-    work.grid.exitMaximizedView();
-    if (fixedTopology) {
-      // Exiting maximize shows every leaf; fixed-topology collapsed groups
-      // stay hidden, as restoring a maximized group leaves them.
-      for (const [collapsedGroupId, group] of Object.entries(work.groups)) {
-        if (group.collapsed === undefined) continue;
-        const collapsedView = work.leafViews.get(collapsedGroupId);
-        if (collapsedView !== undefined) {
-          work.grid.setViewVisible(collapsedView, false);
-        }
-      }
-    }
-    work.maximizedGroupId = null;
-    work.revision += 1;
-  }
-  if (work.groups[groupId]?.collapsed !== undefined) {
-    expandGroupInWork(work.grid, work, groupId);
-  }
-  workFocusGroup(work, groupId);
-}
-
-/**
- * The one place a chat redirected by the chat-routing rule lands: appends
- * `chats` to the chat group (pinned prefix kept). When `activePanelId` is
- * one of them, the user is meant to see it: it becomes the group's active
- * tab and the group is revealed and focused ({@link workRevealAndFocusGroup}
- * exits another group's maximize and expands a collapse). Otherwise the
- * group's selection, collapse, and focus are left alone. Every redirect
- * (new chats, merged-back chats, relocated chats) goes through here, so none
- * can leave a chat the user opened hidden.
- */
-function workRouteChatsToChatGroup(
-  work: LayoutWork,
-  chatGroupId: string,
-  chats: readonly PanelTabDescriptor[],
-  activePanelId: string | null,
-  fixedTopology: boolean,
-): void {
-  const chatGroup = work.groups[chatGroupId];
-  if (chatGroup === undefined || chats.length === 0) {
-    return;
-  }
-  const activate =
-    activePanelId !== null &&
-    chats.some((tab) => tab.panelId === activePanelId);
-  work.groups[chatGroupId] = {
-    ...chatGroup,
-    tabs: partitionTabsByPinned([...chatGroup.tabs, ...chats]),
-    activePanelId: activate
-      ? activePanelId
-      : (chatGroup.activePanelId ?? chats[0].panelId),
-  };
-  if (activate) {
-    workRevealAndFocusGroup(work, chatGroupId, fixedTopology);
-  }
-}
-
-/**
  * Takes every tab `matches` selects out of its group (in group, then tab
  * order) and returns them. A group left empty is kept (empty) when the
  * topology is fixed and closed otherwise, unless it is the last group.
@@ -2443,17 +2290,14 @@ interface PanelMovePlan {
 
 /**
  * Validates moving `panelId` onto `targetGroupId` at `edge`, returning what
- * the move needs, or `null` when it is refused: unknown panel or target, a
- * restricted chat leaving the chat group ({@link refusesChatDestination}).
- * Shared by `movePanel` and
- * `canMovePanel` (the drag and menu predicate), so an offered move is never
- * refused.
+ * the move needs, or `null` when the panel or target is unknown. Shared by
+ * `movePanel` and `canMovePanel` (the drag and menu predicate), so an
+ * offered move is never refused.
  */
 function planPanelMove(
   layout: WorktreePanelLayout,
   panelId: string,
   targetGroupId: string,
-  edge: PanelDropEdge,
 ): PanelMovePlan | null {
   const targetGroup = layout.groups[targetGroupId];
   const targetView = layout.leafViews.get(targetGroupId);
@@ -2472,19 +2316,13 @@ function planPanelMove(
   if (!movedTab) {
     return null;
   }
-  if (
-    refusesChatDestination(layout, movedTab, { groupId: targetGroupId, edge })
-  ) {
-    return null; // A restricted chat stays in the chat group.
-  }
   return { sourceGroupId, movedTab, targetGroup, targetView };
 }
 
 /**
  * Evaluates whether moving `panelId` to root `edge` would actually change
  * the layout, returning the computed insertion plan, or `null` when the move
- * would be a no-op or refused: unknown panel, a restricted chat (it never
- * leaves the chat group, {@link refusesChatDestination}), the panel already
+ * would be a no-op or refused: unknown panel, the panel already
  * being the sole content of a root-level group at that edge (including the
  * sole tab of a single-group layout), or a grid too small to host a new edge
  * group.
@@ -2508,9 +2346,6 @@ function planRootEdgeMove(
   const sourceGroup = layout.groups[sourceGroupId];
   const movedTab = sourceGroup.tabs.find((tab) => tab.panelId === panelId);
   if (!movedTab) {
-    return null;
-  }
-  if (refusesChatDestination(layout, movedTab, 'root-edge')) {
     return null;
   }
   // The sole tab of a single-group layout already spans every edge; the
@@ -2776,12 +2611,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (layout.leafViews.has(newGroupId)) {
         return null; // Seeded group ids must be unique within the layout.
       }
-      if (
-        seed !== undefined &&
-        refusesChatDestination(layout, seed, 'new-group')
-      ) {
-        return null; // A restricted chat never seeds a split.
-      }
       if (seed !== undefined && isPanelKindExcluded(worktreeKey, seed.kind)) {
         return null;
       }
@@ -2842,7 +2671,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       return newGroupId;
     },
 
-    addTab: (worktreeKey, requestedGroupId, kind, opts): string | null => {
+    addTab: (worktreeKey, groupId, kind, opts): string | null => {
       // Browser WebContentsViews are positioned relative to the main window
       // and therefore may never be hosted by an auxiliary-window layout.
       if (kind === 'browser' && isAuxPanelLayoutKey(worktreeKey)) {
@@ -2851,12 +2680,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (isPanelKindExcluded(worktreeKey, kind)) {
         return null;
       }
-      // A restricted chat lands in the chat group, whichever group asked.
-      const chatGroupId =
-        kind === 'chat'
-          ? restrictedChatGroupId(get().layouts[worktreeKey])
-          : null;
-      const groupId = chatGroupId ?? requestedGroupId;
       if (hasFixedTopology(worktreeKey)) {
         const isFlexibleMinimalGroup =
           groupId === 'group-extras' || groupId === 'group-terminal';
@@ -2902,17 +2725,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       const work = startWork(layout);
       const activate = opts?.activate !== false;
-      if (chatGroupId !== null) {
-        workRouteChatsToChatGroup(
-          work,
-          chatGroupId,
-          [newTab],
-          activate ? panelId : null,
-          hasFixedTopology(worktreeKey),
-        );
-        commitWork(worktreeKey, work);
-        return panelId;
-      }
       if (activate && group.collapsed !== undefined) {
         expandGroupInWork(work.grid, work, groupId);
       }
@@ -3094,15 +2906,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (tabIndex === -1) {
         return false;
       }
-      if (
-        refusesChatDestination(layout, replacement, {
-          groupId,
-          edge: 'center',
-        })
-      ) {
-        return false; // A restricted chat only lands in the chat group.
-      }
-
       const familyKeys = collectFamilyLayoutKeys(layouts, worktreeKey);
       if (
         replacement.panelId !== panelId &&
@@ -3300,7 +3103,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (!layout) {
         return false;
       }
-      const plan = planPanelMove(layout, panelId, targetGroupId, edge);
+      const plan = planPanelMove(layout, panelId, targetGroupId);
       if (plan === null) {
         return false;
       }
@@ -3558,11 +3361,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       return true;
     },
 
-    canMovePanel: (worktreeKey, panelId, targetGroupId, edge): boolean => {
+    canMovePanel: (worktreeKey, panelId, targetGroupId): boolean => {
       if (hasFixedTopology(worktreeKey)) return false;
       const layout = get().layouts[worktreeKey];
       return layout !== undefined
-        ? planPanelMove(layout, panelId, targetGroupId, edge) !== null
+        ? planPanelMove(layout, panelId, targetGroupId) !== null
         : false;
     },
 
@@ -4452,16 +4255,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const anchorGroupId = options?.fallbackAnchorGroupId;
       const fallbackDirection = options?.fallbackDirection;
       const fallbackSize = options?.fallbackSize;
-      // Restricted chats return to the chat group, not the receiving one.
-      const chatGroupId = restrictedChatGroupId(work);
-      // A group recreated only to receive chats that go to the chat group
-      // would stay behind empty, so it is not recreated.
-      const onlyRoutedChats =
-        chatGroupId !== null &&
-        adopted.length > 0 &&
-        adopted.every((tab) => tab.kind === 'chat');
       if (
-        !onlyRoutedChats &&
         preferredGroupId !== undefined &&
         work.groups[preferredGroupId] === undefined &&
         anchorGroupId !== undefined &&
@@ -4495,34 +4289,18 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (work.groups[targetGroupId]?.collapsed !== undefined) {
         expandGroupInWork(work.grid, work, targetGroupId);
       }
-      const adoptedChats =
-        chatGroupId !== null
-          ? adopted.filter((tab) => tab.kind === 'chat')
-          : [];
-      const adoptedHere = adopted.filter((tab) => !adoptedChats.includes(tab));
       const targetGroup = work.groups[targetGroupId];
-      const activePanelId = adoptedHere.some(
+      const activePanelId = adopted.some(
         (tab) => tab.panelId === sourceActivePanelId,
       )
         ? sourceActivePanelId
-        : (adoptedHere[0]?.panelId ?? targetGroup.activePanelId);
+        : (adopted[0]?.panelId ?? targetGroup.activePanelId);
       work.groups[targetGroupId] = {
         // Keep the pinned prefix intact after adopting the source's tabs.
-        tabs: partitionTabsByPinned([...targetGroup.tabs, ...adoptedHere]),
+        tabs: partitionTabsByPinned([...targetGroup.tabs, ...adopted]),
         activePanelId,
       };
       workFocusGroup(work, targetGroupId);
-      if (chatGroupId !== null) {
-        // The merged-back conversation the user was on shows (and keeps
-        // focus) in the main layout.
-        workRouteChatsToChatGroup(
-          work,
-          chatGroupId,
-          adoptedChats,
-          sourceActivePanelId,
-          hasFixedTopology(targetLayoutKey),
-        );
-      }
 
       disposeLayoutRecord(source);
       removeGridSashChangeSubscription(sourceLayoutKey);
@@ -4537,10 +4315,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
     removeExcludedKindTabs: (worktreeKey): boolean => {
       const layout = get().layouts[worktreeKey];
-      if (
-        !layout ||
-        (excludedPanelKinds.size === 0 && scopeExcludedKinds === null)
-      ) {
+      if (!layout || scopeExcludedKinds === null) {
         return false;
       }
       const work = startWork(layout);
@@ -4552,66 +4327,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (removed.length === 0) {
         return false;
       }
-      commitWork(worktreeKey, work);
-      return true;
-    },
-
-    relocateChatTabsToChatGroup: (worktreeKey): boolean => {
-      const layout = get().layouts[worktreeKey];
-      if (!layout || chatPanelGroupId === null) {
-        return false;
-      }
-      const chatGroupId = chatPanelGroupId;
-      const work = startWork(layout);
-      if (work.groups[chatGroupId] === undefined) {
-        // Auxiliary windows are exempt, and a fixed topology never grows a
-        // group. Any other layout that lost its chat group (its last chat
-        // moved out before the rule applied) gets it back beside the first
-        // group that still holds a chat.
-        if (isAuxPanelLayoutKey(worktreeKey) || hasFixedTopology(worktreeKey)) {
-          return false;
-        }
-        const anchorGroupId = collectLeafOrder(work.grid).find((groupId) =>
-          work.groups[groupId]?.tabs.some((tab) => tab.kind === 'chat'),
-        );
-        const anchorView =
-          anchorGroupId !== undefined
-            ? work.leafViews.get(anchorGroupId)
-            : undefined;
-        if (anchorView === undefined) {
-          return false;
-        }
-        const chatView = createLeafView(chatGroupId);
-        work.grid.addView(
-          chatView,
-          Sizing.Split,
-          anchorView,
-          splitDirectionToGridDirection('left'),
-        );
-        work.leafViews.set(chatGroupId, chatView);
-        work.groups[chatGroupId] = { tabs: [], activePanelId: null };
-        work.revision += 1;
-      }
-      // The chat the user is looking at stays selected and focused.
-      const focusedPanelId =
-        work.activeGroupId !== null
-          ? (work.groups[work.activeGroupId]?.activePanelId ?? null)
-          : null;
-      const moved = workTakeTabs(
-        work,
-        hasFixedTopology(worktreeKey),
-        (groupId, tab) => groupId !== chatGroupId && tab.kind === 'chat',
-      );
-      if (moved.length === 0) {
-        return false;
-      }
-      workRouteChatsToChatGroup(
-        work,
-        chatGroupId,
-        moved,
-        focusedPanelId,
-        hasFixedTopology(worktreeKey),
-      );
       commitWork(worktreeKey, work);
       return true;
     },

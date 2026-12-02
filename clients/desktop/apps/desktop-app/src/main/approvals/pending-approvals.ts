@@ -74,7 +74,7 @@ export function hasPendingApprovalForChat(
 export interface ApprovalResponder {
   /** Stable id of the answering sender, for replay detection. */
   readonly id: string;
-  /** The sender and the window it acts for (`approvalOwnersFor`). */
+  /** The actual sender first, followed by any window it acts for. */
   readonly owners: readonly object[];
   /**
    * A remote controller's bridge answers (CAN-7865): it settles only a

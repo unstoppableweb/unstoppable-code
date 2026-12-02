@@ -17,6 +17,7 @@ import {
   oneWindowInvocationAllowed,
   oneWindowSendAllowed,
   ONE_WINDOW_REQUEST_FIELDS,
+  ONE_WINDOW_ORGANIZE_CHANNELS,
   oneWindowControllerProfile,
 } from '../channels';
 import { buildPairingLink, parsePairingFragment } from '../pairing-link';
@@ -152,17 +153,222 @@ it('holds one-window desktop controllers to their own floor and a reviewed list 
   expect(oneWindowChannelAllowed('')).toBe(false);
 });
 
+it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-8093)", () => {
+  const scope = { workspaceLocalId: 'shop' };
+  const allowed = (channel: string, request: unknown): boolean =>
+    oneWindowInvocationAllowed(channel, [request]);
+  expect([...ONE_WINDOW_ORGANIZE_CHANNELS].sort()).toEqual([
+    'sidebar-item-groups:create',
+    'sidebar-item-groups:move-item',
+    'sidebar-item-groups:ungroup',
+    'sidebar-item-groups:update',
+    'worktree:set-hidden',
+    'worktree:set-pinned',
+  ]);
+  // Each edit, as the main window sends it.
+  expect(allowed('sidebar-item-groups:create', { scope, itemId: 'task' })).toBe(
+    true,
+  );
+  expect(
+    allowed('sidebar-item-groups:create', {
+      scope,
+      itemId: 'task',
+      name: 'Release',
+      color: 'categorical-2',
+      labelHidden: false,
+    }),
+  ).toBe(true);
+  expect(
+    allowed('sidebar-item-groups:update', {
+      scope,
+      groupId: 'grp-release',
+      name: 'Shipped',
+      color: 'categorical-3',
+      collapsed: true,
+    }),
+  ).toBe(true);
+  expect(
+    allowed('sidebar-item-groups:ungroup', { scope, groupId: 'grp-release' }),
+  ).toBe(true);
+  expect(
+    allowed('sidebar-item-groups:move-item', {
+      scope,
+      itemId: 'task',
+      groupId: 'grp-release',
+    }),
+  ).toBe(true);
+  expect(
+    allowed('sidebar-item-groups:move-item', {
+      scope,
+      itemId: 'task',
+      groupId: null,
+    }),
+  ).toBe(true);
+  const task = { projectId: 'shop', worktreeId: 'task' };
+  expect(allowed('worktree:set-pinned', { ...task, pinned: true })).toBe(true);
+  expect(allowed('worktree:set-hidden', { ...task, hidden: false })).toBe(true);
+
+  // Refused: an unknown scope, the App Advisor's, another computer's ids.
+  for (const bad of [
+    { appAdvisor: true },
+    { workspaceLocalId: 'shop', appAdvisor: true },
+    { workspaceLocalId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' },
+    { projectId: 'shop' },
+    'shop',
+  ])
+    expect(
+      allowed('sidebar-item-groups:create', { scope: bad, itemId: 'task' }),
+    ).toBe(false);
+  // Refused: an over-long, empty or control-character name; an unknown color.
+  // A name far past the limit is refused as fast as one just past it: its
+  // length is checked before it is split into characters.
+  for (const name of ['x'.repeat(81), 'x'.repeat(4_000_000), '   ', 'a\nb'])
+    expect(
+      allowed('sidebar-item-groups:update', {
+        scope,
+        groupId: 'grp-release',
+        name,
+      }),
+    ).toBe(false);
+  // Allowed: a name at the limit counted in characters, as the host trims
+  // it, and a cleared name, which the host turns back into the default.
+  for (const name of ['x'.repeat(80), '🚀'.repeat(80), ''])
+    expect(
+      allowed('sidebar-item-groups:update', {
+        scope,
+        groupId: 'grp-release',
+        name,
+      }),
+    ).toBe(true);
+  expect(
+    allowed('sidebar-item-groups:update', {
+      scope,
+      groupId: 'grp-release',
+      name: '🚀'.repeat(81),
+    }),
+  ).toBe(false);
+  // A new group is never created with a cleared name.
+  expect(
+    allowed('sidebar-item-groups:create', { scope, itemId: 'task', name: '' }),
+  ).toBe(false);
+  expect(
+    allowed('sidebar-item-groups:create', {
+      scope,
+      itemId: 'task',
+      color: 'chartreuse',
+    }),
+  ).toBe(false);
+  // Refused: a group id that isn't one, an update that changes nothing,
+  // and any field outside the shape.
+  expect(
+    allowed('sidebar-item-groups:ungroup', { scope, groupId: 'release' }),
+  ).toBe(false);
+  expect(
+    allowed('sidebar-item-groups:update', { scope, groupId: 'grp-release' }),
+  ).toBe(false);
+  expect(
+    allowed('worktree:set-pinned', { ...task, pinned: true, label: 'x' }),
+  ).toBe(false);
+  expect(allowed('worktree:set-hidden', { ...task, hidden: 'yes' })).toBe(
+    false,
+  );
+  // Refused: a position. A move appends; a group's order stays that
+  // computer's, and whole groups never move from here.
+  expect(
+    allowed('sidebar-item-groups:move-item', {
+      scope,
+      itemId: 'task',
+      groupId: 'grp-release',
+      before: 'other',
+    }),
+  ).toBe(false);
+  expect(
+    allowed('sidebar-item-groups:move-item', { scope, itemId: 'task' }),
+  ).toBe(false);
+  expect(oneWindowChannelAllowed('sidebar-item-groups:move-group')).toBe(false);
+  // Edits are invokes, never sends, and take exactly one request.
+  expect(
+    oneWindowSendAllowed('worktree:set-pinned', [{ ...task, pinned: true }]),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed('worktree:set-pinned', [
+      { ...task, pinned: true },
+      {},
+    ]),
+  ).toBe(false);
+  // A host that doesn't announce the capability serves none of them.
+  expect(oneWindowChannelsFor(['sidebar', 'chats'])).not.toContain(
+    'worktree:set-pinned',
+  );
+  // `organize` alone is exactly #11333's membership, pin and hide edits, so
+  // a controller that never reads `organizeGroups` behaves as it did there;
+  // creating and editing a group need `organizeGroups` (CAN-8400).
+  expect([...oneWindowChannelsFor(['organize'])].sort()).toEqual([
+    'sidebar-item-groups:move-item',
+    'sidebar-item-groups:ungroup',
+    'worktree:set-hidden',
+    'worktree:set-pinned',
+  ]);
+  expect([...oneWindowChannelsFor(['organizeGroups'])].sort()).toEqual([
+    'sidebar-item-groups:create',
+    'sidebar-item-groups:update',
+  ]);
+  const organizeOnly = new Set(['organize']);
+  const both = new Set(['organize', 'organizeGroups']);
+  const create = [{ scope, itemId: 'task' }];
+  const update = [{ scope, groupId: 'grp-release', collapsed: true }];
+  for (const [channel, args] of [
+    ['sidebar-item-groups:create', create],
+    ['sidebar-item-groups:update', update],
+  ] as const) {
+    expect(oneWindowInvocationAllowed(channel, args, organizeOnly)).toBe(false);
+    expect(oneWindowInvocationAllowed(channel, args, both)).toBe(true);
+  }
+  expect(
+    oneWindowInvocationAllowed(
+      'sidebar-item-groups:ungroup',
+      [{ scope, groupId: 'grp-release' }],
+      organizeOnly,
+    ),
+  ).toBe(true);
+});
+
+it("reads a paired computer's plugin catalog only under its own capability, for one project id (CAN-8379)", () => {
+  expect([...oneWindowChannelsFor(['pluginCatalog'])]).toEqual([
+    'plugin-catalog:list',
+  ]);
+  // A host that announces `settings` without this read never serves it.
+  expect(oneWindowChannelsFor(['settings'])).not.toContain(
+    'plugin-catalog:list',
+  );
+  expect(
+    oneWindowInvocationAllowed('plugin-catalog:list', [{ projectId: 'shop' }]),
+  ).toBe(true);
+  for (const args of [
+    [],
+    [{}],
+    [{ projectId: 'shop', worktreeId: 'release' }],
+    [{ projectId: 'shop', providerType: 'claude' }],
+    [{ projectId: 42 }],
+    [{ projectId: 'shop' }, { projectId: 'shop' }],
+  ])
+    expect(oneWindowInvocationAllowed('plugin-catalog:list', args)).toBe(false);
+});
+
 it('holds every one-window call that changes something to a field allowlist (CAN-7854)', () => {
   const readOnly = new Set<string>([
     ...ONE_WINDOW_CAPABILITY_CHANNELS.sidebar,
     ...ONE_WINDOW_CAPABILITY_CHANNELS.chats,
     ...ONE_WINDOW_CAPABILITY_CHANNELS.composer,
     ...ONE_WINDOW_CAPABILITY_CHANNELS.approvals,
+    ...ONE_WINDOW_CAPABILITY_CHANNELS.pluginCatalog,
   ]);
   for (const channel of ONE_WINDOW_CONTROLLER_CHANNELS) {
     if (readOnly.has(channel)) continue;
     expect(
-      channel === 'chat:command' || ONE_WINDOW_REQUEST_FIELDS.has(channel),
+      channel === 'chat:command' ||
+        ONE_WINDOW_REQUEST_FIELDS.has(channel) ||
+        ONE_WINDOW_ORGANIZE_CHANNELS.has(channel),
     ).toBe(true);
   }
   // Every allowlist names a channel on the list, so none is dead.

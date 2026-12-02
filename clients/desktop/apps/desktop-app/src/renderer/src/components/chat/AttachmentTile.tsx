@@ -1,9 +1,6 @@
 import { ControlButton } from '@canopy/ui-shared/components';
 import type { JSX, ReactNode } from 'react';
-import {
-  ComposerAttachmentSurface,
-  IMAGE_THUMBNAIL_EDGE_CLASS,
-} from '@canopy/ui-shared/components';
+import { ComposerAttachmentSurface } from '@canopy/ui-shared/components';
 import { CloseIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
@@ -32,25 +29,6 @@ export function AttachmentTileRemoveButton({
     >
       <CloseIcon size="sm" />
     </ControlButton>
-  );
-}
-
-/** An image attachment: a square thumbnail, blocked from session replay. */
-export function AttachmentImageTile({
-  children,
-}: {
-  /** The thumbnail, once it has loaded. */
-  readonly children?: ReactNode;
-}): JSX.Element {
-  return (
-    <ComposerAttachmentSurface kind="image">
-      {children}
-      <span
-        aria-hidden
-        data-testid="attachment-image-edge"
-        className={IMAGE_THUMBNAIL_EDGE_CLASS}
-      />
-    </ComposerAttachmentSurface>
   );
 }
 

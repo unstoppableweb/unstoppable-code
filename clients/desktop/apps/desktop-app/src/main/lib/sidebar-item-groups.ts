@@ -82,6 +82,11 @@ export class SidebarItemGroupsVersionError extends Error {
 /** `readOnly` skips quarantining an unreadable file; its owner does that. */
 export interface SidebarItemGroupsReadOptions {
   readOnly?: boolean;
+  /**
+   * Runs just before an unreadable file is set aside; throwing leaves it and
+   * its recovery copies as they were (CAN-8380).
+   */
+  beforeQuarantine?: () => void;
 }
 
 export async function readSidebarItemGroupsEnvelope(
@@ -110,6 +115,7 @@ export async function readSidebarItemGroupsEnvelope(
   const parsed = parseSidebarItemGroupsFile(value, { liveItemIds: [] });
   if (parsed.status === 'malformed' || parsed.status === 'missing') {
     if (options?.readOnly) return undefined;
+    options?.beforeQuarantine?.();
     await rename(path, `${path}.corrupt-${Date.now()}-${randomUUID()}`);
     await pruneDamagedCopies(
       damagedCopiesOf(path, '.corrupt-', { uniqueTail: true }),
@@ -149,10 +155,19 @@ export async function readSidebarItemGroupsViews(
   };
 }
 
+export interface SidebarItemGroupsWriteOptions {
+  /**
+   * Runs once the new file is staged, just before it is installed and again
+   * before each install retry; throwing abandons the write.
+   */
+  beforeInstall?: () => void;
+}
+
 export async function writeSidebarItemGroups(
   workspaceId: string,
   groups: readonly SidebarItemGroup[],
   inventory: SidebarGroupInventory,
+  options?: SidebarItemGroupsWriteOptions,
 ): Promise<void> {
   // Refuse to overwrite future data, including data installed externally since
   // the preceding read. Transient I/O failures also abort the mutation.
@@ -168,7 +183,16 @@ export async function writeSidebarItemGroups(
   const text = JSON.stringify(value, null, 2);
   await mkdir(dirname(path), { recursive: true });
   await waitForE2eGroupWriteFence(path);
-  await writeFileAtomically(path, text, { encoding: 'utf8' });
+  const beforeInstall = options?.beforeInstall;
+  await writeFileAtomically(path, text, {
+    encoding: 'utf8',
+    ...(beforeInstall && {
+      beforeInstall: (): Promise<void> => {
+        beforeInstall();
+        return Promise.resolve();
+      },
+    }),
+  });
   envelopes.set(path, { text, value });
   pendingChanges.add(workspaceId);
 }

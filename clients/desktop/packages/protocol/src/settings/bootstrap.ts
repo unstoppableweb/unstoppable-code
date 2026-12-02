@@ -58,9 +58,10 @@ export const settingsOrganizationBootstrapSchema = z.looseObject({
   /** @deprecated Retained for shipped clients, which require it; the server always sends `true`. */
   freeAccess: z.boolean(),
   /**
-   * The GitHub App is connected. A lapsed organization keeps Integrations on
-   * the rail only to disconnect it. Absent from servers before this field;
-   * hosts then treat the state as unknown.
+   * The GitHub App is connected. Shipped clients keep a lapsed
+   * organization's Integrations on the rail only to disconnect it; current
+   * hosts no longer read it, since Integrations also holds the shared
+   * connections (CAN-8437). Absent from servers before this field.
    */
   githubConnected: z.boolean().optional(),
   /**

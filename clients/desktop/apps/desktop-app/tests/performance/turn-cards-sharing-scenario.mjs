@@ -286,6 +286,10 @@ export async function prepareTurnCardsSharing(
     releaseLike,
     workspaceId,
     worktreeId,
+    worktreeStorageKey,
+    // The worktree id share sources name: the UUID, or the storage key on a
+    // build from before CAN-8003 (see `publishSharedFiles`).
+    sourceWorktreeId: worktreeId,
     turns,
     changedFiles: turns * CHANGED_FILES_PER_TURN,
     chips: turns * CHIPS_PER_TURN,
@@ -299,7 +303,7 @@ function sourceFor(fixture, relativePath) {
   return {
     type: 'workspaceFile',
     projectId: fixture.workspaceId,
-    worktreeId: fixture.worktreeId,
+    worktreeId: fixture.sourceWorktreeId,
     fileRootLocalId: fixture.workspaceId,
     relativePath,
   };
@@ -317,6 +321,10 @@ async function mockCounters(apiKey) {
 /**
  * Shares the fixture's shared files. Main may still be applying the new
  * account when the first call arrives, so an unavailable answer retries.
+ * A build from before CAN-8003 names worktrees by storage key, not UUID, so
+ * it can't find the UUID's worktree: the sources then name the storage key,
+ * here and in the direct round trips, and the pair against such a baseline
+ * (CAN-8327) runs the same journey.
  */
 async function publishSharedFiles(page, fixture) {
   const deadline = Date.now() + PUBLISH_TIMEOUT_MS;
@@ -341,6 +349,14 @@ async function publishSharedFiles(page, fixture) {
         },
       );
       if (result.ok) break;
+      if (
+        result.kind === 'not_found' &&
+        fixture.worktreeStorageKey !== undefined &&
+        fixture.sourceWorktreeId !== fixture.worktreeStorageKey
+      ) {
+        fixture.sourceWorktreeId = fixture.worktreeStorageKey;
+        continue;
+      }
       if (
         Date.now() > deadline ||
         !String(result.kind).includes('capability_unavailable')

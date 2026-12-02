@@ -1,9 +1,14 @@
 'use client';
 
-import type { ComponentType, JSX, ReactNode } from 'react';
+import { useMemo, type ComponentType, type JSX, type ReactNode } from 'react';
+import {
+  deriveWorkflowTargetBots,
+  useSharedBotsSnapshot,
+} from '@canopy/app-state/bots';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
+  BotGlyph,
   Button,
   DataTableBody,
   DataTableCell,
@@ -24,6 +29,7 @@ import {
   Tooltip,
   WorkflowLastRunText,
   pageFilter,
+  useBotIdentity,
 } from '@canopy/ui-shared/components';
 import {
   AppAdvisorIcon,
@@ -162,6 +168,57 @@ const LIBRARY_MENU_ROWS: Readonly<
 export interface WorkflowStepChainProps {
   readonly trigger: WorkflowTriggerKind;
   readonly steps: readonly WorkflowStepGlyph[];
+  /** The custom Bot an Ask step asks (BOTS-15): its glyph replaces the icon. */
+  readonly askBotId?: string;
+}
+
+/**
+ * A Bot's display name: the directory's (while Bots are on), the built-in
+ * Bot's, or `undefined` when the host cannot name it.
+ */
+function useBotName(botId: string | undefined): string | undefined {
+  const identity = useBotIdentity(botId);
+  if (botId === undefined) return undefined;
+  return (
+    identity?.name ??
+    (botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined)
+  );
+}
+
+/**
+ * An Ask step aimed at a custom Bot: "Ask {Bot}" with the Bot's glyph while
+ * Bots are on, otherwise the plain Ask glyph and "Ask a Bot".
+ */
+function AskBotStep({ botId }: { readonly botId: string }): JSX.Element {
+  const identity = useBotIdentity(botId);
+  return (
+    <span
+      // The title names the Bot, which is user-authored.
+      className={`flex ${REPLAY_MASK_CLASS}`}
+      title={identity ? `Ask ${identity.name}` : 'Ask a Bot'}
+      data-step="advisor"
+      data-step-bot={identity ? botId : undefined}
+    >
+      {identity ? (
+        <BotGlyph value={identity.glyph} size="xs" />
+      ) : (
+        <AppAdvisorIcon size="sm" aria-hidden="true" />
+      )}
+    </span>
+  );
+}
+
+/** The summary of a row whose Ask step asks a custom Bot (BOTS-15). */
+function AskBotSummary({ botId }: { readonly botId: string }): JSX.Element {
+  const name = useBotName(botId);
+  // A Bot's name is user-authored, so session replay masks it.
+  return name === undefined ? (
+    <>Ask a Bot</>
+  ) : (
+    <>
+      Ask <span className={REPLAY_MASK_CLASS}>{name}</span>
+    </>
+  );
 }
 
 /**
@@ -171,6 +228,7 @@ export interface WorkflowStepChainProps {
 export function WorkflowStepChain({
   trigger,
   steps,
+  askBotId,
 }: WorkflowStepChainProps): JSX.Element {
   const { shown, more } = truncateStepChain(steps);
   return (
@@ -193,6 +251,14 @@ export function WorkflowStepChain({
         />
       ) : null}
       {shown.map((step, index) => {
+        if (step === 'advisor' && askBotId !== undefined)
+          return (
+            <AskBotStep
+              // Steps repeat, so position is the only stable identity.
+              key={`${step}-${String(index)}`}
+              botId={askBotId}
+            />
+          );
         const Icon = STEP_GLYPHS[step];
         return (
           <span
@@ -291,21 +357,35 @@ export function WorkflowsLibraryTable({
 }
 
 /**
- * The Runs in cell (CAN-8107): the built-in Bot's label, a project's name,
- * `Several` across schedules that disagree, or a dash. A custom Bot's
- * name is not known to the Library yet, so it reads as a dash too rather
- * than its id.
+ * The Runs in cell (CAN-8107): a Bot's name (a custom Bot's with its glyph,
+ * while Bots are on), a project's name, `Several` across schedules that
+ * disagree, or a dash. A custom Bot the host cannot name reads as a dash
+ * rather than its id.
  */
 function WorkflowRunsInText({
   runsIn,
 }: {
   readonly runsIn: WorkflowLibraryRunsIn | undefined;
 }): JSX.Element {
+  const botId = runsIn?.kind === 'bot' ? runsIn.botId : undefined;
+  const identity = useBotIdentity(
+    botId === APP_ADVISOR_BOT_ID ? undefined : botId,
+  );
   const dash = <span className="fg-quaternary">—</span>;
   if (runsIn === undefined || runsIn.kind === 'none') return dash;
   if (runsIn.kind === 'several')
     return <span className="fg-secondary">Several</span>;
   if (runsIn.kind === 'bot') {
+    if (runsIn.name === undefined && identity !== null)
+      return (
+        <span className="flex min-w-0 items-center gap-1.5 fg-secondary">
+          <BotGlyph value={identity.glyph} size="xs" />
+          {/* A Bot's name is user-authored. */}
+          <span className={`truncate ${REPLAY_MASK_CLASS}`}>
+            {identity.name}
+          </span>
+        </span>
+      );
     const name =
       runsIn.name ??
       (runsIn.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined);
@@ -332,9 +412,9 @@ const MAKER_LINES = {
 /** The Library table's column heads. */
 /**
  * The "Made by" line under a workflow's name (BOTS-17): "Made by you", "Made
- * by an agent in storefront", "Made by Orchestrator". Only the built-in Bot
- * is named here; a custom Bot reads as "a Bot" until Bot names reach the
- * Library. With `line: 'changed'`, the quiet note under it (D14): "Changed
+ * by an agent in storefront", "Made by Orchestrator". A custom Bot is named
+ * while Bots are on (BOTS-15), and reads as "a Bot" otherwise. With
+ * `line: 'changed'`, the quiet note under it (D14): "Changed
  * by Orchestrator", "Changed by an agent in storefront". With `line:
  * 'added'`, a schedule's "Added by" line (CAN-7409), worded as on a
  * workflow's Trigger tab.
@@ -346,12 +426,20 @@ function WorkflowMadeByLine({
   readonly maker: WorkflowLibraryMaker;
   readonly line?: 'made' | 'changed' | 'added';
 }): JSX.Element {
+  const botName = useBotName(maker.kind === 'bot' ? maker.botId : undefined);
   let who: ReactNode;
   if (maker.kind === 'you') who = 'you';
   else if (maker.kind === 'bot')
     who =
       maker.name ??
-      (maker.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : 'a Bot');
+      (botName === undefined ? (
+        'a Bot'
+      ) : maker.botId === APP_ADVISOR_BOT_ID ? (
+        botName
+      ) : (
+        // A custom Bot's name is user-authored, so session replay masks it.
+        <span className={REPLAY_MASK_CLASS}>{botName}</span>
+      ));
   else if (maker.projectName === undefined) who = 'an agent';
   else
     // A project's title is user-authored, so session replay masks it.
@@ -595,9 +683,19 @@ export function WorkflowsLibraryTableRow({
             {row.name}
           </span>
           <span className="flex min-w-0 items-center gap-2 text-xs fg-tertiary">
-            <WorkflowStepChain trigger={leadTrigger} steps={row.steps} />
+            <WorkflowStepChain
+              trigger={leadTrigger}
+              steps={row.steps}
+              {...(row.askBotId !== undefined
+                ? { askBotId: row.askBotId }
+                : {})}
+            />
             <span className="truncate" data-testid="workflows-library-summary">
-              <span className={REPLAY_MASK_CLASS}>{row.summary}</span>
+              {row.askBotId !== undefined ? (
+                <AskBotSummary botId={row.askBotId} />
+              ) : (
+                <span className={REPLAY_MASK_CLASS}>{row.summary}</span>
+              )}
               {row.sourceLabel ? (
                 <>
                   {row.summary ? ' · ' : ''}
@@ -784,6 +882,27 @@ export interface WorkflowsLibraryToolbarProps {
 }
 
 /**
+ * The filters a Library applies and shows (BOTS-15). A Bot filter counts
+ * only while the Bot filter lists that Bot: with Bots off in Labs, or once
+ * the picked Bot is deleted or archived, the menu cannot show it, so it must
+ * not hide rows either. The host's stored choice is kept, so it applies
+ * again when its Bot is back.
+ */
+export function useShownLibraryFilters(
+  filters: WorkflowLibraryFilters,
+): WorkflowLibraryFilters {
+  const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
+  return useMemo(() => {
+    const { bot } = filters;
+    const listed =
+      bot === null ||
+      (bots !== null &&
+        (bot === APP_ADVISOR_BOT_ID || bots.some((b) => b.botId === bot)));
+    return listed ? filters : { ...filters, bot: null };
+  }, [bots, filters]);
+}
+
+/**
  * Library search. The Trigger / Status / Project / Source filters with
  * counts sit behind one Filter dropdown after the field (more than fit
  * inline), then the sort; while there is a query the field shows how many
@@ -802,6 +921,8 @@ export function WorkflowsLibraryToolbar({
   total,
   matched,
 }: WorkflowsLibraryToolbarProps): JSX.Element {
+  // BOTS-15: the Bot filter, only while Bots are on in Labs.
+  const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
   const pageFilters = [
     pageFilter<WorkflowTriggerKind>({
       key: 'trigger',
@@ -872,6 +993,38 @@ export function WorkflowsLibraryToolbar({
       testId: 'workflows-library-filter-project',
       replayPrivacy: { maskClassName: REPLAY_MASK_CLASS },
     }),
+    ...(bots !== null
+      ? [
+          pageFilter<string>({
+            key: 'bot',
+            title: 'Bot',
+            groupIcon: <AppAdvisorIcon />,
+            anyLabel: 'Any Bot',
+            options: [
+              {
+                value: APP_ADVISOR_BOT_ID,
+                label: ORCHESTRATOR_LABEL,
+                count: counts.bots[APP_ADVISOR_BOT_ID] ?? 0,
+              },
+              ...bots.map((bot) => ({
+                value: bot.botId,
+                label: bot.name,
+                count: counts.bots[bot.botId] ?? 0,
+              })),
+            ],
+            selected: filters.bot === null ? [] : [filters.bot],
+            onToggle: (bot): void =>
+              onFiltersChange({
+                ...filters,
+                bot: filters.bot === bot ? null : bot,
+              }),
+            onClear: (): void => onFiltersChange({ ...filters, bot: null }),
+            testId: 'workflows-library-filter-bot',
+            // A Bot's name is user-authored.
+            replayPrivacy: { maskClassName: REPLAY_MASK_CLASS },
+          }),
+        ]
+      : []),
     pageFilter<WorkflowLibrarySource>({
       key: 'source',
       title: 'Source',
@@ -938,6 +1091,7 @@ export function WorkflowsLibraryToolbar({
               project: null,
               source: null,
               madeBy: null,
+              bot: null,
             })
           }
           testId="workflows-library-filter"

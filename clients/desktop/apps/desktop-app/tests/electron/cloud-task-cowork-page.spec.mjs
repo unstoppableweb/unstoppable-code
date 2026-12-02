@@ -1087,7 +1087,12 @@ test("a cloud chat's deliverable saves through main's save dialog, and opens fro
         return { canceled: false, filePath };
       };
     }, chosen);
-    await window.getByTestId('file-viewer-cloud-download').first().click();
+    // Download sits behind the file viewer header's ⋯ (CAN-8480).
+    await window.getByTestId('file-viewer-more').first().click();
+    await window
+      .getByTestId('file-viewer-more-menu')
+      .getByTestId('file-viewer-cloud-download')
+      .click();
     await expect
       .poll(() => (existsSync(chosen) ? readFileSync(chosen, 'utf8') : null), {
         timeout: 15_000,

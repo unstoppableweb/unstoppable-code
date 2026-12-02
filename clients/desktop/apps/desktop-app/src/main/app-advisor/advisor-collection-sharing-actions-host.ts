@@ -7,8 +7,8 @@ import {
   memberOrganizationIds,
   selectedOrganizationId,
 } from './advisor-sharing-actions-host';
-import { chatDriver } from '../remote-control/host/chat-drivers';
 import { mainSharedImportPort } from './shared-import-port';
+import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
 
 /**
  * The owners behind App Advisor's collection sharing actions (CAN-6003 part
@@ -17,14 +17,23 @@ import { mainSharedImportPort } from './shared-import-port';
  * organization context and memberships, and this chat's AskUserQuestion.
  */
 export function mainAdvisorCollectionSharingHost(options: {
-  chatId: string;
+  /**
+   * Whether the calling turn is another computer's (`isRemoteTurn`). Read
+   * after each confirmation, since another computer's answer makes the turn
+   * its own (CAN-8335).
+   */
+  resolveRemote: () => Promise<boolean>;
   requestUserAnswers: RequestPersonAnswers;
+  /** The import port for a principal; `mainSharedImportPort` by default. */
+  importPort?: (options: { remote: boolean }) => SharedImportPort;
 }): AdvisorCollectionSharingHost {
-  // A chat a controlling computer drives imported in that computer's window
-  // before, as a remote principal; its plugin installs stay one.
-  const port = mainSharedImportPort({
-    remote: chatDriver(options.chatId) !== null,
-  });
+  // A turn a controlling computer drives imported in that computer's window
+  // before, as a remote principal; its plugin installs stay one. Remote until
+  // a confirmation's answer reads the turn as this computer's, so a port
+  // built before then fails closed.
+  let remote = true;
+  const importPort = options.importPort ?? mainSharedImportPort;
+  const port = (): SharedImportPort => importPort({ remote });
   return {
     selectedOrganizationId,
     memberOrganizationIds,
@@ -37,8 +46,8 @@ export function mainAdvisorCollectionSharingHost(options: {
     editable: async (config) => {
       const [skills, marketplaces, { convertLocalCollectionToEditable }] =
         await Promise.all([
-          port.skills.loadSkills(),
-          port.plugins.loadMarketplaces(),
+          port().skills.loadSkills(),
+          port().plugins.loadMarketplaces(),
           import('@canopy/desktop-shared/collections/shared-collection-payload'),
         ]);
       if (!skills.success || !skills.data)
@@ -64,7 +73,7 @@ export function mainAdvisorCollectionSharingHost(options: {
         description: editable.description,
         items: editable.items,
         customSkillReader: (localSkillId) =>
-          port.skills.readRawSkill(localSkillId),
+          port().skills.readRawSkill(localSkillId),
       }),
     listShared: async (request) =>
       (
@@ -89,7 +98,7 @@ export function mainAdvisorCollectionSharingHost(options: {
     resolveImport: async (detail) =>
       (
         await import('@canopy/desktop-shared/lib/shared-import/shared-collection-import')
-      ).resolveSharedCollectionImport(port, detail),
+      ).resolveSharedCollectionImport(port(), detail),
     saveCollection: async (collection) =>
       (
         await import('../collections/collection-handlers')
@@ -98,7 +107,14 @@ export function mainAdvisorCollectionSharingHost(options: {
       (
         await import('../collections/collection-handlers')
       ).installCollectionPackageForCaller(request),
-    confirm: (question, labels) =>
-      askPersonToConfirm(options.requestUserAnswers, question, labels),
+    confirm: async (question, labels) => {
+      const answer = await askPersonToConfirm(
+        options.requestUserAnswers,
+        question,
+        labels,
+      );
+      remote = await options.resolveRemote().catch(() => true);
+      return answer;
+    },
   };
 }

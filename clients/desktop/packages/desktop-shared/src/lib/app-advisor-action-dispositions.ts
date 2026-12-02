@@ -364,6 +364,26 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     access: 'read',
     executor: 'project-bot',
   }),
+  // BOTS-21: the calling Bot's own task monitors, in the Bots data store.
+  'bots.monitor.list': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'project-bot',
+  }),
+  'bots.monitor.start': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
+  'bots.monitor.stop': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
+  }),
   // CAN-8128: records a proposal only; the person's accept writes the Bot.
   'bots.propose': Object.freeze({
     kind: 'core',
@@ -908,6 +928,11 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     kind: 'legacy',
     access: 'write',
     grants: Object.freeze(['core.workspace.write'] as const),
+  }),
+  'experiments.get_choice': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'shared-engine',
   }),
   'experiments.set_enabled': Object.freeze({
     kind: 'core',

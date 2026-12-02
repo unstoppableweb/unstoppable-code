@@ -14,7 +14,7 @@ export function nativeAutomationTarget(
 ): WorkflowTarget | undefined {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return { kind: 'bot', botId: APP_ADVISOR_BOT_ID };
+      return { kind: 'bot', botId: action.botId ?? APP_ADVISOR_BOT_ID };
     case 'standalone_prompt':
       return projectWorkflowTarget(action.chatProjectId, action.workEntryId);
     case 'worktree_prompt':

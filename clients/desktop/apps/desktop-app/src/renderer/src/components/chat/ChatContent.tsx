@@ -1,5 +1,6 @@
 import {
   Surface,
+  ChatEmptyState,
   ComposerNoticeScope,
   ComposerNoticeStack,
   ComposerTrayProvider,
@@ -649,8 +650,8 @@ export function ChatContent({
                   {emptyStateCenter}
                 </div>
               ) : (
-                <div className="text-center text-s fg-secondary">
-                  Send a message to start working
+                <div className="my-auto w-full py-4">
+                  <ChatEmptyState />
                 </div>
               )}
             </div>

@@ -1147,10 +1147,14 @@ it.each(['traffic', 'idle'] as const)(
   },
 );
 
+// Saturation is real work: each 1 ms of fake time moves 64 KiB through the
+// record and the wire, so the real time grows with the fake time advanced
+// (about 0.5 s locally). The request timeout and the tail that outlives it are
+// kept short, and the test has a 30 s budget for loaded CI runners.
 it('a saturated attachment never holds back another terminal exit and its reply', async () => {
   jest.useFakeTimers();
   // The wire stays above high water: its reader takes only what b produces.
-  const f = reportHost({ wire: 1024 * 1024, requestTimeoutMs: 1_000 });
+  const f = reportHost({ wire: 1024 * 1024, requestTimeoutMs: 500 });
   const chunk = 'y'.repeat(64 * 1024);
   let producing = false;
   const reader = setInterval(() => f.pump(64 * 1024), 1);
@@ -1222,7 +1226,7 @@ it('a saturated attachment never holds back another terminal exit and its reply'
     expect(exitIndex).toBeGreaterThan(outputIndex);
     expect(replyIndex).toBeGreaterThan(exitIndex);
     // The host outlives the request timeout and b keeps streaming.
-    await jest.advanceTimersByTimeAsync(1_500);
+    await jest.advanceTimersByTimeAsync(750);
     expect(itemsAfterExit).toBeGreaterThan(0);
     expect(f.supervisor.isLive('b')).toBe(true);
   } finally {
@@ -1234,7 +1238,7 @@ it('a saturated attachment never holds back another terminal exit and its reply'
     clearInterval(reader);
     jest.useRealTimers();
   }
-});
+}, 30_000);
 
 it.each(['exit', 'host-loss'] as const)(
   'announces lifecycle before attachment completion on %s',

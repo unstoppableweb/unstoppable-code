@@ -23,7 +23,7 @@ export {
  * serve through `w5-read-cache-server.ts`, which keeps them from loading
  * this adapter. Kept out of `w5-read-cache.ts`, which main loads lazily, so
  * the composition root does not load the cache. Retained as Electron main's
- * client cache (CAN-7153 q-1); CAN-8359 routes these reads to the daemon.
+ * client cache (CAN-7153 q-1) until W15 (CAN-3795).
  */
 
 /** Flip builds outside Windows; elsewhere every reader keeps today's path. */

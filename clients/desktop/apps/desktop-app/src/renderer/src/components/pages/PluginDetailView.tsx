@@ -54,7 +54,10 @@ import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { computePluginShareableRef } from '@/hooks/useUnifiedTableData';
 import { SharePluginModal } from '@/components/plugins/SharePluginModal';
-import { pluginNeedsInstall } from '../../lib/pluginInstallStatus';
+import {
+  pluginNeedsInstall,
+  withoutStaleListingStatus,
+} from '../../lib/pluginInstallStatus';
 import type { MarketplaceShareAction } from '@canopy/ui-shared/lib';
 import { officialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { formatDate } from '../../lib/format';
@@ -72,7 +75,7 @@ const installedPluginHarnessRows = pluginInfoHarnessRows;
 
 /** Desktop IPC adapter for the browser-safe shared full-plugin composition. */
 export function PluginDetailView({
-  plugin,
+  plugin: listedPlugin,
   marketplace,
   onBack,
   onPluginUpdated,
@@ -136,6 +139,14 @@ export function PluginDetailView({
   /** Installed MCP rows hidden behind this plugin; each opens its settings. */
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[];
 }): JSX.Element {
+  const discoveryEnabled = useCustomizeDiscoveryEnabled();
+  // Every parent hands over its cached row: with New Customize off, the page
+  // reads it without a status only a New Customize refresh stated.
+  const plugin = useMemo(
+    () =>
+      withoutStaleListingStatus(marketplace, listedPlugin, discoveryEnabled),
+    [discoveryEnabled, listedPlugin, marketplace],
+  );
   const [shareOpen, setShareOpen] = useState(false);
   const [compatibilityError, setCompatibilityError] = useState('');
   const { requestShare, shareGateModal } = useShareAccess();
@@ -167,7 +178,6 @@ export function PluginDetailView({
   const [recordedAutoInstallError, setRecordedAutoInstallError] = useState('');
   // One Add for every harness (CAN-6816): New Customize only.
   const installForHarnesses = useItemHarnessInstall();
-  const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const [harnessInstallNotice, setHarnessInstallNotice] = useState('');
   // The plugin as this page last rendered it: a change made while harness
   // discovery runs (Codex compatibility turned off, say) must survive the

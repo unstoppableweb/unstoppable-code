@@ -1,6 +1,6 @@
 import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import { execFile } from 'node:child_process';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -43,6 +43,7 @@ import type {
 import { isPrMergeQueuePhase } from '../../types/github';
 import { REMOTE_CONTROL_PULL_REQUEST_CHECK_EXECUTION_STATES } from '@canopy/protocol/remote-control/shell';
 import { getWorkspaceItem } from './workspace-cli-reads';
+import { cliRecordFileExists, readCliRecordFile } from './cli-record-images';
 import { listCodeGraphWorktreeRepositories } from '@canopy/code-graph/host/worktree-repositories';
 import type { CodeGraphRepositoryInput } from '@canopy/code-graph/types/code-graph';
 import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
@@ -707,7 +708,7 @@ export async function readWorktrees(
     const list = readWorktreeList(
       {
         state: 'present',
-        raw: await readFile(getWorktreesFilePath(workspaceId), 'utf8'),
+        raw: await readCliRecordFile(getWorktreesFilePath(workspaceId)),
       },
       workspaceId,
     );
@@ -731,7 +732,7 @@ export async function resolveWorktreeCliReference(
   workspaceId: string,
   reference: string,
 ): Promise<{ id: string } | { error: string }> {
-  if (!(await pathExists(getWorktreesFilePath(workspaceId)))) {
+  if (!(await cliRecordFileExists(getWorktreesFilePath(workspaceId)))) {
     return { id: reference };
   }
   const resolved = resolveWorktreeReference(

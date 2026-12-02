@@ -26,10 +26,9 @@ export function botChatRow(
   snapshot: ChatStateSnapshot,
 ): BotChatRow {
   const bot = requireBot(botId);
+  // The Orchestrator's Primary too, while Bots are on (BOTS-20 slice 3).
   const role: BotChatRow['role'] =
-    bot.kind === 'custom' &&
-    taskId === BOT_PRIMARY_SCOPE_ID &&
-    readBotPrimary(botId)?.chatId === tab.id
+    taskId === BOT_PRIMARY_SCOPE_ID && readBotPrimary(botId)?.chatId === tab.id
       ? 'primary'
       : undefined;
   const { projectId, ...row } = projectChatRow(
@@ -111,7 +110,12 @@ export async function listBotChatRows(
     throw new DiscoveryError('not_found', 'Task was not found.');
   const items: BotChatRow[] = [];
 
-  if (bot.kind === 'custom') {
+  // A custom Bot's home chats; the Orchestrator's home lists only its
+  // Primary, and only while Bots are on and the Primary is named (BOTS-20).
+  const defaultBotHome =
+    bot.kind === 'default' &&
+    isBotPrimaryScopeTask(bot.botId, BOT_PRIMARY_SCOPE_ID);
+  if (bot.kind === 'custom' || defaultBotHome) {
     const homeRows: BotChatRow[] = [];
     const snapshot = await readTaskRuntimeSnapshot(
       bot.projectId,
@@ -120,6 +124,7 @@ export async function listBotChatRows(
     for (const tab of snapshot.tabsFile.tabs) {
       if (tab.kind === 'file') continue;
       const row = botChatRow(bot.botId, BOT_PRIMARY_SCOPE_ID, tab, snapshot);
+      if (defaultBotHome && row.role !== 'primary') continue;
       if (matchesChatFilters(action, row)) homeRows.push(row);
     }
     homeRows.sort(

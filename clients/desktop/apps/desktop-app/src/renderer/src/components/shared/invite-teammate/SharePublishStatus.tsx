@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { useId, type JSX } from 'react';
 import type { SharedContainerPublicationState } from '@canopy/desktop-shared/types';
 import {
   LoadingSpinner,
@@ -10,6 +10,7 @@ import {
   PUBLISHED_LABEL,
   PUBLISHING_LABEL,
   PUBLISH_FAILED_LABEL,
+  PUBLISH_RETRY_BLOCKED_LABEL,
   NOT_PUBLISHED_LABEL,
   containerNoun,
   publicationErrorRemedy,
@@ -45,6 +46,8 @@ export interface SharePublishIssueProps extends SharePublishStatusProps {
   budgetPush?: ShareBudgetPush;
   onRetry: () => void;
   retrying?: boolean;
+  /** No read can settle the scope a retry would write, so it is off. */
+  retryBlocked?: boolean;
 }
 
 type PublishView =
@@ -215,7 +218,9 @@ export function SharePublishIssue({
   budgetPush,
   onRetry,
   retrying = false,
+  retryBlocked = false,
 }: SharePublishIssueProps): JSX.Element | null {
+  const retryBlockedId = useId();
   const view = resolvePublishView({
     publicationState,
     serverRevision,
@@ -272,8 +277,9 @@ export function SharePublishIssue({
         <>
           <NoticeButton
             variant={offerBudgetPush ? 'secondary' : 'primary'}
-            disabled={retrying}
+            disabled={retrying || retryBlocked}
             busy={retrying}
+            {...(retryBlocked ? { 'aria-describedby': retryBlockedId } : {})}
             busyLabel="Trying again…"
             data-testid="shared-container-invite-modal-publication-retry"
             onClick={onRetry}
@@ -311,6 +317,17 @@ export function SharePublishIssue({
             ? `Access remains granted, but this ${noun}'s contents are not available to recipients.`
             : `Recipients can still access revision ${String(revision)}, but newer changes could not be published.`}
       </span>
+      {retryBlocked ? (
+        <>
+          {' '}
+          <span
+            id={retryBlockedId}
+            data-testid="shared-container-invite-modal-publication-retry-blocked"
+          >
+            {PUBLISH_RETRY_BLOCKED_LABEL}
+          </span>
+        </>
+      ) : null}
     </Notice>
   );
 }

@@ -1,6 +1,7 @@
 import { DeviceSettingsSections } from './CanopyTab';
 import {
   type JSX,
+  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -16,6 +17,7 @@ import {
 } from '@canopy/desktop-instrumentation/client';
 import { isWakeLockSupportedPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
+import { BYTES_PER_GIB } from '@canopy/desktop-shared/constants/preferences';
 import {
   ErrorState,
   SettingsButtonRow,
@@ -35,6 +37,7 @@ import {
   SettingsPage,
   SettingsRow,
   SettingsSection,
+  SettingsSubRow,
 } from './SettingsLayout';
 import { AgentDefaultsRows } from './advanced/AgentDefaultsRows';
 import {
@@ -58,6 +61,87 @@ const DIAGNOSTICS_TEST_ID = 'settings-tab-advanced-diagnostics';
 const SAVE_ERROR_MESSAGE = "Couldn't save this setting.";
 const LOAD_ERROR_MESSAGE = "Couldn't load these settings.";
 const MAX_ACTIVE_LIMIT = 100;
+/** The memory thresholds, in whole GiB as the fields take them. */
+const MIN_MEMORY_THRESHOLD_GIB = 1;
+const MAX_MEMORY_THRESHOLD_GIB = 1024;
+
+function bytesToWholeGib(bytes: number): number {
+  return Math.max(MIN_MEMORY_THRESHOLD_GIB, Math.round(bytes / BYTES_PER_GIB));
+}
+
+/** A dependent on/off setting under its parent row. */
+function SwitchSubRow({
+  checked,
+  label,
+  description,
+  testId,
+  onChange,
+}: Omit<SwitchRowProps, 'children'>): JSX.Element {
+  const id = useId();
+  return (
+    <SettingsSubRow
+      label={label}
+      htmlFor={id}
+      description={description}
+      control={
+        <ToggleSwitch
+          id={id}
+          checked={checked}
+          label={label}
+          onChange={onChange}
+          dataTestId={testId}
+        />
+      }
+    />
+  );
+}
+
+interface MemoryThresholdSubRowProps {
+  readonly label: string;
+  readonly description: string;
+  readonly valueBytes: number;
+  readonly min: number;
+  readonly max: number;
+  readonly testId: string;
+  readonly onCommit: (bytes: number) => void;
+}
+
+/**
+ * One memory threshold under the pause switch, in GiB (Hassan and Tommy,
+ * 2026-11-30: the redesign had left them at their defaults, so a large
+ * machine paused new work it could have run, with no way to raise the
+ * limit).
+ */
+function MemoryThresholdSubRow({
+  label,
+  description,
+  valueBytes,
+  min,
+  max,
+  testId,
+  onCommit,
+}: MemoryThresholdSubRowProps): JSX.Element {
+  const id = useId();
+  return (
+    <SettingsSubRow
+      label={label}
+      htmlFor={id}
+      description={description}
+      control={
+        <CommittedNumberField
+          id={id}
+          value={bytesToWholeGib(valueBytes)}
+          min={min}
+          max={max}
+          data-testid={testId}
+          onCommit={(value): void => {
+            if (value !== null) onCommit(value * BYTES_PER_GIB);
+          }}
+        />
+      }
+    />
+  );
+}
 const MAX_RETENTION_DAYS = 90;
 
 type AdvancedView = 'tab' | 'diagnostics';
@@ -87,6 +171,8 @@ interface SwitchRowProps {
   readonly description: string;
   readonly testId: string;
   readonly onChange: (checked: boolean) => void;
+  /** Dependent settings, as sub-rows under the switch. */
+  readonly children?: ReactNode;
 }
 
 /** One on/off setting: a switch on the row's trailing edge. */
@@ -96,6 +182,7 @@ function SwitchRow({
   description,
   testId,
   onChange,
+  children,
 }: SwitchRowProps): JSX.Element {
   const id = useId();
   return (
@@ -103,6 +190,7 @@ function SwitchRow({
       label={label}
       htmlFor={id}
       description={description}
+      {...(children === undefined ? {} : { children })}
       control={
         <ToggleSwitch
           id={id}
@@ -167,7 +255,9 @@ function NumberRow({
  * Merged here: the two "Limit active…" switches and their maximums (an empty
  * field is no limit), the Claude and Codex idle timeouts (one value), and the
  * memory guard's switch (its thresholds and idle-timeout bypass use their
- * defaults). Moved here: shell integration and log retention from General,
+ * defaults; the thresholds and the bypass came back as sub-rows on
+ * 2026-11-30, since every setting the old Performance tab had must stay
+ * available). Moved here: shell integration and log retention from General,
  * RTK from Models. Agent and MCP settings whose planned homes do not exist
  * yet wait in their own sections below.
  */
@@ -389,7 +479,50 @@ export function PerformanceTab(): JSX.Element {
             onChange={(next): void => {
               void save({ memoryPressureGuardEnabled: next });
             }}
-          />
+          >
+            {/* The thresholds apply whether or not new work pauses: the
+                warning and the resource monitor use them too. The warning
+                stays at least 1 GiB under the pause point. */}
+            <MemoryThresholdSubRow
+              label="Warn at"
+              description="GiB of memory in use."
+              valueBytes={prefs.memoryPressureWarningThresholdBytes}
+              min={MIN_MEMORY_THRESHOLD_GIB}
+              max={
+                bytesToWholeGib(prefs.memoryPressureCriticalThresholdBytes) - 1
+              }
+              testId="settings-memory-pressure-warning-gib"
+              onCommit={(bytes): void => {
+                void save({ memoryPressureWarningThresholdBytes: bytes });
+              }}
+            />
+            <MemoryThresholdSubRow
+              label="Pause at"
+              description="GiB of memory in use."
+              valueBytes={prefs.memoryPressureCriticalThresholdBytes}
+              min={
+                bytesToWholeGib(prefs.memoryPressureWarningThresholdBytes) + 1
+              }
+              max={MAX_MEMORY_THRESHOLD_GIB}
+              testId="settings-memory-pressure-critical-gib"
+              onCommit={(bytes): void => {
+                void save({ memoryPressureCriticalThresholdBytes: bytes });
+              }}
+            />
+            <SwitchSubRow
+              checked={
+                prefs.bypassCodexAppServerIdleTimeoutUnderCriticalPressure
+              }
+              label="Close idle Codex servers early at the pause point"
+              description="Frees memory sooner instead of waiting for the idle timeout."
+              testId="settings-bypass-codex-idle-timeout-under-critical-pressure"
+              onChange={(next): void => {
+                void save({
+                  bypassCodexAppServerIdleTimeoutUnderCriticalPressure: next,
+                });
+              }}
+            />
+          </SwitchRow>
         </SettingsGroup>
       </SettingsSection>
 

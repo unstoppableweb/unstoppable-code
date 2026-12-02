@@ -439,6 +439,7 @@ export function createDesktopWorkflowsPanelClient(): WorkflowsPanelClient {
             project: projectName,
             worktree: () => undefined,
             chat: () => undefined,
+            bot: () => undefined,
             watcherDestination: () => undefined,
           },
         }).slice(0, RUNS_MAX_ROWS);

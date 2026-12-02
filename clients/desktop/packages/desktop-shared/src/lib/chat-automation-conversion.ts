@@ -13,7 +13,13 @@
  * it. A run restriction isn't converted: a valid one is the chat action's own
  * single context, which desktop main checks before it drops it (CAN-5479).
  */
-import { APP_ADVISOR_BOT_ID } from '@canopy/agent-actions/families/bots/actions';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotId,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-alias-model';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import type {
@@ -754,10 +760,12 @@ function steps(
     }
     case 'app_advisor_prompt': {
       const bot = { bot_id: input('bot_id') };
+      // The converting alias (BOTS-15): no botId is the default Bot.
+      const botId = action.botId ?? APP_ADVISOR_BOT_ID;
       if (action.workEntryId !== undefined) {
         const taskId = input('task_id');
         return {
-          inputs: { bot_id: APP_ADVISOR_BOT_ID, task_id: action.workEntryId },
+          inputs: { bot_id: botId, task_id: action.workEntryId },
           steps: [
             sendStep(
               action,
@@ -770,7 +778,7 @@ function steps(
       }
       const taskId = output(STEP.entry, 'task_id');
       return {
-        inputs: { bot_id: APP_ADVISOR_BOT_ID },
+        inputs: { bot_id: botId },
         steps: [
           {
             id: STEP.entry,
@@ -791,11 +799,12 @@ function steps(
       };
     }
     case 'worktree_session_prompt': {
-      // Default Bot only: workflow prompts route through the app_advisor bot_id input.
-      const advisor = action.workspaceId === APP_ADVISOR_PROJECT_ID;
-      const owner: Record<string, string> = advisor
-        ? { bot_id: input('bot_id') }
-        : { project_id: input('project_id') };
+      // A chat in any Bot routes through the bot_id input.
+      const sessionBotId = botIdForProjectId(action.workspaceId);
+      const owner: Record<string, string> =
+        sessionBotId !== null
+          ? { bot_id: input('bot_id') }
+          : { project_id: input('project_id') };
       const target: Record<string, string> = {
         ...owner,
         task_id: input('task_id'),
@@ -803,8 +812,8 @@ function steps(
       };
       return {
         inputs: {
-          ...(advisor
-            ? { bot_id: APP_ADVISOR_BOT_ID }
+          ...(sessionBotId !== null
+            ? { bot_id: sessionBotId }
             : { project_id: action.workspaceId }),
           task_id: action.worktreeId,
           chat_id: action.chatId,
@@ -923,6 +932,16 @@ const TARGET_PLACEHOLDERS: Readonly<Record<string, string>> = {
   task_id: 'task',
   chat_id: 'chat',
 };
+
+/** A well-formed Bot ID stored on a pipeline input, else undefined. */
+function inputBotId(value: string | undefined): BotId | undefined {
+  return value !== undefined && isBotId(value) ? value : undefined;
+}
+
+/** The alias field for a Bot input; the default Bot stays implicit. */
+function aliasBotFields(botId: BotId): { botId?: BotId } {
+  return botId === APP_ADVISOR_BOT_ID ? {} : { botId };
+}
 
 function stringWith(step: Step | undefined): Record<string, string> | null {
   if (!step) return null;
@@ -1224,26 +1243,37 @@ function candidate(
           ...common,
         },
       };
-    case 'builtin/create-bot-entry':
+    case 'builtin/create-bot-entry': {
+      // A malformed Bot input has no native form.
+      const botId = inputBotId(inputs.bot_id ?? APP_ADVISOR_BOT_ID);
+      if (botId === undefined) return null;
       // The title is the automation's name, cut to the step's limit.
       return {
         name:
           firstWith.title !== undefined
             ? unescapeExpressions(firstWith.title)
             : name,
-        action: { type: 'app_advisor_prompt', ...group, ...common },
+        action: {
+          type: 'app_advisor_prompt',
+          ...aliasBotFields(botId),
+          ...group,
+          ...common,
+        },
       };
+    }
     case 'builtin/send-agent-message': {
       const taskId = inputs.task_id;
       if (taskId === undefined) return null;
+      const sendBotId = inputBotId(inputs.bot_id);
+      if (inputs.bot_id !== undefined && sendBotId === undefined) return null;
       if (inputs.chat_id !== undefined)
         return {
           name,
           action: {
             type: 'worktree_session_prompt',
             workspaceId:
-              inputs.bot_id !== undefined
-                ? APP_ADVISOR_PROJECT_ID
+              sendBotId !== undefined
+                ? projectIdForBotId(sendBotId)
                 : (inputs.project_id ?? ''),
             worktreeId: taskId,
             chatId: inputs.chat_id,
@@ -1254,11 +1284,12 @@ function candidate(
               : {}),
           },
         };
-      if (inputs.bot_id !== undefined)
+      if (sendBotId !== undefined)
         return {
           name,
           action: {
             type: 'app_advisor_prompt',
+            ...aliasBotFields(sendBotId),
             workEntryId: taskId,
             ...common,
           },
@@ -1328,15 +1359,15 @@ function matchesPreReplyOrchestratorPipeline(
   existing: Pipeline,
   action: AutomationAction,
 ): boolean {
-  if (
-    action.type !== 'app_advisor_prompt' &&
-    !(
-      action.type === 'worktree_session_prompt' &&
-      // Default Bot only: this upgrades legacy Orchestrator workflows.
-      action.workspaceId === APP_ADVISOR_PROJECT_ID
-    )
-  )
-    return false;
+  // Default Bot only: this upgrades legacy Orchestrator workflows, which
+  // predate custom Bots.
+  const defaultBotPrompt =
+    action.type === 'app_advisor_prompt' &&
+    (action.botId === undefined || action.botId === APP_ADVISOR_BOT_ID);
+  const defaultBotSession =
+    action.type === 'worktree_session_prompt' &&
+    action.workspaceId === APP_ADVISOR_PROJECT_ID;
+  if (!defaultBotPrompt && !defaultBotSession) return false;
   const job = generated.jobs[CHAT_AUTOMATION_JOB];
   if (!job || !job.steps.some((step) => step.id === STEP.reply)) return false;
   const legacy: Pipeline = {

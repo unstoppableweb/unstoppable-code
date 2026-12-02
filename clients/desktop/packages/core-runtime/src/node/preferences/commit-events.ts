@@ -24,7 +24,9 @@ import type {
  * `core.config.committed` per applied write that changed the content
  * revision, appended in the repository's commit callback, so journal order
  * is commit order; `core.config.invalidated` when a save's outcome is
- * unknown or a recovery restored last-good over the document.
+ * unknown, a recovery restored last-good over the document, a read stops
+ * serving a restore it could not write, or the host's write latch opens
+ * (`writesOpened`, CAN-8592).
  */
 
 /** The content revision of a persisted preferences record (`ConfigDocumentRevisionSchema`). */
@@ -69,10 +71,15 @@ export interface ConfigCommitEvents {
     reason: CoreConfigInvalidatedPayload['reason'],
     commits?: readonly string[],
   ): void;
+  /**
+   * `recovered` with `writesOpened`: the host's write latch just opened, so
+   * saves it held can be sent again (CAN-8592). Call once, after it opens.
+   */
+  writesOpened(): void;
   /** Repository hooks that invalidate; compose them into the repository. */
   readonly hooks: Pick<
     PreferencesRepositoryHooks<object>,
-    'onSaveOutcomeUnknown' | 'onRecovered'
+    'onSaveOutcomeUnknown' | 'onRecovered' | 'onProvisionalResolved'
   >;
 }
 
@@ -87,17 +94,19 @@ export function createConfigCommitEvents(
       maxEntries: options.maxEntries,
     });
   let sequence = 0;
-  const invalidated: ConfigCommitEvents['invalidated'] = (reason, commits) => {
+  const append = (payload: CoreConfigInvalidatedPayload): void => {
     journal.append({
       name: CORE_CONFIG_INVALIDATED_EVENT,
       scope: {},
       occurredAt: now().toISOString(),
-      payload: CoreConfigInvalidatedPayloadSchema.parse({
-        reason,
-        ...(commits && commits.length > 0 && { commits: [...commits] }),
-      }),
+      payload: CoreConfigInvalidatedPayloadSchema.parse(payload),
     });
   };
+  const invalidated: ConfigCommitEvents['invalidated'] = (reason, commits) =>
+    append({
+      reason,
+      ...(commits && commits.length > 0 && { commits: [...commits] }),
+    });
   return {
     journal,
     committed({ previous, next }, publishedBy): void {
@@ -125,9 +134,12 @@ export function createConfigCommitEvents(
       });
     },
     invalidated,
+    writesOpened: () => append({ reason: 'recovered', writesOpened: true }),
     hooks: {
       onSaveOutcomeUnknown: (): void => invalidated('uncertain'),
       onRecovered: (): void => invalidated('recovered'),
+      // A served restore is now written, or a valid primary replaced it.
+      onProvisionalResolved: (): void => invalidated('recovered'),
     },
   };
 }

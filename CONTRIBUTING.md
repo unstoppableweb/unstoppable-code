@@ -14,7 +14,8 @@ and pick the form that fits:
   and which app version and platform you're on. If you built from source or
   run your own server, say so and name the public commit or source tag you
   used. Development snapshots have no tag, and the desktop, mobile, and server
-  folders can be at different revisions.
+  folders on `main` can be at different revisions. A `source-web` tag holds
+  the server and the desktop source at the same revision.
 - **The server:** issues about it are welcome too. Tell us how you run it. We
   test the Docker Compose setup in `server/web`; other setups are best effort.
 - **Ideas:** use the idea form. Describe the problem you're trying to solve.

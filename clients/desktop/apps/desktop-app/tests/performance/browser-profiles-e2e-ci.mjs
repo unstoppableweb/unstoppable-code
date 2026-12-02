@@ -35,6 +35,7 @@ import {
   outputFootprint,
 } from './browser-profiles-release-ci.mjs';
 import { applyDevScriptSafetyWithWait } from '../../../../scripts/lib/dev-script-safety.mjs';
+import { buildE2eProcessSnapshot } from '../../../../scripts/build-e2e-process-snapshot.mjs';
 import { comparePerformanceResults } from './comparison.mjs';
 import { percentile } from './statistics.mjs';
 import { assessResponsiveness } from './responsiveness.mjs';
@@ -845,15 +846,24 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
   'apps/desktop-app/tests/performance/monitor.mjs':
     '5d644bd000078fce4776cc0f8d09072cfc3ec719cf98da331dd1e27db53de02c',
   'apps/desktop-app/tests/performance/process-tree-supervisor.mjs':
-    '0cff1607b1d40332ef15c1e96135a4d53c73d3ca5e9aed45dc67eaf53851a04d',
+    Object.freeze({
+      original:
+        '0cff1607b1d40332ef15c1e96135a4d53c73d3ca5e9aed45dc67eaf53851a04d',
+      installed:
+        'af5c3f7088e440b9d6b59ff16c1a76714ca991c00cfe9764a67fb51900f11230',
+    }),
   'apps/desktop-app/tests/performance/profiles.mjs':
     '63217c1d9d4714ec0602a0f4cca00f157322ea101a2a207e3ea4d3c9f9a10667',
   'apps/desktop-app/tests/performance/run.mjs':
     'cb020cfeb90787f53f1288dd6cb7ac60a27b31287ea0b2015b279c05998d96bf',
   'apps/desktop-app/tests/performance/compare.mjs':
     '8fcc3452ce5c3a6f93500a965d44126e09de7cf79aca6f09ee0f217a7a3ebeda',
-  'apps/desktop-app/tests/electron/launchCanopy.mjs':
-    'fd591e8a4999aecea184e1201bc4167f2e954efcbab0e6fef1481f6254be7c4a',
+  'apps/desktop-app/tests/electron/launchCanopy.mjs': Object.freeze({
+    original:
+      'fd591e8a4999aecea184e1201bc4167f2e954efcbab0e6fef1481f6254be7c4a',
+    installed:
+      '79e0bdab6ee603785639eb1150cce5b59d65c98a9a43ba558cb60e8cf2f1a88b',
+  }),
   'apps/desktop-app/tests/electron/mock-server/start.mjs':
     'b8bf252001dea13c8ec6a8527cc83f463c861998434c3bf88a430171c12cbbf2',
   // Copilot device-flow fixtures extend the shared mock server. The closed
@@ -2627,6 +2637,7 @@ async function executeStudy(
       baseline: digest(buildConfigs.baseline),
       candidate: digest(buildConfigs.candidate),
     };
+    const snapshot = buildE2eProcessSnapshot(output);
     for (const [stage, root] of Object.entries(roots)) {
       await assert.rejects(lstat(path.join(root, 'out-e2e')), {
         code: 'ENOENT',
@@ -2679,6 +2690,16 @@ async function executeStudy(
         stage,
         durationMs: Date.now() - dependencyStartedAt,
       });
+      if (snapshot) {
+        const destination = path.join(
+          root,
+          'out-e2e/native',
+          path.basename(snapshot),
+        );
+        await mkdir(path.dirname(destination), { recursive: true });
+        await copyFile(snapshot, destination);
+        assert.equal(await hashFile(destination), await hashFile(snapshot));
+      }
       const bundles = await manifest(path.join(root, 'out-e2e'));
       assert(
         Object.keys(bundles).length > 10 &&

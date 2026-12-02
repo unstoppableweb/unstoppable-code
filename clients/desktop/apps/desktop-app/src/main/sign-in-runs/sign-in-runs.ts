@@ -48,6 +48,8 @@ export interface SignInTerminalStartRequest {
    * the first one.
    */
   onSessionId?: (sessionId: string) => void;
+  /** Starts the bridge's input deadline once the Google CLI can accept a code. */
+  onPasteCodeReady?: (sessionId: string) => void;
 }
 
 let sender: AuthTerminalEventSender = (): void => {};
@@ -165,6 +167,7 @@ export async function startSignInTerminal(
                     sender(IPC_CHANNELS.authTerminalExit, event),
                 },
                 request.remote === true ? 'paste-code' : 'browser',
+                request.onPasteCodeReady,
               )
             : new SignInTerminal(
                 {

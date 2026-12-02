@@ -61,6 +61,7 @@ import {
 import type {
   BackgroundServiceBackupWarning,
   BackgroundServiceHandoffFailure,
+  BackgroundServiceLaunchFacts,
 } from '@canopy/desktop-shared/lib/background-service-status';
 import { getDaemonCodeGraphQueue } from './daemon-code-graph-queue';
 import { getDaemonExecutionStatus } from './daemon-execution-status';
@@ -501,15 +502,21 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
  * reachability sees it. Pending is a restart window (q-13): attach refusals
  * show nothing and Files reads stay in-process. A degraded handoff warns at
  * once and latches, so reads stop contacting a daemon that cannot serve this
- * app, with its typed failure code; `cancelled` is quit.
+ * app, with its typed failure code and closed launch facts; `cancelled` is
+ * quit.
  */
 export function noteElectronW5Handoff(
-  ...[phase, failure]:
+  ...[phase, failure, launch]:
     | [phase: 'pending' | 'ready' | 'cancelled']
-    | [phase: 'degraded', failure: BackgroundServiceHandoffFailure]
+    | [
+        phase: 'degraded',
+        failure: BackgroundServiceHandoffFailure,
+        launch?: BackgroundServiceLaunchFacts,
+      ]
 ): void {
   w5HandoffPhase = phase;
-  if (failure !== undefined) getElectronDaemonHealth().requireRestart(failure);
+  if (failure !== undefined)
+    getElectronDaemonHealth().requireRestart(failure, launch);
 }
 
 /** Health remembers an early flip failure until a consumer depends on it. */

@@ -132,12 +132,11 @@ export function TeamGitHubConnectionSection({
     >
       <div className="flex min-w-0 flex-col gap-1">
         <Heading level={2} variant="section">
-          GitHub connection
+          GitHub
         </Heading>
         <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-          Connect the {brand.displayName} GitHub App so pull request merge state
-          and diff stats in the timeline are pulled straight from GitHub,
-          keeping them accurate and up to date.
+          Pulls merge state and diff stats for the timeline straight from
+          GitHub.
         </p>
       </div>
       <div className={SETTINGS_CARD_GROUP_CLASS}>
@@ -145,7 +144,10 @@ export function TeamGitHubConnectionSection({
           <div className="flex min-w-0 items-center gap-3">
             <Github size={16} className="shrink-0 fg-secondary" />
             <div className="min-w-0">
-              <div className="text-s font-medium fg-primary">GitHub</div>
+              {/* Names what is connected; the heading above names GitHub. */}
+              <div className="text-s font-medium fg-primary">
+                {brand.displayName} GitHub App
+              </div>
               {connected ? (
                 <p
                   className="text-xs text-pretty fg-secondary"
@@ -182,20 +184,24 @@ export function TeamGitHubConnectionSection({
               size="compact"
               variant="secondary"
               onClick={() => void handleCheckAgain()}
-              disabled={checking}
+              loading={checking}
+              loadingLabel="Checking…"
+              loadingSpinnerOnly
               data-testid="team-github-check-again"
             >
-              {checking ? 'Checking…' : 'Check again'}
+              Check again
             </Button>
           ) : (
             <Button
               size="compact"
               variant="secondary"
               onClick={() => void handleConnect()}
-              disabled={busy}
+              loading={busy}
+              loadingLabel="Connecting…"
+              loadingSpinnerOnly
               data-testid="team-github-connect"
             >
-              {busy ? 'Connecting…' : 'Connect GitHub'}
+              Connect GitHub
             </Button>
           )}
         </div>

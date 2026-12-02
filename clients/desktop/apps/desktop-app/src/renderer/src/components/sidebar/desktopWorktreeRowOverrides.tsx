@@ -37,6 +37,7 @@ import {
 } from '@/lib/worktreeSessionPromptAutomations';
 import { useActivityStore } from '@/stores/activityStore';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { chatStoreRenderView, useChatStore } from '@/stores/chatStore';
@@ -447,9 +448,49 @@ export function useDesktopWorktreeRowOverrides(
     context.workspace.localId,
     context.worktree.localId,
   );
+  const creator = useBotCreatorOverrides(context);
   return useMemo(
-    () => (creation === undefined ? overrides : { ...overrides, ...creation }),
-    [overrides, creation],
+    () =>
+      creation === undefined && creator === undefined
+        ? overrides
+        : { ...overrides, ...creation, ...creator },
+    [overrides, creation, creator],
+  );
+}
+
+/**
+ * The creator mark of a task a Bot created (BOTS-21). Other rows get none
+ * and render exactly as before.
+ */
+function useBotCreatorOverrides(
+  context: WorktreeRowSlotContext,
+): WorktreeRowOverrides | undefined {
+  const projectId = context.workspace.localId;
+  const worktreeId = context.worktree.localId;
+  const botId = useProjectsStore((state) => {
+    const project = state.projects.find((item) => item.id === projectId);
+    if (!project || project.type === 'cowork') return undefined;
+    return project.worktrees.find((worktree) => worktree.uuid === worktreeId)
+      ?.createdBy?.botId;
+  });
+  const pinnedSurface = context.pinnedSurface;
+  return useMemo(
+    (): WorktreeRowOverrides | undefined =>
+      botId === undefined
+        ? undefined
+        : {
+            creatorSlot: (
+              <DesktopBotCreatorMark
+                botId={botId}
+                projectId={projectId}
+                taskId={worktreeId}
+                {...(pinnedSurface === undefined
+                  ? {}
+                  : { testIdSuffix: pinnedSurface })}
+              />
+            ),
+          },
+    [botId, projectId, worktreeId, pinnedSurface],
   );
 }
 

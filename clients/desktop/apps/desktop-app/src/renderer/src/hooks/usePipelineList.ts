@@ -9,6 +9,9 @@ import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
+import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import { workflowPageSchedules } from '@/lib/workflows/library-projection';
+import { useAutomationsStore } from '@/stores/automationsStore';
 import {
   loadDisabledPipelineIdsBestEffort,
   setPipelineDisabled,
@@ -57,6 +60,17 @@ interface UsePipelineListReturn {
   setSharedFilters: (filters: SharedListFilters) => void;
   refreshSharedList: () => Promise<void>;
   loadMoreShared: () => Promise<void>;
+}
+
+/** Whether a workflow page in `before` has no schedule left in `after`. */
+function workflowPagePipelineLeft(
+  before: readonly ScheduledActivity[],
+  after: readonly ScheduledActivity[],
+): boolean {
+  const remaining = workflowPageSchedules(after);
+  for (const pipelineId of workflowPageSchedules(before).keys())
+    if (!remaining.has(pipelineId)) return true;
+  return false;
 }
 
 function getErrorMessage(err: unknown, fallback: string): string {
@@ -200,6 +214,28 @@ export function usePipelineList(
     artifactWorktreeId,
     artifactRepoId,
   ]);
+
+  // A workflow page's Delete removes its pipeline with its schedules
+  // (CAN-5782), and main deletes the pipeline before it broadcasts the
+  // schedules to every window. Reload when a page's pipeline leaves the
+  // snapshot, so no window keeps listing the deleted workflow (CAN-8558).
+  const refreshRef = useRef(refresh);
+  useEffect(() => {
+    refreshRef.current = refresh;
+  }, [refresh]);
+  useEffect(
+    () =>
+      useAutomationsStore.subscribe((state, previous) => {
+        if (
+          state.activities !== previous.activities &&
+          state.hydrated &&
+          previous.hydrated &&
+          workflowPagePipelineLeft(previous.activities, state.activities)
+        )
+          void refreshRef.current();
+      }),
+    [],
+  );
 
   useEffect(() => {
     // Do not keep the previous account's managed catalog visible while refreshing.

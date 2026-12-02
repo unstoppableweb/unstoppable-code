@@ -13,8 +13,9 @@ import type {
   AccountProxyStatus,
 } from '@canopy/desktop-shared/types/account-proxy';
 
+/** The proxy's Providers row subtitle, and its dialog's. */
 export const ACCOUNT_PROXY_PAGE_DESCRIPTION =
-  'Run agents through CLIProxyAPI, which shares several provider accounts.';
+  'Run agents on several accounts through CLIProxyAPI.';
 
 /**
  * The name of the proxy's Settings page. Copy that points the user to the

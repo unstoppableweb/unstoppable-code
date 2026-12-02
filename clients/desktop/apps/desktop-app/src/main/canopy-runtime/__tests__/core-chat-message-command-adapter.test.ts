@@ -544,6 +544,40 @@ describe('chat message command adapter', () => {
     }
   });
 
+  it("refuses a cloud Send now's revision 2 options as unserved before any effect (CAN-6924)", async () => {
+    const { port, command } = createPort(receipt);
+    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    try {
+      await expect(
+        runtime.instruction(
+          'core.chat.queue.entry.force',
+          {
+            scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+            commandId: 'force-2',
+            chatId: 'chat-1',
+            entryId: 'queue-1',
+            interruptTurnId: 'turn-1',
+            settings: 'kept',
+            revision: 2,
+            _meta: { idempotencyKey: 'force-2' },
+          },
+          { caller, metadata: { idempotencyKey: 'force-2' } },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          details: {
+            unsupported: ['revision', 'interruptTurnId', 'settings'],
+            reason: 'unserved',
+          },
+        },
+      });
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("refuses a cloud hold's acquisitionId on an edit before any effect, and keeps its own lock (CAN-6106)", async () => {
     const { port, command } = createPort(receipt);
     const runtime = createDesktopRuntime({ chatCommandPort: port });

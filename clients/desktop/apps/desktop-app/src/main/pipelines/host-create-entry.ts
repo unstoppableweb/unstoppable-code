@@ -41,7 +41,6 @@ import {
   type CreateBotEntryInputs,
   type CreateProjectEntryInputs,
 } from '@canopy/execution-engine/pipelines/host-create-entry';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { SidebarItemGroupScope } from '@canopy/protocol/sidebar';
 import { z } from 'zod';
@@ -69,6 +68,8 @@ import {
 } from './host-create-entry-state';
 import { assignToNamedGroup } from './host-group-assignment';
 import {
+  BOT_GROUPS_UNAVAILABLE_MESSAGE,
+  resolveHostBot,
   hasWorkEntry,
   projectUnavailable,
   resolveHostProject,
@@ -77,6 +78,8 @@ import {
 
 export interface CreateEntryHostDeps {
   assertTargetOwner: PipelineHostOwnerCheck;
+  /** Injected in tests; production reads the Labs gate and the Bot registry. */
+  resolveBot?: typeof resolveHostBot;
   /** Injected in tests; production builds a pipeline-bound port per call. */
   projectBotPortFor?: (
     caller: PipelineTrustedCaller,
@@ -208,21 +211,29 @@ async function resolveEntryTarget(
       ...(group !== undefined ? { group } : {}),
     };
   }
-  const { botId } = request.inputs;
   // App Advisor isn't owner-limited. An agent-originated run's Orchestrator
-  // access setting is checked at dispatch; other runs aren't gated.
-  // Default Bot only: this registry-style pipeline refusal admits the Orchestrator.
-  if (botId !== APP_ADVISOR_BOT_ID) {
+  // access setting is checked at dispatch, and for a custom Bot before its
+  // registry record is read; other runs aren't gated.
+  const bot = await (deps.resolveBot ?? resolveHostBot)(
+    request.inputs.botId,
+    caller,
+  );
+  const { botId } = bot;
+  const defaultBot = botId === APP_ADVISOR_BOT_ID;
+  // A custom Bot's workspace has no sidebar groups yet: refused, never dropped.
+  if (!defaultBot && group !== undefined) {
     throw new PipelineHostRefusal(
-      'not_found',
-      `Bot \`${botId}\` isn't available to this pipeline`,
+      'unsupported_action',
+      BOT_GROUPS_UNAVAILABLE_MESSAGE,
     );
   }
   return {
     label: request.action,
-    entryWorkspaceId: APP_ADVISOR_PROJECT_ID,
-    tabsProjectId: APP_ADVISOR_PROJECT_ID,
-    scope: { appAdvisor: true },
+    entryWorkspaceId: bot.projectId,
+    tabsProjectId: bot.projectId,
+    scope: defaultBot
+      ? { appAdvisor: true }
+      : { workspaceLocalId: bot.projectId },
     baseOutputs: { ...emptyCreateBotEntryOutputs(), bot_id: botId },
     idOutput: 'bot_id',
     id: botId,

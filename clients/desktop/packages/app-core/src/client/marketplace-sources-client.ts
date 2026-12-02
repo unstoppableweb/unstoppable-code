@@ -91,6 +91,11 @@ export interface MarketplaceSource {
   readonly sourceLabel: string;
   /** Hosts validate external URLs and omit unsafe schemes and local paths. */
   readonly sourceUrl?: string;
+  /**
+   * The first-party provider whose official marketplace this is, set by the
+   * host only when the source confirms it (`verifiedOfficialMarketplaceProvider`).
+   */
+  readonly officialProvider?: 'Claude' | 'Codex';
   readonly status: MarketplaceSourceStatus;
   readonly lastUpdatedAt?: string;
   readonly pluginCount: number;

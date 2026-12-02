@@ -364,7 +364,12 @@ export interface ChatInputDeliveryRow<Payload = { text: string }> {
   currentAttemptId?: string;
   draft?: string;
   editResubmits?: boolean;
-  queueIntent?: { commandId: string; epoch?: number };
+  /**
+   * `remote`: whether a paired computer asked for this Queue; if so it goes
+   * back only under that computer's live check (CAN-8457). Host-only. Absent
+   * on rows persisted before it: the payload's remoteInput mark decides.
+   */
+  queueIntent?: { commandId: string; epoch?: number; remote?: boolean };
   reason?: string;
   /** User hid this delivery notice; attempt evidence and deduplication remain authoritative. */
   dismissedAt?: number;

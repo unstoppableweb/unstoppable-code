@@ -28,3 +28,15 @@ export function isWorktreeSurfaceCovered(): boolean {
     shared.pastSharesOpen
   );
 }
+
+/** Calls `listener` on any change to the stores behind the cover. */
+export function subscribeWorktreeSurfaceCover(
+  listener: () => void,
+): () => void {
+  const unsubscribeArchived = useArchivedContainersStore.subscribe(listener);
+  const unsubscribeShared = useSharedContainerReplicasStore.subscribe(listener);
+  return (): void => {
+    unsubscribeArchived();
+    unsubscribeShared();
+  };
+}

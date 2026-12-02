@@ -20,6 +20,7 @@ import type {
   SharedContainerRunStatus,
   UserEnvironmentEntryView,
 } from '@canopy/desktop-shared/types';
+import { getSharedContainerRunStatus } from '@/client/shared-container-client';
 import { useGitHubStore } from '@/stores/githubStore';
 
 /**
@@ -116,7 +117,7 @@ export function useSharedContainerRun({
     if (containerId === null || revisionId === null || stateKey === null)
       return;
     try {
-      const next = await window.api.sharedContainers.runStatus({
+      const next = await getSharedContainerRunStatus({
         containerId,
         revisionId,
       });

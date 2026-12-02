@@ -486,7 +486,9 @@ export const ACTIVITY_SECTIONS: readonly ActivitySectionDefinition[] = [
     id: 'todo',
     title: 'Agent Tasks',
     icon: <TasksIcon />,
-    render: (): JSX.Element => <TodoSection />,
+    render: (props: ActivitySectionRenderProps): JSX.Element => (
+      <TodoSection {...props} />
+    ),
   },
   {
     id: 'plugins',

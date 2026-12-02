@@ -2,8 +2,8 @@ import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { DesktopSettingsSearchEntry } from './types';
 
 /**
- * Search entries for the providers, models, permissions, personalization
- * tabs. `scrollTo` names the row's control (or the row, for a card or a
+ * Search entries for the providers, models, permissions, personalization,
+ * memory tabs. `scrollTo` names the row's control (or the row, for a card or a
  * list) on the tab. Rows that show only in some states (a provider not
  * released yet, flagged Claude modes, Learn from chats, the proxy before
  * Labs turns it on) open the tab at its top when their control is not there.
@@ -303,14 +303,14 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'agents-memory-local',
     label: 'Use local memory',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory remember facts knowledge',
     scrollTo: 'local-memory-enabled-toggle',
   },
   {
     id: 'agents-memory-learn-from-chats',
     label: 'Learn from chats',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory learning idle transcripts',
     // Shown while local memory is on: land on that switch.
     scrollTo: 'local-memory-enabled-toggle',
@@ -319,7 +319,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'agents-memory-sync',
     label: 'Sync across computers',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory cloud devices',
     scrollTo: 'memory-sync-enabled-toggle',
     shown: (facts) => facts.memorySync,
@@ -327,7 +327,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'agents-memory-sync-every-project',
     label: 'Memories for every project',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory sync user scope',
     // Shown while sync is on: land on that switch.
     scrollTo: 'memory-sync-enabled-toggle',
@@ -336,7 +336,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'agents-memory-sync-consolidate',
     label: 'Consolidate in the cloud',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory sync server consolidation',
     // Shown while sync is on: land on that switch.
     scrollTo: 'memory-sync-enabled-toggle',
@@ -345,14 +345,14 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'agents-memory-org',
     label: 'Use organization memory',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords: 'Memory team shared knowledge',
     scrollTo: 'org-memory-enabled-toggle',
   },
   {
     id: 'personalization-memories',
     label: 'Your memories',
-    tabId: 'personalization',
+    tabId: 'memory',
     keywords:
       'Memory memory folder delete from the cloud restore merge sync status',
     scrollTo: 'settings-personalization-memories',

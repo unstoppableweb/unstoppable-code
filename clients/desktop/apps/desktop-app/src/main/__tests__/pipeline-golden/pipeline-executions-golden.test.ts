@@ -16,6 +16,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,6 +27,10 @@ import {
   type ArchivedContainerManifest,
 } from '@canopy/desktop-shared/types';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
+import {
+  localLabsChoicesPath,
+  writeLocalLabsChoices,
+} from '@canopy/core-platform/local-sandbox/labs-choice';
 import {
   loadExecutionState,
   saveExecutionState,
@@ -364,6 +369,23 @@ describe('desktop IPC', () => {
       PIPELINE_CHANNELS.RETRY_EXECUTION,
       flaky.executionId,
     );
+    const choices = localLabsChoicesPath(world.dataDir);
+    mkdirSync(dirname(choices), { recursive: true });
+    writeFileSync(choices, '{}');
+    try {
+      expect(
+        await invokeIpc(PIPELINE_CHANNELS.RERUN_EXECUTION, flaky.executionId),
+      ).toMatchObject({
+        success: false,
+        errorCode: 'invalid_sandbox_state',
+      });
+    } finally {
+      await writeLocalLabsChoices(
+        world.dataDir,
+        { version: 1, accounts: {}, desktop: { 'local-sandbox': false } },
+        { recoverByDisablingSandbox: true },
+      );
+    }
     const rerun = await start('ipc-rerun', () =>
       invokeIpc(PIPELINE_CHANNELS.RERUN_EXECUTION, flaky.executionId),
     );
@@ -1284,6 +1306,42 @@ describe('curated and shared runs', () => {
       missing: await shared('shared-missing', 'shared-missing'),
     }).toMatchSnapshot();
   });
+
+  it.each(['sandbox_worktree_required', 'invalid_sandbox_state'])(
+    'leaves no shared snapshot when sandbox admission returns %s',
+    async (errorCode) => {
+      mkdirSync(executionsDir, { recursive: true });
+      const before = new Set(readdirSync(executionsDir));
+      const remoteId = GOLDEN_SHARED_DISPATCH_REMOTE_ID;
+      const cwd = world.worktreePath;
+      await writeLocalLabsChoices(world.dataDir, {
+        version: 1,
+        accounts: {},
+        desktop: { 'local-sandbox': true, localSandboxAvailability: 'offered' },
+      });
+      try {
+        if (errorCode === 'invalid_sandbox_state')
+          writeFileSync(localLabsChoicesPath(world.dataDir), '{}');
+        const result = await invokeIpc(PIPELINE_CHANNELS.EXECUTE, callerCopy, {
+          pipelineId: `shared:canopy-cloud:${remoteId}`,
+          sharedPipeline: { serverId: 'canopy-cloud', remoteId },
+          cwd,
+          scope: 'directory',
+          target: { scope: 'directory', path: cwd },
+        });
+        expect(
+          readdirSync(executionsDir).filter((id) => !before.has(id)),
+        ).toEqual([]);
+        expect(result).toMatchObject({ success: false, errorCode });
+      } finally {
+        await writeLocalLabsChoices(
+          world.dataDir,
+          { version: 1, accounts: {}, desktop: { 'local-sandbox': false } },
+          { recoverByDisablingSandbox: true },
+        );
+      }
+    },
+  );
 });
 
 it('refuses queued workflow IPC cancellation while startup authorization is pending', async () => {

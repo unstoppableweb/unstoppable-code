@@ -1043,6 +1043,9 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   // (`homeSend`).
   const filesGuestGate = useDesktopFilesGuestGate(
     `${workspaceId}/${JSON.stringify(branchTarget)}`,
+    // Cloud targets take their own path; this computer's files need no
+    // account.
+    { requireAccount: false },
   );
   // A cloud project's notes, prompts and files are its web core's, not this
   // computer's, so Home offers none of them as mentions (CAN-6757).
@@ -2021,25 +2024,33 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
                   <HomeBranchPicker />
                 )}
                 {selectionPickersVisible && canRevealBranchPicker && (
-                  <Button
-                    variant="secondary"
-                    size="compact"
-                    className="max-w-52"
-                    data-testid="home-branch-picker-see-more"
-                    aria-label={`${collapsedBranchSummary}. Choose a worktree or branch`}
-                    onClick={(): void =>
-                      useHomeComposerStore
-                        .getState()
-                        .setBranchPickerRevealed(true)
-                    }
+                  <Tooltip
+                    label={collapsedBranchSummary}
+                    clamp
+                    replayBlock
+                    disabled={!collapsedBranchSummary}
+                    className="min-w-0 max-w-full"
+                    allowShrink
                   >
-                    {/* The summary can be cut off: its text keeps a native
-                          title with the full value. */}
-                    <span className="truncate" title={collapsedBranchSummary}>
-                      {collapsedBranchSummary}
-                    </span>
-                    <ChevronDownMediumIcon size="sm" className="shrink-0" />
-                  </Button>
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      className="max-w-52"
+                      data-testid="home-branch-picker-see-more"
+                      aria-label={`${collapsedBranchSummary}. Choose a worktree or branch`}
+                      onClick={(): void =>
+                        useHomeComposerStore
+                          .getState()
+                          .setBranchPickerRevealed(true)
+                      }
+                    >
+                      {/* The shared tooltip reveals the truncated summary. */}
+
+                      <span className="truncate">{collapsedBranchSummary}</span>
+
+                      <ChevronDownMediumIcon size="sm" className="shrink-0" />
+                    </Button>
+                  </Tooltip>
                 )}
                 {selectionPickersVisible && showNewWorktreeBasePicker && (
                   <HomeBaseBranchPicker />

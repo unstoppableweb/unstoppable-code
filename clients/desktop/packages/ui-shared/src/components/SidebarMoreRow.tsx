@@ -57,7 +57,7 @@ export function SidebarMoreRow({
     >
       {/* The rows' leading column, so the label starts on their title line. */}
       <span className={SIDEBAR_ROW_LEADING_SLOT_CLASSNAME} aria-hidden="true" />
-      <span className="min-w-0 truncate">
+      <span className="min-w-0 truncate-fade">
         {label ?? (expanded ? 'Less' : 'More')}
       </span>
       {shownCount !== undefined && (

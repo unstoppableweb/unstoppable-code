@@ -1,5 +1,6 @@
 import { protocol, session, WebContentsView } from 'electron';
 import { RENDERER_SCHEME } from '@canopy/desktop-shared/lib/renderer-scheme';
+import { VISUAL_IMAGE_SCHEME_PRIVILEGES } from '../browser/visual-image-scheme';
 import {
   createOriginStorageBridge,
   type BridgeContents,
@@ -26,9 +27,14 @@ import { createRendererSchemeHandler } from './renderer-scheme-handler';
  * - `codeCache`: V8 keeps compiled code for scripts from this scheme.
  *
  * Not granted: `bypassCSP`, `allowServiceWorkers`, `stream`.
+ *
+ * Electron takes one registration per launch, so the visual preview
+ * session's image scheme (CAN-8322, `standard` only) registers here too;
+ * only that session handles it.
  */
 export function registerRendererSchemePrivileges(): void {
   protocol.registerSchemesAsPrivileged([
+    VISUAL_IMAGE_SCHEME_PRIVILEGES,
     {
       scheme: RENDERER_SCHEME,
       privileges: {

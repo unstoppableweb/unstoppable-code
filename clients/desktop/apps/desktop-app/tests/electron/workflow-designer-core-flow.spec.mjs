@@ -27,7 +27,10 @@ test.describe.configure({ mode: 'serial' });
 test('Workflow designer core flow (CAN-4224)', async () => {
   test.setTimeout(180_000);
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'can-4224-core-'));
-  const { electronApp } = await launchCanopy({ userDataDir });
+  const { electronApp } = await launchCanopy({
+    userDataDir,
+    viewportSize: { width: 2240, height: 900 },
+  });
   try {
     const window = await electronApp.firstWindow();
     const app = new CanopyAppDriver(window);
@@ -55,6 +58,9 @@ test('Workflow designer core flow (CAN-4224)', async () => {
       .filter({ hasText: 'Run script' })
       .click();
     await expect(designer.getByTestId('workflow-designer-card')).toHaveCount(1);
+    await expect(
+      shell.getByTestId('workflow-designer-step-layout'),
+    ).toHaveAttribute('data-placement', 'beside');
     // Its input, edited in the step's panel.
     const script = shell.locator('textarea').first();
     await script.fill('echo built in the designer');
@@ -194,6 +200,82 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     await expect(
       shell.getByTestId('workflow-edit-tab-definition'),
     ).toHaveAttribute('aria-selected', 'true');
+  } finally {
+    await discardWorkflowEditIfOpen(electronApp);
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+test('Workflow designer drill-in editing (CAN-4224)', async () => {
+  test.setTimeout(180_000);
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'can-4224-drill-in-'));
+  const { electronApp } = await launchCanopy({
+    userDataDir,
+    viewportSize: { width: 1500, height: 900 },
+  });
+  try {
+    const window = await electronApp.firstWindow();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30_000 });
+    await app.openPipelinesPage();
+    await app.startNewWorkflow('build');
+    const shell = window.getByTestId('workflow-edit-shell');
+    await expect(shell).toBeVisible({ timeout: 20_000 });
+    const designer = shell.getByTestId('workflow-designer');
+    const layout = shell.getByTestId('workflow-designer-step-layout');
+    const back = shell.getByTestId('workflow-designer-drill-in-back');
+    const rail = shell.getByTestId('workflow-designer-drill-in-rail');
+
+    await designer.getByTestId('workflow-designer-add-first').click();
+    await window
+      .getByTestId('workflow-step-picker-option')
+      .filter({ hasText: 'Run script' })
+      .click();
+    await expect(layout).toHaveAttribute('data-placement', 'drill-in');
+    await back.click();
+    await designer.getByTestId('workflow-designer-insert').first().click();
+    await window
+      .getByTestId('workflow-step-picker-option')
+      .filter({ hasText: 'Run script' })
+      .click();
+    await back.click();
+    await expect(designer.getByTestId('workflow-designer-card')).toHaveCount(2);
+    await designer.getByTestId('workflow-designer-card').first().click();
+
+    await expect(layout).toHaveAttribute('data-placement', 'drill-in');
+    await expect(rail).toBeVisible();
+    await expect(
+      shell.getByTestId('workflow-designer-drill-in-position'),
+    ).toHaveText('1 of 2');
+    await shell.locator('textarea').first().fill('echo edited in drill-in');
+    await shell.getByTestId('workflow-designer-drill-in-next').click();
+    await expect(
+      shell.getByTestId('workflow-designer-drill-in-position'),
+    ).toHaveText('2 of 2');
+    // A script step saves only with a script; filling it leaves focus in
+    // the panel for Escape.
+    await shell.locator('textarea').first().fill('echo second step');
+    await window.keyboard.press('Escape');
+    await expect(layout).toHaveAttribute('data-placement', 'beside');
+    await expect(rail).toHaveCount(0);
+    await expect(designer).toBeVisible();
+    await expect(
+      designer.getByTestId('workflow-designer-card').nth(1),
+    ).toBeFocused();
+
+    await saveWorkflowEdit(window);
+    const saved = await workflowEditTarget(window);
+    expect(saved?.kind).toBe('pipeline');
+    expect(saved?.pipelineId).toBeTruthy();
+    const definition = await window.evaluate(
+      (id) => window.pipelines.get(id),
+      saved.pipelineId,
+    );
+    expect(definition.success).toBe(true);
+    const jobs = Object.values(definition.data.content.jobs);
+    expect(jobs.flatMap((job) => job.steps).map((step) => step.run)).toContain(
+      'echo edited in drill-in',
+    );
   } finally {
     await discardWorkflowEditIfOpen(electronApp);
     await closeCanopy(electronApp, userDataDir);

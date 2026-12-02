@@ -100,7 +100,7 @@ export const REQUEST_INPUT_REFUSALS = {
   defaultChoice: (key: string): string =>
     `The default for “${key}” is one of its choices.`,
   expression:
-    'A value filled in when the step runs could break these inputs once it is. Set the whole input from an expression in More inputs instead.',
+    'An expression here could break these inputs when the step runs. Set the whole input from an expression in More inputs instead.',
   refused:
     'The step can’t ask for these inputs as they are. Check each one’s key, label and type.',
 } as const;

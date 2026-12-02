@@ -157,6 +157,7 @@ import type {
 } from '@canopy/core-client';
 import type { W5CaptureRequest } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
+import { W5AuthorityUnreachableError } from '@canopy/core-runtime/node/w5/file-store';
 import {
   resetWorkCounters,
   snapshotWorkCounters,
@@ -211,6 +212,10 @@ import {
   w5RecordPortTransport,
 } from '../w5-daemon-record-store';
 import { nodeW5FileStore } from '../w5-file-store';
+import {
+  W5_PROJECTION_ONLY_READ,
+  withW5ProjectionOnlyRead,
+} from '../w5-fallback-read';
 import { isInsideW5ReadView, runInW5UncapturedView } from '../w5-read-view';
 import { withW5RepositoryLock } from '../w5-repository-locks';
 import {
@@ -1067,6 +1072,58 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
     expect(served.w5['readView.cached']).toBe(1);
     expect(served.w5['readView.captured']).toBeUndefined();
     expect(served.captures).toBe(0);
+    // CAN-8359: with the cache selected (macOS, Linux) or not (Windows), the
+    // snapshot Remote Control reads is served on the daemon path: no direct
+    // record read and no live or failed-closed view.
+    for (const { w5 } of [expected, served]) {
+      expect(w5['read.backend.direct']).toBeUndefined();
+      expect(
+        Object.keys(w5).filter((key) => key.startsWith('readView.uncaptured.')),
+      ).toEqual([]);
+    }
+  });
+
+  test('projects:load reads disk only for its projection while the daemon is unreachable (CAN-8359)', async () => {
+    const caller = {
+      principalId: 'test-user',
+      clientInstanceId: 'test-client',
+      authorityId: 'local-desktop',
+      interfaceKind: 'test' as const,
+      grants: ['core.workspace.read' as const, 'core.worktree.read' as const],
+    };
+    const runtime = createDesktopRuntime();
+    const items = (): Promise<unknown> =>
+      runtime
+        .queryWorkspaceListForLegacyIpc({}, { caller })
+        .then(({ legacyResult }) => legacyResult.items);
+    try {
+      const expected = await today(items);
+      expect(expected.w5['readView.captured']).toBe(1);
+      expect(expected.w5['read.backend.direct']).toBeUndefined();
+      // The daemon stops answering: every capture is refused unreached.
+      installDesktopW5FileStore({
+        ...electron,
+        capture: () =>
+          Promise.reject(new W5AuthorityUnreachableError('refused', 'lost')),
+      });
+      const refused = await today(() =>
+        items().then(
+          (value) => ({ ok: true, value }),
+          () => ({ ok: false }),
+        ),
+      );
+      // Any other read of the unreached daemon fails closed.
+      expect(refused.value).toEqual({ ok: false });
+      expect(refused.w5['readView.captured']).toBeUndefined();
+      // Only the sidebar response's projection-only read falls back to disk.
+      const fallback = await today(() =>
+        withW5ProjectionOnlyRead(W5_PROJECTION_ONLY_READ, items),
+      );
+      expect(fallback.value).toEqual(expected.value);
+      expect(fallback.w5['readView.captured']).toBeUndefined();
+    } finally {
+      await runtime.shutdown();
+    }
   });
 
   test("Seam A's observer listing and Seam B's manifests serve through the real listCheckouts", async () => {

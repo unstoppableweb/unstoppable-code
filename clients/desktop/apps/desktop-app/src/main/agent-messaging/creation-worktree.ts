@@ -1,4 +1,4 @@
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { IPC_CHANNELS, type TaskCreator } from '@canopy/desktop-shared/types';
 import { AgentChatSendError } from './send-orchestration';
 import { getMainWindow } from '../lib/main-window-focus';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
@@ -20,6 +20,8 @@ export async function createAgentTaskWorktree(input: {
   branchName?: string;
   baseBranch?: string;
   baseTaskId?: string;
+  /** BOTS-21: the creating Bot, from the trusted caller only. */
+  createdBy?: TaskCreator;
 }): Promise<string> {
   let outcome;
   try {
@@ -34,6 +36,7 @@ export async function createAgentTaskWorktree(input: {
         : input.baseBranch
           ? { kind: 'branch', baseBranch: input.baseBranch }
           : { kind: 'repository-default' },
+      ...(input.createdBy ? { createdBy: input.createdBy } : {}),
       startPostCreateSetup: true,
       startProjectPostCreateSetup: startProjectWorktreePostCreateSetup,
       startWorkspacePostCreateSetup: startWorkspaceWorktreePostCreateSetup,

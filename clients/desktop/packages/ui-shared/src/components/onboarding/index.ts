@@ -39,3 +39,4 @@ export {
   OnboardingDataChoices,
   type OnboardingDataChoicesProps,
 } from './OnboardingDataChoices';
+export { CtaLabel } from './CtaLabel';

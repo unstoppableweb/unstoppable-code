@@ -23,6 +23,12 @@ const REVEAL = {
   onReveal: noop,
 };
 
+const SHARE: NonNullable<TurnFileChipViewProps['share']> = {
+  state: { icon: 'people', label: 'Shared with Design' },
+  ariaLabel: 'Share report.html',
+  onShare: noop,
+};
+
 function Chip(props: Partial<TurnFileChipViewProps>): JSX.Element {
   return <TurnFileChipView filename="report.csv" onOpen={noop} {...props} />;
 }
@@ -97,6 +103,28 @@ export function TurnFileChipSpecimen(): JSX.Element {
           <SpecimenCell label="Pending hides the reveal control">
             <Frame>
               <Chip pending reveal={REVEAL} />
+            </Frame>
+          </SpecimenCell>
+          <SpecimenCell label="One-file card, share state unknown: its space is kept empty">
+            <Frame>
+              <Chip
+                filename="report.html"
+                location="Saved in Launch"
+                presentation="summary"
+                reveal={REVEAL}
+                shareReserved
+              />
+            </Frame>
+          </SpecimenCell>
+          <SpecimenCell label="One-file card, share state known: the Share button takes the space">
+            <Frame>
+              <Chip
+                filename="report.html"
+                location="Saved in Launch"
+                presentation="summary"
+                reveal={REVEAL}
+                share={SHARE}
+              />
             </Frame>
           </SpecimenCell>
         </SpecimenGrid>

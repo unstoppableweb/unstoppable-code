@@ -40,6 +40,9 @@ import * as deleteGate from '@canopy/core-platform/w5-process-file-lock';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import * as corePlatform from '@canopy/core-platform';
 import * as cliReads from '../worktree-cli-reads';
+import { runCliRecordRead } from '../cli-record-images';
+import { installCanopyWorktreeRowSource } from '../worktree-row-source';
+import { validateW5RecordCaptureResult } from '@canopy/core-runtime/node/w5/record-port/capture-result';
 import * as processLocks from '@canopy/execution-engine/node/w5-host-cohort/process-file-lock';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -2609,5 +2612,272 @@ describe('desktop-shared node worktree service', () => {
       diagnostics: { ownedPaths: [path.join(worktreeDir, 'repos/missing')] },
     });
     expect(fs.existsSync(worktreeDir)).toBe(true);
+  });
+
+  describe('CLI worktree reads over a daemon capture (CAN-8359)', () => {
+    // The CLI's row source, so checkout paths come from the lists read.
+    let uninstallRows: () => void = () => undefined;
+    beforeEach(() => {
+      uninstallRows = installCanopyWorktreeRowSource({
+        stat: fs.statSync,
+        read: fs.readFileSync,
+      });
+    });
+    afterEach(() => uninstallRows());
+    const LIVE = '11111111-1111-4111-8111-111111111111';
+    const LEGACY_CREATED = '2026-01-01T00:00:00.000Z';
+    const workspacesDir = (): string =>
+      path.join(process.env.CANOPY_DATA_DIR ?? '', 'workspaces');
+    const put = (relative: string, value: unknown): void => {
+      const file = path.join(workspacesDir(), relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(
+        file,
+        typeof value === 'string' ? value : JSON.stringify(value),
+      );
+    };
+    type Outcome =
+      | { readonly ok: true; readonly value: unknown }
+      | { readonly ok: false; readonly error: string };
+    const settle = async (read: () => Promise<unknown>): Promise<Outcome> => {
+      try {
+        return { ok: true, value: await read() };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
+    /** The worktree commands' reads: rows, get and every resolution. */
+    const reads = async (
+      workspaceId: string,
+      references: readonly string[],
+    ): Promise<unknown> => ({
+      rows: await settle(() => cliReads.listWorktreeCliRows(workspaceId)),
+      list: await settle(() => cliReads.readWorktrees(workspaceId)),
+      resolved: await Promise.all(
+        references.map((reference) =>
+          settle(() =>
+            cliReads.resolveWorktreeCliReference(workspaceId, reference),
+          ),
+        ),
+      ),
+      get: await Promise.all(
+        references.map((reference) =>
+          settle(() => cliReads.getWorktreeCliRecord(workspaceId, reference)),
+        ),
+      ),
+    });
+    const expectSameAsDisk = async (
+      workspaceId: string,
+      references: readonly string[],
+    ): Promise<void> => {
+      const disk = await reads(workspaceId, references);
+      const images = validateW5RecordCaptureResult(
+        await routed.transport.capture({
+          files: [
+            { kind: 'manifest', workspaceId },
+            { kind: 'worktrees', workspaceId },
+          ],
+          discoverWorkspaces: true,
+        }),
+      );
+      await expect(
+        runCliRecordRead(images, () => reads(workspaceId, references)),
+      ).resolves.toEqual(disk);
+    };
+    const index = (
+      ...entries: Array<{ id: string; type: string }>
+    ): Record<string, unknown> => ({
+      version: 1,
+      workspaces: entries.map(({ id, type }, order) => ({
+        id,
+        name: `Project ${id}`,
+        type,
+        color: '#0284c7',
+        collapsed: false,
+        order,
+      })),
+    });
+
+    it.each(['single-repo', 'multi-repo'] as const)(
+      'matches disk for %s rows, duplicates, legacy ids and every resolution',
+      async (type) => {
+        const legacy = legacyWorktreeIdentity(
+          'project',
+          'legacy-name',
+          LEGACY_CREATED,
+        );
+        put('index.json', index({ id: 'project', type }));
+        put('project/workspace.json', {
+          version: 1,
+          type,
+          repoPath: '/repo/project',
+          repos:
+            type === 'multi-repo'
+              ? [{ id: 'child', name: 'Child', repoPath: '/repo/child' }]
+              : [],
+        });
+        put('project/worktrees.json', {
+          version: 2,
+          worktrees: [
+            {
+              uuid: LIVE,
+              displayName: 'live',
+              branchName: 'main',
+              createdAt: LEGACY_CREATED,
+              status: 'done',
+              pinned: true,
+            },
+            { ...legacy, branchName: 'legacy', createdAt: LEGACY_CREATED },
+            {
+              uuid: LIVE,
+              displayName: 'duplicate',
+              branchName: 'dup',
+              createdAt: LEGACY_CREATED,
+            },
+            { displayName: 'no-branch' },
+          ],
+        });
+        await expectSameAsDisk('project', [
+          LIVE,
+          'live',
+          'legacy-name',
+          legacy.uuid,
+          'missing',
+        ]);
+      },
+    );
+
+    it.each([
+      ['an absent list', undefined],
+      ['a malformed list', '{ "version": 2, "worktrees": ['],
+      ['a list that is not an array', { version: 2, worktrees: {} }],
+      ['an unsupported version', { version: 99, worktrees: [] }],
+    ])('matches disk for %s', async (_shape, list) => {
+      put('index.json', index({ id: 'project', type: 'single-repo' }));
+      put('project/workspace.json', {
+        version: 1,
+        type: 'single-repo',
+        repoPath: '/repo/project',
+      });
+      if (list !== undefined) put('project/worktrees.json', list);
+      await expectSameAsDisk('project', [LIVE, 'live']);
+    });
+
+    it('matches disk for a project outside the index, and for an unknown one', async () => {
+      put('index.json', index());
+      put('unindexed/worktrees.json', {
+        version: 2,
+        worktrees: [
+          {
+            uuid: LIVE,
+            displayName: 'live',
+            branchName: 'main',
+            createdAt: LEGACY_CREATED,
+          },
+        ],
+      });
+      await expectSameAsDisk('unindexed', [LIVE, 'live', 'missing']);
+      // No list file: the reference passes through, as on disk.
+      await expectSameAsDisk('unknown', ['anything']);
+    });
+
+    it('matches disk for two worktrees whose members share one repoPath', async () => {
+      // CAN-8357 relies on the per-member checkout check staying per
+      // worktree: the images feed the record, the checkouts stay on disk.
+      const OTHER = '22222222-2222-4222-8222-222222222222';
+      const shared = path.join(tempDir, 'shared-repo');
+      fs.mkdirSync(shared, { recursive: true });
+      put('index.json', index({ id: 'project', type: 'multi-repo' }));
+      put('project/workspace.json', {
+        version: 1,
+        type: 'multi-repo',
+        repos: [
+          { id: 'api', name: 'API', repoPath: shared },
+          { id: 'web', name: 'Web', repoPath: shared },
+        ],
+      });
+      put('project/worktrees.json', {
+        version: 2,
+        worktrees: [
+          {
+            uuid: LIVE,
+            displayName: 'first',
+            branchName: 'first',
+            createdAt: LEGACY_CREATED,
+          },
+          {
+            uuid: OTHER,
+            displayName: 'second',
+            branchName: 'second',
+            createdAt: LEGACY_CREATED,
+          },
+        ],
+      });
+      // Only the first worktree has the api member checked out.
+      fs.mkdirSync(
+        path.join(
+          workspacesDir(),
+          'project',
+          'worktrees',
+          'first',
+          'repos',
+          'api',
+        ),
+        { recursive: true },
+      );
+      const entries = async (): Promise<unknown> =>
+        Promise.all(
+          [LIVE, OTHER].map((id) =>
+            settle(() => cliReads.listWorktreeCliRepoEntries('project', id)),
+          ),
+        );
+      const disk = await entries();
+      expect(disk).toEqual([
+        {
+          ok: true,
+          value: [
+            {
+              repoId: 'api',
+              repoName: 'API',
+              repoPath: path.join(
+                workspacesDir(),
+                'project',
+                'worktrees',
+                'first',
+                'repos',
+                'api',
+              ),
+            },
+          ],
+        },
+        { ok: true, value: [] },
+      ]);
+      const images = validateW5RecordCaptureResult(
+        await routed.transport.capture({
+          files: [
+            { kind: 'manifest', workspaceId: 'project' },
+            { kind: 'worktrees', workspaceId: 'project' },
+          ],
+          discoverWorkspaces: true,
+        }),
+      );
+      await expect(runCliRecordRead(images, entries)).resolves.toEqual(disk);
+      await expectSameAsDisk('project', [LIVE, OTHER, 'first', 'second']);
+    });
+
+    it('matches disk for an unreadable list', async () => {
+      put('index.json', index({ id: 'project', type: 'single-repo' }));
+      put('project/worktrees.json', { version: 2, worktrees: [] });
+      const list = path.join(workspacesDir(), 'project', 'worktrees.json');
+      fs.chmodSync(list, 0);
+      try {
+        await expectSameAsDisk('project', [LIVE]);
+      } finally {
+        fs.chmodSync(list, 0o600);
+      }
+    });
   });
 });

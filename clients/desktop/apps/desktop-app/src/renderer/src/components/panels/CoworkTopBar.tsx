@@ -19,9 +19,7 @@ import { ControlButton } from '@canopy/ui-shared/components';
  *   cowork root, honoring an attached external folder — cwd resolution is
  *   entry-agnostic, so passing the entry id as worktreeId is fine; only where
  *   the scope reports `nativeWorktreeOpen`, since a cloud project has no
- *   local folder), the top row's Share for the focused file or browser tab
- *   (CAN-8222; not in the read-only bar, since a read-only scope can't
- *   share) and the layout dropdown (saves the Cowork-surface default).
+ *   local folder) and the layout dropdown (saves the Cowork-surface default).
  *
  * New Chat lives in the chat tab strip's add-tab menu, matching the worktree
  * header. No PrStatusBar / WorktreeLaunchButton: cowork workspaces have no
@@ -36,7 +34,6 @@ import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarT
 import { OpenDropdown } from '@/components/worktree/OpenDropdown';
 import { ArchivedChatsControl } from '@/components/chat/ArchivedChatsControl';
 import { WorkspaceLayoutControls } from '@/components/panels/WorkspaceLayoutControls';
-import { TopBarArtifactShare } from '@/components/panels/TopBarArtifactShare';
 import { ProjectIcon } from '@/components/shared/ProjectIcon';
 
 import { ChatProjectSettingsModal } from '@/components/standalone-chat/ChatProjectSettingsModal';
@@ -175,16 +172,6 @@ export const CoworkTopBar = memo(function CoworkTopBar({
             worktreeId={activeWorkEntryId}
           />
         )}
-        {/* Hidden while it holds no button, so an empty slot adds no gap. */}
-        <div
-          data-testid="cowork-top-share"
-          className="electron-no-drag flex [&:not(:has(button))]:hidden"
-        >
-          <TopBarArtifactShare
-            projectId={workspaceId}
-            worktreeId={activeWorkEntryId}
-          />
-        </div>
         <WorkspaceLayoutControls
           projectId={workspaceId}
           worktreeId={activeWorkEntryId}

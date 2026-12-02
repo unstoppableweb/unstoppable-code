@@ -7,13 +7,16 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { assertBotTurnHomeAvailable } from './bot-home';
+import { isBotsExperimentEnabled } from './gate';
 import { readBotPrimary } from './primary-chat';
+import { getBotRegistryStore } from './registry-store';
 
 /**
  * Which chat a Bot scope check admits (CAN-7400 F1/F2):
  *
  * - `send`: a turn in an existing or new chat of a Work Entry of the Bot, or
- *   the Bot's current Primary chat in its Primary scope.
+ *   the Bot's current Primary chat in its Primary scope (the Orchestrator's
+ *   only while the Bots experiment is on, BOTS-20).
  * - `create`: a new tab in a Work Entry of the Bot. The Primary scope holds
  *   only the Primary, which the host provisions itself.
  */
@@ -28,7 +31,8 @@ export type BotChatScopeEffect = 'send' | 'create';
  *   folder link-free (`assertBotTurnHomeAvailable`, which throws
  *   `BotHomeUnavailableError` with its typed `reason`).
  * - F2: the scope must be a Work Entry of the Bot's own project, or, for a
- *   send, its Primary scope naming its current Primary chat. Any other scope
+ *   send, its Primary scope naming its current Primary chat. Any other chat
+ *   or new tab in a Primary scope, and any other scope
  *   (another Bot's entry, a phantom entry, the Orchestrator's legacy global
  *   slot) is refused, for every Bot project including the Orchestrator.
  *
@@ -50,13 +54,13 @@ export async function assertBotChatScope(
   )
     throw new Error('App Advisor legacy global chats are read-only.');
   const botId = await assertBotTurnHomeAvailable(projectId);
-  if (botId !== APP_ADVISOR_BOT_ID && worktreeId === BOT_PRIMARY_SCOPE_ID) {
-    const primary = readBotPrimary(botId);
+  if (worktreeId === BOT_PRIMARY_SCOPE_ID) {
+    const primaryChatId = await readPersonSendPrimaryChatId(botId);
     if (
       effect === 'send' &&
-      primary !== null &&
+      primaryChatId !== null &&
       typeof target.chatId === 'string' &&
-      target.chatId === primary.chatId
+      target.chatId === primaryChatId
     )
       return;
     throw new Error("This Bot's Primary chat is not available here.");
@@ -64,6 +68,24 @@ export async function assertBotChatScope(
   const entryIds = await listWorkEntryIds(projectId);
   if (!entryIds.includes(worktreeId))
     throw new Error(`Unknown App Advisor Work Entry ${worktreeId}.`);
+}
+
+/**
+ * The chat a person's own send may address in the Bot's Primary scope, or
+ * null: the Bot's current Primary (`readBotPrimary`), the Orchestrator's only
+ * while the Bots experiment is on (BOTS-20), the same chat the Orchestrator
+ * page, Remote Control and agents address. The Orchestrator's registry is
+ * loaded first, since its Primary is not repaired on this path.
+ */
+async function readPersonSendPrimaryChatId(
+  botId: string,
+): Promise<string | null> {
+  if (botId === APP_ADVISOR_BOT_ID) {
+    if (!isBotsExperimentEnabled()) return null;
+    await getBotRegistryStore().loadForRead();
+  }
+  // Reads the gate again after the load, so Bots turning off meanwhile refuses.
+  return readBotPrimary(botId)?.chatId ?? null;
 }
 
 /**

@@ -23,7 +23,7 @@ export type McpRemovalRefusal =
 export class McpRemovalRefusedError extends Error {
   constructor(readonly code: McpRemovalRefusal) {
     super(
-      'The device MCP server could not be removed safely. Use Inspect removal, then explicitly preserve evidence and force removal.',
+      "Couldn't delete this MCP server safely. Use repair to check it and remove it.",
     );
     this.name = 'McpRemovalRefusedError';
   }

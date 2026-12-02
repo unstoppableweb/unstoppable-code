@@ -9,6 +9,7 @@ import {
 import { createPortal } from 'react-dom';
 import {
   ActivityActionCardButton,
+  ActivityCardActionContext,
   type CollapsedIconColor as SharedCollapsedIconColor,
   Divider,
   HeaderActionButton,
@@ -122,6 +123,7 @@ export function PanelSection({
   const chrome = useActivitySectionChrome();
   const dragHandle = useSortableDragHandle();
   const headerActionSlot = useContext(PanelSectionHeaderActionSlotContext);
+  const inActivityCard = useContext(ActivityCardActionContext) !== null;
 
   if (chrome === 'body-only') {
     const actionOnly = !hasExpandableContent;
@@ -139,6 +141,25 @@ export function PanelSection({
       } = forwardedActionProps;
       void _tone;
       void _tooltipLabel;
+      // In the Activity card this body stays hidden; More runs its action
+      // through the button, so it needs no box.
+      if (inActivityCard) {
+        return (
+          <>
+            <ActivityActionCardButton
+              {...actionButtonProps}
+              {...actionOnlyCardProps}
+              icon={icon}
+              label={actionOnlyLabel}
+            />
+            {/* Mounted but never shown, as in the boxed card: a section's
+                dialogs (Add note) live in its body. */}
+            <div data-testid="action-card-body" className="hidden">
+              {children}
+            </div>
+          </>
+        );
+      }
       return (
         <Surface
           variant={showBodyWithActionCard ? 'attached-action-card' : 'section'}

@@ -190,7 +190,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A fresh watcher service over the same files, as after an app restart. */
+/**
+ * A fresh watcher service over the same files, as after an app restart. It
+ * re-evaluates the whole watcher module graph in a fresh registry: about 0.7
+ * to 0.9 s of CPU per restart locally (its startup reconcile takes a few ms),
+ * which a loaded CI runner stretched past Jest's 5 s default. Tests that
+ * restart therefore pass a 30 s timeout; nothing in them waits on real time.
+ */
 async function restart(): Promise<Fixture> {
   let fresh: Fixture | undefined;
   jest.isolateModules(() => {
@@ -238,7 +244,7 @@ describe('Bot watcher rows stay inert until their admission recheck (CAN-7373)',
     expect(restarted.deliver.mock.calls[0]?.[0]).toMatchObject({
       watcherId: rows.plain[0],
     });
-  });
+  }, 30_000);
 
   it('removes the row when the recheck refuses and the removal succeeds', async () => {
     scriptWrites({ after: { 1: deleteBot } });
@@ -266,12 +272,14 @@ describe('Bot watcher rows stay inert until their admission recheck (CAN-7373)',
     await finishTurn(undefined, restarted);
     expect(restarted.deliver).not.toHaveBeenCalled();
     // The next successful write drops it; the new watcher alone is live.
-    await expect(watch(restarted.service)).resolves.toMatchObject({ ok: true });
+    await expect(watch(restarted.service)).resolves.toMatchObject({
+      ok: true,
+    });
     const after = await stored();
     expect(after.inert).toEqual([]);
     expect(after.plain).toHaveLength(1);
     expect(after.plain).not.toContain(left.inert[0]);
-  });
+  }, 30_000);
 
   it('leaves a row inert when the app stops between the write and the recheck', async () => {
     const crashed = join(fixture.mockDirectory, 'crashed');
@@ -297,7 +305,7 @@ describe('Bot watcher rows stay inert until their admission recheck (CAN-7373)',
     const restarted = await restart();
     await finishTurn(undefined, restarted);
     expect(restarted.deliver).not.toHaveBeenCalled();
-  });
+  }, 30_000);
 
   it('fails closed when the write that arms the row fails', async () => {
     scriptWrites({ fail: [2] });
@@ -377,6 +385,6 @@ describe('Bot watcher rows stay inert until their admission recheck (CAN-7373)',
       const restarted = await restart();
       await finishTurn(acceptedInputId, restarted);
       expect(restarted.deliver).not.toHaveBeenCalled();
-    });
+    }, 30_000);
   });
 });

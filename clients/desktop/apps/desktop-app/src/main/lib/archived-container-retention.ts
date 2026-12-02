@@ -1,5 +1,9 @@
 import { readdir } from 'node:fs/promises';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_PROJECT_ID,
   type ArchivedContainerManifest,
@@ -20,6 +24,7 @@ import {
   ledgerIncarnationRetiredByPurge,
   ledgerRestoreMappingOf,
 } from '../ledger/lifecycle-containers';
+import { readBotSettings } from '../bots/bot-settings';
 import { readAppAdvisorWorkspaceSettings } from './app-advisor-workspace';
 import {
   listArchivedContainerManifests,
@@ -51,8 +56,12 @@ export async function resolveContainerRetentionDays(
   projectId: string,
 ): Promise<number> {
   validateId(projectId, 'projectId');
-  if (isBotProjectId(projectId)) {
-    const settings = await readAppAdvisorWorkspaceSettings();
+  const botId = botIdForProjectId(projectId);
+  if (botId !== null) {
+    const settings =
+      botId === APP_ADVISOR_BOT_ID
+        ? await readAppAdvisorWorkspaceSettings()
+        : await readBotSettings(botId);
     return resolveArchiveRetentionDays(
       'app-advisor',
       settings.archiveRetentionDays,

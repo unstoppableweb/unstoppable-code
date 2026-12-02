@@ -69,6 +69,7 @@ import {
 import { registerIpcHandler } from './register';
 import { setLatestAppAdvisorWindowUiState } from '../app-advisor/window-ui-state';
 import { isRecord } from '../lib/type-guards';
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import type {
   InterfaceToolOutcome,
   InterfaceToolPayload,
@@ -1076,6 +1077,13 @@ function settlePendingRequest(
 }
 
 const askUserAnswerProvenance = new Map<string, 'person' | 'agent'>();
+/** Questions another computer's window answered (CAN-8335). */
+const askUserRemoteAnswers = new Set<string>();
+
+/** Whether another computer's window answered this question, read once. */
+export function takeAppAdvisorRemoteAnswer(requestId: string): boolean {
+  return askUserRemoteAnswers.delete(requestId);
+}
 
 /**
  * Who answered this question, read once. Only a window's answer or a Portal
@@ -1481,8 +1489,15 @@ export function registerAppAdvisorHandlers(
         response.ok &&
         response.answer &&
         pending.get(key)?.request.kind === 'ask_user_question'
-      )
+      ) {
         askUserAnswerProvenance.set(response.requestId, 'person');
+        // Its turn is then that computer's (CAN-8335).
+        if (
+          remoteWindowHostForSender?.(event.sender) ||
+          resolveRemoteBridgeSender(event.sender) !== null
+        )
+          askUserRemoteAnswers.add(response.requestId);
+      }
       settlePendingRequest(key, response);
     },
   );

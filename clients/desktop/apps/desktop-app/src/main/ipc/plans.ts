@@ -51,6 +51,11 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { sendToWindow } from '../lib/window-send';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
 import { registerIpcHandler } from './register';
+import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import {
+  assertPlanChangeAuthorized,
+  type ChatPairingCheck,
+} from '../services/chat-dispatch-authorization';
 
 type PlanDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
 
@@ -143,12 +148,17 @@ export async function updateTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: UpdateTrackedPlanRequest,
+  /** A remote controller's pairing, captured at the handler's entry. */
+  canCommit?: ChatPairingCheck,
 ): Promise<TrackedPlanData | null> {
+  assertPlanChangeAuthorized(canCommit);
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
   validateId(request.planId, 'planId');
   const params = planUpdateParams(scope, request);
   return projected(async () => {
+    // Checked again as the write is issued (CAN-8632).
+    assertPlanChangeAuthorized(canCommit);
     const idempotencyKey = randomUUID();
     const { plan } = await dispatcher.instruction('core.plan.update', params, {
       caller: planCaller(caller, 'write'),
@@ -181,11 +191,16 @@ export async function deleteTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: DeleteTrackedPlanRequest,
+  /** A remote controller's pairing, captured at the handler's entry. */
+  canCommit?: ChatPairingCheck,
 ): Promise<void> {
+  assertPlanChangeAuthorized(canCommit);
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
   validateId(request.planId, 'planId');
   await projected(async () => {
+    // Checked again as the write is issued (CAN-8632).
+    assertPlanChangeAuthorized(canCommit);
     const idempotencyKey = randomUUID();
     await dispatcher.instruction(
       'core.plan.delete',
@@ -320,13 +335,23 @@ export function registerPlansHandlers(
   registerIpcHandler<[UpdateTrackedPlanRequest], TrackedPlanData | null>(
     IPC_CHANNELS.trackedPlansUpdate,
     (event, request) =>
-      updateTrackedPlanForIpc(dispatcher, resolveCaller(event), request),
+      updateTrackedPlanForIpc(
+        dispatcher,
+        resolveCaller(event),
+        request,
+        remoteBridgeCommitGuard(event.sender),
+      ),
   );
 
   registerIpcHandler<[DeleteTrackedPlanRequest], void>(
     IPC_CHANNELS.trackedPlansDelete,
     (event, request) =>
-      deleteTrackedPlanForIpc(dispatcher, resolveCaller(event), request),
+      deleteTrackedPlanForIpc(
+        dispatcher,
+        resolveCaller(event),
+        request,
+        remoteBridgeCommitGuard(event.sender),
+      ),
   );
 
   registerIpcHandler<[SaveTrackedPlanCommentsRequest], TrackedPlanData | null>(

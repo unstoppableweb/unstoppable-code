@@ -15,7 +15,4 @@ export const TOOLS_SECTION_ALIASES: SettingsSectionAliases = {
     tab: 'files',
     scrollTo: 'settings-plan-detection-builtins',
   },
-  // Code Graph: its availability row on the Files tab. The generation
-  // timeout row is gone and the generation queue moves to Advanced.
-  'code-graph': { tab: 'files', scrollTo: 'settings-files-code-graph' },
 };

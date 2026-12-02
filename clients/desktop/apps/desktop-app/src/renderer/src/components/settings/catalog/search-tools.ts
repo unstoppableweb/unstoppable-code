@@ -3,7 +3,8 @@ import { openInAppFound } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
 /**
- * Search entries for the connections, git, terminal, files, browser tabs.
+ * Search entries for the connections, git, terminal, files, browser, Code
+ * Graph tabs.
  * `scrollTo` names the row's control (or the row, for a list) on the tab.
  * Rows that show only in some states (the GitHub app row, the token field,
  * Code Graph behind its flag, apps not on this computer) open the tab at its
@@ -215,7 +216,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'advanced-code-graph-availability',
     label: 'Code Graph',
-    tabId: 'files',
+    tabId: 'code-graph',
     keywords: 'index symbols availability selected projects',
     scrollTo: 'settings-files-code-graph',
     shown: (facts) => facts.codeGraph,

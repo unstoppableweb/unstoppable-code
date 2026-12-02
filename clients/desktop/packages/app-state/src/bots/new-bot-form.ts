@@ -1,0 +1,171 @@
+import type { BotsNewBotRequest } from '@canopy/app-core';
+import {
+  botStarterTemplate,
+  renderBotDefaultInstructions,
+  type BotStarterTemplateId,
+} from '@canopy/app-core/bots';
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+  type BotRecord,
+} from '@canopy/protocol/canopy-core/core';
+
+/** Longest instructions the New Bot dialog sends, in characters. */
+export const NEW_BOT_MAX_INSTRUCTIONS_LENGTH = 200_000;
+
+/** The name the instructions preview uses until the person types one. */
+const PREVIEW_NAME = 'New Bot';
+
+/** What the New Bot form holds (BOTS-26). */
+export interface NewBotDraft {
+  /** The starter template the form was last filled from; null for blank. */
+  readonly templateId: BotStarterTemplateId | null;
+  readonly name: string;
+  readonly description: string;
+  readonly glyph: BotGlyph;
+  /** Project ids to pin the Bot to, in the order picked. */
+  readonly pins: readonly string[];
+  /**
+   * The person's own instructions, or null while they follow the
+   * orchestration template (which then tracks the name and description).
+   */
+  readonly instructions: string | null;
+}
+
+export interface NewBotValidation {
+  readonly name: 'required' | 'too_long' | 'taken' | null;
+  readonly description: 'too_long' | 'one_line' | null;
+  readonly instructions: 'too_long' | null;
+}
+
+const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
+
+/** A blank form, or one filled from a starter template. */
+export function newBotDraft(
+  templateId: BotStarterTemplateId | null = null,
+): NewBotDraft {
+  return applyNewBotTemplate(
+    {
+      templateId: null,
+      name: '',
+      description: '',
+      glyph: DEFAULT_GLYPH,
+      pins: [],
+      instructions: null,
+    },
+    templateId,
+  );
+}
+
+/**
+ * Fills the name, description and avatar from a starter template (or clears
+ * them for blank). Pins and instructions the person wrote are kept.
+ */
+export function applyNewBotTemplate(
+  draft: NewBotDraft,
+  templateId: BotStarterTemplateId | null,
+): NewBotDraft {
+  const template =
+    templateId === null ? undefined : botStarterTemplate(templateId);
+  if (template === undefined)
+    return {
+      ...draft,
+      templateId: null,
+      name: '',
+      description: '',
+      glyph: DEFAULT_GLYPH,
+    };
+  return {
+    ...draft,
+    templateId: template.id,
+    name: template.name,
+    description: template.description,
+    glyph: template.glyph,
+  };
+}
+
+function trimmedDescription(draft: NewBotDraft): string | null {
+  const description = draft.description.trim();
+  return description === '' ? null : description;
+}
+
+/** The orchestration template for the form's current name and description. */
+export function newBotTemplateInstructions(draft: NewBotDraft): string {
+  const name = draft.name.trim();
+  return renderBotDefaultInstructions({
+    name: name === '' ? PREVIEW_NAME : name,
+    description: trimmedDescription(draft),
+  });
+}
+
+/** The instructions the form shows: the person's, or the template's. */
+export function newBotInstructions(draft: NewBotDraft): string {
+  return draft.instructions ?? newBotTemplateInstructions(draft);
+}
+
+/** Case-insensitive, as the registry compares names. */
+function nameKey(name: string): string {
+  return name.trim().toLocaleLowerCase();
+}
+
+export function validateNewBotDraft(
+  draft: NewBotDraft,
+  bots: readonly BotRecord[],
+): NewBotValidation {
+  const name = draft.name.trim();
+  const key = nameKey(name);
+  return {
+    name:
+      name === ''
+        ? 'required'
+        : name.length > BOT_NAME_MAX_LENGTH
+          ? 'too_long'
+          : bots.some((bot) => nameKey(bot.name) === key)
+            ? 'taken'
+            : null,
+    description: /[\r\n]/.test(draft.description)
+      ? 'one_line'
+      : draft.description.trim().length > BOT_DESCRIPTION_MAX_LENGTH
+        ? 'too_long'
+        : null,
+    instructions:
+      newBotInstructions(draft).length > NEW_BOT_MAX_INSTRUCTIONS_LENGTH
+        ? 'too_long'
+        : null,
+  };
+}
+
+export function isNewBotDraftValid(validation: NewBotValidation): boolean {
+  return (
+    validation.name === null &&
+    validation.description === null &&
+    validation.instructions === null
+  );
+}
+
+/**
+ * The create request. Instructions are sent only when they differ from the
+ * template main writes for this name and description, so an untouched form
+ * leaves the new Bot's home to the same template.
+ */
+export function newBotRequest(
+  draft: NewBotDraft,
+  idempotencyKey: string,
+): BotsNewBotRequest {
+  const name = draft.name.trim();
+  const description = trimmedDescription(draft);
+  const template = renderBotDefaultInstructions({ name, description });
+  const instructions =
+    draft.instructions === null || draft.instructions === template
+      ? undefined
+      : draft.instructions;
+  return {
+    idempotencyKey,
+    name,
+    description,
+    ...(draft.glyph.kind === 'default' ? {} : { glyph: draft.glyph }),
+    pins: [...draft.pins],
+    ...(instructions === undefined ? {} : { instructions }),
+  };
+}

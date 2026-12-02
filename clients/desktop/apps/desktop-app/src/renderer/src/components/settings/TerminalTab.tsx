@@ -43,6 +43,7 @@ import { Tooltip } from '@canopy/ui-shared/primitives/Tooltip';
 import {
   Button,
   DialogModal,
+  SettingsAddRow,
   SettingsListItemRow,
   SettingsMarkLabel,
   SettingsSelect,
@@ -175,12 +176,6 @@ function PresetImageModeRow({
       }
     />
   );
-}
-
-/** The presets row's hint: how many presets the list holds. */
-function presetCountLabel(count: number): string {
-  if (count === 0) return 'No presets yet.';
-  return `${String(count)} preset${count === 1 ? '' : 's'}.`;
 }
 
 export function TerminalTab(): JSX.Element {
@@ -469,10 +464,7 @@ export function TerminalTab(): JSX.Element {
         </SettingsGroup>
       </SettingsSection>
 
-      <SettingsSection
-        title="Presets and environments"
-        dataTestId="terminal-settings-presets"
-      >
+      <SettingsSection title="Presets" dataTestId="terminal-settings-presets">
         {error?.section === 'presets' ? (
           <DesktopErrorBanner
             errorSource="terminal-tab"
@@ -484,23 +476,16 @@ export function TerminalTab(): JSX.Element {
             onDismiss={(): void => setError(null)}
           />
         ) : null}
-        <EnvironmentsStorageNotice settings={environments} />
         <SettingsGroup>
-          <SettingsRow
-            label="Presets"
-            description={presetCountLabel(presets.length)}
-            dataTestId="terminal-settings-presets-row"
-            control={
-              <Button
-                size="compact"
-                variant="secondary"
-                data-testid="terminal-preset-add"
-                onClick={startAddPreset}
-                disabled={presetsBusy || draft !== null}
-              >
-                New preset
-              </Button>
-            }
+          {/* The add row leads the list here, though `SettingsAddRow` is
+              documented as a list's last row: Daniil's call (2026-11-30), so
+              New preset and New environment open their sections. With no
+              presets the list is this row alone. */}
+          <SettingsAddRow
+            label="New preset"
+            data-testid="terminal-preset-add"
+            onClick={startAddPreset}
+            disabled={presetsBusy || draft !== null}
           />
           {presets.map((preset) => (
             <SettingsListItemRow
@@ -725,6 +710,15 @@ export function TerminalTab(): JSX.Element {
               </SettingsGroup>
             </DialogModal>
           ) : null}
+        </SettingsGroup>
+      </SettingsSection>
+
+      <SettingsSection
+        title="Environments"
+        dataTestId="terminal-settings-environments"
+      >
+        <EnvironmentsStorageNotice settings={environments} />
+        <SettingsGroup>
           <EnvironmentsRows settings={environments} />
         </SettingsGroup>
       </SettingsSection>

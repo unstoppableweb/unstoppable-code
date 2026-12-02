@@ -44,7 +44,7 @@ import {
   captureBotEffectAdmission,
   type BotEffectAdmission,
 } from '../../bots/bot-effect-admission';
-import { readBotPrimary } from '../../bots/primary-chat';
+import { readBotPrimary, type BotPrimary } from '../../bots/primary-chat';
 import {
   isBotsExperimentEnabled,
   readVisibleBots,
@@ -408,6 +408,8 @@ export async function dispatchBotAction(
     validateCursor(input.cursor);
     let result: BotsListResult | BotsListTasksResult | BotsListTaskChatsResult;
     let botPage: BotsListResult | undefined;
+    /** The Primary a page showing a Primary row was built from (BOTS-20). */
+    let pagePrimary: { botId: string; bound: BotPrimary | null } | undefined;
     if (input.type === 'bots.list') {
       const rows = await listBots(input, caller, visibleRecords);
       botPage = pageRows(
@@ -445,6 +447,7 @@ export async function dispatchBotAction(
       );
       result = { ...page, botId: input.botId };
     } else {
+      const primary = readBotPrimary(input.botId);
       const candidates = await listBotChatRows({
         ...input,
         runtimeStates: undefined,
@@ -461,6 +464,8 @@ export async function dispatchBotAction(
         (row) => chatSortValue(row, input.sort, input.order),
         true,
       );
+      if (page.items.some((row) => row.role === 'primary'))
+        pagePrimary = { botId: input.botId, bound: primary };
       result = {
         ...page,
         botId: input.botId,
@@ -472,14 +477,30 @@ export async function dispatchBotAction(
         'cursor_context_changed',
         'This bot context changed. Restart the request.',
       );
-    return await admitBotEffect(admission, () => ({
-      ok: true,
-      result: toDiscoveryJson(
-        botPage && !isBotsExperimentEnabled()
-          ? { ...botPage, items: botPage.items.map(withoutRegistryFields) }
-          : result,
-      ),
-    }));
+    return await admitBotEffect(admission, () => {
+      // Bots may turn off, or the Primary change, while the refresh awaits.
+      if (pagePrimary !== undefined) {
+        const { botId, bound } = pagePrimary;
+        const current = readBotPrimary(botId);
+        if (
+          bound === null ||
+          current?.chatId !== bound.chatId ||
+          current.revision !== bound.revision
+        )
+          throw new DiscoveryError(
+            'cursor_context_changed',
+            'This bot context changed. Restart the request.',
+          );
+      }
+      return {
+        ok: true,
+        result: toDiscoveryJson(
+          botPage && !isBotsExperimentEnabled()
+            ? { ...botPage, items: botPage.items.map(withoutRegistryFields) }
+            : result,
+        ),
+      };
+    });
   } catch (error) {
     // An asynchronous read may fail concurrently with a settings change.
     try {

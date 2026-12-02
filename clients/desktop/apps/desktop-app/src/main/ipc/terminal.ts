@@ -79,7 +79,11 @@ import {
   isTerminalReplyOnly,
   noteChatDriver,
 } from '../remote-control/host/chat-drivers';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  isRemoteBridgeSender,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
+import { recordTerminalInput } from '../remote-control/host/terminal-input-origin';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { isLiveClaudeTerminal } from '../integration/claude-terminal-liveness';
@@ -589,6 +593,24 @@ export function registerTerminalHandlers(
         } catch (error: unknown) {
           return refuse(error);
         }
+        // Who wrote a chat's terminal input decides whether the prompt it
+        // becomes is another computer's (CAN-8335); only a write the
+        // terminal newly took counts. A call main can't place counts as
+        // another computer's. A daemon terminal's write is sent without an
+        // acknowledgement, so one it later rejects still counts: the next
+        // prompt reads remote, which refuses host-only actions for that turn
+        // at most and never lets another computer's turn read local
+        // (CAN-8491).
+        if (
+          disposition === 'written' &&
+          session?.chatId !== undefined &&
+          !isTerminalReplyOnly(request.data)
+        ) {
+          recordTerminalInput(
+            session.chatId,
+            event === undefined || isRemoteBridgeSender(event.sender),
+          );
+        }
         // Typing into a chat's terminal drives that chat from this window; the
         // emulator answering a program's query does not.
         const chatId = workerTerminal.get(request.terminalId)?.chatId;
@@ -748,6 +770,13 @@ export function registerTerminalHandlers(
           ? accessors.getAppAdvisorWindow
           : accessors.getMainWindow,
         fromRemoteBridge: launchedFrom !== null,
+        // The terminal session records who wrote the initial prompt just
+        // before it starts the terminal (CAN-8491). A call main can't place
+        // counts as another computer's.
+        initialPromptOrigin:
+          event === undefined || isRemoteBridgeSender(event.sender)
+            ? 'remote'
+            : 'local',
         fromLocalPersonWindow: fromLocalPersonWindow(event),
       });
       if (response.initialPromptSubmitted === true) {

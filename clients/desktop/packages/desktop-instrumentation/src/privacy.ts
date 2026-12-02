@@ -43,6 +43,15 @@ function redactLocalPaths(value: string): string {
   );
 }
 
+const URL_IN_TEXT_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"<>`]+/gi;
+
+/** Drops the query string and fragment of every URL in `value`, leaving the rest as is. */
+export function redactUrlQueries(value: string): string {
+  return value.replace(URL_IN_TEXT_PATTERN, (url) =>
+    url.replace(/[?#].*?('*)$/, '$1'),
+  );
+}
+
 export function redactUrl(value: string): string {
   const normalized = normalizeRendererAssetReferences(value);
   try {
@@ -77,7 +86,8 @@ export function sanitizeInstrumentationContext(
 
   const sanitized: DesktopInstrumentationContext = {};
   for (const [key, value] of Object.entries(context)) {
-    sanitized[key] = typeof value === 'string' ? redactText(value) : value;
+    sanitized[key] =
+      typeof value === 'string' ? redactText(redactUrlQueries(value)) : value;
   }
   return sanitized;
 }

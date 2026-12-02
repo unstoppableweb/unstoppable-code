@@ -1,13 +1,18 @@
-import { memo, useState, type JSX } from 'react';
+import { memo, useCallback, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { useChatStore } from '@/stores/chatStore';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import type { ApprovalRequestEvent } from '@canopy/desktop-shared/types';
+import type {
+  ApprovalPromptDecision,
+  ApprovalRequestEvent,
+} from '@canopy/desktop-shared/types';
 import {
   ToolApprovalDock as SharedToolApprovalDock,
   type ToolApprovalDockDisplayed,
 } from '@canopy/ui-shared/components';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
+import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 
 const EMPTY_PENDING_APPROVALS: ApprovalRequestEvent[] = [];
 const PAIRED_COMPUTER_APPROVAL_READ_ONLY_HINT =
@@ -55,16 +60,17 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
     }),
   );
   const respondToApproval = useChatStore((s) => s.respondToApproval);
-  const { chatApprovalMode, chatApprovalRespond } = useScopeCapabilities({
-    projectId,
-  });
+  // A paired computer's answer carries the fence of this press (CAN-8566).
+  const onRespond = useCallback(
+    (requestId: string, decision: ApprovalPromptDecision): Promise<void> =>
+      respondToApproval(requestId, decision, mintFenceTokenFor(projectId)),
+    [projectId, respondToApproval],
+  );
+  const { chatApprovalMode, chatApprovalRespond, chatSecretAnswers } =
+    useScopeCapabilities({ projectId });
   // Approval rules live where approval modes do: a cloud chat keeps neither,
   // so its card offers Allow once and Deny only, as the web's does.
   const ruleScopes = chatApprovalMode === true;
-  const readOnlyHint =
-    chatApprovalRespond === false
-      ? PAIRED_COMPUTER_APPROVAL_READ_ONLY_HINT
-      : undefined;
   const respondToSecretApproval = useChatStore(
     (s) => s.respondToSecretApproval,
   );
@@ -74,6 +80,18 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
   const current = displayed
     ? pending.find((p) => p.requestId === displayed.request.requestId)
     : undefined;
+  // A paired computer's secret entry and file picker open only there
+  // (CAN-8566), so those cards stay read-only here.
+  const shown = current ?? pending[0];
+  const answersOnlyThere =
+    isPairedComputerId(projectId) &&
+    shown !== undefined &&
+    ((shown.secretInput !== undefined && chatSecretAnswers !== true) ||
+      shown.details.kind === 'browser-file-request');
+  const readOnlyHint =
+    chatApprovalRespond === false || answersOnlyThere
+      ? PAIRED_COMPUTER_APPROVAL_READ_ONLY_HINT
+      : undefined;
 
   useCurrentUiStateReporter(
     'chat.toolApprovalDock',
@@ -92,8 +110,11 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
     <SharedToolApprovalDock
       chatKey={`${projectId}\u0000${worktreeId}\u0000${chatId}`}
       pending={pending}
-      onRespond={respondToApproval}
-      onRespondSecretInput={respondToSecretApproval}
+      onRespond={onRespond}
+      // Without it a secret approval can only be denied.
+      {...(chatSecretAnswers === true
+        ? { onRespondSecretInput: respondToSecretApproval }
+        : {})}
       canTakeFocus={canTakeFocus}
       focusComposer={focusComposer}
       onDisplayedChange={setDisplayed}

@@ -1,4 +1,5 @@
 import {
+  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   type BotId,
@@ -47,7 +48,9 @@ export function isPrimaryHandoffRequest(command: {
 /**
  * The claim when `sourceChatId` in `scope` is the current Primary of a
  * visible custom Bot (Bots experiment on), or `null`. While the experiment
- * is off no claim exists, so the fork protection still refuses.
+ * is off no claim exists, so the fork protection still refuses. The
+ * Orchestrator's Primary has no handoff yet (BOTS-20 slice 3 addresses it
+ * without one), so its fork protection refuses too.
  */
 export function readPrimaryHandoffClaim(
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -55,7 +58,7 @@ export function readPrimaryHandoffClaim(
 ): PrimaryHandoffClaim | null {
   if (scope.worktreeId !== BOT_PRIMARY_SCOPE_ID) return null;
   const botId = botIdForProjectId(scope.projectId);
-  if (botId === null) return null;
+  if (botId === null || botId === APP_ADVISOR_BOT_ID) return null;
   const primary = readBotPrimary(botId);
   if (primary === null || primary.chatId !== sourceChatId) return null;
   return { botId, sourceChatId, revision: primary.revision };

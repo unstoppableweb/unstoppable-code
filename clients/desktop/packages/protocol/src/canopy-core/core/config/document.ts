@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { CanopyRequestMetadataSchema } from '../../common';
-import { CanopyJsonValueSchema } from '../../errors';
+import { CanopyJsonValueSchema, type CanopyErrorPayload } from '../../errors';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -194,6 +194,29 @@ export const ConfigStoredUsageDataSchema = z
   .catchall(z.enum(CONFIG_STORED_USAGE_DATA_CHOICES))
   .refine(keysAreBounded, 'Usage-data keys are camelCase names.');
 
+/**
+ * The client-local values the preferences document still holds a frozen copy
+ * of (CAN-4472), by the document's own recovery verdict: `read` when its load
+ * accepted the document, `missing` when there is none, and `pending` when
+ * recovery is latched, the document is unreadable or of an unsupported
+ * version, or a restore is held (`restoreHeld`). `pending` values serve this
+ * session only and must not be persisted. Not a namespace.
+ */
+export const ConfigLegacyClientLocalGetResultSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({ kind: z.literal('read'), values: PreferenceRecordSchema }),
+    z.strictObject({ kind: z.literal('missing') }),
+    z.strictObject({
+      kind: z.literal('pending'),
+      served: PreferenceRecordSchema,
+    }),
+  ],
+);
+export type ConfigLegacyClientLocalGetResult = z.output<
+  typeof ConfigLegacyClientLocalGetResultSchema
+>;
+
 export const ConfigDocumentGetResultSchema = ConfigDocumentStateSchema.extend({
   /**
    * The stored usage-data choices, from an authority read of its own beside
@@ -201,6 +224,22 @@ export const ConfigDocumentGetResultSchema = ConfigDocumentStateSchema.extend({
    * not observe them omits the field, which a client reads as `unconfirmed`.
    */
   storedUsageData: ConfigStoredUsageDataSchema.optional(),
+  /**
+   * `value` and `stored` are a last-good copy served in memory: the restore
+   * is due, but this core writes it only once saves open (CAN-8592). A save
+   * meanwhile is held (`core.config.writesHeld`), never refused as
+   * recovery-required; `core.config.invalidated` (`recovered`) follows once
+   * it is written or a valid document replaces it. Absent otherwise. A
+   * latched recovery, which no save clears, never sets it.
+   */
+  restoreHeld: z.literal(true).optional(),
+  /**
+   * `core.config.legacyClientLocal.get`'s answer, judged on the read that
+   * `value` and `stored` come from (CAN-8592), so a client decides whether
+   * they are proven from this answer alone: only `read` and `missing` prove
+   * them. A core that omits it proves nothing, as `pending` would.
+   */
+  legacyClientLocal: ConfigLegacyClientLocalGetResultSchema.optional(),
 });
 export type ConfigDocumentGetResult = z.output<
   typeof ConfigDocumentGetResultSchema
@@ -257,29 +296,6 @@ export const ConfigDocumentOwnerUpdateResultSchema = ConfigDocumentStateSchema;
 
 export const ConfigLegacyClientLocalGetParamsSchema = z.strictObject({});
 
-/**
- * The client-local values the preferences document still holds a frozen copy
- * of (CAN-4472), by the document's own recovery verdict: `read` when its load
- * accepted the document, `missing` when there is none, and `pending` when
- * recovery is latched or the document is unreadable or of an unsupported
- * version. `pending` values serve this session only and must not be
- * persisted. Not a namespace.
- */
-export const ConfigLegacyClientLocalGetResultSchema = z.discriminatedUnion(
-  'kind',
-  [
-    z.strictObject({ kind: z.literal('read'), values: PreferenceRecordSchema }),
-    z.strictObject({ kind: z.literal('missing') }),
-    z.strictObject({
-      kind: z.literal('pending'),
-      served: PreferenceRecordSchema,
-    }),
-  ],
-);
-export type ConfigLegacyClientLocalGetResult = z.output<
-  typeof ConfigLegacyClientLocalGetResultSchema
->;
-
 /** Clears the recovery notice the person saw, never a newer one. */
 export const ConfigLoadErrorAcknowledgeParamsSchema = z.strictObject({
   timestamp: z.iso.datetime({ offset: true }),
@@ -305,6 +321,32 @@ const DOCUMENT_ERROR_CODES = [
   'core.config.invalidState',
   'core.config.revisionConflict',
 ] as const;
+
+/**
+ * The `details.reason` of the daemon write latch's refusal (CAN-8139): it
+ * came before the handler ran, so nothing was written. The dispatcher sends
+ * every keyed `unavailable` as `same_idempotency_key`, which a storage
+ * outcome nobody knows also uses, so the reason is what tells them apart
+ * (CAN-8592). Not a code: those are a closed list per operation.
+ */
+export const CONFIG_DOCUMENT_WRITES_HELD_REASON = 'core.config.writesHeld';
+
+/** Whether `payload` is the write latch's refusal, under either retry. */
+export function isConfigDocumentWritesHeld(
+  payload: CanopyErrorPayload,
+): boolean {
+  const { details } = payload;
+  return (
+    payload.kind === 'unavailable' &&
+    payload.code === undefined &&
+    (payload.retry.kind === 'same_request' ||
+      payload.retry.kind === 'same_idempotency_key') &&
+    typeof details === 'object' &&
+    details !== null &&
+    !Array.isArray(details) &&
+    Reflect.get(details, 'reason') === CONFIG_DOCUMENT_WRITES_HELD_REASON
+  );
+}
 
 /** Document reads (CAN-7926); not served yet, outside the composed registries. */
 export const CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
@@ -414,6 +456,13 @@ export const CoreConfigInvalidatedPayloadSchema = z
     reason: z.enum(CORE_CONFIG_INVALIDATION_REASONS),
     /** Commits known to be involved, when the core knows them. */
     commits: z.array(commit).max(1024).optional(),
+    /**
+     * With `recovered`: this core's write latch just opened (CAN-8592), so a
+     * save it refused as held (`core.config.writesHeld`) can be sent again
+     * now. Once per core run; the core's load writes may have changed the
+     * document too.
+     */
+    writesOpened: z.literal(true).optional(),
   })
   .catchall(CanopyJsonValueSchema);
 export type CoreConfigInvalidatedPayload = z.output<

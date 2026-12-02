@@ -1,4 +1,8 @@
 import { createChatCommandEnvelope } from '../revisioned-commands';
+import {
+  isPairedCallTimeout,
+  showUnconfirmedPairedChange,
+} from '../paired-call-timeout';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { pendingEagerChatCreation } from '../hydration';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
@@ -65,6 +69,7 @@ import {
 import {
   resolveDefaultChatInterfaceMode,
   resolveDeferredToolsAllowedDefault,
+  configuredBotStartSelection,
   resolveTabDefaults,
   resolveLaneForTarget,
   resolveBillingSeed,
@@ -749,7 +754,7 @@ export const createMessagingSlice: StateCreator<
     ) {
       const defaults = await get().ensureModelDefaultsLoaded();
       if (
-        (defaults?.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL) ===
+        configuredBotStartSelection(defaults).model ===
         DEFAULT_APP_ADVISOR_MODEL
       ) {
         const lane = resolveLaneForTarget(sel.projectId, defaults);
@@ -4210,6 +4215,12 @@ export const createMessagingSlice: StateCreator<
           return next;
         }),
       );
+      // A paired Stop its computer didn't answer in time may still have
+      // stopped the turn there: the view is read again (CAN-8536).
+      if (stopFence !== undefined && isPairedCallTimeout(error)) {
+        void showUnconfirmedPairedChange(stopFence, { ...sel, chatId });
+        return;
+      }
       // An authority that serves no stop leaves the turn as it was.
       if (isCapabilityUnavailable(error)) return;
       throw error;

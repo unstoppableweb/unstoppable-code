@@ -75,6 +75,7 @@ import type {
 import { getProviderForModel } from '@canopy/desktop-shared/types';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { readErrorClassification } from '@canopy/protocol/app-errors';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -197,7 +198,11 @@ import {
 import { resetDesktopChatWaitsForTest } from '../../chat-waits/desktop-chat-waits';
 import { CHAT_ANSWER_WAIT_CLOSED_MESSAGE } from '../chat-dispatch-authorization';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
-import { OrdinarySteerFallbackError } from '../chat-input-delivery-coordinator';
+import {
+  OrdinarySteerFallbackError,
+  STEER_RESTORE_SITES,
+  type SteerRestoreSite,
+} from '../chat-input-delivery-coordinator';
 import { readDeliveryHistory } from '../chat-input-delivery-history';
 import { closeRejectedSplitAgentStartup } from '../split-agent-startup';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
@@ -212,15 +217,24 @@ import {
 } from '../../canopy-runtime/core-chat-command-adapter';
 import { setChatStateCommandPort } from '../../ipc/chat-state';
 import * as chatStateServiceModule from '../chat-state-service';
+import { buildUserMessage } from '../chat-user-prompt-record';
 import {
+  CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatSendAuthorizationRevokedError,
+  ChatSendPromptWithdrawnError,
   consumeDispatchAuthorization,
+  handOffWithPairingCheck,
+  pairingCheckAtPublish,
+  type ChatPairingCheck,
 } from '../chat-dispatch-authorization';
 import { persistOrgMemoryUsedForChat } from '../../lib/chat-tab-dispatch-utils';
 import { TURN_END_LIMIT } from '../../lib/chat-turn-ends';
 import { projectRemoteControlLastTurnEnd } from '../../lib/remote-control-turn-end';
 import { normalizeTabForInheritedPluginDefaults } from '../../lib/inherited-plugin-defaults-normalization';
-import type { ChatStateServiceOptions } from '../chat-state-service';
+import type {
+  ChatStateServiceOptions,
+  ProviderEventInput,
+} from '../chat-state-service';
 import * as e2eGate from '../../lib/e2e-gate';
 import {
   beginChatTurnPreparation,
@@ -230,7 +244,11 @@ import {
   beginWorktreeGitSetup,
   type WorktreeGitSetupOutcome,
 } from '../../lib/worktree-git-setup';
-import type { AgentSession, ChatInputSubmitResult } from '../../agents/types';
+import type {
+  AgentSession,
+  ChatInputSubmitResult,
+  TypedSteeringHandoff,
+} from '../../agents/types';
 import type * as InputDeliveryDiagnosticsModule from '../../lib/chat-input-delivery-diagnostics';
 import type {
   ChatInputAdmission,
@@ -3356,6 +3374,763 @@ describe('chat state service', () => {
     });
   });
 
+  describe('CAN-7877 part 1b-5b-2: a provider event held to a pairing check', () => {
+    function promptEvent(userMessageId: string): ProviderEventInput {
+      return {
+        ...SCOPE,
+        chatId: 'chat-1',
+        mutationId: `chat-1:${userMessageId}:user-prompt`,
+        data: {
+          type: 'canopy_user_prompt',
+          original_text: 'Ask the Bot',
+          canopy_turn_user_message_id: userMessageId,
+          canopy_persisted_messages: [
+            {
+              id: userMessageId,
+              role: 'user',
+              timestamp: 1_786_104_000_000,
+              blocks: [{ type: 'text', text: 'Ask the Bot' }],
+            },
+          ],
+        },
+        turnUserMessageId: userMessageId,
+      };
+    }
+
+    it('creates no chat for a send whose sender is unpaired before the chat commits', async () => {
+      const { target } = serviceWithRepository();
+      let checks = 0;
+      // Paired at entry, unpaired by the time the chat publishes.
+      const canCommit = (): boolean => (checks += 1) === 1;
+      await expect(
+        target.ensureChatForTrustedSend(
+          {
+            ...SCOPE,
+            chatId: 'chat-bot',
+            userMessageId: 'bot-send',
+            text: 'Ask the Bot',
+          },
+          canCommit,
+        ),
+      ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+      expect(
+        (await target.getState(SCOPE)).tabsFile.tabs.map(({ id }) => id),
+      ).not.toContain('chat-bot');
+    });
+
+    it('hands off only while the sender is paired, and always for a local send', () => {
+      const send = jest.fn(() => 'sent');
+      expect(() => handOffWithPairingCheck(() => false, send)).toThrow(
+        ChatSendAuthorizationRevokedError,
+      );
+      expect(send).not.toHaveBeenCalled();
+
+      expect(handOffWithPairingCheck(() => true, send)).toBe('sent');
+      expect(send).toHaveBeenCalledTimes(1);
+
+      expect(handOffWithPairingCheck(undefined, send)).toBe('sent');
+      expect(send).toHaveBeenCalledTimes(2);
+    });
+
+    it('commits a passing check exactly as an event without one, and nothing for a refused one', async () => {
+      const { target, repository } = serviceWithRepository();
+      await createChat(target);
+      const twin = serviceWithRepository({}, copyDurableFilesAtBoundary());
+
+      // A caller without the check is unchanged; a passing check changes
+      // nothing about what commits.
+      await expect(
+        target.ingestProviderEvent(promptEvent('user-1')),
+      ).resolves.toBe(true);
+      await expect(
+        twin.target.ingestProviderEvent({
+          ...promptEvent('user-1'),
+          beforePublish: () => undefined,
+        }),
+      ).resolves.toBe(true);
+      const committed = await target.getState(SCOPE);
+      expect(JSON.stringify(await twin.target.getState(SCOPE))).toBe(
+        JSON.stringify(committed),
+      );
+      await expect(repository.getRevision(SCOPE)).resolves.toBe(
+        await twin.repository.getRevision(SCOPE),
+      );
+
+      // A refused check publishes nothing.
+      await expect(
+        target.ingestProviderEvent({
+          ...promptEvent('user-2'),
+          beforePublish: () => {
+            throw new ChatSendAuthorizationRevokedError();
+          },
+        }),
+      ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+      expect(JSON.stringify(await target.getState(SCOPE))).toBe(
+        JSON.stringify(committed),
+      );
+    });
+
+    function acceptedEvent(
+      userMessageId: string,
+      canCommit?: ChatPairingCheck,
+    ): ProviderEventInput {
+      return {
+        ...SCOPE,
+        chatId: 'chat-1',
+        mutationId: `chat-1:${userMessageId}:accepted`,
+        data: {
+          type: CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
+          canopy_turn_user_message_id: userMessageId,
+        },
+        turnUserMessageId: userMessageId,
+        ...pairingCheckAtPublish(canCommit),
+      };
+    }
+
+    it('leaves no receipt for a send refused at acceptance, so a replay is not taken as accepted', async () => {
+      const { target } = serviceWithRepository();
+      await createChat(target);
+      await target.ingestProviderEvent(promptEvent('user-1'));
+      await expect(
+        target.ingestProviderEvent(acceptedEvent('user-1', () => false)),
+      ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+      await expect(
+        target.hasMutation(SCOPE, 'chat-1:user-1:accepted'),
+      ).resolves.toBe(false);
+      // While paired the receipt commits; a local send adds no check.
+      await expect(
+        target.ingestProviderEvent(acceptedEvent('user-1', () => true)),
+      ).resolves.toBe(true);
+      await expect(
+        target.hasMutation(SCOPE, 'chat-1:user-1:accepted'),
+      ).resolves.toBe(true);
+      expect(pairingCheckAtPublish(undefined)).toEqual({});
+    });
+
+    it('holds the Bot dispatch prompt, its acceptance and its handoff to the check', () => {
+      // The Bot dispatch has no harness here, so pin its three call sites.
+      const source = readFileSync(
+        join(__dirname, '../../app-advisor/chat-service.ts'),
+        'utf8',
+      );
+      const ingestCarrying = (mutationSuffix: string): string | undefined =>
+        source
+          .split('ingestProviderEvent({')
+          .find((call) => call.includes(`.userMessageId}:${mutationSuffix}\``))
+          ?.split('});')[0];
+      for (const suffix of ['user-prompt', 'accepted']) {
+        expect(ingestCarrying(suffix)).toContain(
+          '...pairingCheckAtPublish(options.canCommit)',
+        );
+      }
+      expect(source).toMatch(
+        /handOffWithPairingCheck\(options\.canCommit, \(\) =>\s+session\.sendMessage\(/,
+      );
+    });
+
+    it('sends a refused remote Bot send to no title model and closes its observed turn', () => {
+      const source = readFileSync(
+        join(__dirname, '../../app-advisor/chat-service.ts'),
+        'utf8',
+      );
+      // Naming reaches a model provider: a local send schedules it at once,
+      // a remote one only after its handoff passed the pairing check.
+      const calls = source.split('scheduleSummary();');
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatch(/!namesAfterHandoff\)\s*$/);
+      // A remote send, or a retry of an already committed (possibly marked)
+      // prompt, names the chat only after its handoff.
+      expect(source).toMatch(
+        /let namesAfterHandoff = options\.canCommit !== undefined;[\s\S]{0,1600}if \(!promptCommitted\) namesAfterHandoff = true;/,
+      );
+      // A deferred-tools continuation runs under the host's fresh admission,
+      // never under the original sender's pairing check.
+      expect(source).toMatch(
+        /authorization: _consumedAuthorization,\s*canCommit: _senderPairingCheck,\s*\.\.\.continuationOptions\s*\} = options;/,
+      );
+      // Its prompt is committed marked, the handoff receipt is recorded only
+      // after the handoff and off the send path, and only a recorded receipt
+      // schedules the title: a failed one schedules none.
+      expect(source).toMatch(
+        /handOffWithPairingCheck\(options\.canCommit[\s\S]*[^!]namesAfterHandoff\) \{[\s\S]*?void chatStateService\s*\.recordUserMessageHandoff\([\s\S]*?\)\s*\.then\(scheduleSummary, \(error: unknown\) =>\s*logMainProcessError\(/,
+      );
+      // The pairing is checked before the provider route activates, and a
+      // refused send drops its prepared route.
+      expect(source).toMatch(
+        /assertChatPairingAuthorized\(options\.canCommit\);[\s\S]{0,400}activatePendingTurnRoute\(/,
+      );
+      expect(source).toMatch(
+        /error instanceof ChatSendAuthorizationRevokedError\s*\)\s*await discardPendingTurnRoute\(/,
+      );
+      // A same-id replay whose prompt the queue removed after a refusal is
+      // refused before any handoff (a path this PR's refusals create), and
+      // the receipt names only the text that was handed off.
+      expect(source).toMatch(
+        /already_accepted';\s*\}[\s\S]{0,500}hasTranscriptMessage\([\s\S]{0,300}new ChatSendPromptWithdrawnError\(\),\s*'input\.not_accepted'/,
+      );
+      expect(source).toMatch(
+        /\.recordUserMessageHandoff\(\s*\{[\s\S]{0,200}\},\s*request\.userMessageId,\s*request\.text,\s*\)/,
+      );
+      expect(source).toMatch(
+        /buildPersistedAppAdvisorUserMessage\(\s*request,\s*promptTimestamp,\s*options\.canCommit !== undefined,?\s*\)/,
+      );
+      // Only this computer sets the mark: the Bot message is built from named
+      // request fields, never from a controller's own handoffPending.
+      expect(source).toMatch(
+        /\.\.\.\(handoffPending \? \{ handoffPending: true as const \} : \{\}\)/,
+      );
+      expect(source).not.toMatch(/(request|req|options)\.handoffPending/);
+      // A pairing refusal starts no provider turn, so the dispatch closes the
+      // observability turn it opened.
+      expect(source).toMatch(
+        /observedTurnStarted &&\s+error instanceof ChatSendAuthorizationRevokedError\s*\)\s*getExecutionObservabilityIngest\(\)\.completeChatTurn\([^)]*'interrupted',?\s*\)/,
+      );
+    });
+
+    /** A Bot prompt, marked as a remote send whose handoff is pending. */
+    function botPrompt(
+      userMessageId: string,
+      text: string,
+      handoffPending: boolean,
+    ): ProviderEventInput {
+      return {
+        ...SCOPE,
+        chatId: 'chat-1',
+        mutationId: `chat-1:${userMessageId}:user-prompt`,
+        data: {
+          type: 'canopy_user_prompt',
+          original_text: text,
+          canopy_turn_user_message_id: userMessageId,
+          canopy_persisted_messages: [
+            {
+              id: userMessageId,
+              role: 'user',
+              timestamp: 1_786_104_000_000,
+              blocks: [{ type: 'text', text }],
+              ...(handoffPending ? { handoffPending: true } : {}),
+            },
+          ],
+        },
+        turnUserMessageId: userMessageId,
+      };
+    }
+
+    async function untitledBotChat(target: ChatStateService): Promise<void> {
+      await target.command(
+        envelope('create-untitled-bot', {
+          type: 'chat.create_tab',
+          tabId: 'chat-1',
+        }),
+      );
+    }
+
+    it('names a chat from a valid send, never from a remote prompt whose handoff was refused', async () => {
+      const { target } = serviceWithRepository();
+      await untitledBotChat(target);
+      // Refused before acceptance: its prompt committed, marked, and stays.
+      await target.ingestProviderEvent(
+        botPrompt('refused-early', 'Refused before acceptance', true),
+      );
+      // Refused after acceptance: its receipt committed, but its handoff never
+      // passed, so it never gets a handoff receipt.
+      await target.ingestProviderEvent(
+        botPrompt('refused-late', 'Refused at the handoff', true),
+      );
+      await target.ingestProviderEvent(acceptedEvent('refused-late'));
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBeNull();
+      // A later valid send names the chat from its own text.
+      await target.ingestProviderEvent(
+        botPrompt('valid', 'Valid follow-up', false),
+      );
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Valid follow-up');
+    });
+
+    it('names a chat from a remote prompt once a replay passes its handoff', async () => {
+      const { target } = serviceWithRepository();
+      await untitledBotChat(target);
+      await target.ingestProviderEvent(
+        botPrompt('replayed', 'Sent after re-pairing', true),
+      );
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBeNull();
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      await target.recordUserMessageHandoff(
+        chat,
+        'replayed',
+        'Sent after re-pairing',
+      );
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Sent after re-pairing');
+      // Recording again, or for an unknown message, changes nothing.
+      await target.recordUserMessageHandoff(
+        chat,
+        'replayed',
+        'Sent after re-pairing',
+      );
+      await target.recordUserMessageHandoff(chat, 'missing', 'Any');
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Sent after re-pairing');
+    });
+
+    it('makes a marked prompt nameable only when the handed-off text is its own', async () => {
+      const { target } = serviceWithRepository();
+      await untitledBotChat(target);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      await target.ingestProviderEvent(
+        botPrompt('reused', 'Refused text', true),
+      );
+      // A handoff of other text under the same id leaves the mark.
+      await target.recordUserMessageHandoff(chat, 'reused', 'Other text');
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBeNull();
+      await target.recordUserMessageHandoff(chat, 'reused', 'Refused text');
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Refused text');
+    });
+
+    it('records a remote prompt handoff without rewriting the committed transcript', async () => {
+      const { target, repository } = serviceWithRepository();
+      await untitledBotChat(target);
+      await repository.transact(
+        SCOPE,
+        [
+          {
+            type: 'message.upserted',
+            chatId: 'chat-1',
+            message: {
+              id: 'earlier',
+              role: 'assistant',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Earlier output' }],
+            },
+          },
+        ],
+        {
+          source: 'provider',
+          mutationId: 'seed-earlier',
+          fullTranscript: true,
+        },
+      );
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      await target.ingestProviderEvent({
+        ...botPrompt('remote', 'Remote text', true),
+        turnUserMessageId: 'remote',
+        ...pairingCheckAtPublish(() => true),
+      });
+      await target.ingestProviderEvent(acceptedEvent('remote', () => true));
+      const commits: ChatStateCommit[] = [];
+      repository.setCommitListener(async (commit) => {
+        commits.push(commit);
+        await target['publishCommit'](commit);
+      });
+      const report = jest.spyOn(
+        transcriptRewriteDiagnostics,
+        'reportChatTranscriptFullRewrite',
+      );
+      try {
+        await target.recordUserMessageHandoff(chat, 'remote', 'Remote text');
+        expect(report).not.toHaveBeenCalled();
+        expect(
+          commits
+            .flatMap(({ record }) => record.mutations)
+            .filter(({ type }) => type.startsWith('message')),
+        ).toEqual([]);
+      } finally {
+        report.mockRestore();
+        transcriptRewriteDiagnostics.setChatTranscriptRewriteDiagnosticsForTests();
+      }
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Remote text');
+    });
+
+    it('names a chat from a long remote prompt stored as a body once it is handed off', async () => {
+      const initial = serviceWithRepository();
+      await untitledBotChat(initial.target);
+      await initial.repository.drainAll();
+      const store = ChatStorageV2.fromLegacyPaths(paths, {
+        maxManifestVersion: 4,
+      });
+      const promoter = new ChatStateV2Backend(store, {
+        deltaJournal: {},
+        enableFormat4: true,
+      });
+      await promoter.promoteToDeltaJournal();
+      expect(await promoter.promoteToFormat4()).toBe(true);
+      await promoter.flush();
+      promoter.releaseJournal();
+      const { target } = serviceWithRepository({}, paths, {
+        enableFormat4: true,
+      });
+      const longText = `Long prompt ${'x'.repeat(70_000)}`;
+      await target.ingestProviderEvent(botPrompt('long', longText, true));
+      const block = (await target.getState(SCOPE)).tabsFile.tabs
+        .find((tab) => tab.id === 'chat-1')
+        ?.messages.find((message) => message.id === 'long')?.blocks[0];
+      if (block?.type !== 'text' || !block.textRef)
+        throw new Error('expected the prompt text stored as a body');
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBeNull();
+      await target.recordUserMessageHandoff(
+        { ...SCOPE, chatId: 'chat-1' },
+        'long',
+        longText,
+      );
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe(block.text.trim());
+    });
+
+    it('keeps a remote prompt unnameable when its queued row is edited before its handoff', async () => {
+      const { target } = serviceWithRepository();
+      await untitledBotChat(target);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      // Refused at the handoff: the prompt is stored marked, its row restored.
+      await target.ingestProviderEvent(
+        botPrompt('restored', 'Refused text', true),
+      );
+      await target.reconcileHostQueue(chat, ['restored-row'], false, {
+        type: 'edit',
+        request: { ...chat, userMessageId: 'restored', text: 'Edited text' },
+      });
+      // The edit re-stores the prompt with its mark, so naming still skips it.
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBeNull();
+      // A handoff receipt for the edited text makes it nameable.
+      await target.recordUserMessageHandoff(chat, 'restored', 'Edited text');
+      await expect(
+        target.getInitialChatTitlePrompt(SCOPE, 'chat-1'),
+      ).resolves.toBe('Edited text');
+    });
+
+    it('re-stores every edited prompt through restoreUserMessage, which keeps handoffPending', () => {
+      const source = readFileSync(
+        join(__dirname, '..', 'chat-state-service.ts'),
+        'utf8',
+      );
+      const helper =
+        source.match(/\nfunction restoreUserMessage\([\s\S]*?\n\}\n/)?.[0] ??
+        '';
+      expect(helper).toMatch(
+        /buildUserMessage\(request, existingMessage\.timestamp\)[\s\S]*existingMessage\.handoffPending\s*\?\s*\{ handoffPending: true as const \}/,
+      );
+      // No prompt is re-stored over its stored message by any other path.
+      expect(source.replace(helper, '')).not.toMatch(
+        /buildUserMessage\([^)]*existingMessage\.timestamp/,
+      );
+      expect(
+        source.match(/restoreUserMessage\(\s*[\w.]+,\s*existingMessage\s*\)/g),
+      ).toHaveLength(2);
+    });
+
+    /**
+     * A queue whose dispatcher acts as the Bot dispatch: it commits the prompt,
+     * the sender is unpaired, and the acceptance is refused.
+     */
+    async function botQueue(options: {
+      liveTurn: () => boolean;
+      immediate?: boolean;
+    }) {
+      const { target, repository } = serviceWithRepository({
+        dispatch: undefined,
+      });
+      chatStateServiceModule.resetChatStateServiceForTests(target);
+      await createChat(target);
+      const pairing = {
+        paired: true,
+        unpairAfterPrompt: true,
+        dispatches: 0,
+      };
+      const queue = stateBackedQueue(
+        target,
+        async (request, _origin, _fromQueue, authorization) => {
+          pairing.dispatches += 1;
+          // A dequeued row's check comes with its authorization; an
+          // immediate send's from the IPC entry, as chat-service passes it.
+          const canCommit =
+            authorization?.canDispatch ??
+            (options.immediate ? (): boolean => pairing.paired : undefined);
+          const promptCommitted = await target.ingestProviderEvent({
+            ...promptEvent(request.userMessageId),
+            ...pairingCheckAtPublish(canCommit),
+          });
+          // As the Bot dispatch does for a replay whose prompt is gone.
+          if (
+            !promptCommitted &&
+            !(await target.hasTranscriptMessage(
+              SCOPE,
+              'chat-1',
+              request.userMessageId,
+            ))
+          )
+            throw classifyError(
+              new ChatSendPromptWithdrawnError(),
+              'input.not_accepted',
+            );
+          if (pairing.unpairAfterPrompt) pairing.paired = false;
+          await target.ingestProviderEvent(
+            acceptedEvent(request.userMessageId, canCommit),
+          );
+        },
+        {
+          ownership: getChatTurnOwnership(),
+          hasActiveProviderTurn: options.liveTurn,
+          createId: () => 'remote-row',
+          // As in production: a failed row whose prompt is not in the
+          // transcript is kept and retried.
+          hasCommittedMessage: (request, userMessageId) =>
+            target.hasTranscriptMessage(request, request.chatId, userMessageId),
+        },
+      );
+      mockedGetChatQueueService.mockReturnValue(queue);
+      return { target, repository, queue, pairing };
+    }
+
+    it('cancels a queued remote send refused at acceptance: its prompt is removed and no receipt is left', async () => {
+      const { target, repository, queue, pairing } = await botQueue({
+        liveTurn: () => false,
+      });
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      // A sign-in pause holds the send in the queue until it is released.
+      await queue.pauseForAuthentication(chat, 'sign-in');
+      try {
+        await queue.submit(
+          { ...chat, userMessageId: 'bot-send', text: 'Ask the Bot' },
+          'desktop',
+          undefined,
+          { canCommit: () => pairing.paired },
+        );
+        expect(pairing.dispatches).toBe(0);
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(pairing.dispatches).toBe(1);
+        await expect(
+          target.hasMutation(SCOPE, 'chat-1:bot-send:accepted'),
+        ).resolves.toBe(false);
+        const state = await repository.getState(SCOPE, {
+          chatIds: ['chat-1'],
+        });
+        expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual(
+          [],
+        );
+        expect(
+          state.tabsFile.tabs[0]?.messages.some(
+            (message) => message.id === 'bot-send',
+          ),
+        ).toBe(false);
+        // A replay of the same send would commit no prompt and find no
+        // receipt; the Bot dispatch refuses it when the prompt is gone.
+        await expect(
+          target.ingestProviderEvent(promptEvent('bot-send')),
+        ).resolves.toBe(false);
+        await expect(
+          target.hasTranscriptMessage(SCOPE, 'chat-1', 'bot-send'),
+        ).resolves.toBe(false);
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    it('retires a queued replay of a withdrawn send with its message, and dispatches the next send', async () => {
+      const { target, repository, queue, pairing } = await botQueue({
+        liveTurn: () => false,
+      });
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      const submitRemote = (userMessageId: string, text: string) =>
+        queue.submit({ ...chat, userMessageId, text }, 'desktop', undefined, {
+          canCommit: () => pairing.paired,
+        });
+      try {
+        // The first send is refused at acceptance, so its prompt is removed.
+        await queue.pauseForAuthentication(chat, 'sign-in');
+        await submitRemote('bot-send', 'Ask the Bot');
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(pairing.dispatches).toBe(1);
+        // Re-paired, the controller replays it.
+        pairing.paired = true;
+        pairing.unpairAfterPrompt = false;
+        await queue.pauseForAuthentication(chat, 'sign-in');
+        await submitRemote('bot-send', 'Ask the Bot');
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        // Long enough for the queue's committed-message retries to show.
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        // The replay is dispatched once and cancelled with its message, not
+        // parked at the head of the queue.
+        expect(pairing.dispatches).toBe(2);
+        const state = await repository.getState(SCOPE, {
+          chatIds: ['chat-1'],
+        });
+        expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual(
+          [],
+        );
+        expect(state.runtimeByChatId['chat-1']?.error).toMatchObject({
+          code: 'cancelled',
+          message: 'This message was withdrawn. Send it again.',
+        });
+        // A later send is dispatched and accepted.
+        await submitRemote('later-send', 'Ask again');
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        expect(pairing.dispatches).toBe(3);
+        await expect(
+          target.hasMutation(SCOPE, 'chat-1:later-send:accepted'),
+        ).resolves.toBe(true);
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    it('does not retry an immediate remote send refused at acceptance, and leaves no row or receipt', async () => {
+      const { target, repository, queue, pairing } = await botQueue({
+        liveTurn: () => false,
+        immediate: true,
+      });
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      try {
+        await expect(
+          queue.submit(
+            { ...chat, userMessageId: 'bot-send', text: 'Ask the Bot' },
+            'desktop',
+            undefined,
+            { canCommit: () => pairing.paired },
+          ),
+        ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+        // Long enough for the queue's 500 ms drain and a retry after it.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(pairing.dispatches).toBe(1);
+        await expect(
+          target.hasMutation(SCOPE, 'chat-1:bot-send:accepted'),
+        ).resolves.toBe(false);
+        const state = await repository.getState(SCOPE, {
+          chatIds: ['chat-1'],
+        });
+        expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual(
+          [],
+        );
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    // CAN-8601: a remote plugin Save rewrites the queued rows; a row a remote
+    // send queued keeps its sender's pairing check through that rewrite.
+    it("keeps a queued remote send's pairing check through a remote controller's plugin Save", async () => {
+      const { target, repository, queue, pairing } = await botQueue({
+        liveTurn: () => false,
+      });
+      pairing.unpairAfterPrompt = false;
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      const REMOTE = {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [{ marketplaceId: 'market', pluginName: 'b-only' }],
+      };
+      try {
+        await queue.pauseForAuthentication(chat, 'sign-in');
+        await queue.submit(
+          { ...chat, userMessageId: 'bot-send', text: 'Ask the Bot' },
+          'desktop',
+          undefined,
+          { canCommit: () => pairing.paired },
+        );
+        await expect(
+          target.command(
+            envelope('remote-plugins-8601-check', {
+              type: 'chat.patch_tab_settings',
+              tabId: 'chat-1',
+              patch: { pluginSelections: REMOTE },
+            }),
+            { remoteController: true, canCommitSettings: () => true },
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(
+          (await repository.getState(SCOPE, { chatIds: ['chat-1'] }))
+            .runtimeByChatId['chat-1']?.queuedMessages?.[0]?.request
+            .pluginSelections,
+        ).toMatchObject(REMOTE);
+        // Its sender unpairs before the row goes out: it is never accepted.
+        pairing.paired = false;
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(pairing.dispatches).toBe(1);
+        await expect(
+          target.hasMutation(SCOPE, 'chat-1:bot-send:accepted'),
+        ).resolves.toBe(false);
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+  });
+
+  describe('CAN-8459: one prompt record from every writer', () => {
+    const request = (
+      overrides: Partial<ChatSendMessageRequest> = {},
+    ): ChatSendMessageRequest => ({
+      ...SCOPE,
+      chatId: 'chat-1',
+      userMessageId: 'bot-send',
+      text: 'Ask the Bot',
+      ...overrides,
+    });
+    const record = (overrides: Partial<ChatSendMessageRequest> = {}) =>
+      buildUserMessage(request(overrides), 1_786_104_000_000);
+    const fileReferences: ChatSendMessageRequest['fileReferences'] = [
+      { displayPath: 'src/a.ts', absolutePath: '/repo/src/a.ts' },
+    ];
+    const attachmentPromptContexts: ChatSendMessageRequest['attachmentPromptContexts'] =
+      [{ attachmentPath: 'linear-ticket.md', promptKind: 'linear-ticket' }];
+
+    it('stores one prompt record from the Bot, worktree and queue-edit writers', () => {
+      const source = readFileSync(
+        join(__dirname, '../../app-advisor/chat-service.ts'),
+        'utf8',
+      );
+      // The worktree writer passes its filtered contexts to the same record.
+      expect(
+        readFileSync(join(__dirname, '../chat-service.ts'), 'utf8'),
+      ).toMatch(
+        /function buildPersistedUserMessage\([^)]*\): PersistedChatMessage \{[^}]*return buildUserMessage\(\s*\{\s*\.\.\.request,\s*userMessageId,\s*attachmentPromptContexts: getAttachmentPromptContexts\(request\),\s*\},\s*timestamp,\s*\);\s*\}/,
+      );
+      // The Bot writer adds only its handoff mark to the shared record, so a
+      // field added to one writer is added to all three.
+      expect(source).toMatch(
+        /function buildPersistedAppAdvisorUserMessage\([^)]*\): PersistedChatMessage \{[^}]*return \{\s*\.\.\.buildUserMessage\(request, timestamp\),\s*\.\.\.\(handoffPending \? \{ handoffPending: true as const \} : \{\}\),\s*\};\s*\}/,
+      );
+      expect(
+        record({
+          contextProjectId: 'project-1',
+          fileReferences,
+          attachmentPromptContexts,
+          inputMode: 'voice',
+        }),
+      ).toMatchObject({
+        contextProjectId: 'project-1',
+        attachmentPromptContexts,
+        inputMode: 'voice',
+        blocks: [
+          { type: 'file_references', references: fileReferences },
+          { type: 'text', text: 'Ask the Bot' },
+        ],
+      });
+    });
+  });
+
   describe('CAN-7877 part 1b-1: acceptance transaction, receipt replay, chat-start claim', () => {
     const chat = { ...SCOPE, chatId: 'chat-1' };
     const stagedPrompt = (userMessageId: string, text: string) => ({
@@ -4485,6 +5260,593 @@ describe('chat state service', () => {
       }
     });
 
+    // CAN-7947 steer path census, queue side. Each path a remote steer takes
+    // from the command to the coordinator keeps the pairing check:
+    //   P1 entry: the controller's check reaches the coordinator.
+    //   P2 queue awaits: unpaired while the queue revalidates, nothing is sent.
+    //   P3 pre-claim fallback: not reported applied to an unpaired controller.
+    //   P4 remote row: a local steer carries the row sender's own check.
+    // The coordinator side (claim, final check, Claude's fence, Codex's
+    // write, rejections and late settlement) is under "CAN-7947 steer path".
+    describe('CAN-7947 steer path census (queue)', () => {
+      const steerCommand = (commandId: string, queuedMessageId: string) =>
+        envelope(commandId, {
+          type: 'chat.steer_queued_message',
+          chatId: 'chat-1',
+          queuedMessageId,
+        });
+      const send = (commandId: string, userMessageId: string, text: string) =>
+        envelope(commandId, {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId,
+          text,
+          providerType: 'claude',
+          model: 'claude-opus-4-6',
+        });
+
+      // A local send starts the running turn (recording its settings, as a
+      // real dispatch does), and a second send queues behind it to steer.
+      async function steerableChat() {
+        const { target } = serviceWithRepository({ dispatch: undefined });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        let live = false;
+        let nextId = 0;
+        const queue = stateBackedQueue(
+          target,
+          () => {
+            live = true;
+            return Promise.resolve();
+          },
+          {
+            hasActiveProviderTurn: () => live,
+            createId: () => `queued-${++nextId}`,
+          },
+        );
+        mockedGetChatQueueService.mockReturnValue(queue);
+        await expect(
+          target.command(send('start', 'u-running', 'Running')),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        await expect(
+          target.command(send('queue-first', 'u-1', 'First queued')),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const rowId = (text: string): string => {
+          const id = queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .find((view) => view.text === text)?.id;
+          if (!id) throw new Error(`Missing queued row: ${text}`);
+          return id;
+        };
+        const queuedTexts = () =>
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((view) => view.text);
+        return { target, queue, rowId, queuedTexts };
+      }
+
+      it('P1 entry: a remote steer hands its controller check to delivery', async () => {
+        const f = await steerableChat();
+        let paired = true;
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockResolvedValue(true);
+        try {
+          await expect(
+            f.target.command(
+              steerCommand('remote-steer', f.rowId('First queued')),
+              { canCommitSend: () => paired },
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(steered).toHaveBeenCalledTimes(1);
+          const pairing = steered.mock.calls[0][6];
+          expect(pairing?.actor?.()).toBe(true);
+          paired = false;
+          expect(pairing?.actor?.()).toBe(false);
+          // This computer's own row carries no sender check.
+          expect(pairing?.row).toBeUndefined();
+        } finally {
+          steered.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P2 queue awaits: unpaired while the queue revalidates, nothing is steered and the row stays', async () => {
+        const f = await steerableChat();
+        const queuedRow = f.rowId('First queued');
+        let paired = true;
+        const revalidate = jest
+          .spyOn(senderContext, 'revalidateAgentSenderRequest')
+          .mockImplementation(() => {
+            paired = false;
+            return Promise.resolve();
+          });
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockResolvedValue(true);
+        try {
+          await expect(
+            f.target.command(steerCommand('remote-steer-late', queuedRow), {
+              canCommitSend: () => paired,
+            }),
+          ).resolves.toMatchObject({ outcome: 'rejected' });
+          expect(steered).not.toHaveBeenCalled();
+          expect(f.queuedTexts()).toEqual(['First queued']);
+        } finally {
+          steered.mockRestore();
+          revalidate.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P3 pre-claim fallback: a steer refused before its claim is not reported applied to an unpaired controller', async () => {
+        const f = await steerableChat();
+        const queuedRow = f.rowId('First queued');
+        let paired = true;
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockImplementation(() => {
+            // The session refuses before the claim; meanwhile, unpaired.
+            paired = false;
+            return Promise.reject(new OrdinarySteerFallbackError());
+          });
+        try {
+          await expect(
+            f.target.command(steerCommand('remote-steer-fallback', queuedRow), {
+              canCommitSend: () => paired,
+            }),
+          ).resolves.toMatchObject({ outcome: 'rejected' });
+          // The row is this computer's own, so it stays queued.
+          expect(f.queuedTexts()).toEqual(['First queued']);
+        } finally {
+          steered.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P4 remote row: a local steer of a row another computer queued carries that sender check', async () => {
+        const f = await steerableChat();
+        let senderPaired = true;
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockResolvedValue(true);
+        try {
+          await expect(
+            f.target.command(
+              envelope('remote-queued', {
+                type: 'chat.send_message',
+                chatId: 'chat-1',
+                userMessageId: 'u-remote',
+                text: 'Queued from the phone',
+                providerType: 'claude',
+                model: 'claude-opus-4-6',
+              }),
+              { canCommitSend: () => senderPaired },
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          await expect(
+            f.target.command(
+              steerCommand('local-steer', f.rowId('Queued from the phone')),
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          const pairing = steered.mock.calls[0]?.[6];
+          expect(pairing?.actor).toBeUndefined();
+          expect(pairing?.row?.()).toBe(true);
+          senderPaired = false;
+          expect(pairing?.row?.()).toBe(false);
+        } finally {
+          steered.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P23 state reads during a steer: a remote row steered from the queue is not hydrated back from its durable copy', async () => {
+        const f = await steerableChat();
+        await expect(
+          f.target.command(
+            envelope('remote-queued', {
+              type: 'chat.send_message',
+              chatId: 'chat-1',
+              userMessageId: 'u-remote',
+              text: 'Queued from the phone',
+              providerType: 'claude',
+              model: 'claude-opus-4-6',
+            }),
+            { canCommitSend: () => true, remoteInput: true },
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const rowId = f.rowId('Queued from the phone');
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockImplementation(
+            async (request, _queuedIds, _receipt, claimed) => {
+              // Two state reads between the splice and the claim: the first
+              // forgets the spliced id, the second reads its durable copy.
+              for (let read = 0; read < 2; read += 1) {
+                const release = f.queue.beginInputHydration(
+                  SCOPE.projectId,
+                  SCOPE.worktreeId,
+                );
+                f.queue.hydratePersistedInput(request, rowId, 'desktop', 1);
+                release();
+              }
+              // A third read captured the old queue before the claim and
+              // hydrates only after the claim's queue write has settled.
+              const staleRead = f.queue.beginInputHydration(
+                SCOPE.projectId,
+                SCOPE.worktreeId,
+              );
+              const realReconcile = f.target.reconcileHostQueue.bind(f.target);
+              let claimWrite: Promise<unknown> | undefined;
+              const reconcile = jest
+                .spyOn(f.target, 'reconcileHostQueue')
+                .mockImplementation((...args) => {
+                  const write = realReconcile(...args);
+                  claimWrite ??= write;
+                  return write;
+                });
+              claimed();
+              // Resume only once the claim's own queue write and its settled callback
+              // have run.
+              for (let tick = 0; tick < 100 && !claimWrite; tick += 1)
+                await new Promise<void>((resolve) => setTimeout(resolve, 1));
+              reconcile.mockRestore();
+              if (!claimWrite) throw new Error('The claim wrote no queue');
+              await claimWrite;
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              f.queue.hydratePersistedInput(request, rowId, 'desktop', 1);
+              staleRead();
+              return true;
+            },
+          );
+        try {
+          await expect(
+            f.target.command(steerCommand('local-steer', rowId)),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(f.queuedTexts()).toEqual(['First queued']);
+        } finally {
+          steered.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P26 guarded send commit window: state reads between the durable save and its commit leave one checked copy', async () => {
+        const { target } = serviceWithRepository({ dispatch: undefined });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        let turnLive = false;
+        let nextId = 0;
+        const dispatched: string[] = [];
+        const queue = stateBackedQueue(
+          target,
+          (request, _origin, _fromQueue, authorization) => {
+            // The production dispatcher's first step (chat-service).
+            consumeDispatchAuthorization(authorization, {
+              ...SCOPE,
+              chatId: 'chat-1',
+              userMessageId: request.userMessageId,
+            });
+            dispatched.push(request.text);
+            turnLive = true;
+            return Promise.resolve();
+          },
+          {
+            hasActiveProviderTurn: () => turnLive,
+            createId: () => `queued-${++nextId}`,
+            ownership: getChatTurnOwnership(),
+          },
+        );
+        mockedGetChatQueueService.mockReturnValue(queue);
+        const chat = { ...SCOPE, chatId: 'chat-1' };
+        const liveIds = (): string[] =>
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((view) => view.id);
+        await expect(
+          target.command(send('start', 'u-running', 'Running')),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        let remoteId: string | undefined;
+        const realReconcile = target.reconcileHostQueue.bind(target);
+        const reconcile = jest
+          .spyOn(target, 'reconcileHostQueue')
+          .mockImplementation(async (...args) => {
+            const saved = await realReconcile(...args);
+            const pending = args[4]?.find(
+              (row) =>
+                row.request.text === 'Queued from the phone' &&
+                !liveIds().includes(row.id),
+            );
+            if (pending && remoteId === undefined) {
+              remoteId = pending.id;
+              // Two state reads after the durable save, before the commit
+              // makes the row live: the first forgets its id, the second
+              // reads its durable copy.
+              for (let read = 0; read < 2; read += 1) {
+                const release = queue.beginInputHydration(
+                  SCOPE.projectId,
+                  SCOPE.worktreeId,
+                );
+                queue.hydratePersistedInput(
+                  pending.request,
+                  pending.id,
+                  pending.origin,
+                  pending.enqueuedAtMs,
+                );
+                release();
+              }
+            }
+            return saved;
+          });
+        let senderPaired = true;
+        try {
+          await expect(
+            target.command(
+              envelope('remote-queued', {
+                type: 'chat.send_message',
+                chatId: 'chat-1',
+                userMessageId: 'u-remote',
+                text: 'Queued from the phone',
+                providerType: 'claude',
+                model: 'claude-opus-4-6',
+              }),
+              { canCommitSend: () => senderPaired, remoteInput: true },
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          reconcile.mockRestore();
+          if (!remoteId) throw new Error('The remote send was never saved');
+          const id = remoteId;
+          expect(liveIds().filter((live) => live === id)).toHaveLength(1);
+          expect(
+            (await target.getState(SCOPE)).runtimeByChatId[
+              'chat-1'
+            ]?.queuedMessageIds.filter((queued) => queued === id),
+          ).toHaveLength(1);
+          // The one live copy carries the sender's check.
+          senderPaired = false;
+          turnLive = false;
+          queue.onTurnTerminal(chat, 'complete');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(dispatched).not.toContain('Queued from the phone');
+        } finally {
+          reconcile.mockRestore();
+          queue.resetForTests();
+          getChatTurnOwnership().resetScopesForTests();
+        }
+      });
+
+      // CAN-8526: no writer saves the durable queue without a guarded row
+      // whose durable save landed. Arriving rows are kept where the durable
+      // queue has them, never added; a leaving (steered) row is never kept.
+      const remoteSend = () =>
+        envelope('remote-queued', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'u-remote',
+          text: 'Queued from the phone',
+          providerType: 'claude',
+          model: 'claude-opus-4-6',
+        });
+      // Runs `inWindow` once, inside the guarded save of the remote row:
+      // 'before' its durable write, or 'after' it and before its commit.
+      const onGuardedSave = (
+        target: ChatStateService,
+        liveIds: () => string[],
+        when: 'before' | 'after',
+        inWindow: (rowId: string) => Promise<void>,
+      ) => {
+        const realReconcile = target.reconcileHostQueue.bind(target);
+        let seen: string | undefined;
+        const spy = jest
+          .spyOn(target, 'reconcileHostQueue')
+          .mockImplementation(async (...args) => {
+            const candidate = args[4]?.find(
+              (row) => row.request.text === 'Queued from the phone',
+            );
+            // A guarded save is called while its proposed queue stands in
+            // for the live one; the live queue is back a tick later.
+            await Promise.resolve();
+            const pending =
+              candidate && !liveIds().includes(candidate.id)
+                ? candidate
+                : undefined;
+            const first = pending !== undefined && seen === undefined;
+            if (first) seen = pending.id;
+            if (first && when === 'before') await inWindow(pending.id);
+            const saved = await realReconcile(...args);
+            if (first && when === 'after') await inWindow(pending.id);
+            return saved;
+          });
+        return { spy, rowId: () => seen };
+      };
+      const durable = async (target: ChatStateService) =>
+        (await target.getState(SCOPE)).runtimeByChatId['chat-1'];
+
+      it('P27 recovery in the guarded commit window keeps the arriving send in the durable queue', async () => {
+        const { target } = serviceWithRepository({ dispatch: undefined });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        let nextId = 0;
+        const queue = stateBackedQueue(target, () => Promise.resolve(), {
+          hasActiveProviderTurn: () => false,
+          createId: () => `queued-${++nextId}`,
+        });
+        mockedGetChatQueueService.mockReturnValue(queue);
+        const chat = { ...SCOPE, chatId: 'chat-1' };
+        const liveIds = (): string[] =>
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((view) => view.id);
+        // Queued and idle: held behind a sign-in, so recovery owns its ids.
+        await queue.pauseForAuthentication(chat, 'sign-in');
+        await expect(
+          target.command(send('local-queued', 'u-local', 'Local queued')),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        let inWindowIds: readonly string[] | undefined;
+        let inWindowStatus: string | undefined;
+        const guarded = onGuardedSave(target, liveIds, 'after', async () => {
+          // A state read runs the real recovery while the row is durable but
+          // not yet live.
+          Object.defineProperty(target, 'reconcileHostRuntime', {
+            value: true,
+            configurable: true,
+          });
+          try {
+            await target.getState(SCOPE);
+          } finally {
+            Object.defineProperty(target, 'reconcileHostRuntime', {
+              value: false,
+              configurable: true,
+            });
+          }
+          const runtime = await durable(target);
+          inWindowIds = runtime?.queuedMessageIds;
+          inWindowStatus = runtime?.status;
+        });
+        try {
+          await expect(
+            target.command(remoteSend(), {
+              canCommitSend: () => true,
+              remoteInput: true,
+            }),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          const id = guarded.rowId();
+          if (!id) throw new Error('The remote send was never saved');
+          expect(inWindowStatus).toBe('queued');
+          expect(inWindowIds).toContain(id);
+          expect((await durable(target))?.queuedMessageIds).toContain(id);
+        } finally {
+          guarded.spy.mockRestore();
+          queue.resetForTests();
+        }
+      });
+
+      it('P28 queue save during the guarded commit writes the arriving send it waited for', async () => {
+        const f = await steerableChat();
+        const chat = { ...SCOPE, chatId: 'chat-1' };
+        const liveIds = (): string[] =>
+          f.queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((view) => view.id);
+        const realReconcile = f.target.reconcileHostQueue.bind(f.target);
+        let guardedId: string | undefined;
+        let concurrent = false;
+        let concurrentSave: Promise<void> | undefined;
+        let afterConcurrent: readonly string[] | undefined;
+        const spy = jest
+          .spyOn(f.target, 'reconcileHostQueue')
+          .mockImplementation(async (...args) => {
+            if (concurrent) {
+              // The ordinary save's own write: the durable queue as it
+              // leaves it, before any later save can repair it.
+              concurrent = false;
+              const saved = await realReconcile(...args);
+              afterConcurrent = (await durable(f.target))?.queuedMessageIds;
+              return saved;
+            }
+            const candidate = args[4]?.find(
+              (row) => row.request.text === 'Queued from the phone',
+            );
+            await Promise.resolve();
+            if (
+              candidate &&
+              guardedId === undefined &&
+              !liveIds().includes(candidate.id)
+            ) {
+              guardedId = candidate.id;
+              // An ordinary queue save starts while the guarded save is in
+              // flight, and commits after it.
+              concurrent = true;
+              concurrentSave = f.queue.pauseForAuthentication(chat, 'sign-in');
+            }
+            return realReconcile(...args);
+          });
+        try {
+          await expect(
+            f.target.command(remoteSend(), {
+              canCommitSend: () => true,
+              remoteInput: true,
+            }),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          if (!concurrentSave) throw new Error('No concurrent queue save');
+          await concurrentSave;
+          if (!guardedId) throw new Error('The remote send was never saved');
+          expect(afterConcurrent).toContain(guardedId);
+        } finally {
+          spy.mockRestore();
+          f.queue.resetForTests();
+        }
+      });
+
+      it('P29 leaving row: a steered row is not kept in the durable queue, and only guarded sends and restores arrive', async () => {
+        const f = await steerableChat();
+        const chat = { ...SCOPE, chatId: 'chat-1' };
+        const rowId = f.rowId('First queued');
+        const steered = jest
+          .spyOn(f.target.inputDelivery, 'steerQueued')
+          .mockImplementation(async (_request, _ids, _receipt, claimed) => {
+            // Between the splice and the claim: a state read with recovery
+            // and an ordinary queue save.
+            Object.defineProperty(f.target, 'reconcileHostRuntime', {
+              value: true,
+              configurable: true,
+            });
+            try {
+              await f.target.getState(SCOPE);
+            } finally {
+              Object.defineProperty(f.target, 'reconcileHostRuntime', {
+                value: false,
+                configurable: true,
+              });
+            }
+            const save = f.queue.pauseForAuthentication(chat, 'sign-in');
+            claimed();
+            await save;
+            return true;
+          });
+        try {
+          await expect(
+            f.target.command(steerCommand('local-steer', rowId)),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          const runtime = await durable(f.target);
+          expect(runtime?.queuedMessageIds ?? []).not.toContain(rowId);
+          expect(
+            (runtime?.queuedMessages ?? []).map((row) => row.id),
+          ).not.toContain(rowId);
+        } finally {
+          steered.mockRestore();
+          f.queue.resetForTests();
+        }
+        // Only a guarded send or restore adds an arriving row; a steer's
+        // reservation is leaving.
+        const source = readFileSync(
+          join(__dirname, '..', 'chat-queue-service.ts'),
+          'utf8',
+        );
+        const owners = source
+          .split('\n')
+          .reduce<{ owner: string; adders: string[] }>(
+            (state, line) => {
+              const method =
+                /^ {2}(?:public |private )?(?:async )?([A-Za-z]+)\(/.exec(line);
+              if (method?.[1]) state.owner = method[1];
+              if (line.includes('arrivingRowIds ??= new Set()).add('))
+                state.adders.push(state.owner);
+              return state;
+            },
+            { owner: '', adders: [] },
+          ).adders;
+        expect(owners.sort()).toEqual([
+          'enqueueDurably',
+          'restoreWithdrawnInputOnce',
+        ]);
+      });
+    });
+
     it('keeps a refused remote edit out of a local save made while it was in flight', async () => {
       const f = await queuedChat();
       let paired = true;
@@ -5058,6 +6420,122 @@ describe('chat state service', () => {
       }
     });
 
+    // CAN-8601: a remote controller's plugin Save reaches the prompts still
+    // queued, as this computer's own plugin change does; the running turn
+    // keeps its selection, a restored remote row stays held and an edit lock
+    // held across the Save still releases. A remote row's own pairing check is
+    // covered with the Bot dispatch, in part 1b-5b-2.
+    it("gives queued prompts a remote controller's committed plugin Save once, keeps a restored remote row held and an edit lock releasable", async () => {
+      const turn = { live: true, dispatchedTexts: [] as string[] };
+      const f = await queuedChat(turn);
+      const REMOTE = {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [{ marketplaceId: 'market', pluginName: 'b-only' }],
+      };
+      // A remote send restored after a restart: held, with no live check.
+      f.queue.hydratePersistedInput(
+        {
+          ...chat,
+          userMessageId: 'u-held',
+          text: 'Restored from the phone',
+          remoteInput: true,
+        },
+        'row-held',
+        'desktop',
+        3,
+      );
+      const rewrite = jest.spyOn(f.queue, 'updateQueuedPluginSelections');
+      try {
+        // A controller is editing the first row while the Save lands.
+        await expect(
+          f.queue.setEditLock(chat, 'row-1', true, 'acq-8601'),
+        ).resolves.toBe('applied');
+        // A remote send queued behind the running turn, with its check.
+        await expect(
+          f.target.command(
+            envelope('remote-queued-8601', {
+              type: 'chat.send_message',
+              chatId: 'chat-1',
+              userMessageId: 'u-remote',
+              text: 'Queued from the phone',
+              providerType: 'claude',
+              model: 'claude-opus-4-6',
+            }),
+            { canCommitSend: () => true, remoteInput: true },
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const save = envelope('remote-plugins-8601', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: { pluginSelections: REMOTE },
+        });
+        // A refused Save rewrites nothing.
+        await expect(
+          f.target.command(
+            envelope('remote-plugins-refused', {
+              type: 'chat.patch_tab_settings',
+              tabId: 'chat-1',
+              patch: { pluginSelections: REMOTE },
+            }),
+            { remoteController: true, canCommitSettings: () => false },
+          ),
+        ).resolves.not.toMatchObject({ outcome: 'applied' });
+        expect(rewrite).not.toHaveBeenCalled();
+        await expect(
+          f.target.command(save, {
+            remoteController: true,
+            canCommitSettings: () => true,
+          }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(rewrite).toHaveBeenCalledTimes(1);
+        // Its replay commits nothing and rewrites nothing again.
+        await expect(
+          f.target.command(save, {
+            remoteController: true,
+            canCommitSettings: () => true,
+          }),
+        ).resolves.toMatchObject({ outcome: 'already_applied' });
+        expect(rewrite).toHaveBeenCalledTimes(1);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const queued =
+          (await f.repository.getState(SCOPE, { chatIds: ['chat-1'] }))
+            .runtimeByChatId['chat-1']?.queuedMessages ?? [];
+        expect(queued.map((row) => row.request.text)).toEqual(
+          expect.arrayContaining([
+            'First queued',
+            'Second queued',
+            'Queued from the phone',
+          ]),
+        );
+        // Its lock still releases by the acquisition that took it.
+        await expect(
+          f.queue.setEditLock(chat, 'row-1', false, 'acq-8601'),
+        ).resolves.toBe('applied');
+        expect(f.liveRows().some((row) => row.editLocked)).toBe(false);
+        for (const row of queued)
+          expect(row.request.pluginSelections).toMatchObject(REMOTE);
+        // One row goes out per finished turn: end enough turns to reach all
+        // of them. The restored row stays held.
+        turn.live = false;
+        for (let turns = 0; turns < 4; turns += 1) {
+          f.queue.onTurnTerminal(chat, 'complete');
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        expect(turn.dispatchedTexts).toEqual([
+          'First queued',
+          'Second queued',
+          'Queued from the phone',
+        ]);
+        expect(f.liveRows().map((row) => row.text)).toEqual([
+          'Restored from the phone',
+        ]);
+      } finally {
+        rewrite.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
     it('answers a local lock applied when a plugin refresh lands while it is saving', async () => {
       const f = await queuedChat();
       const held = holdFirstLocalSave(f.target);
@@ -5075,6 +6553,108 @@ describe('chat state service', () => {
       } finally {
         held.release();
         held.spy.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
+    // CAN-8601: a failed local edit puts back only what it changed, so a
+    // plugin change made while its save was pending isn't undone.
+    it('keeps a plugin change made while a failed local edit was saving', async () => {
+      const f = await queuedChat();
+      let fail: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        fail = resolve;
+      });
+      let held = false;
+      const real = f.target.reconcileHostQueue.bind(f.target);
+      const spy = jest
+        .spyOn(f.target, 'reconcileHostQueue')
+        .mockImplementation(async (...args) => {
+          if (held) return real(...args);
+          held = true;
+          await gate;
+          throw new Error('Disk full');
+        });
+      try {
+        const editing = f.queue.edit({
+          ...chat,
+          entryId: 'row-1',
+          text: 'Edited, then refused',
+        });
+        await until(() => held);
+        f.queue.updateQueuedPluginSelections(chat, NEW_SELECTIONS, true);
+        fail();
+        await expect(editing).rejects.toThrow('Disk full');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const saved = (
+          await f.repository.getState(SCOPE, { chatIds: ['chat-1'] })
+        ).runtimeByChatId['chat-1']?.queuedMessages?.find(
+          (row) => row.id === 'row-1',
+        );
+        expect(saved?.request).toMatchObject({
+          text: 'First queued',
+          pluginSelections: NEW_SELECTIONS,
+          deferredToolsAllowed: true,
+        });
+      } finally {
+        spy.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
+    it("restores a generated answer's own plugins when its failed edit overlapped a plugin change", async () => {
+      const f = await queuedChat();
+      f.queue.hydratePersistedInput(
+        {
+          ...chat,
+          userMessageId: 'u-answer',
+          text: 'An answer',
+          asyncQuestionId: 'question-1',
+        },
+        'row-answer',
+        'desktop',
+        3,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      let fail: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        fail = resolve;
+      });
+      let held = false;
+      const real = f.target.reconcileHostQueue.bind(f.target);
+      const spy = jest
+        .spyOn(f.target, 'reconcileHostQueue')
+        .mockImplementation(async (...args) => {
+          if (held) return real(...args);
+          held = true;
+          await gate;
+          throw new Error('Disk full');
+        });
+      try {
+        // The edit makes the answer look ordinary while its save is pending.
+        const editing = f.queue.edit({
+          ...chat,
+          entryId: 'row-answer',
+          text: 'Edited, then refused',
+        });
+        await until(() => held);
+        f.queue.updateQueuedPluginSelections(chat, NEW_SELECTIONS, true);
+        fail();
+        await expect(editing).rejects.toThrow('Disk full');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const saved = (
+          await f.repository.getState(SCOPE, { chatIds: ['chat-1'] })
+        ).runtimeByChatId['chat-1']?.queuedMessages?.find(
+          (row) => row.id === 'row-answer',
+        );
+        expect(saved?.request).toMatchObject({
+          text: 'An answer',
+          asyncQuestionId: 'question-1',
+        });
+        expect(saved?.request.pluginSelections).toBeUndefined();
+        expect(saved?.request.deferredToolsAllowed).toBeUndefined();
+      } finally {
+        spy.mockRestore();
         f.queue.resetForTests();
       }
     });
@@ -7838,6 +9418,121 @@ describe('chat state service', () => {
       target.command(patch('local-1', selected)),
     ).resolves.toMatchObject({ outcome: 'applied' });
     expect((await saved())?.mcpHttpAuthPreferences ?? []).toEqual([]);
+  });
+
+  // CAN-8379: a remote controller's selections, in the hosted shape, also
+  // can't carry each ref's owner or pending Try-it entries. A patch that
+  // leaves them out keeps the saved ones for refs that stay selected; one
+  // that names them replaces them, and a dropped ref stays dropped.
+  it('keeps the ref owners and pending Try-it entries a remote patch leaves out, and replaces those it names', async () => {
+    const target = service();
+    await createChat(target);
+    const owner = { type: 'organization' as const, organizationId: 'org-1' };
+    const connector = { serverId: 'server-1', configId: 'config-1' };
+    const other = { serverId: 'server-2', configId: 'config-2' };
+    const tryIt = {
+      kind: 'plugin' as const,
+      sourceId: 'market',
+      catalogId: 'pending',
+      name: 'Pending',
+    };
+    const patch = (
+      commandId: string,
+      pluginSelections: ChatTabPluginSelections,
+    ): ChatCommandRequest =>
+      envelope(commandId, {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { pluginSelections },
+      });
+    const saved = async (): Promise<ChatTabPluginSelections | undefined> =>
+      (await service().getState(SCOPE)).tabsFile.tabs.find(
+        (tab) => tab.id === 'chat-1',
+      )?.pluginSelections;
+    const hosted = {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [connector, other],
+    };
+
+    // This computer's window saves an organization's connector and a
+    // Try-it entry still being set up.
+    await expect(
+      target.command(
+        patch('local-1', {
+          ...hosted,
+          mcpServerRefs: [
+            { ...connector, owner },
+            { ...other, owner },
+          ],
+          unresolvedCapabilities: [tryIt],
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    // Another device saves the same selection in the hosted shape: both stay.
+    await expect(
+      target.command(patch('remote-1', hosted), { remoteController: true }),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(saved()).resolves.toEqual({
+      ...hosted,
+      mcpServerRefs: [
+        { ...connector, owner },
+        { ...other, owner },
+      ],
+      unresolvedCapabilities: [tryIt],
+    });
+    // It drops one connector: that one stays dropped, the other keeps its
+    // owner.
+    await expect(
+      target.command(
+        patch('remote-2', { ...hosted, mcpServerRefs: [connector] }),
+        { remoteController: true },
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(saved()).resolves.toEqual({
+      ...hosted,
+      mcpServerRefs: [{ ...connector, owner }],
+      unresolvedCapabilities: [tryIt],
+    });
+    // A patch that names them replaces them.
+    const personal = { type: 'organization' as const, organizationId: 'org-2' };
+    await expect(
+      target.command(
+        patch('remote-3', {
+          ...hosted,
+          mcpServerRefs: [{ ...connector, owner: personal }],
+          unresolvedCapabilities: [],
+        }),
+        { remoteController: true },
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    const replaced = await saved();
+    expect(replaced?.mcpServerRefs).toEqual([
+      { ...connector, owner: personal },
+    ]);
+    expect(replaced?.unresolvedCapabilities ?? []).toEqual([]);
+
+    // A personal and an organization variant of one connector both stay
+    // through the ownerless ref the hosted shape sends for them.
+    await expect(
+      target.command(
+        patch('local-2', {
+          ...hosted,
+          mcpServerRefs: [connector, { ...connector, owner }],
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(
+      target.command(
+        patch('remote-4', { ...hosted, mcpServerRefs: [connector] }),
+        { remoteController: true },
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect((await saved())?.mcpServerRefs).toEqual([
+      connector,
+      { ...connector, owner },
+    ]);
   });
 
   // CAN-7868: whether a chat has started is decided as the model change
@@ -10989,6 +12684,7 @@ describe('chat state service', () => {
         | 'approvalMode'
         | 'sessionApprovalRules'
         | 'admittedApproval'
+        | 'remoteInput'
       >
     > = {},
     overrides: Partial<ChatStateServiceOptions> = {},
@@ -11008,7 +12704,13 @@ describe('chat state service', () => {
     }[] = [];
     const submission = jest.fn<
       Promise<ChatInputSubmitResult>,
-      [string, string, string, { sessionId: string; turnId?: string }?]
+      [
+        string,
+        string,
+        string,
+        { sessionId: string; turnId?: string }?,
+        TypedSteeringHandoff?,
+      ]
     >((text, attemptId, clientUserMessageId, target) => {
       submittedCalls.push({
         text,
@@ -11686,6 +13388,7 @@ describe('chat state service', () => {
         undefined,
         {
           ordinaryOnly: true,
+          waitForQueue: true,
           continuation: { attemptId: row.currentAttemptId, epoch: 0 },
         },
       );
@@ -13419,6 +15122,1768 @@ describe('chat state service', () => {
     }
   });
 
+  // CAN-7947 steer path census, coordinator side: a remote steer keeps its
+  // pairing check from the claim to the provider and through every way it
+  // falls back. The queue side is "CAN-7947 steer path census (queue)".
+  //   P5 claim: unpaired before the claim commits, nothing is claimed.
+  //   P6 final check: unpaired after the claim, before the handoff (Claude,
+  //      and Codex, whose turn/steer write has no await before it).
+  //   P7 row sender: the sender who queued the row unpaired, never sent.
+  //   P8 Claude's buffer: the handoff fence carries the check.
+  //   P9 refusal: a rejected remote steer goes back only under its check.
+  //   P10 late settlement: a late rejection after unpairing is never resent.
+  //   P21 restore after the final check: a queue operation in progress
+  //      delays the restore; the row isn't lost. Every steer restore waits
+  //      for the queue: the cases above that assert restore options pin it.
+  //   P22 handoff refusal: unpaired at the handoff check itself, the input
+  //      goes back under its sender check like the final check's.
+  // CAN-8457: a remote controller's delivery action (Resend, Resend
+  // original, Save, Queue, Edit) carries its pairing check from chat:command
+  // to every ledger commit, the steering handoff, and any row it re-queues.
+  describe('CAN-8457 delivery action census', () => {
+    const cancelledRow = async (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+    ) => {
+      await f.steer();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({ ...row, state: 'cancelled' })),
+      }));
+      return f.getRow();
+    };
+    const remoteAction = async (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+      kind: ChatInputDeliveryAction,
+      canCommitSend: () => boolean,
+    ) => {
+      const row = await f.getRow();
+      return f.target.command(
+        envelope(`remote-${kind}`, {
+          type: 'chat.input_delivery_action',
+          chatId: f.scope.chatId,
+          rowId: row.id,
+          rowRevision: row.revision,
+          action: kind,
+        }),
+        { canCommitSend, remoteInput: true },
+      );
+    };
+    const expectNotSentAndDeletable = async (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+      states: readonly string[] = ['cancelled'],
+    ) => {
+      const row = await f.getRow();
+      expect(states).toContain(row.state);
+      expect(row.queueIntent).toBeUndefined();
+      expect(row.dismissedAt).toBeUndefined();
+      await expect(f.action('dismiss')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      expect((await f.getRow()).dismissedAt).toBeDefined();
+    };
+    const queueCheckCount = (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+    ): number => {
+      const checks: unknown = Reflect.get(
+        f.target.inputDelivery,
+        'queueIntentChecks',
+      );
+      if (!(checks instanceof Map)) throw new Error('Missing queue checks');
+      const count: number = checks.size;
+      return count;
+    };
+    const onCommit = (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+      mutationId: string,
+      when: 'before' | 'after',
+      run: () => void,
+    ) => {
+      const realTransactWith = f.repository.transactWith.bind(f.repository);
+      return jest
+        .spyOn(f.repository, 'transactWith')
+        .mockImplementation(async (scope, build, opts) => {
+          const matches = opts?.mutationId === mutationId;
+          if (matches && when === 'before') run();
+          const committed = await realTransactWith(scope, build, opts);
+          if (matches && when === 'after') run();
+          return committed;
+        });
+    };
+
+    it('D1 entry: an unpaired controller resend is rejected and changes nothing', async () => {
+      const f = await deliveryFixture();
+      const before = await cancelledRow(f);
+      await expect(
+        remoteAction(f, 'resend', () => false),
+      ).resolves.toMatchObject({ outcome: 'rejected' });
+      expect(await f.getRow()).toMatchObject({
+        state: 'cancelled',
+        revision: before.revision,
+      });
+      expect(f.submission).toHaveBeenCalledTimes(1);
+    });
+
+    it('D2 ledger commit: unpaired as a remote edit commits, the row is not opened for editing', async () => {
+      const f = await deliveryFixture();
+      await cancelledRow(f);
+      let paired = true;
+      const transact = onCommit(f, 'remote-edit', 'before', () => {
+        paired = false;
+      });
+      try {
+        await expect(
+          remoteAction(f, 'edit', () => paired),
+        ).resolves.toMatchObject({ outcome: 'rejected' });
+        expect((await f.getRow()).state).toBe('cancelled');
+      } finally {
+        transact.mockRestore();
+      }
+    });
+
+    it('D3 resend handoff: unpaired after the resend commits, it is never submitted and never re-queued', async () => {
+      const f = await deliveryFixture();
+      await cancelledRow(f);
+      let paired = true;
+      const transact = onCommit(f, 'remote-resend', 'after', () => {
+        paired = false;
+      });
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await remoteAction(f, 'resend', () => paired);
+        expect(f.submission).toHaveBeenCalledTimes(1);
+        expect(restore).not.toHaveBeenCalled();
+        expect((await f.getRow()).state).toBe('cancelled');
+      } finally {
+        transact.mockRestore();
+        restore.mockRestore();
+      }
+    });
+
+    it('D4 queue: the row a remote controller re-queues carries its check and the remote mark', async () => {
+      const f = await deliveryFixture();
+      await cancelledRow(f);
+      let paired = true;
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await expect(
+          remoteAction(f, 'queue', () => paired),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(restore).toHaveBeenCalledTimes(1);
+        const [request, , , , , , options] = restore.mock.calls[0] ?? [];
+        expect(request?.remoteInput).toBe(true);
+        expect(options?.canCommit?.()).toBe(true);
+        paired = false;
+        expect(options?.canCommit?.()).toBe(false);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D5 queue withdrawal: unpaired while the input is withdrawn, the row is never re-queued and stays not sent', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      let paired = true;
+      f.withdrawal.mockImplementationOnce((attemptId) => {
+        paired = false;
+        return Promise.resolve({
+          kind: 'withdrawn',
+          attemptId,
+          evidenceId: attemptId,
+        });
+      });
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      const checks: (boolean | undefined)[] = [];
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          checks.push(args[6]?.canCommit?.());
+          return realRestore(...args);
+        });
+      try {
+        await remoteAction(f, 'queue', () => paired).catch(() => undefined);
+        // Every restore carried the sender check, which refused it.
+        expect(checks.every((check) => check === false)).toBe(true);
+        expect(
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue),
+        ).toEqual([]);
+        expect((await f.getRow()).reason).toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+        await expectNotSentAndDeletable(f);
+        expect(queueCheckCount(f)).toBe(0);
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('D5 paired: a withdrawn remote re-queue goes back once, under its sender check', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      const checks: (boolean | undefined)[] = [];
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          checks.push(args[6]?.canCommit?.());
+          return realRestore(...args);
+        });
+      try {
+        await expect(
+          remoteAction(f, 'queue', () => true),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        // Every restore carried the sender check, and the row is queued once.
+        expect(checks.length).toBeGreaterThan(0);
+        expect(checks.every((check) => check === true)).toBe(true);
+        const queued = queue
+          .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+          .flatMap((snapshot) => snapshot.queue);
+        expect(queued.map((row) => row.id)).toEqual(['row-1']);
+        expect((await f.getRow()).reason).not.toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('D6 queue withdrawal: unpaired before the provider confirms, a later withdrawal never re-queues the row unchecked', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      const pending = await f.getRow();
+      let paired = true;
+      f.withdrawal.mockImplementationOnce((attemptId) => {
+        paired = false;
+        return Promise.resolve({
+          kind: 'unconfirmed',
+          attemptId,
+          reason: 'The provider did not confirm the withdrawal.',
+        });
+      });
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await remoteAction(f, 'queue', () => paired).catch(() => undefined);
+        // The provider confirms the withdrawal later.
+        await f.target.ingestProviderEvent({
+          ...f.scope,
+          data: {
+            type: 'canopy_input_delivery',
+            provider: 'claude',
+            generation: 'generation-1',
+            attemptId: pending.currentAttemptId ?? '',
+            phase: 'withdrawn',
+          },
+        });
+        for (const call of restore.mock.calls) {
+          expect(call[6]?.canCommit?.()).toBe(false);
+        }
+        // It stays as not sent (or not known to be), for Resend or Delete here.
+        await expectNotSentAndDeletable(f, ['cancelled', 'uncertain']);
+        expect(queueCheckCount(f)).toBe(0);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D8 queue after a restart: a remote re-queue whose check did not survive stays not sent, for Resend or Delete here (a row persisted before the requester flag)', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      const pending = await f.getRow();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          state: 'cancelling',
+          payload: { ...row.payload, remoteInput: true },
+          queueIntent: { commandId: 'remote-queue', epoch: ledger.epoch },
+        })),
+      }));
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await f.target.ingestProviderEvent({
+          ...f.scope,
+          data: {
+            type: 'canopy_input_delivery',
+            provider: 'claude',
+            generation: 'generation-1',
+            attemptId: pending.currentAttemptId ?? '',
+            phase: 'withdrawn',
+          },
+        });
+        expect(restore).not.toHaveBeenCalled();
+        const row = await f.getRow();
+        expect(row).toMatchObject({
+          state: 'cancelled',
+          reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        });
+        await expectNotSentAndDeletable(f);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D9 queue retry: after a busy restore the check stays, recovery leaves the paired row alone, and a retry goes back checked', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      const checks: (boolean | undefined)[] = [];
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockImplementation(async (...args) => {
+          checks.push(args[6]?.canCommit?.());
+          if (checks.length === 1) throw new Error('The queue is busy');
+        });
+      try {
+        await remoteAction(f, 'queue', () => true).catch(() => undefined);
+        expect(queueCheckCount(f)).toBe(1);
+        // A state read runs recovery while the intent waits for its retry.
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        const waiting = await f.getRow();
+        expect(waiting.queueIntent?.commandId).toBe('remote-queue');
+        expect(waiting.reason).not.toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+        // The controller retries the same Queue command.
+        await remoteAction(f, 'queue', () => true).catch(() => undefined);
+        expect(checks.length).toBeGreaterThan(1);
+        expect(checks.every((check) => check === true)).toBe(true);
+        expect((await f.getRow()).reason).not.toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D10 queue picked up: an action that never reaches a restore releases its sender check', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      f.withdrawal.mockImplementationOnce((attemptId) =>
+        Promise.resolve({ kind: 'picked-up', attemptId }),
+      );
+      await remoteAction(f, 'queue', () => true).catch(() => undefined);
+      expect((await f.getRow()).queueIntent).toBeUndefined();
+      expect(queueCheckCount(f)).toBe(0);
+    });
+
+    it('D13 queue claim: unpaired after the claim commits, nothing is withdrawn and the input stays pending', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      let paired = true;
+      // Unpaired right after the commit that claims the row (cancelling).
+      const realTransactWith = f.repository.transactWith.bind(f.repository);
+      const transact = jest
+        .spyOn(f.repository, 'transactWith')
+        .mockImplementation(async (scope, build, opts) => {
+          const committed = await realTransactWith(scope, build, opts);
+          const ledger = (await f.repository.getState(f.scope)).tabsFile.tabs[0]
+            ?.inputDelivery;
+          if (ledger?.rows[0]?.state === 'cancelling') paired = false;
+          return committed;
+        });
+      try {
+        await expect(
+          remoteAction(f, 'queue', () => paired),
+        ).resolves.toMatchObject({ outcome: 'rejected' });
+      } finally {
+        transact.mockRestore();
+      }
+      expect(f.withdrawal).not.toHaveBeenCalled();
+      const row = await f.getRow();
+      expect(row.state).toBe('pending');
+      expect(row.queueIntent).toBeUndefined();
+      expect(row.payload.remoteInput).toBeUndefined();
+      expect(queueCheckCount(f)).toBe(0);
+    });
+
+    it('D14 queue retry, then unpaired: recovery asks the kept check, and the row stays not sent, for Delete here', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      let paired = true;
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockImplementation(async () => {
+          throw new Error('The queue is busy');
+        });
+      try {
+        await remoteAction(f, 'queue', () => paired).catch(() => undefined);
+        expect(queueCheckCount(f)).toBe(1);
+        paired = false;
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect((await f.getRow()).reason).toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+        await expectNotSentAndDeletable(f);
+        expect(queueCheckCount(f)).toBe(0);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it("D15 local queue of a paired computer's input: it goes back to the queue, not settled as revoked", async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          payload: { ...row.payload, remoteInput: true },
+        })),
+      }));
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await expect(f.action('queue')).resolves.toMatchObject({
+          outcome: 'applied',
+        });
+        expect(restore).toHaveBeenCalled();
+        expect((await f.getRow()).reason).not.toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D16 restart mid-withdrawal: the first recovery pass settles a cancelling remote Queue, for Delete here', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          state: 'cancelling',
+          payload: { ...row.payload, remoteInput: true },
+          queueIntent: {
+            commandId: 'remote-queue',
+            epoch: ledger.epoch,
+            remote: true,
+          },
+        })),
+      }));
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect(restore).not.toHaveBeenCalled();
+        expect((await f.getRow()).reason).toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+        await expectNotSentAndDeletable(f);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D17 queue retried under a new command: the restore clears the intent and both stored checks go', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      let calls = 0;
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          calls += 1;
+          if (calls === 1) throw new Error('The queue is busy');
+          return realRestore(...args);
+        });
+      try {
+        await remoteAction(f, 'queue', () => true).catch(() => undefined);
+        expect(queueCheckCount(f)).toBe(1);
+        const row = await f.getRow();
+        await f.target.command(
+          envelope('remote-queue-retry', {
+            type: 'chat.input_delivery_action',
+            chatId: f.scope.chatId,
+            rowId: row.id,
+            rowRevision: row.revision,
+            action: 'queue',
+          }),
+          { canCommitSend: () => true, remoteInput: true },
+        );
+        expect((await f.getRow()).queueIntent).toBeUndefined();
+        expect(queueCheckCount(f)).toBe(0);
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('D11 queue after a restart, no withdrawal: recovery settles a remote intent with no check as not sent, for Delete here (a row persisted before the requester flag)', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          state: 'cancelled',
+          payload: { ...row.payload, remoteInput: true },
+          queueIntent: { commandId: 'remote-queue', epoch: ledger.epoch },
+        })),
+      }));
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect(restore).not.toHaveBeenCalled();
+        expect((await f.getRow()).reason).toBe(
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        );
+        await expectNotSentAndDeletable(f);
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('D7 edit withdrawal: unpaired before the row opens for editing, a replay does not report it applied', async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      let paired = true;
+      f.withdrawal.mockImplementationOnce((attemptId) => {
+        paired = false;
+        return Promise.resolve({
+          kind: 'withdrawn',
+          attemptId,
+          evidenceId: attemptId,
+        });
+      });
+      await remoteAction(f, 'edit', () => paired).catch(() => undefined);
+      expect((await f.getRow()).state).not.toBe('editing');
+      const replay = await remoteAction(f, 'edit', () => paired).catch(
+        (error: unknown) => error,
+      );
+      expect(replay).not.toMatchObject({ outcome: 'applied' });
+      expect(replay).not.toMatchObject({ outcome: 'already_applied' });
+    });
+  });
+
+  describe('CAN-7947 steer path census (coordinator)', () => {
+    const steerWith = (
+      f: Awaited<ReturnType<typeof deliveryFixture>>,
+      pairing: { actor?: () => boolean; row?: () => boolean },
+      claimed: () => void = jest.fn(),
+    ) =>
+      f.target.inputDelivery.steerQueued(
+        f.request,
+        () => [],
+        { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+        claimed,
+        'desktop',
+        'restore',
+        pairing,
+      );
+
+    it('P5 claim: unpaired before the claim commits, nothing is claimed or submitted', async () => {
+      const f = await deliveryFixture();
+      let paired = true;
+      const realTransactWith = f.repository.transactWith.bind(f.repository);
+      const transact = jest
+        .spyOn(f.repository, 'transactWith')
+        .mockImplementation((scope, build, opts) => {
+          if (opts?.mutationId === 'steer-1') paired = false;
+          return realTransactWith(scope, build, opts);
+        });
+      const claimed = jest.fn();
+      try {
+        await expect(
+          steerWith(f, { actor: () => paired }, claimed),
+        ).rejects.toBeInstanceOf(ChatSendAuthorizationRevokedError);
+        expect(claimed).not.toHaveBeenCalled();
+        expect(f.submission).not.toHaveBeenCalled();
+      } finally {
+        transact.mockRestore();
+      }
+    });
+
+    it.each(['claude', 'codex'] as const)(
+      'P6 final check (%s): unpaired after the claim, the input goes back under its sender check and is not submitted',
+      async (provider) => {
+        const f = await deliveryFixture({}, {}, paths, {
+          getSteeringCapabilities: () => ({
+            provider,
+            generation: 'generation-1',
+            steer: true,
+            withdraw: true,
+            interrupt: true,
+          }),
+        });
+        let paired = true;
+        const rowCheck = (): boolean => true;
+        const restore = jest
+          .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+          .mockResolvedValue(undefined);
+        try {
+          await expect(
+            steerWith(f, { actor: () => paired, row: rowCheck }, () => {
+              paired = false;
+            }),
+          ).resolves.toBe(false);
+          expect(f.submission).not.toHaveBeenCalled();
+          expect(restore).toHaveBeenCalledTimes(1);
+          expect(restore.mock.calls[0][6]).toMatchObject({
+            canCommit: rowCheck,
+          });
+        } finally {
+          restore.mockRestore();
+        }
+      },
+    );
+
+    it('P7 row sender: unpaired after the claim, a remote row is never sent and never goes back unchecked', async () => {
+      const f = await deliveryFixture();
+      let senderPaired = true;
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await expect(
+          steerWith(f, { row: () => senderPaired }, () => {
+            senderPaired = false;
+          }),
+        ).resolves.toBe(false);
+        expect(f.submission).not.toHaveBeenCalled();
+        expect(restore).not.toHaveBeenCalled();
+        expect(await f.getRow()).toMatchObject({ state: 'cancelled' });
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it("P8 Claude's buffer: a remote steer hands Claude a fence that refuses once unpaired", async () => {
+      const f = await deliveryFixture();
+      let paired = true;
+      await expect(steerWith(f, { actor: () => paired })).resolves.toBe(true);
+      const handoff = f.submission.mock.calls[0][4];
+      expect(handoff?.expectedTurnId).toBe('root-1');
+      expect(handoff?.canHandoff()).toBe(true);
+      paired = false;
+      expect(handoff?.canHandoff()).toBe(false);
+    });
+
+    it("P8 Claude's buffer, local: this computer's own steer hands Claude no fence", async () => {
+      const f = await deliveryFixture();
+      await expect(f.steer()).resolves.toBe(true);
+      expect(f.submission.mock.calls[0][4]).toBeUndefined();
+    });
+
+    it.each([true, false])(
+      'P9 refusal: a provider refusal sends a remote row back under its check, or not at all once its sender is unpaired (sender still paired: %s)',
+      async (stillPaired) => {
+        const f = await deliveryFixture();
+        let senderPaired = true;
+        const rowCheck = (): boolean => senderPaired;
+        f.submission.mockImplementation((_text, attemptId) => {
+          senderPaired = stillPaired;
+          return Promise.resolve({
+            kind: 'rejected',
+            attemptId,
+            reason: 'The provider stopped steering.',
+            fallback: 'ordinary',
+          });
+        });
+        const restore = jest
+          .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+          .mockResolvedValue(undefined);
+        try {
+          await expect(steerWith(f, { row: rowCheck })).resolves.toBe(false);
+          if (stillPaired) {
+            expect(restore).toHaveBeenCalledTimes(1);
+            expect(restore.mock.calls[0][6]).toMatchObject({
+              canCommit: rowCheck,
+            });
+          } else expect(restore).not.toHaveBeenCalled();
+        } finally {
+          restore.mockRestore();
+        }
+      },
+    );
+
+    it('P10 late settlement: a remote steer rejected after its sender is unpaired is never resent', async () => {
+      const f = await deliveryFixture();
+      let senderPaired = true;
+      let settle: (result: ChatInputAdmission) => void = () => {
+        throw new Error('The late submission was not initialized');
+      };
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'pending',
+          attemptId,
+          settlement: new Promise<ChatInputAdmission>((resolve) => {
+            settle = resolve;
+          }),
+        }),
+      );
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          true,
+        );
+        const pending = await f.getRow();
+        if (!pending.currentAttemptId)
+          throw new Error('Missing pending attempt');
+        const attemptId = pending.currentAttemptId;
+        senderPaired = false;
+        settle({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        });
+        // Settlement is done only once its outcome is recorded; the row is
+        // cancelled before a restore would run.
+        const settled = (): unknown[] =>
+          mockInputDeliveryOutcomes
+            .filter((record) => record.inputAttemptId === attemptId)
+            .map((record) => record.inputDeliveryOutcome);
+        for (let i = 0; i < 200 && settled().length === 0; i++)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect(settled()).toEqual(['rejected-final']);
+        expect((await f.getRow()).state).toBe('cancelled');
+        expect(restore).not.toHaveBeenCalled();
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('P21 restore after the final check: a queue operation in progress delays the restore, and the row still goes back', async () => {
+      const f = await deliveryFixture();
+      // A real queue that saves through this fixture's chat state; drains
+      // are held so the restored row stays queued.
+      const queue = stateBackedQueue(f.target, jest.fn());
+      queue.holdDrainsForStartup();
+      mockedGetChatQueueService.mockReturnValue(queue);
+      let paired = true;
+      // The claim released the queue; another operation holds it when the
+      // final check's restore arrives, and releases it shortly after.
+      const holdQueue = (): void => {
+        const create: unknown = Reflect.get(queue, 'getOrCreateEntry');
+        if (typeof create !== 'function') throw new Error('No queue entry');
+        const entry: unknown = Reflect.apply(create, queue, [f.request]);
+        if (typeof entry !== 'object' || entry === null)
+          throw new Error('No queue entry');
+        Reflect.set(entry, 'recoveryInFlight', true);
+        setTimeout(() => Reflect.set(entry, 'recoveryInFlight', false), 120);
+      };
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          holdQueue();
+          return ChatQueueService.prototype.restoreWithdrawnInput.call(
+            queue,
+            ...args,
+          );
+        });
+      try {
+        await expect(
+          steerWith(f, { actor: () => paired, row: () => true }, () => {
+            paired = false;
+          }),
+        ).resolves.toBe(false);
+        expect(restore).toHaveBeenCalledTimes(1);
+        const row = await f.getRow();
+        // Back in the live queue and in the chat's saved queue.
+        expect(queue.holdsUserMessage(f.request, row.id)).toBe(true);
+        await waitForQueuedRuntime(f.target, row.id);
+        expect(
+          mockInputDeliveryOutcomes
+            .filter((record) => record.inputAttemptId === row.attempts[0]?.id)
+            .map((record) => record.inputDeliveryOutcome),
+        ).toEqual(['rejected-requeued']);
+        expect(f.submission).not.toHaveBeenCalled();
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P22 handoff refusal: unpaired at the handoff itself, the input goes back under its sender check', async () => {
+      const f = await deliveryFixture();
+      const rowCheck = (): boolean => true;
+      // Paired through the final check; the controller's check at the
+      // handoff is the first to fail.
+      let claimed = false;
+      let checksAfterClaim = 0;
+      const actor = (): boolean => !claimed || ++checksAfterClaim < 2;
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await expect(
+          steerWith(f, { actor, row: rowCheck }, () => {
+            claimed = true;
+          }),
+        ).resolves.toBe(false);
+        expect(checksAfterClaim).toBe(2);
+        expect(f.submission).not.toHaveBeenCalled();
+        expect(restore).toHaveBeenCalledTimes(1);
+        expect(restore.mock.calls[0]?.[6]).toMatchObject({
+          waitForQueue: true,
+          canCommit: rowCheck,
+        });
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    // Each restore site keeps the row sender's check (CAN-7947): the site
+    // list is typed, so a new one fails here until it has a census case.
+    const STEER_RESTORE_CENSUS: Record<SteerRestoreSite, string> = {
+      'watcher-held': 'P13',
+      'steering-actor': 'P14',
+      'approval-mismatch': 'P11',
+      'pairing-revoked': 'P6, P21, P22',
+      'not-steerable': 'P15',
+      'provider-refusal': 'P9, P12',
+      'late-settlement': 'P10',
+    };
+
+    it('lists every restore site in the steer path census', () => {
+      expect(Object.keys(STEER_RESTORE_CENSUS).sort()).toEqual(
+        [...STEER_RESTORE_SITES].sort(),
+      );
+    });
+
+    const rowCheckRestored = async (
+      run: (
+        restore: jest.SpyInstance<
+          ReturnType<ChatQueueService['restoreWithdrawnInput']>,
+          Parameters<ChatQueueService['restoreWithdrawnInput']>
+        >,
+      ) => Promise<void>,
+    ): Promise<void> => {
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      try {
+        await run(restore);
+      } finally {
+        restore.mockRestore();
+      }
+    };
+
+    it('P11 approval mismatch: a remote row refused by the approval check goes back under its sender check', async () => {
+      const resolved = jest
+        .spyOn(approvalModeResolution, 'resolvePersistedApprovalMode')
+        .mockResolvedValue('auto');
+      try {
+        await rowCheckRestored(async (restore) => {
+          const f = await deliveryFixture({ approvalMode: 'auto' }, {}, paths, {
+            getAppliedApprovalMode: () => 'full-access',
+          });
+          const rowCheck = (): boolean => true;
+          await expect(steerWith(f, { row: rowCheck })).resolves.toBe(false);
+          expect(f.submission).not.toHaveBeenCalled();
+          expect(restore.mock.calls[0]?.[6]).toMatchObject({
+            canCommit: rowCheck,
+          });
+        });
+      } finally {
+        resolved.mockRestore();
+      }
+    });
+
+    it('P12 restore write: a sender unpaired while its row is restored is not requeued', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      let senderPaired = true;
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          // Unpaired after the coordinator's check, while the restore runs.
+          senderPaired = false;
+          return realRestore(...args);
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          false,
+        );
+        expect(restore).toHaveBeenCalledTimes(1);
+        expect(
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue),
+        ).toEqual([]);
+        // It says why it was never sent, not that it fell back.
+        expect(await f.getRow()).toMatchObject({
+          state: 'cancelled',
+          reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        });
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P30 recovery after a refused restore: a remote generated row unpaired at its restore is never requeued by recovery', async () => {
+      const f = await deliveryFixture({ watcherFired: { kind: 'Wakeup' } });
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      let senderPaired = true;
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation((...args) => {
+          senderPaired = false;
+          return realRestore(...args);
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      const queued = (): unknown[] =>
+        queue
+          .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+          .flatMap((snapshot) => snapshot.queue);
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          false,
+        );
+        expect(queued()).toEqual([]);
+        // A later state read runs recovery, as after a restart.
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        for (const call of restore.mock.calls.slice(1))
+          expect(call[6]?.canCommit?.()).toBe(false);
+        expect(queued()).toEqual([]);
+        // It stays here as not sent, for Resend or Delete.
+        const row = await f.getRow();
+        expect(row).toMatchObject({
+          state: 'cancelled',
+          reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        });
+        expect(row.ordinaryContinuation).toBeUndefined();
+        expect(row.dismissedAt).toBeUndefined();
+        await expect(f.action('dismiss')).resolves.toMatchObject({
+          outcome: 'applied',
+        });
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P31 recovery of a remote row: one left with a continuation (a restart) stays not sent, for Resend or Delete here', async () => {
+      const f = await deliveryFixture({
+        watcherFired: { kind: 'Wakeup' },
+        remoteInput: true,
+      });
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      await f.steer();
+      const pending = await f.getRow();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          state: 'cancelled',
+          ordinaryContinuation: {
+            attemptId: pending.currentAttemptId ?? '',
+            epoch: ledger.epoch,
+          },
+        })),
+      }));
+      const restore = jest.spyOn(queue, 'restoreWithdrawnInput');
+      try {
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect(restore).not.toHaveBeenCalled();
+        expect(
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue),
+        ).toEqual([]);
+        const row = await f.getRow();
+        expect(row).toMatchObject({
+          state: 'cancelled',
+          reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        });
+        expect(row.ordinaryContinuation).toBeUndefined();
+        expect(row.dismissedAt).toBeUndefined();
+        await expect(f.action('dismiss')).resolves.toMatchObject({
+          outcome: 'applied',
+        });
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P32 paired: a state read while a remote row goes back leaves that restore alone, and the row is queued', async () => {
+      const f = await deliveryFixture({
+        watcherFired: { kind: 'Wakeup' },
+        remoteInput: true,
+      });
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      Object.defineProperty(f.target, 'reconcileHostRuntime', {
+        value: true,
+        configurable: true,
+      });
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation(async (...args) => {
+          // Recovery runs while the refused steer hands the row back.
+          await f.target.getState(f.scope);
+          for (let tick = 0; tick < 10; tick += 1)
+            await new Promise<void>((resolve) => setTimeout(resolve, 2));
+          return realRestore(...args);
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      try {
+        await expect(steerWith(f, { row: () => true })).resolves.toBe(false);
+        expect(
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((row) => row.id),
+        ).toEqual(['row-1']);
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P33 requeue handoff: recovery leaves a remote row the queue still has to restore, until the queue releases it', async () => {
+      const f = await deliveryFixture({
+        watcherFired: { kind: 'Wakeup' },
+        remoteInput: true,
+      });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      const result = await steerQueuedGenerated(
+        f,
+        f.request,
+        () => true,
+        jest.fn(),
+      );
+      expect(result).toMatchObject({ status: 'requeue', rowId: 'row-1' });
+      Object.defineProperty(f.target, 'reconcileHostRuntime', {
+        value: true,
+        configurable: true,
+      });
+      const recover = async (): Promise<void> => {
+        await f.target.getState(f.scope);
+        for (let tick = 0; tick < 20; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+      };
+      // Between the requeue result and the queue's own restore.
+      await recover();
+      const waiting = await f.getRow();
+      expect(waiting.ordinaryContinuation).toBeDefined();
+      expect(waiting.reason).not.toBe(CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE);
+      // The queue's restore never happened; once it releases, recovery
+      // settles the row as not sent.
+      f.target.inputDelivery.releaseSteerRestoration(f.scope, 'row-1');
+      await recover();
+      expect(await f.getRow()).toMatchObject({
+        state: 'cancelled',
+        reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+      });
+    });
+
+    it('P35 late settlement: a steer rejected after it was pending releases its restore marker once it restores the row', async () => {
+      const f = await deliveryFixture({
+        watcherFired: { kind: 'Wakeup' },
+        remoteInput: true,
+      });
+      const restore = jest
+        .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+        .mockResolvedValue(undefined);
+      let settle: (result: ChatInputAdmission) => void = () => {
+        throw new Error('The late submission was not initialized');
+      };
+      f.submission.mockImplementation(async (_text, attemptId) => ({
+        kind: 'pending',
+        attemptId,
+        settlement: new Promise<ChatInputAdmission>((resolve) => {
+          settle = resolve;
+        }),
+      }));
+      try {
+        await f.target.inputDelivery.steerGenerated(
+          f.request,
+          () => [],
+          'desktop',
+          true,
+        );
+        const pending = await f.getRow();
+        settle({
+          kind: 'rejected',
+          attemptId: pending.currentAttemptId ?? '',
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        });
+        for (
+          let attempt = 0;
+          attempt < 100 && restore.mock.calls.length === 0;
+          attempt++
+        )
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        for (let tick = 0; tick < 10; tick += 1)
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        expect(restore).toHaveBeenCalled();
+        expect(f.target.inputDelivery.isRestoringSteer(f.scope, 'row-1')).toBe(
+          false,
+        );
+      } finally {
+        restore.mockRestore();
+      }
+    });
+
+    it('P36 settle after a Stop: a continuation gone stale since recovery read it is left alone, and Delete works', async () => {
+      const f = await deliveryFixture({
+        watcherFired: { kind: 'Wakeup' },
+        remoteInput: true,
+      });
+      await f.steer();
+      const pending = await f.getRow();
+      const continuation = {
+        attemptId: pending.currentAttemptId ?? '',
+        epoch: (await f.getLedger()).epoch,
+      };
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({
+          ...row,
+          state: 'cancelled',
+          ordinaryContinuation: continuation,
+        })),
+      }));
+      // Stop lands between recovery's snapshot and its settle.
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        epoch: ledger.epoch + 1,
+      }));
+      const before = await f.getRow();
+      await f.target.inputDelivery.settleUncheckedContinuation(
+        f.scope,
+        before.id,
+        continuation,
+      );
+      const after = await f.getRow();
+      expect(after.revision).toBe(before.revision);
+      expect(after.reason).not.toBe(CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE);
+      await expect(f.action('dismiss')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+    });
+
+    it('P24 restore relabel: a newer attempt cancelled while the refused restore waits keeps its own reason', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      let senderPaired = true;
+      const realRestore = queue.restoreWithdrawnInput.bind(queue);
+      const newer = {
+        currentAttemptId: 'attempt-newer',
+        reason: 'Cancelled by a newer resend.',
+      };
+      const restore = jest
+        .spyOn(queue, 'restoreWithdrawnInput')
+        .mockImplementation(async (...args) => {
+          // While this restore waits, a resend installs a newer attempt on
+          // the same row and cancels it; then the sender is unpaired.
+          await f.updateLedger((ledger) => ({
+            ...ledger,
+            rows: ledger.rows.map((row) => {
+              const last = row.attempts[row.attempts.length - 1];
+              if (!last) throw new Error('No attempt to resend');
+              return {
+                ...row,
+                ...newer,
+                revision: row.revision + 2,
+                attempts: [
+                  ...row.attempts,
+                  { ...last, id: newer.currentAttemptId },
+                ],
+              };
+            }),
+          }));
+          senderPaired = false;
+          return realRestore(...args);
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          false,
+        );
+        expect(restore).toHaveBeenCalledTimes(1);
+        expect(await f.getRow()).toMatchObject({
+          state: 'cancelled',
+          ...newer,
+        });
+      } finally {
+        restore.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P16 durable queue commit: no other writer sees a restored remote row before its pairing-checked commit', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+        hasActiveProviderTurn: () => true,
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const rowId = f.request.userMessageId;
+      const liveIds = (): string[] =>
+        queue
+          .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+          .flatMap((snapshot) => snapshot.queue)
+          .map((view) => view.id);
+      let senderPaired = true;
+      let liveWhileCommitting: Promise<string[]> | undefined;
+      const realReconcile = f.target.reconcileHostQueue.bind(f.target);
+      const reconcile = jest
+        .spyOn(f.target, 'reconcileHostQueue')
+        .mockImplementation((...args) => {
+          const saving = realReconcile(...args);
+          if (!liveWhileCommitting && args[1].includes(rowId)) {
+            // Unpaired while the restore's save is in flight; a terminal or
+            // local save then would write whatever the live queue holds.
+            senderPaired = false;
+            liveWhileCommitting = Promise.resolve().then(liveIds);
+          }
+          return saving;
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          false,
+        );
+        expect(await liveWhileCommitting).not.toContain(rowId);
+        expect(liveIds()).not.toContain(rowId);
+        const durable = (
+          await f.repository.getState(SCOPE, { chatIds: ['chat-1'] })
+        ).runtimeByChatId['chat-1']?.queuedMessages?.map((row) => row.id);
+        expect(durable ?? []).not.toContain(rowId);
+      } finally {
+        reconcile.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P17 hydration during the restore: one live row, which carries the sender check, and nothing is sent once unpaired', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      let turnLive = true;
+      const dispatched: string[] = [];
+      const queue = stateBackedQueue(
+        f.target,
+        (request, _origin, _fromQueue, authorization) => {
+          // The production dispatcher's first step (chat-service).
+          consumeDispatchAuthorization(authorization, {
+            ...SCOPE,
+            chatId: 'chat-1',
+            userMessageId: request.userMessageId,
+          });
+          dispatched.push(request.text);
+          return Promise.resolve();
+        },
+        { hasActiveProviderTurn: () => turnLive },
+      );
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      const rowId = f.request.userMessageId;
+      let hydrated = false;
+      let liveAfterHydration: number | undefined;
+      const liveCopies = (): number =>
+        queue
+          .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+          .flatMap((snapshot) => snapshot.queue)
+          .filter((view) => view.id === rowId).length;
+      const realReconcile = f.target.reconcileHostQueue.bind(f.target);
+      const reconcile = jest
+        .spyOn(f.target, 'reconcileHostQueue')
+        .mockImplementation(async (...args) => {
+          const saved = await realReconcile(...args);
+          if (!hydrated && args[1].includes(rowId)) {
+            hydrated = true;
+            // A state read hydrates the durable row, with its remote mark,
+            // before the restore's commit adds its live row.
+            queue.hydratePersistedInput(
+              { ...f.request, remoteInput: true },
+              rowId,
+              'desktop',
+              1,
+            );
+            liveAfterHydration = liveCopies();
+          }
+          return saved;
+        });
+      f.submission.mockImplementation((_text, attemptId) =>
+        Promise.resolve({
+          kind: 'rejected',
+          attemptId,
+          reason: 'The provider stopped steering.',
+          fallback: 'ordinary',
+        }),
+      );
+      let senderPaired = true;
+      try {
+        await expect(steerWith(f, { row: () => senderPaired })).resolves.toBe(
+          false,
+        );
+        expect(hydrated).toBe(true);
+        // The read left the row to the restore: no unchecked copy went live.
+        expect(liveAfterHydration).toBe(0);
+        expect(liveCopies()).toBe(1);
+        senderPaired = false;
+        turnLive = false;
+        queue.onTurnTerminal(chat, 'complete');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(dispatched).not.toContain(f.request.text);
+      } finally {
+        reconcile.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('P18 hydrated remote row: a remote-marked row with no live check is never dispatched, and later rows still are', async () => {
+      const { target } = serviceWithRepository({ dispatch: undefined });
+      chatStateServiceModule.resetChatStateServiceForTests(target);
+      await createChat(target);
+      const dispatched: string[] = [];
+      const queue = stateBackedQueue(
+        target,
+        (request, _origin, _fromQueue, authorization) => {
+          // The production dispatcher's first step (chat-service).
+          consumeDispatchAuthorization(authorization, {
+            ...SCOPE,
+            chatId: 'chat-1',
+            userMessageId: request.userMessageId,
+          });
+          dispatched.push(request.text);
+          return Promise.resolve();
+        },
+        { ownership: getChatTurnOwnership() },
+      );
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      // As after a restart: the durable rows come back with no live checks.
+      const held = {
+        ...chat,
+        userMessageId: 'u-held',
+        text: 'Queued from the phone',
+        remoteInput: true as const,
+      };
+      const local = { ...chat, userMessageId: 'u-local', text: 'Local queued' };
+      // Held behind a sign-in pause until both rows are back.
+      queue.hydratePersistedInput(held, 'row-held', 'desktop', 1, 'sign-in');
+      queue.hydratePersistedInput(local, 'row-local', 'desktop', 2);
+      try {
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(dispatched).toEqual(['Local queued']);
+        expect(
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .map((view) => view.id),
+        ).toContain('row-held');
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    it.each([false, true])(
+      'P19 generated steering: a recovered remote async answer is never steered (remote: %s)',
+      async (remote) => {
+        const f = await deliveryFixture();
+        const steered: string[] = [];
+        let providerTurnActive = false;
+        const queue = new ChatQueueService({
+          steerQueuedGenerated: (request) => {
+            steered.push(request.userMessageId);
+            return Promise.resolve({ status: 'handled' });
+          },
+          dispatch: () => {
+            providerTurnActive = true;
+            return Promise.resolve();
+          },
+          cancel: () => Promise.resolve(),
+          settleCancelledTurn: () => undefined,
+          hasActiveProviderTurn: () => providerTurnActive,
+          hasPendingProviderContinuation: () => false,
+          getActiveProviderPluginSelections: () =>
+            normalizePluginSelections(undefined),
+          persistRuntime: (...args) => f.target.reconcileHostQueue(...args),
+          broadcast: () => undefined,
+          createId: () => 'queued-local',
+          now: () => 1,
+          schedule: (callback, delay) => setTimeout(callback, delay),
+        });
+        mockedGetChatQueueService.mockReturnValue(queue);
+        try {
+          // A local turn is running when the recovered answer comes back.
+          await queue.submit(
+            { ...f.request, userMessageId: 'root-1' },
+            'desktop',
+          );
+          queue.hydratePersistedInput(
+            {
+              ...f.request,
+              userMessageId: 'answer-1',
+              asyncQuestionId: 'question-1',
+              ...(remote ? { remoteInput: true as const } : {}),
+            },
+            'answer-row',
+            'desktop',
+            2,
+          );
+          for (let i = 0; i < 40 && steered.length === 0; i++)
+            await new Promise<void>((resolve) => setTimeout(resolve, 5));
+          expect(steered).toEqual(remote ? [] : ['answer-1']);
+        } finally {
+          queue.resetForTests();
+        }
+      },
+    );
+
+    it("P20 live remote edit: a paired device's edit of a local row is not held, and the row still drains", async () => {
+      const { target } = serviceWithRepository({ dispatch: undefined });
+      chatStateServiceModule.resetChatStateServiceForTests(target);
+      await createChat(target);
+      const dispatched: string[] = [];
+      const queue = stateBackedQueue(
+        target,
+        (request, _origin, _fromQueue, authorization) => {
+          consumeDispatchAuthorization(authorization, {
+            ...SCOPE,
+            chatId: 'chat-1',
+            userMessageId: request.userMessageId,
+          });
+          dispatched.push(request.text);
+          return Promise.resolve();
+        },
+        { ownership: getChatTurnOwnership() },
+      );
+      mockedGetChatQueueService.mockReturnValue(queue);
+      const chat = { ...SCOPE, chatId: 'chat-1' };
+      const local = { ...chat, userMessageId: 'u-1', text: 'Local queued' };
+      queue.hydratePersistedInput(local, 'row-1', 'desktop', 1, 'sign-in');
+      await target.reconcileHostQueue(chat, ['row-1'], false, undefined, [
+        { id: 'row-1', request: local, origin: 'desktop', enqueuedAtMs: 1 },
+      ]);
+      try {
+        await expect(
+          target.command(
+            envelope('remote-edit', {
+              type: 'chat.edit_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'row-1',
+              text: 'Edited from the phone',
+            }),
+            { canCommitSend: () => true, remoteInput: true },
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        queue.releaseAuthenticationPause(chat, 'sign-in');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(dispatched).toEqual(['Edited from the phone']);
+      } finally {
+        queue.resetForTests();
+        getChatTurnOwnership().resetScopesForTests();
+      }
+    });
+
+    it('every queue path that can send a row reads isHeldRemoteRow', () => {
+      const source = readFileSync(
+        join(__dirname, '../chat-queue-service.ts'),
+        'utf8',
+      );
+      const lines = source.split('\n');
+      // The member or function each line belongs to.
+      const owners: string[] = [];
+      let owner = '';
+      for (const line of lines) {
+        const member =
+          /^ {2}(?:public |private )?(?:async )?([A-Za-z]+)\(/.exec(line) ??
+          /^function ([A-Za-z]+)\(/.exec(line);
+        if (member) owner = member[1];
+        owners.push(owner);
+      }
+      const body = (name: string): string =>
+        lines.filter((_line, index) => owners[index] === name).join('\n');
+      const callersOf = (call: string): string[] => [
+        ...new Set(
+          lines.flatMap((line, index) =>
+            line.includes(call) && !line.includes(`function ${call}`)
+              ? [owners[index]]
+              : [],
+          ),
+        ),
+      ];
+      // Each path that hands a queued row to the provider or merges it, and
+      // the gates that decide which row it takes. A new path fails here until
+      // it is listed and gated.
+      const paths: Record<string, readonly string[]> = {
+        drain: ['nextDispatchableRowIndex'],
+        force: ['force'],
+        steer: ['canSteerQueuedMessage'],
+        steerNextQueuedGenerated: [
+          'untriedQueuedGenerated',
+          'canStartQueuedGeneratedSteering',
+          'canSteerQueuedGeneratedNow',
+        ],
+        consolidateNextWatcherRow: ['mergeableWatcherParts'],
+        // A new watcher message merges into the tail row, which may be held.
+        enqueueDurably: ['mergeableWatcherParts'],
+      };
+      expect(
+        [
+          ...callersOf('this.dispatchDequeued('),
+          ...callersOf('steerQueuedGenerated?.('),
+          ...callersOf('inputDelivery.steerQueued('),
+          ...callersOf('mergeableWatcherParts('),
+        ].sort(),
+      ).toEqual(Object.keys(paths).sort());
+      for (const gates of Object.values(paths))
+        for (const gate of gates)
+          expect([gate, body(gate).includes('isHeldRemoteRow(')]).toEqual([
+            gate,
+            true,
+          ]);
+      expect(body('drain')).toContain('this.nextDispatchableRowIndex(');
+      // The one predicate reads the hydration flag, and only hydration sets it.
+      expect(body('isHeldRemoteRow')).toContain('message.heldRemote === true');
+      expect(callersOf('heldRemote: true')).toEqual(['hydratePersistedInput']);
+    });
+
+    // CAN-7947 irreversible-effect census. Each effect a remote steer can
+    // cause is checked at its last synchronous point, with no wait between
+    // the check and the effect, and a golden revokes the pairing in the wait
+    // before it:
+    //   delivery claim (ledger row marked sending): the claim's beforePublish
+    //     asserts pairing; P5. A row another computer queued that has no live
+    //     check, as when read back after a restart, is never dispatchable,
+    //     steerable or mergeable: every gate reads one predicate,
+    //     isHeldRemoteRow, and "every queue path that can send a row reads
+    //     isHeldRemoteRow" pins the list; P18, P19, and P20 for a live edit.
+    //   Claude's SDK yield of a buffered steer: TypedSteeringHandoff
+    //     .canHandoff; P8 passes the fence, and the CAN-7350 case in
+    //     claude-worker-turn.qualification refuses at the yield.
+    //   Codex turn/steer stdin write: beforeSend in the connection's
+    //     requestOnce, after any initialization wait; codex-transport.linux.
+    //   durable queue commit of a restored row: commitGuarded with
+    //     pairingCheckBeforePublish; hydration skips a row while its restore
+    //     commits, and the commit replaces any copy; P12, P16, P17.
+
+    it('P13 watcher held: a held remote row goes back under its sender check', async () => {
+      const ingress = jest
+        .spyOn(watcherIngress, 'checkWatcherDeliveryIngress')
+        .mockResolvedValue({
+          allowed: false,
+          outcome: 'held',
+          reason: 'owner_boundary',
+        });
+      try {
+        await rowCheckRestored(async (restore) => {
+          const f = await deliveryFixture({ watcherFired: { kind: 'Build' } });
+          const rowCheck = (): boolean => true;
+          await expect(
+            f.target.inputDelivery.steerQueued(
+              { ...f.request, watcherDeliveryId: 'held' },
+              () => [],
+              { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+              jest.fn(),
+              'desktop',
+              'restore',
+              { row: rowCheck },
+            ),
+          ).resolves.toBe(false);
+          expect(f.submission).not.toHaveBeenCalled();
+          expect(restore.mock.calls[0]?.[6]).toMatchObject({
+            canCommit: rowCheck,
+          });
+        });
+      } finally {
+        ingress.mockRestore();
+      }
+    });
+
+    it('P14 steering actor: a remote row whose steering agent is refused goes back under its sender check', async () => {
+      const actor = jest
+        .spyOn(senderContext, 'revalidateAgentSteeringActor')
+        .mockRejectedValue(
+          new senderContext.AgentSenderContextError(
+            'not_found',
+            'The target chat is not available.',
+          ),
+        );
+      try {
+        await rowCheckRestored(async (restore) => {
+          const f = await deliveryFixture();
+          const rowCheck = (): boolean => true;
+          await f.target.inputDelivery
+            .steerQueued(
+              f.request,
+              () => [],
+              {
+                commandId: 'steer-1',
+                outcome: 'applied',
+                entityId: 'chat-1',
+                agentSteeringActor: {
+                  kind: 'bot',
+                  botId: 'app_advisor',
+                  taskId: 'advisor-task',
+                  chatId: 'advisor-chat',
+                },
+              },
+              jest.fn(),
+              'desktop',
+              'restore',
+              { row: rowCheck },
+            )
+            .catch(() => undefined);
+          expect(f.submission).not.toHaveBeenCalled();
+          expect(restore.mock.calls[0]?.[6]).toMatchObject({
+            canCommit: rowCheck,
+          });
+        });
+      } finally {
+        actor.mockRestore();
+      }
+    });
+
+    it('P15 not steerable: a remote steer with no turn to fence goes back under its sender check', async () => {
+      await rowCheckRestored(async (restore) => {
+        const f = await deliveryFixture();
+        // A turn with no root user message: Claude's fence has nothing to hold.
+        await f.setRuntime('streaming');
+        const rowCheck = (): boolean => true;
+        await expect(
+          steerWith(f, { actor: () => true, row: rowCheck }),
+        ).resolves.toBe(false);
+        expect(f.submission).not.toHaveBeenCalled();
+        expect(restore.mock.calls[0]?.[6]).toMatchObject({
+          canCommit: rowCheck,
+        });
+      });
+    });
+  });
+
   it('materializes steering pickup as agent, preserving captured attribution and one hidden instruction', async () => {
     const validation = jest
       .spyOn(senderContext, 'revalidateAgentSenderRequest')
@@ -14160,7 +17625,7 @@ describe('chat state service', () => {
         0,
         'desktop',
         undefined,
-        undefined,
+        { waitForQueue: true },
       );
     } finally {
       restore.mockRestore();
@@ -14335,7 +17800,7 @@ describe('chat state service', () => {
             0,
             'desktop',
             undefined,
-            undefined,
+            { waitForQueue: true },
           );
         });
       } finally {
@@ -15827,7 +19292,7 @@ describe('chat state service', () => {
           0,
           restored.origin,
           undefined,
-          undefined,
+          { waitForQueue: true },
         );
       } finally {
         restore.mockRestore();
@@ -16783,7 +20248,7 @@ describe('chat state service', () => {
       0,
       'desktop',
       undefined,
-      undefined,
+      { waitForQueue: true },
     );
     restore.mockRestore();
   });
@@ -16826,7 +20291,7 @@ describe('chat state service', () => {
         0,
         'desktop',
         undefined,
-        undefined,
+        { waitForQueue: true },
       );
       expect(f.submission).not.toHaveBeenCalled();
     } finally {
@@ -16858,7 +20323,7 @@ describe('chat state service', () => {
         0,
         'desktop',
         undefined,
-        undefined,
+        { waitForQueue: true },
       );
       expect(f.submission).not.toHaveBeenCalled();
     } finally {

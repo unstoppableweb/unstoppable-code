@@ -24,6 +24,7 @@ import { GAP_ROOT_3B_LAB_ENTRIES } from './componentsLabEntriesGapRoot3B';
 import { AGENT_ACTIVITY_LAB_ENTRIES } from './componentsLabAgentActivity';
 import { CHAT_MARKERS_LAB_ENTRIES } from './componentsLabChatMarkers';
 import { CHAT_QUEUE_LAB_ENTRIES } from './componentsLabChatQueue';
+import { POLISH_BATCH_LAB_ENTRIES } from './componentsLabPolishBatch';
 import { DATA_CHOICES_LAB_ENTRIES } from './componentsLabDataChoices';
 import { CHAT_SUBAGENTS_LAB_ENTRIES } from './componentsLabChatSubagents';
 import { CHAT_TURN_LAB_ENTRIES } from './componentsLabChatTurn';
@@ -52,6 +53,7 @@ import { CuratedWorkflowsSpecimen } from './componentsLabCurated';
 import { WorkflowDesignerSpecimen } from './componentsLabWorkflowDesigner';
 import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
+import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
 import { BotSilentTurnNoteSpecimen } from './componentsLabBotSilentTurnNote';
 import {
   BotContextProjectChipSpecimen,
@@ -439,6 +441,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: BotProposalCardSpecimen,
   },
   {
+    id: 'bot-creator-mark',
+    name: 'Bot creator mark',
+    group: 'Unified',
+    note: 'Creator mark: monitoring with Stop, not monitoring, unreadable, and no mark with Bots off.',
+    source: 'packages/ui-shared/src/components/bots/BotCreatorMark.tsx',
+    prs: [11314],
+    View: BotCreatorMarkSpecimen,
+  },
+  {
     id: 'bot-silent-turn-note',
     name: 'Silent Bot turn note',
     group: 'Unified',
@@ -780,6 +791,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   ...REGROUPED_LAB_ENTRIES,
   ...CHAT_MARKERS_LAB_ENTRIES,
   ...CHAT_QUEUE_LAB_ENTRIES,
+  ...POLISH_BATCH_LAB_ENTRIES,
   ...DATA_CHOICES_LAB_ENTRIES,
   ...CHAT_TURN_LAB_ENTRIES,
   ...AGENT_ACTIVITY_LAB_ENTRIES,

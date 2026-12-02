@@ -2856,9 +2856,11 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
     });
     expect(shown('chat-panel')).toBe(true);
     expect(shown('activity-panel')).toBe(true);
-    // The scope has no local terminal: no panel and no drawer toggle.
-    expect(shown('terminal-panel-surface')).toBe(false);
-    expect(shown('workspace-layout-terminal-toggle')).toBe(false);
+    // Its terminals run in the sandbox with only the cloud chats flag on: the
+    // retired canopy-cloud-durable-terminals flag no longer gates them
+    // (CAN-6924). The Terminal panel and the drawer toggle show.
+    expect(shown('terminal-panel-surface')).toBe(true);
+    expect(shown('workspace-layout-terminal-toggle')).toBe(true);
     // The chat's model offers its catalog's thinking levels and fast mode
     // (R5, CAN-6322), and never through this computer's Codex speed route.
     expect(shown('chat-input-thinking-level-button')).toBe(true);
@@ -2897,20 +2899,20 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
       calls.some((call) => call.path === 'api.panelLayout.saveWorktreeLayout'),
     ).toBe(false);
 
-    // Neither layout mode brings a terminal back.
+    // Neither layout mode brings a local terminal: its Terminal tab is the
+    // sandbox's (CAN-6924), so main is never asked for a terminal or a PTY,
+    // nor sent the task's cloud ids.
     const layoutKey = 'web-core:ws-1/web-core:wt-1';
     for (const mode of ['advanced', 'minimal'] as const) {
       await act(() => setWorkspacePanelLayoutMode(layoutKey, mode));
       await settle();
-      const groups = usePanelLayoutStore.getState().layouts[layoutKey]?.groups;
+      expect(callsCarryingWebCoreIds()).toEqual([]);
       expect(
-        Object.values(groups ?? {}).flatMap((group) =>
-          group.tabs.map((tab) => tab.kind),
-        ),
-      ).not.toContain('terminal');
+        calls
+          .map((call) => call.path)
+          .filter((path) => /terminal|pty/i.test(path)),
+      ).toEqual([]);
     }
-    expect(shown('terminal-panel-surface')).toBe(false);
-    // Reopening it in Minimal doesn't ask main for its terminals.
     act(() => disposeWorktreePanelHydration(layoutKey));
     await act(() => ensureWorktreePanelLayout(layoutKey));
     expect(callsCarryingWebCoreIds()).toEqual([]);
@@ -4622,11 +4624,13 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
     // The picker stays open, Save busy, while the save is in flight, so a
     // failure can still show in it (CAN-7119).
     expect(chatUpdates).toHaveLength(1);
-    expect(
-      doc.querySelector<HTMLButtonElement>(
-        '[data-testid="remote-control-plugins-save"]',
-      )?.disabled,
-    ).toBe(true);
+    // A busy Button is aria-busy and aria-disabled, not disabled, so it
+    // keeps focus and ignores a second press.
+    const busySave = doc.querySelector<HTMLButtonElement>(
+      '[data-testid="remote-control-plugins-save"]',
+    );
+    expect(busySave?.getAttribute('aria-busy')).toBe('true');
+    expect(busySave?.getAttribute('aria-disabled')).toBe('true');
     updateGate = null;
     saved();
     await settle();
@@ -9228,8 +9232,7 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
   it('mounts the sandbox files and terminals, and sends main no cloud id (R9, R10)', async () => {
     useFeatureFlagsStore.setState({
       isEnabled: (key) =>
-        key === CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key ||
-        key === CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key,
+        key === CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key,
     });
     // Its own task, so no earlier case's chat state carries over.
     cloudCoworkStore.setState((state) => ({
@@ -9394,8 +9397,7 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
   it('opens a Terminal panel on a cloud task as a durable shell in its sandbox, never a local spawn (CAN-6542)', async () => {
     useFeatureFlagsStore.setState({
       isEnabled: (key) =>
-        key === CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key ||
-        key === CLIENT_FEATURE_FLAGS.canopyCloudDurableTerminals.key,
+        key === CLIENT_FEATURE_FLAGS.canopyDesktopCloudChats.key,
     });
     cloudCoworkStore.setState((state) => ({
       tasksByProject: {
@@ -11279,6 +11281,58 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
         e: 0,
       });
     });
+
+    it('keeps a send made as a clicked cloud task lands with that task when another is clicked at once (CAN-6754)', async () => {
+      // A cold first open: nothing an earlier case loaded for these tasks.
+      act(() =>
+        useChatStore.setState((state) => ({
+          worktreeChats: Object.fromEntries(
+            Object.entries(state.worktreeChats).filter(
+              ([key]) => !/web-core:wt-6754-[abc]8$/.test(key),
+            ),
+          ),
+        })),
+      );
+      addTasks('wt-6754-a8', 'wt-6754-b8', 'wt-6754-c8');
+      renderPage();
+      openFromSidebar('wt-6754-a8');
+      await settle();
+      const b = holdSnapshotOf('wt-6754-b8');
+      openFromSidebar('wt-6754-b8');
+      await settle();
+      b.serve();
+      await settle();
+      expect(composerShown()).toBe(true);
+
+      // Typed into B's composer; Send and a click on C land in one turn.
+      const editable = container.querySelector<HTMLElement>(
+        '[data-chat-composer-root] [contenteditable="true"]',
+      );
+      if (editable === null) throw new Error('No composer for B.');
+      const editor = composerEditorOf(editable);
+      act(() => {
+        Transforms.select(editor, Editor.end(editor, []));
+        Editor.insertText(editor, 'For B');
+      });
+      await settle();
+      holdSnapshotOf('wt-6754-c8');
+      act(() => {
+        container
+          .querySelector<HTMLButtonElement>('button[aria-label="Send message"]')
+          ?.click();
+        openCoworkWorkEntryFromSidebar('web-core:ws-1', 'web-core:wt-6754-c8');
+      });
+      await settle();
+      expect({
+        page: pageEntry(),
+        toB: sentTo('wt-6754-b8'),
+        elsewhere: [...sentTo('wt-6754-a8'), ...sentTo('wt-6754-c8')],
+      }).toEqual({
+        page: 'web-core:wt-6754-c8',
+        toB: ['For B'],
+        elsewhere: [],
+      });
+    });
   });
 
   describe('a cloud task deleted on another device (CAN-6614)', () => {
@@ -12558,19 +12612,31 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
 
   it("shows a cloud task's cost in AI Credits, and never USD for an account that bills only to AI Credits (CAN-6180)", async () => {
     servesCost = true;
-    const costText = async (): Promise<string> => {
+    // A first open of the task, whatever layout and mode an earlier case left
+    // for it in this renderer's storage or the store.
+    const layoutKey = 'web-core:ws-1/web-core:wt-1';
+    window.localStorage.removeItem('canopy.webCorePanelLayouts.v1');
+    act(() => {
+      disposeWorktreePanelHydration(layoutKey);
+      usePanelLayoutStore.setState((state) => ({
+        layouts: Object.fromEntries(
+          Object.entries(state.layouts).filter(([key]) => key !== layoutKey),
+        ),
+      }));
+    });
+    const costText = async (activityTab: string): Promise<string> => {
       renderPage();
       act(() => {
         openCoworkWorkEntryFromSidebar('web-core:ws-1', 'web-core:wt-1');
       });
       await settle();
       await settle();
+      const tab = container.querySelector<HTMLElement>(
+        `[data-testid="${activityTab}"]`,
+      );
+      expect(tab).not.toBeNull();
       act(() => {
-        container
-          .querySelector<HTMLElement>(
-            '[data-testid="panel-tab-panel-activity"]',
-          )
-          ?.click();
+        tab?.click();
       });
       await settle();
       return (
@@ -12584,7 +12650,9 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
       codexNativeAuth: false,
       creditsEligible: true,
     });
-    const creditsOnly = await costText();
+    // The task's first open lands with Activity auto-collapsed on the right,
+    // beside the Terminal group at the bottom (CAN-6924).
+    const creditsOnly = await costText('panel-collapsed-tab-panel-activity');
     expect(creditsOnly).toContain('3 credits');
     expect(creditsOnly).not.toContain('$');
     act(() => root.unmount());
@@ -12595,7 +12663,10 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
       codexNativeAuth: false,
       creditsEligible: true,
     });
-    expect(await costText()).toContain('3 credits · $0.45');
+    // Reopened, the task's layout keeps Activity expanded.
+    expect(await costText('panel-tab-panel-activity')).toContain(
+      '3 credits · $0.45',
+    );
   });
 
   it("labels a cloud task's Cost with the day it starts when its earlier usage isn't counted (CAN-6668)", async () => {

@@ -1,6 +1,16 @@
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { AppError } from '@canopy/protocol/app-errors';
+import type {
+  VoiceCallCapabilities,
+  VoiceCallEvent,
+} from '@canopy/protocol/remote-control';
+import type { VoiceLocalStartResult } from './voice-call/local-call';
+import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
+import type {
+  VoiceMediaCommand,
+  VoiceMediaEvent,
+} from './voice-call/media-channels';
 import type { CloneJobSnapshot } from '@canopy/protocol/clone-jobs';
 import type { BotId, PrimaryChatRefusal } from '@canopy/protocol/chat-targets';
 import type { ClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
@@ -32,9 +42,11 @@ import type {
   PipelineSchedule,
   PipelineScheduleDestination,
   DictationModelStatus,
+  VoiceModelStatus,
   PublicationCommentListResult,
   PublicationCommentMutationResult,
 } from '@canopy/protocol/canopy-core';
+import type { ReadAloudEvent } from './voice-call/read-aloud';
 import type {
   FeedbackReportContext,
   FeedbackReportError,
@@ -294,9 +306,13 @@ import type {
 } from '@canopy/protocol/script-actions';
 import type { ProjectReadAction } from './lib/project-reads';
 import type { ProjectDiscoveryAction } from './lib/project-discovery';
-import type { BotAction, BotsProposeAction } from './lib/bot-discovery';
+import type {
+  BotAction,
+  BotMonitorAction,
+  BotsProposeAction,
+} from './lib/bot-discovery';
 import type { InstallSharedAutomationBindings } from './lib/automation-install';
-import type { BotProposalsApi, BotsEventsApi } from './lib/bot-proposals';
+import type { BotProposalsApi, BotsApi } from './lib/bot-proposals';
 import type {
   AgentSendAcceptanceFacts,
   ChatCreationAction,
@@ -451,6 +467,7 @@ import type {
   SharedArtifactPosterMediaType,
   SharedArtifactSiteRefusalReason,
   SharedArtifactSource,
+  SharedArtifactSourceLookup,
 } from '@canopy/protocol/shared-artifacts';
 export type {
   ShareTarget,
@@ -667,7 +684,11 @@ import type {
   ModelLibraryAccess,
 } from '@canopy/protocol/models';
 import type { DigestPreferences } from '@canopy/protocol/digests';
-import type { InstallUpdateEmailPreference } from '@canopy/protocol/account-notifications';
+import type {
+  ArtifactShareEmailPreference,
+  ArtifactShareEmailPreferenceState,
+  InstallUpdateEmailPreference,
+} from '@canopy/protocol/account-notifications';
 import type { ModelRoutingAttributionV1 } from '@canopy/protocol/model-routing';
 import type { AuthDependencyFailure } from '@canopy/protocol/auth-recovery';
 import type {
@@ -1741,6 +1762,11 @@ export type OrgMemberFolderRefusalReason =
   | 'already-org-project'
   /** The folder is inside another project, or contains one. */
   | 'overlaps-project'
+  /**
+   * The folder is the app's data folder, contains it, or is inside it other
+   * than as a repository the app cloned there (CAN-8418).
+   */
+  | 'app-data-folder'
   /** The organization has a project for this repository the member cannot use. */
   | 'no-access'
   /** More than one organization project matches this repository. */
@@ -4152,8 +4178,17 @@ export interface WorktreeCreationIdentity {
 
 export type WorktreeLabelSource = 'generated' | 'manual';
 
+/**
+ * Who created a task (BOTS-21). Set only from the trusted caller that
+ * created it, never from an agent's input, and kept after the Bot stops
+ * monitoring it, so it is also provenance.
+ */
+export type TaskCreator = { kind: 'bot'; botId: BotId };
+
 export interface WorktreeData {
   creation?: WorktreeCreationIdentity;
+  /** The Bot that created this worktree, when a Bot did (BOTS-21). */
+  createdBy?: TaskCreator;
   /** Authority-owned local replicas; absent input is a legacy never-recorded row. */
   replica?: WorktreeReplicaState;
   /** The worktree's ID: a lowercase UUID that never moves to another worktree. */
@@ -6910,16 +6945,31 @@ export interface UsageLimitedChatGroup {
 }
 
 /** Request body for `IPC_CHANNELS.listUsageLimitedIdleChats`. */
-export interface ListUsageLimitedIdleChatsRequest {
+export type ListUsageLimitedIdleChatsRequest = {
   provider: AgentProviderType;
   includeUsageResumeInterruption?: boolean;
-  /**
-   * Read each listed chat's full transcript to fill `resumePromptKind` and
-   * `lastStep`. Only the resume dialog asks; counts and dispatch stay
-   * metadata-only.
-   */
-  includeResumePreview?: boolean;
-}
+} & (
+  | {
+      target?: undefined;
+      /**
+       * Read each listed chat's full transcript to fill `resumePromptKind`
+       * and `lastStep`. Only the resume dialog asks; counts and dispatch stay
+       * metadata-only.
+       */
+      includeResumePreview?: boolean;
+    }
+  | {
+      /**
+       * Read only this chat's own record, for the usage-limit notice shown in
+       * it (CAN-8413). Unlike the listing, it includes Orchestrator and Bot
+       * chats. An older host ignores it and lists every chat, which the
+       * caller filters. It reads no transcript, so it can't be combined with
+       * `includeResumePreview`.
+       */
+      target: UsageLimitedChatTarget;
+      includeResumePreview?: never;
+    }
+);
 /** Response body for `IPC_CHANNELS.listUsageLimitedIdleChats`. */
 export type ListUsageLimitedIdleChatsResponse = UsageLimitedChatGroup[];
 
@@ -8531,6 +8581,14 @@ export interface ChatSendMessageRequest {
    */
   agentSent?: AgentSentInfo;
   /**
+   * Host-only (CAN-8335): another computer's window or a hosted controller
+   * sent this input. Set by main only after the remote send is validated in
+   * its scope, kept on a queued send across a restart and committed onto the
+   * user message, where it decides whether its turn may use this computer's
+   * host-only actions. Every ingress must reject it.
+   */
+  remoteInput?: true;
+  /**
    * Background send that must keep the scope's active chat. Carried on the
    * request so a queued send restored after a restart keeps it too.
    */
@@ -8986,6 +9044,11 @@ export interface ChatQueueEditRequest extends ChatQueueEntryRequest {
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   inputMode?: 'typed' | 'voice';
+  /**
+   * Host-only (CAN-8335): another computer wrote this text, so the edited
+   * row's request carries {@link ChatSendMessageRequest.remoteInput}.
+   */
+  remoteInput?: true;
 }
 
 export interface ChatQueueSetEditLockRequest extends ChatQueueEntryRequest {
@@ -10149,6 +10212,21 @@ export interface PersistedChatTab {
   >;
   /** Main-owned input ownership for delayed root terminal attribution. */
   rootTurnInputIds?: Record<string, string[]>;
+  /**
+   * Host-only (CAN-8335): set while the chat's turns are another computer's,
+   * naming the remote input, answer or edit that set it. Only the
+   * repository's commit step derives it from each commit's own writes and
+   * clears it, when a turn starts from an input of this computer's own.
+   */
+  remoteTurnLatch?: string;
+  /**
+   * Host-only (CAN-8423): a turn whose first input bound in a commit that
+   * couldn't read that input. Only the repository's commit step derives it,
+   * evaluates it under the bind's rules at the next commit that reads the
+   * chat's transcript, and drops it when the latch is set again or a newer
+   * turn binds.
+   */
+  remoteTurnPendingBind?: { turnId: string; inputId: string };
   /** Main-owned durable fence for committed root terminal reductions. */
   reducedRootTerminalTurnIds?: string[];
   /**
@@ -10618,6 +10696,12 @@ export interface PersistedPendingQuestion {
   answers?: McpQuestionAnswer[];
   answeredAt?: number;
   toolUseId?: string;
+  /**
+   * Host-only (CAN-8335): another computer answered this blocking question
+   * during the turn with this id (or, before the turn's id is known, this
+   * input id). That turn is then another computer's.
+   */
+  remoteAnswerTurnId?: string;
 }
 
 /** Internal archive incarnation and cutoff; never a client-supplied start permit. */
@@ -11181,6 +11265,8 @@ export interface ChatSendMessageCommand {
    * public tool schemas must reject them.
    */
   agentSent?: ChatSendMessageRequest['agentSent'];
+  /** Main-only; see {@link ChatSendMessageRequest.remoteInput}. */
+  remoteInput?: ChatSendMessageRequest['remoteInput'];
   agentSenderProvenance?: ChatSendMessageRequest['agentSenderProvenance'];
   hiddenContext?: ChatSendMessageRequest['hiddenContext'];
   agentSendSetup?: ChatSendMessageRequest['agentSendSetup'];
@@ -11837,6 +11923,11 @@ export interface ChatCommandExecutionOptions {
    * move to another provider (CAN-7868).
    */
   remoteController?: true;
+  /**
+   * Host-only: this send or answer is another computer's input (CAN-8335).
+   * The accepted message carries {@link ChatSendMessageRequest.remoteInput}.
+   */
+  remoteInput?: true;
 }
 
 export interface ChatStateLoadError {
@@ -15016,6 +15107,8 @@ export interface StandaloneChatReadSummaryResponse {
  */
 export interface CoworkWorkEntryData {
   id: string;
+  /** The Bot that created this Work Entry, when a Bot did (BOTS-21). */
+  createdBy?: TaskCreator;
   /** User customization keeps an empty entry visible and prevents reuse. */
   hasUserChanges?: boolean;
   /** User pin within the owning cowork workspace's sidebar section. */
@@ -15121,6 +15214,8 @@ export interface CoworkWorkEntryMeta {
    * live from the main-process session registry at list time.
    */
   hasActiveChat?: boolean;
+  /** BOTS-21: the Bot that created the entry, for the row's creator mark. */
+  createdBy?: TaskCreator;
 }
 
 export interface CoworkWorkEntryListRequest {
@@ -17288,6 +17383,14 @@ export type AutomationAction =
   | {
       type: 'app_advisor_prompt';
       /**
+       * The Bot that runs the prompt (BOTS-15). Absent means the default Bot
+       * (`app_advisor`), so every record saved before Bots reads unchanged.
+       * A converting alias: conversion carries it as the workflow's `bot_id`
+       * input. A custom Bot runs only through that workflow; its native run
+       * is refused rather than posting to the default Bot.
+       */
+      botId?: BotId;
+      /**
        * Existing App Advisor Work Entry to open the new chat in. Absent
        * creates a new Work Entry for every run.
        */
@@ -19177,10 +19280,13 @@ export interface SharedArtifactsApi {
   agentShareSettled(input: {
     readonly agentShareId: string;
   }): Promise<SharedArtifactIpcResult<boolean>>;
-  /** The source an artifact was last published from here, or null (CAN-8227). */
+  /**
+   * The source an artifact was last published from here (CAN-8227), or why
+   * there is none (CAN-8323).
+   */
   findSource(
     artifactId: string,
-  ): Promise<SharedArtifactIpcResult<SharedArtifactSource | null>>;
+  ): Promise<SharedArtifactIpcResult<SharedArtifactSourceLookup>>;
   /**
    * The latest revision's poster for a gallery tile (CAN-8231), read by main
    * with the account's key under the content's authorization.
@@ -20339,6 +20445,23 @@ export interface CanopyApi {
     preference: InstallUpdateEmailPreference,
   ) => Promise<InstallUpdateEmailPreference>;
   /**
+   * Read the connected account's "Artifacts shared with me" email preference
+   * from `GET /api/v1/account/notification-preferences/artifact-share-emails`.
+   * Resolves `{ available: false }` when the setting does not exist for the
+   * account (no or guest account, local-only build, shared artifacts off, an
+   * older server). Rejects on any other failure (offline, malformed
+   * response), so callers show a locked state instead of a default.
+   */
+  loadArtifactShareEmailPreference: () => Promise<ArtifactShareEmailPreferenceState>;
+  /**
+   * Write the preference and resolve with the value the server returned.
+   * Rejects on any failure, an unavailable setting included, or an invalid
+   * payload.
+   */
+  saveArtifactShareEmailPreference: (
+    preference: ArtifactShareEmailPreference,
+  ) => Promise<ArtifactShareEmailPreference>;
+  /**
    * Probe whether the connected account has activated the mobile app. Never
    * throws; transient failures resolve with `resolved: false`.
    */
@@ -20531,6 +20654,8 @@ export interface CanopyApi {
   telemetrySync: TelemetrySyncApi;
   observability: ObservabilityApi;
   voice: VoiceApi;
+  /** Desktop voice mode (development builds; older preloads lack it). */
+  voiceCall?: VoiceCallApi;
   globalFocusShortcut: GlobalFocusShortcutApi;
   /** Unsaved-edit close and quit guard (CAN-4072). See {@link AppWindowApi}. */
   appWindow: AppWindowApi;
@@ -20670,8 +20795,11 @@ export interface CanopyApi {
   experiments: LabsExperimentsApi;
   /** The Bot proposal card's route (CAN-8133); this computer's windows only. */
   botProposals: BotProposalsApi;
-  /** Bot registry change events (CAN-8304); this computer's windows only. */
-  bots: BotsEventsApi;
+  /**
+   * Bot registry change events (CAN-8304), the person's New Bot and Bot
+   * settings (CAN-7405); this computer's windows only.
+   */
+  bots: BotsApi;
   /** A workspace's organization skills and plugins (CAN-6237). */
   organizationCapabilities: OrganizationCapabilitiesApi;
   /**
@@ -20941,6 +21069,33 @@ export type VoiceEventPayload =
   | { type: 'stopped'; sessionId: string }
   | { type: 'error'; sessionId: string; message: string };
 
+/**
+ * Desktop voice mode: talk with this computer through its own microphone
+ * and speakers. `capabilities` says whether it can start; events use the
+ * phone call's shapes. Only this computer's own windows reach it.
+ */
+export interface VoiceCallApi {
+  capabilities(): Promise<VoiceCallCapabilities>;
+  /** Voice mode in `target`'s composer; null on Home (CAN-8468). */
+  start(target: VoiceChatTarget | null): Promise<VoiceLocalStartResult>;
+  /** Moves voice mode to the chat Home's first turn opened. */
+  retarget(callId: string, target: VoiceChatTarget): Promise<void>;
+  stop(callId: string): Promise<void>;
+  control(
+    callId: string,
+    action: 'mute' | 'unmute' | 'stop-speaking',
+  ): Promise<void>;
+  answerHandoff(
+    callId: string,
+    handoffId: string,
+    send: boolean,
+  ): Promise<void>;
+  onEvent(callback: (event: VoiceCallEvent) => void): () => void;
+  /** Media commands for the window that holds the call's audio. */
+  onMediaCommand(callback: (command: VoiceMediaCommand) => void): () => void;
+  reportMedia(event: VoiceMediaEvent): void;
+}
+
 export interface VoiceApi {
   isSupported: () => Promise<VoiceIsSupportedResponse>;
   /**
@@ -20984,6 +21139,34 @@ export interface VoiceApi {
     cancel: () => Promise<DictationModelStatus>;
     /** Stops a download and deletes every downloaded model. */
     remove: () => Promise<DictationModelStatus>;
+  };
+  /**
+   * The voices read aloud speaks with, projected from `core.voice.*`
+   * (CAN-8467). Reports `unsupported` while voice features are off.
+   */
+  voiceModel: {
+    status: () => Promise<VoiceModelStatus>;
+    /** Starts downloading the voices; resolves with the status once started. */
+    install: () => Promise<VoiceModelStatus>;
+    /** Stops a download, keeping its partial files. */
+    cancel: () => Promise<VoiceModelStatus>;
+    /** Stops a download and deletes the voices. */
+    remove: () => Promise<VoiceModelStatus>;
+  };
+  /**
+   * This window's read aloud sessions (CAN-8467). A session's audio port
+   * reaches the page as a `READ_ALOUD_PORT_MESSAGE` window message, only
+   * while the page listens for events.
+   */
+  readAloud: {
+    start: (request: {
+      readonly sessionId: string;
+      readonly sentences: readonly string[];
+    }) => Promise<void>;
+    stop: (sessionId: string) => Promise<void>;
+    /** The page played the session's last sentence. */
+    played: (sessionId: string) => Promise<void>;
+    onEvent: (cb: (event: ReadAloudEvent) => void) => () => void;
   };
 }
 
@@ -21225,6 +21408,8 @@ export type SettingsSection =
   | 'files'
   | 'plan-detection'
   | 'dictation'
+  /** Read aloud, its voices and Dictation (CAN-8467), while voice is on. */
+  | 'voice'
   | 'codex'
   | 'claude'
   | 'ollama'
@@ -23115,6 +23300,7 @@ export type AppAdvisorAction =
   | ProjectReadAction
   | BotAction
   | BotsProposeAction
+  | BotMonitorAction
   | ChatSendAction
   | ProjectMessageControlAction
   | ChatCreationAction
@@ -25463,11 +25649,14 @@ export interface AppAdvisorBotContextProject {
 export interface AppAdvisorWindowOpenRequest {
   /**
    * The Bot to show (BOTS-09: one renderer hosts every Bot). A custom Bot
-   * opens on its Primary chat; main refuses it while the Bot is unknown,
+   * opens on its Primary chat, or on the `chatId` or `workEntryId` of its
+   * own workspace (CAN-8614); main refuses it while the Bot is unknown,
    * archived or deleted or the Bots Labs experiment is off, and refuses it
-   * beside any field below that names the default Bot's chats or entries.
-   * Absent keeps the Bot the window shows, unless such a field names the
-   * default Bot.
+   * beside any other field below that names the default Bot's chats or
+   * entries. Absent, `chatId` and `workEntryId` name the default Bot's
+   * chats and entries and show the default Bot. With `openSettings`, it
+   * names the Bot whose settings open and the window keeps the Bot it shows
+   * (CAN-7405).
    */
   botId?: string;
   /**
@@ -25490,7 +25679,11 @@ export interface AppAdvisorWindowOpenRequest {
   userMessageId?: string;
   /** Start a new Work Entry once the window is ready (the docked page's New chat). */
   newWorkEntry?: boolean;
-  /** Open the Orchestrator's settings once the window is ready. */
+  /**
+   * Open a Bot's settings once the window is ready: those of `botId`, or of
+   * the Bot the window shows when the request names none. Never changes
+   * the Bot the window shows.
+   */
   openSettings?: boolean;
   /**
    * Select this Work Entry once the window is ready (e.g. revealing the
@@ -26346,20 +26539,33 @@ export interface DeleteWatchersResult {
  * A fired watcher is not a window command here: main delivers it straight
  * into the App Advisor chat's queue.
  */
+export interface AppAdvisorSelectChatCommand {
+  type: 'select_chat';
+  chatId: string;
+  userMessageId?: string;
+  delegationId?: string;
+}
+
+export interface AppAdvisorSelectEntryCommand {
+  type: 'select_entry';
+  entryId: string;
+}
+
 export type AppAdvisorWindowCommand =
-  | {
-      type: 'select_chat';
-      chatId: string;
-      userMessageId?: string;
-      delegationId?: string;
-    }
-  | { type: 'select_entry'; entryId: string }
+  | AppAdvisorSelectChatCommand
+  | AppAdvisorSelectEntryCommand
   /** Show this Bot in the one Bot renderer (BOTS-09); main admitted it. */
   | {
       type: 'select_bot';
       botId: BotId;
       /** The project chip for the Bot's composer, resolved by main. */
       contextProject?: AppAdvisorBotContextProject;
+      /**
+       * A custom Bot's own chat or Task to open instead of its Primary
+       * (CAN-8614). Main resolved it in that Bot's workspace. It rides on
+       * this command because a newer selection replaces every held one.
+       */
+      select?: AppAdvisorSelectChatCommand | AppAdvisorSelectEntryCommand;
     }
   | {
       type: 'open_archived_container';
@@ -26376,8 +26582,11 @@ export type AppAdvisorWindowCommand =
   | { type: 'focus_composer' }
   /** Start a new Work Entry (the docked page's New chat). */
   | { type: 'new_entry' }
-  /** Open the Orchestrator settings modal. */
-  | { type: 'open_settings' }
+  /**
+   * Open a Bot's settings: those of `botId` (main admitted it), or of the
+   * Bot the window shows when absent. The window keeps the Bot it shows.
+   */
+  | { type: 'open_settings'; botId?: BotId }
   | {
       type: 'send_quick_prompt';
       text: string;
@@ -27891,6 +28100,10 @@ export const IPC_CHANNELS = {
     REMOTE_IPC_CHANNELS.settingsLoadInstallUpdateEmailPreference,
   settingsSaveInstallUpdateEmailPreference:
     REMOTE_IPC_CHANNELS.settingsSaveInstallUpdateEmailPreference,
+  settingsLoadArtifactShareEmailPreference:
+    REMOTE_IPC_CHANNELS.settingsLoadArtifactShareEmailPreference,
+  settingsSaveArtifactShareEmailPreference:
+    REMOTE_IPC_CHANNELS.settingsSaveArtifactShareEmailPreference,
   canopyCloudMobileActivationLoad: 'canopy-cloud:mobile-activation-load',
   settingsLoadNativeAiCreditsAvailability:
     'settings:load-native-ai-credits-availability',
@@ -28116,6 +28329,23 @@ export const IPC_CHANNELS = {
   voiceSpeechModelInstall: 'voice:speech-model-install',
   voiceSpeechModelCancel: 'voice:speech-model-cancel',
   voiceSpeechModelRemove: 'voice:speech-model-remove',
+  // Read aloud and the voices it speaks with (CAN-8467): the voices'
+  // download for Settings, a window's read aloud sessions, and their events
+  // and audio port. This computer's own windows only.
+  voiceModel: 'voice:voice-model',
+  voiceReadAloud: 'voice:read-aloud',
+  voiceReadAloudEvent: 'voice:read-aloud-event',
+  // Conversational voice calls from a paired phone (mobile controllers
+  // only): the phone's signaling, and the host's events for that call.
+  // Values match VOICE_CALL_*_CHANNEL in @canopy/protocol/remote-control.
+  voiceCallSignal: 'voice-call:signal',
+  voiceCallEvent: 'voice-call:event',
+  // Desktop voice mode: the same conversation through this computer's own
+  // microphone and speakers, from one of its windows. Never tunneled.
+  voiceCallLocal: 'voice-call:local',
+  voiceCallLocalEvent: 'voice-call:local-event',
+  voiceCallLocalMedia: 'voice-call:local-media',
+  voiceCallLocalMediaEvent: 'voice-call:local-media-event',
   scriptActionsList: REMOTE_IPC_CHANNELS.scriptActionsList,
   scriptActionsRescan: REMOTE_IPC_CHANNELS.scriptActionsRescan,
   scriptActionsReview: REMOTE_IPC_CHANNELS.scriptActionsReview,
@@ -28267,6 +28497,13 @@ export const IPC_CHANNELS = {
   botsUnarchive: REMOTE_IPC_CHANNELS.botsUnarchive,
   // CAN-8304: main -> renderer, the Bot registry committed a change.
   botsChanged: 'bots:changed',
+  // CAN-7405: the person's New Bot dialog. This computer's own app windows only.
+  botsCreate: 'bots:create',
+  // CAN-7405: Bot settings for a custom Bot. This computer's own app windows only.
+  botsEdit: 'bots:edit',
+  botsDelete: 'bots:delete',
+  botsSettingsLoad: 'bots:settings:load',
+  botsSettingsSave: 'bots:settings:save',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
   experimentsSnapshotChanged: 'experiments:snapshot-changed',

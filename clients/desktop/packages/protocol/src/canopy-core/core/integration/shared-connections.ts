@@ -172,6 +172,12 @@ const KeyedMetaSchema = CanopyRequestMetadataSchema.extend({
   idempotencyKey: z.string().min(1).max(512),
 });
 
+/**
+ * Most projects a connection's `projects` and `excludedProjects` carry. A
+ * longer list arrives cut to this length, with no total.
+ */
+export const ORGANIZATION_CONNECTION_PROJECTS_MAX = 2048;
+
 /** An organization connection as its admins see it. */
 export const OrganizationConnectionSchema = z
   .object({
@@ -200,7 +206,7 @@ export const OrganizationConnectionSchema = z
           .object({ id: z.string().min(1).max(128), name: z.string().max(512) })
           .catchall(CanopyJsonValueSchema),
       )
-      .max(2048),
+      .max(ORGANIZATION_CONNECTION_PROJECTS_MAX),
     /**
      * For a default, the active projects that switched it off. Absent from
      * servers that predate it.
@@ -211,7 +217,7 @@ export const OrganizationConnectionSchema = z
           .object({ id: z.string().min(1).max(128), name: z.string().max(512) })
           .catchall(CanopyJsonValueSchema),
       )
-      .max(2048)
+      .max(ORGANIZATION_CONNECTION_PROJECTS_MAX)
       .optional(),
   })
   .catchall(CanopyJsonValueSchema);
@@ -465,6 +471,15 @@ export const SharedConnectionRemoveResultSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 
+/** Most per-project changes one projects update accepts. */
+export const SHARED_CONNECTION_PROJECT_CHANGES_MAX = 2048;
+
+/**
+ * Most active projects one connection can be used in, counting projects an
+ * admin's list doesn't show. An update that would pass it is refused.
+ */
+export const SHARED_CONNECTION_PROJECT_USES_MAX = 2048;
+
 /**
  * Where an organization connection is used: every project (the
  * organization's default) or only the projects that use it, and the projects
@@ -489,7 +504,7 @@ export const SharedConnectionProjectsUpdateParamsSchema = z.strictObject({
         using: z.boolean(),
       }),
     )
-    .max(2048),
+    .max(SHARED_CONNECTION_PROJECT_CHANGES_MAX),
   _meta: KeyedMetaSchema,
 });
 

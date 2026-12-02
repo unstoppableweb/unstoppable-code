@@ -23,6 +23,7 @@ export function buildTrustedUserPromptEvent(request: ChatSendMessageRequest): {
     userMessageSource?: 'agent' | 'auto_resume';
     autoResume?: AutoResumeMetadata;
     agentSent?: NonNullable<ChatSendMessageRequest['agentSent']>;
+    remoteInput?: true;
     timestamp: number;
     blocks: Array<
       | {
@@ -67,6 +68,7 @@ export function buildTrustedUserPromptEvent(request: ChatSendMessageRequest): {
             ? { userMessageSource: 'agent' as const }
             : {}),
         ...(request.agentSent ? { agentSent: request.agentSent } : {}),
+        ...(request.remoteInput === true ? { remoteInput: true as const } : {}),
         timestamp: Date.now(),
         blocks: [
           ...(request.fileReferences?.length

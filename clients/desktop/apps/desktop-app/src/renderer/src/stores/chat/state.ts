@@ -82,6 +82,8 @@ import type {
 import type { ChatScopeSyncStatus } from './revisioned-sync';
 import type { ChatCommandDisposition } from './revisioned-commands';
 import type { ProvisionalFirstSendInput } from './provisional-first-send';
+import type { PairedFenceToken } from './paired-computer/account-generation';
+import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 
 /**
  * Transient, per-scope user-facing notice raised by the revisioned command
@@ -266,6 +268,12 @@ export interface ChatModelsSlice {
     appAdvisorModel?: ChatModel;
     /** Default thinking level applied to new App Advisor chats. */
     appAdvisorThinkingLevel?: ThinkingLevel;
+    /**
+     * The Default Bot model (BOTS-26): what new Bot chats start on while the
+     * `bots` Labs experiment is on. Read through `configuredBotStartSelection`.
+     */
+    defaultBotProvider?: PreferencesData['defaultBotProvider'];
+    defaultBotModelByProvider?: PreferencesData['defaultBotModelByProvider'];
     codexFastModeDefaultEnabled?: boolean;
     modelConfigDefaultsByProvider?: Partial<
       Record<AgentProviderType, AgentModelConfig>
@@ -329,6 +337,16 @@ export interface ChatModelsSlice {
     target?: { projectId: string; worktreeId: string; chatId: string },
   ) => Promise<void>;
   /**
+   * Saves a paired computer's chat plugin selections from that computer's
+   * own catalog (CAN-8379), under a fence minted at the Save. When that
+   * computer doesn't take them it shows its reason under the chat and
+   * rejects, so the picker keeps the draft with its failure.
+   */
+  setPairedChatPluginSelections: (
+    target: { projectId: string; worktreeId: string; chatId: string },
+    selections: RemoteControlChatTabPluginSelections,
+  ) => Promise<void>;
+  /**
    * True when accepted and still the latest selection for the captured chat.
    * `switchesProvider` moves a started chat to another provider in place
    * (CAN-6445): it drops the renderer's harness lock, which would refuse it,
@@ -344,6 +362,8 @@ export interface ChatModelsSlice {
       switchesProvider?: boolean;
       notice?: ChatModelChangeNotice;
       isStillWanted?: (pendingRequestId?: string) => boolean;
+      /** A paired change timed out: false means unconfirmed, not refused. */
+      onUnconfirmed?: () => void;
     },
   ) => Promise<boolean>;
   /**
@@ -1295,9 +1315,14 @@ export interface ChatApprovalsSlice {
    * Chat durability stays main-owned, so this writes no snapshot of its own.
    */
   handleApprovalAutoResolved: (event: ApprovalAutoResolvedEvent) => void;
+  /**
+   * Answers a pending approval. A paired computer's needs `pairedFence`,
+   * minted at the person's press (CAN-8566); without it nothing is sent.
+   */
   respondToApproval: (
     requestId: string,
     decision: ApprovalPromptDecision,
+    pairedFence?: PairedFenceToken,
   ) => Promise<void>;
   /**
    * Allow a secret-input approval. The secret goes straight to main's

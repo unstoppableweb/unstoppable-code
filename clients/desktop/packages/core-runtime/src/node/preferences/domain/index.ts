@@ -5,6 +5,8 @@ export {
   DEFAULT_PREFERENCES,
 } from './defaults';
 export {
+  defaultBotChoicePatch,
+  readDefaultBotModel,
   readSeededDefaultBotSelection,
   seedDefaultBotModelPreferences,
 } from './default-bot-model';

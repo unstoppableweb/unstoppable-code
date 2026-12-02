@@ -1,12 +1,5 @@
-import {
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { mkdir, rename, rm, writeFile } from './github-pr-state-writer';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { HookTriggerName } from '@canopy/desktop-shared/hooks';

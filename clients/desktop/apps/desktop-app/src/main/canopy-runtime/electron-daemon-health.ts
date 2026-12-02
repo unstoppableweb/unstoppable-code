@@ -3,6 +3,7 @@ import {
   type BackgroundServiceConsumer,
   type BackgroundServiceBackupWarning,
   type BackgroundServiceHandoffFailure,
+  type BackgroundServiceLaunchFacts,
   type BackgroundServiceStatus,
   type BackgroundServiceUnreachableReason,
 } from '@canopy/desktop-shared/lib/background-service-status';
@@ -68,9 +69,12 @@ export interface ElectronDaemonHealth {
   /**
    * A degraded startup handoff can recover only on the next app launch.
    * Shown at once, before any consumer such as Files is enabled, with the
-   * handoff's failure code for diagnostics.
+   * handoff's failure code and closed launch facts for diagnostics.
    */
-  requireRestart(handoff: BackgroundServiceHandoffFailure): void;
+  requireRestart(
+    handoff: BackgroundServiceHandoffFailure,
+    launch?: BackgroundServiceLaunchFacts,
+  ): void;
   /** Startup backup failed safely; no reachability latch or save restriction. */
   noteBackupWarning(reason: BackgroundServiceBackupWarning): void;
   /**
@@ -119,10 +123,17 @@ export function createElectronDaemonHealth(
   let recoveries = 0;
   let restartRequired = false;
   let handoffFailure: BackgroundServiceHandoffFailure | undefined;
+  let handoffLaunch: BackgroundServiceLaunchFacts | undefined;
+  /** The reachability reason the first restart hold replaced (CAN-8317). */
+  let firstReason: BackgroundServiceUnreachableReason | undefined;
+  /** The reason the restart hold last showed: its own, not a cause. */
+  let heldReason: BackgroundServiceUnreachableReason | undefined;
   let backupWarning: BackgroundServiceBackupWarning | undefined;
   let settingsKept = false;
   /** The first latched failure kept hidden by the current `reconnecting`. */
   let hiddenReason: BackgroundServiceUnreachableReason | undefined;
+  /** A hidden failure the last consumer turning off cleared, unreached. */
+  let unprovenReason: BackgroundServiceUnreachableReason | undefined;
 
   const update = (
     state: BackgroundServiceStatus['state'],
@@ -133,6 +144,8 @@ export function createElectronDaemonHealth(
     const recovery =
       state === 'unavailable' && restartRequired ? 'restart_app' : undefined;
     const handoff = recovery ? handoffFailure : undefined;
+    const launch = handoff ? handoffLaunch : undefined;
+    const first = recovery ? firstReason : undefined;
     const settingsHeld =
       settingsKept && consumers.has('preferences') ? true : undefined;
     if (
@@ -141,6 +154,8 @@ export function createElectronDaemonHealth(
       retry === status.retry &&
       recovery === status.recovery &&
       handoff === status.handoff &&
+      first === status.firstReason &&
+      launch === status.launch &&
       backupWarning === status.backupWarning &&
       settingsHeld === status.settingsHeld
     )
@@ -152,6 +167,8 @@ export function createElectronDaemonHealth(
       retry,
       ...(recovery && { recovery }),
       ...(handoff && { handoff }),
+      ...(first && { firstReason: first }),
+      ...(launch && { launch }),
       ...(backupWarning && { backupWarning }),
       ...(settingsHeld && { settingsHeld }),
       sequence: previous.sequence + 1,
@@ -170,21 +187,27 @@ export function createElectronDaemonHealth(
   };
   const holdForRestart = (): void => {
     latched = true;
-    update(
-      'unavailable',
-      'idle',
+    // The hold shows its own reason; diagnostics keep the cause it replaced,
+    // including one a hidden reconnect latched, even if its lease closed.
+    const cause =
+      status.state === 'unavailable'
+        ? status.reason
+        : (hiddenReason ?? unprovenReason);
+    if (cause !== undefined && cause !== heldReason) firstReason ??= cause;
+    heldReason =
       status.reason && DIAGNOSED_UNREACHABLE_REASONS.has(status.reason)
         ? status.reason
         : handoffFailure === 'data_folder_shared'
           ? handoffFailure
-          : 'start_failed',
-    );
+          : 'start_failed';
+    update('unavailable', 'idle', heldReason);
   };
   // Connection events count while a consumer depends on them or Try again runs.
   const tracking = (): boolean => consumers.size > 0 || retrying !== undefined;
-  const reached = (): void => {
+  const reached = (proven = true): void => {
     // A late connection cannot repair the already-settled W5 handoff.
     if (restartRequired) return holdForRestart();
+    if (proven) unprovenReason = undefined;
     if (status.state !== 'ok') recoveries += 1;
     reaches += 1;
     latched = false;
@@ -244,7 +267,7 @@ export function createElectronDaemonHealth(
           // No lease is left to finish the restart it was hiding: show what
           // latched meanwhile, else as when the last consumer turns off.
           if (status.state !== 'reconnecting') return;
-          if (!latched) return reached();
+          if (!latched) return reached(false);
           return update(
             'unavailable',
             status.retry,
@@ -279,11 +302,14 @@ export function createElectronDaemonHealth(
       settingsKept = held;
       update(status.state, status.retry, status.reason);
     },
-    requireRestart(handoff): void {
+    requireRestart(handoff, launch): void {
       if (stopped) return;
       restartRequired = true;
-      // The handoff settles once per launch; its first code stays.
-      handoffFailure ??= handoff;
+      // The handoff settles once per launch; its first code and facts stay.
+      if (handoffFailure === undefined) {
+        handoffFailure = handoff;
+        handoffLaunch = launch;
+      }
       // The failed handoff already closed its lease; Files may never open.
       holdForRestart();
     },
@@ -296,9 +322,12 @@ export function createElectronDaemonHealth(
       else consumers.delete(consumer);
       if (stopped) return;
       if (restartRequired) holdForRestart();
-      // No lease is left to finish the restart it was hiding.
-      else if (consumers.size === 0 && status.state === 'reconnecting')
-        reached();
+      // No lease is left to finish the restart it was hiding. Its latched
+      // failure stays a restart hold's cause: the service wasn't reached.
+      else if (consumers.size === 0 && status.state === 'reconnecting') {
+        unprovenReason = hiddenReason ?? unprovenReason;
+        reached(false);
+      }
       // The `preferences` consumer gates the held settings changes it shows.
       else update(status.state, status.retry, status.reason);
     },

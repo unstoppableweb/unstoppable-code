@@ -1898,6 +1898,17 @@ describe('mcp-servers:save-server accepted curated identity policy', () => {
 });
 
 describe('device uninstall recovery and preference compatibility', () => {
+  // Several tests load the real `ipc/mcp-servers` graph in an isolated module
+  // registry. The first load also compiles that graph (about 2 s warm and 6 s
+  // on a cold transform cache), which pushed the first such test past its 5 s
+  // budget on loaded CI runners. Compile it once here, under its own budget.
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.dontMock('../../ipc/mcp-servers');
+      await import('../../ipc/mcp-servers');
+    });
+  }, 60_000);
+
   const recoveryId = '00000000-0000-4000-8000-000000000001';
   const target = { kind: 'mcp-server', serverId } as const;
   const refs = [{ kind: 'mcp-config', serverId, configId }] as const;

@@ -24,6 +24,37 @@ export {
   type BotsListProject,
 } from './BotsListPage';
 export {
+  BotMonitorListRow,
+  BotMonitorsUncheckedNote,
+  useBackgroundTrayBotMonitors,
+} from './bot-monitor-listing';
+export {
+  BotCreatorMarkSlot,
+  type BotCreatorMarkSlotProps,
+} from './BotCreatorMarkSlot';
+export {
+  NewBotDialog,
+  newBotFailureCopy,
+  type NewBotDialogProps,
+  type NewBotProject,
+} from './NewBotDialog';
+export {
   BotWorkspaceUnavailable,
   type BotWorkspaceUnavailableProps,
 } from './BotWorkspaceUnavailable';
+export {
+  BotIdentityFields,
+  type BotIdentityFieldsProps,
+  type BotIdentityProject,
+} from './BotIdentityFields';
+export {
+  BotSettingsDialog,
+  ReadOnlyBotSettingsDialog,
+  botSettingsFailureCopy,
+  type BotSettingsDialogProps,
+  type ReadOnlyBotSettingsDialogProps,
+} from './BotSettingsDialog';
+export {
+  BotWorkspaceFrame,
+  type BotWorkspaceFrameProps,
+} from './BotWorkspaceFrame';

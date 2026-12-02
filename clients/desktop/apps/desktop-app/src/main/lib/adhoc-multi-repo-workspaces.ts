@@ -10,6 +10,7 @@ import {
   type W5CommitOptions,
 } from './w5-commit-log-file-store';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 import {
   decodeW5CompositionOutcome,
@@ -102,7 +103,10 @@ import { pathExists } from './fs-utils';
 import { readAllSidebarItems } from './sidebar-items';
 import { slugify } from './string-utils';
 import { validateId } from './validation';
-import { readWorkspaceConfig } from './workspace-persistence';
+import {
+  admitWorktreeBeforeCheckout,
+  readWorkspaceConfig,
+} from './workspace-persistence';
 import { listWorkspaceItems } from './workspace-service';
 import { addRepoCheckoutToWorktree } from './workspace-repo-mutators';
 import { addWorkspaceRepository } from './workspace-repositories';
@@ -468,6 +472,15 @@ async function handleTemporaryCombine(
 
   attempt?.beforeEffects();
   try {
+    const sandboxAdmission = await runWithCapturedWorktreeKeys(
+      destinationKeys,
+      () =>
+        admitWorktreeBeforeCheckout(
+          destination.workspace.id,
+          destinationWorktreeId,
+          sourceWorktree.createdAt,
+        ),
+    );
     await runWithCapturedWorktreeKeys(destinationKeys, async () => {
       await scaffoldDestinationRoot(
         destinationRoot,
@@ -571,6 +584,7 @@ async function handleTemporaryCombine(
           worktreeId: destinationWorktreeId,
           displayName: destinationName,
           sourceWorktree,
+          sandboxAdmission,
           repoIdRewrites: selectedRepoIdRewrites,
           compatibilitySymlinks,
           transition: {
@@ -632,19 +646,27 @@ async function handleTemporaryCombine(
     };
   } catch (error) {
     if (ledgerMoveRecorded) discardLedgerIntentOfWorktreeMove(ledgerMove);
-    await restorePipelineSnapshots(pipelineSnapshots).catch(() => {});
+    const bindingRefusal = attempt && error instanceof LocalSandboxStateError;
+    const cleanupErrors: unknown[] = [];
+    const recordCleanupError = (failure: unknown): void => {
+      if (bindingRefusal) cleanupErrors.push(failure);
+    };
+    await restorePipelineSnapshots(pipelineSnapshots).catch(recordCleanupError);
     if (destinationUndo) {
-      await undoJoinedWorktree(destinationUndo).catch(() => undefined);
+      await undoJoinedWorktree(destinationUndo).catch(recordCleanupError);
     }
     const rollback = async (): Promise<unknown[]> => {
       for (const linkPath of createdSymlinks) {
-        await rm(linkPath, { force: true }).catch(() => {});
+        await rm(linkPath, { force: true }).catch(recordCleanupError);
       }
       const rollbackErrors: unknown[] = [];
       await restoreConsumedRoot(sourceRootRestore, rollbackErrors);
       for (const created of createdMissingWorktrees.reverse()) {
-        await removeWorktree(created.repoPath, created.path).catch(() =>
-          rm(created.path, { recursive: true, force: true }),
+        await removeWorktree(created.repoPath, created.path).catch(
+          (failure) => {
+            recordCleanupError(failure);
+            return rm(created.path, { recursive: true, force: true });
+          },
         );
       }
       await reverseMovedCheckouts(moved, rollbackErrors);
@@ -660,7 +682,10 @@ async function handleTemporaryCombine(
         createdTemporaryWorkspace: destination.createdTemporaryWorkspace,
         destinationWorkspaceId: destination.workspace.id,
         destinationRoot,
+        onCleanupError: recordCleanupError,
       });
+      if (bindingRefusal && cleanupErrors.length === 0)
+        throw attempt.confirmEffectsAbsent(error);
       throw error instanceof Error ? error : new Error(String(error));
     }
     throw buildRollbackFailureError(

@@ -41,6 +41,29 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-memory-pressure-guard-enabled',
   },
   {
+    id: 'advanced-memory-warning-threshold',
+    label: 'Warn at',
+    tabId: 'advanced',
+    keywords: 'Limits memory pressure warning threshold GiB high memory',
+    scrollTo: 'settings-memory-pressure-warning-gib',
+  },
+  {
+    id: 'advanced-memory-critical-threshold',
+    label: 'Pause at',
+    tabId: 'advanced',
+    keywords:
+      'Limits memory pressure critical threshold GiB high memory block new work',
+    scrollTo: 'settings-memory-pressure-critical-gib',
+  },
+  {
+    id: 'advanced-memory-bypass-idle-timeout',
+    label: 'Close idle Codex servers early at the pause point',
+    tabId: 'advanced',
+    keywords:
+      'Limits memory pressure bypass app server idle timeout critical Codex',
+    scrollTo: 'settings-bypass-codex-idle-timeout-under-critical-pressure',
+  },
+  {
     id: 'advanced-keep-awake',
     label: 'Keep system awake while agents are running',
     tabId: 'advanced',
@@ -234,14 +257,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
       'sidebar style default advanced compact branch pull request details',
     scrollTo: 'settings-sidebar-style-select',
     shown: labsListed('sidebar'),
-  },
-  {
-    id: 'general-activity-card',
-    label: 'Chat activity card',
-    tabId: 'labs',
-    keywords: 'Experiments activity card',
-    scrollTo: 'settings-activity-card-toggle',
-    shown: labsListed('activity-card'),
   },
   {
     id: 'labs-one-window',

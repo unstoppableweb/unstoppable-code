@@ -726,13 +726,13 @@ export function askAnAgentToolsDescription(
           ? 'Not set, so the agent runs read only.'
           : 'Not set: no tools on Claude models, read only on Codex models.';
     case 'none':
-      return 'Turns off the agent’s own tools: it can’t read files or run commands. Tools connected separately, such as the Feed, stay available.';
+      return 'Turns off the agent’s own tools, so it can’t read files or run commands. Connected tools, such as the Feed, stay available.';
     case 'read_only':
       return harness === 'claude'
         ? `Claude’s own tools can read and search files, but can’t edit files or run commands. ${connected}`
         : harness === 'codex'
-          ? 'Runs in a read-only sandbox: can read files and run commands that don’t change anything.'
-          : 'Can read and search files, and can’t edit them. On Codex models, commands that don’t change anything can run.';
+          ? 'Can read files and run commands that don’t change anything.'
+          : 'Can read and search files, but can’t edit them. On Codex models, it can also run commands that don’t change anything.';
     case 'dangerous_all':
       return 'Can read and edit files and run commands, without asking first.';
     case 'plan':
@@ -740,7 +740,7 @@ export function askAnAgentToolsDescription(
         ? `Plans only: the agent’s own tools can read files and write the plan. ${connected}`
         : harness === 'claude'
           ? `Plans only: the agent’s own tools can read files, write the plan, and fetch and search the web, under Claude’s approval rules. ${connected}`
-          : `Plans only: the agent’s own tools can read files and write the plan. Most harnesses can also fetch and search the web, under their own approval rules; on Cursor and Copilot models it can without asking. ${connected}`;
+          : `Plans only: the agent’s own tools can read files and write the plan. Most models can also fetch and search the web under their own approval rules. Cursor and Copilot models do it without asking. ${connected}`;
   }
 }
 
@@ -772,7 +772,7 @@ export function askAnAgentFastModeDescription(
   return harness === 'claude'
     ? 'Claude steps follow the workflow run’s fast mode setting; a step can’t change it.'
     : harness === 'other'
-      ? 'This model’s runner has no per-step fast mode, so a step can’t change it.'
+      ? 'This model can’t set fast mode per step.'
       : harness === 'codex'
         ? 'Default runs at regular speed on Codex models, whatever the run’s setting.'
         : 'Default follows the run’s fast mode setting on Claude models, and runs at regular speed on Codex models.';
@@ -965,15 +965,14 @@ export function askAnAgentPromptCollides(inputs: WorkflowStepInputs): boolean {
 
 export const ASK_AN_AGENT_REFUSALS = {
   inheritedInput:
-    'The workflow gives this step that input too, in its environment or inputs, and the step would read it once its own is gone. Remove it there first.',
+    'The workflow also sets this input, in its environment or inputs. Remove it there first, or the step reads that value once this one is gone.',
   promptFileBlank:
-    'That file always resolves blank, so the agent would read no prompt. Name a file, or write the prompt here.',
+    'That file name always comes out blank, so the agent would get no prompt. Name a file, or write the prompt here.',
   promptCollision:
-    'Another input reaches the agent as the prompt or its file, so the panel can’t tell which it reads. Remove or rename it in More inputs first.',
+    'Another input also sets the prompt or its file. Remove or rename it in More inputs first.',
   toolsCollision:
-    'Another input reaches the agent as Tools too, so the panel can’t tell which it uses. Remove or rename it in More inputs first.',
-  inputCollision:
-    'That name reaches the agent as an input set above. Use another name.',
+    'Another input also sets Tools. Remove or rename it in More inputs first.',
+  inputCollision: 'An input above already uses that name. Use another name.',
   optionalFieldsCodex:
     'Codex models need every response field required. Turn Required on for each field, or choose a Claude model.',
   presetIncomplete:
@@ -981,19 +980,19 @@ export const ASK_AN_AGENT_REFUSALS = {
   noToolsHarness:
     'No tools runs only on Claude models. Choose another model, or other tools.',
   noToolsModel:
-    'This step runs with No tools, which Codex models can’t, and the panel can’t tell which harness this model runs on. Choose other tools first.',
+    'No tools doesn’t work on Codex models, and this model might be one. Choose other tools first.',
   planWithFields: 'Plan can’t return fields. Set the response to Text first.',
   fieldsWithPlan:
-    'A Plan step can’t return fields, and tools set by an expression may be Plan. Choose other tools first, or keep a text response.',
+    'Plan can’t return fields, and Tools is Plan or an expression that may be Plan. Choose other tools first, or keep a text response.',
   fieldName: 'Each field needs a name, used once.',
   schemaInvalid:
-    'The schema must be a JSON object, or an expression, with each ${{ … }} on one line. The step keeps the schema it has until it is.',
+    'The schema must be a JSON object or an expression, with each ${{ … }} on one line. Until then, the step keeps its current schema.',
   schemaBlank:
-    'Write the schema, or choose Text to have no schema. The step keeps the schema it has.',
+    'Write the schema, or choose Text to have no schema. Until then, the step keeps its current schema.',
   promptBlank:
     'Write the prompt first. The step reads its file until there’s a prompt here.',
   tooManyFields:
-    'Up to 200 fields can be set here. Write a larger schema as text.',
+    'You can add up to 200 fields here. Write a larger schema as text.',
 } as const;
 
 /** Sets the step's tools, or says why it can't. */

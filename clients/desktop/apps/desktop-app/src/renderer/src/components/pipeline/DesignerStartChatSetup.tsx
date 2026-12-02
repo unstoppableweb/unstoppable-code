@@ -20,6 +20,11 @@ import {
   isTerminalBackedInterfaceMode,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import {
+  deriveWorkflowTargetBots,
+  useSharedBotsSnapshot,
+} from '@canopy/app-state/bots';
+import { BotGlyph } from '@canopy/ui-shared';
 import { Button, FieldError, Stack } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
@@ -160,6 +165,10 @@ function chatRemoval(
 const ORCHESTRATOR_OPTION = 'orchestrator';
 /** A project's Posts to choice, by its place in the list. */
 const PROJECT_OPTION = 'project:';
+/** A custom Bot's Posts to choice, by its place in the list (BOTS-15). */
+const BOT_OPTION = 'bot:';
+/** A saved custom Bot that is off, archived or deleted. */
+const UNAVAILABLE_BOT_OPTION = 'bot-unavailable';
 
 const CHAT_MISSING = 'That chat is no longer in this task. Pick another chat.';
 const CHAT_CHECK_FAILED =
@@ -234,6 +243,9 @@ function PostsTo({
   disabled,
 }: StartChatPostsToProps & { readonly step: object }): ReactNode {
   const projects = useProjectsStore((state) => state.projects);
+  // Every active custom Bot while Bots are on in Labs (BOTS-15); `null`
+  // while they are off, so the picker lists what it did before Bots.
+  const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
   // A place picked but not yet written: a chat belongs to its task, and a
   // task to its place, so a new place waits for its task and, for Existing
   // chat, a new task waits for its chat. Kept for the step across a card
@@ -304,11 +316,17 @@ function PostsTo({
   // project's name, and the picker writes ids into the page.
   const projectAt = (id: string): number =>
     projects.findIndex((project) => project.id === id);
+  const botAt = (id: string): number =>
+    (bots ?? []).findIndex((bot) => bot.botId === id);
   const selected =
     target === null
       ? ''
       : target.kind === 'bot'
-        ? ORCHESTRATOR_OPTION
+        ? target.id === APP_ADVISOR_BOT_ID
+          ? ORCHESTRATOR_OPTION
+          : botAt(target.id) >= 0
+            ? `${BOT_OPTION}${String(botAt(target.id))}`
+            : UNAVAILABLE_BOT_OPTION
         : projectAt(target.id) >= 0
           ? `${PROJECT_OPTION}${String(projectAt(target.id))}`
           : '';
@@ -370,8 +388,12 @@ function PostsTo({
       setDraft(null);
       return;
     }
+    // A custom Bot starts its own task each run, so it takes the place at
+    // once with no task (and so no chat in one).
+    if (next.kind === 'bot' && next.id !== APP_ADVISOR_BOT_ID)
+      commit({ target: next, taskId: '' });
     // A step with no task yet takes the place at once.
-    if (setup.task.kind === 'unset') commit({ target: next });
+    else if (setup.task.kind === 'unset') commit({ target: next });
     else setDraft({ target: next });
   };
 
@@ -428,7 +450,20 @@ function PostsTo({
         <SearchableSelect
           value={selected}
           options={[
-            { id: ORCHESTRATOR_OPTION, label: 'Orchestrator' },
+            {
+              id: ORCHESTRATOR_OPTION,
+              label: 'Orchestrator',
+              ...(bots !== null
+                ? { badge: <BotGlyph value={{ kind: 'default' }} size="xs" /> }
+                : {}),
+            },
+            ...(bots ?? []).map((bot, index) => ({
+              id: `${BOT_OPTION}${String(index)}`,
+              label: bot.name,
+              badge: <BotGlyph value={bot.glyph} size="xs" />,
+              // A Bot's name is user-authored.
+              maskInReplay: true,
+            })),
             ...projects.map((project, index) => {
               const option = projectPickerOption(project);
               return {
@@ -446,15 +481,34 @@ function PostsTo({
               pickTarget({ kind: 'bot', id: APP_ADVISOR_BOT_ID });
               return;
             }
+            const bot = id.startsWith(BOT_OPTION)
+              ? bots?.[Number(id.slice(BOT_OPTION.length))]
+              : undefined;
+            if (bot !== undefined) {
+              pickTarget({ kind: 'bot', id: bot.botId });
+              return;
+            }
             const project = id.startsWith(PROJECT_OPTION)
               ? projects[Number(id.slice(PROJECT_OPTION.length))]
               : undefined;
             if (project !== undefined)
               pickTarget({ kind: 'project', id: project.id });
           }}
-          placeholder="Pick a project"
-          searchPlaceholder="Search projects"
-          emptyListMessage="No matching projects"
+          selectedFallback={{
+            id: UNAVAILABLE_BOT_OPTION,
+            label: 'Unavailable Bot',
+          }}
+          placeholder={
+            bots !== null ? 'Pick a Bot or project' : 'Pick a project'
+          }
+          searchPlaceholder={
+            bots !== null ? 'Search Bots and projects' : 'Search projects'
+          }
+          emptyListMessage={
+            bots !== null
+              ? 'No matching Bots or projects'
+              : 'No matching projects'
+          }
           disabled={disabled || checking}
           testId="start-chat-setup-posts-to"
         />

@@ -24,10 +24,12 @@
  * `manager.pin()` has no non-test caller yet, so the state is currently
  * unreachable rather than meaningful).
  */
+import { listAcceptedSharedContainers } from '@/client/shared-container-client';
 import { create } from 'zustand';
 import { isOrgTeamsLapsed } from '@canopy/desktop-shared/lib/org-billing-state-parsing';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
+  ListAcceptedSharedContainersResponse,
   SharedContainerAcceptedIdentity,
   SharedContainerAccess,
   SharedContainerInboxChangedEvent,
@@ -570,6 +572,28 @@ function withoutAcceptedRecord(
   );
 }
 
+/*
+ * Local writes to the accepted state: an accept, a dismiss and its rollback. A
+ * list read that one of them overtook answers the state from before it, so
+ * loadAccepted reads again rather than overwrite (or, failing, clear) it.
+ */
+let acceptedWrites = 0;
+
+async function readAcceptedList(): Promise<{
+  response: ListAcceptedSharedContainersResponse | null;
+  overtaken: boolean;
+}> {
+  const writes = acceptedWrites;
+  let response: ListAcceptedSharedContainersResponse | null;
+  try {
+    response = await listAcceptedSharedContainers();
+  } catch {
+    // An unreadable list: loadAccepted fails closed on it.
+    response = null;
+  }
+  return { response, overtaken: acceptedWrites !== writes };
+}
+
 export const useSharedContainerReplicasStore =
   create<SharedContainerReplicasState>((set, get) => ({
     ...initialState,
@@ -963,20 +987,28 @@ export const useSharedContainerReplicasStore =
         return;
       }
       set({ acceptedStatus: 'loading' });
-      try {
-        const response = await bridge.listAccepted();
-        set({
-          acceptedIds: response.containerIds,
-          // A responder that predates `records` leaves every accepted share
-          // following its listing classification.
-          acceptedRecords: response.records ?? {},
-          acceptedStatus: 'success',
-        });
-      } catch {
+      let read = await readAcceptedList();
+      // Read again once; a burst of accepts can't make it loop, and if the
+      // re-read is overtaken too, the local state stands.
+      if (read.overtaken) read = await readAcceptedList();
+      const { response } = read;
+      if (read.overtaken) {
+        set({ acceptedStatus: response === null ? 'error' : 'success' });
+        return;
+      }
+      if (response === null) {
         // Fail closed: an unreadable acceptance list leaves every row an
         // invitation, which asks again rather than cloning unasked.
         set({ acceptedIds: [], acceptedRecords: {}, acceptedStatus: 'error' });
+        return;
       }
+      set({
+        acceptedIds: response.containerIds,
+        // A responder that predates `records` leaves every accepted share
+        // following its listing classification.
+        acceptedRecords: response.records ?? {},
+        acceptedStatus: 'success',
+      });
     },
 
     acceptContainer: async ({
@@ -1003,6 +1035,7 @@ export const useSharedContainerReplicasStore =
         // here: a link claim, or an accept this store never read, may have
         // written it first. A responder that predates the answer leaves an
         // existing record alone and otherwise records the identity just sent.
+        acceptedWrites += 1;
         set((current) => {
           const existing: SharedContainerAcceptedIdentity | undefined =
             current.acceptedRecords[containerId];
@@ -1280,6 +1313,7 @@ export const useSharedContainerReplicasStore =
       const wasAccepted = get().acceptedIds.includes(containerId);
       const acceptedRecord: SharedContainerAcceptedIdentity | undefined =
         get().acceptedRecords[containerId];
+      acceptedWrites += 1;
       set((current) => ({
         dismissedIds: current.dismissedIds.includes(containerId)
           ? current.dismissedIds
@@ -1330,6 +1364,7 @@ export const useSharedContainerReplicasStore =
         // Put the row back and stop suppressing it, so the next authoritative
         // listing can legitimately restore it and the caller can surface a
         // real failure.
+        acceptedWrites += 1;
         set((current) => ({
           dismissedIds: current.dismissedIds.filter((id) => id !== containerId),
           acceptedIds:

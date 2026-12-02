@@ -128,6 +128,7 @@ const OPERATION_ADDRESS_CONTAINERS: ReadonlySet<string> = new Set([
   'scope',
   'targetScope',
   'target',
+  'owner',
   'resource',
   'ref',
   'from',

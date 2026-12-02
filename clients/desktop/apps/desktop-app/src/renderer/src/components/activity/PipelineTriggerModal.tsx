@@ -101,6 +101,8 @@ import {
 } from '@/components/shared/capability-package/useCapabilityPackageReadiness';
 import { PipelinePluginCollectionsSection } from './PipelinePluginCollectionsSection';
 import { PipelineModelAliasesSection } from './PipelineModelAliasesSection';
+import { workflowBotInputs } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
+import { PipelineTriggerBotInputField } from './PipelineTriggerBotInputField';
 import { ChevronLeftMediumIcon as AppCatalogChevronLeftMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { PipelineGlyph, WatcherEyeIcon } from '@canopy/ui-shared/icons';
 import {
@@ -477,33 +479,41 @@ function SharedPipelineSelector({
           const isSelected = info.id === selectedId;
           const isHydrating = info.id === hydrating;
           return (
-            <ListRow
+            <Tooltip
               key={info.id}
-              disabled={isHydrating}
-              selected={isSelected}
-              aria-current={isSelected ? 'true' : undefined}
-              onClick={() => {
-                if (!info.remoteId) return;
-                void onSelect(info.remoteId, info.id);
-              }}
-              icon={<PipelineGlyph icon={info.icon} />}
-              description={
-                info.description ? (
-                  <span title={info.description}>{info.description}</span>
-                ) : undefined
-              }
-              trailing={
-                <span className="inline-flex items-center gap-2">
-                  <PipelineShareLabel
-                    shareScope={info.shareScope}
-                    owner={info.owner}
-                  />
-                  {isHydrating && <LoadingSpinner />}
-                </span>
-              }
+              label={info.description}
+              clamp
+              replayBlock
+              disabled={!info.description}
+              className="w-full"
+              allowShrink
             >
-              {info.name}
-            </ListRow>
+              <ListRow
+                key={info.id}
+                disabled={isHydrating}
+                selected={isSelected}
+                aria-current={isSelected ? 'true' : undefined}
+                onClick={() => {
+                  if (!info.remoteId) return;
+                  void onSelect(info.remoteId, info.id);
+                }}
+                icon={<PipelineGlyph icon={info.icon} />}
+                description={
+                  info.description ? <span>{info.description}</span> : undefined
+                }
+                trailing={
+                  <span className="inline-flex items-center gap-2">
+                    <PipelineShareLabel
+                      shareScope={info.shareScope}
+                      owner={info.owner}
+                    />
+                    {isHydrating && <LoadingSpinner />}
+                  </span>
+                }
+              >
+                {info.name}
+              </ListRow>
+            </Tooltip>
           );
         })}
         {state.loadingMore && (
@@ -1451,6 +1461,11 @@ export function PipelineTriggerModal({
     () => getVisibleTriggerInputDefs(selectedInputState.inputDefs),
     [selectedInputState.inputDefs],
   );
+  const selectedBotInputs = useMemo(
+    (): ReadonlySet<string> =>
+      new Set(workflowBotInputs(selectedPipeline?.content ?? null).keys()),
+    [selectedPipeline],
+  );
   const selectedPipelineError = selectedInputState.error;
   const hasInputs = Object.keys(selectedInputDefs).length > 0;
   const packageNeedsReview =
@@ -2054,6 +2069,7 @@ export function PipelineTriggerModal({
           selectedPipeline.info.id === initialPipelineId
             ? initialInputs
             : undefined,
+          selectedBotInputs,
         ),
       );
       setInputErrors({});
@@ -2071,7 +2087,13 @@ export function PipelineTriggerModal({
       return;
     openedOnSettings.current = true;
     if (hasInputs) {
-      setInputValues(seedInitialInputValues(selectedInputDefs, initialInputs));
+      setInputValues(
+        seedInitialInputValues(
+          selectedInputDefs,
+          initialInputs,
+          selectedBotInputs,
+        ),
+      );
       setInputErrors({});
     }
     setStep('configure');
@@ -2079,6 +2101,7 @@ export function PipelineTriggerModal({
     hasInputs,
     initialInputs,
     initialPipelineId,
+    selectedBotInputs,
     selectedInputDefs,
     selectedPipeline,
     startOnSettings,
@@ -2172,6 +2195,7 @@ export function PipelineTriggerModal({
       subtitle={subtitle}
       maxWidth="2xl"
       closeOnBackdrop={!isRunning}
+      closeButtonDisabled={isRunning}
       dataTestId="pipeline-trigger-modal"
       ownerDocument={ownerDocument}
     >
@@ -2290,48 +2314,56 @@ export function PipelineTriggerModal({
                                   );
                                 };
                                 return (
-                                  <ListRow
+                                  <Tooltip
                                     key={row.info.id}
-                                    disabled={isHydrating}
-                                    selected={isSelected}
-                                    aria-current={
-                                      isSelected ? 'true' : undefined
-                                    }
-                                    onClick={onClick}
-                                    icon={
-                                      <PipelineGlyph icon={row.info.icon} />
-                                    }
-                                    description={
-                                      row.info.description ? (
-                                        <span title={row.info.description}>
-                                          {row.info.description}
-                                        </span>
-                                      ) : undefined
-                                    }
-                                    trailing={
-                                      <span className="inline-flex items-center gap-2">
-                                        {row.info.source === 'shared' ? (
-                                          <PipelineShareLabel
-                                            shareScope={row.info.shareScope}
-                                            owner={row.info.owner}
-                                          />
-                                        ) : (
-                                          <PipelineSourceLabel
-                                            audience={
-                                              row.info.remote?.shareScope
-                                            }
-                                          >
-                                            {pipelineOriginLabel(
-                                              row.info.source,
-                                            )}
-                                          </PipelineSourceLabel>
-                                        )}
-                                        {isHydrating && <LoadingSpinner />}
-                                      </span>
-                                    }
+                                    label={row.info.description}
+                                    clamp
+                                    replayBlock
+                                    disabled={!row.info.description}
+                                    className="w-full"
+                                    allowShrink
                                   >
-                                    {row.info.name}
-                                  </ListRow>
+                                    <ListRow
+                                      key={row.info.id}
+                                      disabled={isHydrating}
+                                      selected={isSelected}
+                                      aria-current={
+                                        isSelected ? 'true' : undefined
+                                      }
+                                      onClick={onClick}
+                                      icon={
+                                        <PipelineGlyph icon={row.info.icon} />
+                                      }
+                                      description={
+                                        row.info.description ? (
+                                          <span>{row.info.description}</span>
+                                        ) : undefined
+                                      }
+                                      trailing={
+                                        <span className="inline-flex items-center gap-2">
+                                          {row.info.source === 'shared' ? (
+                                            <PipelineShareLabel
+                                              shareScope={row.info.shareScope}
+                                              owner={row.info.owner}
+                                            />
+                                          ) : (
+                                            <PipelineSourceLabel
+                                              audience={
+                                                row.info.remote?.shareScope
+                                              }
+                                            >
+                                              {pipelineOriginLabel(
+                                                row.info.source,
+                                              )}
+                                            </PipelineSourceLabel>
+                                          )}
+                                          {isHydrating && <LoadingSpinner />}
+                                        </span>
+                                      }
+                                    >
+                                      {row.info.name}
+                                    </ListRow>
+                                  </Tooltip>
                                 );
                               })}
                               {shouldIncludeSharedRows(sourceFilter) &&
@@ -2404,12 +2436,21 @@ export function PipelineTriggerModal({
                     {selectedPipeline.info.name}
                   </div>
                   {selectedPipeline.info.description && (
-                    <div
-                      className="truncate text-xs fg-secondary"
-                      title={selectedPipeline.info.description}
+                    <Tooltip
+                      label={selectedPipeline.info.description}
+                      clamp
+                      replayBlock
+                      disabled={!selectedPipeline.info.description}
+                      className="min-w-0 max-w-full"
+                      allowShrink
                     >
-                      {selectedPipeline.info.description}
-                    </div>
+                      <span
+                        tabIndex={0}
+                        className="block truncate text-xs fg-secondary"
+                      >
+                        {selectedPipeline.info.description}
+                      </span>
+                    </Tooltip>
                   )}
                 </div>
               </div>
@@ -2425,17 +2466,27 @@ export function PipelineTriggerModal({
                       gap="group"
                       data-testid="pipeline-trigger-modal-inputs"
                     >
-                      {Object.entries(selectedInputDefs).map(([name, def]) => (
-                        <InputField
-                          key={name}
-                          name={name}
-                          def={def}
-                          value={inputValues[name] ?? ''}
-                          error={inputErrors[name]}
-                          onChange={handleInputChange}
-                          disabled={settingsOff}
-                        />
-                      ))}
+                      {Object.entries(selectedInputDefs).map(([name, def]) =>
+                        selectedBotInputs.has(name) ? (
+                          <PipelineTriggerBotInputField
+                            key={name}
+                            name={name}
+                            value={inputValues[name] ?? ''}
+                            onChange={handleInputChange}
+                            disabled={settingsOff}
+                          />
+                        ) : (
+                          <InputField
+                            key={name}
+                            name={name}
+                            def={def}
+                            value={inputValues[name] ?? ''}
+                            error={inputErrors[name]}
+                            onChange={handleInputChange}
+                            disabled={settingsOff}
+                          />
+                        ),
+                      )}
                     </Stack>
                   )}
                   {hasAliases && (
@@ -2686,20 +2737,18 @@ export function PipelineTriggerModal({
                 disabled={
                   !selectedPipeline ||
                   Boolean(selectedPipelineError) ||
-                  settingsOff ||
+                  settingsLocked ||
                   packageReadinessLoading ||
                   !collectionReadyToRun ||
                   !aliasReadyToRun ||
                   (!hasConfigurationStep && runContextBlocked)
                 }
                 onClick={handleContinue}
+                loading={isRunning}
+                loadingLabel={runLoadingLabel}
                 data-testid="pipeline-trigger-modal-run"
               >
-                {isRunning
-                  ? runLoadingLabel
-                  : hasConfigurationStep
-                    ? 'Continue'
-                    : runLabel}
+                {hasConfigurationStep ? 'Continue' : runLabel}
               </Button>
             )}
 
@@ -2710,7 +2759,7 @@ export function PipelineTriggerModal({
                 disabled={
                   !selectedPipeline ||
                   Boolean(selectedPipelineError) ||
-                  settingsOff ||
+                  settingsLocked ||
                   packageReadinessLoading ||
                   !collectionReadyToRun ||
                   !aliasReadyToRun ||
@@ -2720,9 +2769,11 @@ export function PipelineTriggerModal({
                   runContextBlocked
                 }
                 onClick={handleSubmit}
+                loading={isRunning}
+                loadingLabel={runLoadingLabel}
                 data-testid="pipeline-trigger-modal-run"
               >
-                {isRunning ? runLoadingLabel : runLabel}
+                {runLabel}
               </Button>
             )}
           </DialogActionFooter>

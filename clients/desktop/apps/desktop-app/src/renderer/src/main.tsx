@@ -129,9 +129,9 @@ export function startRenderer(
       <RootErrorBoundary>
         <WorkspaceStartupGate>
           <CanopyClientProvider client={ipcCanopyClient}>
-            {/* Shared artifacts (CAN-8018): the main window only; the App
-            Advisor window has no share dialog host. */}
-            <DesktopSharedArtifactsHostProvider enabled={isMainSurface}>
+            {/* Shared artifacts (CAN-8018): both windows. The Orchestrator
+            window mounts an artifact-only share dialog host. */}
+            <DesktopSharedArtifactsHostProvider>
               <CreditsPurchaseProvider client={ipcCanopyClient}>
                 <HostMermaidExportProvider notify={postDiagramExportToast}>
                   <EarlyAccessUiProviders>

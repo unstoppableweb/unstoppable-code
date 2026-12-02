@@ -31,6 +31,11 @@ import {
 } from '../agents/agent-default-model';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { THINKING_LEVELS } from '@canopy/protocol/thinking';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import {
+  defaultBotChoicePatch,
+  readDefaultBotModel,
+} from '@canopy/core-runtime/node/preferences/domain';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { sendToWindow } from '../lib/window-send';
@@ -85,14 +90,16 @@ function isRemoteControlAppAdvisorProjectAgentAccess(
 }
 
 /**
- * The saved Orchestrator model this desktop replaces (CAN-8111), from the
- * list `preferences:load` serves. The view loads without it.
+ * The saved model of the settings' model row this desktop replaces
+ * (CAN-8111), from the list `preferences:load` serves: the Default Bot
+ * model with Bots on, otherwise the Orchestrator's. The view loads without
+ * it.
  */
-async function readAppAdvisorModelFallback(): Promise<
-  RemoteControlAppAdvisorModelFallback | undefined
-> {
+async function readAppAdvisorModelFallback(
+  row: 'orchestrator' | 'defaultBot',
+): Promise<RemoteControlAppAdvisorModelFallback | undefined> {
   const fallbacks = await readServedModelFallbacks().catch(() => undefined);
-  const replaced = fallbacks?.find((entry) => entry.row === 'orchestrator');
+  const replaced = fallbacks?.find((entry) => entry.row === row);
   if (!replaced) return undefined;
   return {
     storedModelLabel: getModelDisplayName(replaced.storedModel),
@@ -105,6 +112,29 @@ async function readAppAdvisorModelFallback(): Promise<
   };
 }
 
+/** Whether the `bots` Labs experiment is on (lazy: the gate loads Labs). */
+async function botsExperimentEnabled(): Promise<boolean> {
+  const { isBotsExperimentEnabled } = await import('../bots/gate');
+  return isBotsExperimentEnabled();
+}
+
+/**
+ * The model a new chat starts on, as the Orchestrator settings show it: with
+ * Bots on the Default Bot model (BOTS-26), which replaced the Orchestrator's
+ * own model for every Bot chat; otherwise the Orchestrator's model.
+ */
+function startModelView(
+  preferences: PreferencesData,
+  botsEnabled: boolean,
+): Pick<RemoteControlAppAdvisorSettings, 'model' | 'thinkingLevel'> {
+  return botsEnabled
+    ? readDefaultBotModel(preferences)
+    : {
+        model: preferences.appAdvisorModel,
+        thinkingLevel: preferences.appAdvisorThinkingLevel,
+      };
+}
+
 /** The settings the desktop modal shows, read from its backing stores. */
 export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvisorSettings> {
   const [
@@ -112,19 +142,23 @@ export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvi
     preferences,
     instructions,
     settings,
-    modelFallback,
+    botsEnabled,
   ] = await Promise.all([
     import('../services/plugin-catalog-service'),
     readPreferencesFile(),
     readAppAdvisorClaudeMd(),
     readAppAdvisorWorkspaceSettings(),
-    readAppAdvisorModelFallback(),
+    botsExperimentEnabled(),
   ]);
+  const modelFallback = await readAppAdvisorModelFallback(
+    botsEnabled ? 'defaultBot' : 'orchestrator',
+  );
+  const startModel = startModelView(preferences, botsEnabled);
   const pluginCatalog = await buildPluginCatalog();
   const organizations = getWorkspaceContextService().getState().organizations;
   return {
-    model: preferences.appAdvisorModel,
-    thinkingLevel: preferences.appAdvisorThinkingLevel,
+    model: startModel.model,
+    thinkingLevel: startModel.thinkingLevel,
     pluginSelections: preferences.appAdvisorPluginSelections,
     projectAgentAccess: normalizeAppAdvisorProjectAgentAccess(
       preferences.appAdvisorProjectAgentAccess,
@@ -137,7 +171,7 @@ export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvi
     autoArchiveDays: settings.autoArchiveDays ?? null,
     // Antigravity is left out on purpose: it cannot run App Advisor turns
     // (the chat summaries and runtime admission exclude it the same way).
-    availableModels: buildProjectedModelCatalog(preferences.appAdvisorModel, {
+    availableModels: buildProjectedModelCatalog(startModel.model, {
       cursor: true,
       owner: { kind: 'personal' },
       projectId: APP_ADVISOR_PROJECT_ID,
@@ -153,7 +187,10 @@ export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvi
     pluginCatalog,
     approvalsUpgradeNoticeDismissed:
       preferences.approvalsUpgradeNoticeDismissed,
+    // About the model the row shows: the Default Bot model with Bots on.
     ...(modelFallback ? { modelFallback } : {}),
+    // Remote Control names the row the way the desktop dialog does.
+    ...(botsEnabled ? { modelScope: 'default-bot' as const } : {}),
   };
 }
 
@@ -223,6 +260,30 @@ export async function applyAppAdvisorSettingsPatch(
       error: `Invalid ${ORCHESTRATOR_LABEL} settings.`,
     };
   }
+  // With Bots on the model and thinking level are the Default Bot model's
+  // (BOTS-26). A model the catalog cannot place is refused before any store
+  // is written, rather than filed under the wrong provider.
+  const model = typeof payload.model === 'string' ? payload.model : undefined;
+  const thinkingLevel = isAppAdvisorThinkingLevel(payload.thinkingLevel)
+    ? payload.thinkingLevel
+    : undefined;
+  const defaultBotPatch =
+    (model !== undefined || thinkingLevel !== undefined) &&
+    (await botsExperimentEnabled())
+      ? (latest: PreferencesData): Partial<PreferencesData> | null => {
+          const current = readDefaultBotModel(latest);
+          return defaultBotChoicePatch(latest, {
+            model: model ?? current.model,
+            thinkingLevel: thinkingLevel ?? current.thinkingLevel,
+          });
+        }
+      : undefined;
+  if (defaultBotPatch && defaultBotPatch(await readPreferencesFile()) === null)
+    return {
+      ok: false,
+      code: 'invalid_payload',
+      error: "Couldn't save this model.",
+    };
   // Refuse conflicts before writing preferences or retention.
   let instructionsRevision: string | undefined;
   if (instructionDraft !== undefined) {
@@ -239,11 +300,11 @@ export async function applyAppAdvisorSettingsPatch(
     }
   }
   const preferencePatch = {
-    ...(typeof payload.model === 'string'
-      ? { appAdvisorModel: payload.model }
+    ...(model !== undefined && !defaultBotPatch
+      ? { appAdvisorModel: model }
       : {}),
-    ...(isAppAdvisorThinkingLevel(payload.thinkingLevel)
-      ? { appAdvisorThinkingLevel: payload.thinkingLevel }
+    ...(thinkingLevel !== undefined && !defaultBotPatch
+      ? { appAdvisorThinkingLevel: thinkingLevel }
       : {}),
     ...(isRecord(payload.pluginSelections)
       ? {
@@ -262,11 +323,15 @@ export async function applyAppAdvisorSettingsPatch(
       ? { appAdvisorProjectAgentAccess: projectAgentAccess }
       : {}),
   };
-  if (Object.keys(preferencePatch).length > 0) {
+  if (Object.keys(preferencePatch).length > 0 || defaultBotPatch) {
     // Apply the access cache inside the serialized commit, in the same
-    // order as the desktop preferences save.
+    // order as the desktop preferences save. The Default Bot map is built
+    // from the latest stored one, so another window's change survives.
     const saved = await updatePreferencesFile(
-      () => preferencePatch,
+      (latest) => ({
+        ...preferencePatch,
+        ...(defaultBotPatch?.(latest) ?? {}),
+      }),
       projectAgentAccess
         ? (committed): void =>
             setAppAdvisorProjectAgentAccess(
@@ -278,9 +343,14 @@ export async function applyAppAdvisorSettingsPatch(
     // matching the native preferences-save broadcast.
     broadcastPreferencesSynced(saved, projectPreferencesForRuntime);
     trackDetachedWork(() =>
-      refreshCatalogAgentDefaults(new Set(Object.keys(preferencePatch))).catch(
-        () => undefined,
-      ),
+      refreshCatalogAgentDefaults(
+        new Set([
+          ...Object.keys(preferencePatch),
+          ...(defaultBotPatch
+            ? ['defaultBotProvider', 'defaultBotModelByProvider']
+            : []),
+        ]),
+      ).catch(() => undefined),
     );
   }
   if (

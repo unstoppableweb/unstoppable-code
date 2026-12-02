@@ -1929,6 +1929,8 @@ export async function changeChatModel(
     core?: CoreModelChangeCommit;
     /** The request came from another device's controller (CAN-7868). */
     remote?: boolean;
+    /** That controller is a one-window session (CAN-7854). */
+    oneWindow?: boolean;
     /**
      * A remote caller's pairing, checked right before the change commits:
      * one unpaired while the change waited changes nothing (CAN-7868).
@@ -2004,6 +2006,7 @@ async function changeChatModelLocked(
     autoRoutedMessageId?: string;
     core?: CoreModelChangeCommit;
     remote?: boolean;
+    oneWindow?: boolean;
     canCommit?: () => boolean;
   },
 ): Promise<boolean> {
@@ -2015,6 +2018,17 @@ async function changeChatModelLocked(
   if (!model) {
     return false;
   }
+  // A one-window controller's confirmed switch names the harness it was
+  // confirmed for (CAN-8352); without one, this computer's assignment could
+  // move the chat to another harness than the person agreed to. A separate
+  // window's picker may name none, and keeps the behaviour it had.
+  if (
+    options.remote &&
+    options.oneWindow === true &&
+    req.providerSwitchConfirmed === true &&
+    req.executionHarness === undefined
+  )
+    return false;
   const previousTab = await readCanonicalChatTab(
     req.projectId,
     req.worktreeId,
@@ -2313,12 +2327,13 @@ function autoRoutingTurnKey(
  */
 function remoteQuestionOptions(event: IpcMainInvokeEvent): {
   remoteController?: true;
+  remoteInput?: true;
   canCommitSend?: ChatPairingCheck;
 } {
   const canCommitSend = captureRemotePairingGuard(event);
   return {
     ...(isRemoteBridgeSender(event.sender)
-      ? { remoteController: true as const }
+      ? { remoteController: true as const, remoteInput: true as const }
       : {}),
     ...(canCommitSend ? { canCommitSend } : {}),
   };
@@ -2721,6 +2736,11 @@ export function registerChatHandlers(
       explicitCanCommit ?? authorization?.canDispatch,
     );
     if (!allowMainOwnedAgentInput) assertUntrustedChatInput(req);
+    // Another computer's send (CAN-8335): marked once it passed the untrusted
+    // input check, it rides the queued request and the committed message. A
+    // queued row dispatches main-owned and keeps the mark it was saved with.
+    if (event !== undefined && resolveRemoteBridgeSender(event.sender) !== null)
+      req = { ...req, remoteInput: true };
     const {
       projectId,
       worktreeId,
@@ -2811,6 +2831,7 @@ export function registerChatHandlers(
             ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow,
           },
           ...(authorization ? { authorization } : {}),
+          ...(canCommit ? { canCommit } : {}),
         },
       );
       return { disposition };
@@ -4549,6 +4570,8 @@ export function registerChatHandlers(
             ...(req.projectId === PIPELINE_EDITOR_PROJECT_ID
               ? { assistantMode: 'pipeline-editor' as const }
               : {}),
+            // Another computer's input (CAN-8335); see the send body.
+            ...(remoteSender === null ? {} : { remoteInput: true as const }),
           };
           await (canCommit || remoteSend
             ? dispatchLocalWorktreeChatMessage(
@@ -4755,6 +4778,9 @@ export function registerChatHandlers(
     return async (command) => {
       const result = await dispatchCanonicalChatCommand(command, {
         canCommitSend: canCommit,
+        // A queued message another computer edits is that computer's input
+        // (CAN-8335).
+        remoteInput: true,
       });
       if (result.outcome === 'rejected' && !canCommit())
         throw new ChatSendAuthorizationRevokedError();
@@ -5538,6 +5564,7 @@ export function registerChatHandlers(
       const canCommit = remoteBridgeCommitGuard(event.sender);
       return changeChatModel(req, getWindow, {
         remote: resolveRemoteBridgeSender(event.sender) !== null,
+        oneWindow: remoteBridgeIsOneWindow(event.sender),
         ...(canCommit === undefined ? {} : { canCommit }),
       });
     },

@@ -11,7 +11,10 @@ import type {
   DesktopSharedSkillDetail,
 } from '@canopy/desktop-shared/types/skills';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
-import { normalizeInstallReceiptDisplayNames } from '@canopy/execution-engine/lib/resource-context-policy';
+import {
+  isInstallReceipt,
+  normalizeInstallReceiptDisplayNames,
+} from '@canopy/execution-engine/lib/resource-context-policy';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { listCapabilityPackageInstalls } from '../pipelines/pipeline-package-install-store';
@@ -51,6 +54,8 @@ export async function assertStoredSkillContext(
   projectId?: string,
   expired?: () => boolean,
   context?: WorkspaceContext,
+  /** Aborts the hosted read, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!skillResourceContextEnabled()) return;
   const account = await readCanopyCloudAccountWithStatus();
@@ -78,7 +83,7 @@ export async function assertStoredSkillContext(
   // An install receipt is provenance, never a grant: reauthorize the remote id.
   const detail = context
     ? await getSharedSkillForContext(binding.receipt.remoteId, context)
-    : await getSharedSkill(binding.receipt.remoteId);
+    : await getSharedSkill(binding.receipt.remoteId, undefined, signal);
   await assertSkillContext(
     {
       owner: detail.owner,
@@ -347,11 +352,60 @@ export async function hasSkillInstallReceipt(
   return binding !== undefined;
 }
 
-/** Returns an undo for a save that fails before it commits. */
-export async function copySkillInstallOrigin(
+/** A rename's receipt copy: the receipt to record and the one it extends. */
+export interface SkillOriginPlan {
+  accountId: string;
+  destination: string;
+  receipt: InstallReceipt;
+  previous: InstallReceipt;
+}
+
+export function isSkillOriginPlan(value: unknown): value is SkillOriginPlan {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'accountId' in value &&
+    typeof value.accountId === 'string' &&
+    'destination' in value &&
+    typeof value.destination === 'string' &&
+    'receipt' in value &&
+    isInstallReceipt(value.receipt) &&
+    'previous' in value &&
+    isInstallReceipt(value.previous)
+  );
+}
+
+/** `row`, the origin's receipt, extended to the renamed copy. */
+function originCopy(
+  row: InstallReceipt,
+  destination: string,
+  hash: string | undefined,
+  role: SkillResourceRole,
+): InstallReceipt {
+  return {
+    ...row,
+    localResourceIds: [destination],
+    // The new copy is live; removal markers belong to their original aliases.
+    ...(row.uninstalledLocalResourceIds
+      ? { uninstalledLocalResourceIds: [] }
+      : {}),
+    localContentHashes: hash ? { [destination]: hash } : undefined,
+    localResourceRoles: { [destination]: role },
+  };
+}
+
+type SkillResourceRole = NonNullable<
+  InstallReceipt['localResourceRoles']
+>[string];
+
+/**
+ * Plans a rename's receipt copy, writing nothing: the context check may read
+ * the cloud, so it runs before the save moves anything.
+ */
+export async function planSkillInstallOriginCopy(
   source: string,
   destination: string,
-): Promise<(() => Promise<void>) | undefined> {
+): Promise<SkillOriginPlan | undefined> {
   if (!skillResourceContextEnabled()) return undefined;
   await assertStoredSkillContext(source);
   const account = await readCanopyCloudAccountWithStatus();
@@ -368,20 +422,93 @@ export async function copySkillInstallOrigin(
       )
         ? 'primary'
         : 'dependency');
-    const receipt = {
-      ...binding.receipt,
-      localResourceIds: [destination],
-      // The new copy is live; removal markers belong to their original aliases.
-      ...(binding.receipt.uninstalledLocalResourceIds
-        ? { uninstalledLocalResourceIds: [] }
-        : {}),
-      localContentHashes: hash ? { [destination]: hash } : undefined,
-      localResourceRoles: { [destination]: role },
+    const plan: SkillOriginPlan = {
+      accountId: id,
+      destination,
+      receipt: originCopy(binding.receipt, destination, hash, role),
+      previous: binding.receipt,
     };
-    await store.record(receipt);
-    return (): Promise<void> => store.rollbackInstall(receipt, binding.receipt);
+    // Refused before anything moves; the record's own refusal stays the backstop.
+    if ((await skillOriginBinding(plan)) === 'foreign')
+      throw new Error(
+        "Couldn't rename the skill because another installed skill's record uses that name. Choose another name.",
+      );
+    return plan;
   }
   return undefined;
+}
+
+/**
+ * The new name's binding: this plan's live alias, another origin's (which
+ * `record` refuses to replace), or none (a removed alias of this plan's
+ * origin included, which recording makes live again).
+ */
+export async function skillOriginBinding(
+  plan: SkillOriginPlan,
+): Promise<'ours' | 'foreign' | 'unbound'> {
+  const binding = await createResourceInstallReceiptsStore(
+    plan.accountId,
+  ).findLocal('skills', plan.destination);
+  if (!binding) return 'unbound';
+  if (
+    binding.accountId !== plan.accountId ||
+    binding.receipt.remoteId !== plan.receipt.remoteId
+  )
+    return 'foreign';
+  return binding.receipt.uninstalledLocalResourceIds?.includes(plan.destination)
+    ? 'unbound'
+    : 'ours';
+}
+
+/**
+ * The receipt binding `localId` under any account, as stored. A rename refuses
+ * to commit when its old name's binding differs from its plan's: added,
+ * removed or changed.
+ */
+export async function skillOriginSnapshot(localId: string): Promise<string> {
+  if (!skillResourceContextEnabled()) return 'null';
+  // findLocal reads every account's receipts: the handle's id only has to be set.
+  return JSON.stringify(
+    (await createResourceInstallReceiptsStore('any').findLocal(
+      'skills',
+      localId,
+    )) ?? null,
+  );
+}
+
+/**
+ * Always records, so the store refuses a name another origin holds. The copy
+ * extends the origin's receipt as stored now, so an update recorded since the
+ * plan (before an exit, say) isn't rewound.
+ */
+export async function applySkillInstallOriginCopy(
+  plan: SkillOriginPlan,
+): Promise<void> {
+  const store = createResourceInstallReceiptsStore(plan.accountId);
+  // Not strict, as develop's copy read it: record() carries a malformed row
+  // through, so an unrelated one never blocks a rename or its replay.
+  const current = await store.find('skills', plan.receipt.remoteId);
+  // No app path deletes a receipt row: a lost one gets the plan's copy, so the org copy stays bound.
+  if (!current) return store.record(plan.receipt);
+  const { destination } = plan;
+  await store.record(
+    originCopy(
+      current,
+      destination,
+      plan.receipt.localContentHashes?.[destination],
+      plan.receipt.localResourceRoles?.[destination] ?? 'dependency',
+    ),
+  );
+}
+
+/** Idempotent: only the alias the copy added goes. */
+export function undoSkillInstallOriginCopy(
+  plan: SkillOriginPlan,
+): Promise<void> {
+  return createResourceInstallReceiptsStore(plan.accountId).rollbackInstall(
+    plan.receipt,
+    plan.previous,
+  );
 }
 
 const STORED_SKILL_FILTER_PASSES = 3;

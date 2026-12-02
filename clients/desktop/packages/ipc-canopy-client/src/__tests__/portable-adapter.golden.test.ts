@@ -952,6 +952,42 @@ const CUSTOM_BOT_REPLIES: Replies = {
         }
       : ADVISOR_STATE,
 };
+/**
+ * The Orchestrator with a Primary (CAN-7420, BOTS-20 slice 2): the host lists
+ * it only while Bots is on, in the scope `(app-advisor, home)`.
+ */
+const ORCHESTRATOR_PRIMARY_REPLIES: Replies = {
+  [C.botsList]: () => ({
+    bots: [
+      {
+        botId: 'app_advisor',
+        kind: 'default',
+        name: 'Orchestrator',
+        primaryChatId: 'orchestrator-primary',
+      },
+    ],
+  }),
+  [C.workEntriesList]: () => WORK_ENTRIES,
+  [C.chatGetState]: (request) =>
+    typeof request === 'object' &&
+    request !== null &&
+    Reflect.get(request, 'worktreeId') === 'home'
+      ? {
+          tabsFile: {
+            activeTabId: 'orchestrator-primary',
+            tabs: [
+              {
+                id: 'orchestrator-primary',
+                title: 'Orchestrator',
+                createdAt: NOW,
+                role: 'primary',
+              },
+            ],
+          },
+          runtimeByChatId: {},
+        }
+      : ADVISOR_STATE,
+};
 const ADVISOR_QUESTION = {
   question: 'Which city?',
   options: ['Paris', 'Rome'],
@@ -2255,6 +2291,111 @@ const SHELL_COMMAND_SCENARIOS: ShellCommandScenarios = {
       ],
     },
     {
+      name: "finds the Orchestrator's Primary chat after its Work Entries while the computer lists that Primary (CAN-7420)",
+      args: {
+        payload: {
+          chatId: 'orchestrator-primary',
+          userMessageId: 'u',
+          text: 'Hi',
+        },
+      },
+      ports: { botsSupport: () => 'supported' },
+      replies: {
+        ...ORCHESTRATOR_PRIMARY_REPLIES,
+        [C.chatSendMessage]: () => ({}),
+      },
+      calls: [
+        call(C.workEntriesList, { projectId: 'app-advisor' }),
+        call(C.chatGetState, ADVISOR_TARGET),
+        call(C.botsList),
+        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
+        call(C.chatSendMessage, {
+          projectId: 'app-advisor',
+          worktreeId: 'home',
+          chatId: 'orchestrator-primary',
+          userMessageId: 'u',
+          text: 'Hi',
+        }),
+      ],
+    },
+    {
+      name: "sends a custom Bot's message to its own Primary chat with the message's project, never the Orchestrator's (CAN-8412)",
+      args: {
+        payload: {
+          botId: CUSTOM_BOT_ID,
+          chatId: 'primary-1',
+          userMessageId: 'u',
+          text: 'Hi',
+          contextProjectId: 'project-1',
+        },
+      },
+      ports: { botsSupport: () => 'supported' },
+      replies: { ...CUSTOM_BOT_REPLIES, [C.chatSendMessage]: () => ({}) },
+      calls: [
+        call(C.botsList),
+        call(C.chatGetState, {
+          projectId: CUSTOM_BOT_PROJECT,
+          worktreeId: 'home',
+        }),
+        call(C.chatSendMessage, {
+          projectId: CUSTOM_BOT_PROJECT,
+          worktreeId: 'home',
+          chatId: 'primary-1',
+          userMessageId: 'u',
+          text: 'Hi',
+          contextProjectId: 'project-1',
+        }),
+      ],
+      result: (value) => expectAccepted(value, { userMessageId: 'u' }),
+    },
+    {
+      name: 'refuses a send to a Bot the computer does not show, reaching neither it nor the Orchestrator (CAN-8412)',
+      args: {
+        payload: {
+          botId: CUSTOM_BOT_ID,
+          chatId: 'primary-1',
+          userMessageId: 'u',
+          text: 'Hi',
+        },
+      },
+      ports: { botsSupport: () => 'supported' },
+      replies: {
+        [C.botsList]: () => ({
+          bots: [
+            { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
+          ],
+        }),
+        [C.workEntriesList]: () => ({ entries: [] }),
+        [C.chatSendMessage]: () => ({}),
+      },
+      calls: [
+        call(C.botsList),
+        call(C.workEntriesList, { projectId: CUSTOM_BOT_PROJECT }),
+      ],
+      result: (value) => expectRefused(value, /no longer available/),
+    },
+    {
+      name: "keeps a message project off the Orchestrator's send, as with Bots off (CAN-8412)",
+      args: {
+        payload: {
+          workEntryId: 'entry-a',
+          chatId: 'adv-1',
+          userMessageId: 'u',
+          text: 'Hi',
+          contextProjectId: 'project-1',
+        },
+      },
+      replies: { [C.chatSendMessage]: () => ({}) },
+      calls: [
+        call(C.chatSendMessage, {
+          ...ADVISOR_TARGET,
+          chatId: 'adv-1',
+          userMessageId: 'u',
+          text: 'Hi',
+        }),
+      ],
+    },
+    {
       name: 'creates a Work Entry and its tab for a first send',
       args: { payload: { text: 'Start', model: 'opus' } },
       replies: {
@@ -2312,6 +2453,24 @@ const SHELL_COMMAND_SCENARIOS: ShellCommandScenarios = {
       ],
       result: (value) => expectAccepted(value),
     },
+    {
+      name: "stops the Orchestrator's Primary chat in its Primary scope while the computer lists it (CAN-7420)",
+      args: { payload: { chatId: 'orchestrator-primary' } },
+      ports: { botsSupport: () => 'supported' },
+      replies: { ...ORCHESTRATOR_PRIMARY_REPLIES, [C.chatCancel]: () => ({}) },
+      calls: [
+        call(C.workEntriesList, { projectId: 'app-advisor' }),
+        call(C.chatGetState, ADVISOR_TARGET),
+        call(C.botsList),
+        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
+        call(C.chatCancel, {
+          projectId: 'app-advisor',
+          worktreeId: 'home',
+          chatId: 'orchestrator-primary',
+        }),
+      ],
+      result: (value) => expectAccepted(value),
+    },
   ],
   'appAdvisor.setModel': [
     {
@@ -2331,6 +2490,32 @@ const SHELL_COMMAND_SCENARIOS: ShellCommandScenarios = {
           model: 'latest',
           providerType: 'codex',
         }),
+      ],
+      result: (value) => expectAccepted(value),
+    },
+    {
+      name: "sets the model on the Orchestrator's Primary chat while the computer lists it (CAN-7420)",
+      args: { payload: { chatId: 'orchestrator-primary', model: 'latest' } },
+      ports: { botsSupport: () => 'supported' },
+      replies: {
+        ...ORCHESTRATOR_PRIMARY_REPLIES,
+        [C.modelRegistryGet]: () => MODEL_REGISTRY,
+      },
+      calls: [
+        call(C.workEntriesList, { projectId: 'app-advisor' }),
+        call(C.chatGetState, ADVISOR_TARGET),
+        call(C.botsList),
+        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
+        call(C.modelRegistryGet),
+        chatEnvelope(
+          { projectId: 'app-advisor', worktreeId: 'home' },
+          {
+            type: 'chat.set_model',
+            tabId: 'orchestrator-primary',
+            model: 'latest',
+            providerType: 'codex',
+          },
+        ),
       ],
       result: (value) => expectAccepted(value),
     },
@@ -2997,6 +3182,64 @@ const QUERY_SCENARIOS: QueryScenarios = {
         ]),
     },
     {
+      name: "lists the Orchestrator's Primary chat, then its Work Entries as Tasks, when the computer announces Bots and lists that Primary (CAN-7420)",
+      args: {},
+      ports: { botsSupport: () => 'supported' },
+      replies: ORCHESTRATOR_PRIMARY_REPLIES,
+      calls: [
+        call(C.botsList),
+        call(C.workEntriesList, { projectId: 'app-advisor' }),
+        call(C.chatGetState, { projectId: 'app-advisor', worktreeId: 'home' }),
+        call(C.chatGetState, ADVISOR_TARGET),
+      ],
+      result: (value) => {
+        expect(value.chats.map((chat) => chat.chatId)).toEqual([
+          'orchestrator-primary',
+          'adv-1',
+          'adv-2',
+        ]);
+        expect(value.chats[0]).toEqual(
+          expect.objectContaining({
+            workEntryId: 'home',
+            workEntryTitle: 'Orchestrator',
+            role: 'primary',
+          }),
+        );
+        // The Primary scope is not a Task: no nav row of its own.
+        expect(value.workEntries).toEqual([
+          expect.objectContaining({ id: 'entry-a' }),
+        ]);
+      },
+    },
+    {
+      name: "keeps the Orchestrator's list as before when the host lists no Primary for it, as with Bots off (CAN-7420)",
+      args: {},
+      ports: { botsSupport: () => 'supported' },
+      replies: {
+        ...ORCHESTRATOR_PRIMARY_REPLIES,
+        [C.botsList]: () => ({
+          bots: [
+            {
+              botId: 'app_advisor',
+              kind: 'default',
+              name: 'Orchestrator',
+              primaryChatId: null,
+            },
+          ],
+        }),
+      },
+      calls: [
+        call(C.botsList),
+        call(C.workEntriesList, { projectId: 'app-advisor' }),
+        call(C.chatGetState, ADVISOR_TARGET),
+      ],
+      result: (value) =>
+        expect(value.chats.map((chat) => chat.chatId)).toEqual([
+          'adv-1',
+          'adv-2',
+        ]),
+    },
+    {
       name: "lists a custom Bot's Primary chat, then its Tasks, when the computer announces Bots and shows the Bot (CAN-7400)",
       args: { botId: CUSTOM_BOT_ID },
       ports: { botsSupport: () => 'supported' },
@@ -3441,6 +3684,83 @@ const QUERY_SCENARIOS: QueryScenarios = {
       result: (value) => expect(value.nextCursor).toBeNull(),
     },
     {
+      name: "carries a Bot's silent replies and a person's message project, and nothing on other messages (CAN-8412)",
+      args: {
+        scope: 'app_advisor',
+        chatId: 'primary-1',
+        workspaceLocalId: CUSTOM_BOT_PROJECT,
+        worktreeLocalId: 'home',
+        before: null,
+      },
+      replies: {
+        [C.chatGetTranscriptPage]: () => ({
+          messages: [
+            {
+              id: 'user-1',
+              role: 'user',
+              timestamp: 1,
+              contextProjectId: 'project-1',
+              blocks: [{ type: 'text', text: 'About this one' }],
+            },
+            {
+              id: 'assistant-1',
+              role: 'assistant',
+              timestamp: 2,
+              silent: true,
+              silentInput: 'person',
+              blocks: [{ type: 'text', text: '[SILENCE]' }],
+            },
+            {
+              id: 'user-2',
+              role: 'user',
+              timestamp: 3,
+              userMessageSource: 'watcher',
+              blocks: [{ type: 'text', text: 'Build finished' }],
+            },
+            {
+              id: 'assistant-2',
+              role: 'assistant',
+              timestamp: 4,
+              silent: true,
+              silentInput: 'background',
+              blocks: [{ type: 'text', text: '[SILENCE]' }],
+            },
+            {
+              id: 'assistant-3',
+              role: 'assistant',
+              timestamp: 5,
+              blocks: [{ type: 'text', text: 'Done' }],
+            },
+          ],
+          transcriptRevision: 3,
+        }),
+      },
+      calls: [
+        call(C.chatGetTranscriptPage, {
+          projectId: CUSTOM_BOT_PROJECT,
+          worktreeId: 'home',
+          chatId: 'primary-1',
+        }),
+      ],
+      result: (value) => {
+        const byId = new Map(
+          value.messages.map((message) => [message.messageId, message]),
+        );
+        expect(byId.get('user-1')?.contextProjectId).toBe('project-1');
+        expect(byId.get('assistant-1')).toEqual(
+          expect.objectContaining({ silent: true, silentInput: 'person' }),
+        );
+        expect(byId.get('assistant-2')).toEqual(
+          expect.objectContaining({ silent: true, silentInput: 'background' }),
+        );
+        for (const id of ['user-2', 'assistant-3']) {
+          expect(byId.get(id)).not.toHaveProperty('silent');
+          expect(byId.get(id)).not.toHaveProperty('silentInput');
+          expect(byId.get(id)).not.toHaveProperty('contextProjectId');
+        }
+      },
+    },
+    {
       name: 'routes a standalone chat outside any workspace',
       args: {
         scope: 'standalone',
@@ -3601,6 +3921,43 @@ const QUERY_SCENARIOS: QueryScenarios = {
       name: 'reads the preference',
       args: NO_ARGS,
       calls: [call(C.settingsLoadInstallUpdateEmailPreference)],
+    },
+  ],
+  'account.artifactShareEmails.get': [
+    {
+      name: 'reads the preference',
+      args: NO_ARGS,
+      replies: {
+        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
+          available: true,
+          enabled: false,
+        }),
+      },
+      calls: [call(IPC_CHANNELS.settingsLoadArtifactShareEmailPreference)],
+      result: (value) =>
+        expect(value).toEqual({ available: true, enabled: false }),
+    },
+    {
+      name: 'passes an unavailable setting through',
+      args: NO_ARGS,
+      replies: {
+        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
+          available: false,
+        }),
+      },
+      channels: [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference],
+      result: (value) => expect(value).toEqual({ available: false }),
+    },
+    {
+      name: 'rejects a malformed reply instead of defaulting',
+      args: NO_ARGS,
+      replies: {
+        [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference]: () => ({
+          available: true,
+        }),
+      },
+      channels: [IPC_CHANNELS.settingsLoadArtifactShareEmailPreference],
+      rejects: RemoteIpcMalformedReplyError,
     },
   ],
   'cloneJobs.list': [
@@ -6350,6 +6707,23 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       calls: [
         call(C.settingsSaveInstallUpdateEmailPreference, { enabled: true }),
       ],
+    },
+  ],
+  'account.artifactShareEmails.set': [
+    {
+      name: 'saves the preference and returns the stored value',
+      args: { enabled: true },
+      replies: {
+        [IPC_CHANNELS.settingsSaveArtifactShareEmailPreference]: () => ({
+          enabled: true,
+        }),
+      },
+      calls: [
+        call(IPC_CHANNELS.settingsSaveArtifactShareEmailPreference, {
+          enabled: true,
+        }),
+      ],
+      result: (value) => expect(value).toEqual({ enabled: true }),
     },
   ],
   'orgProjects.setPreference': [

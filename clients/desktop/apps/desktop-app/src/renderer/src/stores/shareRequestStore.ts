@@ -51,13 +51,22 @@ export interface ShareRequestOptions {
   origin?: ShareRequestNudgeOrigin;
 }
 
+/**
+ * What a mounted host serves. The Orchestrator window serves artifacts only:
+ * the skill, plugin and pipeline dialogs need the main window's inventory,
+ * settings and editors.
+ */
+export type ShareHostScope = 'all' | 'artifacts';
+
 interface ShareRequestState {
-  /** Mounted hosts. Entry points render only while this is above zero. */
+  /** Mounted hosts that serve every kind. */
   hostCount: number;
+  /** Mounted hosts that serve artifacts only. */
+  artifactHostCount: number;
   request: ShareRequest | null;
   /** Renderer-memory intents survive composer remounts until main acknowledges. */
   nudgeResolutions: Readonly<Record<string, NudgeResolutionIntent>>;
-  registerHost: () => () => void;
+  registerHost: (scope: ShareHostScope) => () => void;
   /** Returns the request id, or `null` when no host can serve it. */
   requestShare: (
     target: ChatShareTarget,
@@ -69,25 +78,50 @@ interface ShareRequestState {
 
 let nextRequestId = 0;
 
+/** Whether a mounted host can serve `target`: any kind, or artifacts only. */
+export function canServeShare(
+  state: Pick<ShareRequestState, 'hostCount' | 'artifactHostCount'>,
+  target: Pick<ChatShareTarget, 'kind'>,
+): boolean {
+  return (
+    state.hostCount > 0 ||
+    (target.kind === 'artifact' && state.artifactHostCount > 0)
+  );
+}
+
 export const useShareRequestStore = create<ShareRequestState>((set, get) => ({
   hostCount: 0,
+  artifactHostCount: 0,
   request: null,
   nudgeResolutions: {},
-  registerHost: (): (() => void) => {
-    set((state) => ({ hostCount: state.hostCount + 1 }));
+  registerHost: (scope): (() => void) => {
+    const counts = (
+      state: ShareRequestState,
+      delta: number,
+    ): Pick<ShareRequestState, 'hostCount' | 'artifactHostCount'> => ({
+      hostCount: Math.max(0, state.hostCount + (scope === 'all' ? delta : 0)),
+      artifactHostCount: Math.max(
+        0,
+        state.artifactHostCount + (scope === 'artifacts' ? delta : 0),
+      ),
+    });
+    set((state) => counts(state, 1));
     let registered = true;
     return (): void => {
       if (!registered) return;
       registered = false;
       set((state) => {
-        const hostCount = Math.max(0, state.hostCount - 1);
-        // Without a host nothing can serve the request; drop it.
-        return hostCount === 0 ? { hostCount, request: null } : { hostCount };
+        const next = counts(state, -1);
+        // A request no remaining host can serve is dropped.
+        return state.request !== null &&
+          !canServeShare(next, state.request.target)
+          ? { ...next, request: null }
+          : next;
       });
     };
   },
   requestShare: (target, options): string | null => {
-    if (get().hostCount === 0) return null;
+    if (!canServeShare(get(), target)) return null;
     nextRequestId += 1;
     const id = `share-${String(nextRequestId)}`;
     set({
@@ -186,9 +220,16 @@ export function forgetAcknowledgedNudgeResolutions(
   });
 }
 
-/** Whether this window can open a chat-side share dialog at all. */
+/** Whether this window can open the skill, plugin and pipeline share dialogs. */
 export function useShareHostAvailable(): boolean {
   return useShareRequestStore((state) => state.hostCount > 0);
+}
+
+/** Whether this window can open the artifact share dialog. */
+export function useArtifactShareHostAvailable(): boolean {
+  return useShareRequestStore(
+    (state) => state.hostCount > 0 || state.artifactHostCount > 0,
+  );
 }
 
 export function requestShare(

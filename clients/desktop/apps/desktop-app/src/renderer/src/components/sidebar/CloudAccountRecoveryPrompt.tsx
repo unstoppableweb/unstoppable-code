@@ -58,7 +58,9 @@ export function CloudAccountRecoveryPrompt({
         <SidebarFooterBannerIcon tone="warning">
           <WarningIcon size={16} aria-hidden="true" />
         </SidebarFooterBannerIcon>
-        <span className="min-w-0 flex-1 truncate">Sign-in needs repair</span>
+        <span className="min-w-0 flex-1 truncate-fade">
+          Sign-in needs repair
+        </span>
       </SidebarFooterBanner>
     </div>
   );

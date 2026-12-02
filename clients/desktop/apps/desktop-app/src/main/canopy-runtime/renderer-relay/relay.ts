@@ -20,6 +20,7 @@ import {
   type CanopyRetryDirective,
 } from '@canopy/protocol/canopy-core';
 import {
+  CANOPY_CORE_RELAY_DEADLINE_MS,
   relayableErrorDetails,
   relayRetryFor,
   type CanopyCoreRelayReply,
@@ -57,7 +58,7 @@ export const RENDERER_RELAY_LIMITS: RendererRelayLimits = {
   maxReplyBytes: 1024 * 1024,
   maxConcurrentCalls: 32,
   maxOpenStreams: 16,
-  deadlineMs: 30_000,
+  deadlineMs: CANOPY_CORE_RELAY_DEADLINE_MS,
 };
 
 /** Structurally satisfied by Electron's `WebContents`. */

@@ -301,8 +301,7 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
   },
   {
     id: 'panel-move-to-next-group',
-    // Offered only when the store would accept the move (a chat kept in
-    // the chat group cannot move to the next group).
+    // Offered only when the store would accept the move.
     isAvailable: (
       viewModel: PanelLayoutViewModel,
       worktreeKey: string,

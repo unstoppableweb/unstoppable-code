@@ -277,6 +277,8 @@ export interface CodexInteractiveTransport {
       rejectOnOwnerFailure?: boolean;
       signal?: AbortSignal;
       cancelInFlight?: boolean;
+      /** Last synchronous check before the write; throwing sends nothing. */
+      beforeSend?: () => void;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
   send(payload: Record<string, unknown>): void;

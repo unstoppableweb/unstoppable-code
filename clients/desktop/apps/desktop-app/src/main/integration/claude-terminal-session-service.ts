@@ -1,5 +1,13 @@
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
 import { retainedTerminalInput } from '../agent-messaging/terminal-input';
+import {
+  discardTerminalLaunchPrompt,
+  forgetTerminalInput,
+  noteTerminalPromptCommit,
+  recordTerminalLaunchPrompt,
+  takeTerminalPromptOrigin,
+  type TerminalLaunchPromptOrigin,
+} from '../remote-control/host/terminal-input-origin';
 import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import {
@@ -348,6 +356,11 @@ export interface ClaudeTerminalLaunchRuntimeOptions {
   /** The launch came from the Remote Control bridge; its terminal stays in process (CAN-5097). */
   fromRemoteBridge?: boolean;
   /**
+   * Who wrote the initial prompt (CAN-8491). Required, with no default, so
+   * a new launch caller can't silently claim this computer's or another's.
+   */
+  initialPromptOrigin: TerminalLaunchPromptOrigin;
+  /**
    * The launch came from this computer's own app window (the main window or
    * the Orchestrator window), so its initial prompt is input the person at
    * this computer typed (Bot memory, CAN-7385). Absent means it is not.
@@ -413,7 +426,7 @@ export interface ClaudeTerminalSessionService {
   ): { projectId: string; worktreeId: string; chatId: string } | undefined;
   launch(
     request: ClaudeTerminalLaunchRequest,
-    options?: ClaudeTerminalLaunchRuntimeOptions,
+    options: ClaudeTerminalLaunchRuntimeOptions,
   ): Promise<ClaudeTerminalLaunchResponse>;
   cleanup(request: ClaudeTerminalCleanupRequest): Promise<void>;
   getState(
@@ -1306,7 +1319,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
 
   public async launch(
     request: ClaudeTerminalLaunchRequest,
-    options: ClaudeTerminalLaunchRuntimeOptions = {},
+    options: ClaudeTerminalLaunchRuntimeOptions,
   ): Promise<ClaudeTerminalLaunchResponse> {
     // Preserve canonical history on renderer snapshots. The snapshot is not
     // trusted, but it is only an input when no main-owned tab exists; the
@@ -1686,6 +1699,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
                   : {}),
                 ...(options.getWindow ? { getWindow: options.getWindow } : {}),
                 ...(options.fromRemoteBridge ? { fromRemoteBridge: true } : {}),
+                // Main's own continuation of the running turn.
+                initialPromptOrigin: 'main',
                 watcherRuntimeGeneration:
                   current?.watcherRuntimeGeneration ??
                   record.watcherRuntimeGeneration,
@@ -2114,12 +2129,17 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       // continuation is main's own prompt for the running turn: it writes
       // nobody's input, and the input record from before the reload carries
       // on unchanged to the person's next prompt.
-      if (request.initialPrompt && !options.deferredToolsReloadContinuation)
+      // Who wrote the initial prompt decides its turn's remote-turn latch
+      // (CAN-8335), recorded here so a launch that never starts records
+      // nothing and an earlier session's cleanup can't erase it (CAN-8491).
+      if (request.initialPrompt && !options.deferredToolsReloadContinuation) {
+        recordTerminalLaunchPrompt(request.chatId, options.initialPromptOrigin);
         recordBotTerminalInput({
           projectId: request.projectId,
           chatId: request.chatId,
           localPersonInput: options.fromLocalPersonWindow === true,
         });
+      }
       const placedTerminal = await spawnPlacedManagedTerminal(
         {
           projectId: request.projectId,
@@ -2193,6 +2213,12 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       );
       terminalId = terminal.id;
     } catch (error) {
+      // The terminal never started, so its initial prompt was never sent.
+      if (request.initialPrompt && !options.deferredToolsReloadContinuation)
+        discardTerminalLaunchPrompt(
+          request.chatId,
+          options.initialPromptOrigin,
+        );
       if (routeRegistered) {
         server.unregisterCanopyWorktreeSessionRoute(sessionKey);
         server.unregisterMcpProxyRoutesForSession(sessionKey);
@@ -2473,6 +2499,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     if (reason !== 'deferred-tools-reload') {
       this.endBotTerminalTurn(record);
       forgetBotTerminalInput(record);
+      forgetTerminalInput(record.chatId);
     }
     record.state = { ...record.state, turnState: 'cleaning_up' };
     this.emitState(record);
@@ -2651,6 +2678,68 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     return memory?.renderedBlock || undefined;
   }
 
+  /**
+   * Whose prompt the terminal just submitted decides the chat's remote-turn
+   * latch (CAN-8335), before the hook answers and so before the model can
+   * call a tool. A typed prompt is another computer's when any of its input
+   * was; a main-retained input keeps its own mark. A reload continuation
+   * carries on its turn, and an input main injected without retained
+   * evidence (a watcher's or a hook's) leaves the latch.
+   */
+  private async observeTerminalPromptOrigin(
+    record: RuntimeRecord,
+    promptId: string,
+    startsTurn: boolean,
+    input: 'typed' | 'injected' | { retained: ChatSendMessageRequest },
+  ): Promise<void> {
+    // Every submitted prompt consults who typed: a marker in the prompt's
+    // text never decides by itself, so a forged one can't hide another
+    // computer's typing.
+    const reload = record.deferredToolsReloadContinuation !== undefined;
+    const typed = input === 'typed' && !reload;
+    const writes = takeTerminalPromptOrigin(record.chatId, typed);
+    // A typed prompt with none recorded fails closed; a retained input also
+    // keeps its A1 mark.
+    const remote =
+      writes === 'remote' ||
+      (typed && writes === 'none') ||
+      (typeof input === 'object' && input.retained.remoteInput === true);
+    // A reload continuation, an injected input or a launch prompt main
+    // wrote decides only when another computer typed; otherwise it carries
+    // no decision of its own.
+    if (!remote && (reload || input === 'injected' || writes === 'main'))
+      return;
+    let committed = false;
+    try {
+      await getChatStateService().observeTerminalPrompt(
+        {
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          chatId: record.chatId,
+        },
+        { promptId, remote, startsTurn },
+      );
+      committed = true;
+    } catch (error: unknown) {
+      this.recordDiagnostic(record, 'terminal_transcript_sync_failure', {
+        eventType: 'UserPromptSubmit',
+        error: `Failed to record the prompt's origin: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      });
+    }
+    // A remote decision that failed to commit still reads remote.
+    // A result that settles after this terminal exited or was replaced
+    // belongs to no running turn.
+    if (
+      this.records.get(
+        runtimeKey(record.projectId, record.worktreeId, record.chatId),
+      ) !== record
+    )
+      return;
+    noteTerminalPromptCommit(record.chatId, { remote, startsTurn }, committed);
+  }
+
   /** The chat's Bot memory admission ends with its turn (R8-D02). */
   private endBotTerminalTurn(record: RuntimeRecord): void {
     record.botMemoryContext = undefined;
@@ -2730,15 +2819,29 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       ) {
         for (const id of handoffsAtSend) browserHandoffs.release(id);
       }
+      const startsTurn =
+        !record.turnCalls ||
+        record.turnCalls.signal.aborted ||
+        record.state.turnState !== 'running';
       // Bot memory admission follows this prompt (CAN-7385), decided before
       // the hook answers and so before the model can call a memory tool.
       record.botMemoryContext = await this.admitBotTerminalPrompt(
         record,
         getStringField(input.hookPayload, 'prompt'),
         submittedTurnId !== undefined,
-        !record.turnCalls ||
-          record.turnCalls.signal.aborted ||
-          record.state.turnState !== 'running',
+        startsTurn,
+      );
+      // A host-generated id names the decision and its commit: the
+      // presentation id comes from the prompt's text, which a typist controls.
+      await this.observeTerminalPromptOrigin(
+        record,
+        randomUUID(),
+        startsTurn,
+        submittedTurnId === undefined
+          ? 'typed'
+          : retainedInput
+            ? { retained: retainedInput }
+            : 'injected',
       );
       record.approvalTurnCancelled = false;
       if (
@@ -4396,6 +4499,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     this.endPlanTurn(record);
     this.endBotTerminalTurn(record);
     forgetBotTerminalInput(record);
+    forgetTerminalInput(record.chatId);
     record.state = { ...record.state, turnState: 'exited' };
     this.recordDiagnostic(record, 'claude_terminal_process_exit', {
       turnActive: false,

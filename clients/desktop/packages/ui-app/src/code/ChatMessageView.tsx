@@ -34,6 +34,7 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import {
   AutoResumeMarker,
+  BotSilentTurnNote,
   CanopyProxyErrorSummary,
   DEFAULT_MARKDOWN_OPTIONS,
   Markdown,
@@ -232,6 +233,8 @@ export interface ChatMessageViewProps {
   readonly turnTimerTrailing?: ReactNode;
   /** The finished reply's text, for the timer row's Copy button. */
   readonly turnTimerCopyText?: string;
+  /** The finished reply's read aloud action, after Copy (CAN-8467). */
+  readonly turnTimerReadAloud?: ReactNode;
   /** The turn's plan, whose Copy plan replaces the reply's Copy (CAN-5354). */
   readonly turnTimerPlanCopy?: PlanCopyState;
   /** Clean chat look: the running turn's live line, in the timer row's slot. */
@@ -465,6 +468,7 @@ function ChatMessageViewImpl({
   turnTimerHostTurnGap,
   turnTimerTrailing,
   turnTimerCopyText,
+  turnTimerReadAloud,
   turnTimerPlanCopy,
   turnTimerLiveLine,
   turnTimerCompletionStatus,
@@ -529,6 +533,11 @@ function ChatMessageViewImpl({
       ? (message.attachments ?? NO_ATTACHMENTS)
       : NO_ATTACHMENTS,
   );
+  // A custom Bot's `[SILENCE]` reply (BOTS-05) shows a quiet note, never the
+  // token, as on desktop. Only a Bot's history carries the mark (CAN-8412).
+  if (message.role === 'assistant' && message.silent === true) {
+    return <BotSilentTurnNote input={message.silentInput ?? 'background'} />;
+  }
   if (message.role === 'user') {
     const isSteering = hasSteeringChatPart(message.parts);
     const body = userBody;
@@ -708,6 +717,9 @@ function ChatMessageViewImpl({
                     turnTimerLiveLine={turnTimerLiveLine}
                     {...(turnTimerCopyText !== undefined
                       ? { turnTimerCopyText }
+                      : {})}
+                    {...(turnTimerReadAloud != null
+                      ? { turnTimerReadAloud }
                       : {})}
                     {...(turnTimerPlanCopy !== undefined
                       ? { turnTimerPlanCopy }

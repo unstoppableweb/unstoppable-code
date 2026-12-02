@@ -43,6 +43,7 @@ import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
 import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import { useChatStore } from '@/stores/chatStore';
+import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import { normalizeAppAdvisorPluginSelections } from '@/lib/appAdvisorPluginSelections';
@@ -129,6 +130,7 @@ export interface AppAdvisorStore {
       AppAdvisorWindowOpenRequest,
       | 'botId'
       | 'contextProjectId'
+      | 'chatId'
       | 'workEntryId'
       | 'newWorkEntry'
       | 'openSettings'
@@ -138,7 +140,8 @@ export interface AppAdvisorStore {
   /**
    * Opens a Bot in the one Bot renderer (BOTS-09): the Orchestrator page
    * when `docked`, otherwise the window as it is placed. A custom Bot opens
-   * on its Primary chat; main refuses one that is not available.
+   * on its Primary chat, or on the chat or Task named here, which must be
+   * the Bot's own (CAN-8614); main refuses one that is not available.
    */
   openBot: (
     botId: string,
@@ -146,6 +149,10 @@ export interface AppAdvisorStore {
       readonly docked: boolean;
       /** A project the composer offers as a removable context chip. */
       readonly contextProjectId?: string;
+      /** One of this Bot's chats to open instead of its Primary. */
+      readonly chatId?: string;
+      /** One of this Bot's Tasks to open instead of its Primary. */
+      readonly workEntryId?: string;
     },
   ) => void;
   /** Turns the floating chat into the Orchestrator page in the main window. */
@@ -302,13 +309,16 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       const listResponse = await window.api.workEntries.list({
         projectId: APP_ADVISOR_PROJECT_ID,
       });
+      // A tab without a stored model is a new chat: it starts where every
+      // new Bot chat does (the Default Bot model with Bots on).
+      const newChatStart = configuredBotStartSelection(prefs);
       await Promise.all(
         listResponse.entries.map((entry) =>
           useChatStore
             .getState()
             .loadTabsForTarget(APP_ADVISOR_PROJECT_ID, entry.id, {
-              model: appAdvisorModel,
-              thinkingLevel: appAdvisorThinkingLevel,
+              model: newChatStart.model,
+              thinkingLevel: newChatStart.thinkingLevel,
               pluginSelections: appAdvisorPluginSelections,
               defaultChatInterfaceMode: effectiveAppAdvisorInterfaceMode,
             })
@@ -508,6 +518,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     const opensBotOnly =
       request === undefined ||
       (request.workEntryId === undefined &&
+        request.chatId === undefined &&
         request.newWorkEntry === undefined &&
         request.openSettings === undefined &&
         request.archivedOverview === undefined);
@@ -528,12 +539,27 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       options.contextProjectId === undefined
         ? {}
         : { contextProjectId: options.contextProjectId };
+    const selection = {
+      ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
+      ...(options.workEntryId === undefined
+        ? {}
+        : { workEntryId: options.workEntryId }),
+    };
     if (options.docked) {
-      get().openDocked({ botId, ...context });
+      get().openDocked({ botId, ...context, ...selection });
       return;
     }
+    // Opening the Bot alone focuses its composer, as a bare open does.
+    const opensBotOnly =
+      options.chatId === undefined && options.workEntryId === undefined;
     void window.api.appAdvisor
-      .openWindow({ botId, ...context, focus: true, focusComposer: true })
+      .openWindow({
+        botId,
+        ...context,
+        ...selection,
+        focus: true,
+        focusComposer: opensBotOnly,
+      })
       .then((state) => get().syncWindowState(state))
       .catch((error: unknown) => {
         reportClientAppError(error);

@@ -2950,12 +2950,19 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     filePath,
     repoId,
   ): Promise<TrackedPlanData | null> => {
-    const plan = await importTrackedPlan({
-      projectId,
-      worktreeId,
-      ...(filePath ? { filePath } : {}),
-      ...(repoId ? { repoId } : {}),
-    });
+    const workspace = useProjectsStore
+      .getState()
+      .projects.find((project) => project.id === projectId);
+    const plan = await importTrackedPlan(
+      {
+        projectId,
+        worktreeId,
+        ...(filePath ? { filePath } : {}),
+        ...(repoId ? { repoId } : {}),
+      },
+      // Main stores a single-repo workspace's own id as the root.
+      workspace?.type === 'single-repo' ? projectId : undefined,
+    );
     if (plan) {
       get().commitTrackedPlanUpdate(plan);
       await get().loadTrackedPlans(projectId, worktreeId);

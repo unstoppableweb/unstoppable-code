@@ -30,6 +30,9 @@ import type {
  * feature flag is off, matching its hidden nav entry. `'remote-access'` does
  * the same while remote access is unavailable in this window.
  *
+ * `'voice'` opens Shortcuts while voice features are off; `'dictation'`
+ * opens Voice while they are on (CAN-8467).
+ *
  * With hosted account settings available, `'notifications'` has no rail row
  * and no local page: the overlay opens hosted Notifications instead, and the
  * local section underneath resolves to `'canopy'`.
@@ -42,9 +45,23 @@ export function resolveSettingsSection(
     codeGraphEnabled?: boolean;
     remoteAccessEnabled?: boolean;
     hostedSettingsAvailable?: boolean;
+    voiceEnabled?: boolean;
   } = {},
 ): SettingsSection {
   const migrated = migrateLegacySettingsSection(requested);
+  // With voice features on, Dictation lives on the Voice tab (CAN-8467);
+  // off, the Voice tab is gone and its requests open Shortcuts, which then
+  // holds Dictation again.
+  if (migrated === 'voice' && options.voiceEnabled !== true) {
+    return 'shortcuts';
+  }
+  if (
+    migrated === 'dictation' &&
+    options.voiceEnabled === true &&
+    isVoiceDictationPlatform(platform)
+  ) {
+    return 'voice';
+  }
   if (migrated === 'dictation' && !isVoiceDictationPlatform(platform)) {
     return 'canopy';
   }

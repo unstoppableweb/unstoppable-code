@@ -25,7 +25,11 @@ person's Bot sidebar placement writes (BOTS-08), `core.bots.placement.update`
 their own narrow grant `core.bots.placement.write`, and the person's
 Archive and Unarchive of a custom Bot (BOTS-56), `core.bots.archive` and
 `.unarchive`, under `core.bots.archive.write`, with the read
-`core.bots.archive.progress`. The generic
+`core.bots.archive.progress`, and the Bot monitor listing and the
+person's Stop monitoring (BOTS-21), `core.bots.monitors.list` and
+`core.bots.monitors.stop`, under `core.bots.monitors.write`. App Advisor
+(the Bot window) reaches those two as well, for the monitor listings in a
+Bot's chats and Workflows panel (CAN-8332). The generic
 `core.bots.create`, `.update`, `.pins.set` and `.delete` stay with trusted
 callers. Initialization and client leases stay host-owned.
 

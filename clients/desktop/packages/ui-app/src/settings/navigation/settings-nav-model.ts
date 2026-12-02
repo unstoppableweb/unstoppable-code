@@ -19,15 +19,13 @@ import { parseSettingsPathname, pathSegments } from './settings-path';
 export type SettingsNavIcon = ComponentType<{ size?: number }>;
 
 /**
- * The shared groups. The rail shows one scope at a time: the viewer's
- * account, or the organization being browsed with its activity pages below.
- * Hosts may append their own groups (web adds Admin; desktop renders its
- * local settings groups below these).
+ * The shared groups: the viewer's account, and an organization's setup
+ * pages. Its Timeline, Statistics and Digests are things to read, not
+ * settings (CAN-8439): the app's organization switcher opens them, and
+ * their routes still open. Hosts may add their own groups (web adds Admin;
+ * desktop places its local settings groups after the organization).
  */
-export type SettingsNavGroupId =
-  | 'account'
-  | 'organization'
-  | 'organization-activity';
+export type SettingsNavGroupId = 'account' | 'organization';
 
 export interface SettingsNavRow {
   /** Stable, group-prefixed identity, e.g. `account-security`. */
@@ -52,6 +50,8 @@ export interface SettingsNavGroup<Id extends string = SettingsNavGroupId> {
   /** The group's accessible name, visible heading or not. */
   readonly ariaLabel: string;
   readonly rows: readonly SettingsNavRow[];
+  /** A muted line under the rows, such as who manages the rest. */
+  readonly note?: string;
 }
 
 /** The Settings page row prefix; the page is the rest of the key. */
@@ -69,22 +69,14 @@ const ORGANIZATION_ROW_ORDER: readonly (
   { tab: 'members' },
   { tab: 'groups' },
   { tab: 'projects' },
+  { subtab: 'project-defaults' },
   { tab: 'memory' },
   { tab: 'transcripts' },
   { subtab: 'policies' },
-  { subtab: 'project-defaults' },
-  { subtab: 'connectors' },
   { subtab: 'integrations' },
   { subtab: 'usage' },
   { subtab: 'ai-gateway' },
   { subtab: 'billing' },
-];
-
-/** Pages about the organization's work rather than its setup. */
-const ORGANIZATION_ACTIVITY_TABS: readonly OrganizationSettingsNavTab[] = [
-  'feed',
-  'statistics',
-  'digests',
 ];
 
 function organizationTabRow(
@@ -102,7 +94,11 @@ function organizationTabRow(
   };
 }
 
-function organizationGroups(
+/**
+ * An organization's group: its setup pages, or none when it has no rows
+ * (Personal without its AI gateway page).
+ */
+export function organizationNavGroups(
   organization: OrganizationSettingsNavModel,
 ): SettingsNavGroup[] {
   const visible = new Set(organization.visibleTabs);
@@ -137,34 +133,23 @@ function organizationGroups(
       attention: !settingsDisabled && organization.billingNeedsAttention,
     });
 
-  const activity = ORGANIZATION_ACTIVITY_TABS.filter((tab) =>
-    visible.has(tab),
-  ).map((tab) => organizationTabRow(organization, tab));
-
-  const groups: SettingsNavGroup[] = [];
-  if (rows.length > 0)
-    groups.push({
-      id: 'organization',
-      label: null,
-      ariaLabel: organization.name,
-      rows,
-    });
-  if (activity.length > 0)
-    groups.push({
-      id: 'organization-activity',
-      // The Personal organization has only its activity, so it needs no
-      // second heading under the picker.
-      label: rows.length > 0 ? 'Activity' : null,
-      ariaLabel: rows.length > 0 ? 'Activity' : organization.name,
-      rows: activity,
-    });
-  return groups;
+  return rows.length === 0
+    ? []
+    : [
+        {
+          id: 'organization',
+          label: null,
+          // Personal goes by "Personal", as the picker shows it.
+          ariaLabel:
+            organization.isPersonal === true ? 'Personal' : organization.name,
+          rows,
+        },
+      ];
 }
 
 /**
- * The settings rail's shared groups for the current scope: the account's
- * pages, or the browsed organization's (its setup pages, then its
- * activity). Visibility follows each destination's own page guard; it is
+ * The single-scope rail's shared groups (see `settingsRailModel`): the
+ * account's pages, or the browsed organization's setup pages. Visibility follows each destination's own page guard; it is
  * display policy, never an authorization boundary. `model.adminVisible` is
  * read by hosts that append Admin.
  */
@@ -172,22 +157,29 @@ export function buildSettingsNavGroups(
   model: SettingsNavModel,
 ): readonly SettingsNavGroup[] {
   if (model.organization !== null)
-    return organizationGroups(model.organization);
+    return organizationNavGroups(model.organization);
   return [
     {
       id: 'account',
       label: null,
       ariaLabel: 'Account',
-      rows: visibleAccountNavItems(model.account).map((item) => ({
-        key: `account-${item.key}`,
-        label: item.label,
-        icon: item.icon,
-        href: item.href,
-        disabled: false,
-        attention: false,
-      })),
+      rows: accountNavRows(model.account),
     },
   ];
+}
+
+/** The account's rows, as the flags show them. */
+export function accountNavRows(
+  flags: SettingsNavModel['account'],
+): SettingsNavRow[] {
+  return visibleAccountNavItems(flags).map((item) => ({
+    key: `account-${item.key}`,
+    label: item.label,
+    icon: item.icon,
+    href: item.href,
+    disabled: false,
+    attention: false,
+  }));
 }
 
 /**

@@ -15,9 +15,11 @@ import {
   usePickerSearchKeys,
   Badge,
   Button,
+  CtaLabel,
   DelayedLoadingPlaceholder,
   DialogModal,
   Disclosure,
+  ErrorBanner,
   ErrorState,
   HighlightedSegments,
   Skeleton,
@@ -127,9 +129,15 @@ export interface ImportPlanPickerProps {
   readonly onQueryChange: (query: string) => void;
   /** The file list is loading; suggestions still render. */
   readonly loading: boolean;
-  readonly error?: string | null;
+  /** Why the file list couldn't load. */
+  readonly filesError?: string | null;
   /** An import is running; every import path is inert until it settles. */
   readonly importing: boolean;
+  /**
+   * Why the last import failed, shown as the detail under a fixed message.
+   * `null` once a new import starts.
+   */
+  readonly importError?: string | null;
   readonly onImport: (item: ImportPlanPickerItem) => void;
   readonly onOpenTracked: (planId: string) => void;
   readonly onDismissSuggestion: (suggestion: ImportPlanSuggestion) => void;
@@ -143,6 +151,9 @@ export interface ImportPlanPickerProps {
 }
 
 const PREVIEW_DEBOUNCE_MS = 150;
+const IMPORT_ERROR = "Couldn't import the plan. Try again.";
+/** Both labels the primary takes, so it keeps one width as rows change. */
+const PRIMARY_LABELS = ['Import plan', 'Open plan'] as const;
 const COPY_NOTICE =
   "Saves a copy. Later edits to the file don't update the plan.";
 const BENEFITS = [
@@ -323,8 +334,9 @@ export function ImportPlanPicker({
   query,
   onQueryChange,
   loading,
-  error,
+  filesError,
   importing,
+  importError,
   onImport,
   onOpenTracked,
   onDismissSuggestion,
@@ -335,6 +347,7 @@ export function ImportPlanPicker({
 }: ImportPlanPickerProps): JSX.Element {
   const titleId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  const primaryRef = useRef<HTMLButtonElement>(null);
   const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
@@ -379,10 +392,15 @@ export function ImportPlanPicker({
     inputRef.current?.focus();
   }, []);
 
-  // Disabling the control that started an import would drop focus to the
-  // page, where Escape no longer reaches the dialog.
+  // Browse… and a hidden suggestion's Import turn disabled while importing,
+  // which drops focus out of the dialog, so bring it back to the search box.
+  // The primary stays focused through its busy state; leave it there so a
+  // screen reader announces the import.
   useEffect(() => {
-    if (importing) inputRef.current?.focus();
+    const primary = primaryRef.current;
+    if (importing && primary?.ownerDocument.activeElement !== primary) {
+      inputRef.current?.focus();
+    }
   }, [importing]);
 
   useEffect(() => {
@@ -418,7 +436,10 @@ export function ImportPlanPicker({
     activeKey: selectedItemKey,
     onActiveKeyChange: setSelectedKey,
     onPick: (): void => runPrimary(selectedItem),
-    onEscape: onClose,
+    // The dialog stays open until a running import settles.
+    onEscape: (): void => {
+      if (!importing) onClose();
+    },
     clampEdges: true,
   };
   const handlePickListKeys = usePickerSearchKeys(keyboard);
@@ -449,7 +470,7 @@ export function ImportPlanPicker({
     return (
       // Options stay out of the Tab order: the search box owns keyboard
       // selection. While importing they are aria-disabled, not disabled, so a
-      // focused row keeps focus and Escape still reaches the dialog. The
+      // focused row keeps focus inside the dialog. The
       // selected row is the combobox's active descendant, its keyboard focus,
       // so it keeps DESIGN.md's focus highlight rather than a checkmark.
       <PickerOption
@@ -484,7 +505,7 @@ export function ImportPlanPicker({
 
   const hasRows = items.length > 0;
   const showFilesLoading = loading && files.length === 0;
-  const showEmpty = !hasRows && !showFilesLoading && !error;
+  const showEmpty = !hasRows && !showFilesLoading && !filesError;
 
   return (
     <DialogModal
@@ -495,6 +516,8 @@ export function ImportPlanPicker({
       dataTestId="import-plan-modal"
       maxWidth="4xl"
       placement="top"
+      closeOnBackdrop={!importing}
+      closeButtonDisabled={importing}
       inset="flush"
       scrollableBody={false}
       headerActions={
@@ -522,16 +545,26 @@ export function ImportPlanPicker({
               </span>
             </p>
           </div>
-          <Button
-            variant="primary"
-            size="compact"
-            data-testid="import-plan-primary"
-            disabled={importing || !selectedItem}
-            shortcut={formatShortcut('list-open')}
-            onClick={(): void => runPrimary(selectedItem)}
-          >
-            {selectedTrackedPlanId ? 'Open plan' : 'Import plan'}
-          </Button>
+          {/* No Cancel: it would only repeat the close button and Escape. */}
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant="primary"
+              size="compact"
+              ref={primaryRef}
+              data-testid="import-plan-primary"
+              // `loading` keeps focus on the button and its width steady.
+              loading={importing}
+              loadingLabel="Importing…"
+              disabled={!selectedItem}
+              shortcut={formatShortcut('list-open')}
+              onClick={(): void => runPrimary(selectedItem)}
+            >
+              <CtaLabel
+                label={selectedTrackedPlanId ? 'Open plan' : 'Import plan'}
+                labels={PRIMARY_LABELS}
+              />
+            </Button>
+          </div>
         </div>
       }
     >
@@ -677,7 +710,7 @@ export function ImportPlanPicker({
                 </Skeleton>
               </DelayedLoadingPlaceholder>
             )}
-            {error && <ErrorState space="panel" message={error} />}
+            {filesError && <ErrorState space="panel" message={filesError} />}
             {showEmpty && (
               <div
                 className="px-6 py-8 text-center text-s fg-secondary"
@@ -741,6 +774,17 @@ export function ImportPlanPicker({
             />
           )}
         </Surface>
+        {importError != null && (
+          <div className="shrink-0 px-6 py-3">
+            <ErrorBanner
+              errorSource="import-plan"
+              error={IMPORT_ERROR}
+              details={importError}
+              className=""
+              testId="import-plan-error"
+            />
+          </div>
+        )}
       </div>
     </DialogModal>
   );

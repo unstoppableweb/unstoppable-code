@@ -41,6 +41,7 @@ import type { CreateWorktreeServiceOptions } from '../lib/worktree-service';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import type { WorktreeData } from '../../types';
 import { acquireW5DesktopDeleteGate } from '@canopy/core-platform/w5-process-file-lock';
+import { bindLocalSandboxOwner } from '@canopy/core-platform/local-sandbox/store';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
 import { assertNoConflictingW5Reservation } from './worktree-delete-records';
@@ -216,7 +217,7 @@ export function createRoutedCliWorktree(
                 const worktree = await updateCliWorktreeList(
                   store,
                   workspace.id,
-                  (rows) => {
+                  async (rows) => {
                     // H10: allocate against the authoritative image on each decision attempt.
                     const displayName = makeWorktreeId(
                       [
@@ -285,6 +286,31 @@ export function createRoutedCliWorktree(
                       throw attempt.validationError(
                         new Error('Worktree ID collision'),
                       );
+                    await runWithCapturedWorktreeKeys(
+                      captureNewWorktreeKeys(
+                        workspace.id,
+                        row.uuid,
+                        row.displayName,
+                      ),
+                      () =>
+                        bindLocalSandboxOwner(
+                          getCanopyDataDir(),
+                          {
+                            kind: 'worktree',
+                            projectId: workspace.id,
+                            worktreeId: row.uuid,
+                            worktreeCreatedAt: row.createdAt,
+                            ownerId: row.uuid,
+                          },
+                          getSingleRepoWorktreeDir(workspace.id, row.uuid),
+                        ),
+                    ).catch((error: unknown) => {
+                      throw attempt.validationError(
+                        error instanceof Error
+                          ? error
+                          : new Error(String(error)),
+                      );
+                    });
                     return { rows: decision.worktrees, value: row };
                   },
                 );

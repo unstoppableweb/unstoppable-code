@@ -1,3 +1,5 @@
+import { Tooltip } from '@canopy/ui-shared/components';
+
 import { Stack } from '@canopy/ui-shared/components';
 /**
  * Full-page "Archived and deleted" overview for one workspace.
@@ -447,21 +449,29 @@ export function ArchivedContainersOverviewPage({
               </div>
               <div className="flex flex-col gap-0.5">
                 {visibleLegacyChats.map((chat) => (
-                  <ListRow
+                  <Tooltip
                     key={chat.id}
-                    data-testid={`archived-overview-legacy-row-${chat.id}`}
-                    data-standalone-chat-id={chat.id}
-                    data-archived="true"
-                    onClick={() => openLegacyChat(chat.id)}
-                    icon={<ArchivedStateIcon state="archived" />}
-                    trailing={formatDateOrEmpty(
-                      chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
-                    )}
+                    label={getStandaloneRowLabel(chat)}
+                    clamp
+                    replayBlock
+                    disabled={!getStandaloneRowLabel(chat)}
+                    className="w-full"
+                    allowShrink
                   >
-                    <span title={getStandaloneRowLabel(chat)}>
-                      {getStandaloneRowLabel(chat)}
-                    </span>
-                  </ListRow>
+                    <ListRow
+                      key={chat.id}
+                      data-testid={`archived-overview-legacy-row-${chat.id}`}
+                      data-standalone-chat-id={chat.id}
+                      data-archived="true"
+                      onClick={() => openLegacyChat(chat.id)}
+                      icon={<ArchivedStateIcon state="archived" />}
+                      trailing={formatDateOrEmpty(
+                        chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
+                      )}
+                    >
+                      <span>{getStandaloneRowLabel(chat)}</span>
+                    </ListRow>
+                  </Tooltip>
                 ))}
               </div>
             </div>
@@ -614,12 +624,21 @@ function PendingArchivedRow({
       <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
         <LoadingSpinner tone="secondary" />
       </span>
-      <span
-        className={`${POSTHOG_REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs leading-snug fg-primary/60`}
-        title={displayName}
+      <Tooltip
+        label={displayName}
+        clamp
+        replayBlock
+        disabled={!displayName}
+        className="min-w-0 max-w-full flex-1"
+        allowShrink
       >
-        {displayName}
-      </span>
+        <span
+          tabIndex={0}
+          className={`${POSTHOG_REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs leading-snug fg-primary/60`}
+        >
+          {displayName}
+        </span>
+      </Tooltip>
       <span className="shrink-0 text-2xs fg-secondary">{progressLabel}</span>
     </div>
   );
@@ -681,40 +700,59 @@ function ArchivedOverviewRow({
       trailing={
         <>
           {pullRequestIndicator !== null && (
-            <span
-              data-testid={`archived-overview-pr-${container.id}`}
-              title={pullRequestIndicator.tooltip}
-              aria-label={pullRequestIndicator.tooltip}
-              className="flex shrink-0 items-center fg-secondary"
+            <Tooltip
+              replayBlock
+              label={pullRequestIndicator.tooltip}
+              clamp={false}
+              disabled={!pullRequestIndicator.tooltip}
+              className="min-w-0 max-w-full"
             >
-              <GitPullRequestIcon size="xs" />
-            </span>
+              <span
+                data-testid={`archived-overview-pr-${container.id}`}
+                aria-label={pullRequestIndicator.tooltip}
+                className="flex shrink-0 items-center fg-secondary"
+              >
+                <GitPullRequestIcon size="xs" />
+              </span>
+            </Tooltip>
           )}
           {changesBadge !== null && (
-            <span
-              data-testid={`archived-overview-diff-${container.id}`}
-              title={getArchivedGitChangesTooltip(changesBadge)}
-              aria-label={getArchivedGitChangesTooltip(changesBadge)}
-              className="shrink-0"
+            <Tooltip
+              replayBlock
+              label={getArchivedGitChangesTooltip(changesBadge)}
+              clamp={false}
+              disabled={!getArchivedGitChangesTooltip(changesBadge)}
+              className="min-w-0 max-w-full"
             >
-              <DiffCounts
-                compact
-                stats={{
-                  insertions: changesBadge.insertions,
-                  deletions: changesBadge.deletions,
-                }}
-              />
-            </span>
+              <span
+                data-testid={`archived-overview-diff-${container.id}`}
+                aria-label={getArchivedGitChangesTooltip(changesBadge)}
+                className="shrink-0"
+              >
+                <DiffCounts
+                  compact
+                  stats={{
+                    insertions: changesBadge.insertions,
+                    deletions: changesBadge.deletions,
+                  }}
+                />
+              </span>
+            </Tooltip>
           )}
-          <span
-            data-testid={`archived-overview-size-${container.id}`}
-            className="shrink-0 text-2xs tabular-nums fg-secondary"
-            title="Measured archive footprint; retained Git objects may be shared"
+          <Tooltip
+            label="Measured archive footprint; retained Git objects may be shared"
+            clamp={false}
+            className="min-w-0 max-w-full"
           >
-            {diskUsageBytes !== null
-              ? `${diskUsageComplete ? '' : 'At least '}${formatByteSize(diskUsageBytes, { precision: 'adaptive' })}`
-              : '…'}
-          </span>
+            <span
+              data-testid={`archived-overview-size-${container.id}`}
+              className="shrink-0 text-2xs tabular-nums fg-secondary"
+            >
+              {diskUsageBytes !== null
+                ? `${diskUsageComplete ? '' : 'At least '}${formatByteSize(diskUsageBytes, { precision: 'adaptive' })}`
+                : '…'}
+            </span>
+          </Tooltip>
         </>
       }
       date={stateDate}

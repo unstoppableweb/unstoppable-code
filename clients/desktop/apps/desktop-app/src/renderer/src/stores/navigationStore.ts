@@ -1338,6 +1338,25 @@ export const useNavigationStore = create<NavigationState>(
       set({ pluginsBrowseSectionId: sectionId });
     },
     openSettings: (section, options): void => {
+      // Plugins and MCP servers are managed in Customize (CAN-8438), so
+      // requests for their old sections (deep links, App Advisor, campaigns)
+      // open it there. Without Customize, their aliases open Advanced, which
+      // keeps this computer's plugin and MCP settings.
+      if (
+        (section === 'plugins' || section === 'mcp') &&
+        isPageAvailable('plugins')
+      ) {
+        get().openPluginsNavigation(
+          section === 'plugins'
+            ? {
+                kind: 'management',
+                section: 'installed',
+                statusFilter: 'active',
+              }
+            : { kind: 'management', section: 'mcp' },
+        );
+        return;
+      }
       set({
         settingsOpen: true,
         settingsInitialSection: section,
@@ -1378,8 +1397,7 @@ export const useNavigationStore = create<NavigationState>(
         get().openSettings('experiments', { scrollTo: options?.scrollTo });
         return;
       }
-      // Desktop keeps Plugins and MCP servers in its own sections, beside its
-      // device settings.
+      // Plugins and MCP servers open in Customize; see `openSettings`.
       if (
         route.scope === 'account' &&
         (route.page === 'plugins' || route.page === 'mcp')

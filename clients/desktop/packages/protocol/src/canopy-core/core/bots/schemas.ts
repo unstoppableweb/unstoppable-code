@@ -150,6 +150,40 @@ export const BotArchiveProgressResultSchema = z.strictObject({
   steps: z.array(BotArchiveStepSchema).nullable(),
 });
 
+/**
+ * The person's view of Bot monitors (BOTS-21): every monitor of a live Bot,
+ * for the sidebar creator mark and the monitor listings.
+ */
+export const BotMonitorsListParamsSchema = z.strictObject({});
+
+const monitorTaskId = z.string().min(1).max(512);
+
+/** One active monitor: a Bot following one project task. */
+export const BotMonitorSchema = z.strictObject({
+  botId: BotIdSchema,
+  projectId: monitorTaskId,
+  taskId: monitorTaskId,
+  title: z.string().max(512).nullable(),
+  /** `creation`: the Bot created the task; `bot`: the Bot started it later. */
+  startedBy: z.enum(['creation', 'bot']),
+  startedAt: z.iso.datetime({ offset: true }),
+});
+
+export const BotMonitorsListResultSchema = z.strictObject({
+  monitors: z.array(BotMonitorSchema),
+});
+
+/** The person stops one Bot's monitor of one task. Converges. */
+export const BotMonitorStopParamsSchema = z.strictObject({
+  botId: BotIdSchema,
+  projectId: monitorTaskId,
+  taskId: monitorTaskId,
+});
+
+export const BotMonitorStopResultSchema = z.strictObject({
+  state: z.enum(['stopped', 'not_monitoring']),
+});
+
 export const BotListResultSchema = z.strictObject({
   bots: z.array(BotRecordSchema),
 });
@@ -184,3 +218,12 @@ export type BotArchiveResult = z.output<typeof BotArchiveResultSchema>;
 export type BotArchiveProgressResult = z.output<
   typeof BotArchiveProgressResultSchema
 >;
+export type BotMonitor = z.output<typeof BotMonitorSchema>;
+export type BotMonitorsListParams = z.output<
+  typeof BotMonitorsListParamsSchema
+>;
+export type BotMonitorsListResult = z.output<
+  typeof BotMonitorsListResultSchema
+>;
+export type BotMonitorStopParams = z.output<typeof BotMonitorStopParamsSchema>;
+export type BotMonitorStopResult = z.output<typeof BotMonitorStopResultSchema>;

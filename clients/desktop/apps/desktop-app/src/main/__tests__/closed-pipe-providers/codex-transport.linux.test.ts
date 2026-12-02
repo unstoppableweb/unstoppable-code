@@ -173,3 +173,90 @@ nativeTest.each(['before', 'during'] as const)(
   },
   15_000,
 );
+
+// CAN-7947 irreversible-effect census, Codex stdin write: a remote steer's
+// pairing check runs after the wait for the transport to initialize, at the
+// last synchronous point before turn/steer is written. Unpaired during that
+// wait, nothing reaches the app-server.
+class PairingRemovedError extends Error {}
+
+nativeTest(
+  'Codex writes no turn/steer whose pairing check fails after the initialization wait',
+  async () => {
+    const child = nativePipeChild('codex', 'replacement');
+    const connection = new CodexAppServerConnection('steer-guard', {}, [], {
+      environmentPolicy: 'restricted',
+    });
+    const owner: CodexAppServerConnectionOwner = {
+      hasActiveTurn: () => false,
+      getActiveTurnInterruptTarget: () => null,
+      cancelPendingTurnStart: jest.fn(),
+      rejectActiveTurn: jest.fn(),
+      markProcessSuspended: jest.fn(),
+      markProcessFailed: jest.fn(),
+      handleConnectionNotification: jest.fn(),
+      handleRequestUserInput: jest.fn().mockResolvedValue(undefined),
+      handleDynamicToolCall: jest.fn().mockResolvedValue(undefined),
+      handleApprovalRequest: jest.fn().mockResolvedValue(undefined),
+      handleMcpElicitation: jest.fn().mockResolvedValue(undefined),
+    };
+    connection.registerOwner(owner, { onProcessError: jest.fn() });
+    const spawn = jest.mocked(childProcess.spawn);
+    spawn.mockImplementation(() => {
+      throw new Error('Unexpected automatic worker spawn');
+    });
+    spawn.mockReturnValueOnce(child.child);
+    let paired = true;
+    try {
+      const steer = connection
+        .request(
+          'turn/steer',
+          {
+            threadId: 'fixture-thread',
+            expectedTurnId: 'fixture-turn',
+            input: [{ type: 'text', text: 'steer', text_elements: [] }],
+          },
+          {
+            owner,
+            beforeSend: (): void => {
+              if (!paired) throw new PairingRemovedError();
+            },
+          },
+        )
+        .then(
+          () => 'written',
+          (error: unknown) => error,
+        );
+      // Unpaired while the request waits for the transport to initialize.
+      paired = false;
+      await expect(bounded(steer)).resolves.toBeInstanceOf(PairingRemovedError);
+      // A later request's round trip on the same stdin orders the frames.
+      await expect(
+        bounded(
+          connection.request(
+            'account/read',
+            { refreshToken: false },
+            { owner },
+          ),
+        ),
+      ).resolves.toEqual({ fixture: true });
+      child.send('fence');
+      await child.waitFor('child:fence');
+      expect(
+        child.events
+          .filter((event) => event.event === 'child:frame')
+          .map((event) => event.method),
+      ).toEqual(['initialize', 'initialized', 'account/read']);
+      child.send('release');
+      child.child.stdin.end();
+      await bounded(child.closed);
+      await bounded(connection.terminateForFinalRelease());
+    } finally {
+      await child.cleanup();
+      await bounded(connection.terminateForFinalRelease());
+      spawn.mockReset();
+      child.evidence();
+    }
+  },
+  15_000,
+);

@@ -28,6 +28,8 @@ import {
   DESKTOP_ONE_WINDOW_MODE,
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
+  VOICE_CALL_EVENT_CHANNEL,
+  VOICE_CALL_SIGNAL_CHANNEL,
   decodeCanonicalBase64url,
   hostedDelegationSigningBytes,
   type HostedFirstPartyClient,
@@ -61,6 +63,16 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
   pairRevoke: true,
 };
 
+/**
+ * Tunneled channels only a phone may use: a voice call needs the phone as
+ * microphone and speaker. Desktop controllers, which otherwise keep every
+ * `tunnel` channel, are refused them; no other list names them.
+ */
+const MOBILE_ONLY_CHANNELS: ReadonlySet<string> = new Set([
+  VOICE_CALL_SIGNAL_CHANNEL,
+  VOICE_CALL_EVENT_CHANNEL,
+]);
+
 const RESTRICTED_CHANNELS: Readonly<
   Record<Exclude<DeviceKind, 'desktop'>, ReadonlySet<string>>
 > = {
@@ -79,7 +91,7 @@ export function controllerMayUseChannel(
   disposition: (channel: string) => RemoteChannelDisposition,
 ): boolean {
   if (disposition(channel) !== 'tunnel') return false;
-  if (kind === 'desktop') return true;
+  if (kind === 'desktop') return !MOBILE_ONLY_CHANNELS.has(channel);
   return RESTRICTED_CHANNELS[kind].has(channel);
 }
 
@@ -204,7 +216,8 @@ function nestedKind(args: readonly unknown[], field: string): string | null {
 /**
  * Whether a controller may send each Mod surface command kind. Composer
  * reads and fills stay on the host's own desktop (CAN-7436), so no
- * controller of any kind sends a `composer-answer`. The record is
+ * controller of any kind sends a `composer-answer` or reports its composer
+ * use with `composer-use`. The record is
  * exhaustive, so a new kind fails to compile until someone decides whether
  * controllers may send it.
  */
@@ -222,6 +235,7 @@ const CONTROLLER_SURFACE_COMMANDS: Readonly<
   focus: true,
   resend: true,
   'composer-answer': false,
+  'composer-use': false,
 };
 
 /**

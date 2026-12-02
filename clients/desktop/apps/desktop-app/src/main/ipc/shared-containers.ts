@@ -145,7 +145,6 @@ import { getSharedContainerReconciliationService } from '../shared-containers/re
 import { getSharedContainerReader } from '../shared-containers/read/reader';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { getSharedContainerInboxWatcher } from '../services/shared-container-inbox-watcher';
-import { getObservabilityService } from '../observability';
 import { registerIpcHandler } from './register';
 import {
   removeSharedContainerRunEnvironment,
@@ -181,31 +180,6 @@ function telemetryContainerType(
   if (value === 'CODE_WORKTREE') return 'WORKTREE';
   if (value === 'COWORK_WORK_ENTRY') return 'COWORK';
   return value === 'CLOUD_CHAT' ? 'CLOUD_CHAT' : undefined;
-}
-
-function recordSharedContainerPreviewFailure(
-  request: SharedContainerPreviewRequest,
-  error: unknown,
-): void {
-  try {
-    getObservabilityService().recordSessionDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'shared_container_preview_failure',
-      sessionKey: `${request.projectId}/${request.worktreeId}/${sharedContainerOwnerKey(request.organizationId)}`,
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-      chatId: '',
-      providerType: 'unknown',
-      ...(request.organizationId !== undefined
-        ? { sharedContainerOrganizationId: request.organizationId }
-        : {}),
-      sharedContainerType: request.containerType,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  } catch {
-    // A diagnostic must never replace the original preview failure.
-  }
 }
 
 async function serializeGrantMutation<T>(
@@ -757,9 +731,7 @@ export function registerSharedContainerHandlers(runtime: {
         },
       );
     } catch (error) {
-      const cause = sharedContainerScopeCause(error);
-      recordSharedContainerPreviewFailure(request, cause);
-      throw cause;
+      throw sharedContainerScopeCause(error);
     }
   });
 

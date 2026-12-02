@@ -8,13 +8,7 @@
  * reveal-in-finder and delete actions, and the section imports by picker
  * and drop. No file's picture is read for the list.
  */
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  type DragEvent,
-  type JSX,
-} from 'react';
+import { useCallback, useEffect, useMemo, type JSX } from 'react';
 import type { WorkspaceAttachmentItem } from '@canopy/desktop-shared/types';
 import {
   AttachmentsSectionBody,
@@ -23,7 +17,6 @@ import {
   type AttachmentListRow,
   type AttachmentsSource,
 } from '@canopy/ui-app/attachments';
-import { GuestFilesState } from '@canopy/ui-app/guest-files';
 import {
   useDesktopFilesGuestGate,
   type DesktopFilesGuestGate,
@@ -50,7 +43,6 @@ import {
   createClipboardAttachments,
 } from '@/lib/chatAttachments';
 import { PREVIEWABLE_IMAGE_FILENAME, VIDEO_FILENAME } from '@/lib/file-type';
-import { dataTransferHasFiles } from '@/lib/terminal-file-drop';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
 import { webCoreLocalId } from '@/lib/chat-authority';
@@ -113,17 +105,13 @@ function useLocalAttachmentsHeaderChrome({
   subtitle: string | undefined;
   collapsedIconColor: CollapsedIconColor;
 } {
-  const { status } = useDesktopFilesGuestGate();
   const count = useWorkspaceItemsStore(
     (state) => state.attachments[`${projectId}/${worktreeId}`]?.length ?? 0,
   );
   return {
-    hasContent: status === 'signed-in' && count > 0,
-    subtitle:
-      status === 'signed-in' && count > 0
-        ? `${count} file${count !== 1 ? 's' : ''}`
-        : undefined,
-    collapsedIconColor: status === 'signed-in' && count > 0 ? 'amber' : 'muted',
+    hasContent: count > 0,
+    subtitle: count > 0 ? `${count} file${count !== 1 ? 's' : ''}` : undefined,
+    collapsedIconColor: count > 0 ? 'amber' : 'muted',
   };
 }
 
@@ -145,58 +133,17 @@ function LocalAttachmentsSection({
   projectId,
   worktreeId,
 }: ActivitySectionRenderProps): JSX.Element {
-  const gate = useDesktopFilesGuestGate(`${projectId}/${worktreeId}`);
-  const readOnly = useWorkspaceIsReadOnly();
-  if (gate.status === 'signed-in') {
-    return (
-      <AuthenticatedAttachmentsSection
-        projectId={projectId}
-        worktreeId={worktreeId}
-        gate={gate}
-      />
-    );
-  }
-  const handleDrop = (event: DragEvent<HTMLElement>): void => {
-    if (!dataTransferHasFiles(event.dataTransfer)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    gate.interceptAttachment();
-  };
-  const preventFileNavigation = (event: DragEvent<HTMLElement>): void => {
-    if (!dataTransferHasFiles(event.dataTransfer)) return;
-    event.preventDefault();
-    event.stopPropagation();
-  };
+  // This computer's attachment folder needs no account, so the gate only
+  // fences work started before a scope switch.
+  const gate = useDesktopFilesGuestGate(`${projectId}/${worktreeId}`, {
+    requireAccount: false,
+  });
   return (
-    <PanelSection
-      icon={<CentralAttachmentIcon size="sm" />}
-      title="Attachments"
-      collapsedIconColor="muted"
-      hasExpandableContent={gate.status === 'guest'}
-      headerAction={
-        readOnly ? undefined : (
-          <HeaderActionButton
-            iconOnly
-            aria-label="Import attachments"
-            data-testid="workspace-attachments-import"
-            onClick={gate.onSignIn}
-          >
-            <PlusIcon />
-          </HeaderActionButton>
-        )
-      }
-      framelessBody="flex"
-    >
-      <div
-        data-testid="workspace-attachments-dropzone"
-        onDrop={handleDrop}
-        onDragOver={preventFileNavigation}
-      >
-        {gate.status === 'guest' ? (
-          <GuestFilesState onSignIn={gate.onSignIn} />
-        ) : null}
-      </div>
-    </PanelSection>
+    <AuthenticatedAttachmentsSection
+      projectId={projectId}
+      worktreeId={worktreeId}
+      gate={gate}
+    />
   );
 }
 
@@ -513,7 +460,7 @@ function AuthenticatedAttachmentsSection({
       {...(readOnly
         ? {}
         : {
-            actionOnlyLabel: 'Import attachment',
+            actionOnlyLabel: 'Add attachments',
             actionOnlyCardProps: cardDrag.handlers,
           })}
       headerAction={
@@ -521,7 +468,7 @@ function AuthenticatedAttachmentsSection({
           <HeaderActionButton
             iconOnly
             onClick={handleImport}
-            aria-label="Import attachments"
+            aria-label="Add attachments"
             data-testid="workspace-attachments-import"
           >
             <PlusIcon />

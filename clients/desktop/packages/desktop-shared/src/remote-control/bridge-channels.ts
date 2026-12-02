@@ -30,6 +30,8 @@ export type RemoteBridgeResultMessage =
       id: number;
       ok: false;
       message: string;
+      /** The decoded app error's code (CAN-8365); main checks the catalog. */
+      appErrorCode?: string;
       coworkFolderMissing?: CoworkFolderMissing;
       operationFailure?: RemoteOperationFailure;
     };

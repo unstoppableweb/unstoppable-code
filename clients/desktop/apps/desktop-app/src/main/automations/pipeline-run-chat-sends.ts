@@ -5,6 +5,11 @@ import type {
   PipelineChatSendRecord,
 } from '@canopy/execution-engine/types/pipeline';
 import { listExecutionChatSends } from '@canopy/execution-engine/node/pipelines/executor/chat-sends';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { logMainProcessError } from '../lib/main-process-logging';
 
@@ -23,7 +28,9 @@ export type AutomationRunChatFields = Pick<
  * The run-result fields for a chat a pipeline sent to, in the shape the
  * automation chat actions use (CAN-5381): a bot chat as `appAdvisorChatId`, a
  * Cowork chat as `standaloneChatId` and `projectId`, and a code project chat
- * as its `projectId`/`worktreeId`/`chatId`. Always `userMessageId`.
+ * as its `projectId`/`worktreeId`/`chatId`. Always `userMessageId`. A custom
+ * Bot's chat also names that Bot's workspace as `projectId`, so the run's Go
+ * to chat opens that Bot on it (CAN-8614); the default Bot's stays as it was.
  */
 export function automationRunResultFromChatSend(
   record: PipelineChatSendRecord,
@@ -31,7 +38,13 @@ export function automationRunResultFromChatSend(
 ): AutomationRunChatFields {
   const { address, userMessageId } = record;
   if (address.kind === 'bot')
-    return { appAdvisorChatId: address.chatId, userMessageId };
+    return {
+      appAdvisorChatId: address.chatId,
+      ...(isBotId(address.botId) && address.botId !== APP_ADVISOR_BOT_ID
+        ? { projectId: projectIdForBotId(address.botId) }
+        : {}),
+      userMessageId,
+    };
   if (projectType === 'cowork')
     return {
       standaloneChatId: address.chatId,

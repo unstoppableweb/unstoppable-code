@@ -68,6 +68,7 @@ import {
   LifetimeLimitNotice,
   RemoteControlModelPicker,
   useClaudeModBandKinds,
+  readChatSelection,
   useClaudeModComposerAnswerer,
   useClaudeModSurfaceToasts,
   type ClaudeModComposerAnswerer,
@@ -124,6 +125,7 @@ import {
   type ComposerQuestionDelivery,
 } from './useComposerQuestionPrompt';
 import { SecretRequestComposerPrompt } from './SecretRequestComposerPrompt';
+import { placeClaudeModFill } from './claude-mod-fill-take-back';
 import {
   AgentSecretsComposerControl,
   AgentSecretsComposerRestartNotice,
@@ -228,16 +230,28 @@ import { brandText, getBrandSourceRepository } from '@/lib/brand';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { localComposerPluginControls } from '@/lib/paired-computer-scope-capabilities';
 import { isWebCoreScope, webCoreLocalId } from '@/lib/chat-authority';
-import { loadPairedComputerModels } from '@/stores/chat/paired-computer';
+import {
+  readPairedAvailabilityAgain,
+  registerPairedAvailabilityTarget,
+} from '@/paired-computers/paired-computers-sidebar-store';
+import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { usePairedApprovalModeDefault } from './usePairedApprovalModeDefault';
+import { composerEffortControl } from './composerEffortControl';
 import {
   pairedComputerModelLabel,
-  pairedComputerModelList,
+  pairedChatThinkingLevels,
   pairedComputerPickerModels,
+  pairedCatalogNotice,
+  pairedComputerProviderAvailability,
+  pairedPickedRoute,
+  pairedPickerLockedHarness,
+  pairedTaskCatalog,
   usePairedComputerModelCatalogStore,
 } from '@/stores/chat/paired-computer/model-catalog';
 import { CloudChatPluginsPicker } from '@/cloud-chats/CloudChatPluginsPicker';
+import { PairedChatPluginsPicker } from '@/paired-computers/PairedChatPluginsPicker';
 import { CloudTaskCreationNotice } from '@/cloud-chats/CloudTaskCreationNotice';
 import {
   CloudChatDeletedNotice,
@@ -450,7 +464,6 @@ import {
   restoreRejectedComposerInputs,
   settleAcceptedComposerRecovery,
 } from '@/stores/composerRecoveryStore';
-import { readChatSelection } from '@/lib/claude-mod-chat-selection';
 import { draftHasContent } from '@/lib/chat-draft-content';
 import { useHeldQueueComposerRecovery } from '@/hooks/useHeldQueueComposerRecovery';
 import { useCatchingUpLag } from '@/stores/ingestionLagStore';
@@ -522,7 +535,6 @@ import {
   type ComposerDensity,
   buildEditorValueFromMessage,
   createChatEditor,
-  fillEditorDraft,
   focusEditor,
   readEditorDraft,
   resetEditor,
@@ -583,6 +595,11 @@ import { resolveComposerPendingPlanExit } from './resolveComposerPendingPlanExit
 import { ChatDropOverlay } from './ChatDropOverlay';
 import { useChatFileDrop } from './useChatFileDrop';
 import { VoiceRecordingRow } from './VoiceRecordingRow';
+import {
+  ComposerVoiceModeButton,
+  ComposerVoiceModeRow,
+  useComposerVoiceMode,
+} from '@canopy/ui-app/voice';
 import {
   type ComposerActionHandlers,
   runComposerAction,
@@ -724,7 +741,9 @@ import {
 import {
   planUsageLimitResume,
   readUsageLimitResumeInterruption,
-  sameUsageLimitResumeInterruption,
+  readUsageLimitResumeRecord,
+  usageLimitResumeClickReply,
+  usageLimitResumeReadReply,
 } from '@/lib/usageLimitResumePlan';
 import { USAGE_LIMIT_RESUME_COPY } from '@canopy/ui-shared/components';
 import { USAGE_RESUME_NOT_PENDING } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
@@ -1139,10 +1158,26 @@ function ChatInputContent({
   );
   const [, setSelectionRevision] = useState(0);
   const tabId = tab?.id;
+  // The tab the editor shows now, for the change handler. A tab switch
+  // restores the incoming draft in a layout effect, before Slate installs
+  // this render's handler, so a handler's own `tabId` can be the outgoing
+  // tab's (its draft would get the incoming text).
+  const shownTabIdRef = useRef(tabId);
+  shownTabIdRef.current = tabId;
   const messageHistoryNavigationRef =
     useRef<MessageHistoryNavigationState | null>(null);
   const historyNavigationProgrammaticChangeRef = useRef(false);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
+  // The same element as state, for a hook that must follow the read-only
+  // and editable layouts swapping it.
+  const [composerRoot, setComposerRoot] = useState<HTMLDivElement | null>(null);
+  const attachComposerRoot = useCallback(
+    (element: HTMLDivElement | null): void => {
+      composerRootRef.current = element;
+      setComposerRoot(element);
+    },
+    [],
+  );
 
   const getDraftForSave = useCallback(
     (draftTabId: string | null, fallbackDraft: Descendant[]): Descendant[] => {
@@ -1171,6 +1206,15 @@ function ChatInputContent({
   // A separate cleanup below saves the current draft when the composer
   // unmounts, such as when a file tab becomes active.
   const prevTabIdRef = useRef<string | null>(null);
+  // Whether this composer is mounted: a Mod fill's take-back may undo in
+  // this editor only while it is.
+  const composerMountedRef = useRef(false);
+  useEffect(() => {
+    composerMountedRef.current = true;
+    return (): void => {
+      composerMountedRef.current = false;
+    };
+  }, []);
   useLayoutEffect(() => {
     if (isEditingQueued) {
       // Edit-mode editor is seeded from `editingState.initialText`; drafts
@@ -1802,6 +1846,12 @@ function ChatInputContent({
   const readOnly = tab?.readOnly ?? false;
   const filesGuestGate = useDesktopFilesGuestGate(
     `${(targetOverride ?? selectedWorktree)?.projectId}/${(targetOverride ?? selectedWorktree)?.worktreeId}/${targetOverride?.chatId ?? tabId}/${readOnly}`,
+    // Only a cloud chat's files live in Canopy Cloud and need an account.
+    {
+      requireAccount: isWebCoreScope(
+        (targetOverride ?? selectedWorktree)?.projectId ?? '',
+      ),
+    },
   );
   const staleSessionDetected = tab?.staleSessionDetected;
   const pluginSelections = tab?.pluginSelections;
@@ -2619,6 +2669,7 @@ function ChatInputContent({
             !isPairedComputerId(composerProjectId))
         )
           void setModelSelectionMode('manual', switchTarget);
+        const timedOut = { unconfirmed: false };
         const switched = await setModelAndWait(
           model,
           switchTarget,
@@ -2626,6 +2677,9 @@ function ChatInputContent({
           billingFramework,
           {
             isStillWanted: continuePick.isStillWanted,
+            onUnconfirmed: () => {
+              timedOut.unconfirmed = true;
+            },
             switchesProvider: true,
             notice: {
               id: nextMsgId(),
@@ -2635,6 +2689,12 @@ function ChatInputContent({
           },
         );
         if (continueRunIdRef.current !== runId) return;
+        // A paired computer that didn't answer in time may have switched:
+        // the chat's notice says so, and its re-read shows the model.
+        if (timedOut.unconfirmed) {
+          setContinuePick(undefined);
+          return;
+        }
         if (!switched) {
           // `setModelAndWait` answers false for a refusal, not a failure.
           setContinueErrorUnrecorded(true);
@@ -2781,6 +2841,11 @@ function ChatInputContent({
       : undefined;
   const nonLocalProject =
     webCoreProjectId !== undefined || pairedComputerProjectId !== undefined;
+  const localPluginControls = localComposerPluginControls({
+    canChangePluginSelections,
+    cloud: webCoreProjectId !== undefined,
+    paired: pairedComputerProjectId !== undefined,
+  });
   // The local chat's held agent secrets (U3): the Secrets chip and Codex's
   // Restart to apply. Cloud chats list theirs through the web core (U5).
   const localAgentSecrets = useChatAgentSecrets(
@@ -2913,6 +2978,27 @@ function ChatInputContent({
   const cloudTabId = webCoreProjectId === undefined ? undefined : tab?.id;
   const cloudChatId =
     cloudTabId === undefined ? null : webCoreChatId(cloudTabId);
+  // A paired chat picks from that computer's catalog (CAN-8379), where that
+  // computer announces both `settings` and `pluginCatalog`.
+  const pairedPluginsTarget = useMemo(
+    () =>
+      pairedComputerProjectId !== undefined &&
+      composerWorktreeId !== undefined &&
+      tab?.id !== undefined &&
+      canChangePluginSelections
+        ? {
+            projectId: pairedComputerProjectId,
+            worktreeId: composerWorktreeId,
+            chatId: tab.id,
+          }
+        : null,
+    [
+      canChangePluginSelections,
+      composerWorktreeId,
+      pairedComputerProjectId,
+      tab?.id,
+    ],
+  );
   const cloudPluginsTarget = useMemo(() => {
     if (webCoreProjectId === undefined || cloudTabId === undefined) return null;
     const workspaceId = webCoreLocalId(webCoreProjectId);
@@ -3026,17 +3112,51 @@ function ChatInputContent({
       : effectiveProviderType
         ? modelConfigForProviderSupportsFastMode(effectiveProviderType)
         : false);
+  // Which providers the paired computer can run for this task, so its
+  // Cursor, Copilot, Antigravity and OpenCode rows open when ready there
+  // (CAN-8351): the sidebar store reads that computer's snapshot for this
+  // task while this chat is open. Its release drops this composer's task only.
   useEffect(() => {
-    if (pairedComputerProjectId !== undefined) {
-      void loadPairedComputerModels(pairedComputerProjectId);
-    }
-  }, [pairedComputerProjectId]);
-  const pairedComputerModels = usePairedComputerModelCatalogStore(
-    useShallow((state) =>
+    const project =
+      pairedComputerProjectId === undefined
+        ? null
+        : pairedComputerAddress(pairedComputerProjectId);
+    const worktree =
+      composerWorktreeId === undefined
+        ? null
+        : pairedComputerAddress(composerWorktreeId);
+    if (project === null || worktree?.deviceId !== project.deviceId)
+      return undefined;
+    return registerPairedAvailabilityTarget(project.deviceId, {
+      workspaceLocalId: project.localId,
+      worktreeLocalId: worktree.localId,
+    });
+  }, [composerWorktreeId, pairedComputerProjectId]);
+  const pairedProviderAvailability = usePairedComputerModelCatalogStore(
+    (state) =>
       pairedComputerProjectId === undefined
         ? undefined
-        : pairedComputerModelList(state, pairedComputerProjectId),
-    ),
+        : pairedComputerProviderAvailability(state, pairedComputerProjectId),
+  );
+  // The open task's catalog, from that computer's own snapshot for it
+  // (CAN-8352): undefined while its read is out, 'failed' when it failed.
+  const pairedTask = usePairedComputerModelCatalogStore((state) =>
+    pairedComputerProjectId === undefined
+      ? undefined
+      : pairedTaskCatalog(state, pairedComputerProjectId, composerWorktreeId),
+  );
+  const pairedComputerModels = Array.isArray(pairedTask)
+    ? pairedTask
+    : undefined;
+  const pairedCatalogState = useMemo(
+    () =>
+      pairedComputerProjectId === undefined
+        ? undefined
+        : pairedCatalogNotice(pairedTask, (): void => {
+            const device = pairedComputerAddress(pairedComputerProjectId);
+            if (device !== null) readPairedAvailabilityAgain(device.deviceId);
+          }),
+    [pairedComputerProjectId, pairedTask],
   );
   const pairedComputerPickerRows = useMemo(
     () =>
@@ -3051,12 +3171,9 @@ function ChatInputContent({
   const handlePairedModelChange = useCallback(
     (modelId: ChatModel, harness?: ModelHarness): void => {
       if (scopeCapabilities.chatModelChange !== true) return;
-      const option = pairedComputerModels?.find((row) => row.id === modelId);
-      const pickedProvider =
-        harness ??
-        (option === undefined || option.provider === 'unknown'
-          ? undefined
-          : option.provider);
+      // The route the paired computer runs the pick on (CAN-8352).
+      const { provider: pickedProvider, harness: routedHarness } =
+        pairedPickedRoute(pairedComputerModels, modelId, harness);
       if (
         tab?.id !== undefined &&
         pickedProvider !== undefined &&
@@ -3067,13 +3184,13 @@ function ChatInputContent({
           tabId: tab.id,
           model: modelId,
           provider: pickedProvider,
-          ...(harness ? { executionHarness: harness } : {}),
+          ...(routedHarness ? { executionHarness: routedHarness } : {}),
         });
         return;
       }
       // No separate Auto-off write: the paired computer turns Auto off only
       // when it takes the model, so a refused pick leaves Auto as it was.
-      void setModelAndWait(modelId, targetOverride, harness);
+      void setModelAndWait(modelId, targetOverride, routedHarness);
     },
     [
       opensProviderChangeDialog,
@@ -3084,16 +3201,42 @@ function ChatInputContent({
       targetOverride,
     ],
   );
-  const pairedComputerLabel = usePairedComputerModelCatalogStore((state) =>
+  const pairedLockedHarness =
     pairedComputerProjectId === undefined
       ? undefined
-      : pairedComputerModelLabel(state, pairedComputerProjectId, model),
+      : pairedPickerLockedHarness({
+          capturedHarness: tab?.capturedHarness,
+          executionHarness: tab?.executionHarness,
+          providerType: tab?.providerType,
+        });
+  const pairedComputerLabel =
+    pairedComputerProjectId === undefined
+      ? undefined
+      : pairedComputerModelLabel(pairedComputerModels, model);
+  // A paired computer's chat offers the levels from its one source
+  // (CAN-8142): what that computer lists for the model, else the defaults
+  // of the harness that runs the chat, else none.
+  const pairedChatLevels = useMemo(
+    () =>
+      pairedComputerProjectId === undefined
+        ? undefined
+        : pairedChatThinkingLevels(pairedComputerModels, {
+            model,
+            capturedHarness: tab?.capturedHarness,
+            executionHarness: tab?.executionHarness,
+            providerType: tab?.providerType,
+          }),
+    [
+      model,
+      pairedComputerModels,
+      pairedComputerProjectId,
+      tab?.capturedHarness,
+      tab?.executionHarness,
+      tab?.providerType,
+    ],
   );
   // The Codex speed route is this computer's: non-local chats never read it.
   const localSpeedControl = supportsFastMode && !nonLocalProject;
-  // A cloud model that runs fast mode without effort levels gets the
-  // speed-only panel.
-  const cloudSpeedOnly = supportsFastMode && webCoreProjectId !== undefined;
   // Thinking controls follow the captured (locked) or effective execution
   // harness — a Codex-harnessed gateway/Ollama model shows Codex effort
   // semantics — while billing, fast-mode, and source-specific affordances
@@ -3111,6 +3254,7 @@ function ChatInputContent({
   const aiCreditsRouted = tab ? isTabAiCreditsRouted(tab) : false;
   const supportedThinkingLevels =
     webCoreLevels ??
+    pairedChatLevels ??
     getEffectiveSupportedThinkingLevelsForModel(
       model,
       aiCreditsRouted,
@@ -3120,6 +3264,13 @@ function ChatInputContent({
   const effortVisible =
     supportedThinkingLevels.length > 0 &&
     scopeCapabilities.chatThinkingLevel === true;
+  // A cloud or paired model that runs fast mode without effort levels gets
+  // the speed-only panel.
+  const effortControl = composerEffortControl({
+    effortVisible,
+    supportsFastMode,
+    runsElsewhere: nonLocalProject,
+  });
   // Tiers the model does not support display as the nearest lower supported
   // tier (e.g. `ultra` on non-Ultra models) while the canonical stored value
   // is preserved until the user cycles. Gateway-advertised supported levels
@@ -3171,8 +3322,10 @@ function ChatInputContent({
       : webCoreFastMode
         ? 'fast'
         : 'standard';
+  // A cloud chat, and a paired computer's (CAN-8142), switch between Regular
+  // and Fast; the route that offers Ultra fast is the running computer's.
   const nextSpeed: CodexSpeed =
-    webCoreProjectId === undefined
+    webCoreProjectId === undefined && pairedComputerProjectId === undefined
       ? nextCodexSpeed(requestedSpeed, speedControl.states)
       : requestedSpeed === 'fast'
         ? 'standard'
@@ -3293,7 +3446,11 @@ function ChatInputContent({
       : undefined;
   const modelReplacement = useNewChatModelReplacement(
     replacedDefaultStartingModel,
-    isAppAdvisorComposer ? 'orchestrator' : 'defaultModel',
+    !isAppAdvisorComposer
+      ? 'defaultModel'
+      : botsEnabled
+        ? 'defaultBot'
+        : 'orchestrator',
   );
   const appAdvisorQuestion = useAppAdvisorStore((s) =>
     isAppAdvisorComposer && !isEditingQueued && !readOnly
@@ -3499,6 +3656,11 @@ function ChatInputContent({
       if (cloudPluginsTarget !== null) setPluginsModalOpen(true);
       return;
     }
+    if (pairedPluginsTarget !== null) {
+      setPluginsModalOpen(true);
+      return;
+    }
+    if (!localPluginControls.modal) return;
     // Retries a failed startup hydration and waits before mounting the picker.
     // Opening against an unhydrated empty overlay would render globally
     // supplied plugins unchecked and make unchecking them a silent no-op.
@@ -3574,6 +3736,8 @@ function ChatInputContent({
     globalOverlayEligible,
     overlayProjectId,
     overlayWorktreeId,
+    localPluginControls.modal,
+    pairedPluginsTarget,
     tabInheritsProjectDefaults,
     webCoreProjectId,
   ]);
@@ -4055,7 +4219,7 @@ function ChatInputContent({
   const claudeModComposer = useMemo<ClaudeModComposerAnswerer>(
     () => ({
       read: (): { text: string; cursor: number } => readEditorDraft(editor),
-      fill: (fill): boolean => {
+      fill: (fill): (() => boolean) | null => {
         const root = composerRootRef.current;
         // A fill is a change the person sees: never into a hidden composer,
         // nor while a dialog holds the keys.
@@ -4066,20 +4230,57 @@ function ChatInputContent({
             '[role="dialog"][aria-modal="true"]',
           ) !== null
         ) {
-          return false;
+          return null;
         }
-        // The filled text is the draft now, not a recalled message's.
-        messageHistoryNavigationRef.current = null;
-        fillEditorDraft(editor, fill.text, fill.mode, fill.cursor);
+        // The fill, and its take-back for main's withdrawal.
+        const takeBack = placeClaudeModFill(
+          {
+            editor,
+            recall: {
+              read: () => messageHistoryNavigationRef.current,
+              write: (state) => {
+                messageHistoryNavigationRef.current = state;
+              },
+              currentTabId: () => prevTabIdRef.current,
+              markOwnChange: markHistoryNavigationProgrammaticChange,
+            },
+            isMounted: () => composerMountedRef.current,
+            saveTabDraft: (tabId, draft) =>
+              saveDraftForExistingTab(useChatStore.getState(), tabId, draft),
+            draftForSave: getDraftForSave,
+          },
+          fill,
+        );
         setValue(structuredClone(editor.children));
-        return true;
+        return (): boolean => {
+          if (!takeBack()) return false;
+          setValue(structuredClone(editor.children));
+          return true;
+        };
       },
       selection: (): string | null =>
         readChatSelection(composerRootRef.current),
     }),
-    [editor, isComposerVisible],
+    [
+      editor,
+      getDraftForSave,
+      isComposerVisible,
+      markHistoryNavigationProgrammaticChange,
+      useChatStore,
+    ],
   );
-  useClaudeModComposerAnswerer(modSurfaceChat, claudeModComposer);
+  // No Mod composer state while a Mod flag is off: the composer answers
+  // nothing and reports no use.
+  const claudeModsOn = useFeatureFlagsStore(
+    (s) =>
+      s.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key) &&
+      s.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key),
+  );
+  useClaudeModComposerAnswerer(
+    claudeModsOn ? modSurfaceChat : null,
+    claudeModComposer,
+    composerRoot,
+  );
   const modBandKinds = useClaudeModBandKinds(modSurfaceChat);
 
   // General chat target valid on EVERY surface (worktree, standalone, App
@@ -4580,6 +4781,19 @@ function ChatInputContent({
     ) {
       return;
     }
+    // A Claude transcript notice carries no reset time. It must not replace
+    // the reset main already reported for this chat's limit (CAN-8413).
+    const current =
+      useAiCreditsBannerStore.getState().usageLimitByChat[
+        chatBannerKey(bannerTarget)
+      ];
+    if (
+      typeof persistedBanner.resetsAt !== 'number' &&
+      current?.provider === persistedBanner.provider &&
+      typeof current.resetsAt === 'number'
+    ) {
+      return;
+    }
     setUsageLimitBanner(bannerTarget, {
       provider: persistedBanner.provider,
       ...(typeof persistedBanner.resetsAt === 'number'
@@ -4793,7 +5007,12 @@ function ChatInputContent({
   const canScheduleUsageLimitResume =
     usageLimitBanner !== null &&
     sessionChatTarget !== null &&
-    supportsScheduledSends;
+    supportsScheduledSends &&
+    // The legacy Orchestrator slot is read-only, so nothing can resume it.
+    !(
+      sessionChatTarget.projectId === APP_ADVISOR_PROJECT_ID &&
+      sessionChatTarget.worktreeId === APP_ADVISOR_WORKTREE_ID
+    );
 
   const findResumeAutomation = useCallback(
     (
@@ -4830,21 +5049,53 @@ function ChatInputContent({
   >(null);
   // Guards double clicks synchronously; the state above only drives the UI.
   const scheduleResumeInFlightRef = useRef(false);
-  // The chat and limit a click started on, checked again after each await.
+  // The chat and provider limit a click started on, checked again after each
+  // await. It leaves out the reset time, which the record read below may fill
+  // in while a click waits (CAN-8413); a later limit is caught by the click's
+  // second interruption read instead.
   const usageLimitResumeIdentity =
     sessionChatTarget !== null && usageLimitBanner !== null
-      ? `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}/${sessionChatTarget.chatId}#${usageLimitBanner.dismissKey}`
+      ? `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}/${sessionChatTarget.chatId}#${usageLimitBanner.provider}`
       : null;
   const usageLimitResumeIdentityRef = useRef(usageLimitResumeIdentity);
   usageLimitResumeIdentityRef.current = usageLimitResumeIdentity;
+  // Which limit the notice shows, reset included: a new one is read again.
+  const usageLimitNoticeKey =
+    usageLimitResumeIdentity !== null && usageLimitBanner !== null
+      ? `${usageLimitResumeIdentity}#${usageLimitBanner.dismissKey}`
+      : null;
+  // The latest notice, so a click plans with a reset filled in meanwhile.
+  const usageLimitBannerRef = useRef(usageLimitBanner);
+  usageLimitBannerRef.current = usageLimitBanner;
   // The interruption main recorded for this limit, read while the notice can
   // schedule, so a stopped usage check for it can say why.
   const [usageLimitResumeInterruption, setUsageLimitResumeInterruption] =
     useState<UsageLimitResumeInterruption | undefined>(undefined);
+  // The interruption the notice shows, so a click binds to it (CAN-8413).
+  const usageLimitResumeInterruptionRef = useRef(usageLimitResumeInterruption);
+  usageLimitResumeInterruptionRef.current = usageLimitResumeInterruption;
+  // Resume waits while the notice reads its interruption (CAN-8413): until
+  // then the notice shows none, so a click would be refused as stale.
+  const [
+    usageLimitResumeInterruptionReading,
+    setUsageLimitResumeInterruptionReading,
+  ] = useState(false);
+  const usageLimitResumeInterruptionReadingRef = useRef(
+    usageLimitResumeInterruptionReading,
+  );
+  usageLimitResumeInterruptionReadingRef.current =
+    usageLimitResumeInterruptionReading;
+  // Read again when the chat's turn ends (CAN-8413): the notice can show
+  // before main records its interruption, which main does before the turn
+  // that hit the limit ends.
+  const usageLimitTurnIdle = composerTurn.activity === 'idle';
+  const usageLimitTurnIdleRef = useRef(usageLimitTurnIdle);
+  usageLimitTurnIdleRef.current = usageLimitTurnIdle;
   useEffect(() => {
     setScheduleResumeError(null);
     setScheduleResumeStatus(null);
     setUsageLimitResumeInterruption(undefined);
+    setUsageLimitResumeInterruptionReading(false);
     const provider = usageLimitBanner?.provider;
     if (
       !canScheduleUsageLimitResume ||
@@ -4854,21 +5105,46 @@ function ChatInputContent({
       return;
     }
     let cancelled = false;
-    void readUsageLimitResumeInterruption(provider, sessionChatTarget)
-      .then((interruption) => {
-        if (!cancelled) setUsageLimitResumeInterruption(interruption);
+    usageLimitResumeInterruptionReadingRef.current = true;
+    setUsageLimitResumeInterruptionReading(true);
+    void readUsageLimitResumeRecord(provider, sessionChatTarget)
+      .then((record) => {
+        if (cancelled) return;
+        setUsageLimitResumeInterruptionReading(false);
+        setUsageLimitResumeInterruption(record?.interruption);
+        // The notice learns its reset from main's live event, which a
+        // composer mounted later or after a restart never saw (CAN-8413).
+        // Main's record keeps it, so show a reset still ahead.
+        const resetsAt =
+          record?.resetsAt === undefined
+            ? undefined
+            : normalizeEpochMs(record.resetsAt);
+        if (
+          bannerTarget !== null &&
+          resetsAt !== undefined &&
+          resetsAt > Date.now() &&
+          typeof useAiCreditsBannerStore.getState().usageLimitByChat[
+            chatBannerKey(bannerTarget)
+          ]?.resetsAt !== 'number'
+        ) {
+          setUsageLimitBanner(bannerTarget, { provider, resetsAt });
+        }
       })
       .catch((error: unknown) => {
+        if (!cancelled) setUsageLimitResumeInterruptionReading(false);
         reportClientAppError(error);
       });
     return (): void => {
       cancelled = true;
     };
   }, [
+    bannerTarget,
     canScheduleUsageLimitResume,
     sessionChatTarget,
+    setUsageLimitBanner,
     usageLimitBanner?.provider,
-    usageLimitResumeIdentity,
+    usageLimitNoticeKey,
+    usageLimitTurnIdle,
   ]);
   const stoppedUsageLimitCheck = useMemo(
     () =>
@@ -5565,11 +5841,16 @@ function ChatInputContent({
   const handleScheduleResume = useCallback(async (): Promise<void> => {
     if (!sessionChatTarget || !usageLimitBanner) return;
     if (scheduleResumeInFlightRef.current) return;
+    if (usageLimitResumeInterruptionReadingRef.current) return;
     const provider = usageLimitBanner.provider;
     if (provider !== 'claude' && provider !== 'codex') return;
     const identity = usageLimitResumeIdentityRef.current;
     const stillCurrent = (): boolean =>
       identity !== null && usageLimitResumeIdentityRef.current === identity;
+    // The click acts only on the interruption the notice showed when it was
+    // pressed (CAN-8413). Both record reads must still find that one; a
+    // newer interruption, even on the same provider and reset, is refused.
+    const shown = usageLimitResumeInterruptionRef.current;
     scheduleResumeInFlightRef.current = true;
     setScheduleResumeInFlight(true);
     setScheduleResumeError(null);
@@ -5581,12 +5862,33 @@ function ChatInputContent({
       chatId: sessionChatTarget.chatId,
     };
     let creating = false;
+    // False once a read stops the click: busy while the chat's turn runs,
+    // which hides the record, or replaced by a newer interruption.
+    const readStillShown = (
+      read: UsageLimitResumeInterruption | undefined,
+    ): boolean => {
+      const reply = usageLimitResumeReadReply(
+        shown,
+        read,
+        !usageLimitTurnIdleRef.current,
+      );
+      if (reply === 'current') return true;
+      if (reply === 'busy')
+        setScheduleResumeStatus(USAGE_LIMIT_RESUME_COPY.busy);
+      else {
+        // Show the current one, so a deliberate second click acts on it.
+        setUsageLimitResumeInterruption(read);
+        setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
+      }
+      return false;
+    };
     try {
       const interruption = await readUsageLimitResumeInterruption(
         provider,
         target,
       );
       if (!stillCurrent()) return;
+      if (!readStillShown(interruption)) return;
       // A failed read is not evidence of anything, so it never stands in
       // for the cached usage.
       const usage = await refreshProviderUsageSnapshot(provider).catch(
@@ -5602,26 +5904,43 @@ function ChatInputContent({
         ? await readUsageLimitResumeInterruption(provider, target)
         : undefined;
       if (!stillCurrent()) return;
-      if (
-        interruption !== undefined &&
-        !sameUsageLimitResumeInterruption(interruption, confirmed)
-      ) {
-        setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
-        return;
-      }
+      if (interruption !== undefined && !readStillShown(confirmed)) return;
       const plan = planUsageLimitResume({
         interruption,
         usage,
         refreshFailed,
-        bannerResetAt: usageLimitBanner.resetsAt,
+        bannerResetAt: (usageLimitBannerRef.current ?? usageLimitBanner)
+          .resetsAt,
         now: Date.now(),
       });
-      if (plan.kind === 'explain') {
+      // An Orchestrator or Bot chat has no usage resume yet (CAN-8413), so
+      // Resume sends and schedules nothing and says only what the app
+      // confirmed: the account is clear, a known reset is still ahead, or it
+      // couldn't confirm the reset.
+      const reply = usageLimitResumeClickReply(
+        target,
+        plan,
+        (usageLimitBannerRef.current ?? usageLimitBanner).resetsAt,
+        Date.now(),
+      );
+      if (reply) {
+        const resetLabel =
+          reply.kind === 'reset_ahead'
+            ? formatUsageLimitTimeLabel(reply.resetAt)
+            : null;
         setScheduleResumeStatus(
-          USAGE_LIMIT_RESUME_COPY.unreadable(providerName),
+          reply.kind === 'unreadable'
+            ? USAGE_LIMIT_RESUME_COPY.unreadable(providerName)
+            : reply.kind === 'reset_passed'
+              ? USAGE_LIMIT_RESUME_COPY.resetPassed
+              : resetLabel
+                ? USAGE_LIMIT_RESUME_COPY.sendAfterReset(resetLabel)
+                : USAGE_LIMIT_RESUME_COPY.resetUnconfirmed,
         );
         return;
       }
+      // Narrows the plan: `explain` always has a reply above.
+      if (plan.kind === 'explain') return;
       // Re-find a pending resume against the freshest store snapshot before
       // sending or creating, so a second surface can't double it.
       if (findResumeAutomation(useAutomationsStore.getState().activities)) {
@@ -6445,7 +6764,7 @@ function ChatInputContent({
     const trimmed = text.trim();
     if (chatSendDisabled && !editingState) return;
     if (questionPromptOpen && !editingState) {
-      if (scopeCapabilities.chatApprovalRespond === false) return;
+      if (scopeCapabilities.chatQuestionAnswer !== true) return;
       if (questionPrompt.prompt.sendAnswers(text)) {
         if (
           !questionPrompt.prompt.canSend(text) ||
@@ -6985,7 +7304,7 @@ function ChatInputContent({
     cloudUploading,
     cloudChatDeleted,
     chatSendDisabled,
-    scopeCapabilities.chatApprovalRespond,
+    scopeCapabilities.chatQuestionAnswer,
     questionPromptOpen,
     questionPrompt.busy,
     questionPrompt.disconnected,
@@ -7251,6 +7570,18 @@ function ChatInputContent({
   // Dictation owns the box's bottom row while it runs (see VoiceRecordingRow).
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
+  // Voice mode (CAN-8468): in this computer's own writable chats only, never
+  // a paired computer's, a cloud chat or a read-only one. While it runs it
+  // owns the box: the live words and its controls replace the editor and the
+  // toolbar.
+  const voiceMode = useComposerVoiceMode(
+    sessionChatTarget,
+    sessionChatTarget !== null &&
+      !readOnly &&
+      !isPairedComputerId(sessionChatTarget.projectId) &&
+      webCoreProjectId === undefined,
+  );
+  const voiceModeActive = voiceMode?.active === true && !voiceRecording;
   // Send from the recording row: stop the take, and send once its final words
   // have landed in the draft (the session reports idle after committing them).
   const sendAfterVoiceRef = useRef(false);
@@ -7292,6 +7623,7 @@ function ChatInputContent({
 
   const handleEditorChange = useCallback(
     (newValue: Descendant[]): void => {
+      const shownTabId = shownTabIdRef.current;
       // Caret movement has only set_selection operations. Programmatic
       // restore/reset swaps children directly and calls onChange with none.
       const contentChanged =
@@ -7317,29 +7649,26 @@ function ChatInputContent({
       }
       if (
         !historyNavigationProgrammaticChangeRef.current &&
-        messageHistoryNavigationRef.current?.tabId === tabId
+        messageHistoryNavigationRef.current?.tabId === shownTabId
       ) {
         messageHistoryNavigationRef.current = null;
       }
       setValue([...newValue]);
-      if (tabId && !isEditingQueued) {
-        if (readTryItDraft(tabId))
+      if (shownTabId && !isEditingQueued) {
+        if (readTryItDraft(shownTabId))
           useChatStore
             .getState()
-            .saveTabDraft(tabId, getDraftForSave(tabId, newValue));
+            .saveTabDraft(shownTabId, getDraftForSave(shownTabId, newValue));
         else if (contentChanged)
           useChatStore
             .getState()
-            .scheduleTabDraftWrite(tabId, getDraftForSave(tabId, newValue));
+            .scheduleTabDraftWrite(
+              shownTabId,
+              getDraftForSave(shownTabId, newValue),
+            );
       }
     },
-    [
-      editor,
-      tabId,
-      isEditingQueued,
-      getDraftForSave,
-      composerRecoveryTargetKey,
-    ],
+    [editor, isEditingQueued, getDraftForSave, composerRecoveryTargetKey],
   );
 
   const editingAddAttachmentsRef = useRef(editingState?.onAddAttachments);
@@ -8506,7 +8835,22 @@ function ChatInputContent({
     voiceRecording ? ` ${VOICE_TAKE_EDITOR_CONTAINER_CLASS}` : ''
   }`;
 
+  const voiceModeButton =
+    voiceMode !== null ? (
+      <ComposerVoiceModeButton
+        voiceMode={voiceMode}
+        disabled={isTerminalMode || sandbox}
+      />
+    ) : null;
+  // The dictation microphone, then the voice mode button beside it.
   const renderVoiceButton = (primary: boolean): JSX.Element | null =>
+    voiceAvailable || voiceModeButton !== null ? (
+      <>
+        {renderDictationButton(primary)}
+        {voiceModeButton}
+      </>
+    ) : null;
+  const renderDictationButton = (primary: boolean): JSX.Element | null =>
     voiceAvailable ? (
       <VoiceInputButton
         state={voice.state}
@@ -8687,7 +9031,7 @@ function ChatInputContent({
   if (readOnly) {
     return (
       <div
-        ref={composerRootRef}
+        ref={attachComposerRoot}
         data-chat-composer-root
         data-chat-composer-tab-id={tabId}
         className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pb-4 pt-2"
@@ -8810,297 +9154,303 @@ function ChatInputContent({
       }
     />
   );
-  const composerControls = voiceRecording ? (
-    <VoiceRecordingRow
-      readLevel={voice.readLevel}
-      listeningSince={voice.listeningSince}
-      onCancel={(): void => {
-        dictationInputModeRef.current = 'typed';
-        void voice.cancel();
-      }}
-      onStop={(): void => void voice.stop()}
-      onSend={handleVoiceSend}
-    />
-  ) : (
-    <ChatComposerToolbar
-      dataTestId="chat-input-controls-row"
-      capsuleLayout
-      compact={isCompact}
-      // In the plan prompt's text row the controls sit on its one line, as
-      // on the one-line composer.
-      inline={composerInline || promptOpen}
-      rowRef={bottomRowRef}
-      leadingSlot={
-        <div
-          // The prompt shows no +, but + stays mounted out of view: its menu
-          // is the popup @, / and $ open over the box, there as here.
-          className={
-            promptOpen
-              ? 'sr-only'
-              : composerInline
-                ? `relative shrink-0 ${ONE_LINE_COMPOSER_CLASS_NAMES.leading}`
-                : 'relative shrink-0'
-          }
-          inert={promptOpen}
-          data-chat-cancel-shortcut-ignore={
-            composerMenu.open ? 'true' : undefined
-          }
-        >
-          {/* Non-interactive anchor for composer submenus. `Menu` attaches an
+  const composerControls =
+    voiceModeActive && voiceMode !== null ? (
+      <ComposerVoiceModeRow voiceMode={voiceMode} />
+    ) : voiceRecording ? (
+      <VoiceRecordingRow
+        readLevel={voice.readLevel}
+        listeningSince={voice.listeningSince}
+        onCancel={(): void => {
+          dictationInputModeRef.current = 'typed';
+          void voice.cancel();
+        }}
+        onStop={(): void => void voice.stop()}
+        onSend={handleVoiceSend}
+      />
+    ) : (
+      <ChatComposerToolbar
+        dataTestId="chat-input-controls-row"
+        capsuleLayout
+        compact={isCompact}
+        // In the plan prompt's text row the controls sit on its one line, as
+        // on the one-line composer.
+        inline={composerInline || promptOpen}
+        rowRef={bottomRowRef}
+        leadingSlot={
+          <div
+            // The prompt shows no +, but + stays mounted out of view: its menu
+            // is the popup @, / and $ open over the box, there as here.
+            className={
+              promptOpen
+                ? 'sr-only'
+                : composerInline
+                  ? `relative shrink-0 ${ONE_LINE_COMPOSER_CLASS_NAMES.leading}`
+                  : 'relative shrink-0'
+            }
+            inert={promptOpen}
+            data-chat-cancel-shortcut-ignore={
+              composerMenu.open ? 'true' : undefined
+            }
+          >
+            {/* Non-interactive anchor for composer submenus. `Menu` attaches an
                   ArrowDown/ArrowUp open listener to its anchor, so anchoring the
                   popup on the wrapper that CONTAINS the `+` button gave ArrowDown a
                   second meaning: the button's keydown bubbled to the wrapper and
                   opened both surfaces. This span shares the wrapper's box (so
                   placement is unchanged) without containing the trigger. */}
-          <span
-            ref={composerPopupAnchorRef}
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0"
-          />
-          <ComposerPlusMenu
-            key={modelChangeKey}
-            {...(canAttachFiles
-              ? {
-                  onPickAttachment: (): void => void handleImportAttachments(),
-                }
-              : {})}
-            {...(scopeCapabilities.chatInterfaceModes === true
-              ? { onPickLinear: (): void => setLinearPickerOpen(true) }
-              : {})}
-            disabled={isTerminalMode || sandbox}
-            dataTestIdPrefix="chat-input"
-            // The pickers' spacing: clear of the composer, like the
-            // model and approval menus.
-            gap={PICKER_GAP}
-            triggerRef={plusTriggerRef}
-            capsuleTrigger
-            // A chat scope that serves no attachments, plugins, files or
-            // composer actions shows no `+`; each key a backend turns on
-            // brings its row, and the `+`, back.
-            hideTriggerWhenEmpty
-            controller={composerMenu}
-            {...(fileTypeaheadEnabled
-              ? {
-                  searchFiles: searchComposerFiles,
-                  onSelectFile: (
-                    file: Parameters<typeof composerMenu.insertFile>[0],
-                  ): void => composerMenu.insertFile(file, fileRepos.length),
-                }
-              : {})}
-            multiRepo={fileRepos.length > 1}
-            commands={composerCommands}
-            pluginSelections={effectivePluginSelections}
-            providerScope={effectiveProviderType ?? 'mixed'}
-            // The inline pick lists this computer's marketplaces and writes
-            // the local core's selection: a cloud chat picks from its catalog.
-            {...(canChangePluginSelections && webCoreProjectId === undefined
-              ? {
-                  onSelectPlugin: (
-                    ref: { marketplaceId: string; pluginName: string },
-                    { label, enabled }: { label: string; enabled: boolean },
-                  ): void => {
-                    // The mention pill lands regardless of enablement state
-                    // so an already-enabled plugin can still be called out
-                    // inline.
-                    composerMenu.insertPlugin({ ...ref, label });
-                    syncEditorValue();
-                    if (!enabled) void enablePluginsForChat([ref]);
-                  },
-                }
-              : {})}
-            onSelectCommand={handleCommandSelect}
-            isRefreshing={isRefreshing || fileIndexLoading}
-            additionalItems={buildChatComposerPlusItems({
-              ...(canChangePluginSelections
-                ? { onOpenPlugins: (): void => void openPluginsModal() }
-                : {}),
-              hasPluginSelections,
-              ...(canUsePlanMode
+            <span
+              ref={composerPopupAnchorRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0"
+            />
+            <ComposerPlusMenu
+              key={modelChangeKey}
+              {...(canAttachFiles
                 ? {
-                    plan: {
-                      on: planMode,
+                    onPickAttachment: (): void =>
+                      void handleImportAttachments(),
+                  }
+                : {})}
+              {...(scopeCapabilities.chatInterfaceModes === true
+                ? { onPickLinear: (): void => setLinearPickerOpen(true) }
+                : {})}
+              disabled={isTerminalMode || sandbox}
+              dataTestIdPrefix="chat-input"
+              // The pickers' spacing: clear of the composer, like the
+              // model and approval menus.
+              gap={PICKER_GAP}
+              triggerRef={plusTriggerRef}
+              capsuleTrigger
+              // A chat scope that serves no attachments, plugins, files or
+              // composer actions shows no `+`; each key a backend turns on
+              // brings its row, and the `+`, back.
+              hideTriggerWhenEmpty
+              controller={composerMenu}
+              {...(fileTypeaheadEnabled
+                ? {
+                    searchFiles: searchComposerFiles,
+                    onSelectFile: (
+                      file: Parameters<typeof composerMenu.insertFile>[0],
+                    ): void => composerMenu.insertFile(file, fileRepos.length),
+                  }
+                : {})}
+              multiRepo={fileRepos.length > 1}
+              commands={composerCommands}
+              pluginSelections={effectivePluginSelections}
+              providerScope={effectiveProviderType ?? 'mixed'}
+              // The inline pick lists this computer's marketplaces and writes
+              // the local core's selection: a cloud or paired chat picks from
+              // its own catalog.
+              {...(localPluginControls.inlinePick
+                ? {
+                    onSelectPlugin: (
+                      ref: { marketplaceId: string; pluginName: string },
+                      { label, enabled }: { label: string; enabled: boolean },
+                    ): void => {
+                      // The mention pill lands regardless of enablement state
+                      // so an already-enabled plugin can still be called out
+                      // inline.
+                      composerMenu.insertPlugin({ ...ref, label });
+                      syncEditorValue();
+                      if (!enabled) void enablePluginsForChat([ref]);
+                    },
+                  }
+                : {})}
+              onSelectCommand={handleCommandSelect}
+              isRefreshing={isRefreshing || fileIndexLoading}
+              additionalItems={buildChatComposerPlusItems({
+                ...(canChangePluginSelections
+                  ? { onOpenPlugins: (): void => void openPluginsModal() }
+                  : {}),
+                hasPluginSelections,
+                ...(canUsePlanMode
+                  ? {
+                      plan: {
+                        on: planMode,
+                        readOnly: workflowGates.planModeReadOnly,
+                        disabled:
+                          isTerminalMode || (isAccountHarness && isStreaming),
+                        onToggle: (): void => togglePlanMode(targetOverride),
+                      },
+                    }
+                  : {}),
+                ...(showScheduleControls
+                  ? { onSchedule: (): void => setScheduleModalOpen(true) }
+                  : {}),
+                ...(interfaceModeOptions && interfaceModeControl
+                  ? {
+                      interfaceModes: {
+                        options: interfaceModeOptions,
+                        onSelect: interfaceModeControl.onChange,
+                      },
+                    }
+                  : {}),
+              })}
+            />
+          </div>
+        }
+        planMode={
+          promptOpen
+            ? undefined
+            : questionReady
+              ? buildQuestionReadyChip({
+                  compact: chipsCompact,
+                  onOpen: reopenQuestionPrompt,
+                })
+              : planReady
+                ? buildPlanReadyChip({
+                    compact: chipsCompact,
+                    onOpen: reopenPlanCard,
+                  })
+                : planMode
+                  ? buildPlanModeChip({
                       readOnly: workflowGates.planModeReadOnly,
+                      compact: chipsCompact,
                       disabled:
                         isTerminalMode || (isAccountHarness && isStreaming),
-                      onToggle: (): void => togglePlanMode(targetOverride),
-                    },
+                      onDisable: (): void => {
+                        togglePlanMode(targetOverride);
+                        focusEditor(editor);
+                      },
+                    })
+                  : undefined
+        }
+        scheduledSendSlot={
+          !promptOpen && showScheduledSendDraft && scheduledSendDraft ? (
+            <ScheduledSendControl
+              runAt={scheduledSendDraft.runAt}
+              error={scheduleSendError}
+              editable={supportsScheduledSends}
+              compact={chipsCompact}
+              onEdit={(): void => setScheduleModalOpen(true)}
+              onClear={handleClearScheduledSend}
+            />
+          ) : null
+        }
+        terminalLabelSlot={
+          isTerminalMode ? (
+            <TerminalModeLabel
+              error={terminalModeError}
+              hint={scriptTypeahead.hint}
+            />
+          ) : null
+        }
+        trailingSlot={
+          // Editing a queued message, Cancel and Save take send's place,
+          // as capsules at send's height. Otherwise (the plan prompt's text
+          // row too) the microphone sits beside the trailing action, and
+          // with an empty draft it takes that place as the primary action
+          // instead of a disabled send. A shell command is typed, not
+          // dictated: no microphone.
+          isEditingQueued && editingState ? (
+            <MessageEditCancelSave
+              onCancel={editingState.onCancel}
+              onSave={handleSend}
+              saveDisabled={!serializedDraft.text.trim()}
+            />
+          ) : isTerminalMode ? (
+            <ComposerSendButton
+              kind="terminal"
+              onRun={handleSend}
+              disabled={!terminalCommand}
+              failed={terminalModeError !== null}
+            />
+          ) : questionPromptOpen &&
+            scopeCapabilities.chatQuestionAnswer !==
+              true ? null : questionPromptOpen &&
+            (questionPrompt.prompt.skips(serializedDraft.text) ||
+              questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
+            // An open question owns the trailing action, even mid-turn: stop
+            // returns once the question is closed (x or Esc).
+            // Until something is answered, Skip takes send's place.
+            <>
+              {renderVoiceButton(false)}
+              {questionPrompt.prompt.skips(serializedDraft.text) &&
+              scopeCapabilities.chatQuestionDismiss === true ? (
+                <QuestionSkipButton
+                  busy={questionPrompt.busy}
+                  disabled={questionPrompt.disconnected}
+                  onSkip={questionPrompt.skip}
+                />
+              ) : (
+                <ComposerSendButton
+                  kind="send"
+                  onSend={handleSend}
+                  disabled={
+                    !questionPrompt.prompt.canSend(serializedDraft.text) ||
+                    questionPrompt.busy !== null ||
+                    questionPrompt.disconnected
                   }
-                : {}),
-              ...(showScheduleControls
-                ? { onSchedule: (): void => setScheduleModalOpen(true) }
-                : {}),
-              ...(interfaceModeOptions && interfaceModeControl
-                ? {
-                    interfaceModes: {
-                      options: interfaceModeOptions,
-                      onSelect: interfaceModeControl.onChange,
-                    },
-                  }
-                : {}),
-            })}
-          />
-        </div>
-      }
-      planMode={
-        promptOpen
-          ? undefined
-          : questionReady
-            ? buildQuestionReadyChip({
-                compact: chipsCompact,
-                onOpen: reopenQuestionPrompt,
-              })
-            : planReady
-              ? buildPlanReadyChip({
-                  compact: chipsCompact,
-                  onOpen: reopenPlanCard,
-                })
-              : planMode
-                ? buildPlanModeChip({
-                    readOnly: workflowGates.planModeReadOnly,
-                    compact: chipsCompact,
-                    disabled:
-                      isTerminalMode || (isAccountHarness && isStreaming),
-                    onDisable: (): void => {
-                      togglePlanMode(targetOverride);
-                      focusEditor(editor);
-                    },
-                  })
-                : undefined
-      }
-      scheduledSendSlot={
-        !promptOpen && showScheduledSendDraft && scheduledSendDraft ? (
-          <ScheduledSendControl
-            runAt={scheduledSendDraft.runAt}
-            error={scheduleSendError}
-            editable={supportsScheduledSends}
-            compact={chipsCompact}
-            onEdit={(): void => setScheduleModalOpen(true)}
-            onClear={handleClearScheduledSend}
-          />
-        ) : null
-      }
-      terminalLabelSlot={
-        isTerminalMode ? (
-          <TerminalModeLabel
-            error={terminalModeError}
-            hint={scriptTypeahead.hint}
-          />
-        ) : null
-      }
-      trailingSlot={
-        // Editing a queued message, Cancel and Save take send's place,
-        // as capsules at send's height. Otherwise (the plan prompt's text
-        // row too) the microphone sits beside the trailing action, and
-        // with an empty draft it takes that place as the primary action
-        // instead of a disabled send. A shell command is typed, not
-        // dictated: no microphone.
-        isEditingQueued && editingState ? (
-          <MessageEditCancelSave
-            onCancel={editingState.onCancel}
-            onSave={handleSend}
-            saveDisabled={!serializedDraft.text.trim()}
-          />
-        ) : isTerminalMode ? (
-          <ComposerSendButton
-            kind="terminal"
-            onRun={handleSend}
-            disabled={!terminalCommand}
-            failed={terminalModeError !== null}
-          />
-        ) : questionPromptOpen &&
-          scopeCapabilities.chatApprovalRespond ===
-            false ? null : questionPromptOpen &&
-          (questionPrompt.prompt.skips(serializedDraft.text) ||
-            questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
-          // An open question owns the trailing action, even mid-turn: stop
-          // returns once the question is closed (x or Esc).
-          // Until something is answered, Skip takes send's place.
-          <>
-            {renderVoiceButton(false)}
-            {questionPrompt.prompt.skips(serializedDraft.text) ? (
-              <QuestionSkipButton
-                busy={questionPrompt.busy}
-                disabled={questionPrompt.disconnected}
-                onSkip={questionPrompt.skip}
+                  pending={false}
+                  dataTestId="chat-question-send"
+                />
+              )}
+            </>
+          ) : isStreaming && chatSendDisabled ? (
+            <ComposerSendButton
+              kind="send"
+              onSend={handleSend}
+              disabled
+              pending={false}
+              blockedReason="Sending is not enabled on this paired computer"
+            />
+          ) : isStreaming ? (
+            <>
+              {renderVoiceButton(false)}
+              <ComposerSendButton
+                kind="stop"
+                onStop={handleCancelRunningChat}
+                pending={pendingModelChange !== undefined}
+                stopping={cloudStop === 'stopping' || cloudStop === 'retryable'}
+                stopRetryable={cloudStop === 'retryable'}
+                // A turn still starting on a sleeping project ends only once
+                // it wakes: the stop says what it waits for (CAN-6721).
+                stopWaitsForWake={cloudTurnWaitsForWake}
+                armed={cancelShortcutArmed}
+                shortcutReady={composerShortcutsEnabled}
+                dataTestId="chat-stop-generation"
               />
-            ) : (
+            </>
+          ) : voiceAvailable &&
+            !draftHasSendableContent &&
+            pendingModelChange === undefined ? (
+            renderVoiceButton(true)
+          ) : (
+            <>
+              {renderVoiceButton(false)}
               <ComposerSendButton
                 kind="send"
                 onSend={handleSend}
                 disabled={
-                  !questionPrompt.prompt.canSend(serializedDraft.text) ||
-                  questionPrompt.busy !== null ||
-                  questionPrompt.disconnected
+                  chatSendDisabled ||
+                  !draftHasSendableContent ||
+                  isResourceGuardBlocked ||
+                  tab?.firstSendPreparing === true ||
+                  cloudUploading ||
+                  cloudChatDeleted
                 }
-                pending={false}
-                dataTestId="chat-question-send"
-              />
-            )}
-          </>
-        ) : isStreaming && chatSendDisabled ? (
-          <ComposerSendButton
-            kind="send"
-            onSend={handleSend}
-            disabled
-            pending={false}
-            blockedReason="Sending is not enabled on this paired computer"
-          />
-        ) : isStreaming ? (
-          <>
-            {renderVoiceButton(false)}
-            <ComposerSendButton
-              kind="stop"
-              onStop={handleCancelRunningChat}
-              pending={pendingModelChange !== undefined}
-              stopping={cloudStop === 'stopping' || cloudStop === 'retryable'}
-              stopRetryable={cloudStop === 'retryable'}
-              // A turn still starting on a sleeping project ends only once
-              // it wakes: the stop says what it waits for (CAN-6721).
-              stopWaitsForWake={cloudTurnWaitsForWake}
-              armed={cancelShortcutArmed}
-              shortcutReady={composerShortcutsEnabled}
-              dataTestId="chat-stop-generation"
-            />
-          </>
-        ) : voiceAvailable &&
-          !draftHasSendableContent &&
-          pendingModelChange === undefined ? (
-          renderVoiceButton(true)
-        ) : (
-          <>
-            {renderVoiceButton(false)}
-            <ComposerSendButton
-              kind="send"
-              onSend={handleSend}
-              disabled={
-                chatSendDisabled ||
-                !draftHasSendableContent ||
-                isResourceGuardBlocked ||
-                tab?.firstSendPreparing === true ||
-                cloudUploading ||
-                cloudChatDeleted
-              }
-              pending={pendingModelChange !== undefined}
-              {...(chatSendDisabled
-                ? {
-                    blockedReason:
-                      'Sending is not enabled on this paired computer',
-                  }
-                : isResourceGuardBlocked
+                pending={pendingModelChange !== undefined}
+                {...(chatSendDisabled
                   ? {
-                      blockedReason: resourceGuardMessage ?? 'Send message',
+                      blockedReason:
+                        'Sending is not enabled on this paired computer',
                     }
-                  : cloudUploading
-                    ? { blockedReason: 'Attachments are uploading' }
-                    : cloudChatDeleted
-                      ? { blockedReason: 'This chat was deleted' }
-                      : {})}
-            />
-          </>
-        )
-      }
-    />
-  );
+                  : isResourceGuardBlocked
+                    ? {
+                        blockedReason: resourceGuardMessage ?? 'Send message',
+                      }
+                    : cloudUploading
+                      ? { blockedReason: 'Attachments are uploading' }
+                      : cloudChatDeleted
+                        ? { blockedReason: 'This chat was deleted' }
+                        : {})}
+              />
+            </>
+          )
+        }
+      />
+    );
 
   // A prompt's text row: the composer's own editor, microphone, and send.
   const promptTextRow = voiceRecording ? (
@@ -9117,7 +9467,7 @@ function ChatInputContent({
 
   return (
     <div
-      ref={composerRootRef}
+      ref={attachComposerRoot}
       data-chat-composer-root
       data-chat-composer-tab-id={tabId}
       data-testid={isEditingQueued ? 'queued-message-editor' : undefined}
@@ -9568,7 +9918,7 @@ function ChatInputContent({
                           void handleCancelResume();
                         },
                         inFlight: scheduleResumeInFlight,
-                        disabled: false,
+                        disabled: usageLimitResumeInterruptionReading,
                         error: scheduleResumeError,
                         status: existingResumeAutomation
                           ? null
@@ -9932,6 +10282,9 @@ function ChatInputContent({
               {(tray, counts, sections): JSX.Element => (
                 <ComposerWorkDrawer
                   queuedCount={composerWorkDrawerLink?.queuedCount ?? 0}
+                  queuedWaitingForBackgroundWork={
+                    composerWorkDrawerLink?.queuedWaitingForBackgroundWork
+                  }
                   queuedPanelRef={composerWorkDrawerLink?.queuedPanelRef}
                   extraKinds={modBandKinds}
                   background={{
@@ -9949,6 +10302,9 @@ function ChatInputContent({
           ) : (
             <ComposerWorkDrawer
               queuedCount={composerWorkDrawerLink?.queuedCount ?? 0}
+              queuedWaitingForBackgroundWork={
+                composerWorkDrawerLink?.queuedWaitingForBackgroundWork
+              }
               {...(isEditingQueued ? {} : { extraKinds: modBandKinds })}
               queuedPanelRef={
                 isEditingQueued
@@ -10089,7 +10445,7 @@ function ChatInputContent({
             projectId={composerQuestions[0]?.projectId ?? ''}
             onDeliveryChange={onDeliveryChange}
             onClose={closeQuestionPrompt}
-            {...(scopeCapabilities.chatApprovalRespond === false
+            {...(scopeCapabilities.chatSecretAnswers !== true
               ? { readOnlyHint: 'Answer on the paired computer.' }
               : {})}
           />
@@ -10103,7 +10459,7 @@ function ChatInputContent({
             onClose={closeQuestionPrompt}
             takeText={takeQuestionText}
             plainTextQuestion={questionPrompt.plainTextQuestion}
-            {...(scopeCapabilities.chatApprovalRespond === false
+            {...(scopeCapabilities.chatQuestionAnswer !== true
               ? { readOnlyHint: 'Answer on the paired computer.' }
               : {})}
           >
@@ -10124,7 +10480,7 @@ function ChatInputContent({
           </PlanApprovalPromptWithComments>
         ) : (
           <>
-            {composerEditor}
+            {voiceModeActive ? null : composerEditor}
             {composerControls}
           </>
         )}
@@ -10158,6 +10514,9 @@ function ChatInputContent({
                     statusRow
                     brandDisplayName={brandText.appName}
                     catalog={pairedComputerPickerRows}
+                    {...(pairedProviderAvailability === undefined
+                      ? {}
+                      : { providerAvailability: pairedProviderAvailability })}
                     {...(model === undefined ? {} : { currentModel: model })}
                     {...(pairedComputerLabel === undefined
                       ? {}
@@ -10180,6 +10539,13 @@ function ChatInputContent({
                     {...(pairedAutoOption === undefined
                       ? {}
                       : { autoOption: pairedAutoOption })}
+                    {...(pairedCatalogState === undefined
+                      ? {}
+                      : { emptyCatalog: pairedCatalogState })}
+                    // The paired computer keeps an OpenCode chat on OpenCode.
+                    {...(pairedLockedHarness === undefined
+                      ? {}
+                      : { capturedHarness: pairedLockedHarness })}
                     openSignal={modelPickerOpenSignal}
                     onSelect={handlePairedModelChange}
                   />
@@ -10284,12 +10650,12 @@ function ChatInputContent({
               supported set does not think at all, so the control is hidden
               entirely (matching the web composer's gating). An absent
               declaration already resolved to the provider fallback above. */}
-              {effortVisible || cloudSpeedOnly ? (
+              {effortControl !== 'none' ? (
                 <ThinkingLevelPanelPicker
                   testId="chat-input-thinking-level-button"
                   // A cloud model may run fast mode without effort levels,
                   // as on the web (CAN-6322).
-                  speedOnly={!effortVisible}
+                  speedOnly={effortControl === 'speed-only'}
                   // Every level the model declares, None and Low included;
                   // a stored level it lacks shows as its nearest lower one.
                   value={
@@ -10473,10 +10839,23 @@ function ChatInputContent({
           target={cloudPluginsTarget}
           onClose={(): void => setPluginsModalOpen(false)}
           returnFocusRef={plusTriggerRef}
+          ownerDocument={getDocument(composerRootRef.current)}
         />
       )}
 
-      {pluginsModalOpen && webCoreProjectId === undefined && (
+      {pluginsModalOpen && pairedPluginsTarget !== null && (
+        <PairedChatPluginsPicker
+          target={pairedPluginsTarget}
+          {...(effectiveProviderType === undefined
+            ? {}
+            : { providerType: effectiveProviderType })}
+          onClose={(): void => setPluginsModalOpen(false)}
+          returnFocusRef={plusTriggerRef}
+          ownerDocument={getDocument(composerRootRef.current)}
+        />
+      )}
+
+      {pluginsModalOpen && localPluginControls.modal && (
         <ChatPluginsModal
           restoreFocusRef={plusTriggerRef}
           initial={

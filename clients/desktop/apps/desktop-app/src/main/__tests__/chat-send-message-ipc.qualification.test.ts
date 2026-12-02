@@ -1820,6 +1820,14 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         );
         expect(submit).toHaveBeenCalledTimes(1);
         expect(submit.mock.calls[0]?.[0]).toMatchObject(request);
+        // The queued request carries another device's mark, and only its
+        // (CAN-8335).
+        if (event === undefined)
+          expect(submit.mock.calls[0]?.[0]).not.toHaveProperty('remoteInput');
+        else
+          expect(submit.mock.calls[0]?.[0]).toMatchObject({
+            remoteInput: true,
+          });
       }
 
       // A bare Agent the chat is pinned to keeps that pin, so naming it
@@ -2008,6 +2016,34 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       resetChatDriversForTests();
       mockRemoteSenders.delete(8);
     }
+  });
+
+  it("hands another device's Bot send its own pairing check (CAN-7877 part 1b-5b-2)", async () => {
+    // A Bot send reaches its branch through the queue's dispatcher, which
+    // carries the sender's check (or none, for this computer's own send).
+    const chatService = await import('../services/chat-service');
+    const register = jest.spyOn(chatService, 'setSpecialNativeChatDispatcher');
+    registerChatHandlers(makeWindowAccessors());
+    const dispatch = register.mock.calls.at(-1)?.[0];
+    register.mockRestore();
+    if (!dispatch) throw new Error('No queued Bot dispatcher was registered.');
+    const pairing = (): boolean => true;
+    const botSend = {
+      ...send,
+      projectId: 'app-advisor',
+      worktreeId: 'advisor-entry',
+      userMessageId: 'remote-bot-send',
+    };
+    mockDispatchAppAdvisorChatMessage.mockClear();
+
+    await dispatch(botSend, undefined, pairing);
+    await dispatch({ ...botSend, userMessageId: 'local-bot-send' });
+
+    const [remoteCall, localCall] =
+      mockDispatchAppAdvisorChatMessage.mock.calls;
+    // The chat, the prompt and the provider handoff are held to it.
+    expect(remoteCall?.[1]).toHaveProperty('canCommit', pairing);
+    expect(localCall?.[1]).not.toHaveProperty('canCommit');
   });
 
   it("decides another device's send once, before anything else (CAN-8210)", async () => {
@@ -2519,6 +2555,10 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       for (const call of mockChatStateCommand.mock.calls) {
         expect(call[1]?.canCommitSend?.()).toBe(true);
       }
+      // The edit is that computer's input (CAN-8335).
+      expect(mockChatStateCommand.mock.calls[0]?.[1]).toMatchObject({
+        remoteInput: true,
+      });
 
       paired = false;
       for (const call of mockChatStateCommand.mock.calls) {
@@ -4061,6 +4101,47 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         expect(providerChange).not.toHaveBeenCalled();
         expect(mockChatStateCommand).not.toHaveBeenCalled();
       }
+      // A one-window controller's confirmed move names the harness it was
+      // confirmed for (CAN-8352): one that names none is refused before
+      // anything is read or written, so this computer's assignment can't
+      // pick another.
+      mockRemoteSenders.set(10, () => true);
+      mockOneWindowSenders.set(10, () => true);
+      providerChange.mockClear();
+      mockChatStateCommand.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 10 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(false);
+      expect(providerChange).not.toHaveBeenCalled();
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+      mockRemoteSenders.delete(10);
+      mockOneWindowSenders.delete(10);
+      // A separate window's picker may name none: its confirmed move keeps
+      // the behaviour it had, and commits.
+      providerChange.mockClear();
+      mockChatStateCommand.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(true);
+      expect(providerChange).toHaveBeenCalled();
+      expect(mockChatStateCommand).toHaveBeenCalled();
+      // A sender no bridge knows is this computer's own window: the rule
+      // doesn't apply and nothing throws.
+      providerChange.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 99 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toEqual(expect.any(Boolean));
+      expect(providerChange).toHaveBeenCalled();
+      mockChatStateCommand.mockClear();
       // A confirmed move lifts the lock, as the person's own confirm does,
       // until the pairing is gone.
       providerChange.mockClear();
@@ -4068,7 +4149,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(false);
       expect(lockOf()).toBeUndefined();
@@ -4081,7 +4166,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(true);
       expect(providerChange).toHaveBeenCalled();
@@ -4103,7 +4192,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(false);
       // A chat removed before the write commits saved nothing: that answers
@@ -4116,7 +4209,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(false);
       paired = false;
@@ -4195,8 +4292,8 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
 
       // The confirmation lifts the lock only for a move to another
       // provider: an Ollama model chosen again keeps a chat started on
-      // Claude's harness there, even when the request leaves the harness out
-      // and the model's own harness is Codex's.
+      // Claude's harness there, even when the request names the model's own
+      // harness, Codex's.
       mockReadChatTabsFile.mockResolvedValue({
         version: 1,
         activeTabId: 'chat',
@@ -4228,6 +4325,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           {
             ...change,
             model: 'ollama-qwen3-coder',
+            executionHarness: 'codex',
             providerSwitchConfirmed: true,
           },
         ),
@@ -4265,7 +4363,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(false);
       expect(mockChatStateCommand).not.toHaveBeenCalled();
@@ -4273,7 +4375,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       await expect(
         modelChange(
           { sender: { id: 8 } },
-          { ...change, providerSwitchConfirmed: true },
+          {
+            ...change,
+            executionHarness: 'codex',
+            providerSwitchConfirmed: true,
+          },
         ),
       ).resolves.toBe(true);
     } finally {

@@ -514,7 +514,7 @@ async function openNewChat(page) {
   await page.locator('[data-testid^="panel-add-tab-"]').first().click();
   await page.getByRole('menuitem', { name: 'New chat' }).click();
   await expect(
-    page.locator(':text("Send a message to start working"):visible').first(),
+    page.locator(':text("What should we work on?"):visible').first(),
   ).toBeVisible({ timeout: 30_000 });
 }
 
@@ -1234,9 +1234,30 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     expect(received.terminal).toBe(0);
     expect(received.found).toBe(0);
 
-    // Refusals leave the session usable.
+    // Refusals leave the session usable. The rebuilt snapshot's W5 reads
+    // take the daemon path (CAN-8359): the W6 cache the daemon's captures
+    // fill, or a capture, and never a direct read of a record file.
+    await desktop.electronApp.evaluate(() =>
+      globalThis.__CANOPY_WORK_COUNTERS__?.reset(),
+    );
     const after = await settle(transport.invoke('desktop:session-snapshot'));
     expect(after.ok, after.message).toBe(true);
+    const w5 = await desktop.electronApp.evaluate(
+      () => globalThis.__CANOPY_WORK_COUNTERS__?.snapshot().w5 ?? null,
+    );
+    expect(w5, 'E2E builds expose the work counters').not.toBeNull();
+    expect(w5['read.backend.direct'] ?? 0).toBe(0);
+    // A background write's own staged reads are the one uncaptured class.
+    expect(
+      Object.keys(w5).filter(
+        (key) =>
+          key.startsWith('readView.uncaptured.') &&
+          key !== 'readView.uncaptured.mutation-scope',
+      ),
+    ).toEqual([]);
+    expect(
+      (w5['readView.cached'] ?? 0) + (w5['readView.captured'] ?? 0),
+    ).toBeGreaterThan(0);
 
     // macOS keeps the host alive without a local window. The browser must
     // still receive allowed pushes, not just successful invoke replies.
@@ -1718,18 +1739,19 @@ test('inventory: the synced desktop inventory and the Marketplace serve over dir
     );
     expect(manifest.status).toBe(200);
 
-    // Settings → Plugins counts the synced snapshot instead of asking to
-    // connect the desktop, and says when it was synced (CAN-6037).
+    // Settings no longer has Plugins or MCP servers: their old links open
+    // the synced snapshot in Customize (CAN-8438).
     await page.goto('/account/plugins');
-    const activeItems = page.getByTestId('settings-plugins-active');
-    await expect(
-      activeItems.getByTestId('active-items-summary-counts'),
-    ).toHaveText(/(?:are|is) active\.$|^Nothing is active yet\.$/, {
+    await expect(page).toHaveURL(/\/portal\/plugins\//);
+    // Customize renders the desktop's installed items, not a read error.
+    await expect(page.getByTestId('remote-control-plugins-page')).toBeVisible({
       timeout: 60_000,
     });
     await expect(
-      activeItems.getByTestId('active-items-summary-synced-at'),
-    ).toHaveText(/^Updated (?:just now|\d+[smhd] ago)$/);
+      page.getByTestId('plugins-installed-status-error'),
+    ).toHaveCount(0);
+    await page.goto('/account/mcp');
+    await expect(page).toHaveURL(/\/portal\/plugins\/mcp/);
 
     // The desktop's inventory sync gate opens on direct Remote Control
     // (CAN-6037), so a relaunch re-sends the installed-item snapshot.

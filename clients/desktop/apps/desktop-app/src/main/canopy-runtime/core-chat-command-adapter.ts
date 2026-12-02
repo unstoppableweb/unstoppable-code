@@ -1059,8 +1059,42 @@ export function createCoreChatCommandAdapter(
   };
   return {
     instructions: {
-      'core.chat.create': (params: unknown) =>
-        execute('core.chat.create', CoreChatCreateParamsSchema.parse(params)),
+      'core.chat.create': async (params: unknown) => {
+        const create = CoreChatCreateParamsSchema.parse(params);
+        const { action } = create;
+        // The web core's revision 2 and its cloud create fields (CAN-6924);
+        // desktop advertises none.
+        const unserved = [
+          ...(create.revision === undefined ? [] : ['revision']),
+          ...(action.type === 'chat.create_tab'
+            ? [
+                ...(
+                  [
+                    'sidebarItemGroupId',
+                    'modelSelectionMode',
+                    'cloudWorktreeId',
+                  ] as const
+                )
+                  .filter((field) => action[field] !== undefined)
+                  .map((field) => `action.${field}`),
+                ...(action.modelConfig?.thinkingLevel === null
+                  ? ['action.modelConfig.thinkingLevel']
+                  : []),
+              ]
+            : []),
+        ];
+        if (unserved.length > 0)
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            message: 'Desktop chats do not serve these fields.',
+            details: { unsupported: unserved, reason: 'unserved' },
+            retry: {
+              kind: 'after_refresh',
+              resource: 'core.runtime.manifest.get',
+            },
+          });
+        return execute('core.chat.create', create);
+      },
       'core.chat.update': (params: unknown) => {
         const update = CoreChatUpdateParamsSchema.parse(params);
         // A cloud chat's capability-state revision; desktop advertises none.

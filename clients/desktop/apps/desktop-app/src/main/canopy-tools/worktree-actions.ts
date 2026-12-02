@@ -176,7 +176,7 @@ import {
 } from './resource-actions';
 import type { WorktreeScriptAction } from './worktree-script-actions';
 import type { ScopedSidebarItemGroupAction } from './sidebar-item-group-actions';
-import { chatDriver } from '../remote-control/host/chat-drivers';
+import { isRemoteTurn } from '../remote-control/host/remote-turn';
 
 /**
  * Actions that require a real git worktree context: tracked plans live in
@@ -3296,11 +3296,19 @@ export async function dispatchScopedBrowserAction(
     runtime,
   );
   if (unavailable) return unavailable;
-  // A chat driven from another computer's window cannot use this computer's
-  // in-app browser: its panels would join the layout that window shows.
+  // A turn another computer's input drives cannot use this computer's in-app
+  // browser: its panels would join the layout that window shows. The calling
+  // turn's own inputs decide, not who sent the chat's latest message
+  // (CAN-8335).
   if (
-    chatDriver(runtime.chatId) !== null &&
-    !input.action.type.startsWith('browser.profile.')
+    !input.action.type.startsWith('browser.profile.') &&
+    (await isRemoteTurn(
+      runtime.approvalChat ?? {
+        projectId: runtime.projectId,
+        worktreeId: runtime.worktreeId,
+        chatId: runtime.chatId,
+      },
+    ))
   )
     return error(
       'surface_unavailable',

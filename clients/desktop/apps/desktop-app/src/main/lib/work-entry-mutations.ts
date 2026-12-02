@@ -7,9 +7,22 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { updateWorkEntry } from './cowork-work-entries';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
-import { isCoworkWorkspace } from './workspace-registry';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import { getWorkspaceType, isCoworkWorkspace } from './workspace-registry';
 import { validateId } from './validation';
 import { deleteWorkEntry } from './work-entry-delete';
+
+/**
+ * A Work Entry request named a workspace that no index read in this process
+ * has registered: not provisioned yet, or unreadable while the background
+ * service is unavailable (CAN-8420).
+ */
+export class CoworkWorkspaceNotRegisteredError extends Error {
+  constructor(readonly workspaceId: string) {
+    super(`Project ${workspaceId} is not a cowork project`);
+    this.name = 'CoworkWorkspaceNotRegisteredError';
+  }
+}
 
 /** Resolve the workspace accepted by the legacy Work Entry IPC surface. */
 export function assertWorkEntryWorkspace(projectId: string): string {
@@ -20,10 +33,17 @@ export function assertWorkEntryWorkspace(projectId: string): string {
     return projectId;
   }
   const workspaceId = resolveCoworkWorkspaceId(projectId);
-  if (!isCoworkWorkspace(workspaceId)) {
+  if (isCoworkWorkspace(workspaceId)) return workspaceId;
+  // A registered workspace of another type is a caller defect. An
+  // unregistered one is expected until a read registers it, so it is
+  // classified like CAN-7316's index-unavailable refusal. Its default
+  // `ipc:<channel>` source keeps the counted app:operation_fail measurable.
+  if (getWorkspaceType(workspaceId) !== null)
     throw new Error(`Project ${workspaceId} is not a cowork project`);
-  }
-  return workspaceId;
+  throw classifyError(
+    new CoworkWorkspaceNotRegisteredError(workspaceId),
+    'external.service_unavailable',
+  );
 }
 
 /** Update a Work Entry using the existing main-process IPC lifecycle. */

@@ -1,7 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rename, rm, chmod, open } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { dirname, basename } from 'node:path';
 import { z } from 'zod';
+import {
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import type { CoreWorkspaceRepoRulesErrorCode } from '@canopy/protocol/canopy-core';
 import type { RepoRulesStatus } from '@canopy/protocol/repo-rules';
 import {
@@ -10,6 +13,11 @@ import {
   type RepoRulesPolicyState,
   type RepoRulesStorePort,
 } from '@canopy/core-runtime/node/workspace/repo-rules';
+import {
+  createDirectoryDurably,
+  writeFileAtomically,
+} from '../lib/atomic-file';
+import { getDataDir } from '../lib/paths';
 import { readBounded, validRelativePath } from './safety';
 
 export {
@@ -134,9 +142,20 @@ export class RepoRulesStateStore implements RepoRulesStorePort {
   ): Promise<StateRead> {
     const previous = this.queues.get(workspaceId) ?? Promise.resolve();
     const pending = previous.then(async (): Promise<StateRead> => {
-      const parsed = stateSchema.safeParse(
-        await operation(await this.read(workspaceId)),
+      // Refused before the read once Electron main no longer owns the row.
+      assertStorageWriteAllowed(
+        'workspace_repo_rules',
+        'electron_main',
+        STORAGE_OWNERSHIP,
       );
+      const current = await this.read(workspaceId);
+      // A policy that exists but can't be read is never replaced.
+      if (current.diagnostic === 'unavailable')
+        throw storeError(
+          POLICY_SAVE_FAILED,
+          'core.workspace.repoRules.saveFailed',
+        );
+      const parsed = stateSchema.safeParse(await operation(current));
       if (!parsed.success)
         throw parsed.error.issues.every(isLimitIssue)
           ? storeError(
@@ -155,21 +174,15 @@ export class RepoRulesStateStore implements RepoRulesStorePort {
           'core.workspace.repoRules.policyTooLarge',
         );
       const file = this.pathFor(workspaceId);
-      const temporary = `${file}.${randomUUID()}.tmp`;
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-      try {
-        const handle = await open(temporary, 'wx', 0o600);
-        try {
-          await handle.writeFile(serialized, 'utf8');
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        await chmod(temporary, 0o600);
-        await rename(temporary, file);
-      } finally {
-        await rm(temporary, { force: true });
-      }
+      await createDirectoryDurably(dirname(file), { dataRoot: getDataDir() });
+      // A flush that fails after the install rejects with
+      // StorageOutcomeUnknownError, which has no `code` and passes through.
+      await writeFileAtomically(file, serialized, {
+        encoding: 'utf8',
+        mode: 0o600,
+        durable: true,
+      });
       return next;
     });
     const settled = pending.then(

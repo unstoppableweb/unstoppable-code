@@ -16,7 +16,6 @@ import {
   SettingsMultiSelect,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import { useFileListStore } from '@/stores/fileListStore';
 import { useFileLabelsStore } from '@/stores/fileLabelsStore';
@@ -30,7 +29,6 @@ import {
   type FilesTabState,
 } from './filesTabState';
 import { FileLabelsSection } from './FileLabelsSection';
-import { FilesCodeGraphRows } from './FilesCodeGraphRows';
 import { OpenInAppsSection } from './OpenInAppsSection';
 import { PlanFilesSection } from './PlanFilesSection';
 import {
@@ -67,13 +65,12 @@ const UNCONFIRMED_SAVE = 'The save was not confirmed.';
 const LABELS_SECTION_TEST_ID = 'settings-files-labels-section';
 
 /**
- * Settings › Files (redesign 2026-11-23): auto save and Code Graph, what
- * search leaves out, file labels, plan files, and the apps in the "Open in"
- * menu. It absorbs the former Applications and Plan detection pages and Code
- * Graph's availability; every change saves at once.
+ * Settings › Files (redesign 2026-11-23): auto save, what search leaves
+ * out, file labels, plan files, and the apps in the "Open in" menu. It
+ * absorbs the former Applications and Plan detection pages; every change
+ * saves at once. Code Graph has its own page again (Settings IA, 2026-11-30).
  */
 export function FilesTab(): JSX.Element {
-  const codeGraphEnabled = useCodeGraphExperimentEnabled();
   const labelsSectionExpandRequest = useFileLabelsStore(
     (s) => s.labelsSectionExpandRequest,
   );
@@ -326,7 +323,6 @@ export function FilesTab(): JSX.Element {
               />
             }
           />
-          {codeGraphEnabled && <FilesCodeGraphRows />}
         </SettingsGroup>
       </SettingsSection>
 

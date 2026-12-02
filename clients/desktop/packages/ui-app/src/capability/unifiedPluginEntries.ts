@@ -114,6 +114,7 @@ import {
   mergeEntryHarnessInstalls,
   officialMarketplaceProvider,
   sourceLabelProvider,
+  verifiedOfficialMarketplaceProvider,
 } from '@canopy/ui-shared/lib/unified-plugin-entry';
 export { marketplaceTitleCase } from '@canopy/ui-shared';
 import { MCP_BRAND_LOGOS } from '@canopy/ui-shared/lib/mcp-brand-logos';
@@ -239,6 +240,21 @@ export interface UnifiedMarketplaceInput
       >
     > {
   plugins: UnifiedMarketplacePluginInput[];
+  /**
+   * A cloud system catalog: the server names it, not its manifest, so its id
+   * alone says whether it is official. Every other marketplace is official
+   * only when its source confirms it (`verifiedOfficialMarketplaceProvider`).
+   */
+  systemCatalog?: true;
+}
+
+/** The official provider whose listing a marketplace is (CAN-8510). */
+function marketplaceOfficialProvider(
+  marketplace: UnifiedMarketplaceInput,
+): 'Claude' | 'Codex' | undefined {
+  return marketplace.systemCatalog === true
+    ? officialMarketplaceProvider(marketplace.id)
+    : verifiedOfficialMarketplaceProvider(marketplace);
 }
 
 export type UnifiedInstalledSkillInput = Pick<
@@ -1778,6 +1794,7 @@ export function marketplacePluginLogo(
 const OFFICIAL_MARKETPLACE_REPO_OWNERS: Readonly<Record<string, string>> = {
   'claude-plugins-official': 'anthropics',
   'openai-curated': 'openai',
+  'openai-api-curated': 'openai',
   'openai-curated-remote': 'openai',
 };
 
@@ -1824,6 +1841,7 @@ const KNOWN_PUBLISHER_HANDLES: Readonly<Record<string, string>> = {
 const FIRST_PARTY_MARKETPLACE_OWNERS: Readonly<Record<string, string>> = {
   'claude-plugins-official': 'Anthropic',
   'openai-curated': 'OpenAI',
+  'openai-api-curated': 'OpenAI',
   'openai-curated-remote': 'OpenAI',
   'openai-bundled': 'OpenAI',
   'openai-primary-runtime': 'OpenAI',
@@ -1980,7 +1998,7 @@ function buildMarketplacePluginEntries(
   const entries: UnifiedPluginEntry[] = [];
   for (const marketplace of marketplaces) {
     if (isCuratedMarketplace(marketplace)) continue;
-    const marketplaceProvider = officialMarketplaceProvider(marketplace.id);
+    const marketplaceProvider = marketplaceOfficialProvider(marketplace);
     for (const plugin of marketplace.plugins) {
       const logo = marketplacePluginLogo(marketplace.id, plugin);
       // Product over publisher, the same rule the mark above follows.
@@ -3488,6 +3506,7 @@ function buildAutomationEntries(
 export const OVERLAPPING_MARKETPLACE_IDS: ReadonlySet<string> = new Set([
   'openai-curated-remote',
   'openai-curated',
+  'openai-api-curated',
   'claude-plugins-official',
 ]);
 
@@ -3736,22 +3755,26 @@ function alternativeLabel(entry: UnifiedPluginEntry): string {
 /**
  * Whether the item's one Add brings this copy along, by the desktop's own
  * rule (`pluginCompanionsFromCatalog`): the copy is a provider's official
- * marketplace listing, or both name the same author.
+ * marketplace listing, its source confirmed (`marketplaceProvider`), or both
+ * name the same author.
  */
 function addedWithItem(
   entry: UnifiedPluginEntry,
   other: UnifiedPluginEntry,
 ): boolean {
-  if (
-    other.ref.type === 'marketplace-plugin' &&
-    officialMarketplaceProvider(other.ref.marketplaceId) !== undefined
-  )
-    return true;
+  if (isOfficialListing(other)) return true;
   const author = entry.authorName?.trim().toLowerCase();
   return (
     author !== undefined &&
     author !== '' &&
     other.authorName?.trim().toLowerCase() === author
+  );
+}
+
+function isOfficialListing(entry: UnifiedPluginEntry): boolean {
+  return (
+    entry.ref.type === 'marketplace-plugin' &&
+    entry.marketplaceProvider !== undefined
   );
 }
 
@@ -3842,6 +3865,7 @@ function linkSameAppPlugins(
             : {}),
           state: other.state,
           ...(addedWithItem(entry, other) ? { addedWithItem: true } : {}),
+          ...(isOfficialListing(other) ? { official: true } : {}),
           ...(other.harnessRows ? { harnessRows: other.harnessRows } : {}),
           ...(other.installedHarnessNames
             ? { installedHarnessNames: other.installedHarnessNames }

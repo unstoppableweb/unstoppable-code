@@ -37,7 +37,7 @@ const VERIFY_TIMEOUT_MS = 60_000;
 
 type Progress = (status: AntigravityRuntimeStatus) => void;
 
-/** The window that registered an operation: its WebContents, under IPC. */
+/** The initiating window's WebContents or the sign-in run's abort signal. */
 type OperationOwner = object;
 
 interface RunningInstall {
@@ -162,6 +162,64 @@ export async function antigravityRuntimeStatus(): Promise<AntigravityRuntimeStat
     ...(status.executable ? { executable: status.executable } : {}),
     phase: pending.phase,
   };
+}
+
+/** An explicit sign-in can repair the CLI on the computer running the login. */
+export async function prepareAntigravitySignInRuntime(
+  sessionId: string,
+  signal: AbortSignal,
+  onInstall: () => void,
+  onProgress: Progress = () => {},
+): Promise<void> {
+  const status = await readStatus();
+  signal.throwIfAborted();
+  if (status.managed) return;
+  const artifact = getAntigravityRuntimeArtifact();
+  if (!artifact)
+    throw new Error('Antigravity sign-in is unavailable on this computer.');
+  if (status.executable) {
+    // Status reports PATH and overrides by presence. Check their bytes before
+    // deciding to use one, including when this build cannot download a CLI.
+    try {
+      await verifyManagedExecutable(
+        status.executable,
+        artifact.executableSha256,
+        AbortSignal.any([signal, AbortSignal.timeout(VERIFY_TIMEOUT_MS)]),
+        'Antigravity',
+      );
+      return;
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  onInstall();
+  signal.throwIfAborted();
+  const cancel = (): void => {
+    void cancelAntigravityRuntimeInstall(sessionId, signal);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    // A replacement can arrive while the previous install is rolling back.
+    // Its settled status includes a fresh read of the managed executable.
+    while (running?.controller.signal.aborted) {
+      const settled = await running.done;
+      signal.throwIfAborted();
+      if (settled.managed) return;
+    }
+    const installed = await installAntigravityRuntime(
+      sessionId,
+      signal,
+      onProgress,
+    );
+    signal.throwIfAborted();
+    if (installed.phase !== 'installed' || !installed.managed)
+      // Installer errors can contain host paths; this line also reaches Remote Control.
+      throw new Error(
+        `Couldn't install Antigravity CLI ${artifact.version}. Try again or install this version yourself.`,
+      );
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
 function emit(install: RunningInstall, status: AntigravityRuntimeStatus): void {

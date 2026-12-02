@@ -64,6 +64,8 @@ import {
   SLACK_THIS_COMPUTER_NOT_LISTENING_TEXT,
   SLACK_NOT_OFFERED_NEXT_STEP_TEXT,
   SLACK_UNAVAILABLE_TEXT,
+  SLACK_UNNAMED_WORKSPACE_LABEL,
+  SLACK_UNNAMED_WORKSPACE_PHRASE,
   SLACK_UNPAIRED_CHANGE_TEXT,
   SLACK_USE_THIS_COMPUTER_LABEL,
   slackActiveLinkText,
@@ -332,8 +334,9 @@ interface ComputerOption {
   readonly online: boolean;
 }
 
-function workspaceLabel(link: SlackAccountLink): string {
-  return link.workspaceName.trim() || link.workspaceId;
+/** The workspace's name, or `unnamed` when Slack hasn't reported one. */
+function workspaceLabel(link: SlackAccountLink, unnamed: string): string {
+  return link.workspaceName.trim() || unnamed;
 }
 
 function computerLabel(computer: SlackLinkComputer): string {
@@ -481,8 +484,10 @@ function ChangeComputerForm({
       <Button
         size="compact"
         variant="primary"
-        aria-disabled={moving || value === null}
-        aria-busy={moving}
+        aria-disabled={value === null}
+        loading={moving}
+        loadingLabel="Saving…"
+        loadingSpinnerOnly
         onClick={() => {
           if (moving || value === null) return;
           void onMove(link, value).then((moved) => {
@@ -491,7 +496,7 @@ function ChangeComputerForm({
         }}
         data-testid="slack-link-change-save"
       >
-        {moving ? 'Saving…' : 'Save'}
+        Save
       </Button>
       <Button
         size="compact"
@@ -569,7 +574,7 @@ function LinkRow({
   const changeIsTheFix = canChange && (offline || unpaired) && !useThisComputer;
   const changeFormOpen = canChange && changing;
   const openExternalAgents = useOpenExternalAgents();
-  const workspace = workspaceLabel(link);
+  const workspace = workspaceLabel(link, SLACK_UNNAMED_WORKSPACE_LABEL);
   let detail: JSX.Element;
   if (attention)
     detail = (
@@ -1050,16 +1055,14 @@ function ConnectView({
             size="compact"
             // Beside Cancel, Connect is the form's one filled button.
             variant={hasLinks ? 'primary' : 'secondary'}
-            aria-disabled={controller.connecting || target === undefined}
-            aria-busy={controller.connecting}
+            aria-disabled={target === undefined}
+            loading={controller.connecting}
+            loadingLabel="Connecting…"
+            loadingSpinnerOnly
             onClick={connect}
             data-testid="slack-link-connect"
           >
-            {controller.connecting
-              ? 'Connecting…'
-              : hasLinks
-                ? 'Connect'
-                : 'Connect Slack'}
+            {hasLinks ? 'Connect' : 'Connect Slack'}
           </Button>
           {hasLinks ? (
             <Button
@@ -1100,9 +1103,11 @@ function DisconnectDialog({
       message={
         <>
           Your mentions in{' '}
-          <span className={blockClass}>{workspaceLabel(link)}</span> stop
-          reaching <span className={blockClass}>{link.computer.name}</span>. You
-          can connect again any time.
+          <span className={blockClass}>
+            {workspaceLabel(link, SLACK_UNNAMED_WORKSPACE_PHRASE)}
+          </span>{' '}
+          stop reaching <span className={blockClass}>{link.computer.name}</span>
+          . You can connect again any time.
         </>
       }
       confirmLabel="Disconnect"

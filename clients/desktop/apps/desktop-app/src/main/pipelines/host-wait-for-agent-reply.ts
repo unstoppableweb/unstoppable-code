@@ -363,6 +363,7 @@ export async function runWaitForAgentReplyHostAction(
       chat.kind === 'project'
         ? { kind: 'project', projectId: chat.projectId, taskId: chat.taskId }
         : { kind: 'bot', botId: chat.botId, taskId: chat.taskId },
+      caller,
     );
     await deps.assertTargetOwner(caller, target);
     signal.throwIfAborted();

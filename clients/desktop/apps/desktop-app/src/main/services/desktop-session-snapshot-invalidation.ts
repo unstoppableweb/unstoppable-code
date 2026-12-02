@@ -32,6 +32,7 @@ const STALE_REQUEST_KEYS = {
   'chat.session-activity': 'request.chat.session-activity',
   'pipeline.lifecycle': 'request.pipeline.lifecycle',
   'runtime-status.session-refresh': 'request.runtime-status.session-refresh',
+  'runtime-status.chat-badges': 'request.runtime-status.chat-badges',
   'delegation.activity': 'request.delegation.activity',
   'standalone-chat.tab-summary': 'request.standalone-chat.tab-summary',
   'standalone-chat.work-entry-summary':
@@ -49,6 +50,7 @@ const STALE_REQUEST_KEYS = {
   'worktree-setup.begin': 'request.worktree-setup.begin',
   'worktree-setup.end': 'request.worktree-setup.end',
   'provider-setup.facts': 'request.provider-setup.facts',
+  'model-registry.updated': 'request.model-registry.updated',
 } as const;
 
 export type StaleSignalSource = keyof typeof STALE_REQUEST_KEYS;

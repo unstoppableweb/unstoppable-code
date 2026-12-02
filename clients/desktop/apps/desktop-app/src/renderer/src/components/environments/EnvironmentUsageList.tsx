@@ -13,7 +13,10 @@ import {
 } from '@canopy/ui-shared/icons';
 import { BrandLogo } from '@/components/BrandLogo';
 import { brandText } from '@/lib/brand';
-import { SettingsButtonRow } from '@canopy/ui-shared/components';
+import {
+  EmptyStateText,
+  SettingsButtonRow,
+} from '@canopy/ui-shared/components';
 import {
   SettingsGroup,
   SettingsRow,
@@ -50,6 +53,9 @@ interface EnvironmentUsageListProps {
    */
   onOpenGlobalDefaults?: () => void;
 }
+
+/** The environment has no runtime assignment, only perhaps child environments. */
+const NOT_ASSIGNED_TEXT = 'Not assigned to any runtime.';
 
 const RUNTIME_LABEL: Record<EnvironmentRuntime, string> = {
   canopy: brandText.shortName,
@@ -166,16 +172,12 @@ export function EnvironmentUsageList({
     return { hasRuntimeAssignment, rows };
   }, [config, environmentId, workspaces]);
 
+  // Nothing uses it: one quiet line under the field's label, with no box.
   if (rows.length === 0) {
     return (
-      <SettingsGroup>
-        <p
-          className="text-s fg-secondary"
-          data-testid="environment-usage-empty"
-        >
-          This environment is not assigned to any runtime.
-        </p>
-      </SettingsGroup>
+      <p className="text-s text-pretty" data-testid="environment-usage-empty">
+        <EmptyStateText title={NOT_ASSIGNED_TEXT} />
+      </p>
     );
   }
 
@@ -188,7 +190,7 @@ export function EnvironmentUsageList({
           className="text-s fg-secondary"
           data-testid="environment-usage-empty"
         >
-          This environment is not assigned to any runtime.
+          {NOT_ASSIGNED_TEXT}
         </p>
       )}
       {rows.map((row) => (

@@ -9,8 +9,10 @@ import { useNavigationStore } from '@/stores/navigationStore';
 
 export function ClaudeConnectorRoutingSettingNote({
   route,
+  appearance = 'notice',
 }: {
   route: ClaudeConnectorSettingsRoute;
+  appearance?: 'notice' | 'inline';
 }): JSX.Element {
   const canManageConnections = useIsPageAvailable('plugins');
   const navigate = useNavigationStore((state) => state.navigate);
@@ -18,6 +20,7 @@ export function ClaudeConnectorRoutingSettingNote({
     <ClaudeConnectorRoutingGuidance
       appName={brandText.appName}
       route={route}
+      appearance={appearance}
       onManageConnections={
         canManageConnections
           ? () => navigate('mcp-account-connections')

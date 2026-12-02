@@ -1,4 +1,5 @@
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { reportRendererConsoleError } from './renderer-error-logging';
 
 /** How long a request waits for main to list the organization. */
@@ -83,4 +84,18 @@ export function selectOrganizationWhenListed(
   signal?.addEventListener('abort', drop);
   if (signal?.aborted) drop();
   else attempt();
+}
+
+/**
+ * Select the Personal context, chosen in settings. A pending organization
+ * request would otherwise land after it and win, so this drops it first.
+ */
+export function selectPersonalContext(): void {
+  cancelPending?.();
+  useWorkspaceContextStore
+    .getState()
+    .setContext({ kind: 'personal' })
+    .catch((error: unknown) => {
+      reportClientAppError(error, { source: 'settings-select-personal' });
+    });
 }

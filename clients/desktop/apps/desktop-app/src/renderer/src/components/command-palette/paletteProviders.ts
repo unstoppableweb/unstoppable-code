@@ -374,10 +374,11 @@ export async function navigateToChatCatalogEntry(
   if (isBotProjectId(entry.projectId)) {
     const botId = botIdForProjectId(entry.projectId);
     if (botId !== null && botId !== APP_ADVISOR_BOT_ID) {
-      // A custom Bot's chat opens that Bot on its Primary chat in the Bot
-      // renderer, where it stays placed (BOTS-09). The window cannot select
-      // a custom Bot's chat by ID yet, so the Primary is the landing.
-      useAppAdvisorStore.getState().openBot(botId, { docked: false });
+      // A custom Bot's chat opens that Bot on that chat in the Bot
+      // renderer, where it stays placed (BOTS-09, CAN-8614).
+      useAppAdvisorStore
+        .getState()
+        .openBot(botId, { docked: false, chatId: entry.chatId });
       return;
     }
     // App Advisor chats are live tabs in its own BrowserWindow; opening the

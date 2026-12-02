@@ -1,4 +1,10 @@
+import {
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { createW5RecordImageRepositories } from '@canopy/core-runtime/node/w5/record-image-repositories';
+import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { createDesktopLocalSandboxStore } from './desktop-local-sandbox-store';
 import { withW5RepositoryLock } from './w5-repository-locks';
 import {
   withW5Commit,
@@ -72,6 +78,8 @@ import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-i
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import {
   w5RecordReadPaths,
+  getDataDir,
+  getWorkspaceWorktreeDir,
   getWorkspacesRootDir,
   getWorktreeDiscoveryFilePath,
 } from './paths';
@@ -152,8 +160,17 @@ export interface WorktreeRegistryWriteOptions {
   afterApply?: () => void;
   sidebarItemGroupId?: string;
   newItemId?: string;
+  beforeWrite?: () => void;
   afterWrite?: () => Promise<void>;
+  onListLockHeld?: (elapsedMs: number) => void;
+  localSandboxEnabled?: boolean;
+  sandboxAdmission?: WorktreeSandboxAdmission;
 }
+
+export type WorktreeSandboxAdmission = (
+  workspaceId: string,
+  row: Pick<WorktreeData, 'uuid' | 'createdAt'>,
+) => boolean;
 
 type WorktreeRegistryReconciler = (
   workspaceId: string,
@@ -268,6 +285,7 @@ const WORKTREE_ROW_FIELDS: Record<keyof WorktreeData, true> = {
   hidden: true,
   setupPhase: true,
   creation: true,
+  createdBy: true,
   includedRepoIds: true,
   splitRecoveryRequired: true,
   compatibilitySymlinks: true,
@@ -395,10 +413,22 @@ async function withWorktreeFileLock<T>(
   filePath: string,
   fn: () => Promise<T>,
   readOnly = false,
+  onLockHeld?: (elapsedMs: number) => void,
 ): Promise<T> {
-  return withW5RepositoryLock({ kind: 'list', path: filePath }, fn, {
-    readOnly,
-  });
+  return withW5RepositoryLock(
+    { kind: 'list', path: filePath },
+    onLockHeld
+      ? async (): Promise<T> => {
+          const startedAt = performance.now();
+          try {
+            return await fn();
+          } finally {
+            onLockHeld(performance.now() - startedAt);
+          }
+        }
+      : fn,
+    { readOnly },
+  );
 }
 
 /** Removes only the two W5 records; directory cleanup belongs to the caller. */
@@ -480,6 +510,70 @@ function writeWorkspaceWorktreesFile(
   );
 }
 
+async function bindNewWorktreeIncarnations(
+  workspaceId: string,
+  current: readonly WorktreeData[],
+  next: readonly WorktreeData[],
+  enabled: boolean | undefined,
+  admitted: WorktreeSandboxAdmission | undefined,
+): Promise<void> {
+  if (
+    enabled === false ||
+    next.every((row, index) => {
+      const prior = current[index];
+      return prior?.uuid === row.uuid && prior.createdAt === row.createdAt;
+    })
+  )
+    return;
+  const existing = new Map(current.map((row) => [row.uuid, row.createdAt]));
+  const added = next.filter(
+    (row) =>
+      existing.get(row.uuid) !== row.createdAt && !admitted?.(workspaceId, row),
+  );
+  if (added.length === 0) return;
+  const dataRoot = getDataDir();
+  if (!(enabled ?? (await readDesktopLocalSandboxEnabled(dataRoot)))) return;
+  const store = createDesktopLocalSandboxStore(dataRoot);
+  for (const row of added)
+    await runWithCapturedWorktreeKeys(
+      captureWorktreeKeys(workspaceId, row),
+      () => bindWorktreeIncarnation(store, workspaceId, row),
+    );
+}
+
+async function bindWorktreeIncarnation(
+  store: ReturnType<typeof createDesktopLocalSandboxStore>,
+  workspaceId: string,
+  { uuid, createdAt }: Pick<WorktreeData, 'uuid' | 'createdAt'>,
+): Promise<void> {
+  await store.trusted.bindOwner(
+    {
+      kind: 'worktree',
+      projectId: workspaceId,
+      worktreeId: uuid,
+      worktreeCreatedAt: createdAt,
+      ownerId: uuid,
+    },
+    getWorkspaceWorktreeDir(workspaceId, uuid),
+  );
+}
+
+export async function admitWorktreeBeforeCheckout(
+  workspaceId: string,
+  id: string,
+  createdAt: string,
+): Promise<WorktreeSandboxAdmission> {
+  const dataRoot = getDataDir();
+  if (await readDesktopLocalSandboxEnabled(dataRoot))
+    await bindWorktreeIncarnation(
+      createDesktopLocalSandboxStore(dataRoot),
+      workspaceId,
+      { uuid: id, createdAt },
+    );
+  return (targetId, row) =>
+    targetId === workspaceId && row.uuid === id && row.createdAt === createdAt;
+}
+
 async function writeAdmittedWorktreesFile(
   workspaceId: string,
   worktrees: WorktreeData[],
@@ -508,6 +602,13 @@ async function writeAdmittedWorktreesFile(
     );
     worktrees = reconciliation.rows;
   }
+  await bindNewWorktreeIncarnations(
+    workspaceId,
+    previous.authority === 'ok' ? previous.worktrees : [],
+    worktrees,
+    options?.localSandboxEnabled,
+    options?.sandboxAdmission,
+  );
   // Browser retirement and other registry readers do not take this writer's
   // in-process lock. Never expose a truncated or partially written registry.
   let prepared = false;
@@ -516,6 +617,7 @@ async function writeAdmittedWorktreesFile(
   let scopedDecisionNotSubmitted = Boolean(commit);
   let serialized: string;
   try {
+    options?.beforeWrite?.();
     await reconciliation?.beforeWrite?.();
     prepared = true;
     const replaceWorktreeList = (): Promise<string> =>
@@ -1830,13 +1932,19 @@ function preserveMainOwnedWorktreeMetadata(
     const identity = readWorktreeRowIdentity(workspaceId, 2, incomingRecord);
     if (identity === null) throw new TypeError('Malformed worktree identity');
     if (!current) {
-      return { ...incomingWorktree, ...identity };
+      // BOTS-21: only main's creation sets a creator, never a snapshot row.
+      const { createdBy: _createdBy, ...row } = incomingWorktree;
+      void _createdBy;
+      return { ...row, ...identity };
     }
     return {
       ...incomingWorktree,
       ...identity,
       replica: current.replica,
       creation: current.creation,
+      // BOTS-21: the creator is set once by main from the trusted caller; a
+      // renderer snapshot can neither add, change nor drop it.
+      createdBy: current.createdBy,
       // Only main's targeted Git setup write can promote a pending checkout.
       ...(current.setupPhase === 'git-pending'
         ? { setupPhase: current.setupPhase }
@@ -1973,71 +2081,78 @@ export async function updateWorkspaceWorktrees(
   options?: WorktreeRegistryWriteOptions,
 ): Promise<WorktreeData[]> {
   const filePath = w5RecordReadPaths.worktrees(workspaceId);
-  const worktrees = await withWorktreeFileLock(filePath, async () => {
-    const detailed = await readWorkspaceWorktreesFileDetailed(workspaceId);
-    // A partial read leaves out rows, so it cannot prove what a caller that
-    // needs the whole registry (such as a group mutation) would change.
-    if (
-      (options?.requireAuthoritativeRead &&
-        (detailed.authority === 'unreadable' ||
-          detailed.authority === 'partial')) ||
-      ((options?.requireExistingRead || options?.requireExistingList) &&
-        detailed.authority === 'absent')
-    )
-      throw new WorktreeRegistryUnreadableError(readError(detailed.read));
-    const rawWorktrees = detailed.worktrees;
-    const currentWorktrees = filterRecentlyRemovedWorktrees(
-      workspaceId,
-      rawWorktrees,
-    );
-
-    const unserved = w5NamedUnreadable(readError(detailed.read));
-    const updatedWorktrees = await updater(currentWorktrees, {
-      authority: detailed.authority,
-      ...(unserved ? { unserved } : {}),
-    });
-    const restorable = options?.restoreWorktrees ?? [];
-    const nextWorktrees = restorable.length
-      ? updatedWorktrees.filter(
-          (row) =>
-            restorable.some(
-              (identity) =>
-                identity.uuid === row.uuid &&
-                identity.createdAt === row.createdAt,
-            ) ||
-            !recentlyRemovedWorktrees.has(
-              worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
-            ),
-        )
-      : filterRecentlyRemovedWorktrees(workspaceId, updatedWorktrees);
-    if (
-      (options?.shouldWrite && !options.shouldWrite()) ||
-      (nextWorktrees === currentWorktrees && currentWorktrees === rawWorktrees)
-    ) {
-      await options?.afterWrite?.();
-      await afterW5Commit(() => publishSidebarItemGroupsChanged(workspaceId));
-      return currentWorktrees;
-    }
-
-    const persisted = await writeWorkspaceWorktreesFile(
-      workspaceId,
-      nextWorktrees,
-      options,
-      detailed.read,
-    );
-    for (const row of persisted) {
+  const worktrees = await withWorktreeFileLock(
+    filePath,
+    async () => {
+      const detailed = await readWorkspaceWorktreesFileDetailed(workspaceId);
+      // A partial read leaves out rows, so it cannot prove what a caller that
+      // needs the whole registry (such as a group mutation) would change.
       if (
-        restorable.some(
-          (identity) =>
-            identity.uuid === row.uuid && identity.createdAt === row.createdAt,
-        )
+        (options?.requireAuthoritativeRead &&
+          (detailed.authority === 'unreadable' ||
+            detailed.authority === 'partial')) ||
+        ((options?.requireExistingRead || options?.requireExistingList) &&
+          detailed.authority === 'absent')
       )
-        recentlyRemovedWorktrees.delete(
-          worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
-        );
-    }
-    return persisted;
-  });
+        throw new WorktreeRegistryUnreadableError(readError(detailed.read));
+      const rawWorktrees = detailed.worktrees;
+      const currentWorktrees = filterRecentlyRemovedWorktrees(
+        workspaceId,
+        rawWorktrees,
+      );
+
+      const unserved = w5NamedUnreadable(readError(detailed.read));
+      const updatedWorktrees = await updater(currentWorktrees, {
+        authority: detailed.authority,
+        ...(unserved ? { unserved } : {}),
+      });
+      const restorable = options?.restoreWorktrees ?? [];
+      const nextWorktrees = restorable.length
+        ? updatedWorktrees.filter(
+            (row) =>
+              restorable.some(
+                (identity) =>
+                  identity.uuid === row.uuid &&
+                  identity.createdAt === row.createdAt,
+              ) ||
+              !recentlyRemovedWorktrees.has(
+                worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
+              ),
+          )
+        : filterRecentlyRemovedWorktrees(workspaceId, updatedWorktrees);
+      if (
+        (options?.shouldWrite && !options.shouldWrite()) ||
+        (nextWorktrees === currentWorktrees &&
+          currentWorktrees === rawWorktrees)
+      ) {
+        await options?.afterWrite?.();
+        await afterW5Commit(() => publishSidebarItemGroupsChanged(workspaceId));
+        return currentWorktrees;
+      }
+
+      const persisted = await writeWorkspaceWorktreesFile(
+        workspaceId,
+        nextWorktrees,
+        options,
+        detailed.read,
+      );
+      for (const row of persisted) {
+        if (
+          restorable.some(
+            (identity) =>
+              identity.uuid === row.uuid &&
+              identity.createdAt === row.createdAt,
+          )
+        )
+          recentlyRemovedWorktrees.delete(
+            worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
+          );
+      }
+      return persisted;
+    },
+    false,
+    options?.onListLockHeld,
+  );
   return worktrees;
 }
 

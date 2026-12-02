@@ -12,7 +12,7 @@ import {
   ChatDetailProvider,
 } from '@canopy/ui-shared/components';
 import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
-import { useCustomBotForProject } from '@/components/bots/useBotWorkspace';
+import { usePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
 import { BotReplyGlyphContext } from '@/components/bots/BotReplyGlyphContext';
 import { isCreditHeldQueuedMessage } from '@canopy/ui-shared/lib/queued-message-force';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -65,7 +65,7 @@ import {
   ToolOutputReaderContext,
   type ToolOutputReader,
 } from '@canopy/ui-app';
-import { useShareHostAvailable } from '@/stores/shareRequestStore';
+import { useArtifactShareHostAvailable } from '@/stores/shareRequestStore';
 import {
   AgentSentReceivingContextProvider,
   StreamingTranscript,
@@ -1029,7 +1029,7 @@ export function ChatMessageList({
         })
       : null;
   // Share as artifact needs this window's share dialog host (CAN-8018).
-  const shareHostAvailable = useShareHostAvailable();
+  const shareHostAvailable = useArtifactShareHostAvailable();
   const chatVisualHost = useMemo(
     () =>
       outputProjectId &&
@@ -1174,20 +1174,23 @@ export function ChatMessageList({
     trailingTurnSettled,
     compactedTurnIds,
   );
-  // A custom Bot's chats fold runs of silent background turns into one
-  // quiet line, and its Primary chat reads as a conversation: the Bot's
-  // glyph beside replies and one work line per turn (BOTS-09,
-  // 07-primary-chat.md). The Orchestrator keeps its own transcript.
-  const customBot = useCustomBotForProject(worktreeTarget?.projectId ?? '');
+  // A Bot's chats fold runs of silent background turns into one quiet line,
+  // and its Primary chat reads as a conversation: the Bot's glyph beside
+  // replies and one work line per turn (BOTS-09, 07-primary-chat.md). The
+  // Orchestrator reads the same way while Bots is on and it has a Primary
+  // (BOTS-20); otherwise it keeps its own transcript.
+  const primaryBot = usePrimaryPresentationBot(
+    worktreeTarget?.projectId ?? null,
+  );
   const chatIsPrimary = useChatTabRenderState(
     chatTarget,
     ({ tab }) =>
       tab !== undefined && tab.kind !== 'file' && tab.role === 'primary',
   );
-  const customBotChat = customBot !== null;
+  const botChat = primaryBot !== null;
   const silentRuns = useMemo(
-    () => (customBotChat ? findBotSilentRuns(turnGroups) : NO_SILENT_RUNS),
-    [customBotChat, turnGroups],
+    () => (botChat ? findBotSilentRuns(turnGroups) : NO_SILENT_RUNS),
+    [botChat, turnGroups],
   );
   const [openSilentRuns, setOpenSilentRuns] =
     useState<ReadonlySet<string>>(NO_OPEN_SILENT_RUNS);
@@ -1655,6 +1658,23 @@ export function ChatMessageList({
   useEffect(
     () => (): void => setDrawerQueuedCount?.(0),
     [setDrawerQueuedCount],
+  );
+  // Like the count, skip the row open in the editor.
+  const drawerQueueWaiting =
+    composerWorkDrawer !== null &&
+    queuedMessages.some(
+      (message, index) =>
+        index !== editingQueuedMessageIndex &&
+        message.waitingReason === 'background_work',
+    );
+  const setDrawerQueueWaiting =
+    composerWorkDrawerLink?.setQueuedWaitingForBackgroundWork;
+  useEffect(() => {
+    setDrawerQueueWaiting?.(drawerQueueWaiting);
+  }, [drawerQueueWaiting, setDrawerQueueWaiting]);
+  useEffect(
+    () => (): void => setDrawerQueueWaiting?.(false),
+    [setDrawerQueueWaiting],
   );
   const invocableInventory = useInvocableInventory(null);
   const invocableMentionIndex = useMemo(
@@ -4206,10 +4226,10 @@ export function ChatMessageList({
                                 id={chatId}
                                 hasContent={messages.length > 0}
                               >
-                                {customBot !== null && chatIsPrimary ? (
+                                {primaryBot !== null && chatIsPrimary ? (
                                   <ChatDetailProvider value="compact">
                                     <BotReplyGlyphContext.Provider
-                                      value={customBot.glyph}
+                                      value={primaryBot.glyph}
                                     >
                                       {messageList}
                                     </BotReplyGlyphContext.Provider>

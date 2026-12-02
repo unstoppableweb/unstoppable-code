@@ -133,8 +133,9 @@ function pngChunk(type, data) {
 
 /**
  * An RGB PNG of noise just under the limit (1600 × 1733), which doesn't
- * compress, so the file is as large as its pixels. It is under the side
- * main scales a poster from itself, as a large photo or screenshot is.
+ * compress, so the file is as large as its pixels, as a large photo or
+ * screenshot is. The offscreen render decodes and scales its poster
+ * (CAN-8322).
  */
 function artifactPng() {
   const width = 1600;

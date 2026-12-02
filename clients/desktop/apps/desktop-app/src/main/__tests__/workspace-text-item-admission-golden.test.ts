@@ -595,6 +595,58 @@ describe.each(['note', 'prompt'] as const)(
       },
     );
 
+    it('refuses to edit a read-only item, as a plain write would, and leaves it unchanged', async () => {
+      const workspaceId = `${kind}-read-only`;
+      const item = await seed(kind, workspaceId);
+      chmodSync(item.path, 0o444);
+      try {
+        expect(
+          await rejection(
+            saveTextItemForIpc(runtime, caller, kind, {
+              projectId: workspaceId,
+              itemId: item.id,
+              title: 'First item',
+              content: 'Overwritten.',
+            }),
+          ),
+        ).toBeDefined();
+        expect(readFileSync(item.path, 'utf8')).toContain(
+          'Kept across the flip.',
+        );
+      } finally {
+        chmodSync(item.path, 0o600);
+      }
+    });
+
+    it('replaces a read-only store index as a rename does, so edits and renames still save', async () => {
+      const workspaceId = `${kind}-read-only-index`;
+      const item = await seed(kind, workspaceId);
+      const index = join(item.dir, 'index.json');
+      chmodSync(index, 0o444);
+      try {
+        await saveTextItemForIpc(runtime, caller, kind, {
+          projectId: workspaceId,
+          itemId: item.id,
+          title: 'First item',
+          content: 'Edited beside a read-only index.',
+        });
+        expect(readFileSync(item.path, 'utf8')).toContain(
+          'Edited beside a read-only index.',
+        );
+        const renamed = await saveTextItemForIpc(runtime, caller, kind, {
+          projectId: workspaceId,
+          itemId: item.id,
+          title: 'Renamed item',
+          content: 'Renamed beside a read-only index.',
+        });
+        expect(
+          readdirSync(item.dir).filter((name) => name.endsWith('.md')),
+        ).toEqual([`${renamed.id}.md`]);
+      } finally {
+        if (existsSync(index)) chmodSync(index, 0o600);
+      }
+    });
+
     it('flushes on Windows through a read-write handle', async () => {
       const workspaceId = `${kind}-windows`;
       const item = await seed(kind, workspaceId);

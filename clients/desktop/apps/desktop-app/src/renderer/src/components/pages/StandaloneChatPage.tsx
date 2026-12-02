@@ -540,6 +540,9 @@ export function StandaloneChatPage(): JSX.Element {
           <div className="px-4 pt-4">
             <DesktopErrorBanner
               errorSource="org-default-chats-provision-error"
+              // Every writer stores OrgDefaultChatsUnavailableError's message:
+              // Chats not ready yet, never a defect (CAN-8420).
+              displayErrorCode="external.service_unavailable"
               className=""
               error={orgDefaultChatsError.message}
               testId="org-default-chats-provision-error"

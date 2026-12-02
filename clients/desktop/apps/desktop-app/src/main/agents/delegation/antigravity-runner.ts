@@ -11,13 +11,16 @@ import path from 'node:path';
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import { BRAND } from '@canopy/brand/current';
-import { clampThinkingLevelToDeclared } from '@canopy/protocol/thinking';
 import { antigravityModelsFromConfig } from '@canopy/execution-engine/lib/antigravity-models';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
 import { delegationBlockId } from '@canopy/agent-transcript';
 import type { AcpPermissionRequest } from '@canopy/desktop-shared/node/acp';
 import { AcpClientError } from '@canopy/desktop-shared/node/acp/errors';
+import {
+  AntigravitySessionConfigError,
+  applyAntigravitySessionConfig,
+} from '@canopy/desktop-shared/node/antigravity/session-config';
 import { antigravityNativeOperation } from '@canopy/desktop-shared/node/antigravity/tool-approval';
 import {
   isAntigravityWorkspaceConfigurationError,
@@ -905,27 +908,30 @@ export function createAntigravityDelegationRunner(options: {
           throw unavailable(
             'The selected Google model is unavailable on this account.',
           );
-        await client.setSessionConfigOption(
-          { sessionId, configId: 'model', value: model },
-          signal,
-        );
         const thinking = request.route.effectiveThinkingLevel;
-        if (thinking && entry.supportedThinkingLevels.length > 0)
-          await client.setSessionConfigOption(
+        try {
+          await applyAntigravitySessionConfig(
+            client,
+            sessionId,
             {
-              sessionId,
-              configId: 'thought_level',
-              value: clampThinkingLevelToDeclared(
-                thinking,
-                entry.supportedThinkingLevels,
-              ),
+              model,
+              // A captured level is exact. Catalog drift must fail before the
+              // prompt rather than silently changing the delegate's thinking.
+              ...(thinking
+                ? {
+                    thinkingLevel: thinking,
+                    declaredThinkingLevels: [thinking],
+                  }
+                : {}),
+              mode: 'default',
             },
-            signal,
+            { signal },
           );
-        await client.setSessionConfigOption(
-          { sessionId, configId: 'mode', value: 'default' },
-          signal,
-        );
+        } catch (error) {
+          if (error instanceof AntigravitySessionConfigError)
+            throw unavailable(error.message);
+          throw error;
+        }
         await check();
         await writeBinding(bindingFile, {
           version: 1,

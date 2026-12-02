@@ -22,6 +22,7 @@ export const LABS_EXPERIMENT_HIDDEN = 'hidden';
 export const LABS_EXPERIMENT_OFFERED = 'offered';
 export const LABS_EXPERIMENT_ON = 'on';
 export const EARLY_ACCESS_EXPERIMENT_ID = 'early-access';
+export const LOCAL_SANDBOX_EXPERIMENT_ID = 'local-sandbox';
 export const ORCHESTRATOR_PAGE_EXPERIMENT_ID = 'orchestrator-page';
 export const BOTS_EXPERIMENT_ID = 'bots';
 export const LABS_EXPERIMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -100,6 +101,18 @@ export const labsExperimentChoiceResultSchema = z.strictObject({
   /** Version-2 PUTs return the complete choice map at the same commit. */
   choices: labsExperimentChoicesSchema.optional(),
 });
+export const localLabsChoicesFileSchema = z.looseObject({
+  version: z.literal(1),
+  accounts: z.record(z.string(), labsExperimentChoicesSchema),
+  desktop: z
+    .looseObject({
+      [LOCAL_SANDBOX_EXPERIMENT_ID]: z.boolean().optional(),
+      localSandboxAvailability: z
+        .enum(LABS_EXPERIMENT_AVAILABILITIES)
+        .optional(),
+    })
+    .optional(),
+});
 export type LabsExperimentChoiceRequest = z.output<
   typeof labsExperimentChoiceRequestSchema
 >;
@@ -122,6 +135,7 @@ export function parseLabsExperimentAvailability(
   return isLabsExperimentAvailability(value) ? value : fallback;
 }
 export function resolveLabsExperiment(input: {
+  experimentId?: string;
   availability: LabsExperimentAvailability;
   choice: boolean | null;
   earlyAccessEnabled: boolean;
@@ -136,7 +150,8 @@ export function resolveLabsExperiment(input: {
   return {
     listed: true,
     enabled:
-      (input.availability === 'on'
+      (input.availability === 'on' &&
+      input.experimentId !== LOCAL_SANDBOX_EXPERIMENT_ID
         ? input.choice !== false
         : input.choice === true) && input.prerequisiteEnabled !== false,
   };

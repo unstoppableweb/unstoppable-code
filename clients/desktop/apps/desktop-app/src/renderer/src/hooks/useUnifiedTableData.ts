@@ -13,6 +13,7 @@ import type { OrganizationLayerItem } from '@canopy/desktop-shared/lib/organizat
 /** The source column of an organization's skill (CAN-6237). */
 const ORGANIZATION_SKILL_SOURCE_LABEL = 'Organization';
 import type {
+  MarketplaceInfo,
   PluginInfo,
   PluginProviderSupport,
 } from '@canopy/execution-engine/types/plugins';
@@ -29,6 +30,7 @@ import {
   capabilityReach,
   collapseByCoverage,
   OVERLAPPING_MARKETPLACE_IDS,
+  pluginPackageKey,
   supersededByConnector,
   type ConnectorOwnership,
 } from '../lib/unifiedPluginEntries';
@@ -42,6 +44,7 @@ import { brandText } from '@/lib/brand';
 import type { InstalledItemRef } from '@canopy/protocol/installed-items';
 import { installedSelectionIsDisabled } from '@canopy/ui-shared';
 import { INSTALLED_ITEM_STATUS_COPY } from '@canopy/ui-shared/lib';
+import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { useDesktopInstalledItemStatuses } from './useDesktopInstalledItemStatuses';
 
 // The rule lives with the shared plugin-ref helpers so the main process can
@@ -181,6 +184,13 @@ export interface UnifiedTableRowBase {
    * `undefined` for non-plugin rows (skills, Collections, MCP).
    */
   providerSupport?: PluginProviderSupport;
+  /**
+   * Package a plugin row is built from (`pickerPluginPackageKey`), so
+   * collapsing merges only copies of one package. `undefined` for a plugin
+   * with no http(s) source outside an official catalog, and for non-plugin
+   * rows.
+   */
+  packageKey?: string;
   /**
    * Per-plugin flag (derived by the main-process overlay) indicating the user
    * has disabled Claude→Codex compatibility for this plugin. `undefined` for
@@ -393,6 +403,10 @@ export const PROVIDER_CONNECTOR_SOURCE_ID = 'provider-account';
  * keeping a second copy, because a second hand-kept list is how this feature's
  * earlier drift bug started.
  *
+ * Copies group by name AND package (`pickerPluginPackageKey`), as on the
+ * Plugins page (CAN-3653): two different packages that share a name both stay
+ * selectable, including two kept inside Claude's and Codex's official catalogs.
+ *
  * A row the user has already selected always wins, so collapsing can never
  * hide something their saved configuration refers to.
  */
@@ -412,7 +426,7 @@ export function collapseDuplicatePluginRows(
       row.marketplaceId !== undefined &&
       row.providerSupport !== undefined &&
       OVERLAPPING_MARKETPLACE_IDS.has(row.marketplaceId)
-        ? row.name.toLowerCase()
+        ? JSON.stringify([row.name.toLowerCase(), row.packageKey ?? null])
         : null,
     // Unreachable by construction: `groupKey` returns null for a row with no
     // declared support, so nothing ungrouped ever reaches this. The value is
@@ -430,6 +444,24 @@ export function collapseDuplicatePluginRows(
     // take the Claude-capable one away from Claude users.
     pinned: (row) => selectedKeys.has(row.key),
   });
+}
+
+/**
+ * The package a picker plugin row is built from. A listing with an http(s)
+ * source is that source (`pluginPackageKey`, as on the Plugins page). A
+ * listing kept inside its official catalog, with no source of its own, is that
+ * provider's official package: one name in Claude's and in Codex's official
+ * catalogs is two packages, while Codex's signed-in, signed-out and remote
+ * listings of it are one.
+ */
+export function pickerPluginPackageKey(
+  marketplace: Pick<MarketplaceInfo, 'id' | 'sourceUrl' | 'sourceType'>,
+  plugin: PluginInfo,
+): string | undefined {
+  const source = pluginPackageKey(plugin);
+  if (source !== undefined) return source;
+  const official = verifiedOfficialMarketplaceProvider(marketplace);
+  return official === undefined ? undefined : `official:${official}`;
 }
 
 /**
@@ -786,6 +818,7 @@ export function useUnifiedTableData(
             original: p,
             shareableRef: computePluginShareableRef(p, m),
             providerSupport,
+            packageKey: pickerPluginPackageKey(m, p),
             codexCompatDisabled: p.codexCompatDisabled,
           });
         }

@@ -35,6 +35,7 @@ import {
 import { perfettoTraceEvents } from './perfetto-trace.mjs';
 import { w5StoreScenarios } from './w5-store-scenario.mjs';
 import { attachmentsScenarios } from './attachments-scenario.mjs';
+import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
 import {
   TURN_CARDS_SHARING_SCENARIO,
   turnCardsSharingScenarios,
@@ -5046,7 +5047,16 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
         },
         config.responsivenessBudgetMs,
       );
-      await page.getByTestId('more-worktrees-back').click({ timeout: 30_000 });
+      // The More page has no Back button (Daniil, 2026-11-30): a person
+      // leaves it by opening something in the sidebar, so the scenario opens
+      // a chat that stays in the rail.
+      const leaveId = fixture.entryIds.find((id) => inCapEntryIds.has(id));
+      if (leaveId === undefined) {
+        throw new Error('No in-cap chat to leave the More page through.');
+      }
+      await page
+        .getByTestId(`sidebar-work-entry-${leaveId}`)
+        .click({ timeout: 30_000 });
       await morePage.waitFor({ state: 'hidden', timeout: 30_000 });
     }
   };
@@ -9136,11 +9146,13 @@ async function runTranscriptToolActiveTurn({
           label: 'tool-heavy transcript turn to complete',
         },
       );
-      await expect(panel.getByText(`${fixture.marker} complete.`)).toBeAttached(
-        {
-          timeout: 30_000,
-        },
-      );
+      await expect(
+        panel
+          .getByTestId('chat-message-list-content')
+          .getByText(`${fixture.marker} complete.`),
+      ).toBeAttached({
+        timeout: 30_000,
+      });
     });
   });
 
@@ -9174,7 +9186,9 @@ async function runTranscriptToolActiveTurn({
             .getByRole('button', { name: 'Send message' })
             .click();
           await expect(
-            sizedPanel.getByText(`${sized.marker} complete.`),
+            sizedPanel
+              .getByTestId('chat-message-list-content')
+              .getByText(`${sized.marker} complete.`),
           ).toBeAttached({ timeout: toolActiveTurnTimeoutMs(sized.size) });
           await waitUntil(
             () => activeTurnCount(page).then((count) => count === 0),
@@ -20162,8 +20176,23 @@ export async function readWorktreeSetupStatus(row) {
   return { ready: (await pending.count()) === 0 };
 }
 
-async function runWorktrees({ page, config, tasks, fixture }) {
+async function runWorktrees({ page, config, tasks, fixture, electronApp }) {
   const { gitGate, gitCheckoutConfig } = fixture;
+  const collectReservationTimings = Boolean(tasks.traceMark);
+  if (collectReservationTimings) {
+    await electronApp.evaluate(() => {
+      const { channel } = process.getBuiltinModule('node:diagnostics_channel');
+      const timingChannel = channel('canopy:worktree-reservation-timing');
+      const samples = [];
+      const record = (sample) => samples.push(sample);
+      timingChannel.subscribe(record);
+      globalThis.__canopyStopWorktreeReservationTimings = () => {
+        timingChannel.unsubscribe(record);
+        delete globalThis.__canopyStopWorktreeReservationTimings;
+        return samples;
+      };
+    });
+  }
   try {
     return await runGatedWorktrees({
       page,
@@ -20175,6 +20204,11 @@ async function runWorktrees({ page, config, tasks, fixture }) {
   } finally {
     // Never leave a checkout held, even when the scenario failed.
     gitGate.releaseAll();
+    if (collectReservationTimings) {
+      tasks.timings.reservation_phases_ms = await electronApp
+        .evaluate(() => globalThis.__canopyStopWorktreeReservationTimings())
+        .catch(() => []);
+    }
   }
 }
 
@@ -23268,6 +23302,12 @@ const SCENARIOS = {
     run: (context) => runCodeReviewRegistryCleanup(context, { trace: true }),
   },
   ...attachmentsScenarios({ recordTask, recordFrameWindow, openMainPage }),
+  // CAN-4224: the Designer's Tree and List views over a 4,000-step workflow.
+  ...workflowDesignerScenarios({
+    recordTask,
+    recordFrameWindow,
+    openPipelinesPage,
+  }),
   // CAN-8249: turn cards' per-file share state lookups with sharing on.
   ...turnCardsSharingScenarios({
     recordTask,
@@ -24215,6 +24255,9 @@ async function runPerformanceScenarioAttempt(
           ...(windowEvidence ? { windowEvidence } : { foreground }),
           launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
           tasks,
+          ...(Object.keys(tasks.timings).length > 0
+            ? { timings: tasks.timings }
+            : {}),
           counters: {},
           ...(clientFeatureFlags ? { clientFeatureFlags } : {}),
           monitoring,
@@ -24239,6 +24282,9 @@ async function runPerformanceScenarioAttempt(
         if (error && typeof error === 'object') {
           error.performanceDetails = {
             tasks,
+            ...(Object.keys(tasks.timings).length > 0
+              ? { timings: tasks.timings }
+              : {}),
             ...(windowEvidence ? { windowEvidence } : { foreground }),
             launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
             monitoring,
@@ -24253,6 +24299,9 @@ async function runPerformanceScenarioAttempt(
               ? {
                   gitAttribution: gitAttributionCapture.summarize({
                     tasks,
+                    ...(Object.keys(tasks.timings).length > 0
+                      ? { timings: tasks.timings }
+                      : {}),
                     mainPid: gitAttributionMainPid,
                   }),
                 }

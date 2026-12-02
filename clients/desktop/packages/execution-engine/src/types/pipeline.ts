@@ -1,4 +1,7 @@
-import type { WorkerPipelineSurvivalAssessment } from '@canopy/protocol/canopy-core';
+import type {
+  PipelineSandboxErrorCode,
+  WorkerPipelineSurvivalAssessment,
+} from '@canopy/protocol/canopy-core';
 import type { PublicShareVersion } from '@canopy/protocol/sharing';
 // Definition types and semantic helpers have one environment-neutral implementation.
 import type {
@@ -2043,6 +2046,7 @@ export type PipelineExecutionStartResult =
       error: string;
       errorCode?:
         | 'shared_pipeline_changed'
+        | PipelineSandboxErrorCode
         | typeof PIPELINE_NOW_OWNED_ERROR_CODE
         // CAN-7308: the definition's interrupted update is still being
         // undone (retryable), couldn't be undone in this process, or was a

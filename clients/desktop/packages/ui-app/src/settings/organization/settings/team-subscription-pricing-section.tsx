@@ -101,9 +101,8 @@ export function TeamSubscriptionPricingSection({
           AI provider plan pricing
         </Heading>
         <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-          Set the monthly price for each AI provider plan your team uses. These
-          prices drive the billed-cost and savings estimates on the Statistics
-          tab. We never show individual account emails.
+          Monthly prices for your AI provider plans, used in Statistics
+          estimates.
         </p>
       </div>
       <div className={SETTINGS_CARD_GROUP_CLASS}>

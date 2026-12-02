@@ -375,6 +375,11 @@ export interface SettingsTextFieldProps extends Omit<
   readonly width?: SettingsFieldWidth;
   /** Monospace, for code the user types: a glob, a command, a pattern. */
   readonly mono?: boolean;
+  /**
+   * One `FieldButton` nested in the field's end, such as Show or Hide for a
+   * secret, so the control stays the field's width.
+   */
+  readonly trailing?: ReactNode;
 }
 
 /** A one-line text, number, or secret field at the settings control height. */

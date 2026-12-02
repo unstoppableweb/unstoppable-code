@@ -141,6 +141,7 @@ export const SETTINGS_SECTION_REPLAY_PRIVACY = Object.freeze({
   files: 'reviewed',
   'plan-detection': 'reviewed',
   dictation: 'reviewed',
+  voice: 'reviewed',
   codex: 'reviewed',
   claude: 'reviewed',
   ollama: 'reviewed',

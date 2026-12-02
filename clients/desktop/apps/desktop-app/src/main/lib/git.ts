@@ -12,7 +12,7 @@ import {
   classifyGitError,
   rethrowClassifiedGitError,
 } from './git-error-classification';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
@@ -20,6 +20,7 @@ import {
   open,
   readdir,
   readFile,
+  readlink,
   realpath,
   rename,
   rm,
@@ -28,6 +29,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { devNull } from 'node:os';
 import { tmpdir } from 'node:os';
 import {
@@ -38,9 +40,13 @@ import {
   join,
   posix,
   resolve,
+  sep,
 } from 'node:path';
 import { promisify } from 'node:util';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  hostPlatformOperatingSystem,
+  windowsExecutable,
+} from '@canopy/core-platform';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type {
@@ -225,6 +231,178 @@ export {
 
 export { getCurrentBranchDisplayName };
 
+/**
+ * CAN-8378: cancelling a Git call also ends the processes Git started (a
+ * `core.fsmonitor` hook, transport helpers). They are found and signalled while
+ * Git is still alive, then Node ends Git as before: `taskkill /T` on Windows, a
+ * one-snapshot `ps` walk of every descendant on POSIX. Calls without a signal
+ * are untouched.
+ */
+/** `%SystemRoot%\\System32\\taskkill.exe`, never a PATH lookup; `null` when SystemRoot is not absolute. */
+function systemTaskkill(): string | null {
+  try {
+    return windowsExecutable(
+      process.env.SystemRoot ?? process.env.SYSTEMROOT ?? '',
+      'taskkill.exe',
+    );
+  } catch {
+    return null;
+  }
+}
+
+const GIT_HELPER_TERMINATE_GRACE_MS = 3_000;
+const PS_COLUMNS = 'pid=,ppid=,lstart=';
+
+/** Node's own abort error: a cancelled call never reports a Git failure. */
+function gitCancelledError(signal: AbortSignal): Error {
+  const cause: unknown = signal.reason;
+  return Object.assign(new Error('The operation was aborted'), {
+    name: 'AbortError',
+    code: 'ABORT_ERR',
+    cause,
+  });
+}
+
+function gitTreeCancel(signal: AbortSignal | undefined): {
+  readonly signal?: AbortSignal;
+  track(child: ChildProcess): void;
+  done(): void;
+} {
+  if (!signal) return { track: () => undefined, done: () => undefined };
+  const endGit = new AbortController();
+  let git: ChildProcess | undefined;
+  // A helper Git left behind can hold Git's output pipes open; once a
+  // cancelled Git has exited, the call settles without waiting for it.
+  const release = (): void => {
+    git?.stdout?.destroy();
+    git?.stderr?.destroy();
+  };
+  const onAbort = (): void => {
+    const end = (): void => endGit.abort(signal.reason);
+    if (git && (git.exitCode !== null || git.signalCode !== null))
+      return release();
+    const pid = git?.pid;
+    const taskkill =
+      hostPlatformOperatingSystem() === 'win32' ? systemTaskkill() : null;
+    if (
+      pid === undefined ||
+      (hostPlatformOperatingSystem() === 'win32' && !taskkill)
+    )
+      return end();
+    if (taskkill) {
+      // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
+      execFile(
+        taskkill,
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5_000 },
+        end,
+      );
+      return;
+    }
+    // execFile drops `detached`, so Git has no process group to signal.
+    // shortcut: a helper that detached before the cancel (watchman, fsmonitor--daemon) is left running, which is intended for shared daemons.
+    const root = pid;
+    execFile(
+      '/bin/ps',
+      ['-A', '-o', PS_COLUMNS],
+      { timeout: 5_000 },
+      (error, stdout) => {
+        // Git exited during the listing: its PID may name another process now.
+        if (git && (git.exitCode !== null || git.signalCode !== null))
+          return end();
+        if (error)
+          // eslint-disable-next-line no-console
+          console.warn("[git] Could not list a cancelled Git call's helpers", {
+            error,
+          });
+        else {
+          const helpers = descendantPidsOf(root, stdout);
+          const started = psStartTimes(stdout);
+          signalGitHelpers(helpers, 'SIGTERM');
+          // As the clone path does: SIGKILL whatever ignored SIGTERM, but only
+          // a PID whose start time is unchanged, never a reused one.
+          if (helpers.length > 0)
+            setTimeout(
+              () =>
+                execFile(
+                  '/bin/ps',
+                  ['-o', PS_COLUMNS, '-p', helpers.join(',')],
+                  { timeout: 5_000 },
+                  (_error, again) => {
+                    const now = psStartTimes(again);
+                    // shortcut: a PID reused within the same second, or between this read and the kill, is still signalled; use process handles (pidfd) if Node exposes them.
+                    signalGitHelpers(
+                      helpers.filter(
+                        (pid) =>
+                          now.get(pid) !== undefined &&
+                          now.get(pid) === started.get(pid),
+                      ),
+                      'SIGKILL',
+                    );
+                  },
+                ),
+              GIT_HELPER_TERMINATE_GRACE_MS,
+            ).unref();
+        }
+        end();
+      },
+    );
+  };
+  if (signal.aborted) endGit.abort(signal.reason);
+  else signal.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: endGit.signal,
+    track: (child): void => {
+      git = child;
+      child.once('exit', () => {
+        if (signal.aborted) release();
+      });
+    },
+    done: (): void => signal.removeEventListener('abort', onAbort),
+  };
+}
+
+function signalGitHelpers(pids: number[], signal: NodeJS.Signals): void {
+  for (const pid of pids)
+    try {
+      process.kill(pid, signal);
+    } catch (error) {
+      // ESRCH: it already exited. Anything else is reported, not thrown.
+      if (Reflect.get(Object(error), 'code') !== 'ESRCH')
+        // eslint-disable-next-line no-console
+        console.warn('[git] Could not end a cancelled Git helper', { error });
+    }
+}
+
+/** pid → start time (`lstart`) in `ps -o pid=,ppid=,lstart=` output. */
+function psStartTimes(psOutput: string): Map<number, string> {
+  const started = new Map<number, string>();
+  for (const line of psOutput.split('\n')) {
+    const [pid, , ...lstart] = line.trim().split(/\s+/);
+    if (Number(pid) > 0 && lstart.length > 0)
+      started.set(Number(pid), lstart.join(' '));
+  }
+  return started;
+}
+
+/** Every descendant of `root` in `ps -o pid=,ppid=` output. */
+function descendantPidsOf(root: number, psOutput: string): number[] {
+  const children = new Map<number, number[]>();
+  for (const line of psOutput.split('\n')) {
+    const [pid, parent] = line.trim().split(/\s+/).map(Number);
+    if (pid > 0 && parent > 0)
+      children.set(parent, [...(children.get(parent) ?? []), pid]);
+  }
+  const found: number[] = [];
+  const queue = [root];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift())
+    for (const child of children.get(next) ?? []) {
+      found.push(child);
+      queue.push(child);
+    }
+  return found;
+}
+
 async function runGit(
   args: string[],
   cwd?: string,
@@ -240,6 +418,8 @@ async function runGit(
     skipLfsSmudge?: boolean;
     /** Checked before the executable lookup and again right before the launch; never kills a started Git. */
     beforeLaunch?: AbortSignal;
+    /** Untranslated diagnostics, for a caller that matches git's stderr. */
+    untranslated?: boolean;
   },
 ): Promise<string> {
   await assertWorkingDirectoryAvailable(cwd);
@@ -253,6 +433,7 @@ async function runGit(
     options?.backgroundPriority === true,
   );
   options?.beforeLaunch?.throwIfAborted();
+  const cancel = gitTreeCancel(options?.signal);
   if (options?.stdin !== undefined) {
     const stdinInput = options.stdin;
     return new Promise((resolvePromise, reject) => {
@@ -275,13 +456,21 @@ async function runGit(
               ? { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
               : {}),
             ...(options?.skipLfsSmudge ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
+            ...(options?.untranslated ? { LC_ALL: 'C' } : {}),
           }),
           maxBuffer: 1024 * 1024 * 8,
           timeout: options?.timeoutMs,
-          signal: options?.signal,
+          signal: cancel.signal,
           windowsHide: process.platform === 'win32',
         },
         (error, stdout, stderr) => {
+          cancel.done();
+          // A cancelled call reports the cancel, even if Git exited (0 or not)
+          // while its helpers were being ended.
+          if (options.signal?.aborted) {
+            reject(gitCancelledError(options.signal));
+            return;
+          }
           if (error) {
             const trimmedStderr = stderr?.trim();
             const baseMessage =
@@ -309,11 +498,15 @@ async function runGit(
           resolvePromise(stdout.trim());
         },
       );
+      cancel.track(child);
       if (launch.lowerPriorityAfterSpawn && typeof child.pid === 'number') {
         lowerSpawnedProcessPriority(child.pid);
       }
       // ChildProcess errors do not cover errors emitted by its stdin stream.
-      child.stdin?.on('error', reject);
+      // After a cancel, the callback above settles the call with the cancel.
+      child.stdin?.on('error', (error) => {
+        if (!options.signal?.aborted) reject(error);
+      });
       child.stdin?.end(stdinInput);
     });
   }
@@ -334,18 +527,28 @@ async function runGit(
         ? { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
         : {}),
       ...(options?.skipLfsSmudge ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
+      ...(options?.untranslated ? { LC_ALL: 'C' } : {}),
     }),
     maxBuffer: options?.maxBuffer ?? 1024 * 1024 * 8,
     timeout: options?.timeoutMs,
-    signal: options?.signal,
+    signal: cancel.signal,
     windowsHide: process.platform === 'win32',
   });
+  cancel.track(pending.child);
   if (launch.lowerPriorityAfterSpawn && typeof pending.child.pid === 'number') {
     lowerSpawnedProcessPriority(pending.child.pid);
   }
-  const { stdout } = await pending.catch(async (error: unknown) =>
-    rethrowClassifiedGitError(await workingDirectoryLaunchError(error, cwd)),
-  );
+  const { stdout } = await pending
+    .finally(() => cancel.done())
+    .catch(async (error: unknown) => {
+      if (options?.signal?.aborted) throw gitCancelledError(options.signal);
+      return rethrowClassifiedGitError(
+        await workingDirectoryLaunchError(error, cwd),
+      );
+    });
+  // A cancelled call reports the cancel, even if Git exited 0 while its
+  // helpers were being ended.
+  if (options?.signal?.aborted) throw gitCancelledError(options.signal);
 
   return options?.preserveWhitespace ? stdout : stdout.trim();
 }
@@ -1768,6 +1971,25 @@ export async function isGitRepo(
   }
 }
 
+/**
+ * Like {@link isGitRepo}, but only git's own "not a git repository" answer
+ * is false. Any other failure throws, including exit 128 for a checkout git
+ * refuses to read (dubious ownership, a bad `core.bare`).
+ */
+export async function isGitRepoOrThrow(dir: string): Promise<boolean> {
+  try {
+    await runGit(['rev-parse', '--git-dir'], dir, { untranslated: true });
+    return true;
+  } catch (error) {
+    if (
+      getErrorExitCode(error) === 128 &&
+      /\bnot a git repository\b/i.test(extractGitErrorStderr(error) ?? '')
+    )
+      return false;
+    throw error;
+  }
+}
+
 export async function getRepoName(dir: string): Promise<string> {
   const topLevelPath = await runGit(['rev-parse', '--show-toplevel'], dir);
   return basename(topLevelPath);
@@ -2054,16 +2276,30 @@ export async function cloneRepoWithLiveProgress(
         let aborted = false;
         let killTimer: ReturnType<typeof setTimeout> | undefined;
         const signalTree = (signal: NodeJS.Signals): void => {
-          if (child.pid === undefined || child.exitCode !== null) return;
+          if (child.pid === undefined) return;
+          const exited = child.exitCode !== null || child.signalCode !== null;
           if (process.platform === 'win32') {
-            execFile(
-              'taskkill',
-              ['/PID', String(child.pid), '/T', '/F'],
-              { windowsHide: true },
-              (): void => undefined,
-            );
+            // taskkill names Git's PID, which may belong to another process
+            // once Git's exit was seen; stop waiting for a held stderr instead.
+            if (exited) {
+              child.stderr.destroy();
+              return;
+            }
+            const taskkill = systemTaskkill();
+            if (!taskkill) child.kill('SIGKILL');
+            else
+              // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
+              execFile(
+                taskkill,
+                ['/PID', String(child.pid), '/T', '/F'],
+                { windowsHide: true },
+                (): void => undefined,
+              );
             return;
           }
+          // A process group's ID isn't reused while it has members, so Git's
+          // group is signalled even after Git itself exited.
+          // shortcut: an emptied group whose ID a new group leader took within the grace gets the signal; record helper start times if that ever matters.
           try {
             process.kill(-child.pid, signal);
           } catch {
@@ -4636,12 +4872,71 @@ async function getFileAtRef(
   }
 }
 
+/**
+ * A working-tree file as a diff reads it, never through a symlink: a symlink
+ * reads as its target path, as Git stores it, and anything else that isn't a
+ * regular file inside the worktree reads as missing (`null`). Remote
+ * controllers read these diffs (CAN-8656), so a link in the checkout can't
+ * hand them a file elsewhere on this computer, and a named pipe can't block
+ * a read.
+ *
+ * The file opens from its resolved folder with `O_NOFOLLOW` and
+ * `O_NONBLOCK`, and is read only if the opened file is the one checked
+ * (device and inode) and its folder still resolves to the same place. Node
+ * has no `openat`, so a folder swapped for a link after the check and back
+ * before the recheck isn't caught. `O_NOFOLLOW` reads as 0 on Windows.
+ */
+async function readWorkingTreeEntry(
+  worktreePath: string,
+  filePath: string,
+  { maxBytes = Number.POSITIVE_INFINITY, prefixBytes = 0 } = {},
+): Promise<{ link: string } | { data: Buffer } | null> {
+  const fullPath = join(worktreePath, filePath);
+  const [root, parent] = await Promise.all([
+    realpath(worktreePath),
+    realpath(dirname(fullPath)),
+  ]);
+  if (parent !== root && !parent.startsWith(root + sep)) return null;
+  const resolved = join(parent, basename(fullPath));
+  const entry = await lstat(resolved);
+  // Read only what was checked: the same entry, its folder resolving to the
+  // same place.
+  const unchanged = async (now: {
+    dev: number;
+    ino: number;
+  }): Promise<boolean> =>
+    now.dev === entry.dev &&
+    now.ino === entry.ino &&
+    (await realpath(dirname(fullPath))) === parent;
+  if (entry.isSymbolicLink()) {
+    const link = await readlink(resolved);
+    return (await unchanged(await lstat(resolved))) ? { link } : null;
+  }
+  if (!entry.isFile() || entry.size > maxBytes) return null;
+  const file = await open(
+    resolved,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+  );
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || !(await unchanged(opened))) return null;
+    if (prefixBytes === 0) return { data: await file.readFile() };
+    const prefix = Buffer.alloc(prefixBytes);
+    const { bytesRead } = await file.read(prefix, 0, prefixBytes, 0);
+    return { data: prefix.subarray(0, bytesRead) };
+  } finally {
+    await file.close();
+  }
+}
+
 async function getWorkingTreeFile(
   worktreePath: string,
   filePath: string,
 ): Promise<string> {
   try {
-    return await readFile(join(worktreePath, filePath), 'utf-8');
+    const entry = await readWorkingTreeEntry(worktreePath, filePath);
+    if (!entry) return '';
+    return 'link' in entry ? entry.link : entry.data.toString('utf-8');
   } catch {
     return '';
   }
@@ -4649,6 +4944,23 @@ async function getWorkingTreeFile(
 
 function isPreviewableImagePath(filePath: string): boolean {
   return extname(filePath).toLowerCase() in IMAGE_DIFF_MIME_MAP;
+}
+
+/**
+ * Whether a working-tree image path shows as an image: a symlink named like
+ * one diffs as its target path, as Git stores it, not as an empty image. It
+ * asks the contained reader, so a path outside the worktree reads as missing
+ * whatever is there.
+ */
+async function isPreviewableWorkingTreeImage(
+  worktreePath: string,
+  filePath: string,
+): Promise<boolean> {
+  if (!isPreviewableImagePath(filePath)) return false;
+  const entry = await readWorkingTreeEntry(worktreePath, filePath, {
+    prefixBytes: 1,
+  }).catch(() => null);
+  return entry === null || !('link' in entry);
 }
 
 function imageDataUrl(filePath: string, data: Buffer): string {
@@ -4807,13 +5119,11 @@ async function getWorkingTreeFileBuffer(
   filePath: string,
 ): Promise<Buffer | undefined> {
   try {
-    const fullPath = join(worktreePath, filePath);
-    const fileStat = await stat(fullPath);
-    if (fileStat.size > MAX_IMAGE_DIFF_PREVIEW_BYTES) {
-      return undefined;
-    }
-    const data = await readFile(fullPath);
-    return Buffer.isBuffer(data) ? data : Buffer.from(data);
+    const entry = await readWorkingTreeEntry(worktreePath, filePath, {
+      maxBytes: MAX_IMAGE_DIFF_PREVIEW_BYTES,
+    });
+    // A symlink has no image to preview.
+    return entry && 'data' in entry ? entry.data : undefined;
   } catch {
     return undefined;
   }
@@ -4921,17 +5231,13 @@ async function isFileBinary(
     // Ignore — might be untracked
   }
 
-  // Fallback: check file content for null bytes (first 8KB only)
+  // Fallback: check file content for null bytes (first 8KB only), through
+  // the same reader as the diff: a symlink is its target path, so text.
   try {
-    const fullPath = join(worktreePath, filePath);
-    const fh = await open(fullPath, 'r');
-    try {
-      const buf = Buffer.alloc(8192);
-      const { bytesRead } = await fh.read(buf, 0, 8192, 0);
-      return buf.subarray(0, bytesRead).includes(0);
-    } finally {
-      await fh.close();
-    }
+    const entry = await readWorkingTreeEntry(worktreePath, filePath, {
+      prefixBytes: 8192,
+    });
+    return entry !== null && 'data' in entry && entry.data.includes(0);
   } catch {
     return false;
   }
@@ -5013,7 +5319,7 @@ export async function getFileDiffUncommitted(
       binary: false,
     };
   }
-  if (isPreviewableImagePath(filePath)) {
+  if (await isPreviewableWorkingTreeImage(worktreePath, filePath)) {
     return buildImageDiffContent(
       filePath,
       getFileAtRefBuffer(worktreePath, 'HEAD', filePath),
@@ -5163,7 +5469,7 @@ export async function getFileDiffCombined(
 ): Promise<FileDiffContent> {
   const mergeBase = await getMergeBaseForBranch(worktreePath, baseBranch);
   const ref = mergeBase ?? 'HEAD';
-  if (isPreviewableImagePath(filePath)) {
+  if (await isPreviewableWorkingTreeImage(worktreePath, filePath)) {
     return buildImageDiffContent(
       filePath,
       getFileAtRefBuffer(worktreePath, ref, filePath),
@@ -5829,14 +6135,26 @@ export async function cloneRepoWithProgress(
           if (stopped) return;
           stopped = true;
           if (child.pid === undefined) return;
+          const exited = child.exitCode !== null || child.signalCode !== null;
+          // Git already exited: stop waiting for a stderr a helper still holds.
+          if (exited) child.stderr.destroy();
           if (process.platform === 'win32') {
-            execFile(
-              'taskkill',
-              ['/PID', String(child.pid), '/T', '/F'],
-              { windowsHide: true },
-              (): void => {},
-            );
+            // taskkill names Git's PID, which may belong to another process
+            // once Git's exit was seen.
+            if (exited) return;
+            const taskkill = systemTaskkill();
+            if (!taskkill) child.kill('SIGKILL');
+            else
+              // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
+              execFile(
+                taskkill,
+                ['/PID', String(child.pid), '/T', '/F'],
+                { windowsHide: true },
+                (): void => {},
+              );
           } else {
+            // The group is signalled even after Git exited, as in
+            // cloneRepoWithLiveProgress (same shortcut).
             try {
               process.kill(-child.pid, 'SIGKILL');
             } catch {

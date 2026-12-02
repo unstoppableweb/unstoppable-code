@@ -82,7 +82,7 @@ function customBot(record: {
     capabilities: {
       listTasks: true,
       readChats: true,
-      sendMessages: false,
+      sendMessages: true,
       createTasks: true,
       createChats: true,
       watchChats: true,

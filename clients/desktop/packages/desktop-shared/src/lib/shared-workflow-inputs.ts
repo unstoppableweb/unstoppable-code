@@ -70,6 +70,40 @@ function parseRaw(rawPipeline: string): Pipeline | null {
   }
 }
 
+/** How a workflow's steps use one of its Bot inputs. */
+export interface WorkflowBotInput {
+  /** A step starts a new Bot task from it (`builtin/create-bot-entry`). */
+  readonly createsEntry: boolean;
+  /**
+   * That step also puts the task in a sidebar group (`group`), which only
+   * the default Bot's tasks can join: a custom Bot refuses every such run.
+   */
+  readonly grouped: boolean;
+}
+
+/**
+ * The inputs a workflow's steps take as their Bot (`bot_id: ${{ inputs.x }}`),
+ * each with how its steps use it. An input used only as text is not one.
+ */
+export function workflowBotInputs(
+  pipeline: Pipeline | null,
+): ReadonlyMap<string, WorkflowBotInput> {
+  const found = new Map<string, WorkflowBotInput>();
+  for (const step of declaredSteps(pipeline)) {
+    const botInput = referencedInput(step.with.bot_id);
+    if (botInput === null) continue;
+    const creates = step.uses === 'builtin/create-bot-entry';
+    const previous = found.get(botInput);
+    found.set(botInput, {
+      createsEntry: previous?.createsEntry === true || creates,
+      // Any `group` key counts, even an empty or input-fed one: the run
+      // refuses a custom Bot whenever the step carries one.
+      grouped: previous?.grouped === true || (creates && 'group' in step.with),
+    });
+  }
+  return found;
+}
+
 /**
  * Classify each of a shared workflow's `inputKeys` from its raw definition.
  * Without a readable definition every input stays a text field.
@@ -80,11 +114,11 @@ export function sharedWorkflowInputKinds(
 ): Record<string, SharedWorkflowInputKind> {
   // The project kinds each input's creation steps need.
   const projectKinds = new Map<string, Set<'code' | 'cowork'>>();
-  const botInputs = new Set<string>();
   const pipeline =
     rawPipeline !== undefined && rawPipeline.trim() !== ''
       ? parseRaw(rawPipeline)
       : null;
+  const botInputs = workflowBotInputs(pipeline);
   for (const step of declaredSteps(pipeline)) {
     // `builtin/create-worktree` takes the project as `workspace_id` too; on
     // other steps `workspace_id` is the step's own input.
@@ -102,8 +136,6 @@ export function sharedWorkflowInputKinds(
       if (created !== undefined) kinds.add(created);
       projectKinds.set(projectInput, kinds);
     }
-    const botInput = referencedInput(step.with.bot_id);
-    if (botInput !== null) botInputs.add(botInput);
   }
   const result: Record<string, SharedWorkflowInputKind> = {};
   for (const key of inputKeys) {

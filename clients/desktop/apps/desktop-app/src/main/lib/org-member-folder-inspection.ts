@@ -3,15 +3,16 @@ import type {
   OrgMemberFolderInspection,
   SidebarItem,
 } from '@canopy/desktop-shared/types';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { computeRelationships } from './org-project-relationships';
+import { getDataDir, getDefaultReposDir } from './paths';
 import { normalizeRemoteUrl } from './repo-url-matcher';
 import {
   getGitCommonDir,
   getRemoteUrlStrict,
   getWorktreeTopLevel,
-  isGitRepo,
+  isGitRepoOrThrow,
 } from './git';
 import { hasManifestRepos, readCanopyJson } from './canopy-json';
 import {
@@ -23,10 +24,21 @@ import { readAllSidebarItems } from './sidebar-items';
 import { assertFolderIsImportable } from './workspace-service';
 import { getOrgProjectCatalogService } from '../services/org-project-catalog-service';
 
+/** A folder's git top level, or why it has none. */
+export type GitTopLevelProbe =
+  | { readonly kind: 'repository'; readonly topLevel: string }
+  /** Git answered that the folder is not in a repository. */
+  | { readonly kind: 'none' }
+  /** Git could not be started or failed for another reason. */
+  | { readonly kind: 'unknown' };
+
+/** Whether a folder is its own git top level, as far as git could tell. */
+export type FolderGitTopLevel = 'top-level' | 'not-top-level' | 'unknown';
+
 export interface OrgMemberFolderInspectorDeps {
   realpath(path: string): Promise<string>;
   git: {
-    topLevel(path: string): Promise<string | null>;
+    topLevel(path: string): Promise<GitTopLevelProbe>;
     commonDir(path: string): Promise<string>;
     remoteUrl(path: string): Promise<string | null>;
   };
@@ -53,10 +65,21 @@ export interface OrgMemberFolderInspectorDeps {
       readonly stale: boolean;
     }>;
   };
+  dataDir: {
+    /** The app data directory. */
+    root(): string;
+    /** The folder the app clones repositories into by default. */
+    defaultCloneRoot(): string;
+  };
 }
 
 export interface OrgMemberFolderInspectionOptions {
   readonly allowInsideDataDir?: boolean;
+}
+
+export interface OrgMemberFolderPlacementOptions extends OrgMemberFolderInspectionOptions {
+  /** What the caller already read about the folder's git top level. */
+  readonly gitTopLevel: FolderGitTopLevel;
 }
 
 export interface OrgMemberFolderInspector {
@@ -73,13 +96,16 @@ export interface OrgMemberFolderInspector {
    */
   canPlace(
     path: string,
-    options?: OrgMemberFolderInspectionOptions,
+    options: OrgMemberFolderPlacementOptions,
   ): Promise<boolean>;
 }
 
 /** Where a folder sits among the device's projects. */
 type FolderPlacement =
-  | { ok: false; reason: 'already-org-project' | 'overlaps-project' }
+  | {
+      ok: false;
+      reason: 'already-org-project' | 'overlaps-project' | 'app-data-folder';
+    }
   | {
       ok: true;
       /** The Personal single-repo project this folder is, if any. */
@@ -87,6 +113,29 @@ type FolderPlacement =
       /** The Personal multi-repo project whose root this folder is, if any. */
       personalMultiRepo?: Extract<SidebarItem, { type: 'multi-repo' }>;
     };
+
+/**
+ * Setup stages a project in `<destination>/.canopy-setup-<journal id>` and
+ * renames it into place once done, so a checkout under it is not yet a clone.
+ */
+const SETUP_STAGING_PREFIX = '.canopy-setup-';
+
+/**
+ * Whether `child` is `parent` or inside it, by whole path components. The
+ * shared `isPathInside` treats a child named `..name` as outside, which the
+ * app-clone exemption must not inherit.
+ */
+function isInsideOrEqual(parent: string, child: string): boolean {
+  const path = relative(parent, child);
+  return (
+    path === '' ||
+    (!isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`))
+  );
+}
+
+function isStrictlyInside(parent: string, child: string): boolean {
+  return relative(parent, child) !== '' && isInsideOrEqual(parent, child);
+}
 
 export function createOrgMemberFolderInspector(
   deps: OrgMemberFolderInspectorDeps,
@@ -152,13 +201,51 @@ export function createOrgMemberFolderInspector(
     };
   }
 
+  function canonical(path: string): Promise<string> {
+    return deps.realpath(path).catch(() => resolve(path));
+  }
+
+  /**
+   * A repository the app cloned into its data folder (CAN-8418): the git top
+   * folder of a checkout strictly inside the default clone folder, outside
+   * any setup staging tree. Real paths throughout, so a link cannot stretch
+   * the exemption over the rest of the data folder. Throws when git cannot
+   * tell, which `inspect` reports as unreadable.
+   */
+  async function isAppCloneCheckout(
+    path: string,
+    gitTopLevel: () => Promise<FolderGitTopLevel>,
+  ): Promise<boolean> {
+    const dataDir = await canonical(deps.dataDir.root());
+    const defaultRoot = deps.dataDir.defaultCloneRoot();
+    const expectedDefaultRoot = join(
+      dataDir,
+      relative(deps.dataDir.root(), defaultRoot),
+    );
+    if (
+      !isStrictlyInside(dataDir, expectedDefaultRoot) ||
+      !isStrictlyInside(expectedDefaultRoot, path) ||
+      relative(expectedDefaultRoot, path)
+        .split(sep)
+        .some((segment) => segment.startsWith(SETUP_STAGING_PREFIX)) ||
+      // A default clone folder linked elsewhere into the data folder is not it.
+      (await canonical(defaultRoot)) !== expectedDefaultRoot
+    )
+      return false;
+    const verdict = await gitTopLevel();
+    if (verdict === 'unknown') throw new Error('Git could not read the folder');
+    return verdict === 'top-level';
+  }
+
   /**
    * The placement step of the folder check: the Personal project the folder
-   * already is, or why no organization could take it.
+   * already is, or why no organization could take it. `gitTopLevel` is read
+   * only for a folder the app-clone exemption considers.
    */
   async function placeFolder(
     path: string,
     options: OrgMemberFolderInspectionOptions,
+    gitTopLevel: () => Promise<FolderGitTopLevel>,
   ): Promise<FolderPlacement> {
     const items = await deps.sidebar.list();
     let personalWorkspaceId: string | undefined;
@@ -166,6 +253,7 @@ export function createOrgMemberFolderInspector(
       | Extract<SidebarItem, { type: 'multi-repo' }>
       | undefined;
     const remaining: SidebarItem[] = [];
+    const remainingRoots: string[] = [];
     for (const item of items) {
       const roots =
         item.type === 'single-repo'
@@ -175,15 +263,18 @@ export function createOrgMemberFolderInspector(
             : item.externalPath
               ? [item.externalPath]
               : [];
-      const exact = (
-        await Promise.all(
-          roots
-            .filter((root): root is string => typeof root === 'string')
-            .map((root) => deps.realpath(root).catch(() => null)),
-        )
-      ).some((root) => root === path);
-      if (!exact) {
+      const resolvedRoots = await Promise.all(
+        roots
+          .filter((root): root is string => typeof root === 'string')
+          .map(async (root) => ({
+            root,
+            real: await deps.realpath(root).catch(() => null),
+          })),
+      );
+      if (!resolvedRoots.some(({ real }) => real === path)) {
         remaining.push(item);
+        for (const { root, real } of resolvedRoots)
+          remainingRoots.push(real ?? resolve(root));
         continue;
       }
       if (item.owner?.type === 'organization') {
@@ -204,12 +295,38 @@ export function createOrgMemberFolderInspector(
       }
       personalWorkspaceId = item.id;
     }
+    let allowInsideDataDir =
+      options.allowInsideDataDir === true ||
+      personalWorkspaceId !== undefined ||
+      personalMultiRepo !== undefined;
+    if (!allowInsideDataDir) {
+      // With no projects the guard runs only its data-folder checks, so the
+      // exemption below never refuses a folder the guard admits.
+      const refused = await deps.sidebar
+        .assertImportable(path, [], { allowInsideDataDir: false })
+        .then(
+          () => false,
+          () => true,
+        );
+      if (refused) {
+        if (!(await isAppCloneCheckout(path, gitTopLevel)))
+          return { ok: false, reason: 'app-data-folder' };
+        // The guard's own overlap check would miss a `..name` child here.
+        if (
+          remainingRoots.some(
+            (root) =>
+              isInsideOrEqual(root, path) || isInsideOrEqual(path, root),
+          )
+        )
+          return { ok: false, reason: 'overlaps-project' };
+        allowInsideDataDir = true;
+      }
+    }
+    // The data-folder rule is settled above, so a refusal here is an overlap
+    // with another project.
     try {
       await deps.sidebar.assertImportable(path, remaining, {
-        allowInsideDataDir:
-          options.allowInsideDataDir === true ||
-          personalWorkspaceId !== undefined ||
-          personalMultiRepo !== undefined,
+        allowInsideDataDir,
       });
     } catch {
       return { ok: false, reason: 'overlaps-project' };
@@ -229,8 +346,21 @@ export function createOrgMemberFolderInspector(
     ): Promise<OrgMemberFolderInspection> {
       try {
         const path = await deps.realpath(candidatePath);
-        const topLevel = await deps.git.topLevel(path);
-        const placement = await placeFolder(path, options);
+        const probe = await deps.git.topLevel(path);
+        // Outside the exemption a failed probe reads as no repository, as
+        // before CAN-8418, so a Mac without git keeps Cowork.
+        const topLevel = probe.kind === 'repository' ? probe.topLevel : null;
+        const placement = await placeFolder(
+          path,
+          options,
+          async (): Promise<FolderGitTopLevel> =>
+            probe.kind === 'unknown'
+              ? 'unknown'
+              : probe.kind === 'repository' &&
+                  (await deps.realpath(probe.topLevel)) === path
+                ? 'top-level'
+                : 'not-top-level',
+        );
         if (!placement.ok) return { kind: 'refused', reason: placement.reason };
         const { personalWorkspaceId, personalMultiRepo } = placement;
         if (personalMultiRepo !== undefined) {
@@ -325,10 +455,13 @@ export function createOrgMemberFolderInspector(
         return { kind: 'refused', reason: 'unreadable' };
       }
     },
-    async canPlace(candidatePath, options = {}): Promise<boolean> {
+    async canPlace(candidatePath, options): Promise<boolean> {
       try {
-        return (await placeFolder(await deps.realpath(candidatePath), options))
-          .ok;
+        return (
+          await placeFolder(await deps.realpath(candidatePath), options, () =>
+            Promise.resolve(options.gitTopLevel),
+          )
+        ).ok;
       } catch {
         return false;
       }
@@ -342,8 +475,13 @@ export function getOrgMemberFolderInspector(): OrgMemberFolderInspector {
   inspector ??= createOrgMemberFolderInspector({
     realpath,
     git: {
-      topLevel: async (path): Promise<string | null> =>
-        (await isGitRepo(path)) ? getWorktreeTopLevel(path) : null,
+      topLevel: async (path): Promise<GitTopLevelProbe> => {
+        const isRepo = await isGitRepoOrThrow(path).catch(() => null);
+        if (isRepo === null) return { kind: 'unknown' };
+        return isRepo
+          ? { kind: 'repository', topLevel: await getWorktreeTopLevel(path) }
+          : { kind: 'none' };
+      },
       commonDir: getGitCommonDir,
       remoteUrl: getRemoteUrlStrict,
     },
@@ -372,6 +510,10 @@ export function getOrgMemberFolderInspector(): OrgMemberFolderInspector {
           stale: snapshot.stale || Boolean(snapshot.error),
         };
       },
+    },
+    dataDir: {
+      root: getDataDir,
+      defaultCloneRoot: getDefaultReposDir,
     },
   });
   return inspector;

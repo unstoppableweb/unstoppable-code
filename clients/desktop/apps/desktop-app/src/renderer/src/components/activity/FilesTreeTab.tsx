@@ -130,7 +130,7 @@ import { useCloudFilesWake } from './cloud-files-wake';
 import { useBusyChatIds } from '@/lib/panels/busy-chat-panels';
 import {
   requestShare,
-  useShareHostAvailable,
+  useArtifactShareHostAvailable,
 } from '@/stores/shareRequestStore';
 
 const EMPTY_EXPANDED_PATHS = new Set<string>();
@@ -2907,23 +2907,30 @@ export function FilesTreeTab({
 
   // Share a file as an artifact (CAN-8219) or a folder as a site
   // (CAN-8079), titled by its name. The dialog prefers an HTML page's
-  // `<title>` for a new artifact.
-  const shareHostAvailable = useShareHostAvailable();
-  const handleShareAsArtifact = useCallback(
-    (target: FileTreeActionTarget): void => {
+  // `<title>` for a new artifact. An `index.html`'s site row shares its
+  // folder under the same source and title as the folder's own row, so both
+  // find the same earlier share.
+  const shareHostAvailable = useArtifactShareHostAvailable();
+  const requestTreeShare = useCallback(
+    (
+      type: 'workspaceFile' | 'workspaceFolder',
+      target: FileTreeActionTarget,
+      relativePath: string,
+      title: string,
+    ): void => {
       if (!projectId || !worktreeId) return;
       const ownerDocument = hostRef.current?.ownerDocument;
       requestShare(
         {
           kind: 'artifact',
           source: {
-            type: target.kind === 'file' ? 'workspaceFile' : 'workspaceFolder',
+            type,
             projectId,
             worktreeId,
             fileRootLocalId: target.node.root.repoId,
-            relativePath: target.node.relativePath,
+            relativePath,
           },
-          title: target.node.name,
+          title,
         },
         {
           source: 'file_tree',
@@ -2934,6 +2941,28 @@ export function FilesTreeTab({
       );
     },
     [projectId, worktreeId],
+  );
+  const handleShareAsArtifact = useCallback(
+    (target: FileTreeActionTarget): void => {
+      requestTreeShare(
+        target.kind === 'file' ? 'workspaceFile' : 'workspaceFolder',
+        target,
+        target.node.relativePath,
+        target.node.name,
+      );
+    },
+    [requestTreeShare],
+  );
+  const handleShareFolderAsSite = useCallback(
+    (target: FileTreeActionTarget, siteFolder: string): void => {
+      requestTreeShare(
+        'workspaceFolder',
+        target,
+        siteFolder,
+        siteFolder.split('/').pop() ?? siteFolder,
+      );
+    },
+    [requestTreeShare],
   );
 
   const focusVisibleRow = useCallback(
@@ -3888,7 +3917,10 @@ export function FilesTreeTab({
           canPaste={clipboard !== null}
           localFiles={localFiles}
           {...(shareHostAvailable
-            ? { onShareAsArtifact: handleShareAsArtifact }
+            ? {
+                onShareAsArtifact: handleShareAsArtifact,
+                onShareFolderAsSite: handleShareFolderAsSite,
+              }
             : {})}
           canMention={chatFileMentions === true}
           startPageState={((): FileTreeActionMenuProps['startPageState'] => {

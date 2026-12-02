@@ -60,7 +60,7 @@ export function SidebarProjectsReturn({
         });
       }}
     >
-      <span className="truncate">{label}</span>
+      <span className="truncate-fade">{label}</span>
       <ChevronDownMediumIcon size="sm" className="shrink-0" aria-hidden />
     </ControlButton>
   );

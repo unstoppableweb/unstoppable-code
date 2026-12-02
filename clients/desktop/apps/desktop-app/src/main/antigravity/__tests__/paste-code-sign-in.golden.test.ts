@@ -12,6 +12,9 @@ import { PassThrough } from 'node:stream';
 jest.mock('../feature-flag', () => ({
   assertAntigravityHarnessEnabled: (): void => undefined,
 }));
+jest.mock('../connection', () => ({
+  prepareAntigravitySignInRuntime: jest.fn(),
+}));
 jest.mock('../../sign-in-runs/sign-in-worker-context', () => ({
   assertSignInWorkerContext: (): void => undefined,
 }));
@@ -53,12 +56,16 @@ jest.mock('@canopy/desktop-shared/node/antigravity/terminal-login', () => ({
 }));
 
 import { AntigravitySignIn } from '../sign-in';
+import { prepareAntigravitySignInRuntime } from '../connection';
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
 
-function start(): { signIn: AntigravitySignIn; output: string[] } {
+function start(onPasteCodeReady?: (sessionId: string) => void): {
+  signIn: AntigravitySignIn;
+  output: string[];
+} {
   const output: string[] = [];
   const signIn = new AntigravitySignIn(
     'session-1',
@@ -69,12 +76,23 @@ function start(): { signIn: AntigravitySignIn; output: string[] } {
       exit: (): void => undefined,
     },
     'paste-code',
+    onPasteCodeReady,
   );
   return { signIn, output };
 }
 
 beforeEach(() => {
   login = new FakeLogin();
+});
+
+it('waits for the CLI before starting a remote login and reports a failed install', async () => {
+  jest
+    .mocked(prepareAntigravitySignInRuntime)
+    .mockRejectedValueOnce(new Error("Couldn't install Antigravity CLI."));
+  const { signIn, output } = start();
+  await expect(signIn.exit).resolves.toEqual({ exitCode: 1, signal: null });
+  expect(output.join('')).toContain("Couldn't install Antigravity CLI");
+  expect(output.join('')).not.toContain('Open the Google link');
 });
 
 it('swallows whole arrow, Home and End sequences instead of typing their tails', async () => {
@@ -132,8 +150,17 @@ it('sends one code per sign-in and ignores input after it', async () => {
 it('stops a sign-in whose code never arrives after the browser-mode deadline', async () => {
   jest.useFakeTimers();
   try {
-    const { signIn, output } = start();
+    const setup = Promise.withResolvers<void>();
+    jest
+      .mocked(prepareAntigravitySignInRuntime)
+      .mockReturnValueOnce(setup.promise);
+    const ready = jest.fn();
+    const { signIn, output } = start(ready);
+    jest.advanceTimersByTime(15 * 60_000);
+    expect(ready).not.toHaveBeenCalled();
+    setup.resolve();
     await flush();
+    expect(ready).toHaveBeenCalledWith('session-1');
     jest.advanceTimersByTime(599_999);
     await flush();
     expect(login.stop).not.toHaveBeenCalled();

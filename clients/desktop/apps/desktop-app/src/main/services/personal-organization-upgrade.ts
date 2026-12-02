@@ -34,6 +34,8 @@ export interface UpgradeIdentity {
 export interface PersonalOrganizationUpgradeDeps {
   onPromotion?(this: void, result: UpgradePersonalOrganizationResult): void;
   onInvite?(this: void, result: OrganizationInviteResult): void;
+  /** One recovered operation failed; later operations still resume. */
+  onResumeFailure?(this: void): void;
   identity(this: void): Promise<UpgradeIdentity>;
   destination(
     this: void,
@@ -59,6 +61,8 @@ export interface PersonalOrganizationUpgradeDeps {
     identity: UpgradeIdentity,
   ): Promise<UpgradeIdentity>;
   switchContext(this: void, organizationId: string): Promise<void>;
+  /** Rejects when switchContext would refuse the organization; no switch. */
+  checkContext(this: void, organizationId: string): Promise<void>;
   invite(
     this: void,
     organizationId: string,
@@ -186,6 +190,8 @@ export function createPersonalOrganizationUpgradeService(
     sessionId?: string,
     retry = false,
     expectedIdentity?: UpgradeIdentity,
+    // Automatic recovery keeps the user's selected context.
+    background = false,
   ): Promise<PersonalProjectOperation> {
     const input = PersonalProjectConversionRequestSchema.parse(request);
     const initiatingIdentity = expectedIdentity ?? (await deps.identity());
@@ -277,7 +283,8 @@ export function createPersonalOrganizationUpgradeService(
       try {
         identity = await deps.refreshAccount(identity);
         await guard(identity, sessionId);
-        await deps.switchContext(input.organizationId);
+        if (background) await deps.checkContext(input.organizationId);
+        else await deps.switchContext(input.organizationId);
         await guard(identity, sessionId);
       } catch (error) {
         if (error instanceof InvalidCanopyJsonError) return endInvalidConfig();
@@ -440,7 +447,10 @@ export function createPersonalOrganizationUpgradeService(
             entry.kind ??= workspace.kind;
             entry.creationStarted = true;
             await save();
+            // The destination is explicit; a later context switch must not
+            // make the remaining projects unavailable.
             const options: OrgMemberCreationOptions = {
+              scope: 'membership',
               propagateErrors: true,
               beforeMutation,
               onMemberCreated,
@@ -617,10 +627,8 @@ export function createPersonalOrganizationUpgradeService(
       return result;
     },
     async resume(): Promise<void> {
-      const identity = await deps.identity();
       for (const entry of await deps.journal.read()) {
         if (
-          entry.accountId !== identity.accountId ||
           entry.terminalReason !== undefined ||
           // Work bound to a desktop session never resumes: none can be
           // current since Portal retired (CAN-5986).
@@ -630,18 +638,33 @@ export function createPersonalOrganizationUpgradeService(
           )
         )
           continue;
-        await convert(
-          {
-            operationId: entry.operationId,
-            organizationId: entry.organizationId,
-            workspaceIds: entry.selection,
-          },
-          entry.desktopSessionId,
-          false,
-          identity,
-        ).catch((error: unknown) => {
-          if (!(error instanceof ObsoleteProjectResumeError)) throw error;
-        });
+        // One failing operation keeps its journal state and does not block
+        // the operations after it.
+        try {
+          // An earlier entry's account refresh can advance the epoch without
+          // a context broadcast, so each entry starts from the current
+          // identity.
+          const identity = await deps.identity();
+          if (entry.accountId !== identity.accountId) continue;
+          await convert(
+            {
+              operationId: entry.operationId,
+              organizationId: entry.organizationId,
+              workspaceIds: entry.selection,
+            },
+            entry.desktopSessionId,
+            false,
+            identity,
+            true,
+          );
+        } catch (error) {
+          if (error instanceof ObsoleteProjectResumeError) continue;
+          try {
+            deps.onResumeFailure?.();
+          } catch {
+            /* Recovery survives observers. */
+          }
+        }
       }
     },
   };

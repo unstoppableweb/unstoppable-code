@@ -9,7 +9,7 @@ import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
  * Layout: the full cowork-style App Advisor workspace —
  * {@link AppAdvisorWorkspaceSurface} (collapsible nav + top bar + panel grid
  * + archive overlay + ask-user dock) with the in-popout
- * {@link AppAdvisorSettingsModal}. None of the main window's shell —
+ * {@link AppAdvisorWindowSettings}. None of the main window's shell —
  * sidebar, pages, settings overlay, command palette, portal modal — is
  * mounted here.
  *
@@ -28,10 +28,11 @@ import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
  * on the next show/reload.
  */
 import { AppAdvisorWindowRuntimeBridge } from '@/components/app-advisor/AppAdvisorRuntimeBridge';
-import { AppAdvisorSettingsModal } from '@/components/app-advisor/AppAdvisorSettingsModal';
+import { AppAdvisorWindowSettings } from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { AppAdvisorWorkspaceSurface } from '@/components/app-advisor/AppAdvisorWorkspaceSurface';
 import { startAppAdvisorNewEntry } from '@/components/app-advisor/appAdvisorNewEntry';
 import { OverlayLayerSlot } from '@/components/overlay-layer/OverlayLayerSlot';
+import { ChatShareHost } from '@/components/share/ChatShareHost';
 import { ToastContainer } from '@/components/shared/ToastContainer';
 import {
   selectArchivedOverviewWorkspaceForSurface,
@@ -97,6 +98,7 @@ import {
   useChatStore,
 } from '@/stores/chatStore';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { followWorkspaceContext } from '@/lib/followWorkspaceContext';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   getPanelLayoutViewModel,
@@ -104,23 +106,32 @@ import {
 } from '@/stores/panelLayoutStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { projectIdForBotId } from '@canopy/protocol/chat-targets';
-import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
+import type { BotId } from '@canopy/protocol/chat-targets';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
+import { installOrchestratorPrimaryReads } from '@/lib/bots/orchestrator-primary';
+import type { BotsSnapshot } from '@canopy/app-core';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
-import {
-  applyBotWriteAdmission,
-  isCustomBotWriteAdmitted,
-} from '@/stores/chat/bot-write-admission';
+import { startBotRendererCommands } from '@/components/app-advisor/botRendererStart';
 import { BotWriteAdmissionSync } from '@/components/app-advisor/BotWriteAdmissionSync';
+import { BotChatNamesSync } from '@/components/bots/BotChatNamesSync';
 import { SurfaceFindHost } from '@canopy/ui-app/find';
 import {
   AgentSentSenderOpenerProvider,
   getInAppNotificationContainerClasses,
 } from '@canopy/ui-shared';
 import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
-import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useLayoutEffect, useState, type JSX } from 'react';
+
+// The Orchestrator page lands on the Orchestrator's Primary chat only while
+// main lists one and it is in its scope (BOTS-20 slice 2). Both reads stay in
+// main; this renderer never creates that chat.
+installOrchestratorPrimaryReads({
+  listBots: (): Promise<BotsSnapshot> =>
+    ipcCanopyClient.bots?.list() ?? Promise.resolve({ status: 'unavailable' }),
+  readChatTabIds: async (scope): Promise<readonly string[]> =>
+    (await window.api.chat.getState(scope)).tabsFile.tabs.map((tab) => tab.id),
+});
 
 const staleChatCatchUpHost: StaleChatCatchUpHost = {
   current: getChatInterest,
@@ -158,8 +169,10 @@ function resolveAppAdvisorFindFallback(): FindTarget | null {
 }
 
 export function AppAdvisorWindowApp(): JSX.Element {
-  const commandQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // The open settings: of the Bot a request named, or of the shown Bot.
+  const [settings, setSettings] = useState<{ readonly botId?: BotId } | null>(
+    null,
+  );
 
   // Floating (early access), the page sits in a transparent view and the
   // panel rounds its own corners, so nothing behind it may paint.
@@ -244,6 +257,11 @@ export function AppAdvisorWindowApp(): JSX.Element {
     );
     return unsubscribe;
   }, []);
+
+  // Same for the Personal/organization context: without it this window's
+  // store never hydrates, and every surface gated on it (the plugin picker's
+  // installed-item statuses, CAN-7860) stays loading forever.
+  useEffect(() => followWorkspaceContext(), []);
 
   // Archived-containers changed subscription — this popout is a separate
   // renderer with its own store instances, so background archive expiry must
@@ -496,227 +514,164 @@ export function AppAdvisorWindowApp(): JSX.Element {
   // Handle one-way commands from the main process (audit transcript
   // follow-through and quick prompt send). A fired watcher is not one of
   // them: main delivers it straight into the chat queue. Quick prompts are
-  // intentionally non-idempotent. Distinct commands preserve their delivery
-  // order through a single in-renderer promise queue. `initializeScoped` is
-  // the first step of every command: it is idempotent, so commands queued
-  // during initialization still execute exactly once and in order after the
-  // scoped workspace is ready.
+  // intentionally non-idempotent. Commands run one at a time in delivery
+  // order, `select_bot` included (BOTS-09). The runner shows the Bot each
+  // command runs on before this handler sees it, and shows the default Bot
+  // only once main's held commands ran (CAN-7405): the first new Bot starts
+  // this renderer.
   useEffect(() => {
-    const off = window.api.appAdvisor.onWindowCommand((command) => {
-      commandQueueRef.current = commandQueueRef.current
-        .catch(() => undefined)
-        .then(async (): Promise<void> => {
-          const standaloneStore = useStandaloneChatStore.getState();
-          if (command.type === 'select_bot') {
-            // BOTS-09: one renderer hosts every Bot. Main admitted the Bot;
-            // this window re-reads the registry first so its own write guard
-            // admits the Bot before the scope loads, and stays put when it
-            // does not (fail closed). A custom Bot opens on its Primary chat,
-            // also when it is already shown on a Task.
-            const projectId = projectIdForBotId(command.botId);
-            if (projectId !== APP_ADVISOR_PROJECT_ID) {
-              const bots = ipcCanopyClient.bots;
-              if (bots !== undefined) applyBotWriteAdmission(await bots.list());
-              if (!isCustomBotWriteAdmitted(projectId)) return;
+    return startBotRendererCommands(async (command): Promise<void> => {
+      if (command.type === 'select_chat') {
+        // Resolves the owning Work Entry through the Work Entries IPC and
+        // selects entry + tab (archived chats open their transcript).
+        const selected = await useStandaloneChatStore
+          .getState()
+          .selectChat(command.chatId);
+        if (!selected) return;
+        // The Bot shown: the default Bot, or the custom Bot whose
+        // `select_bot` named this chat (CAN-8614).
+        const { activeWorkEntryId: entryId, activeChatProjectId: projectId } =
+          useStandaloneChatStore.getState();
+        if (entryId !== null) {
+          if (command.delegationId !== undefined) {
+            const opened = await openSubagentChatPanel(
+              { projectId, worktreeId: entryId },
+              {
+                rootChatId: command.chatId,
+                subagentId: command.delegationId,
+                subagentKind: 'managed',
+                title: '',
+              },
+            );
+            if (opened.status !== 'placed' && opened.status !== 'revealed') {
+              requestChatPanelReveal(projectId, entryId, command.chatId);
             }
-            await standaloneStore.initializeScoped(projectId, {
-              openPrimary: true,
-            });
-            // Opened from a pinned project row: the composer offers that
-            // project as a removable chip for the next message.
-            if (command.contextProject !== undefined) {
-              useBotComposerContextStore
-                .getState()
-                .set(projectId, command.contextProject);
-            }
-            return;
+          } else {
+            requestChatPanelReveal(projectId, entryId, command.chatId);
           }
-          // Composer focus keeps the shown Bot; every other command names
-          // the default Bot's chats and entries, so it shows that Bot first.
-          await standaloneStore.initializeScoped(
-            command.type === 'focus_composer'
-              ? (standaloneStore.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID)
-              : APP_ADVISOR_PROJECT_ID,
-          );
-          if (command.type === 'select_chat') {
-            // Resolves the owning Work Entry through the Work Entries IPC and
-            // selects entry + tab (archived chats open their transcript).
-            const selected = await useStandaloneChatStore
-              .getState()
-              .selectChat(command.chatId);
-            if (!selected) return;
-            const entryId = useStandaloneChatStore.getState().activeWorkEntryId;
-            if (entryId !== null) {
-              if (command.delegationId !== undefined) {
-                const opened = await openSubagentChatPanel(
-                  { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: entryId },
-                  {
-                    rootChatId: command.chatId,
-                    subagentId: command.delegationId,
-                    subagentKind: 'managed',
-                    title: '',
-                  },
-                );
-                if (
-                  opened.status !== 'placed' &&
-                  opened.status !== 'revealed'
-                ) {
-                  requestChatPanelReveal(
-                    APP_ADVISOR_PROJECT_ID,
-                    entryId,
-                    command.chatId,
-                  );
-                }
-              } else {
-                requestChatPanelReveal(
-                  APP_ADVISOR_PROJECT_ID,
-                  entryId,
-                  command.chatId,
-                );
-              }
-            }
-            if (command.userMessageId) {
-              // A renderer store value cannot cross the window boundary, so
-              // the turn target arrives on the IPC command and is re-raised
-              // here for this window's `ChatMessageList` to consume.
-              useNavigationStore.getState().openChatTurn({
-                projectId: APP_ADVISOR_PROJECT_ID,
-                chatId: command.chatId,
-                userMessageId: command.userMessageId,
-              });
-            }
-            return;
-          }
-          if (command.type === 'select_entry') {
-            await useStandaloneChatStore
-              .getState()
-              .selectWorkEntry(command.entryId);
-            // Selection landed — dismiss the archived viewer last so a
-            // restore reads as one transition (no flash of the grid behind).
-            useArchivedContainersStore.getState().closeViewer();
-            return;
-          }
-          if (command.type === 'open_archived_container') {
-            // The viewer's state lives in THIS window's store — cross-window
-            // entry points (Cmd+K, archived.* actions) route here via the
-            // window-open request instead of mutating their own instance.
-            useStandaloneChatStore.getState().closeArchiveOverlay();
+        }
+        if (command.userMessageId) {
+          // A renderer store value cannot cross the window boundary, so
+          // the turn target arrives on the IPC command and is re-raised
+          // here for this window's `ChatMessageList` to consume.
+          useNavigationStore.getState().openChatTurn({
+            projectId,
+            chatId: command.chatId,
+            userMessageId: command.userMessageId,
+          });
+        }
+        return;
+      }
+      if (command.type === 'select_entry') {
+        await useStandaloneChatStore
+          .getState()
+          .selectWorkEntry(command.entryId);
+        // Selection landed — dismiss the archived viewer last so a
+        // restore reads as one transition (no flash of the grid behind).
+        useArchivedContainersStore.getState().closeViewer();
+        return;
+      }
+      if (command.type === 'open_archived_container') {
+        // The viewer's state lives in THIS window's store — cross-window
+        // entry points (Cmd+K, archived.* actions) route here via the
+        // window-open request instead of mutating their own instance.
+        useStandaloneChatStore.getState().closeArchiveOverlay();
+        useArchivedContainersStore
+          .getState()
+          .openViewer(APP_ADVISOR_PROJECT_ID, command.containerId, {
+            ...(command.tab !== undefined ? { tab: command.tab } : {}),
+            ...(command.chatId !== undefined ? { chatId: command.chatId } : {}),
+            ...(command.planId !== undefined ? { planId: command.planId } : {}),
+          });
+        return;
+      }
+      if (command.type === 'open_archived_overview') {
+        // Archive state is renderer-local. Cross-window requests must land
+        // in this popout before opening either the overview or its
+        // user-owned destructive confirmation.
+        useStandaloneChatStore.getState().closeArchiveOverlay();
+        const archivedStore = useArchivedContainersStore.getState();
+        archivedStore.closeViewer();
+        archivedStore.openOverview(APP_ADVISOR_PROJECT_ID);
+        let confirmationOpened = false;
+        if (command.openEmptyTrashConfirmation === true) {
+          await archivedStore.loadForWorkspace(APP_ADVISOR_PROJECT_ID, {
+            trailing: true,
+            strict: true,
+          });
+          const refreshedArchiveState = useArchivedContainersStore.getState();
+          const hasDeletedItems = (
+            refreshedArchiveState.byWorkspace[APP_ADVISOR_PROJECT_ID] ?? []
+          ).some((entry) => entry.lockedAt === undefined);
+          if (refreshedArchiveState.emptyTrashRun === null && hasDeletedItems) {
             useArchivedContainersStore
               .getState()
-              .openViewer(APP_ADVISOR_PROJECT_ID, command.containerId, {
-                ...(command.tab !== undefined ? { tab: command.tab } : {}),
-                ...(command.chatId !== undefined
-                  ? { chatId: command.chatId }
-                  : {}),
-                ...(command.planId !== undefined
-                  ? { planId: command.planId }
-                  : {}),
-              });
-            return;
+              .requestEmptyTrashConfirmation(APP_ADVISOR_PROJECT_ID);
+            confirmationOpened = true;
           }
-          if (command.type === 'open_archived_overview') {
-            // Archive state is renderer-local. Cross-window requests must land
-            // in this popout before opening either the overview or its
-            // user-owned destructive confirmation.
-            useStandaloneChatStore.getState().closeArchiveOverlay();
-            const archivedStore = useArchivedContainersStore.getState();
-            archivedStore.closeViewer();
-            archivedStore.openOverview(APP_ADVISOR_PROJECT_ID);
-            let confirmationOpened = false;
-            if (command.openEmptyTrashConfirmation === true) {
-              await archivedStore.loadForWorkspace(APP_ADVISOR_PROJECT_ID, {
-                trailing: true,
-                strict: true,
-              });
-              const refreshedArchiveState =
-                useArchivedContainersStore.getState();
-              const hasDeletedItems = (
-                refreshedArchiveState.byWorkspace[APP_ADVISOR_PROJECT_ID] ?? []
-              ).some((entry) => entry.lockedAt === undefined);
-              if (
-                refreshedArchiveState.emptyTrashRun === null &&
-                hasDeletedItems
-              ) {
-                useArchivedContainersStore
-                  .getState()
-                  .requestEmptyTrashConfirmation(APP_ADVISOR_PROJECT_ID);
-                confirmationOpened = true;
-              }
-            }
-            if (command.requestId !== undefined) {
-              useArchivedContainersStore
-                .getState()
-                .recordArchivedOverviewRequest({
-                  requestId: command.requestId,
-                  confirmationOpened,
-                });
-            }
-            return;
-          }
-          if (command.type === 'new_entry') {
-            await startAppAdvisorNewEntry();
-            return;
-          }
-          if (command.type === 'open_settings') {
-            setSettingsOpen(true);
-            return;
-          }
-          if (command.type === 'focus_composer') {
-            requestAnimationFrame(() => {
-              document.dispatchEvent(
-                new CustomEvent('canopy:focus-chat-input'),
-              );
-            });
-            return;
-          }
-          if (command.type === 'send_quick_prompt') {
-            // A quick prompt opens a new chat in the Work Entry main chose
-            // for it: one created for the prompt (the main-side create
-            // dedupes truly empty entries) or an existing entry an automation
-            // targeted. The pre-assigned chat id is preserved so follow-up UI
-            // state can link to it.
-            await useStandaloneChatStore
-              .getState()
-              .createWorkEntryChatWithMessage({
-                chatId: command.chatId,
-                entryId: command.entryId,
-                removeEntryOnFailure: command.removeEntryOnFailure,
-                replaceActiveEmpty: command.replaceActiveEmpty,
-                title: command.title,
-                message: command.text,
-                config: {
-                  model: command.model,
-                  planMode: command.planMode,
-                  fileReferences: command.fileReferences,
-                  modelConfig: command.modelConfig,
-                  thinkingLevel: command.thinkingLevel,
-                  providerType: command.providerType,
-                  pluginSelections: command.pluginSelections,
-                  ...(command.approvalMode
-                    ? { approvalMode: command.approvalMode }
-                    : {}),
-                },
-                sendOptions: {
-                  initiationSource: command.initiationSource,
-                  automationName: command.automationName,
-                  userMessageId: command.userMessageId,
-                  planMode: command.planMode,
-                  ...(command.packageOverlay
-                    ? { packageOverlay: command.packageOverlay }
-                    : {}),
-                },
-              });
-            return;
-          }
+        }
+        if (command.requestId !== undefined) {
+          useArchivedContainersStore.getState().recordArchivedOverviewRequest({
+            requestId: command.requestId,
+            confirmationOpened,
+          });
+        }
+        return;
+      }
+      if (command.type === 'new_entry') {
+        await startAppAdvisorNewEntry();
+        return;
+      }
+      if (command.type === 'open_settings') {
+        setSettings(
+          command.botId === undefined ? {} : { botId: command.botId },
+        );
+        return;
+      }
+      if (command.type === 'focus_composer') {
+        requestAnimationFrame(() => {
+          document.dispatchEvent(new CustomEvent('canopy:focus-chat-input'));
         });
-    });
-    void window.api.appAdvisor
-      .markWindowRendererReady()
-      .then((state) => {
-        useAppAdvisorStore.getState().syncWindowState(state);
-      })
-      .catch(() => undefined);
-    return off;
+        return;
+      }
+      if (command.type === 'send_quick_prompt') {
+        // A quick prompt opens a new chat in the Work Entry main chose
+        // for it: one created for the prompt (the main-side create
+        // dedupes truly empty entries) or an existing entry an automation
+        // targeted. The pre-assigned chat id is preserved so follow-up UI
+        // state can link to it.
+        await useStandaloneChatStore.getState().createWorkEntryChatWithMessage({
+          chatId: command.chatId,
+          entryId: command.entryId,
+          removeEntryOnFailure: command.removeEntryOnFailure,
+          replaceActiveEmpty: command.replaceActiveEmpty,
+          title: command.title,
+          message: command.text,
+          config: {
+            model: command.model,
+            planMode: command.planMode,
+            fileReferences: command.fileReferences,
+            modelConfig: command.modelConfig,
+            thinkingLevel: command.thinkingLevel,
+            providerType: command.providerType,
+            pluginSelections: command.pluginSelections,
+            ...(command.approvalMode
+              ? { approvalMode: command.approvalMode }
+              : {}),
+          },
+          sendOptions: {
+            initiationSource: command.initiationSource,
+            automationName: command.automationName,
+            userMessageId: command.userMessageId,
+            planMode: command.planMode,
+            ...(command.packageOverlay
+              ? { packageOverlay: command.packageOverlay }
+              : {}),
+          },
+        });
+        return;
+      }
+    }, ipcCanopyClient.bots);
   }, []);
 
   return (
@@ -731,14 +686,24 @@ export function AppAdvisorWindowApp(): JSX.Element {
       <MutedUserBubblesContext.Provider value={!docked}>
         <AgentSentSenderOpenerProvider opener={appAdvisorWindowSenderOpener}>
           <ClientBotIdentityDirectoryProvider>
+            {/* Names the Bot in this window's Bot chat alerts (CAN-8615). */}
+            <BotChatNamesSync />
             {/* This window's Bot registry read: which Bots it may write
                 for and show (BOTS-09). */}
             <BotsSnapshotProvider>
               <BotWriteAdmissionSync />
               <AppAdvisorWorkspaceSurface
-                settingsModalOpen={settingsOpen}
-                onOpenSettings={(): void => setSettingsOpen(true)}
+                settingsModalOpen={settings !== null}
+                onOpenSettings={(): void => setSettings({})}
               />
+              {/* Inside the registry read: settings show how many
+                  workflows run in the Bot (BOTS-15). */}
+              {settings !== null && (
+                <AppAdvisorWindowSettings
+                  {...settings}
+                  onClose={(): void => setSettings(null)}
+                />
+              )}
             </BotsSnapshotProvider>
           </ClientBotIdentityDirectoryProvider>
         </AgentSentSenderOpenerProvider>
@@ -770,9 +735,9 @@ export function AppAdvisorWindowApp(): JSX.Element {
       </div>
       <ResumeQueueModal />
       <DesktopProviderSignInHost />
-      {settingsOpen && (
-        <AppAdvisorSettingsModal onClose={(): void => setSettingsOpen(false)} />
-      )}
+      {/* Files and visuals share from here; skills, plugins and pipelines
+          need the main window's inventory and editors. */}
+      <ChatShareHost hostWindow="orchestrator" />
     </Surface>
   );
 }

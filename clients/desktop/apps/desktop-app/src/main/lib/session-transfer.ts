@@ -1,3 +1,4 @@
+import { stripPendingBind } from './remote-turn-pending-bind';
 import { constants as fsConstants } from 'node:fs';
 import {
   ensureWorkspaceWriteDirectory,
@@ -186,6 +187,12 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   unacceptedTurnEnds: true,
   turnEnds: true,
   rootTurnInputIds: true,
+  // Kept: a copy of a chat another computer drives stays its until a turn
+  // of this computer's own starts there (CAN-8335).
+  remoteTurnLatch: true,
+  // Stripped: a deferred clear never travels; the copy keeps the latch
+  // instead (CAN-8423).
+  remoteTurnPendingBind: true,
   reducedRootTerminalTurnIds: true,
   interruptedTurns: true,
   title: true,
@@ -362,7 +369,8 @@ export function sanitizeTabForExport(
     tab.agentArtifactCarryByTurn,
     userMessageIds,
   );
-  return {
+  // Fields are listed one by one, but a pending bind never travels (CAN-8423).
+  return stripPendingBind({
     id: tab.id,
     ...(tab.inputDelivery
       ? {
@@ -374,6 +382,9 @@ export function sanitizeTabForExport(
         }
       : {}),
     title: tab.title,
+    ...(tab.remoteTurnLatch !== undefined
+      ? { remoteTurnLatch: tab.remoteTurnLatch }
+      : {}),
     ...(tab.customTitle !== undefined ? { customTitle: tab.customTitle } : {}),
     ...(tab.automaticTitleState !== undefined
       ? { automaticTitleState: tab.automaticTitleState }
@@ -431,7 +442,7 @@ export function sanitizeTabForExport(
     ...(tab.subscriptionBillingOverride !== undefined
       ? { subscriptionBillingOverride: tab.subscriptionBillingOverride }
       : {}),
-  };
+  });
 }
 
 async function resolvePortableSessionSelections(
@@ -2323,8 +2334,9 @@ async function finalizeImportedSession(args: {
     manifest: inspected.manifest,
     destinationRepos: inspected.destinationRepos,
   });
+  // A pending bind belongs to the exporting computer's stored tab (CAN-8423).
   const baseTab: PersistedChatTab = {
-    ...inspected.manifest.tab,
+    ...stripPendingBind(inspected.manifest.tab),
     id: chatId,
     ...optionalProperty(selectedRepoId, (repoId) => ({
       selectedRepoId: repoId,

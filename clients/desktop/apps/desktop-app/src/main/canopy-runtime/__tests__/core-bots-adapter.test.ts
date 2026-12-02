@@ -11,6 +11,8 @@ import {
   readBotRegistryLoadState,
   type BotRegistryStore,
 } from '../../bots/registry-store';
+import { createBotMonitorStore } from '../../bots/monitor-store';
+import { createBotMonitorService } from '../../bots/monitors';
 import { createBotVisibility } from '../../bots/visibility';
 import type { CoreBotsHost } from '../core-bots-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
@@ -1090,6 +1092,155 @@ describe('core.bots.placement.* on the desktop dispatcher (BOTS-08)', () => {
       expect(fixture.writeCount()).toBe(0);
     } finally {
       await runtime.shutdown();
+    }
+  });
+});
+
+describe('core.bots.monitors.* on the desktop dispatcher (BOTS-21)', () => {
+  it('lists and stops monitors of live Bots only; an archived Bot is unknown', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    const stored: { botId: string; projectId: string; taskId: string }[] = [];
+    const stops: string[] = [];
+    const monitors: NonNullable<CoreBotsHost['monitors']> = {
+      list: (botId) =>
+        Promise.resolve(
+          stored
+            .filter((record) => record.botId === botId)
+            .map((record) => ({
+              botId: BotIdSchema.parse(record.botId),
+              projectId: record.projectId,
+              taskId: record.taskId,
+              title: 'Fix the build',
+              startedBy: 'creation' as const,
+              startedAt: '2026-11-14T00:00:00.000Z',
+            })),
+        ),
+      stop: (input) => {
+        stops.push(input.botId);
+        return Promise.resolve({ state: 'stopped' as const });
+      },
+    };
+    const runtime = createDesktopRuntime({
+      botsHost: { ...fixture.host, monitors, isEnabled: () => true },
+    });
+    const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    const stopper = caller([BOT_GRANTS.monitorsWrite]);
+    const stopParams = (
+      botId: string,
+    ): { botId: string; projectId: string; taskId: string } => ({
+      botId,
+      projectId: PROJECT_ID,
+      taskId: 'task-one',
+    });
+    try {
+      const createMetadata = meta('create-monitoring-bot');
+      const { bot } = await runtime.instruction(
+        'core.bots.create',
+        { name: 'Monitoring Bot', _meta: createMetadata },
+        { caller: both, metadata: createMetadata },
+      );
+      stored.push({
+        botId: bot.botId,
+        projectId: PROJECT_ID,
+        taskId: 'task-one',
+      });
+      const listed = async (): Promise<string[]> =>
+        (
+          await runtime.query('core.bots.monitors.list', {}, { caller: both })
+        ).monitors.map((monitor) => monitor.botId);
+
+      expect(await listed()).toEqual([bot.botId]);
+
+      // Archiving still stops the Bot's own activity, as admission allows.
+      await fixture
+        .latestStore()
+        .setArchiveState(bot.botId, 'active', 'archiving');
+      expect(await listed()).toEqual([bot.botId]);
+
+      await fixture
+        .latestStore()
+        .setArchiveState(bot.botId, 'archiving', 'archived');
+      expect(await listed()).toEqual([]);
+      await expect(
+        runtime.instruction('core.bots.monitors.stop', stopParams(bot.botId), {
+          caller: stopper,
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'not_found', code: 'core.bots.notFound' },
+      });
+      expect(stops).toEqual([]);
+
+      await fixture
+        .latestStore()
+        .setArchiveState(bot.botId, 'archived', 'active');
+      expect(await listed()).toEqual([bot.botId]);
+      await expect(
+        runtime.instruction('core.bots.monitors.stop', stopParams(bot.botId), {
+          caller: stopper,
+        }),
+      ).resolves.toEqual({ state: 'stopped' });
+      expect(stops).toEqual([bot.botId]);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('fails closed when the monitor store cannot be read, never as no monitors', async (): Promise<void> => {
+    const unreadable = [
+      (): Promise<string> =>
+        Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' })),
+      (): Promise<string> =>
+        Promise.resolve(JSON.stringify({ version: 999, monitors: [] })),
+    ];
+    for (const readFile of unreadable) {
+      const fixture = createFixture({ enabled: true });
+      const monitors = createBotMonitorService({
+        store: createBotMonitorStore({
+          filePath: '/never/bot-monitors.json',
+          now: () => new Date('2026-11-30T00:00:00.000Z'),
+          isEnabled: () => true,
+          log: () => undefined,
+          readFile,
+        }),
+        isEnabled: () => true,
+        readLivePrimary: () => Promise.resolve(null),
+        sameProject: (a, b) => a === b,
+        deliver: () => Promise.resolve(),
+        schedule: () => ({ cancel: (): void => undefined }),
+        log: () => undefined,
+      });
+      const runtime = createDesktopRuntime({
+        botsHost: { ...fixture.host, monitors, isEnabled: () => true },
+      });
+      const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+      const storageFailed = {
+        payload: {
+          kind: 'unavailable',
+          code: 'core.bots.storageFailed',
+          details: { reason: 'storage_failed' },
+        },
+      };
+      try {
+        const createMetadata = meta('create-unreadable-monitors-bot');
+        const { bot } = await runtime.instruction(
+          'core.bots.create',
+          { name: 'Unreadable monitors', _meta: createMetadata },
+          { caller: both, metadata: createMetadata },
+        );
+        await expect(
+          runtime.query('core.bots.monitors.list', {}, { caller: both }),
+        ).rejects.toMatchObject(storageFailed);
+        // Stop cannot say "not monitoring" about a store it could not read.
+        await expect(
+          runtime.instruction(
+            'core.bots.monitors.stop',
+            { botId: bot.botId, projectId: PROJECT_ID, taskId: 'task-one' },
+            { caller: caller([BOT_GRANTS.monitorsWrite]) },
+          ),
+        ).rejects.toMatchObject(storageFailed);
+      } finally {
+        await runtime.shutdown();
+      }
     }
   });
 });

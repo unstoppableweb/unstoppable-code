@@ -1596,6 +1596,7 @@ export class CursorProvider implements AgentProvider {
                     error: result.result,
                     ...(typeof result.canopy_provider_error_details === 'string'
                       ? {
+                          message_id: randomUUID(),
                           canopy_provider_error_details:
                             result.canopy_provider_error_details,
                         }

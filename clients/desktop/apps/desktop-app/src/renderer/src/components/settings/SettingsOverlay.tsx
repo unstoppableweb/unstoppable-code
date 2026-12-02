@@ -46,6 +46,8 @@ import { beginSettingsScrollTarget } from './settings-scroll-target';
 import { SettingsSectionNavigationContext } from './settings-section-navigation';
 import { resolveSettingsSection } from './settings-section-resolution';
 import { settingsSectionAlias } from './catalog';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 
 /** Every page's code loader, so Settings can fetch them all ahead of use. */
 const settingsPageLoaders: (() => Promise<unknown>)[] = [];
@@ -122,6 +124,9 @@ const KeyboardShortcutsTab = lazySettingsPage(() =>
     (module) => module.KeyboardShortcutsTab,
   ),
 );
+const VoiceTab = lazySettingsPage(() =>
+  import('./VoiceTab').then((module) => module.VoiceTab),
+);
 const DisplayTab = lazySettingsPage(() =>
   import('./DisplayTab').then((module) => module.DisplayTab),
 );
@@ -139,6 +144,12 @@ const ChatTab = lazySettingsPage(() =>
 );
 const InstructionsTab = lazySettingsPage(() =>
   import('./InstructionsTab').then((module) => module.InstructionsTab),
+);
+const MemoryTab = lazySettingsPage(() =>
+  import('./MemoryTab').then((module) => module.MemoryTab),
+);
+const CodeGraphTab = lazySettingsPage(() =>
+  import('./CodeGraphTab').then((module) => module.CodeGraphTab),
 );
 // Not platform-gated: Harnesses stays useful even without Ollama because AI
 // Gateway models may be configurable.
@@ -185,6 +196,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
     <>
       {section === 'performance' && <PerformanceTab />}
       {section === 'shortcuts' && <KeyboardShortcutsTab />}
+      {section === 'voice' && <VoiceTab />}
       {section === 'display' && <DisplayTab />}
       {section === 'notifications' && <NotificationsTab />}
       {section === 'account' && <AccountTab />}
@@ -194,7 +206,9 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
       )}
       {section === 'chat' && <ChatTab />}
       {section === 'instructions' && <InstructionsTab />}
+      {section === 'memory' && <MemoryTab />}
       {section === 'files' && <FilesTab />}
+      {section === 'code-graph' && <CodeGraphTab />}
       {section === 'browser' && <BrowserTab />}
       {section === 'terminal' && <TerminalTab />}
       {section === 'git' && <GitTab />}
@@ -282,6 +296,9 @@ function SettingsOverlayImpl({
   // Hosted account and organization settings, when this window offers them.
   const hostedClient = useHostedSettingsClient();
   const hostedSettingsAvailable = hostedClient !== null;
+  const voiceEnabled = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key),
+  );
   const resolveVisibleSection = useCallback(
     (section: SettingsSection | undefined): SettingsSection => {
       // Experiments is always reachable: managed delegation and faster
@@ -292,6 +309,7 @@ function SettingsOverlayImpl({
         codeGraphEnabled: codeGraphExperimentEnabled,
         remoteAccessEnabled: remoteAccessResolvable,
         hostedSettingsAvailable,
+        voiceEnabled,
       });
       // A section that left the rail opens the tab that holds its rows.
       return settingsSectionAlias(resolved)?.tab ?? resolved;
@@ -301,6 +319,7 @@ function SettingsOverlayImpl({
       codeGraphExperimentEnabled,
       remoteAccessResolvable,
       hostedSettingsAvailable,
+      voiceEnabled,
     ],
   );
   const [activeSection, setActiveSection] = useState<SettingsSection>(() =>

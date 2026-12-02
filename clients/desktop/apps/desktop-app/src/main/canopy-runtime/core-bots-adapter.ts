@@ -3,6 +3,7 @@ import {
   CanopyOperationError,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
 import { stableStringify } from '@canopy/protocol/plans';
 import type {
   CanopyInstructionHandlerMap,
@@ -15,6 +16,9 @@ import type {
   BotDeleteParams,
   BotGetParams,
   BotListResult,
+  BotMonitorStopParams,
+  BotMonitorStopResult,
+  BotMonitorsListResult,
   BotPlacementPinsSetParams,
   BotPlacementUpdateParams,
   BotRecord,
@@ -27,6 +31,9 @@ import {
   BotArchiveIncompleteError,
   type BotArchiveService,
 } from '../bots/archive';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { BotMonitorError } from '../bots/monitor-store';
+import type { BotMonitorService } from '../bots/monitors';
 import {
   BotRegistryError,
   getBotRegistryStore,
@@ -44,7 +51,10 @@ import {
 
 export type CoreBotsQueryHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
-  'core.bots.list' | 'core.bots.get' | 'core.bots.archive.progress'
+  | 'core.bots.list'
+  | 'core.bots.get'
+  | 'core.bots.archive.progress'
+  | 'core.bots.monitors.list'
 >;
 
 export type CoreBotsInstructionHandlers = Pick<
@@ -57,6 +67,7 @@ export type CoreBotsInstructionHandlers = Pick<
   | 'core.bots.delete'
   | 'core.bots.archive'
   | 'core.bots.unarchive'
+  | 'core.bots.monitors.stop'
 >;
 
 export interface CoreBotsHost {
@@ -72,6 +83,10 @@ export interface CoreBotsHost {
   postCreate: readonly ((bot: BotRecord) => Promise<void>)[];
   /** BOTS-56; defaults to the main archive service on first use. */
   archive?: Pick<BotArchiveService, 'archive' | 'unarchive' | 'progress'>;
+  /** BOTS-21; defaults to the main monitor service on first use. */
+  monitors?: Pick<BotMonitorService, 'list' | 'stop'>;
+  /** BOTS-21; defaults to the `bots` Labs experiment. */
+  isEnabled?: () => boolean;
 }
 
 export interface CoreBotsAdapter {
@@ -282,6 +297,31 @@ export function createCoreBotsAdapter(
   > =>
     currentHost().archive ??
     (await import('../bots/archive-host')).getBotArchiveService();
+  const monitorService = async (): Promise<
+    NonNullable<CoreBotsHost['monitors']>
+  > =>
+    currentHost().monitors ??
+    (await import('../bots/monitors-host')).getBotMonitorService();
+  // BOTS-21: monitors are read and stopped only while Bots is on, and only
+  // through the slice 1 monitor service; a refusal maps to the Bot errors.
+  const withMonitorErrors = <Value>(
+    operation: () => Promise<Value>,
+  ): Promise<Value> =>
+    withBotErrors(async () => {
+      const enabled = currentHost().isEnabled ?? isBotsExperimentEnabled;
+      if (!enabled()) throw new BotRegistryError('experiment_off');
+      try {
+        return await operation();
+      } catch (error) {
+        if (error instanceof BotMonitorError)
+          throw new BotRegistryError(
+            error.reason === 'experiment_off'
+              ? 'experiment_off'
+              : 'storage_failed',
+          );
+        throw error;
+      }
+    });
   return {
     queries: {
       'core.bots.list': async (): Promise<BotListResult> =>
@@ -298,6 +338,26 @@ export function createCoreBotsAdapter(
         withBotErrors(async () => ({
           steps: (await archiveService()).progress(params.botId),
         })),
+      // A monitor of an archived, deleted or unknown Bot is not listed.
+      'core.bots.monitors.list': async (): Promise<BotMonitorsListResult> =>
+        withMonitorErrors(async () => {
+          const service = await monitorService();
+          const bots = (
+            await currentHost().visibility.readVisibleBots()
+          ).filter(isBotLive);
+          const monitors: BotMonitorsListResult['monitors'] = [];
+          for (const bot of bots)
+            for (const record of await service.list(bot.botId))
+              monitors.push({
+                botId: record.botId,
+                projectId: record.projectId,
+                taskId: record.taskId,
+                title: record.title,
+                startedBy: record.startedBy,
+                startedAt: record.startedAt,
+              });
+          return { monitors };
+        }),
     },
     instructions: {
       'core.bots.create': (
@@ -421,6 +481,22 @@ export function createCoreBotsAdapter(
             await (await archiveService()).unarchive(params.botId),
           ),
         })),
+      // The person's Stop monitoring on a row; the Bot must still be live.
+      // An archived Bot's monitors already ended with its archive.
+      'core.bots.monitors.stop': (
+        params: BotMonitorStopParams,
+      ): Promise<BotMonitorStopResult> =>
+        withMonitorErrors(async () => {
+          const bot = await currentHost().visibility.readVisibleBot(
+            params.botId,
+          );
+          if (!isBotLive(bot)) throw new BotRegistryError('unknown_bot');
+          return (await monitorService()).stop({
+            botId: bot.botId,
+            projectId: params.projectId,
+            taskId: params.taskId,
+          });
+        }),
     },
   };
 }

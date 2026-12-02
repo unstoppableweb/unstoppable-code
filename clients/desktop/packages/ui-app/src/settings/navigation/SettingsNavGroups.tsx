@@ -2,13 +2,18 @@
 
 import type { JSX, MouseEvent } from 'react';
 import {
+  Skeleton,
   sidebarNavIconClassName,
   sidebarNavItemClassName,
 } from '@canopy/ui-shared/components';
 import { AttentionDot } from '@canopy/ui-shared/components/settings/AttentionDot';
 import { SidebarPageNavGroup } from '../../sidebar';
 import type { SettingsLinkComponent } from '../host';
-import type { SettingsNavGroup, SettingsNavRow } from './settings-nav-model';
+import {
+  organizationNavGroups,
+  type SettingsNavGroup,
+  type SettingsNavRow,
+} from './settings-nav-model';
 
 const ROW_CLASSNAME_SUFFIX = 'text-left pointer-coarse:min-h-11';
 
@@ -110,13 +115,24 @@ export interface SettingsNavGroupsProps {
    * uses `settings-nav-`.
    */
   readonly testIdPrefix: string;
+  /** The groups' rows are still loading: sample rows stand in for them. */
+  readonly loading?: boolean;
 }
 
+/** Plain rows of an organization's shape, measured while its rows load. */
+const LOADING_SAMPLE_GROUPS = organizationNavGroups({
+  id: 'loading',
+  name: '',
+  visibleTabs: ['members', 'groups', 'projects', 'memory'],
+  disabledTabs: [],
+  billingNeedsAttention: false,
+});
+
 /**
- * The hosted settings rail groups for the current scope (the account's pages,
- * or the browsed organization's). Hosts own the surrounding `SidebarPageNav`,
- * Back, the scope picker above these groups, and any groups of their own:
- * web appends Admin, desktop appends its local settings groups.
+ * Hosted settings rail groups: the account's pages or an organization's
+ * (see `settingsRailGroups`). Hosts own the surrounding `SidebarPageNav`,
+ * Back, the scope picker, and any groups of their own: web appends Admin,
+ * desktop places its local settings groups below the account's.
  */
 export function SettingsNavGroups({
   groups,
@@ -124,7 +140,19 @@ export function SettingsNavGroups({
   LinkComponent,
   onNavigate,
   testIdPrefix,
+  loading = false,
 }: SettingsNavGroupsProps): JSX.Element {
+  if (loading)
+    return (
+      <Skeleton loading label="Loading settings">
+        <SettingsNavGroups
+          groups={LOADING_SAMPLE_GROUPS}
+          currentKey={null}
+          LinkComponent={LinkComponent}
+          testIdPrefix={`${testIdPrefix}loading-`}
+        />
+      </Skeleton>
+    );
   return (
     <>
       {groups.map((group) => (
@@ -144,6 +172,11 @@ export function SettingsNavGroups({
               testIdPrefix={testIdPrefix}
             />
           ))}
+          {group.note === undefined ? null : (
+            <p className="px-2 pt-1 text-xs text-pretty fg-tertiary">
+              {group.note}
+            </p>
+          )}
         </SidebarPageNavGroup>
       ))}
     </>

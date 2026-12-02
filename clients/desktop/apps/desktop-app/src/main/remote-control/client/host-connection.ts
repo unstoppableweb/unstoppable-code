@@ -352,11 +352,15 @@ export class RemoteHostConnection {
    * so a caller's checks in the same turn still hold when it goes out. It
    * never reconnects: without an open session it rejects.
    */
-  invokeOnOpenSession(channel: string, args: unknown[]): Promise<unknown> {
+  invokeOnOpenSession(
+    channel: string,
+    args: unknown[],
+    timeoutMs: number | null = null,
+  ): Promise<unknown> {
     const rpc = this.rpc;
     if (!rpc || rpc.isClosed)
       return Promise.reject(new RpcClosedError('closed'));
-    return this.invokeOn(rpc, channel, args, 'main');
+    return this.invokeOn(rpc, channel, args, 'main', timeoutMs);
   }
 
   /** Sends on the session open now, in this turn; dropped without one. */
@@ -373,15 +377,17 @@ export class RemoteHostConnection {
     channel: string,
     args: unknown[],
     surface: RemoteSurface,
+    timeoutMs: number | null = null,
   ): Promise<unknown> {
     const exact = this.helloValue?.features?.exactWorktreeBaseBranch === true;
     if (!exact) assertLegacyWorktreeBaseRequest(channel, args[0]);
-    // No deadline: local IPC has none, and a dropped session rejects.
+    // No deadline by default: local IPC has none, and a dropped session
+    // rejects. A paired window's calls pass one (CAN-8536).
     try {
       const result = await rpc.request(
         REMOTE_METHODS.invoke,
         surface === 'main' ? { channel, args } : { channel, args, surface },
-        { timeoutMs: null },
+        { timeoutMs },
       );
       if (
         exact &&

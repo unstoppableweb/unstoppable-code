@@ -148,30 +148,56 @@ export function BrowserNetworkPanel({
                       >
                         {statusLabel(entry)}
                       </Badge>
-                      <span
-                        className="min-w-0 truncate fg-primary"
-                        title={entry.url || undefined}
+                      <Tooltip
+                        replayBlock
+                        label={entry.url || undefined}
+                        clamp={false}
+                        disabled={!(entry.url || undefined)}
+                        className="min-w-0 max-w-full"
+                        allowShrink
                       >
-                        {formattedUrl.primary}
-                      </span>
+                        <span
+                          tabIndex={0}
+                          className="min-w-0 truncate fg-primary"
+                        >
+                          {formattedUrl.primary}
+                        </span>
+                      </Tooltip>
                       <span className="text-right fg-secondary/70">
                         {durationLabel(entry)}
                       </span>
                       {details.length > 0 &&
                         (entry.failed ? (
-                          <StatusLabel
-                            className="col-start-3 col-span-2 min-w-0 break-words"
-                            title={details}
+                          <Tooltip
+                            replayBlock
+                            label={details}
+                            clamp={false}
+                            disabled={!details}
+                            className="col-start-3 col-span-2 min-w-0"
+                            allowShrink
                           >
-                            {details}
-                          </StatusLabel>
+                            <span tabIndex={0} className="min-w-0">
+                              <StatusLabel className="col-start-3 col-span-2 min-w-0 break-words">
+                                {details}
+                              </StatusLabel>
+                            </span>
+                          </Tooltip>
                         ) : (
-                          <span
-                            className="col-start-3 col-span-2 min-w-0 break-words fg-secondary/70"
-                            title={details}
+                          <Tooltip
+                            replayBlock
+                            label={details}
+                            clamp={false}
+                            disabled={!details}
+                            className="min-w-0 max-w-full col-start-3 col-span-2"
+                            allowShrink
                           >
-                            {details}
-                          </span>
+                            <span
+                              tabIndex={0}
+                              className="col-start-3 col-span-2 min-w-0 break-words fg-secondary/70"
+                            >
+                              {details}
+                            </span>
+                          </Tooltip>
                         ))}
                     </div>
                     <Button

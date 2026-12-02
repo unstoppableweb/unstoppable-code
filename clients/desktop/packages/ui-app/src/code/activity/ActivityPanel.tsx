@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -36,6 +37,7 @@ import {
   type ActivityWorkspaceType,
 } from '@canopy/app-state';
 import {
+  ActivityCardActionContext,
   EmptyState,
   Stack,
   HeaderActionButton,
@@ -93,6 +95,7 @@ import {
   type ChangedFilesHeaderInput,
 } from './changed-files-header';
 import {
+  ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
   ActivityCardStyle,
   ActivityCardView,
   type ActivityCardRow,
@@ -179,18 +182,6 @@ const ACTIVITY_CARD_TITLES: Readonly<Record<string, string>> = {
   'mcp-servers': 'MCP servers',
   todo: 'Agent tasks',
 };
-
-/**
- * Pointer activation for card reordering. This must stay distance-based: a
- * `delay` constraint makes dnd-kit cancel the drag as soon as the pointer
- * travels past `tolerance` before the delay elapses, so a normal
- * press-and-drag-immediately never activates (the long-press variant shipped
- * in 82ed49a590 broke reordering). The small distance threshold is what keeps
- * plain header clicks and header-action clicks from starting a drag.
- */
-export const ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT = {
-  distance: 4,
-} as const;
 
 interface KeyedRun {
   readonly status: string;
@@ -844,6 +835,13 @@ export interface ActivityPanelProps {
    * the card; `false` keeps the in-place expansion for that section.
    */
   readonly onOpenCardSection?: (sectionId: string) => boolean;
+  /** Sections the person hid from the card; More lists them under Hidden. */
+  readonly cardHiddenSections?: ReadonlySet<string>;
+  /** Hides or shows a section on the card. Absent, card rows offer no Hide. */
+  readonly onCardSectionHiddenChange?: (
+    sectionId: string,
+    hidden: boolean,
+  ) => void;
   /** Controlled ordering seam for hosts with their own persistence model. */
   readonly sectionOrder?: readonly string[];
   readonly onSectionOrderChange?: (order: readonly string[]) => void;
@@ -862,6 +860,8 @@ export type ActivitySectionBodyProps = Omit<
   | 'hideTabs'
   | 'layout'
   | 'onOpenCardSection'
+  | 'cardHiddenSections'
+  | 'onCardSectionHiddenChange'
   | 'sectionOrder'
   | 'onSectionOrderChange'
 > & {
@@ -1306,6 +1306,8 @@ export function ActivityPanel({
   hideTabs = false,
   layout = 'stack',
   onOpenCardSection,
+  cardHiddenSections,
+  onCardSectionHiddenChange,
   sectionOrder,
   onSectionOrderChange,
   sectionBodyOnly,
@@ -1326,6 +1328,25 @@ export function ActivityPanel({
     retainedBodyNodesRef.current.set(id, node);
     return node;
   };
+  // The empty section the person picked from the card's More menu: its body
+  // runs its action once mounted.
+  const [cardActionKey, setCardActionKey] = useState<string | null>(null);
+  // Empty sections' action bodies load once More first opens, not on every
+  // chat that shows the card.
+  const [actionBodiesMounted, setActionBodiesMounted] = useState(false);
+  // A request no button took (its body showed something else) must not fire
+  // on a later mount. Child effects run first, so a mounted button has
+  // already used it by now.
+  useEffect(() => {
+    if (cardActionKey !== null) setCardActionKey(null);
+  }, [cardActionKey]);
+  const cardBody = (id: string, body: ReactNode): JSX.Element => (
+    <ActivityCardActionContext.Provider
+      value={{ runOnMount: cardActionKey === id }}
+    >
+      {body}
+    </ActivityCardActionContext.Provider>
+  );
   const toggleCardSection = (key: string): void => {
     setExpandedCardKeys((current) => {
       const next = new Set(current);
@@ -1449,13 +1470,8 @@ export function ActivityPanel({
     }),
   );
 
-  const handleDragEnd = (event: DragEndEvent): void => {
-    const { active, over } = event;
-    if (!over) {
-      return;
-    }
-    const activeId = String(active.id);
-    const overId = String(over.id);
+  // Shared by the stack and the card: moves `activeId` to `overId`'s place.
+  const reorderSections = (activeId: string, overId: string): void => {
     if (
       activeId === overId ||
       !visibleOrder.includes(activeId) ||
@@ -1477,6 +1493,10 @@ export function ActivityPanel({
       return;
     }
     setSectionOrder(workspaceLocalId, nextOrder);
+  };
+
+  const handleDragEnd = ({ active, over }: DragEndEvent): void => {
+    if (over) reorderSections(String(active.id), String(over.id));
   };
 
   const renderSectionBody = (id: ActivitySectionId): ReactNode => {
@@ -1968,11 +1988,13 @@ export function ActivityPanel({
           ? undefined
           : (sectionOverrides?.[id]?.actionLabel ??
             extraSections.find((section) => section.key === id)?.actionLabel);
+        const name = ACTIVITY_CARD_TITLES[id] ?? chrome.title;
         return {
           key: id,
           group,
           block,
-          title: actionTitle ?? ACTIVITY_CARD_TITLES[id] ?? chrome.title,
+          label: typeof name === 'string' ? name : id,
+          title: actionTitle ?? name,
           icon: chrome.icon,
           value: hasContent
             ? (sectionOverrides?.[id]?.cardValue ??
@@ -1982,9 +2004,18 @@ export function ActivityPanel({
           headerAction: chrome.headerAction,
           renderBody: (): ReactNode => {
             const node = retainedBodies.get(id);
-            return node ? <RetainedBodySlot node={node} /> : renderBody(id);
+            return node ? (
+              <RetainedBodySlot node={node} />
+            ) : (
+              cardBody(id, renderBody(id))
+            );
           },
           onActivate: hasContent ? undefined : sectionOverrides?.[id]?.onAction,
+          bodyIsAction:
+            !hasContent &&
+            (sectionOverrides?.[id]?.actionCard ??
+              extraSections.find((section) => section.key === id)
+                ?.actionCard) === true,
         };
       });
     // Retained bodies not shown in an expanded row wait in a hidden slot.
@@ -1992,21 +2023,45 @@ export function ActivityPanel({
       ([id]) => hiddenWhileMounted.includes(id) || !expandedCardKeys.has(id),
     );
     return (
-      <div className="min-w-0" data-testid="activity-panel">
+      // Its own test id: the card and the Activity panel can show at once.
+      <div className="min-w-0" data-testid="activity-card-panel">
         <ActivityCardView
           rows={rows}
           expandedKeys={expandedCardKeys}
           onToggleExpanded={toggleCardSection}
           onOpenSection={onOpenCardSection}
+          onReorder={reorderSections}
+          hiddenKeys={cardHiddenSections}
+          onHiddenChange={onCardSectionHiddenChange}
+          onRunAction={setCardActionKey}
+          onMoreOpen={(): void => setActionBodiesMounted(true)}
         />
         {parked.map(([id, node]) => (
           <div key={id} hidden>
             <RetainedBodySlot node={node} />
           </div>
         ))}
+        {/* An empty section's action (Add note) and its dialog live in its
+            body, so that body stays mounted, hidden, for More to run. */}
+        {rows
+          .filter(
+            (row) =>
+              actionBodiesMounted &&
+              row.group === 'add' &&
+              row.bodyIsAction === true &&
+              row.onActivate === undefined &&
+              !retainedBodies.has(row.key),
+          )
+          .map((row) => (
+            <div key={row.key} hidden>
+              {cardBody(row.key, renderBody(row.key))}
+            </div>
+          ))}
         {[...retainedBodies].map(([id, node]) =>
           createPortal(
-            <ActivityCardStyle>{renderBody(id)}</ActivityCardStyle>,
+            <ActivityCardStyle>
+              {cardBody(id, renderBody(id))}
+            </ActivityCardStyle>,
             node,
             id,
           ),

@@ -14,6 +14,7 @@ import {
   getStagedSessionImportPathForTesting,
   importChatSession,
   inspectChatSessionImport,
+  sanitizeTabForExport,
 } from '../session-transfer';
 import { cleanupPersistedWorktreeData } from '../worktree-data-cleanup';
 import { removeWorkEntryRow } from '../cowork-work-entries';
@@ -123,6 +124,20 @@ describe('session import rollback (CAN-4113)', () => {
   afterAll(() => {
     build.__CANOPY_CLOUD_BASE_URL__ = originalBaseUrl;
     rmSync(scratch, { recursive: true, force: true });
+  });
+
+  // CAN-8335: an exported chat another computer drives stays its in the
+  // copy until a turn of this computer's own starts there.
+  it("keeps another computer's remote-turn latch in an exported chat", () => {
+    expect(
+      sanitizeTabForExport({
+        id: 'c1',
+        title: 'Chat',
+        createdAt: '2026-11-01T10:00:00.000Z',
+        messages: [],
+        remoteTurnLatch: 'remote-input',
+      }).remoteTurnLatch,
+    ).toBe('remote-input');
   });
 
   it('removes the new Work Entry and keeps the staged export when the chat write fails', async () => {

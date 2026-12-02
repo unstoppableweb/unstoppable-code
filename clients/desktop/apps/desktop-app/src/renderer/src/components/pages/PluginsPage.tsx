@@ -385,21 +385,24 @@ function rowUnshareTarget(
 /**
  * The page Customize shows, in its content's precedence: an entry, an open
  * marketplace source, a category, the Marketplaces page, the Installed view
- * or the root list. Repair hides when this changes (CAN-7362).
+ * or the root list, each but an entry within its tab. Repair hides and starts
+ * over when this changes (CAN-7362).
  */
 function customizeShownPageKey(page: {
   readonly entryId: string | null;
+  readonly tab: CapabilityMarketplaceTabId;
   readonly sourceId: string | null;
   readonly categoryId: string | null;
   readonly marketplaces: boolean;
   readonly installed: boolean;
 }): string {
   if (page.entryId !== null) return JSON.stringify(['entry', page.entryId]);
-  if (page.sourceId !== null) return JSON.stringify(['source', page.sourceId]);
+  if (page.sourceId !== null)
+    return JSON.stringify(['source', page.tab, page.sourceId]);
   if (page.categoryId !== null)
-    return JSON.stringify(['category', page.categoryId]);
-  if (page.marketplaces) return JSON.stringify(['marketplaces']);
-  return JSON.stringify([page.installed ? 'installed' : 'root']);
+    return JSON.stringify(['category', page.tab, page.categoryId]);
+  if (page.marketplaces) return JSON.stringify(['marketplaces', page.tab]);
+  return JSON.stringify([page.installed ? 'installed' : 'root', page.tab]);
 }
 
 /** Looks the bridge up when a read starts, not when the page mounts. */
@@ -472,6 +475,16 @@ export function PluginsPage({
     accountConnectionsAvailable,
     accountConnectionsUnavailableReason,
   } = useMcpServerList();
+  // Repair lists device servers by ID; an account row's device copies count.
+  const mcpServerNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const server of servers) {
+      names.set(server.id, server.name);
+      for (const copy of server.deviceCopies ?? [])
+        names.set(copy.id, copy.name);
+    }
+    return names;
+  }, [servers]);
   const { entries: curatedMcpServers } = useCuratedMcpServers();
   // One Add for every harness: try one refused harness again, for an MCP
   // server (CAN-6815) or a plugin (CAN-6816).
@@ -3754,6 +3767,28 @@ export function PluginsPage({
     sourceDetailOpen ||
     activeBrowseGroup,
   );
+  const mcpDetailShown =
+    selectedEntryUsesDetailPage &&
+    (selectedEntry?.ref.type === 'local-mcp' ||
+      selectedEntry?.ref.type === 'curated-mcp');
+  // Repair offers itself only on the MCP server pages; a failed delete still
+  // opens it wherever that happens.
+  const mcpPageShown =
+    mcpDetailShown ||
+    (selectedDetailPageEntryId === null &&
+      !sourceDetailOpen &&
+      !activeBrowseGroup &&
+      kindFilter === 'app');
+  // Repair starts with this page's device server chosen, when it lists it.
+  const mcpPageServerIds = !mcpDetailShown
+    ? []
+    : selectedEntry?.ref.type === 'local-mcp'
+      ? [selectedEntry.ref.serverId]
+      : (selectedEntry?.integration?.connections ?? [])
+          .filter((connection) => connection.binding === 'device')
+          .map((connection) => connection.serverId);
+  const mcpPageServerId =
+    mcpPageServerIds.length === 1 ? (mcpPageServerIds[0] ?? null) : null;
   // The margin keeps a notice scrolled into view clear of the pinned titlebar.
   const mcpCleanupNotice = mcpDeleteCleanup.notice ? (
     <div ref={mcpCleanupNoticeRef} className="scroll-mt-12">
@@ -4533,16 +4568,30 @@ export function PluginsPage({
             </div>
           </Stack>
         )}
-        <McpRemovalRepair
-          client={sourceClient}
-          pageKey={customizeShownPageKey({
-            entryId: selectedDetailPageEntryId,
-            sourceId: sourceDetailOpen ? selectedSourceId : null,
-            categoryId: activeBrowseGroup?.id ?? null,
-            marketplaces: discoveryEnabled && sourcesVisible,
-            installed: installedExpanded,
-          })}
-        />
+        {/* Lines up with the shown column: a detail page's is centred and
+            narrower. Empty, it takes no gap. */}
+        <div
+          className={
+            selectedDetailPageEntryId !== null
+              ? 'mx-auto w-full max-w-3xl empty:hidden'
+              : 'empty:hidden'
+          }
+        >
+          <McpRemovalRepair
+            client={sourceClient}
+            serverNames={mcpServerNames}
+            pageServerId={mcpPageServerId}
+            showWhenIdle={mcpPageShown}
+            pageKey={customizeShownPageKey({
+              entryId: selectedDetailPageEntryId,
+              tab: activeTypeTab,
+              sourceId: sourceDetailOpen ? selectedSourceId : null,
+              categoryId: activeBrowseGroup?.id ?? null,
+              marketplaces: discoveryEnabled && sourcesVisible,
+              installed: installedExpanded,
+            })}
+          />
+        </div>
       </PageContent>
       {capabilityInventory.curated && (
         <CuratedPipelinePreview

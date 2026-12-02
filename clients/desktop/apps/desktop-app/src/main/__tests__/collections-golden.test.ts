@@ -1636,11 +1636,23 @@ describe('with organization projects on, the unconfigured default', () => {
     const questions: unknown[] = [];
     let answer: { selectedOptions: string[]; answeredBy?: 'person' | 'agent' } =
       { selectedOptions: [] };
+    const { mainSharedImportPort } =
+      await import('../app-advisor/shared-import-port');
+    // CAN-8335: the turn is this computer's until another computer's window
+    // answers its confirmation; the principal is read after each answer.
+    let remoteTurn = false;
+    let answeredRemotely = false;
+    const portPrincipals: boolean[] = [];
     const host = mainAdvisorCollectionSharingHost({
-      chatId: 'advisor-chat',
+      resolveRemote: () => Promise.resolve(remoteTurn),
       requestUserAnswers: (asked) => {
         questions.push(asked);
+        if (answeredRemotely) remoteTurn = true;
         return Promise.resolve([answer]);
+      },
+      importPort: (options) => {
+        portPrincipals.push(options.remote);
+        return mainSharedImportPort(options);
       },
     });
     const act = (
@@ -1756,10 +1768,14 @@ describe('with organization projects on, the unconfigured default', () => {
       collectionId: 'shared-incoming',
     });
     answer = { selectedOptions: ['Import'], answeredBy: 'person' };
+    portPrincipals.length = 0;
     await act('import confirmed by the person, its package unavailable', {
       type: 'collections.import_shared',
       collectionId: 'shared-incoming',
     });
+    // This computer's own confirmation imports as this computer.
+    expect(portPrincipals.length).toBeGreaterThan(0);
+    expect(portPrincipals.every((remote) => !remote)).toBe(true);
     await act('import a missing share', {
       type: 'collections.import_shared',
       collectionId: 'shared-missing',
@@ -1772,6 +1788,22 @@ describe('with organization projects on, the unconfigured default', () => {
       type: 'collections.delete_shared',
       collectionId: sharedId,
     });
+    // Another computer's window confirms a local turn's import: the import
+    // runs as a remote principal (CAN-8335).
+    answeredRemotely = true;
+    portPrincipals.length = 0;
+    // Outside the recorder and its question log, so the snapshot keeps
+    // this computer's imports.
+    const asked = questions.length;
+    await dispatchAdvisorCollectionSharingAction(
+      { type: 'collections.import_shared', collectionId: 'shared-incoming' },
+      host,
+    );
+    questions.splice(asked);
+    expect(portPrincipals.length).toBeGreaterThan(0);
+    expect(portPrincipals.every((remote) => remote)).toBe(true);
+    answeredRemotely = false;
+    remoteTurn = false;
     await r.record('questions asked', () => Promise.resolve(questions));
     expect(r.snapshot()).toMatchSnapshot();
   });

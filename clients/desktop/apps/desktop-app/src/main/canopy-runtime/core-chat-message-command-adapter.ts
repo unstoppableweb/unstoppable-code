@@ -550,8 +550,23 @@ export function createCoreChatMessageAdapter(
         context,
       );
     },
-    'core.chat.queue.entry.force': (params, context) =>
-      invoke(
+    'core.chat.queue.entry.force': (params, context) => {
+      // A cloud Send now's interrupt and kept settings, the web core's
+      // revision 2 (CAN-6924); desktop advertises none.
+      const unserved = (
+        ['revision', 'interruptTurnId', 'settings'] as const
+      ).filter((field) => params[field] !== undefined);
+      if (unserved.length > 0)
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'Desktop chats do not serve these fields.',
+          details: { unsupported: unserved, reason: 'unserved' },
+          retry: {
+            kind: 'after_refresh',
+            resource: 'core.runtime.manifest.get',
+          },
+        });
+      return invoke(
         'core.chat.queue.entry.force',
         params,
         {
@@ -563,7 +578,8 @@ export function createCoreChatMessageAdapter(
             : {}),
         },
         context,
-      ),
+      );
+    },
   };
   return { instructions };
 }

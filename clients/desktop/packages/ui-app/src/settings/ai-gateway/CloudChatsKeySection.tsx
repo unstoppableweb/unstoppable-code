@@ -278,7 +278,10 @@ export function CloudChatsKeySection({
                 type="button"
                 variant="secondary"
                 size="compact"
-                disabled={busy !== null}
+                disabled={busy === 'save'}
+                loading={busy === 'remove'}
+                loadingLabel="Removing…"
+                loadingSpinnerOnly
                 data-testid="ai-gateway-cloud-key-remove"
                 onClick={() =>
                   void run('remove', () =>
@@ -289,7 +292,7 @@ export function CloudChatsKeySection({
                   )
                 }
               >
-                {busy === 'remove' ? 'Removing…' : 'Remove'}
+                Remove
               </Button>
             )}
           </div>
@@ -320,10 +323,13 @@ export function CloudChatsKeySection({
               type="submit"
               variant="primary"
               size="compact"
-              disabled={busy !== null || !key.trim()}
+              disabled={busy === 'remove' || !key.trim()}
+              loading={busy === 'save'}
+              loadingLabel="Saving…"
+              loadingSpinnerOnly
               data-testid="ai-gateway-cloud-key-save"
             >
-              {busy === 'save' ? 'Saving…' : 'Save'}
+              Save
             </Button>
           </form>
         </div>

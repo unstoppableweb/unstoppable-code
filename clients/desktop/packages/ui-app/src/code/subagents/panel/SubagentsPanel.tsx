@@ -36,6 +36,7 @@ import type {
 import { ErrorState, Surface } from '@canopy/ui-shared/components';
 import { ChatIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { outlineColumnSet, TreeListToggle } from '@canopy/ui-shared/primitives';
 import {
   Picker,
   PickerTrigger,
@@ -95,6 +96,7 @@ import type {
   SubagentRootChatSummary,
   SubagentTreeLoadState,
   SubagentViewerCapabilities,
+  SubagentsViewMode,
 } from '../types';
 import { subagentHasIsolatedChanges } from '../types';
 
@@ -349,6 +351,13 @@ export function SubagentsPanel({
   const levelsTriggerRef = useRef<HTMLButtonElement>(null);
   const lastAutoSelection = useRef('');
   const [panelWidth, setPanelWidth] = useState(0);
+  // The view while none is chosen: List below WIDE_PANEL_MINIMUM, Tree at or
+  // above it, read once per scope from a fresh measurement and then held, so
+  // resizing never flips it.
+  const [widthDefault, setWidthDefault] = useState<{
+    readonly scopeKey: string;
+    readonly view: SubagentsViewMode;
+  } | null>(null);
   const [reportedCanvasWidth, setReportedCanvasWidth] = useState<number | null>(
     null,
   );
@@ -386,7 +395,11 @@ export function SubagentsPanel({
   );
   const selectedRootIdFromState = scopeState.selectedRootId;
   const filter = scopeState.filter;
-  const view = scopeState.view;
+  const view: SubagentsViewMode = scopeState.viewChosen
+    ? scopeState.view
+    : widthDefault?.scopeKey === scopeKey
+      ? widthDefault.view
+      : scopeState.view;
   const storedFocusId = rootState.focusId;
   const levelSetting = rootState.levels;
   const normalizedMaxDepth = Number.isFinite(maxDepth)
@@ -491,6 +504,17 @@ export function SubagentsPanel({
     observer.observe(panel);
     return (): void => observer.disconnect();
   }, []);
+
+  useLayoutEffect(() => {
+    if (widthDefault?.scopeKey === scopeKey) return;
+    // Fresh, not the last observed width, which may be another scope's.
+    const width = panelRef.current?.getBoundingClientRect().width ?? 0;
+    if (width <= 0) return;
+    setWidthDefault({
+      scopeKey,
+      view: width >= WIDE_PANEL_MINIMUM ? 'tree' : 'list',
+    });
+  }, [panelWidth, scopeKey, widthDefault]);
 
   useEffect(() => {
     if (now !== undefined) {
@@ -782,14 +806,20 @@ export function SubagentsPanel({
     0,
     panelWidth - (isWidePanel && selectedNode ? INSPECTOR_WIDTH : 0),
   );
+  const roomyColumns: SubagentsListColumns =
+    !isWidePanel || selectedNode
+      ? 'compact'
+      : showWorkspaceDetails
+        ? 'full'
+        : 'no-workspace';
   const listColumns: SubagentsListColumns =
-    panelWidth > 0 && listWidth < MINIMAL_LIST_MAXIMUM
-      ? 'minimal'
-      : !isWidePanel || selectedNode
-        ? 'compact'
-        : showWorkspaceDetails
-          ? 'full'
-          : 'no-workspace';
+    panelWidth > 0
+      ? outlineColumnSet(
+          listWidth,
+          [{ minWidth: MINIMAL_LIST_MAXIMUM, columns: roomyColumns }],
+          'minimal',
+        )
+      : roomyColumns;
   const currentRoot = orderedRootChats.find(
     (root) => root.id === selectedRootId,
   );
@@ -980,23 +1010,12 @@ export function SubagentsPanel({
   ) : null;
 
   const viewControl = showControls ? (
-    <SegmentedControl<'tree' | 'list'>
+    <TreeListToggle
       label={SUBAGENTS_VIEW_GROUP_LABEL}
+      treeLabel={SUBAGENTS_VIEW_TREE_LABEL}
+      listLabel={SUBAGENTS_VIEW_LIST_LABEL}
       value={view}
-      width="control"
       dataTestId="subagents-view"
-      options={[
-        {
-          value: 'tree',
-          label: SUBAGENTS_VIEW_TREE_LABEL,
-          dataTestId: 'subagents-view-tree',
-        },
-        {
-          value: 'list',
-          label: SUBAGENTS_VIEW_LIST_LABEL,
-          dataTestId: 'subagents-view-list',
-        },
-      ]}
       onChange={(nextView): void => setView(scopeKey, nextView)}
     />
   ) : null;

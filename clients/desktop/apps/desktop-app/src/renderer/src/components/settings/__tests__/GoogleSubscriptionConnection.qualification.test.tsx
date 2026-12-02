@@ -11,6 +11,7 @@ import { act, Activity } from 'react';
 import type * as ReactModule from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
+  AuthTerminalExitEvent,
   ModelRegistrySnapshot,
   OllamaState,
 } from '@canopy/desktop-shared/types';
@@ -647,7 +648,7 @@ it('offers no install when unsupported', async () => {
   expect(connectRow()).toBeNull();
 });
 
-it('keeps the refresh and disconnect controls', async () => {
+it('refreshes models from the row and disconnects through More', async () => {
   const { useModelCatalogStore } = await import('@/stores/modelCatalogStore');
   const models = snapshot(['gemini-3-pro']);
   act(() => {
@@ -658,7 +659,17 @@ it('keeps the refresh and disconnect controls', async () => {
   act(() => button('Refresh models').click());
   await flush();
   expect(getModelRegistry).toHaveBeenCalledWith({ probe: true, recheck: true });
-  act(() => button('Disconnect Antigravity').click());
+  expect(buttonWithText('Disconnect Antigravity')).toBeUndefined();
+  const more = container.querySelector<HTMLButtonElement>(
+    '[aria-label="More actions for Antigravity"]',
+  );
+  if (!more) throw new Error('Missing Antigravity More menu');
+  act(() => more.click());
+  const disconnect = document.querySelector<HTMLElement>(
+    '[data-testid="antigravity-disconnect"]',
+  );
+  if (!disconnect) throw new Error('Missing Disconnect menu item');
+  act(() => disconnect.click());
   await flush();
   expect(savePreferences).toHaveBeenCalledWith({
     googleSubscriptionDisconnected: true,
@@ -711,6 +722,8 @@ const CHANNEL_API_PATHS: Readonly<Record<string, string>> = {
   'antigravity-runtime:progress': 'api.antigravityRuntime.onProgress',
 };
 
+const runtimeListeners = new Set<(status: AntigravityRuntimeStatus) => void>();
+
 /**
  * The CanopyClient transport beside recordingApi: a channel is recorded as
  * the window.api path it stands for and answered from `answers` the same
@@ -732,9 +745,13 @@ function recordingTransport(
         : new Promise<never>(() => undefined);
     },
     send: () => undefined,
-    on: (channel) => {
+    on: (channel, listener) => {
       record(channel);
-      return (): void => undefined;
+      if (channel === 'antigravity-runtime:progress')
+        runtimeListeners.add(listener);
+      return (): void => {
+        runtimeListeners.delete(listener);
+      };
     },
   };
 }
@@ -889,6 +906,57 @@ it.each([
     );
   },
 );
+
+it('shows a managed CLI installed by remote sign-in before any terminal exit', async () => {
+  await mountWithApi(
+    'darwin',
+    { harness: true, released: true },
+    {
+      'api.antigravityRuntime.hostSupported': () => Promise.resolve(true),
+      'api.antigravityRuntime.status': () => OWN_COPY,
+      'api.loadPreferences': () => Promise.resolve({}),
+    },
+    providers,
+  );
+  expect(container.textContent).toContain('your own copy');
+  act(() => {
+    for (const listener of runtimeListeners) listener(MANAGED);
+  });
+  await flush();
+  expect(container.textContent).not.toContain('your own copy');
+  expect(container.textContent).toContain(MANAGED.version);
+});
+
+it('shows the managed CLI when a Google sign-in installed it, even if login failed', async () => {
+  let status = OWN_COPY;
+  let exit: (event: AuthTerminalExitEvent) => void = () => {};
+  const isExitListener = (value: unknown): value is typeof exit =>
+    typeof value === 'function';
+  await mountWithApi(
+    'darwin',
+    { harness: true, released: true },
+    {
+      'api.antigravityRuntime.hostSupported': () => Promise.resolve(true),
+      'api.antigravityRuntime.status': () => status,
+      'api.loadPreferences': () => Promise.resolve({}),
+      'api.authTerminal.onExit': (listener) => {
+        if (isExitListener(listener)) exit = listener;
+        return (): void => undefined;
+      },
+    },
+    providers,
+  );
+  expect(container.textContent).toContain('your own copy');
+  status = MANAGED;
+  const failed = { sessionId: 'login', exitCode: 1, signal: null };
+  act(() => exit({ ...failed, provider: 'claude' }));
+  await flush();
+  expect(container.textContent).toContain('your own copy');
+  act(() => exit({ ...failed, provider: 'antigravity' }));
+  await flush();
+  expect(container.textContent).not.toContain('your own copy');
+  expect(container.textContent).toContain(MANAGED.version);
+});
 
 // The other providers' flags and the channels their status reads use.
 const OTHER_PROVIDERS = {

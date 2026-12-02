@@ -213,7 +213,10 @@ import { useCloudCoworkSidebar } from '@/cloud-chats/useCloudCoworkSidebar';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { appendCloudSidebarRows } from '@/cloud-chats/append-cloud-sidebar-rows';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import {
+  authorityOfId,
+  isPairedComputerId,
+} from '@canopy/protocol/authority-qualified-id';
 import {
   pairedComputerAddress,
   useRemoteControlStore,
@@ -233,6 +236,16 @@ import {
 } from '@/stores/oneWindowStore';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import { pairedSidebarRowCapabilities } from '@/paired-computers/paired-sidebar-capabilities';
+import {
+  PairedEditFailure,
+  pairedListGroupCommands,
+  setPairedWorktreeFlags,
+  type PairedOrganizeOptions,
+} from '@/paired-computers/paired-sidebar-organize';
+import { PairedActionDroppedError } from '@/stores/chat/paired-computer/fenced-paired-invoke';
+import { pairedSidebarStore } from '@/paired-computers/paired-computers-sidebar-store';
+import { usePairedComputersApi } from '@/stores/oneWindowStore';
+import { useStore as useVanillaStore } from 'zustand';
 import {
   collectVisiblePairedDeviceIds,
   PairedComputerStatusRows,
@@ -344,6 +357,14 @@ function DesktopArchivedNavLink({
  * new `[]`, forever, until React throws "Maximum update depth exceeded".
  */
 const EMPTY_PIPELINE_POPOVER_ENTRIES: WorktreePipelineEntry[] = [];
+
+/**
+ * The row has already taken the click and selected itself; the open panel
+ * then marks its finished runs seen (`WorktreeManager`), clearing the badge.
+ */
+function openActivityPanel(): void {
+  useActivityStore.getState().setPanelExpanded(true);
+}
 
 export function readDesktopPipelinePopoverEntries(
   worktreeId: string,
@@ -604,6 +625,17 @@ const NON_STORE_ROW_MENU_KEYS: ReadonlySet<string> = new Set([
  * A cloud row also keeps Archive, which its capabilities offer only for a
  * task and which goes to the web core, never the store (CAN-6511).
  */
+/**
+ * A paired computer's task offers what that computer edits for it when it
+ * serves the `organize` capability (CAN-8093): Pin, Hide/Show, and its own
+ * groups' entries (`sidebar-group-*`). Everything else stays withheld.
+ */
+const PAIRED_ROW_MENU_KEYS: ReadonlySet<string> = new Set([
+  'toggle-pin',
+  'toggle-hidden',
+  'show',
+]);
+
 const CLOUD_ROW_MENU_KEYS: ReadonlySet<string> = new Set([
   ...NON_STORE_ROW_MENU_KEYS,
   'archive',
@@ -1126,6 +1158,31 @@ export function DesktopSharedSidebarHost({
   const remoteMode = useRemoteControlStore(
     (state) => state.context.mode === 'remote',
   );
+  // The paired computers whose sidebars can be edited from here now
+  // (CAN-8093), by device id: connected and serving `organize`.
+  const organizingDeviceIds = useVanillaStore(
+    pairedSidebarStore,
+    useShallow((state) =>
+      Array.from(state.computers.values())
+        .filter((computer) => computer.organize)
+        .map((computer) => computer.deviceId),
+    ),
+  );
+  const organizing = useMemo(
+    () => new Set(organizingDeviceIds),
+    [organizingDeviceIds],
+  );
+  // Of those, the ones whose groups can also be created and edited from
+  // here (CAN-8400): serving `organizeGroups` too.
+  const groupEditingDeviceIds = useVanillaStore(
+    pairedSidebarStore,
+    useShallow((state) =>
+      Array.from(state.computers.values())
+        .filter((computer) => computer.organizeGroups)
+        .map((computer) => computer.deviceId),
+    ),
+  );
+  const pairedApi = usePairedComputersApi();
   const remoteNotices = useRecoveryShellSnapshotStore(
     (state) => state.remoteNotices,
   );
@@ -2139,6 +2196,9 @@ export function DesktopSharedSidebarHost({
     error: unknown,
     fallback = 'Group changes could not be saved. Try again.',
   ): void => {
+    // A paired edit whose account or pairing changed after its press is
+    // dropped unseen (CAN-8093).
+    if (error instanceof PairedActionDroppedError) return;
     const navigation = useNavigationStore.getState();
     const archive = useArchivedContainersStore.getState();
     const shared = useSharedContainerReplicasStore.getState();
@@ -2171,6 +2231,16 @@ export function DesktopSharedSidebarHost({
         { caught: error },
       );
   };
+  // A paired computer's edit that didn't reach it (CAN-8093) says why where
+  // the sidebar's own group failures do.
+  const pairedOrganize: PairedOrganizeOptions | null =
+    pairedApi === null
+      ? null
+      : {
+          api: pairedApi,
+          report: (message, error): void =>
+            reportSidebarError(new PairedEditFailure(message, error)),
+        };
   // A create that failed after its row registered: a background outcome.
   const reportLateCreateError = (error: unknown): void =>
     reportSidebarError(error, 'Worktree could not be created. Try again.');
@@ -2431,6 +2501,7 @@ export function DesktopSharedSidebarHost({
         // demand when a snapshot-backed badge opens before the renderer index
         // has loaded that worktree's runs (for example after archive restore).
         subscribePipelinePopoverEntries={subscribeDesktopPipelinePopoverEntries}
+        onPipelineBadgeClick={openActivityPanel}
         onSelect={handleSelect}
         onWorktreeIntent={(projectId, worktreeId, phase, source): void => {
           // A paired computer's task reads nothing here (CAN-7766).
@@ -2687,9 +2758,18 @@ export function DesktopSharedSidebarHost({
           { workspace, worktree, pinnedSurface },
           incomingItems,
         ) => {
-          // Nothing in a paired computer's task can be changed from here yet
-          // (CAN-7766), so it has no menu.
-          if (isPairedComputerId(worktree.localId)) return [];
+          // A paired computer's task offers only what that computer edits
+          // for it, and only while it can (CAN-8093); otherwise no menu.
+          if (isPairedComputerId(worktree.localId)) {
+            const deviceId = pairedComputerAddress(worktree.localId)?.deviceId;
+            return deviceId !== undefined && organizing.has(deviceId)
+              ? incomingItems.filter(
+                  (item) =>
+                    PAIRED_ROW_MENU_KEYS.has(item.key) ||
+                    item.key.startsWith('sidebar-group-'),
+                )
+              : [];
+          }
           const kept = isWebCoreScope(workspace.localId)
             ? CLOUD_ROW_MENU_KEYS
             : NON_STORE_ROW_MENU_KEYS;
@@ -2743,7 +2823,11 @@ export function DesktopSharedSidebarHost({
         // sortable. Keyed by local id, as the surface resolves it.
         capabilitiesFor={(localId) =>
           isPairedComputerId(localId)
-            ? pairedSidebarRowCapabilities(capabilities)
+            ? pairedSidebarRowCapabilities(capabilities, {
+                organize: organizing.has(
+                  pairedComputerAddress(localId)?.deviceId ?? '',
+                ),
+              })
             : isWebCoreScope(localId)
               ? cloudSidebarRowCapabilities(
                   capabilities,
@@ -2763,6 +2847,19 @@ export function DesktopSharedSidebarHost({
                   }
                 : capabilities
         }
+        pairedItemGroupCommandsFor={(workspaceId, computerId) => {
+          const authority = authorityOfId(computerId);
+          return pairedOrganize !== null &&
+            authority?.kind === 'paired-computer' &&
+            organizing.has(authority.deviceId)
+            ? pairedListGroupCommands(
+                workspaceId,
+                authority.deviceId,
+                pairedOrganize,
+                groupEditingDeviceIds.includes(authority.deviceId),
+              )
+            : undefined;
+        }}
         itemGroupCommandsFor={(workspaceId) => {
           const project = model.sortedProjects.find(
             (project) => project.id === workspaceId,
@@ -2892,6 +2989,17 @@ export function DesktopSharedSidebarHost({
         }
         onWorkEntryBatchRemovalStateChange={setWorkEntryBatchState}
         onUpdateWorktree={(workspaceId, worktreeId, patch) => {
+          // A paired computer's task changes on that computer (CAN-8093).
+          if (isPairedComputerId(worktreeId)) {
+            if (pairedOrganize !== null)
+              setPairedWorktreeFlags(
+                workspaceId,
+                worktreeId,
+                { pinned: patch.pinned, hidden: patch.hidden },
+                pairedOrganize,
+              );
+            return;
+          }
           if (patch.hidden !== undefined) {
             model.onSetWorktreeHidden(workspaceId, worktreeId, patch.hidden);
           }

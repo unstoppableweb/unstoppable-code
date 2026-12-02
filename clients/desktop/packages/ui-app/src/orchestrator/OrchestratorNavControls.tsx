@@ -19,6 +19,8 @@ export interface OrchestratorNavControlsProps {
   onBack?: () => void;
   onToggleCollapsed: () => void;
   onOpenSettings?: () => void;
+  /** The settings button's name; a custom Bot's names its settings. */
+  settingsLabel?: string;
   onCreateWorkEntry: () => void;
 }
 
@@ -29,6 +31,7 @@ export function OrchestratorNavControls({
   onBack,
   onToggleCollapsed,
   onOpenSettings,
+  settingsLabel = `${ORCHESTRATOR_LABEL} settings`,
   onCreateWorkEntry,
 }: OrchestratorNavControlsProps): JSX.Element {
   if (presentation === 'titlebar') {
@@ -46,7 +49,7 @@ export function OrchestratorNavControls({
           onClick={onOpenSettings}
           icon={SettingsIcon}
           iconSize={14}
-          aria-label={`${ORCHESTRATOR_LABEL} settings`}
+          aria-label={settingsLabel}
           tooltipLabel="Settings"
           data-testid="app-advisor-nav-settings"
         />
@@ -94,7 +97,7 @@ export function OrchestratorNavControls({
           size="compact"
           iconOnly
           onClick={onOpenSettings}
-          aria-label={`${ORCHESTRATOR_LABEL} settings`}
+          aria-label={settingsLabel}
           data-testid="remote-control-app-advisor-nav-settings"
         >
           <SettingsIcon size={14} aria-hidden="true" />

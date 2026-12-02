@@ -33,8 +33,8 @@ function handleToggle(experimentId: string, enabled: boolean): void {
 interface DesktopLabsSettingsSectionProps {
   /**
    * Desktop's own experiment rows, after the listed ones in the Experiments
-   * box: the sidebar style and activity card (Labs choices with their own
-   * rows), the account proxy and faster window opening (device preferences).
+   * box: the sidebar style (a Labs choice with its own row), the account
+   * proxy and faster window opening (device preferences).
    */
   readonly trailingRows?: ReactNode;
 }
@@ -47,8 +47,8 @@ interface DesktopLabsSettingsSectionProps {
  *
  * Experiments that do not require Early access are independent and go
  * in the Experiments section. One whose page a feature flag still refuses is left
- * out: switching it on would show nothing. The sidebar style and the activity
- * card have their own rows among `trailingRows`, so the list skips them.
+ * out: switching it on would show nothing. The sidebar style has its own
+ * row among `trailingRows`, so the list skips it.
  */
 export function DesktopLabsSettingsSection({
   trailingRows,
@@ -72,7 +72,6 @@ export function DesktopLabsSettingsSection({
         return (
           entry.id !== EARLY_ACCESS_EXPERIMENT_ID &&
           entry.id !== 'sidebar' &&
-          entry.id !== 'activity-card' &&
           entry.pages.length === 0 &&
           // Before main's snapshot arrives the mode is unknown, so leave out
           // a row the configured-but-unavailable default hides (Bots); it
@@ -119,9 +118,7 @@ export function DesktopLabsSettingsSection({
   }, [snapshot, pending, featureFlags]);
 
   const error =
-    Object.entries(errors).find(
-      ([id]) => id !== 'sidebar' && id !== 'activity-card',
-    )?.[1] ?? null;
+    Object.entries(errors).find(([id]) => id !== 'sidebar')?.[1] ?? null;
 
   const port = useMemo(
     (): LabsSettingsPort => ({

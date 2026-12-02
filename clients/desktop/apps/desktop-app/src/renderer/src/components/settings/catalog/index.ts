@@ -1,6 +1,5 @@
 import type { SettingsSection } from '@canopy/desktop-shared/types';
 import { ACCOUNT_SECTION_ALIASES } from './aliases-account';
-import { ADVANCED_SECTION_ALIASES } from './aliases-advanced';
 import { AGENTS_SECTION_ALIASES } from './aliases-agents';
 import { APP_SECTION_ALIASES } from './aliases-app';
 import { NOTIFICATIONS_SECTION_ALIASES } from './aliases-notifications';
@@ -43,7 +42,6 @@ const SECTION_ALIASES: SettingsSectionAliases = {
   ...NOTIFICATIONS_SECTION_ALIASES,
   ...AGENTS_SECTION_ALIASES,
   ...TOOLS_SECTION_ALIASES,
-  ...ADVANCED_SECTION_ALIASES,
 };
 
 /**

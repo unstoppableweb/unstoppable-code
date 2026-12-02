@@ -8,7 +8,7 @@ import {
 } from '@canopy/core-runtime/node/vault';
 import {
   acquireW5RootPresence,
-  listW5RootPresencePeers,
+  listW5RootPresencePeerRecords,
   type W5RootPresence,
 } from '@canopy/core-platform/w5-root-presence';
 import {
@@ -194,6 +194,7 @@ import {
   createDaemonPreferenceDocument,
   DAEMON_PREFERENCE_CALLER_GRANTS,
   DAEMON_PREFERENCE_OWNER_GRANTS,
+  PREFERENCE_ACTIVATION_READINESS_MS,
   type DaemonPreferenceDocument,
   type DaemonPreferenceLog,
   type DaemonPreferencePeer,
@@ -571,17 +572,19 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * Trusted test composition only (CAN-8106): ownership rows that replace the
    * compiled ones for the preferences row's gate and every write, and a
    * ledger for the format migrations the daemon runs at load in place of the
-   * app's migration record (CAN-8140). Main never
-   * supplies them, so production keeps the compiled rows, which leave
-   * preferences with Electron main, and composes nothing. `peers` replaces
-   * the presence records the owner-flip activation defers on, and
-   * `activationRetryMs` the least time between its retries (CAN-8139).
+   * app's migration record (CAN-8140). Main never supplies them, so
+   * production keeps the compiled rows, which leave preferences with
+   * Electron main, and composes nothing. `peers` replaces the presence
+   * records the owner-flip activation defers on, and `activationRetryMs` the
+   * least time between its retries (CAN-8139). `stopSettleMs` replaces how
+   * long a stop waits for preference writes to settle (CAN-8592).
    */
   readonly preferences?: {
     readonly ownership: readonly StorageOwnershipRow[];
     readonly migrationLedger?: PreferenceMigrationLedger;
     readonly peers?: () => Promise<readonly DaemonPreferencePeer[]>;
     readonly activationRetryMs?: number;
+    readonly stopSettleMs?: number;
   };
   /**
    * Serve `worker.terminal.*` from a supervised terminal host (CAN-5088; on
@@ -755,9 +758,9 @@ function selectPreferences(options: StartCanopyDaemonOptions):
 }
 
 /**
- * The other live processes on the data root, from their presence records.
- * Every peer counts as a build from before the flip until CAN-8141 records
- * the fact that marks a flip build.
+ * The other live processes on the data root, from their presence records. A
+ * peer is a flip build when its record carries CAN-8141's
+ * `preferencesOwner: 'daemon'`; an earlier build's, or an `unknown` one, is not.
  */
 function presencePreferencePeers(
   dataRoot: string,
@@ -765,11 +768,14 @@ function presencePreferencePeers(
 ): () => Promise<readonly DaemonPreferencePeer[]> {
   return async () =>
     (
-      await listW5RootPresencePeers({
+      await listW5RootPresencePeerRecords({
         dataRoot,
         inspect: (pid) => platform.supervision.inspectProcess({ pid }),
       })
-    ).map((hostKind) => ({ hostKind, flipBuild: false }));
+    ).map(({ hostKind, daemonPreferencesOwner }) => ({
+      hostKind,
+      flipBuild: daemonPreferencesOwner,
+    }));
 }
 
 /** Error causes as text; everything else as given. */
@@ -854,6 +860,27 @@ export function sealDaemonClosure(
     const [, confirmed] = await Promise.all([disposal, drained]);
     return confirmed;
   });
+}
+
+/** Past phase 7's 5 s; CAN-8314's 60 s wait still covers the stop. */
+const PREFERENCE_STOP_SETTLE_MS = 10_000;
+
+/** Whether `work` settles within `ms`; the timer never outlives the race. */
+async function settlesWithin(
+  work: Promise<void>,
+  ms: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Stops the W5 host, if any; whether no W5 worker can still hold the log. */
@@ -1657,11 +1684,43 @@ async function startOwnedDaemon(
         }
       }
     };
-    // The endpoint keeps protecting the root while a W5 worker may run.
+    // The endpoint keeps protecting the root while a W5 worker or a
+    // preferences write may run. Undo runs the runtime's shutdown first, and
+    // `quiesce` is shared with its stop hook, so a rollback waits too.
+    const settleMs =
+      options.preferences?.stopSettleMs ?? PREFERENCE_STOP_SETTLE_MS;
+    const preferencesSettled = async (): Promise<boolean> =>
+      !preferenceDocument ||
+      (await settlesWithin(preferenceDocument.quiesce(), settleMs));
     undo.push(async () => {
-      if (!(await w5Exited(w5))) return;
+      if (!(await w5Exited(w5)) || !(await preferencesSettled())) return;
       await closePublication();
     });
+    // CAN-8592: the activation, migrations and stamp write the preferences
+    // family, so only the daemon that published runs them; one that lost the
+    // endpoint threw above. Past the bound it finishes in the background and
+    // the write latch refuses saves meanwhile. Never rejects; the runtime's
+    // stop waits for it, and the endpoint stays until it has settled.
+    if (preferenceDocument) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort = (): void => undefined;
+      try {
+        await Promise.race([
+          preferenceDocument.load(),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, PREFERENCE_ACTIVATION_READINESS_MS);
+            onAbort = resolve;
+            if (options.startupSignal?.aborted) resolve();
+            options.startupSignal?.addEventListener('abort', onAbort, {
+              once: true,
+            });
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        options.startupSignal?.removeEventListener('abort', onAbort);
+      }
+    }
     checkStartup();
     let requestStop: (reason: string) => void = () => undefined;
     const idle = new Promise<string>((resolve) => {
@@ -1798,6 +1857,10 @@ async function startOwnedDaemon(
       // Phase 7 stopped W5; until its worker exits the endpoint stays.
       if (!(await w5Exited(w5)))
         throw new Error('The W5 commit log worker has not exited.');
+      // Phase 7's deadline can end its wait for the preferences activation;
+      // this one waits on, bounded, before the endpoint goes.
+      if (!(await preferencesSettled()))
+        throw new Error('The preferences activation has not settled.');
       await closePublication();
       uninstallRowSource();
       rootPresence?.close();

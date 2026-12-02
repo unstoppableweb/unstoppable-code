@@ -4,6 +4,7 @@ export const marketplaceSourceOperations = createMarketplaceSourceOperations();
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
+import { CODEX_OFFICIAL_CATALOG_IDS } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import type {
   MarketplaceInfo,
   MarketplaceRemovalResult,
@@ -33,9 +34,36 @@ interface UseMarketplaceListReturn {
 export type MarketplaceCachePatcher = (cache: PluginsCache) => PluginsCache;
 
 let currentMarketplaceCache: PluginsCache | null = null;
+// One epoch of committed changes for this window: a change patched into the
+// caches here, or an installed-items change from any window (Add, Retry,
+// uninstall, disable, park). Publishing a read never advances it, because a
+// read is no newer than a refresh. A refresh answer is published only while
+// the epoch it started from is still current.
+let committedMarketplaceEpoch = 0;
+let watchingInstalledItemChanges = false;
+
+function noteCommittedMarketplaceChange(): void {
+  committedMarketplaceEpoch += 1;
+}
+
+// One subscription for the module, independent of which hooks are mounted or
+// enabled, so the Sources client sees the same epoch with no hook mounted.
+function watchInstalledItemChanges(): void {
+  if (watchingInstalledItemChanges) return;
+  const installedItems = window.installedItems;
+  if (!installedItems) return;
+  watchingInstalledItemChanges = true;
+  installedItems.onChanged(noteCommittedMarketplaceChange);
+}
 
 export function getCurrentMarketplaceCache(): PluginsCache | null {
   return currentMarketplaceCache;
+}
+
+/** The committed-change epoch a refresh compares before publishing. */
+export function getCommittedMarketplaceEpoch(): number {
+  watchInstalledItemChanges();
+  return committedMarketplaceEpoch;
 }
 
 export function subscribeMarketplaceCachePatches(
@@ -51,17 +79,22 @@ const marketplaceCacheSubscribers = new Set<
   (patch: MarketplaceCachePatcher) => void
 >();
 
-/**
- * Apply an immutable patch to every mounted useMarketplaceList cache. Used to
- * propagate per-plugin derived-state changes (e.g. Codex compatibility
- * disabled) across the independent hook instances without a full reload.
- */
-function patchAllMarketplaceCaches(patch: MarketplaceCachePatcher): void {
+function publishToAllMarketplaceCaches(patch: MarketplaceCachePatcher): void {
   if (currentMarketplaceCache)
     currentMarketplaceCache = patch(currentMarketplaceCache);
   marketplaceCacheSubscribers.forEach((subscriber) => {
     subscriber(patch);
   });
+}
+
+/**
+ * Apply a committed change to every mounted useMarketplaceList cache, e.g.
+ * Codex compatibility turned off, so the independent hook instances stay in
+ * step without a full reload. A refresh in flight then reloads instead.
+ */
+function patchAllMarketplaceCaches(patch: MarketplaceCachePatcher): void {
+  noteCommittedMarketplaceChange();
+  publishToAllMarketplaceCaches(patch);
 }
 
 /**
@@ -181,10 +214,52 @@ export function applyMarketplaceRemovalToMarketplaceCaches(
   }));
 }
 
-/** Replace every mounted cache with a fresher authoritative snapshot. */
-export function applyPluginsCacheToMarketplaceCaches(next: PluginsCache): void {
-  currentMarketplaceCache = next;
-  patchAllMarketplaceCaches(() => next);
+// The committed-change epoch the last refresh was published at. Only a
+// refresh reads a Codex-official listing's install status; a plain read states
+// none.
+let listingStatusEpoch: number | null = null;
+
+/**
+ * Replace every mounted cache with a fresher authoritative snapshot, and
+ * return what was published. A refresh's answer is published as it is. A plain
+ * read keeps the Codex-official listing status the cache holds for the same
+ * catalog and plugin, until a change is committed after that refresh, so the
+ * Customize inventory and the plugin page read one value.
+ */
+export function applyPluginsCacheToMarketplaceCaches(
+  next: PluginsCache,
+  answer: 'refresh' | 'read',
+): PluginsCache {
+  const published = answer === 'refresh' ? next : withKeptListingStatus(next);
+  if (answer === 'refresh') listingStatusEpoch = committedMarketplaceEpoch;
+  currentMarketplaceCache = published;
+  publishToAllMarketplaceCaches(() => published);
+  return published;
+}
+
+function withKeptListingStatus(read: PluginsCache): PluginsCache {
+  const current = currentMarketplaceCache;
+  if (!current || listingStatusEpoch !== committedMarketplaceEpoch) return read;
+  return {
+    ...read,
+    marketplaces: read.marketplaces.map((marketplace) => {
+      const cached = CODEX_OFFICIAL_CATALOG_IDS.has(marketplace.id)
+        ? current.marketplaces.find((entry) => entry.id === marketplace.id)
+        : undefined;
+      if (!cached) return marketplace;
+      return {
+        ...marketplace,
+        plugins: marketplace.plugins.map((plugin) => {
+          if (plugin.globalInstallStatus) return plugin;
+          const target = plugin.name.toLowerCase();
+          const status = cached.plugins.find(
+            (entry) => entry.name.toLowerCase() === target,
+          )?.globalInstallStatus;
+          return status ? { ...plugin, globalInstallStatus: status } : plugin;
+        }),
+      };
+    }),
+  };
 }
 
 export interface UseMarketplaceListOptions {
@@ -266,8 +341,7 @@ export function useMarketplaceList({
         return;
       if (result.success && result.data) {
         cacheRevisionRef.current += 1;
-        applyPluginsCacheToMarketplaceCaches(result.data);
-        setCache(result.data);
+        setCache(applyPluginsCacheToMarketplaceCaches(result.data, 'read'));
       } else {
         setError(result.error || 'Failed to load marketplaces');
       }
@@ -292,21 +366,25 @@ export function useMarketplaceList({
       if (!release) return;
       const generation = ++requestGenerationRef.current;
       const revision = cacheRevisionRef.current;
+      const committed = getCommittedMarketplaceEpoch();
       setLoading(true);
       setError(null);
       setProgressMessage('Checking installed marketplaces…');
       try {
         const result =
           await window.plugins.refreshMarketplaces(providerUpdates);
-        if (
-          generation !== requestGenerationRef.current ||
-          revision !== cacheRevisionRef.current
-        )
+        // Main answers with the catalog current when it replied, so only a
+        // change committed since overtakes the response; a read published
+        // meanwhile is no newer and carries no listing status.
+        if (committed !== committedMarketplaceEpoch) {
+          await load();
           return;
+        }
         if (result.success && result.data) {
           cacheRevisionRef.current += 1;
-          applyPluginsCacheToMarketplaceCaches(result.data);
-          setCache(result.data);
+          setCache(
+            applyPluginsCacheToMarketplaceCaches(result.data, 'refresh'),
+          );
         } else {
           setError(result.error || 'Failed to refresh marketplaces');
         }
@@ -325,7 +403,7 @@ export function useMarketplaceList({
         }
       }
     },
-    [],
+    [load],
   );
 
   useEffect(() => {
@@ -342,7 +420,15 @@ export function useMarketplaceList({
         setProgressMessage(progress.message);
       } else if (progress.status === 'complete') {
         setProgressMessage(null);
-        void load();
+        if (
+          progress.operation === 'refresh' &&
+          marketplaceSourceOperations.getSnapshot().refreshing
+        ) {
+          // The renderer refresh publishes its response to every mounted cache.
+          setLoading(false);
+        } else {
+          void load();
+        }
       } else if (progress.status === 'error') {
         setLoading(false);
         setProgressMessage(null);

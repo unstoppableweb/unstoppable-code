@@ -206,13 +206,13 @@ export const START_CHAT_REFUSALS = {
     'A new chat can’t take attachments, file references or an input mode. Remove them in More inputs first.',
   chatBlank: 'Pick a chat for the step to post to.',
   referencesSet:
-    'The message has references into its text, which a switch would break. Remove them in More inputs first.',
+    'The message has references into its text, which this change would break. Remove them in More inputs first.',
   textBlank:
     'Write the message first. The step reads its file until there’s a message here.',
   fileBlank: 'Enter the file to read the message from.',
   literalFile: 'A message read from a file is always sent as written.',
   literalBlank:
-    'Filled in, this message comes out blank. Write a message first, or keep sending it as written.',
+    'Once its expressions fill in, this message is blank. Write a message first, or keep Send exactly as written on.',
   chatNeeded: 'Pick a chat in that task for the step to post to.',
   attachmentsMove:
     'The step attaches files from its task. Remove the attachment paths in More inputs before posting elsewhere.',
@@ -251,12 +251,18 @@ export function setStartChatTarget(
   );
 }
 
-/** The task the step posts in. */
+/** The task the step posts in; a blank one clears it. */
 export function setStartChatTask(
   inputs: WorkflowStepInputs,
   taskId: string,
 ): StartChatEdit {
-  return applied(setWorkflowStepInput(inputs, 'task_id', taskId));
+  return applied(
+    setWorkflowStepInput(
+      inputs,
+      'task_id',
+      taskId.trim() === '' ? undefined : taskId,
+    ),
+  );
 }
 
 /**
@@ -389,7 +395,9 @@ export interface StartChatPlace {
 /**
  * Posts to a place, its task and, for Existing chat, a chat in that task,
  * in one edit. A chat belongs to its task, so changing the place or the task
- * of a step that names a chat is refused unless the edit names the new chat.
+ * of a step that names a chat is refused unless the edit names the new chat,
+ * or clears the task (a blank `taskId`), which takes Run in back to the
+ * default.
  */
 export function setStartChatPlace(
   inputs: WorkflowStepInputs,
@@ -407,13 +415,21 @@ export function setStartChatPlace(
           inputs[place.target.kind === 'bot' ? 'project_id' : 'bot_id'],
         ))) ||
     (place.taskId !== undefined && differs('task_id', place.taskId));
+  // A blank task is no task, so no chat in one either: a custom Bot starts
+  // its own task each run.
+  const clearsTask = place.taskId !== undefined && place.taskId.trim() === '';
   const namesChat = isSet(inputs.chat_id) && !isExpression(inputs.chat_id);
-  if (moves && namesChat && place.chat === undefined)
+  if (moves && namesChat && place.chat === undefined && !clearsTask)
     return refused(START_CHAT_REFUSALS.chatNeeded);
   // Attachment paths are read from the task's own files.
   if (moves && isSet(inputs.attachment_paths))
     return refused(START_CHAT_REFUSALS.attachmentsMove);
   let next = inputs;
+  if (clearsTask && isSet(inputs.chat_id)) {
+    const edit = setStartChatRunIn(next, { kind: 'default' });
+    if (!edit.ok) return edit;
+    next = edit.inputs;
+  }
   if (place.target !== undefined) {
     const edit = setStartChatTarget(next, place.target.kind, place.target.id);
     if (!edit.ok) return edit;

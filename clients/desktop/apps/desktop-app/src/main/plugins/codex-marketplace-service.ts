@@ -18,6 +18,7 @@ import type { MarketplaceUpgradeParams } from '@canopy/execution-engine/node/cod
 import type { PluginInstallParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginInstallParams';
 import type { PluginInstallResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginInstallResponse';
 import type { PluginInstalledParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginInstalledParams';
+import type { PluginInstalledResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginInstalledResponse';
 import type { PluginListParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListParams';
 import type { PluginListResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListResponse';
 import type { PluginMarketplaceEntry } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginMarketplaceEntry';
@@ -602,6 +603,8 @@ export async function resolveCodexPluginInstallRoots(
     sourceKind: 'git' | 'remote' | 'local-missing' | 'local-incomplete';
     reason: string;
   }>;
+  /** Catalogs `plugin/installed` failed to load: what it says of them is unknown. */
+  marketplaceLoadErrors: PluginInstalledResponse['marketplaceLoadErrors'];
 }> {
   const response = await readPluginCopyProviderEvidence(
     'plugin/installed',
@@ -626,6 +629,7 @@ export async function resolveCodexPluginInstallRoots(
           reason: `Codex marketplace "${marketplaceName}" was not returned by plugin/list or plugin/installed.`,
         },
       ],
+      marketplaceLoadErrors: response.marketplaceLoadErrors,
     };
   }
 
@@ -743,5 +747,9 @@ export async function resolveCodexPluginInstallRoots(
     });
   }
 
-  return { locations, unresolved };
+  return {
+    locations,
+    unresolved,
+    marketplaceLoadErrors: response.marketplaceLoadErrors,
+  };
 }

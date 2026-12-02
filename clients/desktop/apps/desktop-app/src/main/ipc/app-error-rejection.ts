@@ -15,6 +15,7 @@ import {
   isAppErrorCode,
   rememberAppErrorNativeFrames,
   normalizeAppErrorOperationFailure,
+  remoteDisplayAppErrorCode,
   toAppError,
   type AppError,
 } from '@canopy/protocol/app-errors';
@@ -188,18 +189,48 @@ export function toIpcRejection(
         undefined,
         thrown,
       );
+    // A paired window's call the other computer never answered (CAN-8536):
+    // a code the renderer can tell apart from a refusal.
+    if (
+      channel === IPC_CHANNELS.remoteControlComputerInvoke &&
+      thrown instanceof RpcRemoteError &&
+      thrown.code === 'timeout'
+    )
+      return new IpcAppErrorRejection(
+        legacy,
+        createAppError('external.remote_request_timed_out', {
+          source: ipcSource(channel),
+        }),
+        thrown,
+        operationFailure,
+      );
     // The host sent a code with catalog copy: report this computer's view of
     // it by code. Protocol codes (remote_*, timeout) are not app codes.
+    let remoteError: AppError | undefined;
     if (thrown instanceof RpcRemoteError && isAppErrorCode(thrown.code)) {
+      remoteError = createAppError(thrown.code, { source: ipcSource(channel) });
       try {
-        reportMainAppError(
-          createAppError(thrown.code, { source: ipcSource(channel) }),
-          { thrownType: getAppErrorThrownType(thrown) },
-        );
+        remoteError =
+          reportMainAppError(remoteError, {
+            thrownType: getAppErrorThrownType(thrown),
+          })?.error ?? remoteError;
       } catch {
         /* Reporting is best effort. */
       }
     }
+    // Only codes safe to show here get this computer's copy (CAN-8365): a
+    // code that acts here, such as Restart app, keeps the host's text. The
+    // recorded shape goes along, so the renderer doesn't record it again.
+    if (
+      remoteError !== undefined &&
+      remoteDisplayAppErrorCode(remoteError.code) !== undefined
+    )
+      return new IpcAppErrorRejection(
+        legacy,
+        remoteError,
+        thrown,
+        operationFailure,
+      );
     // Raw-text privacy exceptions: cancellation is caller-owned, and remote
     // text has already passed the controlled host's own policy.
     if (

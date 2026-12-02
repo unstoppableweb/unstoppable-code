@@ -152,6 +152,7 @@ import {
 import { hasForkableAssistantContent } from './incremental-turn-groups';
 import { TurnFeedbackSlot } from './TurnFeedbackHosts';
 import { TurnTimer } from './TurnTimer';
+import { TurnReadAloudAction } from '@canopy/ui-app/voice';
 import { readStickyUserHeight } from './sticky-user-height';
 import {
   liveStepWindow,
@@ -1712,6 +1713,15 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
         dataTestId="turn-copy-message"
       />
     ) : undefined;
+  // Read aloud reads the reply's prose, even on a plan turn (CAN-8467).
+  const readAloudAction =
+    group.isComplete && replyCopyText.trim() !== '' ? (
+      <TurnReadAloudAction
+        key={`${group.userMessage.id}:read-aloud`}
+        readKey={group.userMessage.id}
+        text={replyCopyText}
+      />
+    ) : null;
   const timerBlock =
     group.timerMessage.blocks.length === 1 &&
     group.timerMessage.blocks[0].type === 'turn_timer'
@@ -2381,6 +2391,9 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
               : group.isComplete
                 ? { copyText: replyCopyText }
                 : {})}
+            {...(readAloudAction !== null
+              ? { readAloud: readAloudAction }
+              : {})}
             commentsButton={moreMenu ? undefined : commentsButton}
             showForkAction={showForkAction}
             onFork={forkHandler}
@@ -2419,11 +2432,13 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
             the timer row's, both stay visible at rest.
           */}
           {(fallbackCopyAction !== undefined ||
+            readAloudAction !== null ||
             forkHandler !== undefined ||
             moreMenu !== undefined ||
             feedbackControl !== undefined) && (
             <TurnFooterRow variant="actions" data-testid="turn-feedback-row">
               {fallbackCopyAction}
+              {readAloudAction}
               {forkHandler ? (
                 <ForkChatButton
                   onClick={forkHandler}

@@ -30,6 +30,7 @@ import {
   withTrafficLightReserveCss,
 } from '../sidebar-layout';
 import { localPlatform } from '@/lib/local-platform';
+import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 
 /** Controls hosted in the corner: toggle, settings, new entry. */
 const CORNER_CONTROL_COUNT = 3;
@@ -77,6 +78,9 @@ export const AppAdvisorTitlebarCorner = memo(function AppAdvisorTitlebarCorner({
     void createWorkEntry();
   }, [createWorkEntry]);
 
+  // The custom Bot this renderer shows opens its settings from the same
+  // button (BOTS-26). Read from this renderer's own route.
+  const shownBot = useActiveCustomBot();
   const platform: NodeJS.Platform = localPlatform();
   const leadingCss = titlebarToggleLeadingCss(
     shouldReserveSidebarTrafficLightRegion(platform),
@@ -99,6 +103,9 @@ export const AppAdvisorTitlebarCorner = memo(function AppAdvisorTitlebarCorner({
         collapsed={collapsed}
         onToggleCollapsed={onToggleCollapsed}
         onOpenSettings={onOpenSettings}
+        {...(shownBot === null
+          ? {}
+          : { settingsLabel: `${shownBot.name} settings` })}
         onCreateWorkEntry={handleNewEntry}
       />
     </div>

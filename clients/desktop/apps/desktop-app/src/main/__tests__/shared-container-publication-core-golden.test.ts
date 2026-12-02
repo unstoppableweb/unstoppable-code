@@ -53,10 +53,14 @@ jest.mock('../canopy-cloud/config', () => ({
   getCanopyCloudBaseUrl: (): string => 'https://cloud.example.test',
 }));
 const flags = { sharedContainers: true };
+// The diagnostics a case reads back; nothing is written.
+const mockDiagnostics: Json[] = [];
 jest.mock('../observability', () => ({
   getObservabilityService: (): Json => ({
     getRetentionDays: (): number => 30,
-    recordSessionDiagnostic: (): void => undefined,
+    recordSessionDiagnostic: (diagnostic: Json): void => {
+      mockDiagnostics.push(diagnostic);
+    },
   }),
 }));
 // The user's GitHub credential, as an opaque lease the probe passes through.
@@ -99,11 +103,13 @@ jest.mock('../lib/github-client', () => ({
       }),
   }),
 }));
-// The save's candidate listing, real unless a case holds it at a gate.
+// The save's candidate listing, real unless a case holds it at a gate, and
+// the preview, real unless a case fails it.
 const mockCandidates: {
   gate?: Promise<void>;
   entered?: () => void;
   failed?: boolean;
+  previewFailure?: Error;
 } = {};
 jest.mock('../shared-containers/share-preview', () => {
   const actual = jest.requireActual<typeof SharePreview>(
@@ -111,6 +117,12 @@ jest.mock('../shared-containers/share-preview', () => {
   );
   return {
     ...actual,
+    buildSharedContainerSharePreview: (
+      ...args: Parameters<typeof actual.buildSharedContainerSharePreview>
+    ): ReturnType<typeof actual.buildSharedContainerSharePreview> =>
+      mockCandidates.previewFailure
+        ? Promise.reject(mockCandidates.previewFailure)
+        : actual.buildSharedContainerSharePreview(...args),
     listSharedContainerUntrackedCandidatePaths: async (
       ...args: Parameters<
         typeof actual.listSharedContainerUntrackedCandidatePaths
@@ -124,8 +136,10 @@ jest.mock('../shared-containers/share-preview', () => {
     },
   };
 });
-// The real scope read, which a case can hold once.
+// The real scope read, which a case can hold once, and a count of the scope
+// writes that persisted.
 const mockScopeRead: { before?: () => void | Promise<void> } = {};
+const mockScopeWrites = { count: 0 };
 jest.mock('../shared-containers/file-scope-store', () => {
   const actual = jest.requireActual<typeof FileScopeStore>(
     '../shared-containers/file-scope-store',
@@ -139,6 +153,13 @@ jest.mock('../shared-containers/file-scope-store', () => {
       delete mockScopeRead.before;
       await before?.();
       return await actual.readSharedContainerFileScope(...args);
+    },
+    writeSharedContainerFileScope: async (
+      ...args: Parameters<typeof actual.writeSharedContainerFileScope>
+    ): ReturnType<typeof actual.writeSharedContainerFileScope> => {
+      const written = await actual.writeSharedContainerFileScope(...args);
+      mockScopeWrites.count += 1;
+      return written;
     },
   };
 });
@@ -168,7 +189,13 @@ jest.mock('../lib/main-process-logging', () => {
 });
 // The real save, whose last run a case can await after its caller has
 // already been answered.
-const mockSave: { last?: Promise<unknown> } = {};
+const mockSave: {
+  last?: Promise<unknown>;
+  runs: number;
+  // A case may hold the next save before it starts.
+  gate?: Promise<void>;
+  entered?: () => void;
+} = { runs: 0 };
 jest.mock('../shared-containers/file-scope-update', () => {
   const actual = jest.requireActual<typeof FileScopeUpdate>(
     '../shared-containers/file-scope-update',
@@ -178,8 +205,16 @@ jest.mock('../shared-containers/file-scope-update', () => {
     saveSharedContainerFileScope: (
       ...args: Parameters<typeof actual.saveSharedContainerFileScope>
     ): ReturnType<typeof actual.saveSharedContainerFileScope> => {
-      const run = actual.saveSharedContainerFileScope(...args);
+      const { gate, entered } = mockSave;
+      const run = gate
+        ? (async (): ReturnType<typeof actual.saveSharedContainerFileScope> => {
+            entered?.();
+            await gate;
+            return await actual.saveSharedContainerFileScope(...args);
+          })()
+        : actual.saveSharedContainerFileScope(...args);
       mockSave.last = run;
+      mockSave.runs += 1;
       return run;
     },
   };
@@ -441,6 +476,8 @@ beforeEach(() => {
   mockGitHub.probes.length = 0;
   mockGitHub.failWith = 0;
   mockGitHub.notFound = 0;
+  delete mockCandidates.previewFailure;
+  mockDiagnostics.length = 0;
   for (const projectId of [PROJECT_ID, COWORK_PROJECT_ID])
     rmSync(dataPath('workspaces', projectId, 'worktree-data'), {
       recursive: true,
@@ -1172,5 +1209,218 @@ describe('core.publication shared-container scope and preview on desktop (CAN-65
       fileScopeUpdateAuthority: true,
       previewGetAppAdvisor: false,
     });
+  });
+});
+
+// CAN-6501 PR 7a: the main window's Share dialog reaches these operations
+// through the renderer relay, as `local-desktop-renderer:main`.
+describe("the main window's Share dialog over the renderer relay (CAN-6501 PR 7a)", () => {
+  type Relay = {
+    invoke: (request: Json) => Promise<unknown>;
+    dispose: () => void;
+  };
+  // The main window's relay over the desktop dispatcher, as the window gets it.
+  async function mainWindowRelay(): Promise<Relay> {
+    const { createRendererRelay } =
+      await import('../canopy-runtime/renderer-relay/relay');
+    const { createInterimInMemoryBindingProvider } =
+      await import('../canopy-runtime/renderer-relay/interim-in-memory-binding');
+    const { RENDERER_RELAY_GRANTS } = await import('../ipc/canopy-core-relay');
+    const { LOCAL_DESKTOP_AUTHORITY_ID } =
+      await import('../canopy-runtime/desktop-runtime-identity');
+    const frame = {
+      url: 'canopy://app',
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    const event = {
+      sender: {
+        id: 9,
+        mainFrame: frame,
+        getURL: (): string => frame.url,
+        isDestroyed: (): boolean => false,
+        on: (): undefined => undefined,
+        removeListener: (): undefined => undefined,
+      },
+      senderFrame: frame,
+    };
+    const relay = createRendererRelay({
+      bindingProvider: createInterimInMemoryBindingProvider(must()),
+      resolveSurface: () => ({
+        surface: 'main',
+        caller: {
+          principalId: 'local-desktop-renderer:main',
+          clientInstanceId: 'electron-web-contents:9',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: [...RENDERER_RELAY_GRANTS],
+        },
+      }),
+    });
+    return {
+      invoke: (request) => relay.invoke(event, { kind: 'request', ...request }),
+      dispose: () => relay.dispose(),
+    };
+  }
+  // The save the Share dialog sends when the owner unticks a file.
+  const SAVE = {
+    method: 'core.publication.fileScope.update',
+    params: {
+      projectId: PROJECT_ID,
+      worktreeId: WORKTREE_ID,
+      includedPaths: [],
+      excludedPaths: ['notes.txt'],
+      excludedNoteIds: [],
+      excludedPromptIds: [],
+      runSharingDisabled: false,
+      excludedRunScripts: [],
+      _meta: { idempotencyKey: 'golden-relay-save' },
+    },
+  };
+  const SAVED = {
+    ok: true,
+    value: { fileScope: { includedPaths: [], excludedPaths: ['notes.txt'] } },
+  };
+
+  it('writes a save whose reply was lost once, when the window re-sends it under its key', async () => {
+    const relay = await mainWindowRelay();
+    try {
+      const runs = mockSave.runs;
+      expect(await relay.invoke(SAVE)).toMatchObject(SAVED);
+      await mockSave.last;
+      // The first reply never reached the window, so it sends the same
+      // request again. The replay answers without writing.
+      rmSync(scopeFile(PROJECT_ID, WORKTREE_ID));
+      expect(await relay.invoke(SAVE)).toMatchObject(SAVED);
+      expect(mockSave.runs - runs).toBe(1);
+      expect(existsSync(scopeFile(PROJECT_ID, WORKTREE_ID))).toBe(false);
+    } finally {
+      relay.dispose();
+    }
+  });
+
+  it('joins a re-send that arrives while the first save still runs, and writes once', async () => {
+    const relay = await mainWindowRelay();
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The first save holds before it starts until the re-send has arrived.
+    mockSave.gate = gate;
+    const entered = new Promise<void>((resolve) => {
+      mockSave.entered = resolve;
+    });
+    try {
+      const runs = mockSave.runs;
+      const request = {
+        ...SAVE,
+        params: {
+          ...SAVE.params,
+          _meta: { idempotencyKey: 'golden-relay-joined-save' },
+        },
+      };
+      const first = relay.invoke(request);
+      await entered;
+      const resent = relay.invoke(request);
+      release();
+      expect(await first).toMatchObject(SAVED);
+      expect(await resent).toMatchObject(SAVED);
+      expect(mockSave.runs - runs).toBe(1);
+      expect(
+        JSON.parse(readFileSync(scopeFile(PROJECT_ID, WORKTREE_ID), 'utf8')),
+      ).toMatchObject({ excludedPaths: ['notes.txt'] });
+    } finally {
+      delete mockSave.gate;
+      delete mockSave.entered;
+      release();
+      relay.dispose();
+    }
+  });
+
+  // Core abandons an attempt still waiting at the relay's deadline: a re-send
+  // that joins it is answered cancelled, and the key is then forgotten, so the
+  // next same-key send runs it again. That is why the Share dialog sends a
+  // save once and reads an unknown outcome back instead of re-sending it.
+  it('writes once when a save is abandoned at its deadline, joined by a re-send and run by the next', async () => {
+    const relay = await mainWindowRelay();
+    let release = (): void => undefined;
+    mockSave.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      mockSave.entered = resolve;
+    });
+    const params = {
+      ...SAVE.params,
+      _meta: { idempotencyKey: 'golden-relay-abandoned-save' },
+    };
+    try {
+      const writes = mockScopeWrites.count;
+      const runs = mockSave.runs;
+      const first = relay.invoke({
+        ...SAVE,
+        params: {
+          ...params,
+          _meta: {
+            ...params._meta,
+            deadlineAt: new Date(Date.now() + 200).toISOString(),
+          },
+        },
+      });
+      await entered;
+      expect(await first).toMatchObject({
+        ok: false,
+        error: {
+          kind: 'deadline_exceeded',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      const joined = relay.invoke({ ...SAVE, params });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release();
+      expect(await joined).toMatchObject({
+        ok: false,
+        error: { kind: 'cancelled', retry: { kind: 'same_idempotency_key' } },
+      });
+      expect(mockScopeWrites.count - writes).toBe(0);
+      expect(await relay.invoke({ ...SAVE, params })).toMatchObject(SAVED);
+      expect(mockSave.runs - runs).toBe(2);
+      expect(mockScopeWrites.count - writes).toBe(1);
+    } finally {
+      delete mockSave.gate;
+      delete mockSave.entered;
+      release();
+      relay.dispose();
+    }
+  });
+
+  it('records a failed preview once for a relay caller, with its own message', async () => {
+    const relay = await mainWindowRelay();
+    try {
+      mockCandidates.previewFailure = new Error('golden preview failure');
+      expect(
+        await relay.invoke({
+          method: 'core.publication.preview.get',
+          params: {
+            projectId: PROJECT_ID,
+            worktreeId: WORKTREE_ID,
+            organizationId: ORG_ID,
+            containerType: 'CODE_WORKTREE',
+          },
+        }),
+      ).toMatchObject({ ok: false, error: { kind: 'internal' } });
+      expect(mockDiagnostics).toEqual([
+        expect.objectContaining({
+          kind: 'shared_container_preview_failure',
+          projectId: PROJECT_ID,
+          worktreeId: WORKTREE_ID,
+          sharedContainerOrganizationId: ORG_ID,
+          sharedContainerType: 'CODE_WORKTREE',
+          error: 'golden preview failure',
+        }),
+      ]);
+    } finally {
+      relay.dispose();
+    }
   });
 });

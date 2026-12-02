@@ -69,6 +69,7 @@ export function ImportPlanModal({
   const client = useCanopyClient();
   const [query, setQuery] = useState('');
   const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const [selectedGroup, setSelectedGroup] =
     useState<ImportPlanPickerGroup | null>(null);
   const importingRef = useRef(false);
@@ -226,33 +227,23 @@ export function ImportPlanModal({
     trackedPlanIdFor,
   ]);
 
-  const reportImportError = useCallback(
-    (err: unknown): void => {
-      addToast(
-        err instanceof Error ? err.message : 'Failed to import plan',
-        'error',
-        undefined,
-        { projectId, worktreeId, caught: err },
-      );
-    },
-    [addToast, projectId, worktreeId],
-  );
-
   const runExclusive = useCallback(
     async (task: () => Promise<void>): Promise<void> => {
       if (importingRef.current) return;
       importingRef.current = true;
       setImporting(true);
+      setImportError(null);
       try {
         await task();
       } catch (err: unknown) {
-        reportImportError(err);
+        // Shown in the dialog: a toast would vanish while the dialog stays.
+        setImportError(err instanceof Error ? err.message : String(err));
       } finally {
         importingRef.current = false;
         setImporting(false);
       }
     },
-    [reportImportError],
+    [],
   );
 
   const handleOpenTracked = useCallback(
@@ -386,12 +377,11 @@ export function ImportPlanModal({
       void updateDetectedPlan(projectId, worktreeId, suggestion.id, {
         status: 'dismissed',
       }).catch((err: unknown) => {
-        addToast(
-          err instanceof Error ? err.message : 'Failed to hide plan',
-          'error',
-          undefined,
-          { projectId, worktreeId, caught: err },
-        );
+        addToast("Couldn't hide the plan. Try again.", 'error', undefined, {
+          projectId,
+          worktreeId,
+          caught: err,
+        });
       });
     },
     [addToast, projectId, updateDetectedPlan, worktreeId],
@@ -442,8 +432,9 @@ export function ImportPlanModal({
       query={query}
       onQueryChange={setQuery}
       loading={isLoading && !entry}
-      error={error ?? null}
+      filesError={error ?? null}
       importing={importing}
+      importError={importError}
       onImport={handleImport}
       onOpenTracked={handleOpenTracked}
       onDismissSuggestion={handleDismiss}

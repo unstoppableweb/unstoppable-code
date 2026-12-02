@@ -184,7 +184,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     claudeModsUpdate: 'tunnel',
     // A chat's Mod surface (CAN-7436). The host withholds composer requests
     // and withdrawals from every controller and refuses `composer-answer`
-    // commands, so a Mod's composer reads stay on the host's own window.
+    // and `composer-use` commands, so a Mod's composer reads stay on the
+    // host's own window.
     claudeModSurfacePush: 'tunnel',
     claudeModSurfaceCommand: 'tunnel',
     preferencesSetApprovalDefault: 'tunnel',
@@ -753,6 +754,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     settingsSaveCloudDigestPreferences: 'tunnel',
     settingsLoadInstallUpdateEmailPreference: 'tunnel',
     settingsSaveInstallUpdateEmailPreference: 'tunnel',
+    settingsLoadArtifactShareEmailPreference: 'tunnel',
+    settingsSaveArtifactShareEmailPreference: 'tunnel',
     canopyCloudMobileActivationLoad: 'tunnel',
     settingsLoadNativeAiCreditsAvailability: 'tunnel',
     // returns raw secret/API key to caller
@@ -1023,6 +1026,25 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     voiceSpeechModelCancel: 'local',
     // speech model download and removal on this machine
     voiceSpeechModelRemove: 'local',
+    // the voices' download and removal on this machine
+    voiceModel: 'local',
+    // read aloud plays on this machine's speakers
+    voiceReadAloud: 'local',
+    // read aloud plays on this machine's speakers
+    voiceReadAloudEvent: 'local',
+    // A paired phone's voice call (mobile controllers only): signaling in,
+    // that call's events out. controllerInvokeDecision refuses other kinds
+    // and main refuses this computer's own windows.
+    voiceCallSignal: 'tunnel',
+    voiceCallEvent: 'tunnel',
+    // Desktop voice mode uses this computer's own microphone and speakers.
+    voiceCallLocal: 'local',
+    // Desktop voice mode uses this computer's own microphone and speakers.
+    voiceCallLocalEvent: 'local',
+    // Desktop voice mode uses this computer's own microphone and speakers.
+    voiceCallLocalMedia: 'local',
+    // Desktop voice mode uses this computer's own microphone and speakers.
+    voiceCallLocalMediaEvent: 'local',
     terminalSpawn: 'tunnel',
     terminalRestore: 'tunnel',
     terminalAttach: 'tunnel',
@@ -1209,6 +1231,17 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // CAN-8304: re-reads this computer's own Bot list after a registry commit;
     // Remote Control reads `bots:list` on demand and has no Bots list client.
     botsChanged: 'blocked',
+    // CAN-7405: the New Bot dialog creates a Bot as this computer's person,
+    // so only this computer's own windows reach it; main refuses bridges too.
+    // A browser create route is a separate decision (parity registry).
+    botsCreate: 'blocked',
+    // CAN-7405: Bot settings edit, delete and read a custom Bot as this
+    // computer's person, so only this computer's own windows reach them; main
+    // refuses bridges too. The web shows Bot settings read-only.
+    botsEdit: 'blocked',
+    botsDelete: 'blocked',
+    botsSettingsLoad: 'blocked',
+    botsSettingsSave: 'blocked',
     experimentsGetSnapshot: 'tunnel',
     experimentsSetChoice: 'tunnel',
     experimentsSnapshotChanged: 'tunnel',

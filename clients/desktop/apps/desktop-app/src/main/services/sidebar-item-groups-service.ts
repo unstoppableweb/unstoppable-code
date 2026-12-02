@@ -44,6 +44,7 @@ import {
   reconcileSidebarItemGroups,
   restoreSidebarItemGroupsEnvelope,
   type SidebarGroupRegistryReconciliation,
+  type SidebarItemGroupsWriteOptions,
   type SidebarGroupRegistryItem,
   type SidebarGroupInventory,
 } from '../lib/sidebar-item-groups';
@@ -63,6 +64,10 @@ import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { getW5IdentityStore } from '../lib/w5-commit-log-file-store';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import {
+  assertSidebarChangeAuthorized,
+  type ChatPairingCheck,
+} from './chat-dispatch-authorization';
 
 const id = z.string().transform((value) => {
   validateId(value, 'sidebar id');
@@ -220,13 +225,23 @@ async function resolveScope(scope: SidebarItemGroupScope): Promise<{
   };
 }
 
+/**
+ * A remote caller's live pairing (CAN-8093): a paired main window's group
+ * edit commits only while the session that sent it still holds the
+ * pairing, checked inside the registry lock before anything is written.
+ */
+export interface SidebarItemGroupCommitOptions {
+  readonly canCommit?: ChatPairingCheck;
+}
+
 async function transaction<T>(
   scope: SidebarItemGroupScope,
   mutate: boolean,
   operation: (state: RegistryState) => T | Promise<T>,
+  canCommit?: ChatPairingCheck,
 ): Promise<T> {
   return serializeWorkspaceMutation(() =>
-    registryTransaction(scope, mutate, operation),
+    registryTransaction(scope, mutate, operation, canCommit),
   );
 }
 
@@ -260,6 +275,7 @@ async function registryTransaction<T>(
   scope: SidebarItemGroupScope,
   mutate: boolean,
   operation: (state: RegistryState) => T | Promise<T>,
+  canCommit?: ChatPairingCheck,
 ): Promise<T> {
   const resolved = await resolveScope(scope);
   let result: { value: T } | undefined;
@@ -278,9 +294,13 @@ async function registryTransaction<T>(
     );
     if (!mutate)
       await reconcileSidebarItemGroups(resolved.workspaceId, inventory);
+    // A remote edit sets an unreadable group file aside only while its
+    // session still holds the pairing: a refused edit changes no file
+    // (CAN-8380).
     const views = await readSidebarItemGroupsViews(
       resolved.workspaceId,
       inventory,
+      mutate && canCommit ? { beforeQuarantine: assertPaired } : undefined,
     );
     const state: RegistryState = {
       items,
@@ -301,6 +321,12 @@ async function registryTransaction<T>(
       state.groups.map((group) => [group.id, group.memberIds.length]),
     );
     result = { value: await operation(state) };
+    // Decided inside the registry's lock, after every wait: an edit whose
+    // remote session lost its pairing meanwhile writes nothing. The edit's
+    // first file checks again just before it is installed: a work entry
+    // list (`assertCanCommit` below), or a worktree list's group file
+    // (`commitMembership` below); the other file is written after it.
+    if (mutate) assertPaired();
     for (const group of state.groups) {
       const previousCount = previousCounts.get(group.id);
       if (previousCount !== undefined)
@@ -330,12 +356,16 @@ async function registryTransaction<T>(
     };
     return order;
   };
-  const afterWrite = async (): Promise<void> => {
+  const assertPaired = (): void => assertSidebarChangeAuthorized(canCommit);
+  const afterWrite = async (
+    options?: SidebarItemGroupsWriteOptions,
+  ): Promise<void> => {
     if (mutate && pending)
       await writeSidebarItemGroups(
         resolved.workspaceId,
         pending.groups,
         pending.inventory,
+        options,
       );
   };
   if (resolved.workEntries) {
@@ -350,7 +380,12 @@ async function registryTransaction<T>(
           ? orderedRows(entries, order, (entry) => entry.id)
           : entries;
       },
-      { afterWrite, groupMutation: mutate, requireAuthoritativeRead: true },
+      {
+        afterWrite,
+        groupMutation: mutate,
+        requireAuthoritativeRead: true,
+        ...(mutate && canCommit && { assertCanCommit: assertPaired }),
+      },
     );
   } else {
     await reorderWorktreeGroupMembership({
@@ -375,7 +410,12 @@ async function registryTransaction<T>(
         });
         return {
           order,
-          commitMembership: afterWrite,
+          // The group file is this edit's first write, and the worktree
+          // list is written only after it: the pairing is checked again once
+          // the file is staged, just before it is installed, so a session
+          // that loses it meanwhile changes neither file.
+          commitMembership: (): Promise<void> =>
+            afterWrite({ beforeInstall: assertPaired }),
           ungroupItemIds: Array.from(ungroupItemIds),
         };
       },
@@ -587,67 +627,88 @@ export const sidebarItemGroupsService = {
   /** Left-nav order, so pickers list groups where the sidebar shows them. */
   list: async (scope: SidebarItemGroupScope): Promise<SidebarItemGroup[]> =>
     transaction(scopeSchema.parse(scope), false, navOrderedGroups),
-  create: async (input: unknown): Promise<SidebarItemGroup> => {
+  create: async (
+    input: unknown,
+    { canCommit }: SidebarItemGroupCommitOptions = {},
+  ): Promise<SidebarItemGroup> => {
     const request = createSchema.parse(input);
-    return transaction(request.scope, true, (state) => {
-      requireItem(state, request.itemId, true);
-      state.groups = normalizeSidebarItemGroups(
-        state.groups.map((group) => ({
-          ...group,
-          memberIds: group.memberIds.filter((item) => item !== request.itemId),
-        })),
-        state.inventory,
-      );
-      if (state.groups.length >= SIDEBAR_ITEM_GROUP_LIMIT)
-        throw groupLimitReached();
-      const color = request.color ?? nextSidebarItemGroupColor(state.groups);
-      const label = resolveSidebarItemGroupLabel({
-        name: request.name,
-        labelHidden: request.labelHidden,
-        others: state.groups,
-      });
-      const group: SidebarItemGroup = {
-        id: `grp-${randomUUID()}`,
-        name: label.name,
-        color,
-        collapsed: false,
-        ...(label.labelHidden ? { labelHidden: true } : {}),
-        memberIds: [request.itemId],
-      };
-      state.groups.push(group);
-      const normalized = normalizeSidebarItemGroups(
-        [group],
-        state.inventory,
-      )[0];
-      if (!normalized) throw itemNotGroupable();
-      return normalized;
-    });
-  },
-  update: async (input: unknown): Promise<void> => {
-    const request = updateSchema.parse(input);
-    await transaction(request.scope, true, (state) => {
-      const group = requireGroup(state, request.groupId);
-      if (
-        request.name !== undefined ||
-        request.color !== undefined ||
-        request.labelHidden !== undefined
-      ) {
-        const color = request.color ?? group.color;
+    return transaction(
+      request.scope,
+      true,
+      (state) => {
+        requireItem(state, request.itemId, true);
+        state.groups = normalizeSidebarItemGroups(
+          state.groups.map((group) => ({
+            ...group,
+            memberIds: group.memberIds.filter(
+              (item) => item !== request.itemId,
+            ),
+          })),
+          state.inventory,
+        );
+        if (state.groups.length >= SIDEBAR_ITEM_GROUP_LIMIT)
+          throw groupLimitReached();
+        const color = request.color ?? nextSidebarItemGroupColor(state.groups);
         const label = resolveSidebarItemGroupLabel({
           name: request.name,
           labelHidden: request.labelHidden,
-          previous: group,
-          others: state.groups.filter((candidate) => candidate.id !== group.id),
+          others: state.groups,
         });
-        group.name = label.name;
-        group.color = color;
-        if (label.labelHidden) group.labelHidden = true;
-        else delete group.labelHidden;
-      }
-      if (request.collapsed !== undefined) group.collapsed = request.collapsed;
-      if (request.keepWhenEmpty === true) group.keepWhenEmpty = true;
-      else if (request.keepWhenEmpty === false) delete group.keepWhenEmpty;
-    });
+        const group: SidebarItemGroup = {
+          id: `grp-${randomUUID()}`,
+          name: label.name,
+          color,
+          collapsed: false,
+          ...(label.labelHidden ? { labelHidden: true } : {}),
+          memberIds: [request.itemId],
+        };
+        state.groups.push(group);
+        const normalized = normalizeSidebarItemGroups(
+          [group],
+          state.inventory,
+        )[0];
+        if (!normalized) throw itemNotGroupable();
+        return normalized;
+      },
+      canCommit,
+    );
+  },
+  update: async (
+    input: unknown,
+    { canCommit }: SidebarItemGroupCommitOptions = {},
+  ): Promise<void> => {
+    const request = updateSchema.parse(input);
+    await transaction(
+      request.scope,
+      true,
+      (state) => {
+        const group = requireGroup(state, request.groupId);
+        if (
+          request.name !== undefined ||
+          request.color !== undefined ||
+          request.labelHidden !== undefined
+        ) {
+          const color = request.color ?? group.color;
+          const label = resolveSidebarItemGroupLabel({
+            name: request.name,
+            labelHidden: request.labelHidden,
+            previous: group,
+            others: state.groups.filter(
+              (candidate) => candidate.id !== group.id,
+            ),
+          });
+          group.name = label.name;
+          group.color = color;
+          if (label.labelHidden) group.labelHidden = true;
+          else delete group.labelHidden;
+        }
+        if (request.collapsed !== undefined)
+          group.collapsed = request.collapsed;
+        if (request.keepWhenEmpty === true) group.keepWhenEmpty = true;
+        else if (request.keepWhenEmpty === false) delete group.keepWhenEmpty;
+      },
+      canCommit,
+    );
   },
   assignItemToNamedGroup: async (
     input: unknown,
@@ -719,56 +780,75 @@ export const sidebarItemGroupsService = {
       return { group: assigned, created };
     });
   },
-  ungroup: async (input: unknown): Promise<void> => {
+  ungroup: async (
+    input: unknown,
+    { canCommit }: SidebarItemGroupCommitOptions = {},
+  ): Promise<void> => {
     const request = groupTarget.parse(input);
-    await transaction(request.scope, true, (state) => {
-      requireGroup(state, request.groupId);
-      state.groups = state.groups.filter(
-        (group) => group.id !== request.groupId,
-      );
-    });
+    await transaction(
+      request.scope,
+      true,
+      (state) => {
+        requireGroup(state, request.groupId);
+        state.groups = state.groups.filter(
+          (group) => group.id !== request.groupId,
+        );
+      },
+      canCommit,
+    );
   },
-  moveItem: async (input: unknown): Promise<void> => {
+  moveItem: async (
+    input: unknown,
+    { canCommit }: SidebarItemGroupCommitOptions = {},
+  ): Promise<void> => {
     const request = moveItemSchema.parse(input);
-    await transaction(request.scope, true, (state) => {
-      const moving = requireItem(
-        state,
-        request.itemId,
-        request.groupId !== null,
-      );
-      const target =
-        request.groupId === null
-          ? undefined
-          : requireGroup(state, request.groupId);
-      // Membership-only menu moves join the existing block instead of making
-      // an earlier incoming row the destination's new manual-order anchor.
-      const appendToTarget =
-        state.sortMode === 'manual' &&
-        request.before === undefined &&
-        request.after === undefined &&
-        target !== undefined &&
-        !target.memberIds.includes(request.itemId);
-      // Validate anchors against the old blocks, before removing membership.
-      moveBlock(
-        state,
-        moving,
-        request.before,
-        appendToTarget ? target.id : request.after,
-      );
-      state.groups = state.groups.map((group) => ({
-        ...group,
-        memberIds: group.memberIds.filter((item) => item !== request.itemId),
-      }));
-      if (target)
-        state.groups
-          .find((group) => group.id === target.id)
-          ?.memberIds.push(request.itemId);
-      state.groups = normalizeSidebarItemGroups(state.groups, state.inventory);
-      if (state.sortMode === 'manual')
-        state.order = normalizeGroupedOrder(state.order, state.groups, {
-          stackUnits: state.units,
-        });
-    });
+    await transaction(
+      request.scope,
+      true,
+      (state) => {
+        const moving = requireItem(
+          state,
+          request.itemId,
+          request.groupId !== null,
+        );
+        const target =
+          request.groupId === null
+            ? undefined
+            : requireGroup(state, request.groupId);
+        // Membership-only menu moves join the existing block instead of making
+        // an earlier incoming row the destination's new manual-order anchor.
+        const appendToTarget =
+          state.sortMode === 'manual' &&
+          request.before === undefined &&
+          request.after === undefined &&
+          target !== undefined &&
+          !target.memberIds.includes(request.itemId);
+        // Validate anchors against the old blocks, before removing membership.
+        moveBlock(
+          state,
+          moving,
+          request.before,
+          appendToTarget ? target.id : request.after,
+        );
+        state.groups = state.groups.map((group) => ({
+          ...group,
+          memberIds: group.memberIds.filter((item) => item !== request.itemId),
+        }));
+        if (target)
+          state.groups
+            .find((group) => group.id === target.id)
+            ?.memberIds.push(request.itemId);
+        state.groups = normalizeSidebarItemGroups(
+          state.groups,
+          state.inventory,
+        );
+        if (state.sortMode === 'manual')
+          state.order = normalizeGroupedOrder(state.order, state.groups, {
+            stackUnits: state.units,
+          });
+      },
+      canCommit,
+    );
   },
   moveGroup: async (input: unknown): Promise<void> => {
     const request = moveGroupSchema.parse(input);

@@ -1104,6 +1104,10 @@ License: MIT
 Version: 4.7.0
 License: MIT
 
+@moonshine-ai/moonshine-wasm
+Version: 0.1.6
+License: MIT
+
 @napi-rs/canvas-android-arm64
 Version: 0.1.100
 License: MIT
@@ -1438,6 +1442,10 @@ License: Apache-2.0
 
 @upsetjs/venn.js
 Version: 2.0.0
+License: MIT
+
+@vscode/diff
+Version: 0.0.2-145
 License: MIT
 
 @xmldom/xmldom
@@ -1895,10 +1903,6 @@ License: BSD-2-Clause
 direction
 Version: 1.0.4
 License: MIT
-
-dompurify
-Version: 3.2.7
-License: (MPL-2.0 OR Apache-2.0)
 
 dompurify
 Version: 3.4.17
@@ -2581,7 +2585,7 @@ Version: 3.1.0
 License: MIT
 
 monaco-editor
-Version: 0.55.1
+Version: 0.58.0
 License: MIT
 
 ms

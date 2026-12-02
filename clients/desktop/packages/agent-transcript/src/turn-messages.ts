@@ -15,6 +15,7 @@ import type {
   FileReference,
   PersistedChatBlock,
   PersistedUserMessageSource,
+  VoiceTurnBlock,
 } from './types';
 import type { ChangedFileInfo, TurnDiffTreeRef } from './changed-files';
 
@@ -60,6 +61,7 @@ export type TurnBlock =
   | { type: 'hook_info'; triggerName: string; timestamp: number }
   | Extract<PersistedChatBlock, { type: 'wake_boundary' }>
   | { type: 'automation_info'; activityName?: string; timestamp: number }
+  | VoiceTurnBlock
   // Compaction marker (mirrors {@link CompactionInfoBlock} from persisted
   // transcripts). Included so the renderer's `DisplayMessage[]` →
   // `TurnMessage[]` conversion does not have to filter the variant out;

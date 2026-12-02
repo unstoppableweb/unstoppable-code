@@ -550,6 +550,16 @@ const IN_FLIGHT_STATES: ReadonlySet<string> = new Set([
   'completing',
 ]);
 
+/**
+ * The transcript scan couldn't decide whether a long chat still holds the
+ * message. Slack callers see the usual refusal; voice mode keeps waiting.
+ */
+class TurnStatusUndecidedError extends RpcPublicError {
+  constructor() {
+    super(SLACK_THREAD_TOO_LONG_REFUSAL);
+  }
+}
+
 /** Where one thread's turn stands in one entry's chat state. */
 async function turnStatusIn(
   port: HostedOrchestratorChatReads,
@@ -557,6 +567,7 @@ async function turnStatusIn(
   entryId: string,
   chatId: string,
   userMessageId: string,
+  projectId: string = APP_ADVISOR_PROJECT_ID,
 ): Promise<HostedSlackTurnStatus | null> {
   const open = state.tabsFile.tabs.some((tab) => tab.id === chatId);
   const closed =
@@ -581,7 +592,7 @@ async function turnStatusIn(
     return { state: waiting ? 'waiting_on_user' : 'running', ...located };
   }
   const target = {
-    projectId: APP_ADVISOR_PROJECT_ID,
+    projectId,
     worktreeId: entryId,
     chatId,
   };
@@ -592,8 +603,7 @@ async function turnStatusIn(
   const { present, latest } = await scanTranscript(port, target, userMessageId);
   // Never "not found" for a message a long thread may still hold. This also
   // ends readSlackTurnStatus's search before older entries, deliberately.
-  if (present === 'unknown')
-    throw new RpcPublicError(SLACK_THREAD_TOO_LONG_REFUSAL);
+  if (present === 'unknown') throw new TurnStatusUndecidedError();
   if (!present) return { state: 'not_found', ...located };
   // A tab auto-closes only once its turn completes, and the person can't
   // close a tab while a turn runs. A turn that ended unfinished and was then
@@ -610,6 +620,67 @@ async function turnStatusIn(
     if (unfinished !== undefined) return { state: unfinished, ...located };
   }
   return { state: 'completed', ...located };
+}
+
+/**
+ * Where the turn one message started stands, in any chat: the turn a voice
+ * mode handoff started (CAN-8468), whose message id is the handoff's id.
+ * `unknown` when a long chat's scan can't tell yet. Read-only.
+ */
+export async function readChatTurnStatus(
+  port: HostedOrchestratorChatReads,
+  request: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+    readonly userMessageId: string;
+  },
+): Promise<HostedSlackTurnStatus['state'] | 'unknown'> {
+  const state = await port.getState({
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  });
+  try {
+    const status = await turnStatusIn(
+      port,
+      state,
+      request.worktreeId,
+      request.chatId,
+      request.userMessageId,
+      request.projectId,
+    );
+    return status?.state ?? 'not_found';
+  } catch (error) {
+    if (error instanceof TurnStatusUndecidedError) return 'unknown';
+    throw error;
+  }
+}
+
+/**
+ * Where one Orchestrator turn stands, read from the named Work Entry's chat
+ * state: the turn a voice call's handoff started, which the phone sent with
+ * the handoff ID as its `userMessageId`. Read-only.
+ */
+export async function readOrchestratorTurnStatus(
+  port: HostedOrchestratorChatReads,
+  request: {
+    readonly entryId: string;
+    readonly chatId: string;
+    readonly userMessageId: string;
+  },
+): Promise<HostedSlackTurnStatus['state']> {
+  const state = await port.getState({
+    projectId: APP_ADVISOR_PROJECT_ID,
+    worktreeId: request.entryId,
+  });
+  const status = await turnStatusIn(
+    port,
+    state,
+    request.entryId,
+    request.chatId,
+    request.userMessageId,
+  );
+  return status?.state ?? 'not_found';
 }
 
 /**

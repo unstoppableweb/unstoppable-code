@@ -42,19 +42,27 @@ export function currentSettingsNavScope(
 
 /**
  * The organizations the scope picker offers: every membership except the
- * Personal organization, which the account scope stands for. The browsed
+ * Personal organization, which the account scope stands for. With
+ * `includePersonal` (the combined rail, where You stands for the account),
+ * Personal is listed first, as the app's switcher lists it. The browsed
  * organization is listed even before the membership list arrives.
  */
 export function settingsNavScopeOrganizations(
   model: SettingsNavModel,
+  includePersonal = false,
 ): readonly SettingsNavOrganizationScope[] {
-  const listed = (model.organizations ?? []).filter(
-    (organization) => !organization.isPersonal,
-  );
+  const memberships = model.organizations ?? [];
+  const others = memberships.filter((organization) => !organization.isPersonal);
+  const listed = includePersonal
+    ? [
+        ...memberships.filter((organization) => organization.isPersonal),
+        ...others,
+      ]
+    : others;
   const scope = currentSettingsNavScope(model);
   if (
     scope.kind === 'organization' &&
-    !scope.isPersonal &&
+    (includePersonal || !scope.isPersonal) &&
     scope.role !== null &&
     !listed.some((organization) => organization.id === scope.organizationId)
   ) {
@@ -65,7 +73,7 @@ export function settingsNavScopeOrganizations(
         name: scope.name,
         logoUrl: scope.logoUrl,
         role: scope.role,
-        isPersonal: false,
+        isPersonal: scope.isPersonal,
       },
     ];
   }
@@ -97,12 +105,18 @@ export function accountScopeHref(
  * organizations keeps Members, Teams, or the same Settings page. Anything
  * else opens the organization's first page: General for those who manage it,
  * Members for everyone else. A Settings page the viewer does not get falls
- * back to their first one on the page itself.
+ * back to their first one on the page itself. Personal, which refuses team
+ * pages and whose only Settings page is its AI gateway, opens You, with
+ * its own rows below.
  */
 export function organizationScopeHref(
   currentPath: string,
-  organization: Pick<SettingsNavOrganizationScope, 'id' | 'role'>,
+  organization: Pick<
+    SettingsNavOrganizationScope,
+    'id' | 'role' | 'isPersonal'
+  >,
 ): string {
+  if (organization.isPersonal) return '/account';
   const manages = canEditOrg(organization.role);
   const route = parseSettingsPathname(currentPath);
   if (route?.scope === 'account' && manages) {

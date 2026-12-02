@@ -64,3 +64,4 @@ export interface ConversationPresentationSource<
   getSnapshot(): View;
   subscribe(listener: () => void): () => void;
 }
+export * from './spoken-text';

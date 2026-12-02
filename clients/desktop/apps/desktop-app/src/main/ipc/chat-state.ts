@@ -3728,6 +3728,9 @@ export function registerChatStateHandlers(
               : {
                   executionOptions: {
                     remoteController: true,
+                    // A send or answer here is that computer's input
+                    // (CAN-8335).
+                    remoteInput: true,
                     canCommitSend: canCommit,
                     canCommitSettings: canCommit,
                     canCommitCreate: isCreate
@@ -3778,6 +3781,7 @@ export function registerChatStateHandlers(
                     ? {}
                     : {
                         remoteController: true,
+                        remoteInput: true,
                         canCommitSend: canCommit,
                         canCommitCreate: canCommit,
                         canCommitSettings: canCommit,

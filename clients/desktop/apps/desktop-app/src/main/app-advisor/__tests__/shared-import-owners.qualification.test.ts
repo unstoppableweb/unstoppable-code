@@ -234,15 +234,23 @@ describe("the window's skill, plugin and collection handlers as shared owners (C
             pluginName: 'p1',
           } as never),
       ],
-      [
-        PLUGINS_CHANNELS.REFRESH,
-        ['always'],
-        (): Promise<unknown> => plugins.refreshMarketplacesForCaller('always'),
-      ],
     ] as const) {
       const fromWindow = await effects(() => handler(channel)(EVENT, ...args));
       expect(await effects(owner)).toEqual(fromWindow);
     }
+    const rendererRefresh = await effects(() =>
+      handler(PLUGINS_CHANNELS.REFRESH)(EVENT, 'always'),
+    );
+    const ownerRefresh = await effects(() =>
+      plugins.refreshMarketplacesForCaller('always'),
+    );
+    expect(rendererRefresh.result).toEqual(ownerRefresh.result);
+    expect(rendererRefresh.calls).toEqual([
+      'pluginService.refreshMarketplaces [{"providerUpdates":"always","includeCodexOfficialStatus":true}]',
+    ]);
+    expect(ownerRefresh.calls).toEqual([
+      'pluginService.refreshMarketplaces [{"providerUpdates":"always"}]',
+    ]);
     for (const remote of [false, true]) {
       mockRemoteSender = remote;
       const fromWindow = await effects(() =>

@@ -1,4 +1,7 @@
-import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
+import type {
+  SharedArtifactSource,
+  SharedArtifactSourceLookup,
+} from '@canopy/protocol/shared-artifacts';
 import {
   SHARED_ARTIFACT_ERROR_CODES,
   SHARED_ARTIFACT_ERROR_CODE_KINDS,
@@ -235,10 +238,12 @@ export interface SharedArtifactPublisher {
   /**
    * The file or folder this account most recently published `artifactId`
    * from on this computer that still resolves to the same source and kind
-   * (CAN-8227), or null when none does. Chat visuals are skipped. Reads only the local index;
-   * nothing is sent to the hosted service.
+   * (CAN-8227). Chat visuals are skipped. With none, the answer says why:
+   * `chatVisual` when every entry is a chat visual, otherwise `notFound`
+   * (CAN-8323). Reads only the local index; nothing is sent to the hosted
+   * service.
    */
-  findSource(artifactId: string): Promise<SharedArtifactSource | null>;
+  findSource(artifactId: string): Promise<SharedArtifactSourceLookup>;
   /** Drops index entries this app recorded for an artifact it unshared. */
   forgetArtifact(accountId: string, artifactId: string): Promise<void>;
 }
@@ -799,19 +804,20 @@ export function createSharedArtifactPublisher(
 
     async findSource(artifactId) {
       const account = await deps.requireAccount();
+      const entries = await deps.findEntries(account.accountId, artifactId);
+      let onlyChatVisuals = entries.length > 0;
       // Newest first; an entry whose source moved or whose root is gone is
       // skipped for the next one that still keys the same source and kind.
-      for (const match of await deps.findEntries(
-        account.accountId,
-        artifactId,
-      )) {
+      for (const match of entries) {
         const source = sharedArtifactSourceFromIndexKey(
           match.scope,
           match.sourceKey,
         );
         // A chat visual never changes, so it has nothing new to publish
         // (CAN-8232); an older file or folder entry may still.
-        if (source === null || source.type === 'chatVisual') continue;
+        if (source?.type === 'chatVisual') continue;
+        onlyChatVisuals = false;
+        if (source === null) continue;
         let resolved: ResolvedSharedArtifactSource;
         try {
           resolved = await deps.resolve(source);
@@ -822,9 +828,12 @@ export function createSharedArtifactPublisher(
           resolved.sourceKey === match.sourceKey &&
           resolved.kind === match.kind
         )
-          return source;
+          return { source };
       }
-      return null;
+      return {
+        source: null,
+        reason: onlyChatVisuals ? 'chatVisual' : 'notFound',
+      };
     },
 
     async forgetArtifact(accountId, artifactId) {

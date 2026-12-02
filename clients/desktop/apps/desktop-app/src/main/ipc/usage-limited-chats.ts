@@ -2,6 +2,7 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   configureResumeQueue,
   getResumeQueue,
@@ -34,6 +35,7 @@ import {
 import type { BrowserWindow } from 'electron';
 import {
   APP_ADVISOR_PROJECT_ID,
+  APP_ADVISOR_WORKTREE_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
   PIPELINE_EDITOR_PROJECT_ID,
@@ -87,6 +89,7 @@ import {
   type PersistedUsageLimitBannerSnapshot,
 } from '../lib/chat-usage-limit-cleanup';
 import { getAllActiveSessionInfos } from '../agents/session-manager';
+import { isRecord } from '../lib/type-guards';
 import { readWorkspaceIndexEntry } from '../lib/sidebar-items';
 import { readWorkspaceWorktrees } from '../lib/workspace-persistence';
 import { getWorkspaceWorktreeDir } from '../lib/paths';
@@ -331,11 +334,21 @@ export async function handleListUsageLimitedIdleChats(
       'input.not_accepted',
     );
   }
-  const groups = await listUsageLimitedIdleChats(
-    req,
-    createResumeWorkspaceLookup(),
-    createUsageLimitedListingReads(),
-  );
+  // The targeted read fills no transcript preview, so it refuses the flag
+  // rather than answer without one.
+  if (req.target !== undefined && req.includeResumePreview !== undefined)
+    throw classifyError(
+      new Error('includeResumePreview is not accepted with target'),
+      'input.not_accepted',
+    );
+  const groups =
+    req.target !== undefined
+      ? await listUsageLimitedChatForTarget(req, req.target)
+      : await listUsageLimitedIdleChats(
+          req,
+          createResumeWorkspaceLookup(),
+          createUsageLimitedListingReads(),
+        );
   // The provider-account-change modal is exclusively native recovery.
   return groups
     .map((group) => ({
@@ -343,6 +356,86 @@ export async function handleListUsageLimitedIdleChats(
       chats: group.chats.filter((chat) => !chat.accountProxyConnectionId),
     }))
     .filter((group) => group.chats.length > 0);
+}
+
+/**
+ * The Bot admission a send from the chat runs (CAN-7400 F1/F2): the Bots
+ * experiment on, the Bot active, and a scope of its own. Non-Bot targets pass.
+ */
+async function assertResumeBotScope(
+  target: UsageLimitedChatTarget,
+): Promise<void> {
+  if (!isBotProjectId(target.projectId)) return;
+  const { assertBotChatScope } = await import('../bots/bot-chat-scope');
+  await assertBotChatScope(target, 'send');
+}
+
+/**
+ * One chat's own record, for the usage-limit notice shown in that chat
+ * (CAN-8413). Unlike the account-change listing it keeps Orchestrator and Bot
+ * chats, which the listing leaves out, so their notice finds them. The
+ * chat is open, so no workspace or tab lookup applies; a chat with a running
+ * turn is still left out.
+ */
+async function listUsageLimitedChatForTarget(
+  req: ListUsageLimitedIdleChatsRequest,
+  target: unknown,
+): Promise<ListUsageLimitedIdleChatsResponse> {
+  if (!isRecord(target))
+    throw classifyError(
+      new Error('target must be a chat target'),
+      'input.not_accepted',
+    );
+  const { projectId, worktreeId, chatId } = target;
+  if (
+    typeof projectId !== 'string' ||
+    typeof worktreeId !== 'string' ||
+    typeof chatId !== 'string'
+  )
+    throw classifyError(
+      new Error('target must be a chat target'),
+      'input.not_accepted',
+    );
+  const chatTarget = { projectId, worktreeId, chatId };
+  validateUsageLimitedChatTarget(chatTarget);
+  // The legacy Orchestrator slot is read-only, so it has nothing to resume.
+  if (
+    projectId === APP_ADVISOR_PROJECT_ID &&
+    worktreeId === APP_ADVISOR_WORKTREE_ID
+  )
+    return [];
+  // A Bot's record is offered only under the Bot admission a send runs:
+  // the Bots experiment on, the Bot active and a scope of its own. A Bot
+  // turned off in Labs or deleted has nothing to resume, so its provider
+  // account and turn are not read back.
+  try {
+    await assertResumeBotScope(chatTarget);
+  } catch {
+    return [];
+  }
+  const entries = await readUsageLimitedChats();
+  const entry = findUsageResumeEntry(entries, chatTarget);
+  if (!entry) return [];
+  const sessions = getAllActiveSessionInfos();
+  const groups = buildUsageLimitedChatGroups(
+    [entry],
+    req.provider,
+    { activeChatIds: sessions.map((session) => session.chatId), sessions },
+    () => true,
+  );
+  const usageResumeInterruption = req.includeUsageResumeInterruption
+    ? usageResumeBinding(entry)
+    : undefined;
+  return groups.map((group) => ({
+    ...group,
+    chats: group.chats.map((chat) => ({
+      ...chat,
+      // The caller matches on the target it asked for; a legacy entry may
+      // hold an older worktree reference.
+      ...chatTarget,
+      ...(usageResumeInterruption ? { usageResumeInterruption } : {}),
+    })),
+  }));
 }
 
 function validateIncludeResumePreview(value: unknown): void {
@@ -830,6 +923,11 @@ export async function handleResumeUsageLimitedChats(
       validateUsageLimitedChatTarget(target);
       const dispatchTarget = await requireResumeChatTarget(target);
       dispatchTargets.set(targetKey(target), dispatchTarget);
+      // An Orchestrator or Bot chat has no usage resume yet (CAN-8413;
+      // CAN-8555 and CAN-8505 add it): its notice asks the person to send a
+      // message once the limit resets. Refused before any read or send.
+      if (isBotProjectId(dispatchTarget.projectId))
+        throw new Error(USAGE_RESUME_INELIGIBLE);
       const tabOptions = await buildExistingTabDispatchOptions(
         dispatchTarget.projectId,
         dispatchTarget.worktreeId,

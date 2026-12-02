@@ -15,6 +15,7 @@ import {
 } from '../remote-protocol';
 import type { SecureSession } from '../transport/session-manager';
 import { RemoteHostConnection } from './host-connection';
+import { pairedInvokeDeadlineMs } from './paired-invoke-deadlines';
 import type { HostUpdateAllowed, LocalRelease } from './host-update';
 
 /** The controller profile a hello carries. */
@@ -268,7 +269,11 @@ export class PairedComputerConnections {
       throw unavailable(channel);
     }
     // Dispatched on that session in this turn, with no wait after the checks.
-    return connection.invokeOnOpenSession(channel, args);
+    return connection.invokeOnOpenSession(
+      channel,
+      args,
+      pairedInvokeDeadlineMs(channel, args),
+    );
   }
 
   /** Sends to a held computer; dropped unless the policy allows it. */

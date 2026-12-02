@@ -1,3 +1,4 @@
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
@@ -9,13 +10,13 @@ import {
   presentationChatKey,
 } from '../canopy-tools/presentation-state';
 import { browserHandoffs } from '../browser/browser-handoffs';
-import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { assertCopilotModelAvailable } from '../copilot/connection';
 import { isCopilotRuntimeAvailable } from '../copilot/runtime-availability';
 import { getChatQueueService } from '../services/chat-queue-service';
 import type { ChatQueueRevivalLease } from '../services/chat-queue-service';
 import {
   activatePendingTurnRoute,
+  discardPendingTurnRoute,
   getLiveRoutedSession,
   getOrCreateRoutedSession,
   getTurnRootAcceptance,
@@ -125,6 +126,7 @@ import {
 } from '../bots/identity-block';
 import { stampBotSilentTurn } from '../bots/silent-turn';
 import { getChatStateService } from '../services/chat-state-service';
+import { buildUserMessage } from '../services/chat-user-prompt-record';
 import type {
   CanonicalChatAddress,
   ChatWatcherEvidence,
@@ -138,9 +140,15 @@ import {
 } from '../services/active-chat-input';
 import { getAppAdvisorWatcherService } from './watchers';
 import {
+  assertChatPairingAuthorized,
+  ChatSendAuthorizationRevokedError,
+  ChatSendPromptWithdrawnError,
   consumeDispatchAuthorization,
+  handOffWithPairingCheck,
+  pairingCheckAtPublish,
   wakeParkingOutcome,
   type AuthorizedChatDispatch,
+  type ChatPairingCheck,
 } from '../services/chat-dispatch-authorization';
 import { reservePromptBindingSlot } from '../services/chat-turn-binding-slots';
 import {
@@ -303,36 +311,12 @@ function buildDeferredToolsReloadMetadata(
 function buildPersistedAppAdvisorUserMessage(
   request: ChatSendMessageRequest,
   timestamp: number,
+  handoffPending: boolean,
 ): PersistedChatMessage {
+  // The same record every other writer stores for this request (CAN-8459).
   return {
-    id: request.userMessageId,
-    role: 'user',
-    timestamp,
-    blocks: [
-      ...(request.fileReferences?.length
-        ? [
-            {
-              type: 'file_references' as const,
-              references: request.fileReferences,
-            },
-          ]
-        : []),
-      { type: 'text', text: request.text },
-    ],
-    attachmentPaths: request.attachmentPaths,
-    ...(request.attachmentPromptContexts?.length
-      ? { attachmentPromptContexts: request.attachmentPromptContexts }
-      : {}),
-    inputMode: request.inputMode ?? 'typed',
-    ...(request.watcherFired ? { watcherFired: request.watcherFired } : {}),
-    // A message an external MCP agent sent stays the person's own.
-    ...(chatAgentSent(request.agentSent)
-      ? { userMessageSource: 'agent' as const }
-      : {}),
-    ...(request.agentSent ? { agentSent: request.agentSent } : {}),
-    ...(request.contextProjectId === undefined
-      ? {}
-      : { contextProjectId: request.contextProjectId }),
+    ...buildUserMessage(request, timestamp),
+    ...(handoffPending ? { handoffPending: true as const } : {}),
   };
 }
 
@@ -347,6 +331,11 @@ export async function dispatchAppAdvisorChatMessage(
     /** Host-only queue admission capability, consumed before any start effect. */
     authorization?: AuthorizedChatDispatch;
     admissionSignal?: AbortSignal;
+    /**
+     * A remote sender's live pairing check (CAN-7877): the chat, the prompt
+     * and the provider handoff each happen only while it holds.
+     */
+    canCommit?: ChatPairingCheck;
   },
 ): Promise<ChatSendMessageDisposition> {
   // Every Bot dispatches through the Orchestrator chat runtime. A custom Bot
@@ -403,6 +392,8 @@ export async function dispatchAppAdvisorChatMessage(
   const resourceGuard =
     await getResourceMonitorService().reserveChatTurnStart();
   let advisorTurnRun: ChatTurnRunHandle | undefined;
+  // Set once this send opens its observability chat turn.
+  let observedTurnStarted = false;
   try {
     const deferredToolsReloadEnabledResources =
       request.deferredToolsReloadEnabledResources;
@@ -778,18 +769,24 @@ export async function dispatchAppAdvisorChatMessage(
     );
     const chatStateService = getChatStateService();
     // Trusted send's atomic compare-and-create has no chat command equivalent in Phase 0A.
-    await chatStateService.ensureChatForTrustedSend({
-      ...request,
-      approvalMode: turnApproval.chatApprovalMode,
-      providerType,
-      model: selectedModel,
-      executionHarness,
-      modelConfig,
-      pluginSelections,
-      deferredToolsAllowed,
-    });
+    await chatStateService.ensureChatForTrustedSend(
+      {
+        ...request,
+        approvalMode: turnApproval.chatApprovalMode,
+        providerType,
+        model: selectedModel,
+        executionHarness,
+        modelConfig,
+        pluginSelections,
+        deferredToolsAllowed,
+      },
+      options.canCommit,
+    );
     const isDeferredToolsReloadContinuation =
       request.deferredToolsReloadEnabledResources !== undefined;
+    // A remote send, or a retry of a prompt already committed (perhaps by a
+    // refused remote send, still marked), names the chat only after handoff.
+    let namesAfterHandoff = options.canCommit !== undefined;
     if (!isDeferredToolsReloadContinuation) {
       const promptTimestamp = Date.now();
       const promptCommitted = await chatStateService.ingestProviderEvent({
@@ -802,13 +799,19 @@ export async function dispatchAppAdvisorChatMessage(
           canopy_turn_user_message_id: request.userMessageId,
           provider: providerType,
           canopy_persisted_messages: [
-            buildPersistedAppAdvisorUserMessage(request, promptTimestamp),
+            buildPersistedAppAdvisorUserMessage(
+              request,
+              promptTimestamp,
+              options.canCommit !== undefined,
+            ),
           ],
         },
         mutationId: `${request.chatId}:${request.userMessageId}:user-prompt`,
         providerType,
         turnUserMessageId: request.userMessageId,
+        ...pairingCheckAtPublish(options.canCommit),
       });
+      if (!promptCommitted) namesAfterHandoff = true;
       if (!promptCommitted) {
         const accepted = await chatStateService.hasMutation(
           { projectId: request.projectId, worktreeId: request.worktreeId },
@@ -818,9 +821,23 @@ export async function dispatchAppAdvisorChatMessage(
           options.onTurnAccepted?.();
           return 'already_accepted';
         }
+        // A replay whose prompt the queue removed after a refusal (possible
+        // only because this send can be refused after its prompt commits)
+        // would send a turn with no prompt in the chat: send it afresh.
+        if (
+          !(await chatStateService.hasTranscriptMessage(
+            request,
+            request.chatId,
+            request.userMessageId,
+          ))
+        )
+          throw classifyError(
+            new ChatSendPromptWithdrawnError(),
+            'input.not_accepted',
+          );
       }
     }
-    if (!isDeferredToolsReloadContinuation) {
+    const scheduleSummary = (): void =>
       scheduleChatSummary({
         projectId: request.projectId,
         worktreeId: request.worktreeId,
@@ -834,7 +851,10 @@ export async function dispatchAppAdvisorChatMessage(
           chatId: request.chatId,
         },
       });
-    }
+    // A remote send's prompt reaches the title model only once its handoff
+    // passed the pairing check, so a refused send reaches no provider.
+    if (!isDeferredToolsReloadContinuation && !namesAfterHandoff)
+      scheduleSummary();
     let executionUserMessageId = request.userMessageId;
     const rejectedTurnRoots = new Map<
       string,
@@ -1433,11 +1453,15 @@ export async function dispatchAppAdvisorChatMessage(
         reloadRequest.signal.throwIfAborted();
         if (!admission)
           throw new Error('The reload could not continue this chat.');
+        // The host owns the continuation: it runs under its fresh admission,
+        // never under the original sender's pairing check.
         const {
           authorization: _consumedAuthorization,
+          canCommit: _senderPairingCheck,
           ...continuationOptions
         } = options;
         void _consumedAuthorization;
+        void _senderPairingCheck;
         try {
           await getChatStateService().runWithScopeActivity(
             {
@@ -1526,6 +1550,7 @@ export async function dispatchAppAdvisorChatMessage(
         },
       );
     } else {
+      observedTurnStarted = true;
       getExecutionObservabilityIngest().startChatTurn({
         projectId: request.projectId,
         worktreeId: request.worktreeId,
@@ -1608,6 +1633,9 @@ export async function dispatchAppAdvisorChatMessage(
         mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
         providerType,
         turnUserMessageId: request.userMessageId,
+        // A send refused here leaves no receipt, so a replay is not taken as
+        // accepted; the queue's refusal then settles its prompt.
+        ...pairingCheckAtPublish(options.canCommit),
       });
       if (accepted && observation) {
         inputObservations.set(
@@ -1676,6 +1704,9 @@ export async function dispatchAppAdvisorChatMessage(
     await session.setApprovalMode(liveApprovalAuthority.approvalMode);
     options.admissionSignal?.throwIfAborted();
     turnRun.signal.throwIfAborted();
+    // Checked before the route activates: nothing awaits from here to the
+    // handoff, so a refusal leaves no live route for an unsent turn.
+    assertChatPairingAuthorized(options.canCommit);
     // The destination activates at the send for every provider: a Claude
     // start carries no binding receipt, and a Codex start forks from it.
     if (options.authorization)
@@ -1692,18 +1723,22 @@ export async function dispatchAppAdvisorChatMessage(
     );
     try {
       turnRun.executeSync(() => {
-        session.sendMessage(providerSubmittedText, {
-          userInitiatedTurn: isDirectChatTurn(request, presentationSource),
-          userMessageId: request.userMessageId,
-          ...(executionHarness === 'opencode' && request.attachmentPaths?.length
-            ? {
-                attachments: {
-                  baseDir: attachmentBaseDir,
-                  paths: [...request.attachmentPaths],
-                },
-              }
-            : {}),
-        });
+        // The last check before the provider: a refusal ends the turn unsent.
+        handOffWithPairingCheck(options.canCommit, () =>
+          session.sendMessage(providerSubmittedText, {
+            userInitiatedTurn: isDirectChatTurn(request, presentationSource),
+            userMessageId: request.userMessageId,
+            ...(executionHarness === 'opencode' &&
+            request.attachmentPaths?.length
+              ? {
+                  attachments: {
+                    baseDir: attachmentBaseDir,
+                    paths: [...request.attachmentPaths],
+                  },
+                }
+              : {}),
+          }),
+        );
         captureTypedSteerTurnModelConfig(
           session,
           executionUserMessageId,
@@ -1725,10 +1760,52 @@ export async function dispatchAppAdvisorChatMessage(
     ) {
       for (const id of handoffsAtSend) browserHandoffs.release(id);
     }
+    if (!isDeferredToolsReloadContinuation && namesAfterHandoff) {
+      // The handoff passed the check: the prompt may now be used for naming.
+      // Off the send path; if the receipt fails, no title is scheduled.
+      void chatStateService
+        .recordUserMessageHandoff(
+          {
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            chatId: request.chatId,
+          },
+          request.userMessageId,
+          request.text,
+        )
+        .then(scheduleSummary, (error: unknown) =>
+          logMainProcessError(
+            'Failed to record a remote Bot prompt handoff',
+            error,
+          ),
+        );
+    }
     options.onTurnAccepted?.();
     return 'dispatched';
   } catch (error) {
     advisorTurnRun?.abandon(error);
+    // A send refused for its pairing starts no provider turn, so nothing
+    // else would close its observability turn.
+    if (
+      observedTurnStarted &&
+      error instanceof ChatSendAuthorizationRevokedError
+    )
+      getExecutionObservabilityIngest().completeChatTurn(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        'interrupted',
+      );
+    // A refused send's prepared route never activated; drop it.
+    if (
+      options.authorization &&
+      error instanceof ChatSendAuthorizationRevokedError
+    )
+      await discardPendingTurnRoute(
+        request,
+        options.authorization.dispatchOwner,
+        options.authorization.operationEpoch,
+      ).catch(() => undefined);
     // A turn that failed to start keeps no Bot memory admission.
     endBotChatTurn({ projectId: request.projectId, chatId: request.chatId });
     throw error;

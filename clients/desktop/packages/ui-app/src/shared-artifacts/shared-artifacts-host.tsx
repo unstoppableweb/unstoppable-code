@@ -1,5 +1,6 @@
 import { createContext, useContext, type JSX, type ReactNode } from 'react';
 import type { CanopyClient, SharedArtifactsClient } from '@canopy/app-core';
+import type { AgentVisualNetworkAccess } from '@canopy/ui-shared/lib';
 import type { PdfPreviewAssets } from '@canopy/ui-rich/pdf';
 import type {
   ShareNotify,
@@ -40,15 +41,31 @@ export interface SharedArtifactChromeHost {
 
 /** How HTML and SVG artifacts reach the agent-visual sandbox. */
 export interface SharedArtifactFrameHost {
-  /** The shell route on a host whose page policy blocks an inline frame. */
+  /**
+   * The shell route on a host whose page policy blocks an inline frame. It
+   * must serve the shell with the same `network` access: the artifact's
+   * frame inherits the shell's policy, and the stricter one wins.
+   */
   readonly frameUrl?: string;
-  readonly remoteAssets: boolean;
+  /**
+   * What an HTML or SVG artifact may load. The viewer passes `web`, so a
+   * published page's own https images, fonts, scripts and requests work;
+   * see `AgentVisualNetworkAccess`.
+   */
+  readonly network: AgentVisualNetworkAccess;
   /**
    * The only way an artifact link leaves the page, for HTML, SVG and
    * markdown alike. The host checks the URL and opens it without an opener
    * or referrer.
    */
   readonly openLink: (url: string) => void;
+  /**
+   * Whether a markdown artifact may load this image, consulted only under
+   * `network: 'web'`. The image loads in the host's page, not the sandbox,
+   * so the host must refuse every host on its own site: such a request
+   * carries the viewer's cookies. Absent, no markdown image loads.
+   */
+  readonly allowImage?: (url: string) => boolean;
 }
 
 /** A page of a site artifact: `path` null is the entry page (CAN-8079). */

@@ -2,11 +2,18 @@ import {
   parseAuthorityQualifiedId,
   qualifyId,
 } from '@canopy/protocol/authority-qualified-id';
-import { isHostedId } from '@canopy/protocol/remote-control/channels';
+import {
+  isHostedId,
+  isHostedPluginSelections,
+} from '@canopy/protocol/remote-control/channels';
+import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
+import type { CodexSpeed } from '@canopy/protocol/automations';
+import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { isWorkflowLaunchReceipt } from '@canopy/desktop-shared/lib/workflow-receipt';
 import type {
   ApprovalAutoResolvedEvent,
   ApprovalFileChange,
+  ApprovalPromptDecision,
   ApprovalRequestDetails,
   ApprovalRequestEvent,
   ApprovalRuleTarget,
@@ -39,6 +46,7 @@ type SecretInputApprovalPrompt = NonNullable<
   ApprovalRequestEvent['secretInput']
 >;
 type TranscriptDescriptor = NonNullable<PersistedChatTab['transcript']>;
+type TodoItem = NonNullable<TranscriptDescriptor['todos']>[number];
 type TranscriptPage = Awaited<ReturnType<ChatApi['getTranscriptPage']>>;
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 
@@ -697,6 +705,41 @@ const PAIRED_TRANSCRIPT_DESCRIPTOR_OPTIONAL_KEYS = [
   'lastAssistantPreview',
 ] as const satisfies readonly (keyof TranscriptDescriptor)[];
 
+/** At most this many rows of a todo list cross from another computer. */
+const PAIRED_TODO_LIMIT = 200;
+/** A todo's id and text cross at most this long. */
+const PAIRED_TODO_TEXT_LIMIT = 4_000;
+
+function isTodoStatus(status: unknown): status is TodoItem['status'] {
+  return (
+    status === 'pending' || status === 'in_progress' || status === 'completed'
+  );
+}
+
+/**
+ * A chat's todo list from another computer, which the Activity's Agent tasks
+ * show (CAN-7777): only rows with a string id and text and a known status,
+ * each bounded, and at most {@link PAIRED_TODO_LIMIT} of them.
+ */
+function sanitizePairedTodos(value: unknown): TodoItem[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const todos: TodoItem[] = [];
+  for (const row of value.slice(0, PAIRED_TODO_LIMIT)) {
+    if (typeof row !== 'object' || row === null) continue;
+    const id: unknown = Reflect.get(row, 'id');
+    const content: unknown = Reflect.get(row, 'content');
+    const status: unknown = Reflect.get(row, 'status');
+    if (typeof id !== 'string' || typeof content !== 'string') continue;
+    if (!isTodoStatus(status)) continue;
+    todos.push({
+      id: id.slice(0, PAIRED_TODO_TEXT_LIMIT),
+      content: content.slice(0, PAIRED_TODO_TEXT_LIMIT),
+      status,
+    });
+  }
+  return todos;
+}
+
 function sanitizePairedTranscriptDescriptor(
   transcript: TranscriptDescriptor,
 ): TranscriptDescriptor {
@@ -710,6 +753,10 @@ function sanitizePairedTranscriptDescriptor(
   for (const key of PAIRED_TRANSCRIPT_DESCRIPTOR_OPTIONAL_KEYS) {
     copyOwnField(transcript, sanitized, key);
   }
+  const todos = sanitizePairedTodos(transcript.todos);
+  if (todos !== undefined) sanitized.todos = todos;
+  const taskTodos = sanitizePairedTodos(transcript.taskTodos);
+  if (taskTodos !== undefined) sanitized.taskTodos = taskTodos;
   return sanitized;
 }
 
@@ -2104,6 +2151,62 @@ export function buildOneWindowModelChangeRequest(input: {
   };
 }
 
+/** A paired tool approval's answer (CAN-8566), in that computer's ids. */
+export interface PairedApprovalResponseRequest {
+  readonly requestId: string;
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly decision: {
+    readonly behavior: 'allow' | 'deny';
+    readonly scope: 'once';
+    readonly message?: string;
+    readonly stopTurn?: true;
+  };
+  readonly policyRevision?: number;
+}
+
+/**
+ * Allow once or Deny (with its reason and stop) for one paired request.
+ * Never a rule: its scope and target stay on that computer (CAN-8629). An
+ * Allow names the revision of the card it answers.
+ */
+export function buildOneWindowApprovalResponse(input: {
+  readonly target: PairedDeviceTarget;
+  readonly requestId: string;
+  readonly decision: ApprovalPromptDecision;
+  readonly policyRevision: number | undefined;
+}): PairedApprovalResponseRequest {
+  const request = pairedComputerAddress(input.requestId);
+  if (request === null || request.deviceId !== input.target.deviceId)
+    throw new Error(
+      'Expected a paired-computer request id for the same device.',
+    );
+  const { behavior, scope, target, message, stopTurn } = input.decision;
+  if (scope !== 'once' || target !== undefined)
+    throw new Error('Expected an answer for this request only.');
+  if (behavior === 'allow' && input.policyRevision === undefined)
+    throw new Error('Expected the revision of the approval it allows.');
+  return {
+    requestId: request.localId,
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    chatId: input.target.chatId,
+    decision:
+      behavior === 'allow'
+        ? { behavior, scope }
+        : {
+            behavior,
+            scope,
+            ...(message === undefined ? {} : { message }),
+            ...(stopTurn === true ? { stopTurn: true } : {}),
+          },
+    ...(input.policyRevision === undefined
+      ? {}
+      : { policyRevision: input.policyRevision }),
+  };
+}
+
 export type PairedModelSelectionPatchEnvelope = ChatCommandEnvelope<{
   type: 'chat.patch_tab_settings';
   tabId: string;
@@ -2127,6 +2230,166 @@ export function buildOneWindowModelSelectionPatchEnvelope(input: {
       type: 'chat.patch_tab_settings',
       tabId: input.target.chatId,
       patch: { modelSelectionMode: input.mode === 'auto' ? 'auto' : null },
+    },
+  };
+}
+
+/**
+ * A paired chat's plugin choice in the hosted shape (CAN-8379): references
+ * into that computer's own catalog, each with only its two ids.
+ */
+export interface PairedPluginSelections {
+  collectionIds: string[];
+  skillRefs: { sourceId: string; skillName: string }[];
+  pluginRefs: { marketplaceId: string; pluginName: string }[];
+  mcpServerRefs?: { serverId: string; configId: string }[];
+}
+
+export type PairedPluginSelectionsPatchEnvelope = ChatCommandEnvelope<{
+  type: 'chat.patch_tab_settings';
+  tabId: string;
+  patch: { pluginSelections: PairedPluginSelections };
+}>;
+
+/** Each distinct `first` and `second` id pair, or null if one isn't a string. */
+function idPairs(
+  list: unknown,
+  first: string,
+  second: string,
+): [string, string][] | null {
+  if (!Array.isArray(list)) return null;
+  const pairs = new Map<string, [string, string]>();
+  for (const entry of list) {
+    if (typeof entry !== 'object' || entry === null) return null;
+    const a: unknown = Reflect.get(entry, first);
+    const b: unknown = Reflect.get(entry, second);
+    if (typeof a !== 'string' || typeof b !== 'string') return null;
+    // Owner variants share their ids; the host restores each of them.
+    pairs.set(`${a}\u0000${b}`, [a, b]);
+  }
+  return [...pairs.values()];
+}
+
+/**
+ * A chat's plugin selections, from this window's picker or from that
+ * computer's own chat, in the hosted shape (CAN-8379): each ref with only its
+ * two ids, and legacy `bundleIds` folded into `collectionIds`. No owner,
+ * try-it or MCP auth field is kept. Null when what is left isn't a hosted
+ * selection, such as an id longer than a command may carry. No selection is
+ * an empty one.
+ */
+export function pairedPluginSelections(
+  value: unknown,
+): PairedPluginSelections | null {
+  if (value === undefined || value === null)
+    return { collectionIds: [], skillRefs: [], pluginRefs: [] };
+  if (typeof value !== 'object') return null;
+  const field = (key: string): unknown => Reflect.get(value, key);
+  const list = (key: string): unknown[] => {
+    const entries = field(key);
+    return Array.isArray(entries) ? entries : [];
+  };
+  const ids = [...list('collectionIds'), ...list('bundleIds')];
+  const skills = idPairs(field('skillRefs') ?? [], 'sourceId', 'skillName');
+  const plugins = idPairs(
+    field('pluginRefs') ?? [],
+    'marketplaceId',
+    'pluginName',
+  );
+  const servers =
+    field('mcpServerRefs') === undefined
+      ? undefined
+      : idPairs(field('mcpServerRefs'), 'serverId', 'configId');
+  if (
+    !ids.every((id): id is string => typeof id === 'string') ||
+    skills === null ||
+    plugins === null ||
+    servers === null
+  )
+    return null;
+  const selections: PairedPluginSelections = {
+    collectionIds: Array.from(new Set(ids)),
+    skillRefs: skills.map(([sourceId, skillName]) => ({ sourceId, skillName })),
+    pluginRefs: plugins.map(([marketplaceId, pluginName]) => ({
+      marketplaceId,
+      pluginName,
+    })),
+    ...(servers === undefined
+      ? {}
+      : {
+          mcpServerRefs: servers.map(([serverId, configId]) => ({
+            serverId,
+            configId,
+          })),
+        }),
+  };
+  return isHostedPluginSelections(selections) ? selections : null;
+}
+
+/**
+ * The `chat:command` settings patch `ONE_WINDOW_CHAT_COMMAND_FIELDS` allows
+ * for plugins (CAN-8379): the picker's choice in the hosted shape, so no
+ * owner, try-it or legacy field reaches that computer. Null when it isn't a
+ * hosted selection. That computer keeps its saved MCP auth routes.
+ */
+export function buildOneWindowPluginSelectionsPatchEnvelope(input: {
+  readonly target: PairedDeviceTarget;
+  readonly selections: RemoteControlChatTabPluginSelections;
+}): PairedPluginSelectionsPatchEnvelope | null {
+  const pluginSelections = pairedPluginSelections(input.selections);
+  if (pluginSelections === null) return null;
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    command: {
+      type: 'chat.patch_tab_settings',
+      tabId: input.target.chatId,
+      patch: { pluginSelections },
+    },
+  };
+}
+
+/**
+ * One thinking or speed setting from another computer's window (CAN-8142):
+ * exactly one per patch, as the one-window allowlist requires.
+ */
+export type PairedChatModeSetting =
+  | { readonly thinkingLevel: ThinkingLevel }
+  | { readonly speed: CodexSpeed };
+
+export type PairedModesPatchEnvelope = ChatCommandEnvelope<{
+  type: 'chat.patch_tab_settings';
+  tabId: string;
+  patch: {
+    modelConfig: { thinkingLevel: ThinkingLevel } | { speed: CodexSpeed };
+  };
+}>;
+
+/**
+ * The `chat:command` settings patch the one-window `modes` capability allows
+ * (CAN-8142): a `modelConfig` of exactly one of thinking level or speed.
+ */
+export function buildOneWindowModesPatchEnvelope(input: {
+  readonly target: PairedDeviceTarget;
+  readonly setting: PairedChatModeSetting;
+}): PairedModesPatchEnvelope {
+  const { setting } = input;
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    command: {
+      type: 'chat.patch_tab_settings',
+      tabId: input.target.chatId,
+      patch: {
+        modelConfig:
+          'thinkingLevel' in setting
+            ? { thinkingLevel: setting.thinkingLevel }
+            : { speed: setting.speed },
+      },
     },
   };
 }

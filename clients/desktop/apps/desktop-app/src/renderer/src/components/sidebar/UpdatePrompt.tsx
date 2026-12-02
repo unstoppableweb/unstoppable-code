@@ -403,7 +403,7 @@ export function UpdatePrompt(): JSX.Element {
           <SidebarFooterBannerIcon tone={view.iconTone}>
             {view.icon}
           </SidebarFooterBannerIcon>
-          <span className="min-w-0 flex-1 truncate">{view.label}</span>
+          <span className="min-w-0 flex-1 truncate-fade">{view.label}</span>
           {view.trailing}
         </SidebarFooterBanner>
       )}

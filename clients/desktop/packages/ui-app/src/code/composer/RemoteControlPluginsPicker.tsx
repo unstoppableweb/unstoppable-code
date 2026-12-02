@@ -1,6 +1,10 @@
 'use client';
 
 import { toggledAccountSelection } from '../../capability/accountMcpRows';
+import {
+  PLUGINS_PICKER_SAVE_ERROR,
+  PluginsPickerFooter,
+} from '../../capability/PluginsPickerFooter';
 import { Count } from '@canopy/ui-shared/primitives/Badge';
 import {
   memo,
@@ -230,6 +234,11 @@ export interface RemoteControlPluginsPickerProps {
   ) => void;
   /** What selecting means in this picker; words only. */
   selectionCopy?: PluginPickerSelectionCopy;
+  /**
+   * The document its dialogs portal into, so a picker opened from a popped-out
+   * window stays in that window. Defaults to the global document.
+   */
+  ownerDocument?: Document;
 }
 
 interface PickerDraft {
@@ -798,6 +807,7 @@ const RemoteControlPluginsPickerContent = memo(
     onChange,
     saveFailureRecorded = false,
     onOpen,
+    ownerDocument,
     cloudScope = false,
     marketplacesEnabled = false,
     addMarketplace,
@@ -960,17 +970,17 @@ const RemoteControlPluginsPickerContent = memo(
     }, [open, initializeDraft]);
     const handleOpen = useCallback((): void => setOpen(true), [setOpen]);
     const handleClose = useCallback((): void => {
-      // A tool-policy save keeps the picker open until its host commit lands.
-      // Any other save may be closed on: the bump below makes its late result
-      // a no-op.
-      if (savingRef.current && deferredTools !== undefined) return;
+      // A running save keeps the picker open, so its result or error shows in
+      // place (docs/design/overlays.md). The bump below still makes a late
+      // result a no-op once the picker closes.
+      if (savingRef.current) return;
       generation.current += 1;
       setOpen(false);
       setDraft(null);
       setDetailEntry(null);
       setMarketplaceDialogOpen(false);
       setMarketplaceAdded(null);
-    }, [setOpen, deferredTools]);
+    }, [setOpen]);
     // Each account's selection key, to every account key of its connector, for
     // a curated connector the person holds several accounts of (CAN-6229).
     const accountSiblingKeys = useMemo(() => {
@@ -1346,6 +1356,7 @@ const RemoteControlPluginsPickerContent = memo(
         {open && draft && (
           <DialogModal
             onClose={handleClose}
+            ownerDocument={ownerDocument}
             trapFocus={hideTrigger}
             restoreFocusRef={returnFocusRef}
             restoreFocusWhen={canRestoreFocus}
@@ -1355,21 +1366,28 @@ const RemoteControlPluginsPickerContent = memo(
               selectionCopy?.countText(selectedCount) ??
               `${String(selectedCount)} selected`
             }
-            maxWidth="5xl"
+            maxWidth="4xl"
+            maxHeight="85vh"
+            closeOnBackdrop={!saving}
+            closeButtonDisabled={saving}
             dataTestId="remote-control-plugins-modal"
-            topRightActions={
-              <Button
-                variant="primary"
-                size="compact"
-                onClick={handleSave}
+            footer={
+              <PluginsPickerFooter
+                saving={saving}
                 // With no catalog read, there's nothing to choose from.
-                disabled={
-                  saving || addingLocal !== null || (loadError && !catalog)
-                }
-                data-testid="remote-control-plugins-save"
+                disabled={addingLocal !== null || (loadError && !catalog)}
+                onCancel={handleClose}
+                onSave={handleSave}
+                saveTestId="remote-control-plugins-save"
               >
-                Save
-              </Button>
+                {deferredTools && (
+                  <DeferredPluginsControl
+                    allowed={allowed}
+                    disabled={saving}
+                    onChange={setDraftAllowed}
+                  />
+                )}
+              </PluginsPickerFooter>
             }
           >
             <div className="flex min-h-96 flex-1 flex-col">
@@ -1473,33 +1491,13 @@ const RemoteControlPluginsPickerContent = memo(
                   </div>
                 </div>
               )}
-              {deferredTools && (
-                <div className="pt-3">
-                  <Divider />
-                  <div className="flex flex-col gap-2 pt-3">
-                    <DeferredPluginsControl
-                      allowed={allowed}
-                      disabled={saving}
-                      onChange={setDraftAllowed}
-                    />
-                    {saveError && (
-                      <ErrorBanner
-                        errorSource="portal-plugins-picker"
-                        errorRecordingDisabled={saveFailureRecorded}
-                        className=""
-                        error="Couldn't save plugin settings. Try again."
-                      />
-                    )}
-                  </div>
-                </div>
-              )}
-              {saveError && !deferredTools && (
+              {saveError && (
                 <div className="pt-3">
                   <ErrorBanner
                     errorSource="portal-plugins-picker"
                     errorRecordingDisabled={saveFailureRecorded}
                     className=""
-                    error="Couldn't save plugin settings. Try again."
+                    error={PLUGINS_PICKER_SAVE_ERROR}
                   />
                 </div>
               )}
@@ -1514,6 +1512,7 @@ const RemoteControlPluginsPickerContent = memo(
         {detailEntry?.memberInventory && (
           <DialogModal
             onClose={() => setDetailEntry(null)}
+            ownerDocument={ownerDocument}
             title={
               <span className={REPLAY_MASK_CLASS}>{detailEntry.name}</span>
             }

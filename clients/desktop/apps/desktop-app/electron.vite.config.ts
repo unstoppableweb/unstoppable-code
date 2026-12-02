@@ -693,6 +693,10 @@ const codeGraphFingerprintWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/code-graph/fingerprint-worker.ts',
 );
+const voiceCallSpeechWorkerEntry = resolve(
+  repoRoot,
+  'apps/desktop-app/src/main/voice-call/speech-worker.ts',
+);
 const pipelineProcessHostWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/pipelines/process-host-worker.ts',
@@ -840,6 +844,7 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       this.addWatchFile(codeGraphReadWorkerEntry);
       this.addWatchFile(codeGraphFingerprintWorkerEntry);
       this.addWatchFile(pipelineProcessHostWorkerEntry);
+      this.addWatchFile(voiceCallSpeechWorkerEntry);
       this.addWatchFile(claudeProcessHostWorkerEntry);
       this.addWatchFile(providerProcessHostWorkerEntry);
       this.addWatchFile(codexPluginMaterializationWorkerEntry);
@@ -883,6 +888,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
           {
             entry: pipelineProcessHostWorkerEntry,
             outfile: 'pipeline-process-host-worker.js',
+          },
+          {
+            entry: voiceCallSpeechWorkerEntry,
+            outfile: 'voice-call-speech-worker.js',
           },
           {
             entry: claudeProcessHostWorkerEntry,
@@ -969,6 +978,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
               '@electron-toolkit/utils',
               'web-tree-sitter',
               'typescript',
+              // Speech engines, development builds only (voice calls). The
+              // Moonshine module loads its .wasm beside itself, so it stays
+              // in node_modules rather than in the bundle.
+              '@moonshine-ai/moonshine-wasm',
               'node:*',
             ],
             // Reuse main's build-time constants so any `__CANOPY_*`/`__DEP_*`
@@ -1235,6 +1248,10 @@ export default defineConfig(({ mode }) => {
               repoRoot,
               'apps/desktop-app/src/preload/remote-bridge.ts',
             ),
+            'voice-call-media': resolve(
+              repoRoot,
+              'apps/desktop-app/src/preload/voice-call-media.ts',
+            ),
           },
         },
       },
@@ -1284,7 +1301,9 @@ export default defineConfig(({ mode }) => {
       root: resolve(repoRoot, 'apps/desktop-app/src/renderer'),
       define: {
         ...commonDefines,
-        __CANOPY_OLLAMA_PLATFORM__: 'window.platform',
+        // Dev evaluates every define in /@vite/env, which Monaco's workers
+        // also load; `window` would throw there, `globalThis` does not.
+        __CANOPY_OLLAMA_PLATFORM__: 'globalThis.platform',
       },
       server: rendererServerOptions,
       // React's development transform injects this entry after the initial

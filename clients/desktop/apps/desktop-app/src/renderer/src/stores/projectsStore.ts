@@ -1445,7 +1445,10 @@ function filterArchiveSuppressedWorktrees(
   return changed ? filtered : items;
 }
 
-function filterVisibleWorkspaceItems(items: SidebarItem[]): SidebarItem[] {
+/** The saved projects the sidebar lists. */
+export function filterVisibleWorkspaceItems(
+  items: SidebarItem[],
+): SidebarItem[] {
   // Archive & Retention: a temporary workspace whose last worktree was
   // archived stays visible while it still owns archived containers, so the
   // sidebar's Archived subgroup remains reachable. Main's
@@ -4212,10 +4215,20 @@ function scheduleWorkspaceWorktreesReload(
 }
 
 let authoritativeProjectsLoadEpoch = 0;
+let authoritativelyLoadedWorkspaceIds: ReadonlySet<string> = new Set();
 let activeProjectsLoadPromise: Promise<void> | null = null;
 
 export function getAuthoritativeProjectsLoadEpoch(): number {
   return authoritativeProjectsLoadEpoch;
+}
+
+/**
+ * Whether the latest authoritative projects load read `workspaceId`, which
+ * registers it in main. A projection-only (`stale`) load registers nothing
+ * and leaves this unchanged (CAN-8420).
+ */
+export function wasLoadedAuthoritatively(workspaceId: string): boolean {
+  return authoritativelyLoadedWorkspaceIds.has(workspaceId);
 }
 
 /**
@@ -5361,6 +5374,11 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             }
           }
 
+          // Before the set: its subscribers may hydrate rows synchronously.
+          if (file.stale !== true)
+            authoritativelyLoadedWorkspaceIds = new Set(
+              file.items.map((item) => item.id),
+            );
           set({
             projects: shareUnchangedProjects(get().projects, normalized),
             projectsLoadCount: get().projectsLoadCount + 1,

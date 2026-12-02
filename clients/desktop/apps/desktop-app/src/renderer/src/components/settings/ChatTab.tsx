@@ -46,6 +46,7 @@ import {
 } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   ThinkingLevelControl,
   ThinkingLevelProviderHint,
@@ -89,6 +90,7 @@ import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   modelReplacedNoticeFacts,
   refreshModelFallbacks,
@@ -110,6 +112,11 @@ import {
   SettingsSection,
 } from './SettingsLayout';
 import { holdsStoredPreferences } from './stored-preference-reads';
+import {
+  defaultBotModelPatch,
+  readDefaultBotModel,
+} from './default-bot-model-selection';
+import { useDefaultBotModelNotice } from './default-bot-model-notice';
 
 /**
  * Settings, Models (2026-11-23): the one default model new chats start with
@@ -641,6 +648,14 @@ export function ChatTab(): JSX.Element {
   const codeReviewPickerRef = useRef<HTMLButtonElement>(null);
   const gitWritingPickerRef = useRef<HTMLButtonElement>(null);
   const orchestratorPickerRef = useRef<HTMLButtonElement>(null);
+  const defaultBotPickerRef = useRef<HTMLButtonElement>(null);
+  // With Labs › Bots on, the Default Bot model replaces the Orchestrator row
+  // (BOTS-26, decision N1): every Bot chat, the Orchestrator's included,
+  // starts on it. Off, the page is as before.
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const defaultBotNotice = useDefaultBotModelNotice(
+    prefs && botsEnabled ? readDefaultBotModel(prefs).model : undefined,
+  );
   const workflowMonitorPickerRef = useRef<HTMLButtonElement>(null);
 
   const load = useCallback((): void => {
@@ -864,6 +879,21 @@ export function ChatTab(): JSX.Element {
         ? `${description} Uses its automatic model while the default is a Gemini one.`
         : description,
     );
+  const botSelection = readDefaultBotModel(prefs);
+  const botProvider =
+    getProviderForModel(botSelection.model) ?? prefs.defaultBotProvider;
+  const botGroups = modelGroups({
+    includeOllama: true,
+    cursorModels: cursorAvailable ? cursorModels : [],
+  });
+  const botItems = withSavedModel(botGroups, botSelection.model, botGroups);
+  const botThinkingLevels = getModelPreferenceThinkingLevels(
+    botSelection.model,
+  );
+  const botExposesSolLow =
+    botSelection.model === SOL_LOW_MODEL &&
+    botProvider !== undefined &&
+    modelSupportsThinkingLevel(botSelection.model, 'low', botProvider, false);
   const creditsSelection = prefs.defaultWorktreeModelByProvider.aiCredits;
   const creditsModel = creditsSelection?.model ?? FOLLOW;
   const creditsItems = creditsModelItems(creditsModel);
@@ -1039,6 +1069,97 @@ export function ChatTab(): JSX.Element {
         </SettingsGroup>
       </SettingsSection>
 
+      {botsEnabled ? (
+        <SettingsSection title="Bots">
+          <SettingsGroup>
+            <SettingsRow
+              label="Default Bot model"
+              description="New Bot chats start with this model."
+              dataTestId="settings-models-default-bot-model"
+              control={
+                <SettingsSelect
+                  ref={defaultBotPickerRef}
+                  aria-label="Default Bot model"
+                  data-testid="settings-models-default-bot-model-select"
+                  options={botItems}
+                  value={botSelection.model}
+                  onValueChange={(model): void => {
+                    save(
+                      (stored) =>
+                        defaultBotModelPatch(stored, {
+                          model,
+                          thinkingLevel: thinkingLevelForChosenModel(
+                            model,
+                            readDefaultBotModel(stored).thinkingLevel,
+                          ),
+                        }),
+                      // A host that does not know the setting drops it.
+                      (saved) => saved.defaultBotModelByProvider !== undefined,
+                    );
+                  }}
+                />
+              }
+            >
+              <RowModelNotice
+                facts={defaultBotNotice}
+                scope="defaultBot"
+                pickerRef={defaultBotPickerRef}
+                testId="settings-models-default-bot-model-replaced"
+              />
+            </SettingsRow>
+            {botThinkingLevels.length > 0 ? (
+              <SettingsRow
+                label="Thinking"
+                dataTestId="settings-models-default-bot-thinking"
+                control={
+                  <div className="w-36">
+                    <ThinkingLevelProviderHint providerHint={botProvider}>
+                      <ThinkingLevelControl
+                        value={
+                          botExposesSolLow &&
+                          botSelection.thinkingLevel === 'low'
+                            ? 'low'
+                            : getThinkingUiValueForProvider(
+                                botSelection.thinkingLevel,
+                                'high',
+                                botProvider ?? 'claude',
+                                botSelection.model,
+                              )
+                        }
+                        supportedLevels={botThinkingLevels}
+                        includeLow={botExposesSolLow}
+                        onChange={(next: ThinkingLevel | undefined): void => {
+                          if (next === undefined) return;
+                          const shownModel = botSelection.model;
+                          // The level was chosen for the model shown; once
+                          // another window changed the model, nothing is saved.
+                          save(
+                            (stored) => {
+                              const current = readDefaultBotModel(stored);
+                              return current.model === shownModel
+                                ? defaultBotModelPatch(stored, {
+                                    model: current.model,
+                                    thinkingLevel: next,
+                                  })
+                                : null;
+                            },
+                            (saved) =>
+                              saved.defaultBotModelByProvider !== undefined,
+                          );
+                        }}
+                        variant="select"
+                        selectFill
+                        testId="settings-models-default-bot-thinking-select"
+                      />
+                    </ThinkingLevelProviderHint>
+                  </div>
+                }
+              />
+            ) : null}
+          </SettingsGroup>
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection title="Per-task models">
         <SettingsGroup>
           <TaskModelRow
@@ -1103,30 +1224,32 @@ export function ChatTab(): JSX.Element {
             includeOllama
             onChange={(model): void => saveTaskModel('memory', model)}
           />
-          <TaskModelRow
-            label={ORCHESTRATOR_LABEL}
-            description={perTaskDescription(
-              taskModels.orchestrator,
-              `New ${ORCHESTRATOR_LABEL} chats.`,
-            )}
-            disabled={taskModelsUnstored}
-            testId="settings-models-orchestrator"
-            selectRef={orchestratorPickerRef}
-            notice={
-              <RowModelNotice
-                facts={taskRowModelFallback(fallbacks, 'orchestrator')}
-                scope="orchestrator"
-                pickerRef={orchestratorPickerRef}
-                testId="settings-models-orchestrator-replaced"
-              />
-            }
-            value={taskModels.orchestrator ?? FOLLOW}
-            followLabel="Automatic"
-            offerSameAsDefault
-            includeOllama
-            cursorModels={cursorAvailable ? cursorModels : []}
-            onChange={(model): void => saveTaskModel('orchestrator', model)}
-          />
+          {botsEnabled ? null : (
+            <TaskModelRow
+              label={ORCHESTRATOR_LABEL}
+              description={perTaskDescription(
+                taskModels.orchestrator,
+                `New ${ORCHESTRATOR_LABEL} chats.`,
+              )}
+              disabled={taskModelsUnstored}
+              testId="settings-models-orchestrator"
+              selectRef={orchestratorPickerRef}
+              notice={
+                <RowModelNotice
+                  facts={taskRowModelFallback(fallbacks, 'orchestrator')}
+                  scope="orchestrator"
+                  pickerRef={orchestratorPickerRef}
+                  testId="settings-models-orchestrator-replaced"
+                />
+              }
+              value={taskModels.orchestrator ?? FOLLOW}
+              followLabel="Automatic"
+              offerSameAsDefault
+              includeOllama
+              cursorModels={cursorAvailable ? cursorModels : []}
+              onChange={(model): void => saveTaskModel('orchestrator', model)}
+            />
+          )}
           {/* Live but never placed by the mock: the model the workflow
               monitor runs on. Its switch is on Advanced. It keeps a model
               of its own (no "Same as default"), as it does today. */}

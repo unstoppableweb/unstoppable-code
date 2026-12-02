@@ -503,7 +503,7 @@ export function PanelGridSurface({
       },
       // Group drop predicate (same guards as movePanel): the body
       // highlight, tab-strip indicator, and collapsed bar never offer a
-      // move the store refuses, such as a chat leaving the chat group.
+      // move the store refuses.
       canDropPanel: (panelId, targetGroupId, edge): boolean =>
         !fixedTopology &&
         store().canMovePanel(key, panelId, targetGroupId, edge),

@@ -4,7 +4,9 @@ import {
   type Range,
 } from '@tanstack/react-virtual';
 import {
+  createContext,
   useCallback,
+  useContext,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -372,6 +374,540 @@ function WindowedRows({
               })}
             </div>
           ))}
+    </SidebarList>
+  );
+}
+
+/** One block of a grouped list: a group, or a run of ungrouped rows. */
+export interface SidebarGroupedRowsBlock {
+  readonly key: string;
+  /** A group's header, a focus stop; a run of ungrouped rows has none. */
+  readonly header: boolean;
+  /** One stable key per row unit (a row and its stacked rows), in order. */
+  readonly unitKeys: readonly string[];
+}
+
+export interface SidebarGroupedRowsListProps {
+  readonly blocks: readonly SidebarGroupedRowsBlock[];
+  /** A block's chrome (its header, drop zones), holding `content`. */
+  readonly renderBlock: (blockIndex: number, content: ReactNode) => ReactNode;
+  readonly renderUnit: (blockIndex: number, unitIndex: number) => ReactNode;
+  /**
+   * Blocks (by block key) and units (by unit key) a long list renders
+   * wherever it is scrolled. A unit's block always renders with it.
+   */
+  readonly keepRenderedKeys: readonly string[];
+  /** Render every unit, as a short list does (see `SidebarRowsList`). */
+  readonly renderAll?: boolean;
+  /** Space between blocks. */
+  readonly rowGap: SidebarListRowGap;
+  /** Space between the units inside one block. */
+  readonly itemGap: SidebarListRowGap;
+  readonly className?: string;
+}
+
+/** A group header above its rows, until measured: `SidebarItemGroup`'s. */
+const ESTIMATED_GROUP_HEAD_PX = 33;
+const ESTIMATED_GROUP_TAIL_PX = 4;
+
+interface GroupedItem {
+  readonly kind: 'head' | 'unit' | 'tail' | 'gap';
+  readonly block: number;
+  /** The unit's place in its block; -1 for a head, tail or gap. */
+  readonly unit: number;
+  readonly key: string;
+  /** A row or a group's header, which Tab reaches. */
+  readonly focusStop: boolean;
+}
+
+function groupedItems(
+  blocks: readonly SidebarGroupedRowsBlock[],
+): readonly GroupedItem[] {
+  return blocks.flatMap((block, blockIndex): GroupedItem[] => [
+    {
+      kind: 'head',
+      block: blockIndex,
+      unit: -1,
+      key: `head:${block.key}`,
+      focusStop: block.header,
+    },
+    ...block.unitKeys.map(
+      (key, unitIndex): GroupedItem => ({
+        kind: 'unit',
+        block: blockIndex,
+        unit: unitIndex,
+        key: `unit:${key}`,
+        focusStop: true,
+      }),
+    ),
+    {
+      kind: 'tail',
+      block: blockIndex,
+      unit: -1,
+      key: `tail:${block.key}`,
+      focusStop: false,
+    },
+    // The space before the next block, its own item: a block that gains or
+    // loses it keeps its measured tail, which no resize would measure again.
+    ...(blockIndex < blocks.length - 1
+      ? [
+          {
+            kind: 'gap' as const,
+            block: blockIndex,
+            unit: -1,
+            key: `gap:${block.key}`,
+            focusStop: false,
+          },
+        ]
+      : []),
+  ]);
+}
+
+/** The flat item `element` belongs to: a unit, or else its block's head. */
+function groupedIndexOf(list: HTMLElement, element: EventTarget): number {
+  if (!(element instanceof Element) || !list.contains(element)) return -1;
+  const unit = element.closest<HTMLElement>('[data-index]');
+  if (unit !== null && list.contains(unit))
+    return Number(unit.dataset['index']);
+  const block = element.closest<HTMLElement>('[data-head-index]');
+  return block !== null && list.contains(block)
+    ? Number(block.dataset['headIndex'])
+    : -1;
+}
+
+/** Portal focus events an inner item has already taken (see `portalFocus`). */
+const claimedPortalFocus = new WeakSet<Event>();
+
+/** Each rendered block's rows, placed, by block key. */
+const BlockRowsContext = createContext<ReadonlyMap<string, ReactNode>>(
+  new Map(),
+);
+
+/**
+ * Where a block's chrome holds its rows. The chrome is kept between the
+ * list's own renders; the rows reach it through context.
+ */
+function BlockRows({ blockKey }: { readonly blockKey: string }): ReactNode {
+  return useContext(BlockRowsContext).get(blockKey) ?? null;
+}
+
+/**
+ * A grouped list windowed by its rows, not its blocks (CAN-8136): one
+ * virtualizer runs over every group's head, each of its row units and its
+ * tail, so an expanded group of 200 rows renders only the rows near the
+ * viewport. A block renders, header included, while any of its items does;
+ * its rows sit at their offsets inside its content, which keeps the height of
+ * every row. The 30-row threshold counts group headers as rows, so a list of
+ * many collapsed groups windows too. Below it, or with `renderAll`, every
+ * item renders through the same path, so nothing remounts across it.
+ */
+export function SidebarGroupedRowsList({
+  blocks,
+  renderBlock,
+  renderUnit,
+  keepRenderedKeys,
+  renderAll = false,
+  rowGap,
+  itemGap,
+  className,
+}: SidebarGroupedRowsListProps): JSX.Element {
+  const listRef = useRef<HTMLDivElement>(null);
+  const items = useMemo(() => groupedItems(blocks), [blocks]);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const focusedElementRef = useRef<Element | null>(null);
+  const dialogFocusRef = useRef(false);
+  const handleFocus = (event: FocusEvent<HTMLDivElement>): void => {
+    dialogFocusRef.current =
+      event.target instanceof Node &&
+      !event.currentTarget.contains(event.target);
+    if (dialogFocusRef.current) return;
+    const key = items[groupedIndexOf(event.currentTarget, event.target)]?.key;
+    if (key === undefined) return;
+    focusedElementRef.current = event.target;
+    setFocusedKey(key);
+  };
+  const handleBlur = (event: FocusEvent<HTMLDivElement>): void => {
+    const { target, currentTarget: list } = event;
+    if (target instanceof Node && !list.contains(target))
+      dialogFocusRef.current = false;
+    queueMicrotask(() => {
+      if (!target.isConnected || dialogFocusRef.current) return;
+      if (!list.contains(list.ownerDocument.activeElement)) setFocusedKey(null);
+    });
+  };
+  useLayoutEffect(() => {
+    if (focusedKey === null) return;
+    if (
+      !items.some((item) => item.key === focusedKey) ||
+      (!dialogFocusRef.current &&
+        focusedElementRef.current?.isConnected === false)
+    )
+      setFocusedKey(null);
+  });
+
+  const [scrollElement, setScrollElement] = useState<
+    HTMLElement | null | undefined
+  >(undefined);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    setScrollElement(list === null ? null : findScrollableAncestor(list));
+  }, []);
+  const scrollMargin = useScrollMargin(listRef, scrollElement ?? null);
+  const count = items.length;
+  const rowGapPx = ROW_GAP_PX[rowGap];
+  const itemGapPx = ROW_GAP_PX[itemGap];
+  const focusStops = items.filter((item) => item.focusStop).length;
+  const short = renderAll || focusStops <= WINDOWED_SIDEBAR_ROWS_MIN;
+  const focusedIndex =
+    focusedKey === null
+      ? -1
+      : items.findIndex((item) => item.key === focusedKey);
+  const kept = new Set(keepRenderedKeys);
+  const keptIndexes = items
+    .flatMap((item, index) => {
+      const block = blocks[item.block];
+      if (item.kind === 'unit')
+        return kept.has(block?.unitKeys[item.unit] ?? '') ? [index] : [];
+      return item.kind === 'head' && kept.has(block?.key ?? '') ? [index] : [];
+    })
+    .join(',');
+  const alwaysRendered = useMemo(() => {
+    if (short) return new Set(items.map((_, index) => index));
+    const stops = items.flatMap((item, index) =>
+      item.focusStop ? [index] : [],
+    );
+    const indexes = new Set<number>();
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    if (first !== undefined) indexes.add(first);
+    if (last !== undefined) indexes.add(last);
+    if (focusedIndex >= 0) {
+      indexes.add(focusedIndex);
+      // Its focus-stop neighbours, so Tab and Shift+Tab leave it either way.
+      const before = stops.filter((index) => index < focusedIndex).pop();
+      const after = stops.find((index) => index > focusedIndex);
+      if (before !== undefined) indexes.add(before);
+      if (after !== undefined) indexes.add(after);
+    }
+    for (const index of keptIndexes === '' ? [] : keptIndexes.split(','))
+      indexes.add(Number(index));
+    return indexes;
+  }, [short, items, focusedIndex, keptIndexes]);
+  const visibleRef = useRef({ start: 0, end: -1 });
+  const rangeExtractor = useCallback(
+    (range: Range): number[] => {
+      visibleRef.current = { start: range.startIndex, end: range.endIndex };
+      return [...new Set([...defaultRangeExtractor(range), ...alwaysRendered])]
+        .filter((index) => index >= 0 && index < range.count)
+        .sort((a, b) => a - b);
+    },
+    [alwaysRendered],
+  );
+  const estimateSize = useCallback(
+    (index: number): number => {
+      const item = items[index];
+      if (item === undefined) return ESTIMATED_ROW_HEIGHT_PX;
+      const grouped = blocks[item.block]?.header === true;
+      if (item.kind === 'head') return grouped ? ESTIMATED_GROUP_HEAD_PX : 0;
+      if (item.kind === 'tail') return grouped ? ESTIMATED_GROUP_TAIL_PX : 0;
+      if (item.kind === 'gap') return rowGapPx;
+      const units = blocks[item.block]?.unitKeys.length ?? 0;
+      return ESTIMATED_ROW_HEIGHT_PX + (item.unit < units - 1 ? itemGapPx : 0);
+    },
+    [items, blocks, rowGapPx, itemGapPx],
+  );
+  // A unit's size is kept per gap below it: a unit that stops being its
+  // block's last gains that gap as padding, and until it is measured again
+  // the estimate with the gap stands in, not its gapless size.
+  const getItemKey = useCallback(
+    (index: number): string => {
+      const item = items[index];
+      if (item === undefined) return String(index);
+      return item.kind === 'unit' &&
+        item.unit < (blocks[item.block]?.unitKeys.length ?? 0) - 1
+        ? `${item.key}+gap`
+        : item.key;
+    },
+    [items, blocks],
+  );
+  const virtualizer = useVirtualizer({
+    count,
+    enabled: scrollElement instanceof HTMLElement,
+    initialOffset: (): number => scrollElement?.scrollTop ?? 0,
+    getScrollElement: (): HTMLElement | null => scrollElement ?? null,
+    estimateSize,
+    getItemKey,
+    overscan: OVERSCAN_ROWS,
+    scrollMargin,
+    rangeExtractor,
+  });
+
+  // A block's head (its header) and tail (what follows its rows, and the
+  // gap to the next block) are measured from the block itself, a frame
+  // after it lays out, as rows are.
+  const measured = useRef({ virtualizer, items });
+  measured.current = { virtualizer, items };
+  const blockObserver = useMemo(() => {
+    const view = typeof window === 'undefined' ? undefined : window;
+    if (view === undefined || !('ResizeObserver' in view)) return null;
+    return new view.ResizeObserver((entries) => {
+      const current = measured.current;
+      for (const entry of entries) {
+        const wrapper = entry.target;
+        if (!(wrapper instanceof HTMLElement) || !wrapper.isConnected) continue;
+        const head = Number(wrapper.dataset['headIndex']);
+        const item = current.items[head];
+        const content = wrapper.querySelector('[data-sidebar-block-rows]');
+        if (item === undefined || content === null) continue;
+        const outer = wrapper.getBoundingClientRect();
+        if (outer.height === 0) continue;
+        const inner = content.getBoundingClientRect();
+        const tail = current.items.findIndex(
+          (candidate, index) =>
+            index > head &&
+            candidate.kind === 'tail' &&
+            candidate.block === item.block,
+        );
+        const sizes: [number, number][] = [
+          [head, inner.top - outer.top],
+          [tail, outer.bottom - inner.bottom],
+        ];
+        for (const [index, size] of sizes) {
+          const cached = current.virtualizer.measurementsCache[index];
+          if (index >= 0 && cached !== undefined && cached.size !== size)
+            current.virtualizer.resizeItem(index, size);
+        }
+      }
+    });
+  }, []);
+  useLayoutEffect(
+    () => (): void => blockObserver?.disconnect(),
+    [blockObserver],
+  );
+  const observedBlocks = useRef(new Map<string, HTMLElement>());
+  // One ref callback per block, so a render that keeps a block mounted
+  // neither unobserves nor observes it again.
+  const blockRefs = useRef(
+    new Map<string, (element: HTMLDivElement | null) => void>(),
+  );
+  const blockRef = (
+    key: string,
+  ): ((element: HTMLDivElement | null) => void) => {
+    const existing = blockRefs.current.get(key);
+    if (existing !== undefined) return existing;
+    const callback = (element: HTMLDivElement | null): void => {
+      const previous = observedBlocks.current.get(key);
+      if (previous === element) return;
+      if (previous !== undefined) blockObserver?.unobserve(previous);
+      if (element === null) {
+        observedBlocks.current.delete(key);
+        blockRefs.current.delete(key);
+        return;
+      }
+      observedBlocks.current.set(key, element);
+      blockObserver?.observe(element);
+    };
+    blockRefs.current.set(key, callback);
+    return callback;
+  };
+
+  const viewportTop = virtualizer.scrollOffset ?? 0;
+  const viewportBottom = viewportTop + (virtualizer.scrollRect?.height ?? 0);
+  const rendered = virtualizer
+    .getVirtualItems()
+    .filter(
+      (item) =>
+        alwaysRendered.has(item.index) ||
+        (item.index >= visibleRef.current.start - 1 &&
+          item.index <= visibleRef.current.end + 1) ||
+        (item.end >= viewportTop - OVERSCAN_PX &&
+          item.start <= viewportBottom + OVERSCAN_PX),
+    );
+  const renderedUnits = new Map<number, number[]>();
+  for (const virtual of rendered) {
+    const item = items[virtual.index];
+    if (item === undefined) continue;
+    const units = renderedUnits.get(item.block) ?? [];
+    if (item.kind === 'unit') units.push(virtual.index);
+    renderedUnits.set(item.block, units);
+  }
+
+  // A row's element and a block's chrome are kept for as long as the host's
+  // render functions are the same ones, so a render that only moves the
+  // window (a scroll, a measurement) re-renders neither: React skips an
+  // element it has already rendered. A host render brings new functions.
+  const elementCache = useRef({
+    renderBlock,
+    renderUnit,
+    blocks: new Map<string, ReactNode>(),
+    units: new Map<string, ReactNode>(),
+  });
+  if (
+    elementCache.current.renderBlock !== renderBlock ||
+    elementCache.current.renderUnit !== renderUnit
+  )
+    elementCache.current = {
+      renderBlock,
+      renderUnit,
+      blocks: new Map(),
+      units: new Map(),
+    };
+  const unitNode = (blockIndex: number, unitIndex: number): ReactNode => {
+    const key = blocks[blockIndex]?.unitKeys[unitIndex] ?? '';
+    const cached = elementCache.current.units.get(key);
+    if (cached !== undefined) return cached;
+    const node = renderUnit(blockIndex, unitIndex);
+    elementCache.current.units.set(key, node);
+    return node;
+  };
+  const blockNode = (blockIndex: number): ReactNode => {
+    const key = blocks[blockIndex]?.key ?? '';
+    const cached = elementCache.current.blocks.get(key);
+    if (cached !== undefined) return cached;
+    const node = renderBlock(blockIndex, <BlockRows blockKey={key} />);
+    elementCache.current.blocks.set(key, node);
+    return node;
+  };
+  // Focus entering a row's portal (a menu or dialog) reaches the row first,
+  // then its block: the innermost item claims it, so the row stays focused.
+  const portalFocus =
+    (key: string) =>
+    (event: FocusEvent<HTMLDivElement>): void => {
+      if (
+        !(event.target instanceof Node) ||
+        event.currentTarget.contains(event.target) ||
+        claimedPortalFocus.has(event.nativeEvent)
+      )
+        return;
+      claimedPortalFocus.add(event.nativeEvent);
+      setFocusedKey(key);
+    };
+  const unitPadding = (block: number, unit: number): number =>
+    unit < (blocks[block]?.unitKeys.length ?? 0) - 1 ? itemGapPx : 0;
+
+  if (scrollElement === null) {
+    return (
+      <SidebarList
+        ref={listRef}
+        role="presentation"
+        className={className}
+        rowGap={rowGap}
+        onFocus={handleFocus}
+        onBlur={handleBlur}
+      >
+        {blocks.map((block, blockIndex) => (
+          <div key={block.key}>
+            {renderBlock(
+              blockIndex,
+              <div data-sidebar-block-rows="">
+                {block.unitKeys.map((key, unitIndex) => (
+                  <div
+                    key={key}
+                    style={{
+                      paddingBottom: unitPadding(blockIndex, unitIndex),
+                    }}
+                  >
+                    {renderUnit(blockIndex, unitIndex)}
+                  </div>
+                ))}
+              </div>,
+            )}
+          </div>
+        ))}
+      </SidebarList>
+    );
+  }
+  const measurements = virtualizer.measurementsCache;
+  const placedBlocks: {
+    readonly blockIndex: number;
+    readonly key: string;
+    readonly headIndex: number;
+    readonly top: number;
+  }[] = [];
+  const blockRows = new Map<string, ReactNode>();
+  for (const [blockIndex, unitIndexes] of renderedUnits) {
+    const block = blocks[blockIndex];
+    const headIndex = items.findIndex(
+      (item) => item.kind === 'head' && item.block === blockIndex,
+    );
+    const head = measurements[headIndex];
+    if (block === undefined || head === undefined) continue;
+    const firstUnit = measurements[headIndex + 1];
+    const lastUnit = measurements[headIndex + block.unitKeys.length];
+    const contentTop = head.end;
+    const contentHeight =
+      block.unitKeys.length === 0 || lastUnit === undefined
+        ? 0
+        : lastUnit.end - (firstUnit?.start ?? contentTop);
+    placedBlocks.push({
+      blockIndex,
+      key: block.key,
+      headIndex,
+      top: head.start - scrollMargin,
+    });
+    blockRows.set(
+      block.key,
+      <div
+        data-sidebar-block-rows=""
+        className="relative"
+        style={{ height: contentHeight }}
+      >
+        {unitIndexes.map((index) => {
+          const item = items[index];
+          const unit = measurements[index];
+          if (item === undefined || unit === undefined) return null;
+          return (
+            <div
+              key={item.key}
+              ref={virtualizer.measureElement}
+              data-index={index}
+              onFocus={portalFocus(item.key)}
+              className="absolute inset-x-0"
+              style={{
+                top: unit.start - contentTop,
+                paddingBottom: unitPadding(blockIndex, item.unit),
+              }}
+            >
+              {unitNode(blockIndex, item.unit)}
+            </div>
+          );
+        })}
+      </div>,
+    );
+  }
+  return (
+    <SidebarList
+      ref={listRef}
+      role="presentation"
+      className={className === undefined ? 'relative' : `${className} relative`}
+      rowGap={rowGap}
+      style={{
+        height:
+          scrollElement === undefined
+            ? items.reduce((sum, _, index) => sum + estimateSize(index), 0)
+            : virtualizer.getTotalSize(),
+      }}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+    >
+      <BlockRowsContext.Provider value={blockRows}>
+        {scrollElement === undefined
+          ? null
+          : placedBlocks.map(({ blockIndex, key, headIndex, top }) => (
+              <div
+                key={key}
+                ref={blockRef(key)}
+                data-head-index={headIndex}
+                onFocus={portalFocus(`head:${key}`)}
+                // `top`, not a transform: the desktop rail finds the selected
+                // row by its offsetTop, which a transform would not move.
+                className="absolute inset-x-0"
+                style={{ top }}
+              >
+                {blockNode(blockIndex)}
+              </div>
+            ))}
+      </BlockRowsContext.Provider>
     </SidebarList>
   );
 }

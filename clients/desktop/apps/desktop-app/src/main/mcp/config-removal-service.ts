@@ -80,8 +80,8 @@ export class McpOrdinaryRemovalError extends Error {
   ) {
     super(
       effects === 'none'
-        ? 'Device MCP removal was refused before cleanup. Inspect removal to choose a repair.'
-        : 'Device MCP removal is incomplete. Some cleanup may have applied; inspect removal before retrying.',
+        ? "Couldn't delete this MCP server safely, so nothing changed. Use repair to check it and remove it."
+        : "Couldn't finish deleting this MCP server, and some steps may have run. Use repair to check it before you try again.",
     );
     this.name = 'McpOrdinaryRemovalError';
     this.serverUnlinked = phase === 'indexUpdate';

@@ -32,6 +32,7 @@ import {
   type ProvenanceChatReadDecider,
 } from '../pipelines/workflow-provenance-reads';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { AgentArtifactChangedField } from '@canopy/protocol/agent-artifacts';
 import {
   analyzeSkillCapabilityPackage,
@@ -1058,6 +1059,17 @@ async function skillAction(
           'You do not have permission to delete this shared skill.',
         );
       await deleteSharedSkill({ skillId: action.skillId });
+      // Its link on this computer goes too, with any a pending rename saved,
+      // as the IPC delete clears it. A retry would stop at the cloud's 404,
+      // so a failure here says the shared copy is already gone.
+      try {
+        await skillService.clearSkillRemoteMetadataByRemoteId(action.skillId);
+      } catch {
+        return failure(
+          'validation_failed',
+          "The shared copy was deleted, but its link on this computer couldn't be cleared.",
+        );
+      }
       return ok({ skillId: action.skillId, deleted: true });
     }
     default:
@@ -1928,7 +1940,9 @@ function automationTarget(activity: ScheduledActivity): string {
   const action = activity.action;
   switch (action.type) {
     case 'app_advisor_prompt':
-      return ORCHESTRATOR_LABEL;
+      return action.botId === undefined || action.botId === APP_ADVISOR_BOT_ID
+        ? ORCHESTRATOR_LABEL
+        : `Bot ${action.botId}`;
     case 'standalone_prompt':
       return `cowork project ${action.chatProjectId}`;
     case 'worktree_prompt':

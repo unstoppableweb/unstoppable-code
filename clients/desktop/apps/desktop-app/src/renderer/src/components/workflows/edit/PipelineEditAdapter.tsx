@@ -1,5 +1,4 @@
 import { ControlButton } from '@canopy/ui-shared/components';
-import { Surface } from '@canopy/ui-shared/components';
 import { hasOnlyLocalPipelineTriggers } from '@canopy/protocol/pipelines';
 import {
   projectWorkflowStack,
@@ -35,6 +34,9 @@ import {
   InlineTextInput,
   Notice,
 } from '@canopy/ui-shared/components';
+import { TreeListToggle } from '@canopy/ui-shared/primitives';
+import { copyDesignerViewChoice } from '@canopy/ui-app/workflows/designer';
+import { desktopDesignerViewPersistence } from '../../pipeline/designer-view-persistence';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useAutomationsStore } from '@/stores/automationsStore';
@@ -46,9 +48,11 @@ import {
 } from '@/lib/workflows/pipeline-automations';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { pipelineInfoToDocumentLocator } from '@/lib/pipelineDocument';
+import { MarketplaceShareDetails } from '../../plugins/MarketplaceShareDetails';
 import {
   pipelineEditLinkFromLocator,
   workflowEditKey,
+  workflowViewPreferenceKey,
   type WorkflowEditTarget,
 } from '@/lib/workflows/edit-target';
 import { useChatStore } from '@/stores/chatStore';
@@ -189,6 +193,9 @@ function PipelineNameEditor({
  */
 const SEND_AS_TARGET_CHANGED =
   'A schedule’s target changed while saving. Check “Send as” on the send steps, then save again.';
+// CAN-5782: a schedule failed after the workflow saved on its edited inputs.
+const SCHEDULE_UNWRITTEN_AFTER_SAVE =
+  'The workflow is saved, so fix this schedule before it runs: until then it keeps its old inputs.';
 
 export function PipelineEditAdapter({
   target,
@@ -231,7 +238,17 @@ export function PipelineEditAdapter({
           pipelineInfoToDocumentLocator(saved, target.cwd),
         ),
       };
-      if (wasDraft) replaceSavedDraft(targetKey, savedTarget);
+      if (wasDraft) {
+        const savedViewKey = workflowViewPreferenceKey(saved);
+        if (savedViewKey !== null) {
+          copyDesignerViewChoice(
+            targetKey,
+            savedViewKey,
+            desktopDesignerViewPersistence,
+          );
+        }
+        replaceSavedDraft(targetKey, savedTarget);
+      }
       // After the swap, and only while the saved workflow is still shown: a
       // save from the unsaved-changes prompt goes where the person chose,
       // and the queued schedule is dropped. A schedule starts the workflow
@@ -449,6 +466,7 @@ export function PipelineEditAdapter({
     agentGranted,
     saveAll: saveSchedules,
     pendingScheduleInputs,
+    botGroupRefusal,
   } = schedules;
   const { save: saveSendAs } = sendAs;
   const {
@@ -511,6 +529,19 @@ export function PipelineEditAdapter({
         const message = SEND_AS_REQUIRED;
         setSaveFailure(message);
         return { ok: false, message };
+      }
+      // CAN-7401: before anything is written, no schedule of this workflow,
+      // edited or not, may run a grouped Bot entry step in a custom Bot.
+      // The refused schedule shows why, so the page doesn't (CAN-8559).
+      if (withSchedules) {
+        const refusal = botGroupRefusal(pipelineForSave);
+        if (refusal !== undefined) {
+          const shown = useNavigationStore.getState().workflowEdit;
+          if (shown !== undefined && workflowEditKey(shown) === targetKey) {
+            setSection('trigger');
+          }
+          return { ok: false, message: refusal };
+        }
       }
       let pendingSent = false;
       // CAN-8148: whether this save stored the definition, so a later
@@ -584,10 +615,16 @@ export function PipelineEditAdapter({
       if (!scheduled.ok && scheduled.message !== undefined) {
         // CAN-5782: the workflow saved on the schedules' edited inputs; one
         // that didn't save keeps inputs its trigger may no longer accept.
-        const message = pendingSent
-          ? `${scheduled.message} The workflow is saved, so fix this schedule before it runs: until then it keeps its old inputs.`
-          : scheduled.message;
-        setSaveFailure(message);
+        // CAN-8559: a schedule that shows its own reason isn't repeated here.
+        if (scheduled.onSchedule !== true) {
+          setSaveFailure(
+            pendingSent
+              ? `${scheduled.message} ${SCHEDULE_UNWRITTEN_AFTER_SAVE}`
+              : scheduled.message,
+          );
+        } else if (pendingSent) {
+          setSaveFailure(SCHEDULE_UNWRITTEN_AFTER_SAVE);
+        }
         const shown = useNavigationStore.getState().workflowEdit;
         if (shown !== undefined && workflowEditKey(shown) === targetKey) {
           setSection('trigger');
@@ -598,6 +635,7 @@ export function PipelineEditAdapter({
     [
       agentGranted,
       askGrant,
+      botGroupRefusal,
       getSavedPipeline,
       pendingScheduleInputs,
       setPendingScheduleInputs,
@@ -1081,6 +1119,16 @@ export function PipelineEditAdapter({
         view={session.readDetailView}
         onViewChange={session.setReadDetailView}
       />
+      {session.readDetailView === 'designer' && (
+        <TreeListToggle
+          dataTestId="workflow-designer-view"
+          label="Designer view"
+          treeLabel="Tree"
+          listLabel="List"
+          value={session.designerView}
+          onChange={session.setDesignerView}
+        />
+      )}
     </div>
   ) : session.pipeline ? (
     <div
@@ -1097,6 +1145,16 @@ export function PipelineEditAdapter({
         open={session.settingsOpen}
         onToggle={session.toggleSettings}
       />
+      {session.mainView === 'designer' && (
+        <TreeListToggle
+          dataTestId="workflow-designer-view"
+          label="Designer view"
+          treeLabel="Tree"
+          listLabel="List"
+          value={session.designerView}
+          onChange={session.setDesignerView}
+        />
+      )}
       <div className="flex-1" />
       {session.showHistoryControls && (
         <PipelineHistoryControls
@@ -1154,10 +1212,9 @@ export function PipelineEditAdapter({
             offerSharedDuplicate={offerSharedDuplicate}
             pageDirty={sessionIsDirty}
           >
-            <Surface
-              variant="outline"
-              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
+            {/* Edge to edge under the toolbar: the canvas, the outline and
+                the details panel draw their own boundaries. */}
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
               <PipelineEditorBody
                 session={bodySession}
                 returnToEntryId={target.returnToEntryId}
@@ -1171,7 +1228,7 @@ export function PipelineEditAdapter({
                 stepSendAs={sendAs.step}
                 triggerFacts={triggerFacts}
               />
-            </Surface>
+            </div>
           </PipelineEditorNotices>
         </div>
       );
@@ -1254,6 +1311,21 @@ export function PipelineEditAdapter({
         targetKey={targetKey}
         // The page's bar (CAN-4319) holds the way back and the actions.
         pageBar={{ actionsTarget: pipelines.editActionsTarget }}
+        secondaryActions={
+          info?.source === 'shared' && info.remoteId ? (
+            <MarketplaceShareDetails
+              key={info.remoteId}
+              kind="pipeline"
+              itemId={info.remoteId}
+              name={info.name}
+              readFacts={{
+                shareScope: info.shareScope,
+                publicShare: info.publicShare,
+              }}
+              presentation="dialog"
+            />
+          ) : undefined
+        }
         notices={
           // The editor shows its own load, save and Raw errors on Definition.
           saveFailure !== null &&

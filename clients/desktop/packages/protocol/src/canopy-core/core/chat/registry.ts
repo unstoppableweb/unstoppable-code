@@ -101,6 +101,17 @@ const CoreChatForkResultSchema = CoreChatLifecycleResultSchema.extend({
   chat: CoreCloudRecordSchema.optional(),
 });
 
+/**
+ * `core.chat.create`'s result. At revision 2 the web core also answers the
+ * chat and, for a create into a sidebar group, the groups, as
+ * `POST /cloud/workspaces/:id/chats` sends them (CAN-6924); the desktop core
+ * never sets them.
+ */
+const CoreChatCreateResultSchema = CoreChatLifecycleResultSchema.extend({
+  chat: CoreCloudRecordSchema.optional(),
+  itemGroups: CoreCloudRecordSchema.optional(),
+});
+
 export const CORE_CHAT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.create': defineCanopyInstruction({
@@ -109,7 +120,7 @@ export const CORE_CHAT_INSTRUCTION_DEFINITIONS =
       version: 1,
       placement: 'core-only',
       params: CoreChatCreateParamsSchema,
-      result: CoreChatLifecycleResultSchema,
+      result: CoreChatCreateResultSchema,
       error: CoreChatLifecycleErrorSchema,
       idempotency: 'keyed',
       requiredGrants: ['core.chat.write'],

@@ -40,7 +40,7 @@ const SHORTCUT_ENTRIES: readonly DesktopSettingsSearchEntry[] =
       }),
   );
 
-/** Search entries for the general, appearance, shortcuts, privacy, remote tabs. */
+/** Search entries for the general, appearance, shortcuts, voice, privacy, remote tabs. */
 export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'general-launch-at-login',
@@ -57,7 +57,41 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords:
       'This computer enable dictation voice on-device speech recognition permissions microphone speech model',
     scrollTo: 'settings-dictation',
-    shown: (facts) => facts.dictation,
+    shown: (facts) => facts.dictation && !facts.voice,
+  },
+  // The Voice tab (CAN-8467): read aloud, its voices, and Dictation.
+  {
+    id: 'voice-dictation',
+    label: 'Dictation',
+    tabId: 'voice',
+    keywords:
+      'Voice enable dictation on-device speech recognition permissions microphone speech model',
+    scrollTo: 'settings-dictation',
+    shown: (facts) => facts.dictation && facts.voice,
+  },
+  {
+    id: 'voice-picker',
+    label: 'Voice',
+    tabId: 'voice',
+    keywords: 'Read aloud speaker text to speech narrator preview listen',
+    scrollTo: 'voice-picker-row',
+    shown: (facts) => facts.voice,
+  },
+  {
+    id: 'voice-speed',
+    label: 'Speaking speed',
+    tabId: 'voice',
+    keywords: 'Read aloud rate pace faster slower',
+    scrollTo: 'voice-speed-row',
+    shown: (facts) => facts.voice,
+  },
+  {
+    id: 'voice-models',
+    label: 'Speech models',
+    tabId: 'voice',
+    keywords: 'Voice voices download remove offline Kokoro',
+    scrollTo: 'voice-model-row',
+    shown: (facts) => facts.voice,
   },
   {
     id: 'general-auto-update',

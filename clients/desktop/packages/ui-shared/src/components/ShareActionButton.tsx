@@ -210,6 +210,37 @@ export function ShareActionButton({
   return <Tooltip label={SHARE_ACTION_LABEL}>{button}</Tooltip>;
 }
 
+/**
+ * The space an `inline` Share button takes, kept empty while its state is
+ * unknown (CAN-8327). A chat card that reserves it doesn't move when the
+ * state arrives mid-scroll: the button takes the space instead. It is the
+ * same button, so the space always fits, hidden from sight, pointer, focus
+ * and screen readers.
+ */
+export function InlineShareActionSpace({
+  dataTestId,
+}: {
+  readonly dataTestId?: string;
+}): JSX.Element {
+  return (
+    <span
+      aria-hidden
+      className="invisible inline-flex shrink-0"
+      data-testid={dataTestId}
+    >
+      <Button
+        variant={PLACEMENT_VARIANT.inline}
+        size="compact"
+        tabIndex={-1}
+        onClick={noop}
+      >
+        <ShareIcon size="sm" aria-hidden />
+        {SHARE_ACTION_LABEL}
+      </Button>
+    </span>
+  );
+}
+
 export interface MarketplaceShareButtonProps {
   /** Omitted when the host has no sharing capability: nothing renders. */
   action: MarketplaceShareAction | undefined;

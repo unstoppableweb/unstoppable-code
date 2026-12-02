@@ -95,12 +95,13 @@ jest.mock('../../antigravity/models', () => ({
   },
 }));
 
-// No user copy on PATH: status depends only on the managed copy. Each
-// lookup is counted, so a case can prove a read never resolved the CLI.
+// Count lookups so a case can prove a read never resolved the CLI.
 let mockResolutions = 0;
+let mockUserCopy: string | undefined;
 jest.mock('@canopy/desktop-shared/node/antigravity/runtime-resolution', () => ({
   resolveAntigravityExecutable: (): Promise<string> => {
     mockResolutions += 1;
+    if (mockUserCopy) return Promise.resolve(mockUserCopy);
     return Promise.reject(
       new Error('Install Antigravity CLI 1.5.17, then refresh Google models.'),
     );
@@ -124,7 +125,9 @@ jest.mock('@canopy/desktop-shared/node/managed-runtime/verification', () => {
   };
 });
 
+import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigravity/runtime-metadata';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { prepareAntigravitySignInRuntime } from '../../antigravity/connection';
 import { registerAntigravityRuntimeHandlers } from '../antigravity-runtime';
 import { createDesktopProviderHost } from '../../agent-providers/desktop-provider-host';
 import {
@@ -309,6 +312,93 @@ afterEach(async () => {
 });
 
 describe('Antigravity managed runtime owner', () => {
+  it.each(['pinned', 'older'])(
+    'sign-in reuses a %s user CLI only if its bytes match the release',
+    async (contents) => {
+      const served = await archive('pinned');
+      pin(served);
+      body = (): BodyInit => served.bytes;
+      const external = mkdtempSync(join(tmpdir(), 'agy-path-'));
+      try {
+        mockUserCopy = join(external, 'agy');
+        writeFileSync(mockUserCopy, contents, { mode: 0o755 });
+        const onInstall = jest.fn();
+        for (const id of ['first', 'second']) {
+          await prepareAntigravitySignInRuntime(
+            id,
+            AbortSignal.timeout(10_000),
+            onInstall,
+          );
+        }
+        expect(downloads).toBe(contents === 'pinned' ? 0 : 1);
+        expect(onInstall).toHaveBeenCalledTimes(downloads);
+        expect(readFileSync(mockUserCopy, 'utf8')).toBe(contents);
+        if (downloads)
+          expect(
+            readFileSync(
+              join(mockRoot, ANTIGRAVITY_RUNTIME_VERSION, 'antigravity'),
+              'utf8',
+            ),
+          ).toBe('pinned');
+      } finally {
+        mockUserCopy = undefined;
+        rmSync(external, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('cancels a download started by sign-in and can try again', async () => {
+    const served = await archive('pinned');
+    pin(served);
+    const release = stalledRelease(served);
+    const controller = new AbortController();
+    const pending = prepareAntigravitySignInRuntime(
+      'cancel',
+      controller.signal,
+      jest.fn(),
+    );
+    await release.requested;
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    expect(readdirSync(mockRoot)).toEqual([]);
+    body = (): BodyInit => served.bytes;
+    await prepareAntigravitySignInRuntime(
+      'retry',
+      AbortSignal.timeout(10_000),
+      jest.fn(),
+    );
+    expect(downloads).toBe(2);
+  });
+
+  it('starts a fresh download when sign-in is replaced during installation', async () => {
+    const served = await archive('pinned');
+    pin(served);
+    const requested = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    jest.mocked(globalThis.fetch).mockImplementationOnce(async (url) => {
+      requested.resolve();
+      await release.promise;
+      return fakeRelease(url);
+    });
+    body = (): BodyInit => served.bytes;
+    const controller = new AbortController();
+    const pending = prepareAntigravitySignInRuntime(
+      'cancel',
+      controller.signal,
+      jest.fn(),
+    );
+    await requested.promise;
+    controller.abort();
+    const cancelled = expect(pending).rejects.toThrow();
+    const replacement = prepareAntigravitySignInRuntime(
+      'retry',
+      AbortSignal.timeout(10_000),
+      release.resolve,
+    );
+    await Promise.all([cancelled, replacement]);
+    expect(downloads).toBe(2);
+  });
+
   it('installs the managed runtime and reports installed managed', async () => {
     const served = await archive('#!/bin/sh\necho agy 1.5.17\n');
     pin(served);

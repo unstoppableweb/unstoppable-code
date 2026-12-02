@@ -26,12 +26,15 @@ import {
   type AutomationPipelineDocumentResult,
 } from '@/lib/pipelineDocument';
 import { workspaceOwnerContext } from '@/lib/automationContextScope';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import {
   notifyShareCompleted,
   reportSkillShareNudgeResolution,
   useShareRequestStore,
+  type ShareHostScope,
   type ShareRequest,
 } from '@/stores/shareRequestStore';
 
@@ -50,6 +53,120 @@ const SharePluginModal = lazy(() =>
     default: module.SharePluginModal,
   })),
 );
+
+const PERSONAL_WORK_CONTEXT: WorkspaceContext = { kind: 'personal' };
+
+/**
+ * The window a host serves. It decides both what the host can share and
+ * where it finds an artifact project's work owner (CAN-8225), so the two
+ * can't be combined wrongly.
+ *
+ * - `main`: every kind. The owner comes from the window's projects list,
+ *   which the main window keeps current through its ownership-change events;
+ *   a project it doesn't list keeps the selected navigation context.
+ * - `orchestrator`: artifacts only (skills, plugins and pipelines need the
+ *   main window's inventory and editors). The window keeps no projects list
+ *   and no navigation context, so the owner comes from a read of main's
+ *   sidebar items for each request. `projectsLoad` keeps its delivered-items
+ *   baseline per sender, so this read never moves the main window's save
+ *   baseline, and the Orchestrator window never saves projects. A project the
+ *   read doesn't list can't be placed, so the request is released rather
+ *   than guessed. Compatibility debt, tracked in CAN-8583: a narrow owner
+ *   read (one workspace's `owner`) would avoid running main's sidebar load.
+ */
+export type ChatShareHostWindow = 'main' | 'orchestrator';
+
+const HOST_SCOPE: Readonly<Record<ChatShareHostWindow, ShareHostScope>> = {
+  main: 'all',
+  orchestrator: 'artifacts',
+};
+
+/** How long the Orchestrator window waits for the owner before giving up. */
+const OWNER_READ_TIMEOUT_MS = 10_000;
+
+type ArtifactOwnerRead =
+  | { readonly status: 'found'; readonly context: WorkspaceContext }
+  | { readonly status: 'unresolved' };
+
+/**
+ * One read of main's sidebar items at a time: shares started while one is
+ * in flight wait for it instead of starting another load in main. A read
+ * older than the timeout is never joined, so one that hangs doesn't hold
+ * every later share to its fate.
+ */
+let sidebarItemsRead: {
+  readonly read: ReturnType<typeof window.api.loadProjects>;
+  readonly startedAt: number;
+} | null = null;
+function readSidebarItems(): ReturnType<typeof window.api.loadProjects> {
+  if (
+    sidebarItemsRead !== null &&
+    Date.now() - sidebarItemsRead.startedAt < OWNER_READ_TIMEOUT_MS
+  )
+    return sidebarItemsRead.read;
+  const read = window.api.loadProjects();
+  const slot = { read, startedAt: Date.now() };
+  sidebarItemsRead = slot;
+  const settle = (): void => {
+    if (sidebarItemsRead === slot) sidebarItemsRead = null;
+  };
+  read.then(settle, settle);
+  return read;
+}
+
+async function readArtifactOwner(
+  projectId: string,
+  isCurrent: () => boolean,
+): Promise<ArtifactOwnerRead> {
+  let timer: number | undefined;
+  try {
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => {
+        reject(new Error('Reading the project owner timed out.'));
+      }, OWNER_READ_TIMEOUT_MS);
+    });
+    const { items } = await Promise.race([readSidebarItems(), timedOut]);
+    const project = items.find((item) => item.id === projectId);
+    return project === undefined
+      ? { status: 'unresolved' }
+      : { status: 'found', context: workspaceOwnerContext(project) };
+  } catch (error: unknown) {
+    // The request is released with a toast; the cause is recorded here, but
+    // only while someone still waits for it.
+    if (isCurrent()) reportClientAppError(error);
+    return { status: 'unresolved' };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * The artifact's work owner, or undefined to keep the selected navigation
+ * context: personal for a Bot workspace, the read's answer in a window that
+ * reads it, otherwise the projects list's entry.
+ */
+function resolveArtifactWorkContext({
+  isBot,
+  readsOwner,
+  artifactOwner,
+  storeProject,
+}: {
+  readonly isBot: boolean;
+  readonly readsOwner: boolean;
+  readonly artifactOwner: ArtifactOwnerRead | null;
+  readonly storeProject:
+    | Parameters<typeof workspaceOwnerContext>[0]
+    | undefined;
+}): WorkspaceContext | undefined {
+  if (isBot) return PERSONAL_WORK_CONTEXT;
+  if (readsOwner)
+    return artifactOwner?.status === 'found'
+      ? artifactOwner.context
+      : undefined;
+  return storeProject === undefined
+    ? undefined
+    : workspaceOwnerContext(storeProject);
+}
 
 export const SHARE_TARGET_UNRESOLVED_MESSAGE =
   "Couldn't open sharing for this item.";
@@ -118,12 +235,18 @@ function ShareRequestGate({
  * details, the activity rail, the usage nudge and the agent action all ask
  * `shareRequestStore`, and this host opens the common skill or plugin dialog.
  *
- * It owns the sign-in gate, so a window without it (the App Advisor window)
- * offers no chat-side Share. Every asynchronous step is tied to the request
- * id: a newer request replaces the current one, and a stale gate, load or
- * callback can neither open nor clear its replacement.
+ * It owns the sign-in gate. The Orchestrator window mounts it with
+ * `hostWindow="orchestrator"`: see {@link ChatShareHostWindow}. Every
+ * asynchronous step is tied to the request id: a newer request replaces the
+ * current one, and a stale gate, load or callback can neither open nor clear
+ * its replacement.
  */
-export function ChatShareHost(): JSX.Element {
+export function ChatShareHost({
+  hostWindow = 'main',
+}: {
+  readonly hostWindow?: ChatShareHostWindow;
+} = {}): JSX.Element {
+  const scope = HOST_SCOPE[hostWindow];
   const request = useShareRequestStore((state) => state.request);
   // An artifact source resolves in main, not against the installed inventory.
   const data = useChatShareData(
@@ -136,11 +259,51 @@ export function ChatShareHost(): JSX.Element {
     request?.target.kind === 'artifact'
       ? request.target.source.projectId
       : null;
-  const artifactProject = useProjectsStore((state) =>
-    artifactProjectId === null
+  // A Bot's workspace has no owning organization (the Bot registry carries
+  // none, and org memory treats Bot projects as ownerless): it is the
+  // person's own.
+  const artifactIsBot =
+    artifactProjectId !== null && isBotProjectId(artifactProjectId);
+  const readsOwner =
+    hostWindow === 'orchestrator' &&
+    artifactProjectId !== null &&
+    !artifactIsBot;
+  const storeProject = useProjectsStore((state) =>
+    hostWindow !== 'main' || artifactProjectId === null
       ? undefined
       : state.projects.find((project) => project.id === artifactProjectId),
   );
+  // The read is tied to its request: the dialog waits for it, and a read
+  // that can't place the project releases the request.
+  const [ownerRead, setOwnerRead] = useState<{
+    readonly requestId: string;
+    readonly owner: ArtifactOwnerRead;
+  } | null>(null);
+  const requestIdForOwner = request?.id ?? null;
+  useEffect(() => {
+    if (!readsOwner || requestIdForOwner === null || artifactProjectId === null)
+      return undefined;
+    let current = true;
+    void readArtifactOwner(artifactProjectId, () => current).then((owner) => {
+      if (current) setOwnerRead({ requestId: requestIdForOwner, owner });
+    });
+    return (): void => {
+      current = false;
+    };
+  }, [artifactProjectId, readsOwner, requestIdForOwner]);
+  const artifactOwner =
+    ownerRead !== null && ownerRead.requestId === requestIdForOwner
+      ? ownerRead.owner
+      : null;
+  const artifactOwnerPending = readsOwner && artifactOwner === null;
+  const artifactOwnerFailed =
+    readsOwner && artifactOwner?.status === 'unresolved';
+  const artifactWorkContext = resolveArtifactWorkContext({
+    isBot: artifactIsBot,
+    readsOwner,
+    artifactOwner,
+    storeProject,
+  });
   /** The request whose sign-in gate let it through. */
   const [gatePassedId, setGatePassedId] = useState<string | null>(null);
   /** Bumped when the originating window goes away, to re-pick the document. */
@@ -161,12 +324,12 @@ export function ChatShareHost(): JSX.Element {
 
   useEffect(() => {
     mounted.current = true;
-    const unregister = useShareRequestStore.getState().registerHost();
+    const unregister = useShareRequestStore.getState().registerHost(scope);
     return (): void => {
       mounted.current = false;
       unregister();
     };
-  }, []);
+  }, [scope]);
 
   const requestId = request?.id ?? null;
   const requestKind = request?.target.kind ?? null;
@@ -244,12 +407,13 @@ export function ChatShareHost(): JSX.Element {
   // inventory that is still loading keeps waiting; one that failed to load
   // cannot resolve either.
   const unresolvable =
-    resolution !== null &&
-    (resolution.status === 'ineligible' ||
-      (resolution.status === 'unknown' &&
-        (requestKind === 'skill'
-          ? data.skillsSettled
-          : data.marketplacesSettled)));
+    artifactOwnerFailed ||
+    (resolution !== null &&
+      (resolution.status === 'ineligible' ||
+        (resolution.status === 'unknown' &&
+          (requestKind === 'skill'
+            ? data.skillsSettled
+            : data.marketplacesSettled))));
   useEffect(() => {
     if (!unresolvable || requestId === null) return;
     if (useShareRequestStore.getState().request?.id !== requestId) return;
@@ -262,10 +426,10 @@ export function ChatShareHost(): JSX.Element {
   }, [requestId, unresolvable]);
 
   // An artifact request needs this window's shared artifact host
-  // (CAN-8018). The host is mounted with the main window, so a missing one
-  // only happens in a window with no dialog to confirm in: release the
-  // request there. A host with creation off opens the shared dialog, which
-  // says sharing isn't available.
+  // (CAN-8018). The main and Orchestrator windows both mount one, so a
+  // missing one only happens in a window with no dialog to confirm in:
+  // release the request there. A host with creation off opens the shared
+  // dialog, which says sharing isn't available.
   const artifactHostMissing =
     request !== null &&
     gatePassed &&
@@ -402,7 +566,9 @@ export function ChatShareHost(): JSX.Element {
     request &&
     gatePassed &&
     request.target.kind === 'artifact' &&
-    sharedArtifactsHost !== null
+    sharedArtifactsHost !== null &&
+    !artifactOwnerPending &&
+    !artifactOwnerFailed
   ) {
     const target = liveDocument(request.ownerDocument);
     const ownerDocument = target === document ? undefined : target;
@@ -420,9 +586,9 @@ export function ChatShareHost(): JSX.Element {
         source={request.target.source}
         title={request.target.title}
         titleSuggested={request.target.titleSuggested === true}
-        {...(artifactProject === undefined
+        {...(artifactWorkContext === undefined
           ? {}
-          : { workContext: workspaceOwnerContext(artifactProject) })}
+          : { workContext: artifactWorkContext })}
         onClose={() => finishArtifact(request)}
         onOpened={() => handleOpened(request)}
         onShareChanged={() => {

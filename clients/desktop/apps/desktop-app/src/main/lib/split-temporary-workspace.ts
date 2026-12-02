@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type { W5CommitOptions } from './w5-commit-scope';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
 import {
   runW5BoundaryOperation,
@@ -1398,9 +1399,15 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
         hooks,
       );
       if (rollbackErrors.length === 0) {
-        await removeCreatedWorkspaces(createdWorkspaceIds, {
+        const preserved = await removeCreatedWorkspaces(createdWorkspaceIds, {
           ownClaims: destinationClaims,
         });
+        if (
+          attempt &&
+          error instanceof LocalSandboxStateError &&
+          !preserved.length
+        )
+          throw attempt.confirmEffectsAbsent(error);
       } else {
         throw splitFastPhaseRollbackError(error, rollbackErrors);
       }

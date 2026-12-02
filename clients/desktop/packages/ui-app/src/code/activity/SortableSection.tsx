@@ -44,13 +44,13 @@ export interface SortableSectionProps {
   readonly children?: ReactNode;
 }
 
-function isPointerDragListener(
+export function isPointerDragListener(
   listener: unknown,
 ): listener is PointerEventHandler<HTMLDivElement> {
   return typeof listener === 'function';
 }
 
-function isKeyboardDragListener(
+export function isKeyboardDragListener(
   listener: unknown,
 ): listener is KeyboardEventHandler<HTMLButtonElement> {
   return typeof listener === 'function';

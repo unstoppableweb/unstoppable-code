@@ -220,10 +220,6 @@ export function SharedAutomationPreview({
           </SettingsRowsGroup>
         </SettingsRowsSection>
 
-        {/* The public link belongs to the share, not to the local automation,
-          so it is managed from the shared-resource preview — the same
-          placement `PipelinePublicShareRow` uses. Both inputs are already on
-          the fetched detail, so this costs no extra request. */}
         <AutomationPublicShareRow
           remoteId={detail.id}
           facts={detail}

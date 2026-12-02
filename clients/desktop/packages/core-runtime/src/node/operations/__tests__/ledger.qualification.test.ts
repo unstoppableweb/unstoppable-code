@@ -33,7 +33,10 @@ import {
   type OperationAcceptRequest,
   type OperationLedgerBackupOptions,
 } from '../ledger';
-import { createDaemonOperationService } from '../daemon-ledger';
+import {
+  createDaemonOperationService,
+  DAEMON_OPERATION_LEDGER_BACKUP_RETRY_AFTER_MS,
+} from '../daemon-ledger';
 import {
   assertRowWritable,
   persistNamespaceBackupRecord,
@@ -718,12 +721,14 @@ describe('operation ledger rollback and first-open backup (CAN-7655)', () => {
     const attempt = async (
       at: string,
       syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>,
+      clock: () => number,
     ): Promise<unknown> => {
-      const service = (
-        createDaemonOperationService as unknown as (
-          options: Record<string, unknown>,
-        ) => ReturnType<typeof createDaemonOperationService>
-      )({ dataRoot: at, ownership: DAEMON_OWNED, syncDirectory });
+      const service = createDaemonOperationService({
+        dataRoot: at,
+        ownership: DAEMON_OWNED,
+        syncDirectory,
+        clock,
+      });
       try {
         await service.list({ limit: 1 });
         return null;
@@ -742,7 +747,8 @@ describe('operation ledger rollback and first-open backup (CAN-7655)', () => {
         cpSync(dir, at, { recursive: true });
         const fs = crashFs(at, strictFlush);
         fs.crashBefore(crash);
-        const failure = await attempt(at, fs.syncDirectory);
+        const crashedAt = Date.now();
+        const failure = await attempt(at, fs.syncDirectory, () => crashedAt);
         if (crash === undefined) return [...fs.flushed];
         if (
           !(
@@ -754,7 +760,15 @@ describe('operation ledger rollback and first-open backup (CAN-7655)', () => {
           return `crash before flush ${String(crash)}: the attempt ended with ${failure === null ? 'success' : failure instanceof Error ? failure.message : JSON.stringify(failure)}`;
         const image = fs.durableImage();
         scratch.push(image);
-        const retried = await attempt(image, strictFlush);
+        // The retry comes a backup retry window later. A copy's name is its
+        // second plus a 2-byte random suffix, so a retry in the same second
+        // collides with the crashed attempt's copy 1 time in 65,536 and is
+        // refused rather than overwrite it.
+        const retried = await attempt(
+          image,
+          strictFlush,
+          () => crashedAt + DAEMON_OPERATION_LEDGER_BACKUP_RETRY_AFTER_MS,
+        );
         if (retried !== null)
           return `crash before flush ${String(crash)}: the retry failed with ${retried instanceof Error ? retried.message : JSON.stringify(retried)}`;
         const backup = JSON.parse(

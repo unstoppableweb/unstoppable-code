@@ -39,6 +39,7 @@ export type FileTreeMenuKey =
   | 'open-in-app'
   | 'mention'
   | 'start-page'
+  | 'share-folder-as-site'
   | 'share-as-artifact'
   | 'cut'
   | 'copy'
@@ -64,7 +65,10 @@ export interface FileTreeMenuLabels {
   readonly mention: string;
   readonly setStartPage: string;
   readonly removeStartPage: string;
-  /** Shares a file; a folder's row reads `shareFolderAsSite`. */
+  /**
+   * Shares a file; a folder's row reads `shareFolderAsSite`, as does an
+   * `index.html`'s row for its folder.
+   */
   readonly shareAsArtifact: string;
   readonly shareFolderAsSite: string;
   readonly cut: string;
@@ -132,6 +136,15 @@ export interface FileTreeMenuOptions {
     readonly onSelect: () => void;
     readonly disabledReason?: string;
   };
+  /**
+   * For an `index.html` below its file root: share the folder it sits in as
+   * a site, listed before `shareAsArtifact`. Ignored for folders, whose own
+   * row is `shareAsArtifact`.
+   */
+  readonly shareFolderAsSite?: {
+    readonly onSelect: () => void;
+    readonly disabledReason?: string;
+  };
   readonly onCut?: () => void;
   readonly onCopy?: () => void;
   readonly onPaste?: () => void;
@@ -190,6 +203,7 @@ export function deriveFileTreeMenuItems(
   const isFolder = options.targetKind === 'folder';
   const openIcon = <FileIcon />;
   const copyIcon = <CopyIcon />;
+  const shareIcon = <ShareIcon />;
   const rows: FileTreeMenuRow[] = [];
   const add = (
     when: boolean,
@@ -277,12 +291,28 @@ export function deriveFileTreeMenuItems(
     options.startPage?.onToggle,
   );
   add(
+    isFile,
+    {
+      group: 'share',
+      key: 'share-folder-as-site',
+      label: labels.shareFolderAsSite,
+      icon: shareIcon,
+      ...(options.shareFolderAsSite?.disabledReason === undefined
+        ? {}
+        : {
+            disabled: true,
+            tooltip: options.shareFolderAsSite.disabledReason,
+          }),
+    },
+    options.shareFolderAsSite?.onSelect,
+  );
+  add(
     isEntry,
     {
       group: 'share',
       key: 'share-as-artifact',
       label: isFolder ? labels.shareFolderAsSite : labels.shareAsArtifact,
-      icon: <ShareIcon />,
+      icon: shareIcon,
       ...(options.shareAsArtifact?.disabledReason === undefined
         ? {}
         : {

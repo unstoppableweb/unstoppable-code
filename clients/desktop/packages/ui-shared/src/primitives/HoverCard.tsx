@@ -1287,11 +1287,16 @@ interface HoverCardAtRectProps extends HoverCardAnchoredBaseProps {
   /** Distance below (or above) the anchor; defaults to 4px. */
   readonly placementGap?: number;
   readonly placement?: 'below-start';
+  /**
+   * The pointer can move from the badge onto the card (to read or scroll
+   * it): it takes the pointer and reports `onMouseEnter` and `onMouseLeave`
+   * so the caller can keep it open while the pointer crosses over.
+   */
+  readonly interactive?: boolean;
+  readonly onMouseEnter?: () => void;
+  readonly onMouseLeave?: () => void;
   readonly anchorRef?: never;
   readonly anchorPoint?: never;
-  readonly interactive?: never;
-  readonly onMouseEnter?: never;
-  readonly onMouseLeave?: never;
 }
 
 interface HoverCardBesideMenuProps extends HoverCardAnchoredBaseProps {
@@ -1373,8 +1378,7 @@ interface HoverCardPlacedPosition extends HoverCardPosition {
 /**
  * An open anchored card: mounted means shown, so each opening places it
  * afresh. It portals into the anchor's window, sits on the tooltip layer,
- * ignores the pointer unless `interactive` (content that scrolls opts back in
- * with `pointer-events-auto`), and re-places itself when the window resizes
+ * ignores the pointer unless `interactive`, and re-places itself when the window resizes
  * or scrolls or the card's content changes size. It takes no focus, so Escape
  * and dismissal stay with the caller's trigger.
  */
@@ -1406,7 +1410,7 @@ function AnchoredHoverCard(props: HoverCardAnchoredProps): JSX.Element | null {
     placement === 'auto' ||
     placement === 'left' ||
     placement === 'right';
-  const interactive = atControl && props.interactive === true;
+  const interactive = props.interactive === true;
   const doc =
     (anchorRef ? anchorRef.current?.ownerDocument : props.ownerDocument) ??
     (typeof document === 'undefined' ? undefined : document);

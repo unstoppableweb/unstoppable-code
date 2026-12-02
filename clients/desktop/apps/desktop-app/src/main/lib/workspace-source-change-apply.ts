@@ -1,6 +1,7 @@
 import type { SourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { applyProjectInstructionsChange } from '@canopy/core-runtime/node/workspace/workspace-instructions';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
@@ -60,6 +61,7 @@ import {
 } from './paths';
 import { ensureWorktreeMetadataDirectory } from './worktree-metadata-reservation';
 import {
+  admitWorktreeBeforeCheckout,
   readWorkspaceConfig,
   readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
@@ -1042,6 +1044,14 @@ async function ensureTargetWorkspaceWorktree(
   const worktreeRootPath = runWithCapturedWorktreeKeys(capturedKeys, () =>
     getWorkspaceWorktreeRootRepoDir(request.workspaceId, worktreeId),
   );
+  const createdAt = new Date().toISOString();
+  const admission = await runWithCapturedWorktreeKeys(capturedKeys, () =>
+    admitWorktreeBeforeCheckout(request.workspaceId, worktreeId, createdAt),
+  ).catch((error: unknown) => {
+    if (error instanceof LocalSandboxStateError)
+      throw transition?.confirmEffectsAbsent?.(error) ?? error;
+    throw error;
+  });
 
   transition?.beforeEffects?.();
   const targetContext = await runWithCapturedWorktreeKeys(
@@ -1090,13 +1100,14 @@ async function ensureTargetWorkspaceWorktree(
     uuid: worktreeId,
     displayName,
     branchName: targetContext.branchName,
-    createdAt: new Date().toISOString(),
+    createdAt: createdAt,
   };
   const stageTargetWorktree = (): Promise<WorktreeListUpdateOutcome> =>
     applyWorktreeListUpdate(
       request.workspaceId,
       { kind: 'workspace.sourceChanges.target.record', worktree: row },
       {},
+      admission,
     );
   await commitW5BoundaryStep(
     transition?.commit,
@@ -1155,9 +1166,11 @@ async function applyAdmittedWorkspaceSourceChanges(
     transition,
   );
   transition?.beforeEffects?.();
-  await ensureWorktreeMetadataDirectory(
-    getWorktreeDataDir(request.workspaceId, targetContext.worktreeId),
-  );
+  if (!targetContext.createdWorktree) {
+    await ensureWorktreeMetadataDirectory(
+      getWorktreeDataDir(request.workspaceId, targetContext.worktreeId),
+    );
+  }
 
   const targetManifest = await readExistingTargetManifest(
     request.workspaceId,

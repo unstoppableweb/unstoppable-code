@@ -7,7 +7,7 @@ import { isOpenCodeHarnessReleased } from '@/lib/opencode-settings';
 import { CopilotConnection } from './CopilotConnection';
 import { OpenCodeConnection } from './OpenCodeConnection';
 import { CursorConnection } from './CursorConnection';
-import { AccountProxyProviderSections } from './account-proxy/AccountProxyTab';
+import { AccountProxyProviderDialog } from './account-proxy/AccountProxyTab';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { CursorApprovalCheck } from './CursorApprovalCheck';
 import {
@@ -382,13 +382,10 @@ function useProviderEntries(
         />
       ),
       dialog: accountProxyDialog.open ? (
-        <ProviderDialog
-          title={ACCOUNT_PROXY_SETTINGS_TITLE}
+        <AccountProxyProviderDialog
           dataTestId="settings-provider-account-proxy"
           onClose={accountProxyDialog.hide}
-        >
-          <AccountProxyProviderSections />
-        </ProviderDialog>
+        />
       ) : null,
     });
   }

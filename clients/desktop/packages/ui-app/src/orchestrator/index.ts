@@ -5,3 +5,4 @@ export * from './OrchestratorOverlay';
 export * from './OrchestratorNavFrame';
 export * from './OrchestratorNav';
 export * from './OrchestratorNavControls';
+export * from './InsertOrchestrationGuidance';

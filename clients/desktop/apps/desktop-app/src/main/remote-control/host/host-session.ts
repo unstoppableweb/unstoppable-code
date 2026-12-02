@@ -1,4 +1,5 @@
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
+import { voiceCallServed } from '../../voice-call/gate';
 import {
   IPC_CHANNELS,
   type ChatInterestDeclaration,
@@ -22,6 +23,7 @@ import {
   projectControllerBotMemoryResult,
   type ControllerBotMemoryReads,
 } from './controller-bot-memory';
+import { projectControllerHostOnly } from './controller-host-only';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 import { describeLegacyControllerRefusal } from '../protocol-version';
 import {
@@ -667,6 +669,9 @@ export class RemoteHostSession {
     }
     // Bot memory stays on this computer (CAN-8201).
     projectedArgs = projectControllerBotMemoryPush(channel, projectedArgs);
+    // So does host-only remote provenance (CAN-8335).
+    const hostOnly = projectControllerHostOnly(projectedArgs);
+    if (Array.isArray(hostOnly)) projectedArgs = hostOnly;
     const urlArgs = projectControllerPush(channel, projectedArgs);
     // A browser's sign-in text may be held back or split (its scrubber).
     const signInPushes =
@@ -895,11 +900,14 @@ export class RemoteHostSession {
         // Bot memory stays on this computer (CAN-8201).
         const urlResult = projectControllerResult(
           channel,
-          await projectControllerBotMemoryResult(
-            channel,
-            args,
-            delivered,
-            hostBotMemoryReads(bridge),
+          // Host-only remote provenance stays here too (CAN-8335).
+          projectControllerHostOnly(
+            await projectControllerBotMemoryResult(
+              channel,
+              args,
+              delivered,
+              hostBotMemoryReads(bridge),
+            ),
           ),
         );
         const result =
@@ -1225,6 +1233,10 @@ export class RemoteHostSession {
       hello.features.bots = true;
       hello.features.botsArchive = true;
     }
+    // Voice calls need a phone as the microphone and speaker, so only mobile
+    // sessions hear about them, and only while this computer serves them.
+    if (this.options.kind === 'mobile' && hello.features && voiceCallServed())
+      hello.features.voiceCall = true;
     this.webPreviewNegotiated = this.offersWebPreview(parsed.data);
     if (this.webPreviewNegotiated && hello.features) {
       hello.features.webPreview = {

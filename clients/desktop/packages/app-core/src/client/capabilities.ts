@@ -235,11 +235,29 @@ export interface CanopyCapabilities {
    */
   readonly chatApprovalModeReadOnly?: boolean;
   /**
-   * The user can answer tool approvals, secret approvals, and ask-user prompts
-   * in this scope. Optional; paired-computer scopes report `false` until
-   * CAN-7865 wires remote answers.
+   * The user can answer tool approvals (Allow, Deny, Deny and stop) in this
+   * scope. Optional; a paired-computer scope reports it only when that
+   * computer announces `answerApprovals` (CAN-8566).
    */
   readonly chatApprovalRespond?: boolean;
+  /**
+   * The user can answer ask-user questions in this scope. Optional and
+   * default-deny: unset leaves a question read-only. Paired-computer scopes
+   * report `false` until CAN-8566's question answers land.
+   */
+  readonly chatQuestionAnswer?: boolean;
+  /**
+   * The user can skip (dismiss) an ask-user question in this scope. Optional
+   * and default-deny; paired-computer scopes report `false`.
+   */
+  readonly chatQuestionDismiss?: boolean;
+  /**
+   * The user can enter secrets here: Allow a secret approval with its
+   * secret, and fill in a secret request. Optional and default-deny; without
+   * it a secret approval can only be denied. Paired-computer scopes report
+   * `false`.
+   */
+  readonly chatSecretAnswers?: boolean;
   /**
    * The user can change the chat's model in the composer. Optional;
    * paired-computer scopes report `false` until CAN-7868 wires remote settings.
@@ -434,6 +452,13 @@ export interface CanopyCapabilities {
   readonly fileSystemAccess: FileSystemAccessLevel;
   /** On-device voice dictation (macOS desktop only). */
   readonly voice: boolean;
+  /**
+   * Desktop voice features through `client.voiceFeatures` (CAN-8467): read
+   * aloud in the reply action row and the Voice settings tab. Optional and
+   * default-deny: web hosts leave it unset in v1, and their shared UI
+   * renders no speaker button.
+   */
+  readonly voiceFeatures?: boolean;
   /** Which settings sections the host can render. */
   readonly settingsScope: SettingsScope;
   /** Pipeline affordances the host exposes. */
@@ -754,6 +779,15 @@ export interface CanopyCapabilities {
    * never persists a default.
    */
   readonly installUpdateEmails?: boolean;
+  /**
+   * Host implements `account.artifactShareEmails.get` / `.set` (CAN-8390).
+   * Optional and default-deny. Unconfigured (absent): the settings row
+   * renders nothing. Configured but unavailable (shared artifacts off, signed
+   * out, guest, or a web deployment without the route): the read answers
+   * `{ available: false }` and the row also renders nothing. A failed read
+   * shows the locked row with a retry and never persists a default.
+   */
+  readonly artifactShareEmails?: boolean;
   /** Host supports creating and managing split pull requests. Default-deny. */
   readonly worktreeSplitPr?: boolean;
   /**

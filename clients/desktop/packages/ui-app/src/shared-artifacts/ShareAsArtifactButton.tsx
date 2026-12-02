@@ -95,15 +95,25 @@ type ShareChoice = 'file' | 'site';
  * It is the labeled Share button that shows who can open the file's
  * artifact (CAN-8230).
  *
+ * The in-app browser's Share mounts it too, for a page from this worktree,
+ * under its own `dataTestId`.
+ *
  * For an `index.html` below the worktree root (CAN-8079) it opens a menu:
- * share this file, or share its folder as a site. The two are separate
+ * share its folder as a site (listed first), or share this file. A page's
+ * local stylesheets and scripts are inlined only in a site share, so the
+ * folder is what people viewing the page usually mean. The two are separate
  * sources, so each opens its own dialog, which finds its own earlier share.
+ * The menu belongs to the file it was opened for: when the mount moves to
+ * another file, it closes and stays closed.
  */
 export function ShareAsArtifactButton({
   file,
   onShare,
+  dataTestId = SHARE_AS_ARTIFACT_TEST_ID,
 }: {
   readonly file: ShareAsArtifactFile;
+  /** The Share button's test id; the menu rows keep their own on every host. */
+  readonly dataTestId?: string;
   /**
    * Absent where the host has no share dialog; the control then hides.
    * `anchor` is the Share button, for a panel anchored to it.
@@ -116,7 +126,20 @@ export function ShareAsArtifactButton({
 }): JSX.Element | null {
   const control = useSharedArtifactShareControl(onShare !== undefined);
   const anchorRef = useRef<HTMLButtonElement>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const fileKey = [
+    file.projectId,
+    file.worktreeId,
+    file.repoId ?? '',
+    file.fileRootLocalId ?? '',
+    file.relativePath,
+  ].join('\u0000');
+  const [menuFor, setMenuFor] = useState<string | null>(null);
+  // Reset during render: a menu opened for another file must not reopen.
+  if (menuFor !== null && menuFor !== fileKey) setMenuFor(null);
+  const menuOpen = menuFor === fileKey;
+  const setMenuOpen = (open: boolean): void => {
+    setMenuFor(open ? fileKey : null);
+  };
   if (control.state === 'hidden') return null;
   if (!canShareFileAsArtifact(file.relativePath)) return null;
   const disabled = control.state === 'disabled';
@@ -137,19 +160,20 @@ export function ShareAsArtifactButton({
     siteFolder === null
       ? []
       : [
-          {
-            key: 'file',
-            label: SHARED_ARTIFACT_COPY.shareThisFile,
-            icon: null,
-            testId: SHARE_AS_ARTIFACT_FILE_TEST_ID,
-            onSelect: shareFile,
-          },
+          // The folder first: people viewing an index.html mean the site.
           {
             key: 'site',
             label: SHARED_ARTIFACT_COPY.shareFolderAsSite,
             icon: null,
             testId: SHARE_AS_ARTIFACT_SITE_TEST_ID,
             onSelect: (): void => shareSite(siteFolder),
+          },
+          {
+            key: 'file',
+            label: SHARED_ARTIFACT_COPY.shareThisFile,
+            icon: null,
+            testId: SHARE_AS_ARTIFACT_FILE_TEST_ID,
+            onSelect: shareFile,
           },
         ];
 
@@ -169,7 +193,7 @@ export function ShareAsArtifactButton({
         // The index.html site menu says it opens a menu, and whether it is
         // open (CAN-8241).
         {...(siteFolder === null ? {} : { expanded: menuOpen, popup: 'menu' })}
-        dataTestId={SHARE_AS_ARTIFACT_TEST_ID}
+        dataTestId={dataTestId}
         onShare={onPress}
       />
       {siteFolder !== null && (

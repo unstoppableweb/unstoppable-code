@@ -9,6 +9,7 @@ export {
 export {
   DEFAULT_SPEECH_MODEL,
   MOONSHINE_MEDIUM_STREAMING_EN,
+  MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE,
   MOONSHINE_SMALL_STREAMING_EN,
   SPEECH_MODEL_MANIFEST,
 } from './manifest';
@@ -18,4 +19,6 @@ export {
   type SpeechModelFile,
   type SpeechModelInstallProgress,
   type SpeechModelManifestEntry,
+  type SpeechModelSource,
+  type StoredSpeechModel,
 } from './ports';

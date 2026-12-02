@@ -13,6 +13,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
+import { writeLocalLabsChoices } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { createLocalSandboxStore } from '@canopy/core-platform/local-sandbox/store';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -153,6 +156,17 @@ async function ipc(channel: string, request: unknown): Promise<unknown> {
   return handler({}, request);
 }
 let closeW5Store: (() => Promise<void>) | undefined;
+let observeNewTarget: ((contents: string) => Promise<void>) | undefined;
+
+const newTargetRegistry = z.object({
+  worktrees: z.array(
+    z.object({
+      uuid: z.string(),
+      displayName: z.string(),
+      createdAt: z.string(),
+    }),
+  ),
+});
 
 beforeAll(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'source-apply-golden-')));
@@ -185,7 +199,20 @@ beforeAll(async () => {
       { id: 'multi', name: 'Multi', type: 'multi-repo' },
     ],
   });
-  closeW5Store = await installRoutedW5GoldenStore();
+  closeW5Store = await installRoutedW5GoldenStore({
+    wrapTransport: (transport) => ({
+      ...transport,
+      async commit(request): ReturnType<typeof transport.commit> {
+        if (observeNewTarget) {
+          for (const file of request.files) {
+            if (file.target.kind === 'worktrees' && file.contents !== null)
+              await observeNewTarget(file.contents);
+          }
+        }
+        return transport.commit(request);
+      },
+    }),
+  });
 });
 afterAll(async () => {
   await closeW5Store?.();
@@ -499,7 +526,37 @@ it.each(['single', 'multi'] as const)(
       .spyOn(animals, 'generateUniqueAnimalName')
       .mockReturnValue('new-target');
     mockSent.length = 0;
+    const store = createLocalSandboxStore({ dataRoot: data });
+    let observedBinding = false;
+    observeNewTarget = async (contents): Promise<void> => {
+      const row = newTargetRegistry
+        .parse(JSON.parse(contents))
+        .worktrees.find((worktree) => worktree.displayName === 'new-target');
+      if (!row) return;
+      const binding = await store.readBinding({
+        kind: 'worktree',
+        projectId: id,
+        worktreeId: row.uuid,
+        worktreeCreatedAt: row.createdAt,
+        ownerId: row.uuid,
+      });
+      if (!binding) throw new Error('Source-change target has no binding');
+      expect(await store.loadEnvironment(binding.environmentId)).toMatchObject({
+        roots: [
+          {
+            path: join(data, 'workspaces', id, 'worktrees', row.displayName),
+            access: 'rw',
+          },
+        ],
+      });
+      observedBinding = true;
+    };
     try {
+      await writeLocalLabsChoices(data, {
+        version: 1,
+        accounts: {},
+        desktop: { 'local-sandbox': true, localSandboxAvailability: 'offered' },
+      });
       const response = await ipc(
         id === 'single'
           ? IPC_CHANNELS.projectApplySourceChanges
@@ -568,7 +625,10 @@ it.each(['single', 'multi'] as const)(
           '--show-current',
         ]),
       ).toBe('new-target');
+      expect(observedBinding).toBe(true);
     } finally {
+      observeNewTarget = undefined;
+      await writeLocalLabsChoices(data, { version: 1, accounts: {} });
       name.mockRestore();
     }
   },

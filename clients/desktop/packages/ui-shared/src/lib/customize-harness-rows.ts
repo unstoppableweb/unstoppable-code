@@ -1,5 +1,4 @@
 import {
-  officialMarketplaceProvider,
   type UnifiedEntryAlternative,
   type UnifiedEntryHarnessRow,
   type UnifiedPluginEntry,
@@ -63,10 +62,7 @@ function tooltip(
 }
 
 function isOfficialCopy(alternative: UnifiedEntryAlternative): boolean {
-  return (
-    alternative.ref.type === 'marketplace-plugin' &&
-    officialMarketplaceProvider(alternative.ref.marketplaceId) !== undefined
-  );
+  return alternative.official === true;
 }
 
 /**

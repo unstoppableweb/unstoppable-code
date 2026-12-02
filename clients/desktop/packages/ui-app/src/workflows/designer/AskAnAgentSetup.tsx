@@ -1003,7 +1003,7 @@ function toolsUnavailable(
 ): string | null {
   if (value === 'none' && !askAnAgentNoToolsOffered(harness))
     return harness === 'unknown'
-      ? 'Offered once the step’s model is one known to run on Claude.'
+      ? 'Available once the step uses a Claude model.'
       : 'Runs only on Claude models.';
   if (value === 'plan' && schemaSet) return 'A Plan step can’t return fields.';
   return null;
@@ -1307,13 +1307,13 @@ function PromptField({
         label="Prompt"
         description={
           promptFileExpression
-            ? 'The agent reads its prompt from this file. When the file resolves blank, it reads the prompt below instead.'
-            : 'The agent reads its prompt from this file. The text box stays read-only while it does.'
+            ? 'The agent reads its prompt from this file. If the file name is blank when the step runs, it uses the prompt below.'
+            : 'The agent reads its prompt from this file, so the text box is read-only.'
         }
         error={
           errorNode ??
           (fileText.trim() === ''
-            ? 'Enter the file to read, or write the prompt here instead. Until then, the step keeps its file.'
+            ? 'Enter a file, or write the prompt here instead. Until then, the step keeps its current file.'
             : undefined)
         }
       >
@@ -1584,11 +1584,11 @@ function ResponseField({
       label="Response"
       description={
         response.kind === 'schema'
-          ? 'A response schema the fields can’t show. It stays as written.'
+          ? 'This schema can’t be shown as fields. It stays as written.'
           : shown === 'schema'
             ? askAnAgentSchemaCheckedAtRun(schemaDraft ?? storedSchema)
-              ? 'A JSON Schema for the response. Its expressions fill in more than values, so the run checks it once they’re filled in.'
-              : 'A JSON Schema for the response, or an expression. Written once it isn’t blank.'
+              ? 'A JSON Schema for the response. Its expressions change its structure, so it’s checked when the step runs.'
+              : 'A JSON Schema for the response, or an expression. Used once it isn’t blank.'
             : shown === 'fields'
               ? 'Later steps can use each field.'
               : 'The agent answers in text.'
@@ -1916,7 +1916,7 @@ function LimitsFields({
           setup.maxTurns.kind === 'other'
             ? kept(setup.maxTurns.text)
             : noTurnLimit
-              ? 'Only Claude models limit turns, so this has no effect on this step’s model.'
+              ? 'Only Claude models limit turns. This step’s model ignores it.'
               : 'How many turns the agent may take. 100 when not set.'
         }
       >
@@ -1951,7 +1951,7 @@ function LimitsFields({
           <span className="text-xs text-pretty fg-tertiary">
             {setup.persistSession.kind === 'other'
               ? kept(setup.persistSession.text)
-              : 'A later step can resume this agent’s session. Claude only. Off doesn’t promise no session is kept: Claude may keep one to recover an interrupted step, and some Claude routes always keep it.'}
+              : 'Lets a later step resume this agent’s session. Claude models only. Turning it off doesn’t always stop Claude from keeping a session, for example to recover an interrupted step.'}
           </span>
         </div>
         <ToggleSwitch

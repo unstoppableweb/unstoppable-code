@@ -3,11 +3,17 @@ import {
   canopyLaunchDetails,
   canopyDaemonRefusal,
   canopyPathSharedWithAnotherAccount,
+  type CanopyDaemonRefusal,
+  type CanopyLaunchDetails,
 } from '@canopy/core-client/node';
+import type { CanopyErrorKind } from '@canopy/protocol/canopy-core';
 import { getLinuxDaemonStartDiagnostics } from './electron-daemon-host';
 import { w5FailureDiagnostics } from '@canopy/core-runtime/node/w5/error-diagnostics';
 import { W5AuthorityUnreachableError } from '@canopy/core-runtime/node/w5/file-store';
-import type { BackgroundServiceHandoffFailure } from '@canopy/desktop-shared/lib/background-service-status';
+import type {
+  BackgroundServiceHandoffFailure,
+  BackgroundServiceLaunchFacts,
+} from '@canopy/desktop-shared/lib/background-service-status';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { installDesktopW5FileStore } from '../lib/w5-commit-log-file-store';
 import { isW5DaemonFlipCompiled } from '../lib/w5-flip-gate';
@@ -15,6 +21,7 @@ import {
   createW5HandoffStore,
   W5DaemonHandoffError,
   type W5HandoffFailure,
+  type W5HandoffStage,
 } from '../lib/w5-handoff-store';
 import {
   setW5PreEffectAttempts,
@@ -55,6 +62,34 @@ function handoffFailureCode(
   reason: Exclude<W5HandoffFailure, 'cancelled'>,
 ): BackgroundServiceHandoffFailure {
   return reason;
+}
+
+/**
+ * The launch facts the notice's diagnostics carry (CAN-8317). A value missing
+ * from the notice's contract fails to compile here. The claim `cause` stays
+ * in the log.
+ */
+function handoffLaunchFacts(
+  launch: CanopyLaunchDetails & {
+    readonly stage?: W5HandoffStage;
+    readonly errorKind: CanopyErrorKind;
+    readonly refusal?: CanopyDaemonRefusal;
+  },
+): BackgroundServiceLaunchFacts {
+  const { stage, refusal, errno, exitCode, signal, nativeStage } = launch;
+  const { operation, privacy, portKind } = launch;
+  return {
+    ...(stage && { stage }),
+    errorKind: launch.errorKind,
+    ...(refusal && { refusal }),
+    ...(errno && { errno }),
+    ...(exitCode !== undefined && { exitCode }),
+    ...(signal && { signal }),
+    ...(nativeStage && { nativeStage }),
+    ...(operation && { operation }),
+    ...(privacy && { privacy }),
+    ...(portKind && { portKind }),
+  };
 }
 
 let status: W5FlipHandoffStatus | undefined;
@@ -166,15 +201,7 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
             ? (failure.underlying.cause ?? failure.underlying)
             : (failure.underlying ?? failure);
         if (failure.reason === 'cancelled') noteElectronW5Handoff('cancelled');
-        else
-          noteElectronW5Handoff(
-            'degraded',
-            // A restart alone can't help while another account can reach the folder.
-            canopyPathSharedWithAnotherAccount(launchError)
-              ? 'data_folder_shared'
-              : handoffFailureCode(failure.reason),
-          );
-        if (failure.reason !== 'cancelled') {
+        else {
           // Content-free on every platform: the failing step, errno, port kind
           // (CAN-7137) and any private-path cause (CAN-7917).
           const launch = {
@@ -183,6 +210,14 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
             refusal: canopyDaemonRefusal(launchError) ?? undefined,
             ...canopyLaunchDetails(launchError),
           };
+          noteElectronW5Handoff(
+            'degraded',
+            // A restart alone can't help while another account can reach the folder.
+            canopyPathSharedWithAnotherAccount(launchError)
+              ? 'data_folder_shared'
+              : handoffFailureCode(failure.reason),
+            handoffLaunchFacts(launch),
+          );
           const facts = getLinuxDaemonStartDiagnostics()?.handoff(launch);
           logMainProcessWarn(
             'W5 startup handoff failed; workspace records are read-only',

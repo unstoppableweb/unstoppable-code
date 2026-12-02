@@ -1,5 +1,7 @@
 import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
 
 /**
  * Pure projections of one Bot registry snapshot for the Bots section, the
@@ -54,7 +56,7 @@ const isArchived = (bot: BotRecord): boolean =>
  * in the list's Archived section; a Bot still being archived stays listed
  * until all its activity has stopped.
  */
-const live = (bot: BotRecord): boolean => notDeleted(bot) && !isArchived(bot);
+const live = (bot: BotRecord): boolean => isBotLive(bot);
 
 function compareByName(a: BotRecord, b: BotRecord): number {
   return (
@@ -131,6 +133,79 @@ export function findActiveCustomBot(
     bot.archive === undefined
     ? bot
     : null;
+}
+
+const workflowBotModels = new WeakMap<BotsSnapshot, readonly BotRecord[]>();
+
+/**
+ * The custom Bots a workflow or schedule can target (BOTS-15), by name:
+ * active ones only, as `findActiveCustomBot` reads them. The default Bot is
+ * not listed; pickers offer it first on their own. `null` while Bots are
+ * unavailable, so a picker offers only what it did before Bots.
+ */
+export function deriveWorkflowTargetBots(
+  snapshot: BotsSnapshot,
+): readonly BotRecord[] | null {
+  if (snapshot.status !== 'ready') return null;
+  const cached = workflowBotModels.get(snapshot);
+  if (cached !== undefined) return cached;
+  const bots = snapshot.bots
+    .filter(
+      (bot) =>
+        bot.kind === 'custom' &&
+        bot.deletedAt === null &&
+        bot.archive === undefined,
+    )
+    .sort(compareByName);
+  workflowBotModels.set(snapshot, bots);
+  return bots;
+}
+
+/** One schedule's place, keyed by the workflow it belongs to (BOTS-15). */
+export interface BotWorkflowTargetEntry {
+  /** Schedules of one workflow page share a key, so it counts once. */
+  readonly workflowKey: string;
+  /** Where the schedule runs; `undefined` while that is unknown. */
+  readonly target:
+    | { readonly kind: 'bot'; readonly botId: string }
+    | { readonly kind: 'project' | 'several' | 'none' }
+    | undefined;
+}
+
+/**
+ * How many workflows run in each Bot (BOTS-15), by Bot ID, as the Library's
+ * Bot filter counts them: a workflow counts when every one of its schedules
+ * runs in that Bot. Only the Bots a workflow can target have a count, the
+ * default Bot and the active custom Bots of
+ * {@link deriveWorkflowTargetBots}, so a deleted or archived Bot has none.
+ * `null` while Bots are unavailable.
+ */
+export function deriveBotWorkflowCounts(
+  snapshot: BotsSnapshot,
+  entries: Iterable<BotWorkflowTargetEntry>,
+): ReadonlyMap<string, number> | null {
+  const bots = deriveWorkflowTargetBots(snapshot);
+  if (bots === null) return null;
+  // The Bot each workflow runs in; `null` once its schedules disagree.
+  const workflowBots = new Map<string, string | null>();
+  for (const { workflowKey, target } of entries) {
+    const botId = target?.kind === 'bot' ? target.botId : null;
+    const seen = workflowBots.get(workflowKey);
+    workflowBots.set(
+      workflowKey,
+      seen === undefined || seen === botId ? botId : null,
+    );
+  }
+  const countable = new Set([
+    APP_ADVISOR_BOT_ID,
+    ...bots.map((bot) => bot.botId),
+  ]);
+  const counts = new Map<string, number>();
+  for (const botId of workflowBots.values()) {
+    if (botId === null || !countable.has(botId)) continue;
+    counts.set(botId, (counts.get(botId) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /**

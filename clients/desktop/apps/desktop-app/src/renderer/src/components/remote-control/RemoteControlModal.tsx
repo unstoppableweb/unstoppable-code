@@ -66,11 +66,9 @@ const OFF_WARNING =
   'A paired device can see and change everything on this computer, including running commands.';
 const ENABLE_BUTTON = `Enable ${REMOTE_CONTROL_LABEL}`;
 /** The pairing view's subtitle: the QR code and link are the first choice. */
-const PAIRING_SUBTITLE =
-  "Scan with your phone's camera, or copy the link to open on any device.";
+const PAIRING_SUBTITLE = `Scan with your phone or copy the link, or choose this computer in ${REMOTE_CONTROL_LABEL} on another device.`;
 const COPY_LINK_LABEL = 'Copy link';
-const PAIRING_ALTERNATIVE = `Or open ${REMOTE_CONTROL_LABEL} in the web or mobile app and choose this computer. You'll confirm a matching code here.`;
-const EXPIRED_BODY = 'The QR code and link expired. Paired devices still work.';
+const EXPIRED_BODY = 'The code expired. Paired devices still work.';
 const PAIR_DEVICE_BUTTON = 'Pair a device';
 /** The expired view's renew button, in Copy link's place. */
 const RENEW_CODE_BUTTON = 'Get a new code';
@@ -419,7 +417,7 @@ export function RemoteControlModal({
 
   const pairedSummary = pairingStates ? (
     <span
-      className="mr-auto text-xs fg-secondary"
+      className="block text-center text-xs fg-secondary"
       data-testid="remote-control-paired-summary"
     >
       {devicesPairedLabel(pairedCount)}
@@ -450,12 +448,10 @@ export function RemoteControlModal({
       >
         {DONE_BUTTON}
       </Button>
-    ) : pairedSummary !== null ||
-      view.kind === 'off' ||
-      view.kind === 'pairing-failed' ? (
+    ) : view.kind === 'off' || view.kind === 'pairing-failed' ? (
       <>
-        {/* Primary actions only: the X and an outside click dismiss. */}
-        {pairedSummary}
+        {/* Primary actions only: the X and an outside click dismiss. The
+            paired-devices line is centered in the body, with the code. */}
         {view.kind === 'off' ? (
           <Button
             variant="primary"
@@ -594,6 +590,8 @@ export function RemoteControlModal({
         />
       ) : null}
 
+      {pairedSummary}
+
       <DesktopErrorBanner
         errorSource="remote-control-action-error"
         className=""
@@ -660,8 +658,9 @@ type PairingLinkProps =
     };
 
 /**
- * The pairing view's body (CAN-5985 A2): the QR code first, the link and its
- * countdown under it, then the app method. Every state draws the same rows,
+ * The pairing view's body (CAN-5985 A2): the QR code, and under it one row
+ * with the link's button and its countdown. The app method is the dialog's
+ * subtitle. Every state draws the same rows,
  * so the dialog keeps its height from opening through expiry and renewal.
  *
  * - `live`: the code, Copy link and the countdown, with their test ids.
@@ -673,68 +672,72 @@ type PairingLinkProps =
 function PairingLink(props: PairingLinkProps): JSX.Element {
   const live = props.state === 'live';
   return (
-    <Stack gap="group">
-      <Stack gap="item" align="center">
-        {props.state === 'expired' ? (
-          <RemoteControlPairingQr qrSrc={null} expired />
-        ) : (
-          <RemoteControlPairingQr qrSrc={live ? props.qrSrc : null} />
-        )}
-        {/* The countdown sits on its own row: beside the button, the
-            centered pair re-centered whenever "Copy link" became "Copied"
-            or the count lost a digit, so both jumped sideways. */}
-        <Stack gap="tight" align="center">
+    // More room above the code and below the countdown than between the
+    // pieces, so the group sits in the dialog (Daniil, 2026-11-30).
+    <div className="py-4">
+      <Stack gap="group">
+        <Stack gap="item" align="center">
           {props.state === 'expired' ? (
-            <>
-              {/* Deliberate deviation from the Dialog actions rule (a
+            <RemoteControlPairingQr qrSrc={null} expired />
+          ) : (
+            <RemoteControlPairingQr qrSrc={live ? props.qrSrc : null} />
+          )}
+          {/* Under the code, centered like it: the link's button, then its
+            countdown on a line of its own (Daniil, 2026-11-30). The copy
+            button keeps one width as its label changes and the count uses
+            tabular digits, so nothing shifts sideways. */}
+          <Stack gap="tight" align="center">
+            {props.state === 'expired' ? (
+              <>
+                {/* Deliberate deviation from the Dialog actions rule (a
                   dialog's own actions sit in the footer) for the Remote
                   Control dialog's expired state: renewing acts on the code,
                   as Copy link does, and doesn't complete the dialog, so it
                   takes Copy link's place in the body. */}
-              <Button
-                variant="secondary"
-                size="compact"
-                onClick={props.onRenew}
-                disabled={props.renewDisabled}
-                data-testid="remote-control-pair-device"
-              >
-                {RENEW_CODE_BUTTON}
-              </Button>
-              <p
-                className="text-s tabular-nums fg-secondary"
-                data-testid="remote-control-pairing-expired"
-              >
-                {EXPIRED_LABEL}
-              </p>
-            </>
-          ) : (
-            <>
-              <CopyButton
-                value={props.state === 'live' ? props.link : ''}
-                label={COPY_LINK_LABEL}
-                ariaLabel={COPY_LINK_LABEL}
-                title={COPY_LINK_LABEL}
-                variant="secondary"
-                size="compact"
-                {...(live ? { dataTestId: 'remote-control-copy-link' } : {})}
-              />
-              <p
-                className="text-s tabular-nums fg-secondary"
-                {...(live
-                  ? { 'data-testid': 'remote-control-pairing-countdown' }
-                  : {})}
-              >
-                {expiresInLabel(
-                  props.state === 'live'
-                    ? props.remainingMs
-                    : SAMPLE_REMAINING_MS,
-                )}
-              </p>
-            </>
-          )}
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onClick={props.onRenew}
+                  disabled={props.renewDisabled}
+                  data-testid="remote-control-pair-device"
+                >
+                  {RENEW_CODE_BUTTON}
+                </Button>
+                <p
+                  className="text-center text-xs tabular-nums fg-tertiary"
+                  data-testid="remote-control-pairing-expired"
+                >
+                  {EXPIRED_LABEL}
+                </p>
+              </>
+            ) : (
+              <>
+                <CopyButton
+                  value={props.state === 'live' ? props.link : ''}
+                  label={COPY_LINK_LABEL}
+                  ariaLabel={COPY_LINK_LABEL}
+                  title={COPY_LINK_LABEL}
+                  variant="secondary"
+                  size="compact"
+                  {...(live ? { dataTestId: 'remote-control-copy-link' } : {})}
+                />
+                <p
+                  className="text-center text-xs tabular-nums fg-tertiary"
+                  {...(live
+                    ? { 'data-testid': 'remote-control-pairing-countdown' }
+                    : {})}
+                >
+                  {expiresInLabel(
+                    props.state === 'live'
+                      ? props.remainingMs
+                      : SAMPLE_REMAINING_MS,
+                  )}
+                </p>
+              </>
+            )}
+          </Stack>
         </Stack>
       </Stack>
-      <p className="text-s text-pretty fg-secondary">{PAIRING_ALTERNATIVE}</p>
-    </Stack>
+    </div>
   );
 }

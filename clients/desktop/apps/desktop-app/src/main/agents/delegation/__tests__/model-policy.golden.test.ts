@@ -84,6 +84,9 @@ jest.mock('../../../auth/provider-auth-state', () => ({
 jest.mock('../../../cursor/connection', () => ({
   peekCursorAccount: (): unknown => null,
 }));
+jest.mock('../../../antigravity/feature-flag', () => ({
+  isAntigravityHarnessEnabled: (): boolean => false,
+}));
 
 import {
   flushPreferencesWrites,

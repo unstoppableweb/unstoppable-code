@@ -1,7 +1,10 @@
 import type { AgentActionCatalogEntry } from '../../catalog/types';
 import type { AgentWritePreparation } from '../../action-support';
 import type { AgentActionToolResult } from '../../tools/definition';
-import { LABS_EXPERIMENT_ID_PATTERN } from '@canopy/protocol/experiments';
+import {
+  LABS_EXPERIMENT_ID_PATTERN,
+  LOCAL_SANDBOX_EXPERIMENT_ID,
+} from '@canopy/protocol/experiments';
 import type { AgentExperimentsPort } from '../../port/experiments-port';
 import type { AgentActionReceiptStore } from '../../receipts';
 import type { AgentActionLimitsPort } from '../../limits';
@@ -35,6 +38,15 @@ export function createExperimentsActionFamily<H>(options: {
     dispatchJsonSchema: experimentDispatchJsonSchema,
     dispatch: async (action, call): Promise<AgentActionDispatchOutput> => {
       try {
+        if (action.type === 'experiments.get_choice') {
+          const choice = await options.port.getChoice(call);
+          return agentActionToolResult(
+            agentActionResult(call, action.type, {
+              experimentId: action.experimentId,
+              ...choice,
+            }),
+          );
+        }
         return await runIdempotentWrite({
           receipts: options.receipts,
           limits: options.limits,
@@ -69,6 +81,24 @@ export function createExperimentsActionFamily<H>(options: {
 
 export function experimentActionCatalog(): readonly AgentActionCatalogEntry[] {
   return [
+    {
+      type: 'experiments.get_choice',
+      category: 'settings',
+      summary: 'Read the current Local sandbox choice on this computer.',
+      fields: [
+        {
+          name: 'experimentId',
+          type: 'string',
+          required: true,
+          description: 'Use local-sandbox.',
+        },
+      ],
+      example: {
+        type: 'experiments.get_choice',
+        experimentId: LOCAL_SANDBOX_EXPERIMENT_ID,
+      },
+      keywords: ['labs', 'experiment', 'local sandbox', 'settings'],
+    },
     {
       type: 'experiments.set_enabled',
       category: 'settings',
@@ -111,6 +141,16 @@ export const experimentDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     enabled: { type: 'boolean' },
   },
   allOf: [
+    {
+      if: { properties: { type: { const: 'experiments.get_choice' } } },
+      then: {
+        required: ['experimentId'],
+        properties: {
+          experimentId: { const: LOCAL_SANDBOX_EXPERIMENT_ID },
+          enabled: false,
+        },
+      },
+    },
     {
       if: { properties: { type: { const: 'experiments.set_enabled' } } },
       then: { required: ['experimentId', 'enabled'] },

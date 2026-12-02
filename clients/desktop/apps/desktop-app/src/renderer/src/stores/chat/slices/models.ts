@@ -1,4 +1,8 @@
 import { recordChatModelRecoverySettlement } from '@/lib/composerModelRecoveryTarget';
+import {
+  isPairedCallTimeout,
+  showUnconfirmedPairedChange,
+} from '../paired-call-timeout';
 import { resolveChatModelChangeHarness } from '@canopy/desktop-shared/lib/chat-model-selection';
 import {
   type AgentProviderType,
@@ -82,13 +86,17 @@ import type {
 import { isScopeRevisionedLive, waitForChatScopeLive } from './revisioned';
 import {
   CHAT_MODEL_FAILED_TITLE,
+  CHAT_PLUGINS_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
+  CHAT_STATE_COMMAND_FAILED_TITLE,
 } from '../revisioned-copy';
 import { withCommandFailedNotice } from '../chat-state-notices';
 import { chatScopeKey } from '../revisioned-sync';
 import {
   changePairedComputerChatModel,
+  setPairedComputerChatMode,
   setPairedComputerChatModelSelectionMode,
+  setPairedComputerChatPluginSelections,
   waitForPairedAccountConfirmation,
 } from '../paired-computer';
 import {
@@ -96,6 +104,9 @@ import {
   type PairedFenceToken,
 } from '../paired-computer/account-generation';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import type { PairedChatModeSetting } from '../paired-computer/translate';
 import {
   loadingKeys,
   waitForWorktreeHydration,
@@ -203,17 +214,26 @@ const MODEL_FAILURE_NOTICE = {
  * started chat to another provider.
  */
 function pairedModelFailure(
-  state: Pick<ChatState, 'chatStateNotices'>,
+  state: Pick<ChatState, 'chatStateNotices' | 'worktreeChats'>,
   target: { projectId: string; worktreeId: string; chatId: string },
   reason: string | undefined,
+  title: string,
 ): Partial<ChatState> {
+  // A refusal that answers after its chat closed has no chat to show it,
+  // and would take the worktree's notice from a chat still open (CAN-8368).
+  if (
+    state.worktreeChats[worktreeKey(target)]?.tabs.some(
+      (tab) => tab.id === target.chatId,
+    ) !== true
+  )
+    return {};
   return withCommandFailedNotice(
     state.chatStateNotices,
     chatScopeKey(target.projectId, target.worktreeId),
     {
       kind: 'command_failed',
       message: reason ?? CHAT_STATE_COMMAND_FAILED_NOTICE,
-      title: CHAT_MODEL_FAILED_TITLE,
+      title,
       chatId: target.chatId,
     },
   );
@@ -232,6 +252,8 @@ async function publishPairedModelFailure(
   fence: PairedFenceToken,
   target: { projectId: string; worktreeId: string; chatId: string },
   reason: string | undefined,
+  title: string = CHAT_MODEL_FAILED_TITLE,
+  stillLatest?: () => boolean,
 ): Promise<void> {
   if (
     isPairedAccountUnconfirmed() &&
@@ -239,7 +261,109 @@ async function publishPairedModelFailure(
   )
     return;
   if (!fence.isCurrent()) return;
-  set((state) => pairedModelFailure(state, target, reason));
+  if (stillLatest?.() === false) return;
+  set((state) => pairedModelFailure(state, target, reason, title));
+}
+
+/**
+ * Each paired chat's latest thinking or speed pick, by `<task>/<chat>`
+ * (CAN-8142): only its answer shows or clears the chat's notice.
+ */
+const pairedModeAttempts = new Map<string, number>();
+let lastPairedModeAttempt = 0;
+
+// It names a paired computer's chats: it goes with that computer's access.
+registerPairedTeardown('paired chat mode attempts', (drops) => {
+  for (const key of Array.from(pairedModeAttempts.keys()))
+    if (drops(key)) pairedModeAttempts.delete(key);
+});
+
+/**
+ * Each paired chat's latest plugin Save, by `<task>/<chat>` (CAN-8379): only
+ * its answer shows or clears the chat's notice.
+ */
+const pairedPluginAttempts = new Map<string, number>();
+let lastPairedPluginAttempt = 0;
+
+registerPairedTeardown('paired chat plugin attempts', (drops) => {
+  for (const key of Array.from(pairedPluginAttempts.keys()))
+    if (drops(key)) pairedPluginAttempts.delete(key);
+});
+
+/** Drops the chat's notice of a refused thinking, speed or plugin change. */
+function withoutPairedModeFailure(
+  state: Pick<ChatState, 'chatStateNotices'>,
+  target: { projectId: string; worktreeId: string; chatId: string },
+  title: string = CHAT_STATE_COMMAND_FAILED_TITLE,
+): Partial<ChatState> {
+  const key = chatScopeKey(target.projectId, target.worktreeId);
+  const notice = state.chatStateNotices[key];
+  if (
+    notice?.kind !== 'command_failed' ||
+    notice.chatId !== target.chatId ||
+    notice.title !== title
+  )
+    return {};
+  const chatStateNotices = { ...state.chatStateNotices };
+  delete chatStateNotices[key];
+  return { chatStateNotices };
+}
+
+/**
+ * Sends one thinking level or speed to a paired computer's chat (CAN-8142),
+ * under the fence of the person's pick. Nothing changes here: the paired
+ * computer's push shows the value it saved. A refusal shows its words, as
+ * text only, or the fixed notice; a later pick that is saved clears it, and
+ * only the chat's latest pick does either.
+ */
+async function sendPairedChatMode(
+  set: (update: (state: ChatState) => Partial<ChatState>) => void,
+  fence: PairedFenceToken,
+  target: { projectId: string; worktreeId: string; chatId: string },
+  setting: PairedChatModeSetting,
+): Promise<void> {
+  const attemptKey = `${chatScopeKey(target.projectId, target.worktreeId)}/${target.chatId}`;
+  lastPairedModeAttempt += 1;
+  const attempt = lastPairedModeAttempt;
+  pairedModeAttempts.set(attemptKey, attempt);
+  let reason: string | undefined;
+  let taken = false;
+  let unconfirmed = false;
+  try {
+    const result = await setPairedComputerChatMode(fence, {
+      ...target,
+      setting,
+    });
+    taken =
+      result.outcome === 'applied' || result.outcome === 'already_applied';
+    if (typeof result.reason === 'string') reason = result.reason;
+  } catch (error) {
+    unconfirmed = isPairedCallTimeout(error);
+    reportClientAppError(error, { source: 'chat_mode.paired_change' });
+  }
+  // A later pick decides the notice, also one made while this refusal
+  // waits for the account check.
+  const latest = (): boolean => pairedModeAttempts.get(attemptKey) === attempt;
+  if (!latest()) return;
+  if (unconfirmed) {
+    pairedModeAttempts.delete(attemptKey);
+    void showUnconfirmedPairedChange(fence, target);
+    return;
+  }
+  if (taken) {
+    pairedModeAttempts.delete(attemptKey);
+    set((state) => withoutPairedModeFailure(state, target));
+    return;
+  }
+  await publishPairedModelFailure(
+    set,
+    fence,
+    target,
+    reason,
+    CHAT_STATE_COMMAND_FAILED_TITLE,
+    latest,
+  );
+  if (latest()) pairedModeAttempts.delete(attemptKey);
 }
 
 export const createModelsSlice: StateCreator<
@@ -271,6 +395,8 @@ export const createModelsSlice: StateCreator<
         defaultAppAdvisorInterfaceMode: prefs.defaultAppAdvisorInterfaceMode,
         appAdvisorModel: prefs.appAdvisorModel,
         appAdvisorThinkingLevel: prefs.appAdvisorThinkingLevel,
+        defaultBotProvider: prefs.defaultBotProvider,
+        defaultBotModelByProvider: prefs.defaultBotModelByProvider,
         codexFastModeDefaultEnabled: prefs.codexFastModeDefaultEnabled,
         modelConfigDefaultsByProvider: prefs.providerModelConfigDefaults,
         billingFramework: prefs.lastChatBillingFramework,
@@ -412,6 +538,8 @@ export const createModelsSlice: StateCreator<
    * A locked cross-provider change can be refused by main. Recovery callers
    * need that verdict so they do not close over a model change that never
    * landed. Pre-flight bail-outs and rejected IPC calls likewise return false.
+   * So does a paired change its computer didn't answer in time, which may
+   * have landed there: it calls `onUnconfirmed` first (CAN-8536).
    */
   setModelAndWait: async (
     requestedModel: ChatModel,
@@ -579,6 +707,13 @@ export const createModelsSlice: StateCreator<
           });
         } catch (error) {
           reportClientAppError(error, { source: 'chat_model.paired_change' });
+          if (isPairedCallTimeout(error)) {
+            if (isCurrentRequest()) {
+              void showUnconfirmedPairedChange(pairedFence, { ...sel, chatId });
+              options?.onUnconfirmed?.();
+            }
+            return false;
+          }
           accepted = false;
         }
         if (!accepted && isCurrentRequest())
@@ -1492,6 +1627,52 @@ export const createModelsSlice: StateCreator<
     });
   },
 
+  setPairedChatPluginSelections: async (target, selections): Promise<void> => {
+    const fence = mintFenceTokenFor(target.projectId);
+    if (fence === undefined) throw new Error('Not a paired computer chat.');
+    const attemptKey = `${chatScopeKey(target.projectId, target.worktreeId)}/${target.chatId}`;
+    lastPairedPluginAttempt += 1;
+    const attempt = lastPairedPluginAttempt;
+    pairedPluginAttempts.set(attemptKey, attempt);
+    // A later Save decides the notice, also one made while this refusal
+    // waits for the account check.
+    const latest = (): boolean =>
+      pairedPluginAttempts.get(attemptKey) === attempt;
+    let reason: string | undefined;
+    let taken = false;
+    try {
+      const result = await setPairedComputerChatPluginSelections(fence, {
+        ...target,
+        selections,
+      });
+      taken =
+        result.outcome === 'applied' || result.outcome === 'already_applied';
+      // The paired computer's words, only as text.
+      if (typeof result.reason === 'string') reason = result.reason;
+    } catch (error) {
+      reportClientAppError(error, { source: 'chat_plugins.paired_save' });
+    }
+    if (taken) {
+      if (latest()) {
+        pairedPluginAttempts.delete(attemptKey);
+        set((state) =>
+          withoutPairedModeFailure(state, target, CHAT_PLUGINS_FAILED_TITLE),
+        );
+      }
+      return;
+    }
+    await publishPairedModelFailure(
+      set,
+      fence,
+      target,
+      reason,
+      CHAT_PLUGINS_FAILED_TITLE,
+      latest,
+    );
+    if (latest()) pairedPluginAttempts.delete(attemptKey);
+    throw new Error(CHAT_PLUGINS_FAILED_TITLE);
+  },
+
   setModelSelectionMode: async (mode, target): Promise<void> => {
     const context = getWorktreeChatContext(get(), target);
     if (!context) return;
@@ -1523,6 +1704,7 @@ export const createModelsSlice: StateCreator<
       }));
       let reason: string | undefined;
       let taken = false;
+      let unconfirmed = false;
       try {
         const result = await setPairedComputerChatModelSelectionMode(
           pairedFence,
@@ -1534,6 +1716,7 @@ export const createModelsSlice: StateCreator<
         // dropped for the fixed notice.
         if (typeof result.reason === 'string') reason = result.reason;
       } catch (error) {
+        unconfirmed = isPairedCallTimeout(error);
         reportClientAppError(error, { source: 'chat_model.paired_auto' });
       } finally {
         set((state) => {
@@ -1546,7 +1729,8 @@ export const createModelsSlice: StateCreator<
           return { pendingModelSelectionModes };
         });
       }
-      if (!taken)
+      if (unconfirmed) void showUnconfirmedPairedChange(pairedFence, target);
+      else if (!taken)
         await publishPairedModelFailure(set, pairedFence, target, reason);
       return;
     }
@@ -1593,6 +1777,13 @@ export const createModelsSlice: StateCreator<
     }
     const { selection: sel, chatId, activeTab } = context;
     if (!activeTab || activeTab.kind === 'file') return;
+    // A paired computer's chat: its speed alone, under the pick's fence
+    // (CAN-8142). That computer decides whether the chat runs it.
+    const pairedFence = mintFenceTokenFor(sel.projectId);
+    if (pairedFence !== undefined) {
+      await sendPairedChatMode(set, pairedFence, { ...sel, chatId }, { speed });
+      return;
+    }
     // A cloud chat's fast mode is the window's choice for its sends, not the
     // tab's Codex speed, and runs only where the model's catalog says so
     // (CAN-6322).
@@ -1722,6 +1913,9 @@ export const createModelsSlice: StateCreator<
     const { selection: sel, chatId, activeTab: tab } = context;
     if (!tab) return;
     if (tab.kind === 'file') return;
+    // A paired computer's chat takes a level picked in the composer only;
+    // its cycle and shortcut are CAN-8414. Nothing changes here or there.
+    if (isPairedComputerId(sel.projectId)) return;
 
     // Cycle the model's canonical set using the same helper as the shared
     // effort controls. Legacy capability fallbacks still exclude Low.
@@ -1792,6 +1986,18 @@ export const createModelsSlice: StateCreator<
     const { selection: sel, chatId, activeTab: tab } = context;
     if (!tab) return;
     if (tab.kind === 'file') return;
+    // A paired computer's chat: the level as picked, alone, under the pick's
+    // fence (CAN-8142). That computer clamps one its model doesn't run.
+    const pairedFence = mintFenceTokenFor(sel.projectId);
+    if (pairedFence !== undefined) {
+      await sendPairedChatMode(
+        set,
+        pairedFence,
+        { ...sel, chatId },
+        { thinkingLevel: level },
+      );
+      return;
+    }
 
     // Normalize against the captured/effective execution harness so Codex
     // effort semantics apply whenever the chat runs on the Codex harness.

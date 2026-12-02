@@ -199,6 +199,34 @@ export async function listW5RootPresencePeers(options: {
   dataRoot: string;
   inspect: (pid: number) => Promise<PlatformProcessInspection>;
 }): Promise<readonly string[]> {
+  return (await listW5RootPresencePeerRecords(options)).map(
+    ({ hostKind }) => hostKind,
+  );
+}
+
+/** A live peer's presence label, and whether its build marks it a flip build. */
+export interface W5RootPresencePeerRecord {
+  readonly hostKind: string;
+  /**
+   * The record carries `preferencesOwner: 'daemon'` (CAN-5722 F1c2). False
+   * for an earlier build, and for every peer read as `unknown`.
+   */
+  readonly daemonPreferencesOwner: boolean;
+}
+
+const UNKNOWN_PEER: W5RootPresencePeerRecord = {
+  hostKind: 'unknown',
+  daemonPreferencesOwner: false,
+};
+
+/**
+ * `listW5RootPresencePeers` with each live peer's preferences owner fact:
+ * the same reads, pruning and `unknown` cases.
+ */
+export async function listW5RootPresencePeerRecords(options: {
+  dataRoot: string;
+  inspect: (pid: number) => Promise<PlatformProcessInspection>;
+}): Promise<readonly W5RootPresencePeerRecord[]> {
   let directory: string;
   let names: string[];
   try {
@@ -211,7 +239,7 @@ export async function listW5RootPresencePeers(options: {
       (hostOperatingSystem() !== 'win32' &&
         (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))
     )
-      return ['unknown'];
+      return [UNKNOWN_PEER];
     names = await readdir(directory);
   } catch (error) {
     if (
@@ -220,16 +248,16 @@ export async function listW5RootPresencePeers(options: {
       Reflect.get(error, 'code') === 'ENOENT'
     )
       return [];
-    return ['unknown'];
+    return [UNKNOWN_PEER];
   }
-  const peers: string[] = [];
+  const peers: W5RootPresencePeerRecord[] = [];
   for (const name of names) {
     try {
       const path = join(directory, name);
       const value = await readW5RootEvidence(path);
       if (value === undefined) continue;
       if (typeof value !== 'object' || value === null) {
-        peers.push('unknown');
+        peers.push(UNKNOWN_PEER);
         continue;
       }
       const pid: unknown = Reflect.get(value, 'pid');
@@ -243,7 +271,7 @@ export async function listW5RootPresencePeers(options: {
         !kind.length ||
         kind.length > 64
       ) {
-        peers.push('unknown');
+        peers.push(UNKNOWN_PEER);
         continue;
       }
       const observed = await options.inspect(pid);
@@ -265,15 +293,21 @@ export async function listW5RootPresencePeers(options: {
         !identified ||
         !observed.startIdentity.length
       )
-        peers.push('unknown');
-      else if (pid !== process.pid) peers.push(kind);
+        peers.push(UNKNOWN_PEER);
+      else if (pid !== process.pid)
+        peers.push({
+          hostKind: kind,
+          daemonPreferencesOwner:
+            Reflect.get(value, 'preferencesOwner') ===
+            W5_PRESENCE_DAEMON_PREFERENCES_OWNER,
+        });
     } catch (error) {
       if (
         typeof error !== 'object' ||
         error === null ||
         Reflect.get(error, 'code') !== 'ENOENT'
       )
-        peers.push('unknown');
+        peers.push(UNKNOWN_PEER);
     }
   }
   return peers;

@@ -143,6 +143,31 @@ describe('adding a desktop skill or plugin to the cloud account (CAN-6176 9c)', 
     return button;
   };
 
+  it("opens in the picker's window, such as a popped-out chat's (CAN-8379)", () => {
+    const popout = document.implementation.createHTMLDocument('pop-out');
+    act(() => {
+      root.render(
+        <CloudCopyConsentDialog
+          subject={{ kind: 'plugin', name: 'notes' }}
+          offerKeepInStep={false}
+          replacing={false}
+          audience="private"
+          analysis={READY}
+          loading={false}
+          analysisError={null}
+          selectedOptionalResourceIds={[]}
+          onToggleOptionalResource={(): void => undefined}
+          onRetry={(): void => undefined}
+          onAdd={(): Promise<void> => Promise.resolve()}
+          onClose={(): void => undefined}
+          ownerDocument={popout}
+        />,
+      );
+    });
+    expect(popout.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
   it('lists the files left out with their reasons, never as a choice', () => {
     render(READY);
     const withheld = query('cloud-copy-dependencies-withheld');

@@ -23,10 +23,9 @@ export const AGENTS_SECTION_ALIASES: SettingsSectionAliases = {
   // Orchestrator's model is a Models row; its access is on Permissions and
   // its workflow monitor switch on Advanced.
   'app-advisor': { tab: 'chat', scrollTo: 'settings-models-orchestrator' },
-  // Memory is a section of Personalization.
-  memory: { tab: 'instructions', scrollTo: 'local-memory-settings' },
-  // Plugins and MCP servers are managed in Customize; their two remaining
-  // settings are on Advanced.
+  // Plugins and MCP servers open in Customize (`openSettings`). Where
+  // Customize is unavailable, these open this computer's plugin and MCP
+  // settings on Advanced.
   plugins: {
     tab: 'performance',
     scrollTo: 'settings-deferred-plugin-loading',

@@ -1,6 +1,14 @@
 'use client';
 
-import { useRef, useState, type JSX, type RefObject } from 'react';
+import {
+  createContext,
+  useContext,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_CARD_GROUP_CLASS,
@@ -53,6 +61,28 @@ export interface AiGatewayEditorProps {
   readonly initial: AiGatewayEditorConfig | null;
 }
 
+/**
+ * Whether the editor's setup draws its own settings box. A page shows it in
+ * a box; a host that already gives it a surface (the desktop's AI gateway
+ * dialog) turns the box off, so the list sits on the dialog itself and never
+ * as a box inside a box (Daniil, 2026-11-30).
+ */
+const AiGatewayEditorFramedContext = createContext(true);
+
+export function AiGatewayEditorFrame({
+  framed,
+  children,
+}: {
+  readonly framed: boolean;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <AiGatewayEditorFramedContext.Provider value={framed}>
+      {children}
+    </AiGatewayEditorFramedContext.Provider>
+  );
+}
+
 /** A gateway is configured once it has an endpoint and a model. */
 export function isAiGatewayConfigured(
   config: AiGatewayEditorConfig | null,
@@ -72,6 +102,25 @@ export function AiGatewayEditor({
   const [config, setConfig] = useState<AiGatewayEditorConfig | null>(initial);
   // Removing the gateway takes its Remove button away, so focus lands here.
   const setupRef = useRef<HTMLElement | null>(null);
+  const framed = useContext(AiGatewayEditorFramedContext);
+  if (!isAiGatewayConfigured(config) && !framed) {
+    return (
+      <section
+        ref={setupRef}
+        tabIndex={-1}
+        className="outline-none"
+        data-testid="ai-gateway-empty"
+      >
+        <AiGatewaySetup
+          adapter={adapter}
+          current={config}
+          enableOnSave={adapter.scope === 'personal'}
+          onSaved={setConfig}
+          layout="dialog"
+        />
+      </section>
+    );
+  }
   if (!isAiGatewayConfigured(config)) {
     return (
       <section

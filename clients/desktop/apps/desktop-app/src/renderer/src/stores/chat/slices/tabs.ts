@@ -55,7 +55,10 @@ import { flushPendingChatDraftWrites } from '@/lib/chatDraftStorage';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { useNavigationStore } from '../../navigationStore';
 import { useStartupResumeStore } from '../../startupResumeStore';
-import { getCurrentChatPanelVisible } from '@/lib/worktree-layout-prefs';
+import {
+  getCurrentChatPanelVisible,
+  isWorktreeChatPage,
+} from '@/lib/worktree-layout-prefs';
 import {
   cancelDelayedUnreadChatNotificationsForWorktree,
   getVisibleWorktreeKey,
@@ -1051,7 +1054,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
       const canMarkRead =
         !hasPendingAttentionLanding(key) &&
-        useNavigationStore.getState().activePage === 'main' &&
+        isWorktreeChatPage(useNavigationStore.getState().activePage) &&
         getCurrentChatPanelVisible() &&
         !isCoworkChatTarget(projectId);
 

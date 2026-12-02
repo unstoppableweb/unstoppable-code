@@ -12,6 +12,7 @@ export {
   BackgroundServiceStatusSchema,
   INITIAL_BACKGROUND_SERVICE_STATUS,
   type BackgroundServiceHandoffFailure,
+  type BackgroundServiceLaunchFacts,
   type BackgroundServiceBackupWarning,
   type BackgroundServiceStatus,
   type BackgroundServiceUnreachableReason,

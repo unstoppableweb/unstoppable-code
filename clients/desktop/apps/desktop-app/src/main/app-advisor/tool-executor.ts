@@ -781,10 +781,13 @@ async function runAppAdvisorTool(
         ).catch(() => false));
       const actions = matched
         .filter((action) => slackTab || !isSlackThreadActionType(action.type))
-        // CAN-8128: proposing a Bot is offered only while Bots are on.
+        // CAN-8128, BOTS-21: proposing a Bot and monitoring tasks are
+        // offered only while Bots are on.
         .filter(
           (action) =>
-            action.type !== 'bots.propose' || isBotsExperimentEnabled(),
+            (action.type !== 'bots.propose' &&
+              !action.type.startsWith('bots.monitor.')) ||
+            isBotsExperimentEnabled(),
         )
         .filter((action) => {
           const disposition = appAdvisorActionDisposition(action.type);

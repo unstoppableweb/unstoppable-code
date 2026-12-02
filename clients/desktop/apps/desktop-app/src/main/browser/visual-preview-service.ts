@@ -29,6 +29,7 @@ import {
   type VisualPreviewResult,
   type VisualPreviewService,
   type VisualPreviewStatus,
+  type VisualScaledImageRequest,
 } from './visual-preview-types';
 
 const previewWindows = new Set<BrowserWindow>();
@@ -391,6 +392,73 @@ export function encodeForBudget(
     }
   }
   return { image: null, reason: 'Screenshot exceeds the image budget.' };
+}
+
+/**
+ * Decodes the page's one image, scales it within the first size whose PNG
+ * fits the byte cap, its aspect kept, and answers that PNG's bytes, or null.
+ * It runs in the render; main sends it only numbers it checked.
+ */
+function scaleImageProgram(
+  sizes: VisualScaledImageRequest['sizes'],
+  maxBytes: number,
+): string {
+  const boxes = sizes.map((size) => [
+    Math.floor(size.width),
+    Math.floor(size.height),
+  ]);
+  return `(async (boxes, maxBytes) => {
+  const image = document.images[0];
+  if (!image) return null;
+  await image.decode();
+  for (const [boxWidth, boxHeight] of boxes) {
+    // An SVG without its own size fills the box.
+    const width = image.naturalWidth || boxWidth;
+    const height = image.naturalHeight || boxHeight;
+    const scale = Math.min(1, boxWidth / width, boxHeight / height);
+    const canvas = new OffscreenCanvas(
+      Math.max(1, Math.floor(width * scale)),
+      Math.max(1, Math.floor(height * scale)),
+    );
+    const context = canvas.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const png = await canvas.convertToBlob({ type: 'image/png' });
+    if (png.size > 0 && png.size <= maxBytes)
+      return new Uint8Array(await png.arrayBuffer());
+  }
+  return null;
+})(${JSON.stringify(boxes)}, ${String(Math.floor(maxBytes))})`;
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/**
+ * The render's answer when it is a PNG within the byte cap whose header
+ * declares a size inside the largest box, else null. Only its header is
+ * read: main never decodes it.
+ */
+export function checkedScaledPng(
+  value: unknown,
+  sizes: VisualScaledImageRequest['sizes'],
+  maxBytes: number,
+): Uint8Array | null {
+  if (
+    !(value instanceof Uint8Array) ||
+    value.byteLength < 24 ||
+    value.byteLength > maxBytes ||
+    PNG_SIGNATURE.some((byte, index) => value[index] !== byte)
+  )
+    return null;
+  const header = Buffer.from(value.buffer, value.byteOffset, 24);
+  if (header.toString('latin1', 12, 16) !== 'IHDR') return null;
+  const width = header.readUInt32BE(16);
+  const height = header.readUInt32BE(20);
+  const fits = sizes.some(
+    (size) =>
+      width >= 1 && height >= 1 && width <= size.width && height <= size.height,
+  );
+  return fits ? new Uint8Array(value) : null;
 }
 
 function boundedMessage(value: string): string {
@@ -810,6 +878,79 @@ class PreviewRenderer implements VisualPreviewService {
     } finally {
       run.ended = true;
       run.dispose();
+      instance?.unregister();
+      if (instance) destroyRunWindow(instance.window);
+      if (acquired) this.release();
+      this.runs.delete(run);
+    }
+  }
+
+  /**
+   * An image's poster (CAN-8322). The render loads the image from the
+   * preview session's image scheme and decodes, scales and encodes it in a
+   * canvas, so main sends it the bytes as they are, builds no document from
+   * them and decodes nothing; it only checks the PNG header that comes back.
+   */
+  async scaledImage(
+    request: VisualScaledImageRequest,
+  ): Promise<VisualFirstScreenResult> {
+    const run = createRun(request.deadlineMs, request.signal);
+    this.runs.add(run);
+    let acquired = false;
+    let instance: ReturnType<PreviewRenderer['createWindow']> | undefined;
+    let close: (() => void) | undefined;
+    try {
+      await this.acquire(run);
+      acquired = true;
+      // The caller has just hashed and base64-encoded up to 8 MiB on main;
+      // creating the window is a long native step, so start it in a task of
+      // its own and let input waiting behind that work be answered first. A
+      // timer, not setImmediate: Electron runs an immediate queued here in
+      // the same loop pass, before Chromium delivers any waiting IPC.
+      await step(
+        run,
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        }),
+      );
+      // Nothing is captured from the window, so its size doesn't matter.
+      instance = this.createWindow(
+        run,
+        VISUAL_PREVIEW_LIMITS.minWidth,
+        VISUAL_PREVIEW_LIMITS.minWidth,
+      );
+      const { window } = instance;
+      const opened = getVisualPreviewSessionPolicy().images.serve(
+        window.webContents.id,
+        request.image,
+      );
+      close = opened.close;
+      await step(run, window.loadURL(opened.pageUrl));
+      const answer: unknown = await step(
+        run,
+        window.webContents.executeJavaScript(
+          scaleImageProgram(request.sizes, request.maxBytes),
+          false,
+        ),
+      );
+      checkRun(run);
+      return {
+        status: 'ok',
+        png: checkedScaledPng(answer, request.sizes, request.maxBytes),
+      };
+    } catch (error) {
+      return {
+        status: request.signal?.aborted
+          ? 'aborted'
+          : error instanceof RunStopped
+            ? error.status
+            : 'error',
+        png: null,
+      };
+    } finally {
+      run.ended = true;
+      run.dispose();
+      close?.();
       instance?.unregister();
       if (instance) destroyRunWindow(instance.window);
       if (acquired) this.release();

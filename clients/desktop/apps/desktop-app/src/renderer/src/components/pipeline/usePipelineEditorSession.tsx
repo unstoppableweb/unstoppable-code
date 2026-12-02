@@ -7,6 +7,20 @@ import {
   useState,
 } from 'react';
 import { ConfirmDialog } from '@canopy/ui-shared/components';
+import type { TreeListView } from '@canopy/ui-shared/primitives';
+import {
+  chooseDesignerView,
+  copyDesignerViewChoice,
+  hydrateDesignerView,
+  useDesignerShownView,
+} from '@canopy/ui-app/workflows/designer';
+import {
+  isWorkflowEditDraft,
+  workflowEditKey,
+  workflowViewPreferenceKey,
+  type WorkflowEditTarget,
+} from '@/lib/workflows/edit-target';
+import { desktopDesignerViewPersistence } from './designer-view-persistence';
 import {
   commitFocusedWorkflowField,
   hasPendingWorkflowFieldEdits,
@@ -179,8 +193,16 @@ export interface PipelineEditorSession {
   /** Drops unsaved edits back to the last saved definition. */
   discard: () => void;
 
+  designerView: TreeListView;
+  /**
+   * False until the view is known (a choice made this visit, or the saved
+   * choice once loaded): the body then draws neither view, so a workflow
+   * whose saved view is List never builds the whole Tree first.
+   */
+  designerViewSettled: boolean;
+  setDesignerView: (view: TreeListView) => void;
   mainView: MainView;
-  /** Switches Flow, List and Raw; leaving Raw applies valid text first. */
+  /** Switches Designer, Map, Jobs and YAML; leaving Raw applies valid text first. */
   setMainView: (view: MainView) => void;
   isRawMode: boolean;
   isRawYamlDirty: boolean;
@@ -308,6 +330,70 @@ export function usePipelineEditorSession(
   // A read-only workflow opens in the Designer, like an editable one
   // (CAN-4224 phase 05).
   const [readDetailView, setReadDetailView] = useState<ReadView>('designer');
+  const [visitDesignerView, setVisitDesignerView] =
+    useState<TreeListView | null>(null);
+  const viewTarget: WorkflowEditTarget = {
+    kind: 'pipeline',
+    pipelineId: editorTarget.pipelineId,
+    draftKey: editorTarget.draftKey,
+    sharedRemoteId: editorTarget.sharedRemoteId,
+  };
+  const draftView = isWorkflowEditDraft(viewTarget);
+  // A loaded workflow's identity first: a draft the assistant saved keeps its
+  // draft target but adopts the saved workflow's info, and its pick must then
+  // persist under that workflow.
+  const viewKeyIsDraft = draftView && !editor.pipelineInfo;
+  const viewPreferenceKey = editor.pipelineInfo
+    ? workflowViewPreferenceKey(editor.pipelineInfo)
+    : draftView
+      ? workflowEditKey(viewTarget)
+      : null;
+  // Tree unless the person picked List. Until a saved workflow's identity
+  // loads it has no key yet but may have a saved List: stay unsettled rather
+  // than draw Tree first.
+  const viewIdentityPending = !draftView && !editor.pipelineInfo;
+  const shownDesignerView = useDesignerShownView(
+    viewPreferenceKey,
+    viewIdentityPending ? null : 'tree',
+  );
+  const previousViewKey = useRef<{
+    readonly key: string | null;
+    readonly draft: boolean;
+  }>({ key: viewPreferenceKey, draft: viewKeyIsDraft });
+  useEffect((): void => {
+    const previous = previousViewKey.current;
+    previousViewKey.current = { key: viewPreferenceKey, draft: viewKeyIsDraft };
+    if (viewPreferenceKey === null) return;
+    // A draft saved in place (the assistant's save) carries its explicit
+    // pick to the saved workflow, as the editor's own first save does.
+    if (
+      previous.draft &&
+      previous.key !== null &&
+      !viewKeyIsDraft &&
+      previous.key !== viewPreferenceKey
+    )
+      copyDesignerViewChoice(
+        previous.key,
+        viewPreferenceKey,
+        desktopDesignerViewPersistence,
+      );
+    void hydrateDesignerView(
+      viewPreferenceKey,
+      viewKeyIsDraft ? undefined : desktopDesignerViewPersistence,
+    );
+  }, [viewPreferenceKey, viewKeyIsDraft]);
+  const settledDesignerView = visitDesignerView ?? shownDesignerView;
+  // Tree only labels the toggle while unsettled; no view is drawn then.
+  const designerView = settledDesignerView ?? 'tree';
+  const designerViewSettled = settledDesignerView !== null;
+  const setDesignerView = useCallback(
+    (view: TreeListView): void => {
+      setVisitDesignerView(view);
+      if (viewPreferenceKey !== null)
+        chooseDesignerView(viewPreferenceKey, view);
+    },
+    [viewPreferenceKey],
+  );
   const [relatedDataRevision, setRelatedDataRevision] = useState(0);
 
   // Raw YAML view state
@@ -344,6 +430,7 @@ export function usePipelineEditorSession(
     rawYamlBaselineRef.current = '';
     setRawYamlError(null);
     setReadDetailView('designer');
+    setVisitDesignerView(null);
     setEditorMainView('designer');
     setEditorTarget({
       pipelineId,
@@ -1194,6 +1281,9 @@ export function usePipelineEditorSession(
     requestSave: handleSave,
     discard,
 
+    designerView,
+    designerViewSettled,
+    setDesignerView,
     mainView: editor.mainView,
     setMainView: handleMainViewChange,
     isRawMode,

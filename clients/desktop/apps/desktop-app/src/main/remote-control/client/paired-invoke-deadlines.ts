@@ -1,0 +1,50 @@
+/**
+ * How long a paired window's call waits for the other computer (CAN-8536).
+ * A host that stays connected but never answers would otherwise hold the
+ * call, and the window's hold on that computer, for good; a dropped session
+ * already rejects. The clock pauses while a session is suspended. Only paired
+ * windows use these: other surfaces keep no deadline.
+ */
+export const PAIRED_WRITE_DEADLINE_MS = 30_000;
+/** Every other paired call, so a new channel can't go without one. */
+export const PAIRED_READ_DEADLINE_MS = 60_000;
+
+const PAIRED_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'chat:command',
+  'chat:cancel',
+  'chat:model-change',
+  'approval:respond',
+  'approval:dismiss',
+  'sidebar-item-groups:create',
+  'sidebar-item-groups:update',
+  'sidebar-item-groups:ungroup',
+  'sidebar-item-groups:move-item',
+  'worktree:set-pinned',
+  'worktree:set-hidden',
+]);
+
+function isSendCommand(args: readonly unknown[]): boolean {
+  const envelope = args[0];
+  if (typeof envelope !== 'object' || envelope === null) return false;
+  const command: unknown = Reflect.get(envelope, 'command');
+  return (
+    typeof command === 'object' &&
+    command !== null &&
+    Reflect.get(command, 'type') === 'chat.send_message'
+  );
+}
+
+/**
+ * A paired window's call deadline, or null for a send: one that timed out
+ * must wait to be confirmed rather than invite a second send, which is
+ * CAN-8536's second part.
+ */
+export function pairedInvokeDeadlineMs(
+  channel: string,
+  args: readonly unknown[],
+): number | null {
+  if (channel === 'chat:command' && isSendCommand(args)) return null;
+  return PAIRED_WRITE_CHANNELS.has(channel)
+    ? PAIRED_WRITE_DEADLINE_MS
+    : PAIRED_READ_DEADLINE_MS;
+}

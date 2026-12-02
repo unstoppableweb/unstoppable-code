@@ -2,6 +2,7 @@ import { Surface } from '@canopy/ui-shared/components';
 import { focusPipelineAssistantComposer } from '@/lib/pipelineAssistantEvents';
 import {
   type JSX,
+  type KeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -46,6 +47,8 @@ import {
   SplitSetup,
   TriggerAsksFor,
   WorkflowDesigner,
+  WorkflowDesignerOutline,
+  type WorkflowDesignerProps,
   WorkflowDetailsPanel,
   WorkflowTriggerPanel,
   workflowDesignerStepHeader,
@@ -53,6 +56,16 @@ import {
   type WorkflowDetailsTab,
   type WorkflowTriggerSchedule,
 } from '@canopy/ui-app/workflows';
+import {
+  designerOutlineRows,
+  designerOutlineTrail,
+  designerPanelMaxWidth,
+  designerPanelWidth,
+  designerSelectableSteps,
+  designerStepPlacement,
+  WorkflowDesignerStepLayout,
+  type DesignerFocusRequest,
+} from '@canopy/ui-app/workflows/designer';
 import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import { PipelineIcon, PlayIcon } from '@canopy/ui-shared/icons/AppIcons';
 
@@ -73,7 +86,6 @@ import {
   type PipelineSettingsTriggerFacts,
 } from './PipelineSettingsPanel';
 import { RawYamlView } from './RawYamlView';
-import { PipelinePublicShareRow } from './PipelinePublicShareRow';
 import type {
   EntryDetailReturnContext,
   PipelineReturnTarget,
@@ -200,7 +212,7 @@ export interface PipelineEditorNoticesProps {
 
 /**
  * The notices above the editor toolbar: save and load errors, the read-only
- * explanation, a failed Duplicate, the public share link and validation.
+ * explanation, a failed Duplicate and validation.
  */
 export function PipelineEditorNotices({
   session,
@@ -233,17 +245,6 @@ export function PipelineEditorNotices({
       {session.duplicateError}
     </Notice>
   );
-  const publicShareRow =
-    pipelineInfo?.source === 'shared' && pipelineInfo.remoteId ? (
-      <PipelinePublicShareRow
-        remoteId={pipelineInfo.remoteId}
-        name={pipelineInfo.name}
-        readFacts={{
-          shareScope: pipelineInfo.shareScope,
-          publicShare: pipelineInfo.publicShare,
-        }}
-      />
-    ) : null;
   const errorNotice = session.error && (
     <Notice
       errorSource="pipeline-editor-notices-session"
@@ -276,10 +277,7 @@ export function PipelineEditorNotices({
             : 'Duplicate it to make changes.'}
         </Notice>
         {duplicateErrorNotice}
-        <div className="flex min-h-0 flex-1 flex-col gap-0">
-          {publicShareRow}
-          {children}
-        </div>
+        {children}
       </div>
     );
   }
@@ -288,52 +286,45 @@ export function PipelineEditorNotices({
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       {errorNotice}
       {duplicateErrorNotice}
-      {/* The share row has no trailing gap; only notices separate the next block. */}
-      <div className="flex min-h-0 flex-1 flex-col gap-0">
-        {publicShareRow}
-        <div className="flex min-h-0 flex-1 flex-col gap-2">
-          <SharedPipelineNotice
-            count={sharedUserCount}
-            {...(offerSharedDuplicate && session.canDuplicate
-              ? {
-                  action: (
-                    <NoticeButton
-                      // A copy is of the saved workflow: save or discard
-                      // first, so it holds what the page shows.
-                      disabled={session.duplicating || pageDirty}
-                      aria-busy={session.duplicating}
-                      data-testid="pipeline-editor-shared-duplicate"
-                      onClick={session.duplicate}
-                    >
-                      Duplicate
-                    </NoticeButton>
-                  ),
-                  ...(pageDirty
-                    ? {
-                        actionNote:
-                          'Save or undo your changes to duplicate it.',
-                      }
-                    : {}),
-                }
-              : {})}
-            className={EDITOR_NOTICE_PLACEMENT}
-          />
-          {/* RawYamlView owns validation in raw mode. */}
-          {!session.isRawMode && session.validationErrors.length > 0 && (
-            <ValidationIssuesNotice
-              intent="destructive"
-              issues={session.validationErrors}
-            />
-          )}
-          {!session.isRawMode && session.validationWarnings.length > 0 && (
-            <ValidationIssuesNotice
-              intent="attention"
-              issues={session.validationWarnings}
-            />
-          )}
-          {children}
-        </div>
-      </div>
+      <SharedPipelineNotice
+        count={sharedUserCount}
+        {...(offerSharedDuplicate && session.canDuplicate
+          ? {
+              action: (
+                <NoticeButton
+                  // A copy is of the saved workflow: save or discard
+                  // first, so it holds what the page shows.
+                  disabled={session.duplicating || pageDirty}
+                  aria-busy={session.duplicating}
+                  data-testid="pipeline-editor-shared-duplicate"
+                  onClick={session.duplicate}
+                >
+                  Duplicate
+                </NoticeButton>
+              ),
+              ...(pageDirty
+                ? {
+                    actionNote: 'Save or undo your changes to duplicate it.',
+                  }
+                : {}),
+            }
+          : {})}
+        className={EDITOR_NOTICE_PLACEMENT}
+      />
+      {/* RawYamlView owns validation in raw mode. */}
+      {!session.isRawMode && session.validationErrors.length > 0 && (
+        <ValidationIssuesNotice
+          intent="destructive"
+          issues={session.validationErrors}
+        />
+      )}
+      {!session.isRawMode && session.validationWarnings.length > 0 && (
+        <ValidationIssuesNotice
+          intent="attention"
+          issues={session.validationWarnings}
+        />
+      )}
+      {children}
     </div>
   );
 }
@@ -463,6 +454,36 @@ export function PipelineEditorBody({
   const detailPanelWidth =
     detailPanelWidths[widthView] ??
     (widthView === 'designer' ? designerDefaultWidth : DEFAULT_DETAIL_WIDTH);
+  // Measure only the primary column: the settings drawer is not view space.
+  const [primaryColumn, attachPrimaryColumn] = useState<HTMLDivElement | null>(
+    null,
+  );
+  const [paneWidth, setPaneWidth] = useState(0);
+  useEffect((): (() => void) | undefined => {
+    if (!primaryColumn || typeof ResizeObserver === 'undefined')
+      return undefined;
+    const observer = new ResizeObserver((entries): void => {
+      const width = entries[0]?.contentRect.width;
+      if (width !== undefined) setPaneWidth(Math.round(width));
+    });
+    observer.observe(primaryColumn);
+    return (): void => observer.disconnect();
+  }, [primaryColumn]);
+  const [focusRequest, setFocusRequest] = useState<DesignerFocusRequest | null>(
+    null,
+  );
+  // A request is for the view that mounts or updates in the commit that
+  // issues it: child effects run first and act on it, then this clears it,
+  // so a rail or view mounted later never replays it.
+  useEffect((): void => {
+    if (focusRequest !== null) setFocusRequest(null);
+  }, [focusRequest]);
+  const jobReturnFocus = useRef<DesignerFocusRequest | null>(null);
+  // The List and the drill-in rail are separate outline instances; groups
+  // collapsed in one stay collapsed in the other and after a round trip.
+  const [outlineCollapsed, setOutlineCollapsed] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const latestWidthRef = useRef(DEFAULT_DETAIL_WIDTH);
   // The Designer panel's open tab (CAN-7836). The host keeps it, so an edit
   // that remounts the panel keeps the tab, and moving between cards keeps
@@ -555,18 +576,24 @@ export function PipelineEditorBody({
   // Resize logic: track mouse movement while dragging
   const updateWidthFromPointer = useCallback(
     (clientX: number): void => {
-      const container = containerRef.current;
+      const container =
+        widthView === 'designer' ? primaryColumn : containerRef.current;
       if (!container) return;
       const rect = container.getBoundingClientRect();
       // Panel is on the right side, so width = right edge - mouse X
-      const newWidth = clampWidth(rect.right - clientX);
+      const newWidth = Math.min(
+        clampWidth(rect.right - clientX),
+        widthView === 'designer'
+          ? designerPanelMaxWidth(paneWidth, session.designerView)
+          : MAX_DETAIL_WIDTH,
+      );
       latestWidthRef.current = newWidth;
       setDetailPanelWidths((current) => ({
         ...current,
         [widthView]: newWidth,
       }));
     },
-    [widthView],
+    [widthView, primaryColumn, paneWidth, session.designerView],
   );
 
   const handleResizeMouseDown = useCallback(
@@ -682,12 +709,15 @@ export function PipelineEditorBody({
   );
 
   // The designer reads only a projection of the draft (CAN-4224).
+  const showingDesignerView = session.readDefinition
+    ? session.readDetailView === 'designer'
+    : editor.mainView === 'designer';
   const designerStack = useMemo(
     () =>
-      editor.pipeline && editor.mainView === 'designer'
+      editor.pipeline && showingDesignerView
         ? projectWorkflowStack(editor.pipeline)
         : null,
-    [editor.pipeline, editor.mainView],
+    [editor.pipeline, showingDesignerView],
   );
   // A Run another workflow card names its workflow as the step's picker
   // does, by its rules: this computer's saved and bundled workflows, listed
@@ -834,6 +864,10 @@ export function PipelineEditorBody({
   const closeTrigger = trigger.close;
   const selectInDesigner = useCallback(
     (selection: Selection): void => {
+      jobReturnFocus.current =
+        selection.type === 'job'
+          ? { key: `job:${selection.jobId}`, jobId: selection.jobId }
+          : null;
       closeTrigger();
       setSelection(selection);
       setActivePanel('steps');
@@ -863,55 +897,6 @@ export function PipelineEditorBody({
     return (
       <div className="flex-1 flex items-center justify-center">
         <p className="text-s fg-secondary">Workflow not found.</p>
-      </div>
-    );
-  }
-
-  if (session.readDefinition) {
-    // A read-only workflow opens in the Designer, read-only: its stack, its
-    // trigger card and which steps run only for an entry, with no "+",
-    // menus or panel (CAN-4224 phase 05). Duplicate makes an editable copy.
-    if (session.readDetailView === 'designer' && designerStack)
-      return (
-        <div
-          className="flex-1 overflow-auto min-w-0"
-          data-testid="pipeline-read-designer"
-        >
-          <WorkflowDesigner
-            stack={designerStack}
-            selection={{ type: 'none' }}
-            onClearSelection={(): void => undefined}
-            {...(readDesignerLines ? { cardLines: readDesignerLines } : {})}
-            // No card has a panel to open: they show, disabled.
-            {...(trigger.card
-              ? {
-                  trigger: {
-                    title: trigger.card.title,
-                    ...(trigger.card.detail !== undefined
-                      ? { detail: trigger.card.detail }
-                      : {}),
-                    selected: false,
-                    onDismiss: trigger.card.onDismiss,
-                    stepEntries: trigger.card.stepEntries,
-                    ...(trigger.card.stepFilters
-                      ? { stepFilters: trigger.card.stepFilters }
-                      : {}),
-                  },
-                }
-              : {})}
-          />
-        </div>
-      );
-    return session.readDetailView === 'map' && flowSource ? (
-      <div
-        className="flex-1 overflow-hidden min-w-0"
-        data-testid="pipeline-read-flow"
-      >
-        <PipelineFlowDiagram source={flowSource} />
-      </div>
-    ) : (
-      <div className="flex-1 overflow-auto min-w-0">
-        <PipelineReadDetail definition={session.readDefinition} />
       </div>
     );
   }
@@ -1000,7 +985,11 @@ export function PipelineEditorBody({
         onChange={editor.updateJob}
         onRenameJob={editor.renameJob}
         onRemove={editor.removeJob}
-        onClose={() => editor.setSelection({ type: 'none' })}
+        onClose={
+          inDesigner
+            ? closeDesignerPanel
+            : () => editor.setSelection({ type: 'none' })
+        }
         readonly={editor.readonly}
         {...(selectedJobStructure ? { structure: selectedJobStructure } : {})}
         {...(designerStack !== null &&
@@ -1071,7 +1060,21 @@ export function PipelineEditorBody({
       />
     );
   };
+  const stepPlacement = designerStepPlacement(paneWidth, session.designerView);
+  const placement = editor.selection.type === 'none' ? 'beside' : stepPlacement;
   const closeDesignerPanel = (): void => {
+    if (
+      selectionKey !== null &&
+      editor.selection.type !== 'none' &&
+      (placement === 'drill-in' || editor.selection.type === 'job')
+    ) {
+      setFocusRequest({
+        ...(editor.selection.type === 'job' && jobReturnFocus.current
+          ? jobReturnFocus.current
+          : { key: selectionKey, jobId: editor.selection.jobId }),
+      });
+    }
+    jobReturnFocus.current = null;
     trigger.close();
     editor.setSelection({ type: 'none' });
   };
@@ -1119,8 +1122,11 @@ export function PipelineEditorBody({
               ...(designerEdits.editing
                 ? { editing: designerEdits.editing }
                 : {}),
-              onSelectJob: (jobId: string) =>
-                selectInDesigner({ type: 'job', jobId }),
+              onSelectJob: (jobId: string): void => {
+                selectInDesigner({ type: 'job', jobId });
+                if (selectionKey !== null)
+                  jobReturnFocus.current = { key: selectionKey, jobId };
+              },
             },
           )
         : null;
@@ -1205,14 +1211,231 @@ export function PipelineEditorBody({
     return null;
   })();
 
+  // One measured host and one canvas/outline switch serve both editors.
+  // Read-only triggers must not inherit useDesignerTrigger's onSelect.
+  const readDesigner = session.readDefinition !== null;
+  const shownDesignerLines = readDesigner ? readDesignerLines : designerLines;
+  const clearDesignerSelection = closeDesignerPanel;
+  const designerProps: Pick<
+    WorkflowDesignerProps,
+    | 'stack'
+    | 'selection'
+    | 'cardLines'
+    | 'trigger'
+    | 'onSelectStep'
+    | 'onSelectJob'
+    | 'onEditInYaml'
+  > | null =
+    showingDesignerView && designerStack
+      ? {
+          stack: designerStack,
+          selection: readDesigner ? { type: 'none' } : editor.selection,
+          ...(shownDesignerLines ? { cardLines: shownDesignerLines } : {}),
+          ...(trigger.card
+            ? {
+                trigger: readDesigner
+                  ? {
+                      title: trigger.card.title,
+                      ...(trigger.card.detail !== undefined
+                        ? { detail: trigger.card.detail }
+                        : {}),
+                      selected: false,
+                      onDismiss: trigger.card.onDismiss,
+                      stepEntries: trigger.card.stepEntries,
+                      ...(trigger.card.stepFilters
+                        ? { stepFilters: trigger.card.stepFilters }
+                        : {}),
+                    }
+                  : { ...trigger.card, selected: triggerInPanel },
+              }
+            : {}),
+          ...(readDesigner
+            ? {}
+            : {
+                onSelectStep: (jobId: string, stepIndex: number): void =>
+                  selectInDesigner({ type: 'step', jobId, stepIndex }),
+                onSelectJob: (jobId: string): void =>
+                  selectInDesigner({ type: 'job', jobId }),
+                onEditInYaml: (): void => session.setMainView('raw'),
+              }),
+        }
+      : null;
+  const designerView = !designerProps ? null : !session.designerViewSettled ? (
+    // Unsettled only while the saved choice loads.
+    <div
+      className="min-h-0 flex-1"
+      data-testid="workflow-designer-view-pending"
+    />
+  ) : session.designerView === 'list' ? (
+    <WorkflowDesignerOutline
+      {...designerProps}
+      focusRequest={focusRequest}
+      collapsed={outlineCollapsed}
+      onCollapsedChange={setOutlineCollapsed}
+      columns="full"
+      {...(readDesigner
+        ? {}
+        : {
+            onClearSelection: clearDesignerSelection,
+            ...(designerEditableKeys
+              ? { editableKeys: designerEditableKeys }
+              : {}),
+            ...(designerEdits.editing
+              ? { onAddFirstStep: designerEdits.editing.onAddFirstStep }
+              : {}),
+            ...(designerEdits.notice ? { notice: designerEdits.notice } : {}),
+          })}
+    />
+  ) : (
+    <WorkflowDesigner
+      {...designerProps}
+      focusRequest={focusRequest}
+      onClearSelection={
+        readDesigner ? (): void => undefined : clearDesignerSelection
+      }
+      {...(!readDesigner && designerEdits.editing
+        ? { editing: designerEdits.editing }
+        : {})}
+      {...(!readDesigner && designerEdits.notice
+        ? { notice: designerEdits.notice }
+        : {})}
+    />
+  );
+
+  const handleDesignerDetailsKeyDown = (
+    event: KeyboardEvent<HTMLElement>,
+  ): void => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    // A nested editor or dialog (portaled out of the
+    // panel, but bubbling through React) handles its
+    // own Escape; only Escape from the panel closes it.
+    if (
+      !(event.target instanceof Node) ||
+      !event.currentTarget.contains(event.target)
+    )
+      return;
+    event.preventDefault();
+    // Blur first, so a field that commits on blur keeps
+    // its edit before the panel unmounts.
+    if (document.activeElement instanceof HTMLElement)
+      document.activeElement.blur();
+    closeDesignerPanel();
+  };
+  const selectableSteps = designerStack
+    ? designerSelectableSteps(designerStack, designerEditableKeys ?? undefined)
+    : [];
+  const selectedIndex =
+    editor.selection.type === 'step'
+      ? selectableSteps.findIndex((step) => step.key === selectionKey)
+      : -1;
+  const previousStep = selectableSteps[selectedIndex - 1];
+  const nextStep =
+    selectedIndex >= 0 ? selectableSteps[selectedIndex + 1] : undefined;
+  const designerRail = designerProps ? (
+    <WorkflowDesignerOutline
+      {...designerProps}
+      columns="minimal"
+      dataTestId="workflow-designer-rail"
+      focusRequest={focusRequest}
+      collapsed={outlineCollapsed}
+      onCollapsedChange={setOutlineCollapsed}
+      onClearSelection={clearDesignerSelection}
+      {...(designerEditableKeys ? { editableKeys: designerEditableKeys } : {})}
+      {...(designerEdits.notice ? { notice: designerEdits.notice } : {})}
+    />
+  ) : null;
+
   return (
     // Main content area
     <div ref={attachContainer} className="flex-1 flex overflow-hidden">
       {/* Primary editor column (jobs/flow/raw + detail panel). Always
           rendered so settings can open as a right-side drawer without
           unmounting the main content. */}
-      <div className="flex-1 flex overflow-hidden min-w-0">
-        {editor.mainView === 'raw' ? (
+      <div
+        ref={attachPrimaryColumn}
+        className="flex-1 flex overflow-hidden min-w-0"
+      >
+        {session.readDefinition ? (
+          session.readDetailView === 'designer' && designerStack ? (
+            <div
+              className="flex-1 overflow-auto min-w-0"
+              data-testid="pipeline-read-designer"
+            >
+              {designerView}
+            </div>
+          ) : session.readDetailView === 'map' && flowSource ? (
+            <div
+              className="flex-1 overflow-hidden min-w-0"
+              data-testid="pipeline-read-flow"
+            >
+              <PipelineFlowDiagram source={flowSource} />
+            </div>
+          ) : (
+            <div className="flex-1 overflow-auto min-w-0">
+              <PipelineReadDetail definition={session.readDefinition} />
+            </div>
+          )
+        ) : editor.mainView === 'designer' &&
+          !editor.readonly &&
+          !session.readOnly ? (
+          <WorkflowDesignerStepLayout
+            placement={placement}
+            view={designerView}
+            details={showDetailPanel ? designerDetails : null}
+            panelWidth={designerPanelWidth(
+              paneWidth,
+              session.designerView,
+              detailPanelWidths.designer,
+            )}
+            panelMaxWidth={designerPanelMaxWidth(
+              paneWidth,
+              session.designerView,
+            )}
+            isResizing={isResizing}
+            onResizeStart={handleResizeMouseDown}
+            onDetailsKeyDown={handleDesignerDetailsKeyDown}
+            {...(placement === 'drill-in' && designerProps
+              ? {
+                  drillIn: {
+                    workflowName: editor.pipeline.name,
+                    onBack: closeDesignerPanel,
+                    position:
+                      selectedIndex >= 0
+                        ? {
+                            index: selectedIndex,
+                            count: selectableSteps.length,
+                          }
+                        : null,
+                    ...(previousStep
+                      ? {
+                          onPrevious: (): void =>
+                            selectInDesigner({
+                              type: 'step',
+                              jobId: previousStep.jobId,
+                              stepIndex: previousStep.stepIndex,
+                            }),
+                        }
+                      : {}),
+                    ...(nextStep
+                      ? {
+                          onNext: (): void =>
+                            selectInDesigner({
+                              type: 'step',
+                              jobId: nextStep.jobId,
+                              stepIndex: nextStep.stepIndex,
+                            }),
+                        }
+                      : {}),
+                    trail: designerOutlineTrail(
+                      designerOutlineRows(designerProps.stack, designerProps),
+                      selectionKey ?? '',
+                    ),
+                    rail: designerRail,
+                  },
+                }
+              : {})}
+          />
+        ) : editor.mainView === 'raw' ? (
           <RawYamlView
             value={session.rawYamlText}
             onChange={session.setRawYamlText}
@@ -1223,31 +1446,7 @@ export function PipelineEditorBody({
           <>
             <div className="flex-1 overflow-auto min-w-0">
               {editor.mainView === 'designer' && designerStack ? (
-                <WorkflowDesigner
-                  stack={designerStack}
-                  selection={editor.selection}
-                  onSelectStep={(jobId, stepIndex) =>
-                    selectInDesigner({ type: 'step', jobId, stepIndex })
-                  }
-                  onSelectJob={(jobId) =>
-                    selectInDesigner({ type: 'job', jobId })
-                  }
-                  onClearSelection={() => {
-                    trigger.close();
-                    editor.setSelection({ type: 'none' });
-                  }}
-                  onEditInYaml={() => session.setMainView('raw')}
-                  {...(designerLines ? { cardLines: designerLines } : {})}
-                  {...(trigger.card
-                    ? { trigger: { ...trigger.card, selected: triggerInPanel } }
-                    : {})}
-                  {...(designerEdits.editing
-                    ? { editing: designerEdits.editing }
-                    : {})}
-                  {...(designerEdits.notice
-                    ? { notice: designerEdits.notice }
-                    : {})}
-                />
+                designerView
               ) : editor.mainView === 'list' ? (
                 <JobList
                   pipeline={editor.pipeline}
@@ -1311,25 +1510,7 @@ export function PipelineEditorBody({
                   // returns focus to the card (CAN-4224).
                   onKeyDown={
                     editor.mainView === 'designer'
-                      ? (event) => {
-                          if (event.key !== 'Escape' || event.defaultPrevented)
-                            return;
-                          // A nested editor or dialog (portaled out of the
-                          // panel, but bubbling through React) handles its
-                          // own Escape; only Escape from the panel closes it.
-                          if (
-                            !(event.target instanceof Node) ||
-                            !event.currentTarget.contains(event.target)
-                          )
-                            return;
-                          event.preventDefault();
-                          // Blur first, so a field that commits on blur keeps
-                          // its edit before the panel unmounts.
-                          if (document.activeElement instanceof HTMLElement)
-                            document.activeElement.blur();
-                          trigger.close();
-                          editor.setSelection({ type: 'none' });
-                        }
+                      ? handleDesignerDetailsKeyDown
                       : undefined
                   }
                 >
@@ -1348,7 +1529,7 @@ export function PipelineEditorBody({
         )}
       </div>
 
-      {showSettingsDrawer && (
+      {!session.readDefinition && showSettingsDrawer && (
         <>
           <div
             className="group flex w-2 shrink-0 cursor-col-resize items-stretch justify-center"

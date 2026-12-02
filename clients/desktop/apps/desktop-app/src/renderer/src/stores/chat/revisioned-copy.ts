@@ -50,6 +50,7 @@ export const CHAT_FILE_TAB_FAILED_TITLE = 'File tab not updated';
 export const CHAT_AUTO_ARCHIVE_FAILED_TITLE = 'Auto-archive not changed';
 export const CHAT_READ_STATE_FAILED_TITLE = 'Read state not saved';
 export const CHAT_MODEL_FAILED_TITLE = 'Model not changed';
+export const CHAT_PLUGINS_FAILED_TITLE = 'Plugins not changed';
 export const CHAT_VIEW_FAILED_TITLE = 'View not changed';
 export const CHAT_REPOSITORY_FAILED_TITLE = 'Repository not changed';
 export const CHAT_BILLING_FAILED_TITLE = 'Billing choice not saved';

@@ -250,6 +250,40 @@ describe('core chat command router', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [{ revision: 2 }, {}, 'revision'],
+    [{}, { sidebarItemGroupId: 'grp-work' }, 'action.sidebarItemGroupId'],
+    [{}, { modelSelectionMode: 'auto' }, 'action.modelSelectionMode'],
+    [{}, { cloudWorktreeId: 'row-1' }, 'action.cloudWorktreeId'],
+    [
+      {},
+      { modelConfig: { thinkingLevel: null } },
+      'action.modelConfig.thinkingLevel',
+    ],
+  ])(
+    "refuses the web core's create revision 2 field %# before any effect (CAN-6924)",
+    async (extra, fields, unsupported) => {
+      const { port, command } = makePort();
+      const adapter = createCoreChatCommandAdapter(() => port);
+      await expect(
+        adapter.instructions['core.chat.create']({
+          projectId: 'project',
+          worktreeId: 'worktree',
+          commandId: 'create',
+          action: { type: 'chat.create_tab', tabId: 'tab', ...fields },
+          _meta: { idempotencyKey: 'create' },
+          ...extra,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          details: { unsupported: [unsupported], reason: 'unserved' },
+        },
+      });
+      expect(command).not.toHaveBeenCalled();
+    },
+  );
+
   it("refuses the web core's fork revision 2 before any effect (CAN-6924)", async () => {
     const { port, command } = makePort();
     const adapter = createCoreChatCommandAdapter(() => port);

@@ -66,16 +66,26 @@ describe('renderer relay worktree lifecycle grant (CAN-7197)', () => {
 // sidebar placement writes, in authority mode, under their own narrow grant;
 // no renderer caller holds the generic Bot registry write grant. BOTS-56:
 // the main renderer alone also reaches Archive and Unarchive under their own
-// narrow grant, and the archive progress read.
-describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56)', () => {
-  const BOT_READS = ['core.bots.get', 'core.bots.list'];
+// narrow grant, and the archive progress read. BOTS-21: the main renderer
+// also lists Bot monitors and stops one under its own narrow grant, and so
+// does App Advisor, the Bot window, for a Bot's chats and Workflows panel
+// (CAN-8332).
+describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56, BOTS-21)', () => {
+  const ADVISOR_BOT_READS = [
+    'core.bots.get',
+    'core.bots.list',
+    'core.bots.monitors.list',
+  ];
+  const ADVISOR_BOT_WRITES = ['core.bots.monitors.stop'];
   const MAIN_BOT_READS = [
     'core.bots.archive.progress',
     'core.bots.get',
     'core.bots.list',
+    'core.bots.monitors.list',
   ];
   const MAIN_BOT_WRITES = [
     'core.bots.archive',
+    'core.bots.monitors.stop',
     'core.bots.placement.pins.set',
     'core.bots.placement.update',
     'core.bots.unarchive',
@@ -100,11 +110,11 @@ describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56)', () => 
           kind === 'query' && INTERFACE_MODES.has(mode)
             ? surface === 'main'
               ? MAIN_BOT_READS
-              : BOT_READS
-            : kind === 'instruction' &&
-                surface === 'main' &&
-                mode === 'authority'
-              ? MAIN_BOT_WRITES
+              : ADVISOR_BOT_READS
+            : kind === 'instruction' && mode === 'authority'
+              ? surface === 'main'
+                ? MAIN_BOT_WRITES
+                : ADVISOR_BOT_WRITES
               : [],
       })),
     ),
@@ -118,6 +128,8 @@ describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56)', () => 
       'core.bots.delete',
       'core.bots.get',
       'core.bots.list',
+      'core.bots.monitors.list',
+      'core.bots.monitors.stop',
       'core.bots.pins.set',
       'core.bots.placement.pins.set',
       'core.bots.placement.update',
@@ -140,6 +152,7 @@ describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56)', () => 
     expect(RENDERER_RELAY_GRANTS).toContain('core.bots.read');
     expect(RENDERER_RELAY_GRANTS).toContain('core.bots.placement.write');
     expect(RENDERER_RELAY_GRANTS).toContain('core.bots.archive.write');
+    expect(RENDERER_RELAY_GRANTS).toContain('core.bots.monitors.write');
     expect(RENDERER_RELAY_GRANTS).not.toContain('core.bots.write');
   });
 });

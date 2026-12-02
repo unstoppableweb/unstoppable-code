@@ -24,6 +24,7 @@ import {
   filterLibraryRows,
   pageLibraryRows,
   sortLibraryRows,
+  useShownLibraryFilters,
   WORKFLOW_LIBRARY_PAGE_SIZE,
   WorkflowsLibraryEmptyState,
   WorkflowsLibraryOtherWorktreesHint,
@@ -209,7 +210,10 @@ export function WorkflowsLibraryTab({
 }: WorkflowsLibraryTabProps): JSX.Element {
   const capabilities = useCapabilities();
   const { personalOrganizationId } = useResourceContext();
-  const filters = useWorkflowsViewStore((state) => state.libraryFilters);
+  // A Bot filter that cannot show is not applied (BOTS-15).
+  const filters = useShownLibraryFilters(
+    useWorkflowsViewStore((state) => state.libraryFilters),
+  );
   const sort = useWorkflowsViewStore((state) => state.librarySort);
   const pageNumber = useWorkflowsViewStore((state) => state.libraryPage);
   const setFilters = useWorkflowsViewStore((state) => state.setLibraryFilters);

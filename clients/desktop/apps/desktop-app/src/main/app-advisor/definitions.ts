@@ -27,6 +27,9 @@ import {
 } from '@canopy/desktop-shared/lib/project-discovery';
 import {
   botActionSchema,
+  botsMonitorListActionSchema,
+  botsMonitorStartActionSchema,
+  botsMonitorStopActionSchema,
   botsProposeActionSchema,
 } from '@canopy/desktop-shared/lib/bot-discovery';
 import { CHAT_PLUGIN_LIST_MAX_LIMIT } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
@@ -693,6 +696,9 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   projectsListTaskChatsActionSchema,
   ...botActionSchema.options,
   botsProposeActionSchema,
+  botsMonitorListActionSchema,
+  botsMonitorStartActionSchema,
+  botsMonitorStopActionSchema,
   projectsSendMessageActionSchema,
   projectsCreateTaskActionSchema,
   projectsCreateTaskChatActionSchema,

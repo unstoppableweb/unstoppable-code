@@ -16,10 +16,10 @@ import {
 function cronTimeZoneNote(runsIn: ScheduleRunsIn): string {
   if (runsIn.kind === 'local') return 'Times are in this computer’s time zone.';
   if (runsIn.kind === 'unknown')
-    return 'Its next runs show once it’s known where it runs.';
+    return 'Next runs show once its location is known.';
   return runsIn.timeZone === undefined
-    ? 'It runs in the cloud, which works out its time zone and next runs.'
-    : `Times are in ${runsIn.timeZone}, where the cloud runs it. The cloud works out its next runs.`;
+    ? 'Runs in the cloud. The cloud sets its time zone and next runs.'
+    : `Times are in ${runsIn.timeZone}, where the cloud runs it. The cloud sets its next runs.`;
 }
 
 /** A one-time schedule's local day and time, as `buildTrigger` reads them. */

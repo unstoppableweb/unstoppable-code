@@ -21,8 +21,8 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
  * Ask-user questions ask in the chat's composer (see `ChatInput`).
  *
  * Responsibilities:
- * - scoped store bootstrap (`initializeScoped('app-advisor')`) with a
- *   ready/loading gate until the workspace + active entry are established;
+ * - a ready/loading gate until the window's scoped store bootstrap
+ *   (`startBotRendererCommands`) establishes the workspace + active entry;
  * - work-entry metadata refresh: visibility-gated 1.5s polling plus a
  *   throttled chat-event refresh (the popout does not receive main-window
  *   `standaloneChatMetaUpdated` events);
@@ -101,7 +101,6 @@ export function AppAdvisorWorkspaceSurface({
   settingsModalOpen,
   onOpenSettings,
 }: AppAdvisorWorkspaceSurfaceProps): JSX.Element {
-  const initializeScoped = useStandaloneChatStore((s) => s.initializeScoped);
   const initialized = useStandaloneChatStore((s) => s.initialized);
   const scopedWorkspaceId = useStandaloneChatStore((s) => s.scopedWorkspaceId);
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
@@ -181,13 +180,9 @@ export function AppAdvisorWorkspaceSurface({
   // ---------------------------------------------------------------------------
   // Scoped store bootstrap
   // ---------------------------------------------------------------------------
-  // A Bot an open request selected first (BOTS-09) keeps its scope.
-  useEffect(() => {
-    if (useStandaloneChatStore.getState().scopedWorkspaceId !== null) return;
-    void initializeScoped(APP_ADVISOR_PROJECT_ID).catch(() => {
-      // Bootstrap is retried on remount; the loading gate stays up.
-    });
-  }, [initializeScoped]);
+  // The window starts the scope once main's held open requests ran
+  // (`startBotRendererCommands`, CAN-7405): showing the default Bot at mount
+  // would create the Orchestrator's first entry under a new Bot's open.
 
   // ---------------------------------------------------------------------------
   // Nav collapse persistence (`PreferencesData.appAdvisorNavCollapsed`)

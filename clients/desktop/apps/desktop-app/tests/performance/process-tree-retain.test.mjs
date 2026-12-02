@@ -13,8 +13,9 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildE2eProcessSnapshot } from '../../../../scripts/build-e2e-process-snapshot.mjs';
 import {
   SUPERVISED_RETAIN_FILE_ENV,
   createPosixProcessTreeOwner,
@@ -26,6 +27,21 @@ const SUPERVISOR = fileURLToPath(
   new URL('./process-tree-supervisor.mjs', import.meta.url),
 );
 const posix = process.platform === 'win32' ? test.skip : test;
+
+if (process.platform === 'darwin') {
+  const originalOutDir = process.env.CANOPY_E2E_OUT_DIR;
+  let snapshotDir;
+  before(() => {
+    snapshotDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-retain-addon-'));
+    buildE2eProcessSnapshot(snapshotDir);
+    process.env.CANOPY_E2E_OUT_DIR = snapshotDir;
+  });
+  after(() => {
+    if (originalOutDir === undefined) delete process.env.CANOPY_E2E_OUT_DIR;
+    else process.env.CANOPY_E2E_OUT_DIR = originalOutDir;
+    if (snapshotDir) rmSync(snapshotDir, { recursive: true, force: true });
+  });
+}
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

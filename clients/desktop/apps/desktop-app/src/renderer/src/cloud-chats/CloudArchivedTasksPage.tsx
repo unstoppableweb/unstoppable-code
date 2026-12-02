@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, type JSX } from 'react';
 import { useStore } from 'zustand';
 import {
-  HeaderActionButton,
   MoreRow,
   MoreWorktreesPage,
   Notice,
@@ -9,7 +8,6 @@ import {
   useOverlayEscape,
   type MoreWorktreeItem,
 } from '@canopy/ui-shared/components';
-import { BackIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   formatMoreWorktreeDate,
   formatRestoreNote,
@@ -18,7 +16,7 @@ import {
 } from '@canopy/ui-app';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { openArchivedOverviewSurface } from '@/lib/archivedContainerNavigation';
-import { MorePageFrame } from '@/components/archive/MorePageFrame';
+import { MorePageTopBar } from '@/components/archive/MorePageTopBar';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { cloudCoworkStore } from './cloud-cowork-store';
 import {
@@ -152,32 +150,16 @@ export function CloudArchivedTasksPage({
     ) : undefined;
 
   return (
-    <MorePageFrame>
-      <MoreWorktreesPage
-        projectName={projectName ?? 'project'}
-        unitLabelPlural="tasks"
-        items={items}
-        initialTab="all"
-        emptyMessage="No hidden, archived or deleted tasks."
-        {...(notices === undefined ? {} : { notices })}
-        {...(onClose === undefined
-          ? {}
-          : {
-              actions: (
-                <HeaderActionButton
-                  tone="neutral"
-                  data-testid={`${TEST_ID}-back`}
-                  onClick={onClose}
-                  title="Back to the project"
-                >
-                  <BackIcon size="sm" aria-hidden="true" />
-                  Back
-                </HeaderActionButton>
-              ),
-            })}
-        testIdPrefix={TEST_ID}
-      />
-    </MorePageFrame>
+    <MoreWorktreesPage
+      topBar={<MorePageTopBar />}
+      projectName={projectName ?? 'project'}
+      unitLabelPlural="tasks"
+      items={items}
+      initialTab="all"
+      emptyMessage="No hidden, archived or deleted tasks."
+      {...(notices === undefined ? {} : { notices })}
+      testIdPrefix={TEST_ID}
+    />
   );
 }
 

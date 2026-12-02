@@ -6024,6 +6024,109 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
+  it('refuses a grouped Bot entry step while a schedule runs it in a custom Bot (CAN-7401)', async () => {
+    const CUSTOM_BOT = 'bot_01jzzzzzzzzzzzzzzzzzzzzzzz';
+    const yamlWith = (group: string[]): string =>
+      [
+        'pipeline:',
+        '  name: Golden Bot group guard',
+        '  scope: global',
+        '  on:',
+        '    dispatch:',
+        '      inputs:',
+        '        bot_id:',
+        '          type: string',
+        '  jobs:',
+        '    run:',
+        '      steps:',
+        '        - id: entry',
+        '          uses: builtin/create-bot-entry',
+        '          with:',
+        '            bot_id: ${{ inputs.bot_id }}',
+        '            title: Daily review',
+        ...group,
+        '',
+      ].join('\n');
+    const UNGROUPED = yamlWith([]);
+    const GROUPED = yamlWith(['            group: Daily']);
+    const content = parsePipelineText(UNGROUPED);
+    const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+      name: content.name,
+      description: '',
+      icon: '',
+      content,
+    })) as IPCResult<PipelineInfo>;
+    const id = saved.data?.id ?? '';
+    let scheduleId = '';
+    const resave = (
+      yaml: string,
+      extra: Record<string, unknown> = {},
+    ): Promise<IPCResult<PipelineInfo> & { scheduleRefusal?: string }> => {
+      const next = parsePipelineText(yaml);
+      const stored = getStoredPipelineBySource('user', id);
+      return invokeIpc(PIPELINE_CHANNELS.SAVE, {
+        id,
+        expectedRevision: stored.data?.info.revision ?? 0,
+        name: next.name,
+        description: '',
+        icon: '',
+        content: next,
+        ...extra,
+      }) as Promise<IPCResult<PipelineInfo> & { scheduleRefusal?: string }>;
+    };
+    const grouped = (): boolean =>
+      JSON.stringify(
+        getStoredPipelineBySource('user', id).data?.content.jobs,
+      ).includes('"group"');
+    try {
+      scheduleId = createdId(
+        await invokeIpc(IPC_CHANNELS.automationsCreate, {
+          ...schedule(id, { bot_id: CUSTOM_BOT }),
+          enabled: true,
+        }),
+      );
+      expect(scheduleId).not.toBe('');
+      // A save that leaves the schedule alone (a Raw YAML edit) and adds a
+      // sidebar group to the step that runs in its custom Bot is refused.
+      const refused = await resave(GROUPED);
+      expect(refused).toMatchObject({
+        success: false,
+        scheduleRefusal: 'blocked',
+      });
+      expect(refused.error).toContain('“Golden schedule”');
+      expect(refused.error).toContain('sidebar group');
+      expect(grouped()).toBe(false);
+      // The page's edited inputs, written right after the save, put it on
+      // the default Bot: the same change saves.
+      expect(
+        await resave(GROUPED, {
+          pendingScheduleInputs: { [scheduleId]: { bot_id: 'app_advisor' } },
+        }),
+      ).toMatchObject({ success: true });
+      expect(grouped()).toBe(true);
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id: scheduleId,
+          action: schedule(id, { bot_id: 'app_advisor' }).action,
+        }),
+      ).toMatchObject({ ok: true });
+      // The schedule can't move back to a custom Bot while the step groups.
+      const moved = (await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id: scheduleId,
+        action: schedule(id, { bot_id: CUSTOM_BOT }).action,
+      })) as { ok?: unknown; error?: unknown };
+      expect(moved.ok).toBe(false);
+      expect(String(moved.error)).toContain('sidebar group');
+      // On the default Bot, a later save of the grouped step goes through.
+      expect(await resave(GROUPED)).toMatchObject({ success: true });
+    } finally {
+      if (scheduleId)
+        await invokeIpc(IPC_CHANNELS.automationsDelete, { id: scheduleId });
+      if (id && getStoredPipelineBySource('user', id).success)
+        deleteStoredPipeline(id);
+    }
+  });
+
   it('schedules a workflow-only pipeline a person approved, and keeps agents on dispatch (CAN-5782)', async () => {
     const workflowYaml = (on: string[]): string =>
       [

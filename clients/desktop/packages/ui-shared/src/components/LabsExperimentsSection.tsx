@@ -1,8 +1,84 @@
 import type { ComponentType, JSX, ReactNode } from 'react';
-import { EARLY_ACCESS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  BOTS_EXPERIMENT_ID,
+  EARLY_ACCESS_EXPERIMENT_ID,
+  ORCHESTRATOR_PAGE_EXPERIMENT_ID,
+} from '@canopy/protocol/experiments';
 
+import {
+  Activity,
+  AppAdvisorIcon,
+  BarChart4BarsIcon,
+  Bot,
+  CustomizeIcon,
+  ExperimentIcon,
+  HistoryIcon,
+  KanbanIcon,
+  LayoutDashboardIcon,
+  SidebarIcon,
+  SteerIcon,
+  type AppIcon,
+} from '../icons/AppIcons';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 import { ToggleSwitch } from '../primitives/ToggleSwitch';
+import { SettingsMarkLabel } from './settings/SettingsMarkLabel';
+
+/**
+ * The Labs experiments that have a mark of their own. The registry lives in
+ * `@canopy/protocol` and desktop-shared, which main and the web server also
+ * read, so the marks stay here, in the UI. Add the id here with its mark when
+ * the registry gains an experiment; until then it shows the Labs mark.
+ */
+type LabsExperimentMarkId =
+  | typeof EARLY_ACCESS_EXPERIMENT_ID
+  | 'sidebar'
+  | 'activity-card'
+  | typeof ORCHESTRATOR_PAGE_EXPERIMENT_ID
+  | typeof BOTS_EXPERIMENT_ID
+  | 'overview-page'
+  | 'kanban-page'
+  | 'statistics-page'
+  | 'audit-trail-page'
+  | 'customize-discovery'
+  | 'steer-by-default';
+
+/**
+ * Each experiment's mark. An experiment that brings back a page takes that
+ * page's sidebar icon (`sidebar-nav-items.tsx`), so the feature reads the
+ * same in Labs as in the sidebar.
+ */
+const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
+  [EARLY_ACCESS_EXPERIMENT_ID]: ExperimentIcon,
+  sidebar: SidebarIcon,
+  'activity-card': Activity,
+  [ORCHESTRATOR_PAGE_EXPERIMENT_ID]: AppAdvisorIcon,
+  [BOTS_EXPERIMENT_ID]: Bot,
+  'overview-page': LayoutDashboardIcon,
+  'kanban-page': KanbanIcon,
+  'statistics-page': BarChart4BarsIcon,
+  'audit-trail-page': HistoryIcon,
+  'customize-discovery': CustomizeIcon,
+  'steer-by-default': SteerIcon,
+};
+
+function isLabsExperimentMarkId(id: string): id is LabsExperimentMarkId {
+  return Object.prototype.hasOwnProperty.call(LABS_EXPERIMENT_MARKS, id);
+}
+
+/**
+ * A Labs experiment's mark for the settings mark column: its own, or the
+ * Labs mark for an experiment without one.
+ */
+export function LabsExperimentMark({
+  experimentId,
+}: {
+  readonly experimentId: string;
+}): JSX.Element {
+  const Mark = isLabsExperimentMarkId(experimentId)
+    ? LABS_EXPERIMENT_MARKS[experimentId]
+    : ExperimentIcon;
+  return <Mark size="md" className="shrink-0" />;
+}
 
 /** One listed experiment, as its host resolved it for display. */
 export interface LabsExperimentRowView {
@@ -161,24 +237,31 @@ function LabsExperimentRows({
         return (
           <Row
             key={row.id}
-            label={row.name}
-            htmlFor={toggleIdFor(row.id)}
-            description={
-              row.disabledReason === undefined ? (
-                description
-              ) : (
-                <>
-                  {description}
-                  <span
-                    id={disabledReasonId}
-                    data-testid={disabledReasonId}
-                    className="block text-xs text-pretty fg-tertiary"
-                  >
-                    {row.disabledReason}
-                  </span>
-                </>
-              )
+            // The mark in the settings mark column, the description beside
+            // it as the subtitle; the switch is described by its ids.
+            label={
+              <SettingsMarkLabel
+                mark={<LabsExperimentMark experimentId={row.id} />}
+                title={row.name}
+                subtitle={
+                  row.disabledReason === undefined ? (
+                    description
+                  ) : (
+                    <>
+                      {description}
+                      <span
+                        id={disabledReasonId}
+                        data-testid={disabledReasonId}
+                        className="block text-xs text-pretty fg-tertiary"
+                      >
+                        {row.disabledReason}
+                      </span>
+                    </>
+                  )
+                }
+              />
             }
+            htmlFor={toggleIdFor(row.id)}
             dataTestId={`labs-experiment-row-${row.id}`}
             control={
               <ToggleSwitch

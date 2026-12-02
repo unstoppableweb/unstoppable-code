@@ -3,6 +3,8 @@ import {
   type SubagentViewStatePersistence,
   type SubagentViewStateSnapshot,
 } from '@canopy/ui-app/subagents';
+import type { SubagentsViewMode } from '@canopy/ui-app/subagents';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { namesPairedComputer } from '@/lib/paired-storage';
 
 type StoragePort = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -27,6 +29,14 @@ function storageFor(storage: StoragePort | undefined): StoragePort | null {
 
 function scopeStorageKey(scopeKey: string): string {
   return `${STORAGE_KEY_PREFIX}${scopeKey}`;
+}
+
+/**
+ * The explicit Tree or List choice, beside the v1 snapshot. Older builds
+ * never read or write this key, so a rollback can't drop the choice.
+ */
+function viewChoiceStorageKey(scopeKey: string): string {
+  return `${scopeStorageKey(scopeKey)}:view-choice`;
 }
 
 function recencyForSnapshot(
@@ -132,6 +142,33 @@ export function createSubagentViewStatePersistence(
         backing.setItem(scopeStorageKey(scopeKey), JSON.stringify(bounded));
       } catch {
         // Private browsing and a full storage quota are best-effort states.
+      }
+    },
+    loadViewChoice(scopeKey: string): Promise<unknown> {
+      const backing = storageFor(storage);
+      if (!backing || namesPairedComputer(scopeKey))
+        return Promise.resolve(null);
+      try {
+        const raw = backing.getItem(viewChoiceStorageKey(scopeKey));
+        const parsed: unknown = raw === null ? null : JSON.parse(raw);
+        return Promise.resolve(parsed);
+      } catch (error) {
+        // Unreadable: no choice, so the panel's width decides the view.
+        reportClientAppError(error);
+        return Promise.resolve(null);
+      }
+    },
+    saveViewChoice(scopeKey: string, view: SubagentsViewMode): void {
+      const backing = storageFor(storage);
+      if (!backing || namesPairedComputer(scopeKey)) return;
+      try {
+        backing.setItem(
+          viewChoiceStorageKey(scopeKey),
+          JSON.stringify({ version: 1, view }),
+        );
+      } catch (error) {
+        // Storage full or blocked: the choice still holds for this session.
+        reportClientAppError(error);
       }
     },
   };

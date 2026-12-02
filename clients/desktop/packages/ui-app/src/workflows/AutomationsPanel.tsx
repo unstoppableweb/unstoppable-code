@@ -59,7 +59,22 @@ import {
 import { WORKFLOW_KIND_LABELS } from '@canopy/ui-shared/lib/workflow-labels';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { WORKFLOWS_TAB_LABELS } from '@canopy/ui-shared/lib';
+import type { BotMonitor } from '@canopy/protocol/canopy-core/core';
+import { useBotIdentityDirectory } from '@canopy/ui-shared';
 import { WORKFLOW_RUN_STATUS_LABELS } from './workflow-run-model';
+import {
+  useBotMonitorListing,
+  type BotMonitorListing,
+  type BotMonitorScope,
+} from '../bots/bot-monitors-context';
+import {
+  BotMonitorListRow,
+  BotMonitorsUncheckedNote,
+} from '../bots/bot-monitor-listing';
+import { BOT_MONITOR_LIST_COPY } from '../bots/bots-copy';
+
+/** The Library's type filter: the host's kinds, and Bot monitors (CAN-8332). */
+type PanelTypeFilter = LibraryTypeFilter | 'monitors';
 
 /** The panel's tabs, in the Workflows page's order (Runs | Schedule | Library). */
 type PanelTab = 'runs' | 'schedule' | 'library';
@@ -321,6 +336,7 @@ function libraryStatusNote(row: LibraryRow): ReactNode {
 function OverviewSection({
   rows,
   libraryEmpty,
+  monitors,
   typeFilter,
   onTypeFilterChange,
   search,
@@ -328,41 +344,80 @@ function OverviewSection({
   onOpen,
 }: {
   rows: LibraryRow[];
-  /** The scope has no workflow or watcher at all, before any filter. */
+  /** The scope has no workflow, watcher or monitor at all, before any filter. */
   libraryEmpty: boolean;
-  typeFilter: LibraryTypeFilter;
-  onTypeFilterChange: (filter: LibraryTypeFilter) => void;
+  /** The scope's Bot monitors, listed after its watchers (CAN-8332). */
+  monitors: {
+    readonly listing: BotMonitorListing;
+    readonly rows: readonly BotMonitor[];
+    readonly stop: ReturnType<typeof useBotMonitorListing>['stop'];
+    readonly openTask: ReturnType<typeof useBotMonitorListing>['openTask'];
+  };
+  typeFilter: PanelTypeFilter;
+  onTypeFilterChange: (filter: PanelTypeFilter) => void;
   search: string;
   onSearchChange: (value: string) => void;
   onOpen: (row: LibraryRow) => void;
 }): JSX.Element {
-  const filters: Array<{ value: LibraryTypeFilter; label: string }> = [
+  const filters: Array<{ value: PanelTypeFilter; label: string }> = [
     { value: 'all', label: 'All' },
     { value: 'automations', label: WORKFLOW_KIND_LABELS.automation },
     { value: 'pipelines', label: WORKFLOW_KIND_LABELS.pipeline },
     { value: 'watchers', label: 'Watchers' },
+    // Only while this window lists Bot monitors (Bots on).
+    ...(monitors.listing.status === 'off'
+      ? []
+      : [{ value: 'monitors' as const, label: BOT_MONITOR_LIST_COPY.filter }]),
   ];
+  const showMonitors = typeFilter === 'all' || typeFilter === 'monitors';
+  const monitorsUnchecked =
+    showMonitors && monitors.listing.status === 'failed';
+  const stopMonitor = monitors.stop;
+  const monitorRows =
+    showMonitors && stopMonitor !== null
+      ? monitors.rows.map((monitor) => (
+          <li
+            key={`monitor:${monitor.botId}:${monitor.projectId}:${monitor.taskId}`}
+          >
+            <BotMonitorListRow
+              monitor={monitor}
+              onStop={stopMonitor}
+              onOpenTask={monitors.openTask}
+            />
+          </li>
+        ))
+      : [];
   return (
     <div className="flex min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-2 px-3 pb-2">
-        <SegmentedControl
-          value={typeFilter}
-          options={filters.map((filter) => ({
-            value: filter.value,
-            label: filter.label,
-            dataTestId: `automations-panel-filter-${filter.value}`,
-          }))}
-          onChange={onTypeFilterChange}
-          label="Library type filter"
-          width="content"
-        />
+      {/* A narrow panel cannot fit the type filter beside the search: the
+          search wraps to its own line, and the filter scrolls inside its
+          own strip rather than covering the search. */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pb-2">
+        <div
+          className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
+          data-testid="automations-panel-filter-strip"
+        >
+          <SegmentedControl
+            value={typeFilter}
+            options={filters.map((filter) => ({
+              value: filter.value,
+              label: filter.label,
+              dataTestId: `automations-panel-filter-${filter.value}`,
+            }))}
+            onChange={onTypeFilterChange}
+            label="Library type filter"
+            // At its full width inside the strip, so the track never
+            // clamps under its own segments.
+            width="control"
+          />
+        </div>
         <SearchField
           value={search}
           onValueChange={onSearchChange}
           placeholder="Filter by name"
           aria-label="Filter by name"
           data-testid="automations-panel-search"
-          className="min-w-0 flex-1"
+          className="min-w-40 flex-1"
         />
       </div>
       {libraryEmpty ? (
@@ -370,9 +425,15 @@ function OverviewSection({
           label="No workflows or watchers yet."
           testId="automations-panel-library-empty"
         />
-      ) : rows.length === 0 ? (
+      ) : rows.length === 0 &&
+        monitorRows.length === 0 &&
+        !monitorsUnchecked ? (
         <EmptyRow
-          label="No workflows or watchers match."
+          label={
+            monitors.listing.status === 'off'
+              ? 'No workflows or watchers match.'
+              : BOT_MONITOR_LIST_COPY.noMatch
+          }
           testId="automations-panel-library-no-match"
         />
       ) : (
@@ -406,6 +467,12 @@ function OverviewSection({
               </ListRow>
             </li>
           ))}
+          {monitorRows}
+          {monitorsUnchecked ? (
+            <li>
+              <BotMonitorsUncheckedNote />
+            </li>
+          ) : null}
         </ul>
       )}
     </div>
@@ -571,7 +638,7 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   // Runs first, like the Workflows page. The pick lasts the panel's lifetime.
   const [pickedTab, setPickedTab] = useState<PanelTab>('runs');
   const tabIdPrefix = useId();
-  const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>('all');
+  const [pickedTypeFilter, setTypeFilter] = useState<PanelTypeFilter>('all');
   const [search, setSearch] = useState('');
   const scope: WorkflowsPanelScope = {
     panelId,
@@ -581,8 +648,30 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     botView,
   };
   const { available, header, snapshot } = useWorkflowsPanelFeed(scope);
+  // A Bot workspace lists that Bot's monitors in every project; a project
+  // lists every live Bot's monitors of its tasks (CAN-8332).
+  const monitorBotId =
+    header?.workspace?.kind === 'bot' ? header.workspace.botId : undefined;
+  const headerLoaded = header !== null;
+  const monitorScope = useMemo(
+    (): BotMonitorScope | null =>
+      !headerLoaded
+        ? null
+        : monitorBotId !== undefined
+          ? { botId: monitorBotId }
+          : { projectId },
+    [headerLoaded, monitorBotId, projectId],
+  );
+  const botMonitors = useBotMonitorListing(monitorScope);
+  // The Monitors filter shows only while Bots lists monitors; once Bots
+  // turns off, a picked Monitors falls back to All.
+  const typeFilter: PanelTypeFilter =
+    pickedTypeFilter === 'monitors' && botMonitors.listing.status === 'off'
+      ? 'all'
+      : pickedTypeFilter;
   const overviewRows = useMemo(() => {
     const needle = search.trim().toLowerCase();
+    if (typeFilter === 'monitors') return [];
     return (snapshot?.library ?? []).filter(
       (row) =>
         (typeFilter === 'all' ||
@@ -595,6 +684,22 @@ export const AutomationsPanel = memo(function AutomationsPanel({
         row.searchName.toLowerCase().includes(needle),
     );
   }, [snapshot, typeFilter, search]);
+  const botDirectory = useBotIdentityDirectory();
+  const monitorRows = useMemo((): readonly BotMonitor[] => {
+    if (botMonitors.listing.status !== 'ready') return [];
+    const needle = search.trim().toLowerCase();
+    return botMonitors.listing.monitors.filter((monitor) =>
+      `${monitor.title ?? ''} ${botDirectory?.get(monitor.botId)?.name ?? ''}`
+        .toLowerCase()
+        .includes(needle),
+    );
+  }, [botMonitors.listing, botDirectory, search]);
+  const monitorCount =
+    botMonitors.listing.status === 'ready'
+      ? botMonitors.listing.monitors.length
+      : botMonitors.listing.status === 'failed'
+        ? 1
+        : 0;
   const dispatch = (intent: WorkflowsPanelIntent, navigate = false): void => {
     client.workflowsPanel?.dispatch(scope, intent);
     if (navigate) onNavigate?.();
@@ -623,6 +728,7 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     snapshot !== null &&
     upcomingEntries.length === 0 &&
     snapshot.library.length === 0 &&
+    monitorCount === 0 &&
     runRows.length === 0 &&
     !snapshot.runsLoading &&
     snapshot.runsError === null;
@@ -636,7 +742,11 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   const tabCounts: Readonly<Record<PanelTab, number>> = {
     runs: runRows.length,
     schedule: upcomingEntries.length,
-    library: snapshot?.library.length ?? 0,
+    library:
+      (snapshot?.library.length ?? 0) +
+      (botMonitors.listing.status === 'ready'
+        ? botMonitors.listing.monitors.length
+        : 0),
   };
   const tabItems: readonly TabBarItem<PanelTab>[] = PANEL_TABS.map((id) => ({
     id,
@@ -831,7 +941,15 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                 ) : tab === 'library' ? (
                   <OverviewSection
                     rows={overviewRows}
-                    libraryEmpty={(snapshot?.library.length ?? 0) === 0}
+                    libraryEmpty={
+                      (snapshot?.library.length ?? 0) + monitorCount === 0
+                    }
+                    monitors={{
+                      listing: botMonitors.listing,
+                      rows: monitorRows,
+                      stop: botMonitors.stop,
+                      openTask: botMonitors.openTask,
+                    }}
                     typeFilter={typeFilter}
                     onTypeFilterChange={setTypeFilter}
                     search={search}

@@ -7,6 +7,7 @@ import {
   Button,
   CopyButton,
   DetailMoreMenu,
+  ProviderRowAction,
   SettingsButtonRow,
   SettingsMarkLabel,
   SettingsRowFailureActions,
@@ -21,7 +22,6 @@ import {
   useHarnessSetupHost,
   type HarnessSetupFailure,
 } from './host';
-import { ProviderRowAction } from './ProviderRowAction';
 
 const ACTION_FAILED: Readonly<
   Record<'connect' | 'disconnect' | 'changeAccount', string>
@@ -357,6 +357,7 @@ export function CopilotConnectionRow({
             <>
               <ProviderRowAction
                 data-testid="copilot-change-account"
+                aria-label="Change GitHub Copilot account"
                 onClick={() => {
                   void act('changeAccount');
                 }}

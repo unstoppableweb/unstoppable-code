@@ -171,7 +171,14 @@ export function SharedArtifactContent({
     if (artifact.kind === 'markdown')
       return (
         <Scrolls>
-          <MarkdownArtifact text={text ?? ''} openLink={host.frame.openLink} />
+          <MarkdownArtifact
+            text={text ?? ''}
+            openLink={host.frame.openLink}
+            {...(host.frame.network === 'web' &&
+            host.frame.allowImage !== undefined
+              ? { allowImage: host.frame.allowImage }
+              : {})}
+          />
         </Scrolls>
       );
     if (artifact.kind === 'site')

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useId,
   useRef,
   useState,
   type ChangeEvent,
@@ -11,6 +12,10 @@ import {
 import {
   Button,
   DelayedLoadingPlaceholder,
+  DetailMoreMenuRows,
+  focusMenuTrigger,
+  Menu,
+  MENU_GAP,
   ErrorBanner,
   SettingsRowsGroup,
   SettingsRowsRow,
@@ -26,7 +31,7 @@ import {
 } from '@canopy/protocol/settings/account';
 import { useSettingsPrivacy } from '../host';
 import { MemberAvatar } from '../organization/MemberAvatar';
-import { Pencil } from '@canopy/ui-shared/icons/AppIcons';
+import { ImagePlus, Pencil, Trash2 } from '@canopy/ui-shared/icons/AppIcons';
 import { useProfileEditor } from '../organization/profile/use-profile-editor';
 import { useAccountDeviceSlots } from './account-device-slots';
 import type {
@@ -47,6 +52,98 @@ const AVATAR_CUTOUT_STYLE: CSSProperties = {
   maskImage:
     'radial-gradient(circle 17px at calc(100% - 6px) 6px, transparent 16.5px, black 17px)',
 };
+
+/**
+ * The photo's one control: a button that opens a menu to upload a new photo
+ * or, when one is set, remove it, so Remove never sits as a second button
+ * beside the avatar (Daniil, 2026-11-30). With no photo set the menu would
+ * hold one item, so the button opens the file picker directly.
+ */
+function AvatarEditMenu({
+  hasImage,
+  busy,
+  onUpload,
+  onRemove,
+  trigger,
+}: {
+  readonly hasImage: boolean;
+  readonly busy: boolean;
+  readonly onUpload: () => void;
+  readonly onRemove: () => void;
+  /** `icon`: the pencil set into the avatar's corner; `text`: a Change button. */
+  readonly trigger: 'icon' | 'text';
+}): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const menuId = useId();
+  return (
+    <>
+      <span ref={anchorRef} className="inline-flex">
+        <Button
+          size="compact"
+          iconOnly={trigger === 'icon'}
+          variant="secondary"
+          onClick={() => {
+            if (hasImage) setOpen((current) => !current);
+            else onUpload();
+          }}
+          disabled={busy}
+          aria-label="Change profile photo"
+          {...(hasImage
+            ? {
+                'aria-haspopup': 'menu' as const,
+                'aria-expanded': open,
+                'aria-controls': open ? menuId : undefined,
+              }
+            : {})}
+          data-testid="profile-avatar-edit"
+        >
+          {trigger === 'icon' ? <Pencil size={14} /> : 'Change'}
+        </Button>
+      </span>
+      {hasImage ? (
+        <Menu
+          id={menuId}
+          open={open}
+          onOpenChange={setOpen}
+          anchorRef={anchorRef}
+          // The header's pencil sits over the name: its menu opens upward,
+          // into the space over the avatar, so it never covers the name.
+          placement={trigger === 'icon' ? 'top-left' : 'bottom-left'}
+          gap={MENU_GAP}
+          interaction="menu"
+          aria-label="Profile photo"
+          data-testid="profile-avatar-menu"
+          className="min-w-44 max-w-64"
+        >
+          <DetailMoreMenuRows
+            items={[
+              {
+                id: 'upload',
+                label: 'Upload new photo',
+                icon: <ImagePlus size={16} aria-hidden />,
+                testId: 'profile-avatar-upload',
+                onSelect: onUpload,
+              },
+              {
+                id: 'remove',
+                label: 'Remove photo',
+                icon: <Trash2 size={16} aria-hidden />,
+                testId: 'profile-avatar-remove',
+                destructive: true,
+                onSelect: onRemove,
+              },
+            ]}
+            onClose={(): void => {
+              setOpen(false);
+              focusMenuTrigger(anchorRef.current);
+            }}
+          />
+        </Menu>
+      ) : null}
+    </>
+  );
+}
 
 export interface AccountPanelProps {
   /** Signed-in user's current display name (server session). */
@@ -272,17 +369,13 @@ export function ProfileSection({
               <MemberAvatar name={name} image={image} size="2xl" />
             </span>
             <span className="absolute -right-2 -top-2">
-              <Button
-                size="compact"
-                iconOnly
-                variant="secondary"
-                onClick={() => inputRef.current?.click()}
-                disabled={editor.busy}
-                aria-label="Change profile photo"
-                data-testid="profile-avatar-edit"
-              >
-                <Pencil size={14} />
-              </Button>
+              <AvatarEditMenu
+                trigger="icon"
+                hasImage={image !== null && image !== ''}
+                busy={editor.busy}
+                onUpload={() => inputRef.current?.click()}
+                onRemove={handleRemove}
+              />
             </span>
             <input
               ref={inputRef}
@@ -340,17 +433,6 @@ export function ProfileSection({
             </span>
           </div>
           <div className="flex w-full flex-col items-center gap-2 pt-3">
-            {image ? (
-              <Button
-                size="compact"
-                variant="ghost"
-                onClick={handleRemove}
-                disabled={editor.busy}
-                data-testid="profile-avatar-remove"
-              >
-                Remove photo
-              </Button>
-            ) : null}
             {after}
           </div>
         </div>
@@ -364,26 +446,13 @@ export function ProfileSection({
             control={
               <>
                 <MemberAvatar name={name} image={image} size="lg" />
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  onClick={() => inputRef.current?.click()}
-                  disabled={editor.busy}
-                  data-testid="profile-avatar-edit"
-                >
-                  Change
-                </Button>
-                {image ? (
-                  <Button
-                    size="compact"
-                    variant="secondary"
-                    onClick={handleRemove}
-                    disabled={editor.busy}
-                    data-testid="profile-avatar-remove"
-                  >
-                    Remove
-                  </Button>
-                ) : null}
+                <AvatarEditMenu
+                  trigger="text"
+                  hasImage={image !== null && image !== ''}
+                  busy={editor.busy}
+                  onUpload={() => inputRef.current?.click()}
+                  onRemove={handleRemove}
+                />
                 <input
                   ref={inputRef}
                   type="file"

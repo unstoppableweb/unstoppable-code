@@ -4,7 +4,7 @@ import {
   SettingsMarkLabel,
   Stack,
 } from '@canopy/ui-shared/components';
-import { ExternalLink } from '@canopy/ui-shared/icons/AppIcons';
+import { DocumentIcon, PrivacyIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { useCanopyLegalUrls } from '@/hooks/useCanopyLegalUrls';
 import { brandText } from '@/lib/brand';
 import { SettingsGroup, SettingsSection } from './SettingsLayout';
@@ -24,7 +24,9 @@ function openExternal(url: string): void {
  * The legal part of the About page. A box holds only what a person can act
  * on: the links to the Terms of Service and the Privacy Policy on the
  * website this build talks to (the same links the first-run screen shows),
- * left out while that address is unknown, as in a local-only build. The
+ * left out while that address is unknown, as in a local-only build. Each
+ * link's mark names the document (a page for the terms, the Privacy shield
+ * of Settings' nav for the policy); the row's trailing says it opens. The
  * notices themselves (third-party marks, open source) are reading matter, so
  * they are plain text under their headings, outside any box, and they sit
  * back: the headings in the secondary ink and the text in the tertiary, a
@@ -43,7 +45,7 @@ export function LegalNoticesSections(): JSX.Element {
               <SettingsButtonRow
                 label={
                   <SettingsMarkLabel
-                    mark={<ExternalLink size="md" className="shrink-0" />}
+                    mark={<DocumentIcon size="md" className="shrink-0" />}
                     title="Terms of Service"
                   />
                 }
@@ -56,7 +58,7 @@ export function LegalNoticesSections(): JSX.Element {
               <SettingsButtonRow
                 label={
                   <SettingsMarkLabel
-                    mark={<ExternalLink size="md" className="shrink-0" />}
+                    mark={<PrivacyIcon size="md" className="shrink-0" />}
                     title="Privacy Policy"
                   />
                 }

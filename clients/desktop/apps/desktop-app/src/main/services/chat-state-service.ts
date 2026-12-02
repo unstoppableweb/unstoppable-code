@@ -1,3 +1,4 @@
+import { stripPendingBind } from '../lib/remote-turn-pending-bind';
 import type { CapturedTranscriptPreview } from '../lib/chat-transcript-log';
 import type * as PrimaryChatModule from '../bots/primary-chat';
 import {
@@ -5,6 +6,7 @@ import {
   remoteQuestionAnswerRefused,
 } from '../chat-questions/remote-answers';
 import { isCodeReviewTargetRetiringSync } from '../lib/code-review-registry';
+import { remoteAnswerTurn } from '../lib/remote-turn-input';
 import { noteCodeReviewNamespaceEffect } from '../lib/code-review-storage-admission';
 import {
   revokeClosedChatSecrets,
@@ -12,7 +14,6 @@ import {
 } from '../agent-secrets/lifecycle';
 import { TrackedPlanImplementationInputSchema } from '@canopy/protocol/remote-control/shell';
 import { supersedeToolInterruptions } from '@canopy/agent-transcript/settlement';
-import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
 import type {
   ChildStreamCompatibilityPageRequest,
   ChildStreamCompatibilityPageReply,
@@ -238,6 +239,7 @@ import type {
   ChatStateCommandPort,
   ChatStateSnapshot,
   ChatTabMetadataPatch,
+  ChatTabPluginSelections,
   ChatTabsFile,
   ChangedFileInfo,
   McpQuestionAnswer,
@@ -252,10 +254,8 @@ import type {
   PlanExitRequestEvent,
   TurnDiffTreeRef,
 } from '@canopy/desktop-shared/types';
-import {
-  chatAgentSent,
-  type AgentSentInfo,
-} from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { type AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { buildUserMessage, textDigest } from './chat-user-prompt-record';
 import {
   isRetiredPlanChatScope,
   RETIRED_PLAN_CHAT_MESSAGE,
@@ -314,7 +314,7 @@ import {
 } from '../lib/terminal-driven-chat';
 import { getEffectiveClaudeChatInterfaceMode } from '../lib/claude-tui-chats';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { withSavedMcpHttpAuthPreferences } from '@canopy/desktop-shared/lib/chat-plugin-selections-merge';
+import { withSavedRemoteSelectionFields } from '@canopy/desktop-shared/lib/chat-plugin-selections-merge';
 import {
   autoMovesStartingChat,
   chatTabHasStarted,
@@ -503,6 +503,13 @@ export interface ProviderEventInput extends ChatScopeKey {
   onCommitQueued?: () => void;
   /** A command receipt that becomes durable with this event's commit. */
   commandResult?: ChatMutationOptions['commandResult'];
+  /**
+   * Runs at the event's commit point, after the transaction's mutations are
+   * built and before they publish; a throw publishes nothing. A remote
+   * sender's prompt holds its pairing check here (CAN-7877). Omitted, the
+   * event commits exactly as before.
+   */
+  beforePublish?: () => void;
 }
 
 export type HookChatCreateOutcome = 'created' | 'already_exists' | 'removed';
@@ -1955,6 +1962,30 @@ function reclassifyEmptyCompletionEnd(
 
 const UNACCEPTED_TURN_END_RETRIES = 8;
 
+/** The receipt that a prompt's text was handed off (CAN-7877). */
+function handoffReceiptId(
+  chatId: string,
+  userMessageId: string,
+  textDigest: string,
+): string {
+  return `${chatId}:${userMessageId}:handed-off:${textDigest}`;
+}
+
+/**
+ * The digest of a prompt's complete text without reading stored bodies: a
+ * stored body's own sha256, or the inline text's. Undefined when unknown.
+ */
+function promptTextDigest(message: PersistedChatMessage): string | undefined {
+  const texts = message.blocks.flatMap((block) =>
+    block.type === 'text' ? [block] : [],
+  );
+  if (!texts.some((block) => block.textRef)) {
+    return textDigest(texts.map((block) => block.text).join(''));
+  }
+  const reference = texts.length === 1 ? texts[0]?.textRef : undefined;
+  return reference?.encoding === 'utf-8' ? reference.sha256 : undefined;
+}
+
 function recordUnacceptedTurnEnd(
   tab: PersistedChatTab,
   userMessageId: string,
@@ -2334,6 +2365,7 @@ function admittedSendRequest(
         }
       : {}),
     ...(command.agentSent ? { agentSent: command.agentSent } : {}),
+    ...(command.remoteInput === true ? { remoteInput: true } : {}),
     ...(command.agentSenderProvenance
       ? { agentSenderProvenance: command.agentSenderProvenance }
       : {}),
@@ -2666,60 +2698,18 @@ function chatCreationPublishCheck(
   };
 }
 
-function buildUserMessage(
-  command:
-    | ChatSendMessageRequest
-    | Extract<
-        ChatCommand,
-        {
-          type: 'chat.send_message' | 'chat.commit_terminal_initial_prompt';
-        }
-      >,
-  timestamp: number,
+/**
+ * Re-stores an edited prompt over its stored message. A remote prompt not yet
+ * handed off keeps its handoffPending mark, so chat naming still skips it.
+ */
+function restoreUserMessage(
+  request: ChatSendMessageRequest,
+  existingMessage: PersistedChatMessage,
 ): PersistedChatMessage {
-  const autoResume = readAutoResumeMetadata(
-    'autoResume' in command ? command.autoResume : undefined,
-  );
   return {
-    id: command.userMessageId,
-    role: 'user',
-    // A message an external MCP agent sent stays the person's own.
-    ...(autoResume ? { autoResume } : {}),
-    userMessageSource: autoResume
-      ? 'auto_resume'
-      : 'agentSent' in command && chatAgentSent(command.agentSent)
-        ? 'agent'
-        : 'watcherFired' in command && command.watcherFired
-          ? 'watcher'
-          : 'initiationSource' in command && command.initiationSource === 'hook'
-            ? 'hook'
-            : 'human',
-    ...('agentSent' in command && command.agentSent
-      ? { agentSent: command.agentSent }
-      : {}),
-    timestamp,
-    blocks: [
-      ...(command.fileReferences?.length
-        ? [
-            {
-              type: 'file_references' as const,
-              references: command.fileReferences,
-            },
-          ]
-        : []),
-      { type: 'text' as const, text: command.text },
-    ],
-    ...(command.attachmentPaths?.length
-      ? { attachmentPaths: command.attachmentPaths }
-      : {}),
-    ...(command.attachmentPromptContexts?.length
-      ? { attachmentPromptContexts: command.attachmentPromptContexts }
-      : {}),
-    ...(command.inputMode && !(autoResume && !autoResume.resendsUserMessage)
-      ? { inputMode: command.inputMode }
-      : {}),
-    ...('watcherFired' in command && command.watcherFired
-      ? { watcherFired: command.watcherFired }
+    ...buildUserMessage(request, existingMessage.timestamp),
+    ...(existingMessage.handoffPending
+      ? { handoffPending: true as const }
       : {}),
   };
 }
@@ -2883,6 +2873,8 @@ function mergePromptMessages(
         ...(existing.attachmentPromptContexts !== undefined
           ? { attachmentPromptContexts: existing.attachmentPromptContexts }
           : {}),
+        // Another computer's input stays marked (CAN-8335).
+        ...(existing.remoteInput === true ? { remoteInput: true } : {}),
       };
       next[index] = isSamePersistedValue(existing, normalized)
         ? existing
@@ -4753,6 +4745,80 @@ export class ChatStateService implements ChatStateCommandPort {
         ?.has(ended.id)
       ? ended
       : undefined;
+  }
+
+  /**
+   * Whether the chat's turns are another computer's (CAN-8335): its
+   * persisted remote-turn latch, which the repository's commit step keeps
+   * (`withRemoteTurnLatch`), on its live tab or its archived one. A chat with
+   * no tab, or one that never took another computer's input, is this
+   * computer's; a read that fails throws, and `isRemoteTurn` refuses.
+   */
+  public async turnHasRemoteInput(
+    target: ChatScopeKey & { chatId: string },
+  ): Promise<boolean> {
+    // Metadata only: the latch never needs the transcript.
+    const state = await this.repository.getState(target, { chatIds: [] });
+    const tab = state.tabsFile.tabs.find(
+      (candidate) => candidate.id === target.chatId,
+    );
+    // An auto-archived chat keeps its latch while its provider still runs.
+    const archived = state.archivesFile.archived.find(
+      (entry) => entry.tab.id === target.chatId,
+    );
+    return (
+      tab?.remoteTurnLatch !== undefined ||
+      archived?.tab.remoteTurnLatch !== undefined
+    );
+  }
+
+  /**
+   * Records another computer's answer to a question the chat's turn waits
+   * on outside the chat's question records (App Advisor's question cards,
+   * CAN-8335). It only sets the latch; a failed write throws, so the answer
+   * never reaches the turn unrecorded.
+   */
+  public async recordRemoteAnswer(
+    target: ChatScopeKey & { chatId: string },
+    requestId: string,
+  ): Promise<void> {
+    await this.repository.transactWith(
+      target,
+      (current) =>
+        current.tabsFile.tabs.some((tab) => tab.id === target.chatId)
+          ? [
+              {
+                type: 'tab.metadata_patched',
+                tabId: target.chatId,
+                patch: { remoteTurnLatch: `answer:${requestId}` },
+              },
+            ]
+          : [],
+      {
+        source: 'renderer-command',
+        mutationId: `${target.chatId}:remote-answer:${requestId}`,
+        chatIds: [target.chatId],
+      },
+    );
+  }
+
+  /**
+   * The Claude terminal session's decision for a prompt its terminal just
+   * submitted (CAN-8335), committed through the latch step: another
+   * computer's prompt sets the chat's remote-turn latch, and this computer's
+   * prompt that started its turn clears it. The session computes both from
+   * its own state; only it calls this.
+   */
+  public async observeTerminalPrompt(
+    target: ChatScopeKey & { chatId: string },
+    prompt: { promptId: string; remote: boolean; startsTurn: boolean },
+  ): Promise<void> {
+    await this.repository.transactWith(target, () => [], {
+      source: 'provider',
+      mutationId: `${target.chatId}:terminal-prompt:${prompt.promptId}`,
+      chatIds: [target.chatId],
+      terminalPrompt: { chatId: target.chatId, ...prompt },
+    });
   }
 
   /** Read the installed reducer state; returns undefined while its entry loads. */
@@ -6662,6 +6728,35 @@ export class ChatStateService implements ChatStateCommandPort {
         const durableMessages = runtime?.queuedMessages ?? [];
         const inMemoryIds = memoryQueueIds.get(tab.id) ?? new Set<string>();
         for (const row of inputLedger.rows) {
+          // A paired computer's Queue goes back only under its live check. A
+          // cancelled row whose check is gone or now refuses, or a cancelling
+          // one with none (a restart), stays not sent (CAN-8457).
+          if (
+            (row.state === 'cancelled' || row.state === 'cancelling') &&
+            row.queueIntent &&
+            (row.queueIntent.remote ?? row.payload.remoteInput === true)
+          ) {
+            const chat = { ...scope, chatId: tab.id };
+            const { commandId } = row.queueIntent;
+            if (
+              row.state === 'cancelling'
+                ? !this.inputDelivery.hasQueueCheck(chat, row.id, commandId)
+                : !this.inputDelivery.holdsLiveQueueCheck(
+                    chat,
+                    row.id,
+                    commandId,
+                  )
+            )
+              void this.inputDelivery
+                .settleRevokedQueueIntent(chat, row.id, commandId)
+                .catch((error: unknown) =>
+                  logMainProcessWarn(
+                    'Failed to settle a remote queue intent recovery found',
+                    error,
+                  ),
+                );
+            continue;
+          }
           const continuation = validOrdinaryContinuation(inputLedger, row);
           if (row.state !== 'cancelled' || !continuation) continue;
           const presentDurably =
@@ -6673,6 +6768,21 @@ export class ChatStateService implements ChatStateCommandPort {
                   message.request.userMessageId === row.id),
             );
           if (presentDurably || inMemoryIds.has(row.id)) continue;
+          // Another computer's row goes back only under its sender's live
+          // check, which recovery doesn't have (CAN-8550).
+          if (row.payload.remoteInput === true) {
+            const chat = { ...scope, chatId: tab.id };
+            if (!this.inputDelivery.isRestoringSteer(chat, row.id))
+              void this.inputDelivery
+                .settleUncheckedContinuation(chat, row.id, continuation)
+                .catch((error: unknown) =>
+                  logMainProcessWarn(
+                    'Failed to settle a remote row recovery found',
+                    error,
+                  ),
+                );
+            continue;
+          }
           void Promise.resolve()
             .then(() =>
               queueService.restoreWithdrawnInput(
@@ -6726,6 +6836,10 @@ export class ChatStateService implements ChatStateCommandPort {
                 snapshot.queue.map((message) => message.id),
               ]),
           );
+          const arrivingIds = queueService.arrivingRowIds(
+            scope.projectId,
+            scope.worktreeId,
+          );
           const mutations: ChatCoreMutation[] = [];
           for (const [chatId, runtime] of Object.entries(
             current.runtimeByChatId,
@@ -6771,7 +6885,19 @@ export class ChatStateService implements ChatStateCommandPort {
               !reducerTurnNeedsRestart
             )
               continue;
-            const queuedMessageIds = hostQueueIds.get(chatId) ?? [];
+            const liveIds = hostQueueIds.get(chatId) ?? [];
+            // A guarded send or restore whose durable save landed is not
+            // live until its commit settles: keep its id, never add one
+            // (CAN-8526).
+            const arriving = arrivingIds.get(chatId);
+            const queuedMessageIds = arriving
+              ? [
+                  ...liveIds,
+                  ...runtime.queuedMessageIds.filter(
+                    (id) => arriving.has(id) && !liveIds.includes(id),
+                  ),
+                ]
+              : liveIds;
             if (runtime.status === 'queued' && queuedMessageIds.length > 0) {
               if (
                 JSON.stringify(queuedMessageIds) !==
@@ -7493,7 +7619,11 @@ export class ChatStateService implements ChatStateCommandPort {
       case 'chat.set_queued_message_edit_lock':
         return this.queueCommand(scope, envelope, options);
       case 'chat.input_delivery_action':
-        return this.inputDelivery.action(envelope);
+        return this.inputDelivery.action(
+          envelope,
+          options?.canCommitSend,
+          options?.remoteInput,
+        );
       case 'chat.answer_question':
         return this.answerQuestion(scope, envelope, false, options);
       case 'chat.dismiss_question':
@@ -7942,6 +8072,9 @@ export class ChatStateService implements ChatStateCommandPort {
           ...(streamDelegation ? { rawStreamCards: true } : {}),
           ...(messageAnchor ? { messageAnchor } : {}),
           ...(input.onCommitQueued ? { onQueued: input.onCommitQueued } : {}),
+          ...(input.beforePublish
+            ? { beforePublish: input.beforePublish }
+            : {}),
         },
         isNativeVisualToolResultEvent(input)
           ? {
@@ -9569,6 +9702,89 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
+  /**
+   * Saves one side of a voice mode turn (CAN-8468) as a `system` message
+   * holding a `voice_turn` block, so the chat's own agent never receives it.
+   * Saving the same turn again, or one the person removed, changes nothing.
+   * False when the chat is not an open, writable chat.
+   */
+  public async commitVoiceTurn(
+    target: { projectId: string; worktreeId: string; chatId: string },
+    turn: {
+      readonly turnId: string;
+      readonly sessionId: string;
+      readonly speaker: 'user' | 'agent';
+      readonly text: string;
+      readonly handoffId?: string;
+      /** Placed right after this earlier voice turn when it is there. */
+      readonly afterTurnId?: string;
+    },
+  ): Promise<boolean> {
+    const scope: ChatScopeKey = {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    };
+    const messageId = `voice-${turn.turnId}`;
+    let ran = false;
+    let writable = false;
+    await this.repository.transactWith(
+      scope,
+      (current, _revision, context) => {
+        ran = true;
+        const tab = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === target.chatId,
+        );
+        if (!tab || tab.readOnly || (tab.kind ?? 'chat') !== 'chat') return [];
+        writable = true;
+        if (
+          context.hasRemovedMessage(messageId) ||
+          tab.messages.some((message) => message.id === messageId)
+        )
+          return [];
+        const timestamp = this.now();
+        const anchorId =
+          turn.afterTurnId === undefined
+            ? undefined
+            : `voice-${turn.afterTurnId}`;
+        const anchored =
+          anchorId !== undefined &&
+          tab.messages.some((message) => message.id === anchorId);
+        return [
+          {
+            type: 'message.upserted' as const,
+            chatId: target.chatId,
+            ...(anchored ? { afterMessageId: anchorId } : {}),
+            message: {
+              id: messageId,
+              role: 'system',
+              timestamp,
+              blocks: [
+                {
+                  type: 'voice_turn',
+                  speaker: turn.speaker,
+                  text: turn.text,
+                  timestamp,
+                  sessionId: turn.sessionId,
+                  ...(turn.handoffId === undefined
+                    ? {}
+                    : { handoffId: turn.handoffId }),
+                },
+              ],
+            },
+          },
+        ];
+      },
+      {
+        source: 'renderer-command',
+        mutationId: `${target.chatId}:${messageId}`,
+        chatIds: [target.chatId],
+      },
+    );
+    // A repeat of a turn already committed: the store answers from the
+    // mutation's receipt without asking again, and the turn is saved.
+    return ran ? writable : true;
+  }
+
   public async upsertPendingQuestion(
     scope: ChatScopeKey,
     question: PersistedPendingQuestion,
@@ -10118,6 +10334,35 @@ export class ChatStateService implements ChatStateCommandPort {
     this.nativeClaimRollback.delete(request);
   }
 
+  /**
+   * Records that a remote prompt's text was handed off past the pairing check
+   * (CAN-7877), so chat naming may read the prompt if its text matches. The
+   * prompt row and its handoff mark stay as committed: the receipt is a
+   * metadata-only commit, never a transcript rewrite.
+   */
+  public async recordUserMessageHandoff(
+    target: ChatScopeKey & { chatId: string },
+    userMessageId: string,
+    handedOffText: string,
+  ): Promise<void> {
+    await this.repository.transactWith(
+      target,
+      (current) =>
+        current.tabsFile.tabs.some((tab) => tab.id === target.chatId)
+          ? [{ type: 'tab.metadata_patched', tabId: target.chatId, patch: {} }]
+          : [],
+      {
+        source: 'automation',
+        chatIds: [target.chatId],
+        mutationId: handoffReceiptId(
+          target.chatId,
+          userMessageId,
+          textDigest(handedOffText),
+        ),
+      },
+    );
+  }
+
   /** Existing queue-cancel compatibility for renderer-local terminal inputs. */
   public async cancelRetainedTerminalAgentInput(
     target: ChatScopeKey & { chatId: string },
@@ -10511,7 +10756,7 @@ export class ChatStateService implements ChatStateCommandPort {
           mutations.push({
             type: 'message.upserted',
             chatId: tab.id,
-            message: buildUserMessage(editedPayload, existingMessage.timestamp),
+            message: restoreUserMessage(editedPayload, existingMessage),
           });
         }
         return mutations;
@@ -10968,10 +11213,7 @@ export class ChatStateService implements ChatStateCommandPort {
             mutations.push({
               type: 'message.upserted',
               chatId: scope.chatId,
-              message: buildUserMessage(
-                mutation.request,
-                existingMessage.timestamp,
-              ),
+              message: restoreUserMessage(mutation.request, existingMessage),
             });
           }
         } else if (mutation?.type === 'settle-agent-input') {
@@ -12004,7 +12246,16 @@ export class ChatStateService implements ChatStateCommandPort {
       }
       return null;
     }
-    return this.repository.consumeTranscript(
+    const titleText = (message: PersistedChatMessage): string =>
+      message.blocks
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('')
+        .trim();
+    // A remote prompt reaches no provider, the title model included, until
+    // a receipt shows its own text was handed off (CAN-7877).
+    const marked: { id: string; digest?: string; text: string }[] = [];
+    const unmarked = await this.repository.consumeTranscript(
       scope,
       chatId,
       false,
@@ -12019,15 +12270,26 @@ export class ChatStateService implements ChatStateCommandPort {
             message.userMessageSource === 'immediate_turn_restart'
           )
             continue;
-          return message.blocks
-            .filter((block) => block.type === 'text')
-            .map((block) => block.text)
-            .join('')
-            .trim();
+          if (message.handoffPending !== true) return titleText(message);
+          marked.push({
+            id: message.id,
+            digest: promptTextDigest(message),
+            text: titleText(message),
+          });
         }
         return null;
       },
     );
+    for (const prompt of marked)
+      if (
+        prompt.digest !== undefined &&
+        (await this.repository.hasMutation(
+          scope,
+          handoffReceiptId(chatId, prompt.id, prompt.digest),
+        ))
+      )
+        return prompt.text;
+    return unmarked;
   }
 
   /** Returns true only after the first title is durably committed. Errors propagate. */
@@ -12428,6 +12690,8 @@ export class ChatStateService implements ChatStateCommandPort {
               'unacceptedTurnEnds',
               'turnEnds',
               'rootTurnInputIds',
+              'remoteTurnLatch',
+              'remoteTurnPendingBind',
               'reducedRootTerminalTurnIds',
               'interruptedTurns',
               'autoArchiveTurnId',
@@ -12523,13 +12787,17 @@ export class ChatStateService implements ChatStateCommandPort {
     await this.assertPrimaryTabsUnprotected(source, sourceTabIds, purpose);
     const copiedTabsFile: ChatTabsFile = {
       ...tabsFile,
-      tabs: tabsFile.tabs.map(withoutPersistedTabRole),
+      // A chat copied or moved into another scope leaves its pending bind
+      // behind; the latch comes along (CAN-8423).
+      tabs: tabsFile.tabs.map((tab) =>
+        stripPendingBind(withoutPersistedTabRole(tab)),
+      ),
     };
     const copiedArchivesFile: ArchivedChatsFile = {
       ...archivesFile,
       archived: archivesFile.archived.map((entry) => ({
         ...entry,
-        tab: withoutPersistedTabRole(entry.tab),
+        tab: stripPendingBind(withoutPersistedTabRole(entry.tab)),
       })),
     };
     await this.repository.copyChats(
@@ -12590,7 +12858,9 @@ export class ChatStateService implements ChatStateCommandPort {
           current.tabsFile.tabs.find((candidate) => candidate.id === tab.id) ??
           current.archivesFile.archived.find((entry) => entry.tab.id === tab.id)
             ?.tab;
-        return preservePersistedPrimaryRole(tab, existing);
+        // A pending bind belongs to the stored tab that recorded it, not to
+        // an imported copy; the latch comes along (CAN-8423).
+        return stripPendingBind(preservePersistedPrimaryRole(tab, existing));
       }),
     };
     const importedArchivesFile: ArchivedChatsFile = {
@@ -12603,7 +12873,9 @@ export class ChatStateService implements ChatStateCommandPort {
           )?.tab;
         return {
           ...entry,
-          tab: preservePersistedPrimaryRole(entry.tab, existing),
+          tab: stripPendingBind(
+            preservePersistedPrimaryRole(entry.tab, existing),
+          ),
         };
       }),
     };
@@ -13286,6 +13558,8 @@ export class ChatStateService implements ChatStateCommandPort {
         .runsLiveTerminal(scope.projectId, scope.worktreeId, command.tabId);
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | null = null;
+    // A remote controller's selections as written, for its queued prompts.
+    let remoteSelections: ChatTabPluginSelections | undefined;
     try {
       const commit = await this.repository.transactWith(
         scope,
@@ -13382,15 +13656,17 @@ export class ChatStateService implements ChatStateCommandPort {
               patch: {
                 ...command.patch,
                 // A remote controller's selections can't carry this
-                // computer's MCP auth routes, so its patch keeps them. This
-                // computer's own windows clear a route by leaving it out.
+                // computer's MCP auth routes, ref owners or pending Try-it
+                // entries, so its patch keeps them. This computer's own
+                // windows clear them by leaving them out.
                 ...(command.patch.pluginSelections &&
                 options.remoteController === true
                   ? {
-                      pluginSelections: withSavedMcpHttpAuthPreferences(
-                        command.patch.pluginSelections,
-                        tab.pluginSelections,
-                      ),
+                      pluginSelections: (remoteSelections =
+                        withSavedRemoteSelectionFields(
+                          command.patch.pluginSelections,
+                          tab.pluginSelections,
+                        )),
                     }
                   : {}),
                 ...autoArchiveOwnerPatch(
@@ -13420,6 +13696,18 @@ export class ChatStateService implements ChatStateCommandPort {
       );
       if (!commit.applied && outcome === 'applied') {
         outcome = 'already_applied';
+      }
+      // As this computer's own plugin change does, prompts still queued take
+      // the saved selection; the running turn keeps its own (CAN-8601).
+      if (outcome === 'applied' && remoteSelections !== undefined) {
+        // A hook chat still waiting to launch has no tab, so a remote patch
+        // can't reach it; only its live queue needs the selection.
+        const { getChatQueueService } = await import('./chat-queue-service');
+        getChatQueueService().updateQueuedPluginSelections(
+          { ...scope, chatId: command.tabId },
+          remoteSelections,
+          undefined,
+        );
       }
       return commandResult(envelope, commit.revision, outcome, {
         entityId: command.tabId,
@@ -13863,9 +14151,17 @@ export class ChatStateService implements ChatStateCommandPort {
   ): Promise<ChatCommandResult> {
     const originalCommand = envelope.command;
     const command =
-      originalCommand.type === 'chat.send_message' &&
-      options.agentSent !== undefined
-        ? { ...originalCommand, agentSent: options.agentSent }
+      originalCommand.type === 'chat.send_message'
+        ? {
+            ...originalCommand,
+            ...(options.agentSent !== undefined
+              ? { agentSent: options.agentSent }
+              : {}),
+            // Only main marks another computer's input (CAN-8335).
+            ...(options.remoteInput === true
+              ? { remoteInput: true as const }
+              : {}),
+          }
         : originalCommand;
     if (command.type !== 'chat.send_message') {
       return commandResult(
@@ -16401,6 +16697,9 @@ export class ChatStateService implements ChatStateCommandPort {
             ? { attachmentPromptContexts: command.attachmentPromptContexts }
             : {}),
           ...(command.inputMode ? { inputMode: command.inputMode } : {}),
+          ...(options?.remoteInput === true
+            ? { remoteInput: true as const }
+            : {}),
         },
         durableCommandResult,
         envelope.origin === 'portal' ? 'preserve' : 'replace',
@@ -16426,7 +16725,7 @@ export class ChatStateService implements ChatStateCommandPort {
         { ...scope, chatId: command.chatId },
         command.queuedMessageId,
         durableCommandResult,
-        ...guardArgs,
+        ...actorArgs,
       );
     } else if (command.type === 'chat.set_queued_message_edit_lock') {
       // A lease, not a queue change: no receipt is written (CAN-4112 D7).
@@ -16739,6 +17038,13 @@ export class ChatStateService implements ChatStateCommandPort {
                     answers: persistedAnswers,
                     answeredAt: this.now(),
                     ...(dismiss ? { dismissedAt: this.now() } : {}),
+                    // Another computer's answer resumes the turn waiting on
+                    // it, which is then that computer's (CAN-8335).
+                    ...(!dismiss && options.remoteInput === true
+                      ? remoteAnswerTurn(
+                          current.runtimeByChatId[command.chatId],
+                        )
+                      : {}),
                   },
                 },
               ];

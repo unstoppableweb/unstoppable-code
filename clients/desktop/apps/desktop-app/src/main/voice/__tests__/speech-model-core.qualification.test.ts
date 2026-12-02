@@ -20,8 +20,16 @@ import {
   type SpeechModelManifestEntry,
 } from '@canopy/core-runtime/dictation';
 import {
+  createCoreVoiceHandlers,
+  type VoiceModelManifestEntry,
+} from '@canopy/core-runtime/voice';
+import {
+  DICTATION_GRANTS,
   DICTATION_INSTRUCTION_DEFINITIONS,
   DICTATION_QUERY_DEFINITIONS,
+  VOICE_GRANTS,
+  VOICE_INSTRUCTION_DEFINITIONS,
+  VOICE_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
   type DictationModelStatus,
 } from '@canopy/protocol/canopy-core';
@@ -101,6 +109,7 @@ function model(version: string): {
       architecture: 'small-streaming',
       language: 'en',
       license: 'MIT',
+      source: 'recognition',
       sizeBytes: list.reduce((total, file) => total + file.sizeBytes, 0),
       files: list,
     },
@@ -212,7 +221,7 @@ function compose(
   >;
 } {
   const host = createDesktopDictationHost({
-    supported: true,
+    supported: () => true,
     modelsDir: join(root, 'models'),
     baseUrl,
     fetch: (url, init) => fetch(url, init),
@@ -499,6 +508,211 @@ describe('the Linux speech model through core.dictation', () => {
       'Only someone at this computer can change its speech model.',
     );
     expect(existsSync(installed(entry))).toBe(false);
+    await dispatcher.shutdown();
+  });
+});
+
+/** Voices whose files keep their folders, served from `/tts/<path>`. */
+function voices(version: string): {
+  entry: VoiceModelManifestEntry;
+  files: Map<string, Buffer>;
+} {
+  const files = new Map<string, Buffer>([
+    ['kokoro/config.json', bytes(`cfg-${version}`, 2_000)],
+    ['kokoro/decoder.model.ort', bytes(`kdec-${version}`, 150_000)],
+    ['kokoro/voices/af_heart.kokorovoice', bytes(`heart-${version}`, 9_000)],
+    ['en_us/oov/model.ort', bytes(`oov-${version}`, 40_000)],
+  ]);
+  const list = [...files].map(([path, data]) => ({
+    path,
+    sizeBytes: data.length,
+    sha256: sha256(data),
+  }));
+  return {
+    files,
+    entry: {
+      id: `kokoro-test-${version}`,
+      displayName: 'English voices (test)',
+      language: 'en-US',
+      license: 'Apache-2.0',
+      source: 'synthesis',
+      voices: [{ id: 'af_heart', label: 'Heart' }],
+      sizeBytes: list.reduce((total, file) => total + file.sizeBytes, 0),
+      files: list,
+    },
+  };
+}
+
+/** One speech model store holding both kinds, as Electron main hosts it. */
+function composeShared(
+  recognition: SpeechModelManifestEntry,
+  synthesis: VoiceModelManifestEntry,
+): {
+  dictation: CoreDictationHandlers;
+  voice: ReturnType<typeof createCoreVoiceHandlers>;
+  dispatcher: CanopyDispatcher<
+    typeof DICTATION_QUERY_DEFINITIONS & typeof VOICE_QUERY_DEFINITIONS,
+    typeof DICTATION_INSTRUCTION_DEFINITIONS &
+      typeof VOICE_INSTRUCTION_DEFINITIONS,
+    Record<never, never>
+  >;
+} {
+  const store = (
+    baseUrl: string,
+  ): ReturnType<typeof createDesktopDictationHost> =>
+    createDesktopDictationHost({
+      supported: () => true,
+      modelsDir: join(root, 'models'),
+      baseUrl,
+      fetch: (url, init) => fetch(url, init),
+    });
+  const dictation = createCoreDictationHandlers(store(served.baseUrl), {
+    model: recognition,
+  });
+  const voice = createCoreVoiceHandlers(store(`${served.baseUrl}/tts`), {
+    model: synthesis,
+  });
+  const dispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: { ...DICTATION_QUERY_DEFINITIONS, ...VOICE_QUERY_DEFINITIONS },
+      instructions: {
+        ...DICTATION_INSTRUCTION_DEFINITIONS,
+        ...VOICE_INSTRUCTION_DEFINITIONS,
+      },
+      streams: {},
+    },
+    handlers: {
+      queries: { ...dictation.queries, ...voice.queries },
+      instructions: { ...dictation.instructions, ...voice.instructions },
+      streams: {},
+    },
+  });
+  return { dictation, voice, dispatcher };
+}
+
+const granted: CanopyCallerDescriptor = {
+  ...caller,
+  grants: [
+    DICTATION_GRANTS.read,
+    DICTATION_GRANTS.write,
+    VOICE_GRANTS.read,
+    VOICE_GRANTS.write,
+  ],
+};
+
+describe('the voices beside the recognition model (CAN-8467)', () => {
+  function serveAll(
+    recognition: ReturnType<typeof model>,
+    synthesis: ReturnType<typeof voices>,
+  ): void {
+    recognition.files.forEach((data, path) => served.files.set(path, data));
+    synthesis.files.forEach((data, path) =>
+      served.files.set(`tts/${path}`, data),
+    );
+  }
+
+  it('installs the voices with their folders, and neither removal deletes the other model', async () => {
+    const recognition = model('v1');
+    const synthesis = voices('v1');
+    serveAll(recognition, synthesis);
+    const { dictation, voice, dispatcher } = composeShared(
+      recognition.entry,
+      synthesis.entry,
+    );
+    const options = { caller: granted };
+
+    await dispatcher.instruction('core.voice.model.install', {}, options);
+    await voice.idle();
+    await dispatcher.instruction(
+      'core.dictation.model.install',
+      { trigger: 'user' },
+      options,
+    );
+    await dictation.idle();
+    const voiceDir = join(root, 'models', synthesis.entry.id);
+    for (const [path, data] of synthesis.files)
+      expect(readFileSync(join(voiceDir, ...path.split('/')))).toEqual(data);
+    expect(
+      await dispatcher.query('core.voice.model.status.get', {}, options),
+    ).toMatchObject({
+      state: 'installed',
+      extraFilesStored: false,
+      model: { id: synthesis.entry.id, voices: [{ id: 'af_heart' }] },
+    });
+    // The recognition model's status counts only its own files.
+    expect(
+      await dispatcher.query('core.dictation.model.status.get', {}, options),
+    ).toMatchObject({ state: 'installed', extraFilesStored: false });
+
+    // Removing the recognition model (Linux dictation's Remove) keeps the
+    // voices, and removing the voices keeps the recognition model.
+    await dispatcher.instruction('core.dictation.model.remove', {}, options);
+    expect(existsSync(installed(recognition.entry))).toBe(false);
+    expect(existsSync(voiceDir)).toBe(true);
+    await dispatcher.instruction(
+      'core.dictation.model.install',
+      { trigger: 'user' },
+      options,
+    );
+    await dictation.idle();
+    await dispatcher.instruction('core.voice.model.remove', {}, options);
+    expect(existsSync(voiceDir)).toBe(false);
+    expect(existsSync(installed(recognition.entry))).toBe(true);
+    await dispatcher.shutdown();
+  });
+
+  it('a new recognition model leaves the voices installed', async () => {
+    const old = model('v1');
+    const next = model('v2');
+    const synthesis = voices('v1');
+    serveAll(old, synthesis);
+    next.files.forEach((data, path) => served.files.set(path, data));
+    const first = composeShared(old.entry, synthesis.entry);
+    const options = { caller: granted };
+    await first.dispatcher.instruction('core.voice.model.install', {}, options);
+    await first.voice.idle();
+    await first.dispatcher.instruction(
+      'core.dictation.model.install',
+      { trigger: 'user' },
+      options,
+    );
+    await first.dictation.idle();
+    await first.dispatcher.shutdown();
+
+    const second = composeShared(next.entry, synthesis.entry);
+    await second.dispatcher.instruction(
+      'core.dictation.model.install',
+      { trigger: 'launch' },
+      options,
+    );
+    await second.dictation.idle();
+    expect(existsSync(installed(next.entry))).toBe(true);
+    expect(existsSync(installed(old.entry))).toBe(false);
+    expect(existsSync(join(root, 'models', synthesis.entry.id))).toBe(true);
+    await second.dispatcher.shutdown();
+  });
+
+  it('never installs a voice file that fails its sha256', async () => {
+    const recognition = model('v1');
+    const synthesis = voices('v1');
+    serveAll(recognition, synthesis);
+    const bad = 'kokoro/voices/af_heart.kokorovoice';
+    served.corrupt.set(
+      `tts/${bad}`,
+      bytes('tampered', synthesis.files.get(bad)?.length ?? 0),
+    );
+    const { voice, dispatcher } = composeShared(
+      recognition.entry,
+      synthesis.entry,
+    );
+    const options = { caller: granted };
+    await dispatcher.instruction('core.voice.model.install', {}, options);
+    await voice.idle();
+    expect(
+      await dispatcher.query('core.voice.model.status.get', {}, options),
+    ).toMatchObject({ state: 'failed', failure: { code: 'checksum' } });
+    expect(existsSync(join(root, 'models', synthesis.entry.id))).toBe(false);
     await dispatcher.shutdown();
   });
 });

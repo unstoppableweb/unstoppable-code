@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
 import type {
   PipelineHostControl,
   PipelineHostErrorCode,
@@ -1071,7 +1072,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       warn('The pipeline host could not start a workflow run.');
       return error instanceof PipelineExecutionNotFoundError
         ? fail(id, 'not_found')
-        : fail(id, run.refused, error);
+        : error instanceof LocalSandboxStateError
+          ? fail(id, error.code)
+          : fail(id, run.refused, error);
     }
     const started = handle;
     // The executor rejects completion only on its own failure; observe it so

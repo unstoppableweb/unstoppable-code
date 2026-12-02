@@ -7,6 +7,7 @@ import {
 import {
   canShareFileAsArtifact,
   sharedArtifactShareMenuOption,
+  sharedArtifactSiteFolderOf,
   useSharedArtifactShareControl,
 } from '@canopy/ui-app/shared-artifacts';
 import type {
@@ -92,6 +93,15 @@ export interface FileTreeActionMenuProps {
    * the shared Share control state, as the file viewer's Share button does.
    */
   onShareAsArtifact?: (target: FileTreeActionTarget) => void;
+  /**
+   * Shares the folder an `index.html` below its file root sits in as a site,
+   * listed before "Share as artifact". It shows, hidden or disabled, exactly
+   * when the file's own share row does.
+   */
+  onShareFolderAsSite?: (
+    target: FileTreeActionTarget,
+    siteFolder: string,
+  ) => void;
 }
 
 /** Desktop's current copy; the shared defaults use sentence case. */
@@ -151,6 +161,7 @@ export function FileTreeActionMenu({
   localFiles = true,
   canMention = true,
   onShareAsArtifact,
+  onShareFolderAsSite,
 }: FileTreeActionMenuProps): JSX.Element | null {
   const shareControl = useSharedArtifactShareControl(
     onShareAsArtifact !== undefined,
@@ -191,6 +202,12 @@ export function FileTreeActionMenu({
       );
     };
   const preferredAppIcon = preferredApp?.icon;
+  // The tree's paths are inside the file root, so an index.html at a
+  // repository's root gets no site row.
+  const siteFolder =
+    target.kind === 'file'
+      ? sharedArtifactSiteFolderOf(target.node.relativePath)
+      : null;
 
   return (
     <FileTreeContextMenu
@@ -242,6 +259,17 @@ export function FileTreeActionMenu({
           : target.node.relativePath !== '')
           ? sharedArtifactShareMenuOption(shareControl, (): void =>
               onShareAsArtifact(target),
+            )
+          : undefined
+      }
+      shareFolderAsSite={
+        explorer &&
+        localFiles &&
+        fileExists &&
+        onShareFolderAsSite !== undefined &&
+        siteFolder !== null
+          ? sharedArtifactShareMenuOption(shareControl, (): void =>
+              onShareFolderAsSite(target, siteFolder),
             )
           : undefined
       }

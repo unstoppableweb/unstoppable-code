@@ -187,7 +187,7 @@ export function ResumeQueuePrompt(): JSX.Element | null {
         )}
       </SidebarFooterBannerIcon>
       {single ? (
-        <span className="min-w-0 flex-1 truncate">
+        <span className="min-w-0 flex-1 truncate-fade">
           {status} ·{' '}
           <span
             data-testid="resume-queue-sidebar-title"
@@ -197,7 +197,7 @@ export function ResumeQueuePrompt(): JSX.Element | null {
           </span>
         </span>
       ) : (
-        <span className="min-w-0 flex-1 truncate">{status}</span>
+        <span className="min-w-0 flex-1 truncate-fade">{status}</span>
       )}
       <span
         data-testid="resume-queue-sidebar-count"

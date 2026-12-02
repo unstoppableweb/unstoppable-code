@@ -60,7 +60,12 @@ function getMicrophoneAccess(): VoiceMicrophoneAccess {
   }
 }
 
-async function requestMicrophoneAccess(): Promise<VoiceMicrophoneAccess> {
+/**
+ * This computer's microphone permission, asking the person once while it is
+ * undecided (macOS TCC; always granted on Linux). Also used by desktop voice
+ * mode before it opens the microphone.
+ */
+export async function requestMicrophoneAccess(): Promise<VoiceMicrophoneAccess> {
   const current = getMicrophoneAccess();
   if (current !== 'not-determined') {
     return current;

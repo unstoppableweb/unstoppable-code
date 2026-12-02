@@ -230,7 +230,11 @@ export function getOrgRepositoryOwnerLookup(): OrgRepositoryOwnerFinder {
           organizationId.toLowerCase(),
       );
     },
-    canPlace: (path) => getOrgMemberFolderInspector().canPlace(path),
+    // The lookup asks only about a top-level, non-linked checkout.
+    canPlace: (path) =>
+      getOrgMemberFolderInspector().canPlace(path, {
+        gitTopLevel: 'top-level',
+      }),
     timeoutMs: ORG_REPOSITORY_OWNER_TIMEOUT_MS,
   });
   return finder;

@@ -27,6 +27,8 @@ import {
 import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
+import { peekAntigravitySignIn } from '../../antigravity/account';
+import { antigravityChildAdmission } from '../../antigravity/delegation-admission';
 import { peekCursorAccount } from '../../cursor/connection';
 import { peekFreshProviderNativeAuthAvailability } from '../../auth/provider-auth-state';
 import { readPreferencesFileDetailed } from '../../lib/preferences-store';
@@ -45,6 +47,7 @@ const AUTO_MODEL_REASON =
   'The provider chooses the model, so it can’t be limited to selected models.';
 
 const HARNESS_LABELS: Readonly<Record<string, string>> = {
+  antigravity: 'Antigravity',
   claude: 'Claude Code',
   codex: 'Codex',
   cursor: 'Cursor',
@@ -52,6 +55,8 @@ const HARNESS_LABELS: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
 };
 const ACCOUNT_LABELS: Readonly<Record<string, string>> = {
+  // Antigravity uses the personal Google account connected in Settings.
+  antigravity: 'Google account',
   claude: 'Claude account',
   codex: 'ChatGPT account',
   cursor: 'Cursor account',
@@ -195,6 +200,15 @@ interface RouteState {
 }
 
 function accountAvailability(harness: string): RouteState {
+  if (harness === 'antigravity') {
+    const signIn = peekAntigravitySignIn();
+    if (signIn === 'connected') return { availability: 'available' };
+    if (signIn === 'required')
+      return {
+        availability: 'unavailable',
+        reason: 'Sign in with Google to use this option. Your choice is kept.',
+      };
+  }
   if (harness === 'claude' || harness === 'codex') {
     const signedIn = peekFreshProviderNativeAuthAvailability()[harness];
     if (signedIn === true) return { availability: 'available' };
@@ -223,6 +237,7 @@ function vendorFor(model: AuthoritativeConfiguredModel): string | undefined {
   const managed = getManagedModelVendor(model.id);
   if (managed) return managed;
   if (model.modelSource === 'ai-gateway') return undefined;
+  if (model.defaultHarness === 'antigravity') return 'Google';
   return model.defaultHarness === 'claude'
     ? 'Anthropic'
     : model.defaultHarness === 'codex'
@@ -290,6 +305,12 @@ export function buildManagedDelegationPolicyCatalog(): ManagedDelegationPolicyCa
           ? { unavailableReason: AUTO_MODEL_REASON }
           : {}),
     });
+  }
+  // The provider switch also governs future Google models, before sign-in
+  // or model discovery has populated the catalog.
+  if (antigravityChildAdmission().admitted) {
+    const group = managedDelegationRouteKey('antigravity', 'account');
+    if (!groups.has(group)) groups.set(group, billingGroupFor(group));
   }
   return { models, billingGroups: Array.from(groups.values()) };
 }

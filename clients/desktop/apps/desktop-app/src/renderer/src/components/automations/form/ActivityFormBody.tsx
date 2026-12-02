@@ -123,9 +123,13 @@ import {
   AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR,
   type AutomationChatTargetStatus,
 } from '@/components/automations/AutomationChatTargetPicker';
+import { useSharedBotsSnapshot } from '@canopy/app-state/bots';
+import { AutomationFormBotField } from './AutomationFormBotField';
 import {
   applyAppAdvisorActionCategorySelection,
   applyAppAdvisorRunModeSelection,
+  applyAutomationFormBot,
+  chatTargetStatusAfterBotPick,
   applyChatRunModeSelection,
   applyChatTargetSelection,
   applyGlobalPipelineSelection,
@@ -134,12 +138,14 @@ import {
   automationFormActionCategory,
   automationFormChatRunMode,
   automationFormChatTarget,
+  automationFormCustomBotId,
   actionTypeTakesPipelineDependencies,
   automationFormSidebarGroupScope,
   automationSharedWritesTooMany,
   buildAction,
   clearedPipelineSelection,
   displayedPipelineRunIn,
+  FUTURE_TIME_ERROR,
   getAutomationWorktreeLabel,
   getPipelineModelAliasBlockingError,
   hasChatAuthoredPayload,
@@ -671,6 +677,13 @@ export function ActivityFormBody({
   // automation round-trips and a composer-authored one can still be
   // re-pointed (Run-in + picker stay interactive below).
   const formReadOnly = hasChatAuthoredPayload(state);
+  // CAN-8559: the Time field shows a passed one-time moment's reason, so a
+  // refused Save's same reason isn't shown again under the form; once a
+  // future time is picked, it no longer applies.
+  const timeFieldShowsError =
+    showTrigger && !formReadOnly && state.triggerKind === 'one_time';
+  const shownError =
+    error === FUTURE_TIME_ERROR && timeFieldShowsError ? null : error;
   const destinationOnlyEdit = hasChatAuthoredPayload(state);
   // "Send as" for each connector the prompt uses that the person holds
   // several accounts of (CAN-6233): a scheduled run never picks one, so Save
@@ -699,6 +712,10 @@ export function ActivityFormBody({
       selectedProject?.owner?.type === 'organization',
   );
   const isAppAdvisorTarget = actionCategory === 'app_advisor';
+  // BOTS-15: with Bots on, the Orchestrator target is any Bot.
+  const botsOn = useSharedBotsSnapshot().status === 'ready';
+  // A custom Bot starts a new task each run: no Run in choice.
+  const customBotId = automationFormCustomBotId(state);
   // The picker's scope: App Advisor Work Entries, or the selected project.
   const chatTargetWorkspaceId = isAppAdvisorTarget
     ? APP_ADVISOR_PROJECT_ID
@@ -885,6 +902,14 @@ export function ActivityFormBody({
             resolveWorkspaceSelection(selectedWorkspaceId),
           ),
     );
+  };
+
+  const handleBotChange = (botId: string): void => {
+    const next = applyAutomationFormBot(state, botId);
+    setChatTargetStatus((current) =>
+      chatTargetStatusAfterBotPick(state, next, current),
+    );
+    onChange(next);
   };
 
   const handleChatTargetChange = (
@@ -1400,7 +1425,7 @@ export function ActivityFormBody({
                 {previewDate ? (
                   previewDate.getTime() <= Date.now() ? (
                     <FieldError id="automations-form-time-error">
-                      Choose a future time.
+                      {FUTURE_TIME_ERROR}
                     </FieldError>
                   ) : hideNextRun ? null : (
                     <div className="text-xs fg-secondary">
@@ -1541,7 +1566,10 @@ export function ActivityFormBody({
               label="Target"
               value={actionCategory}
               options={[
-                { label: ORCHESTRATOR_LABEL, value: 'app_advisor' },
+                {
+                  label: botsOn ? 'Bot' : ORCHESTRATOR_LABEL,
+                  value: 'app_advisor',
+                },
                 { label: 'Project', value: 'workspace' },
                 { label: 'No project', value: 'global' },
               ]}
@@ -1570,7 +1598,15 @@ export function ActivityFormBody({
                 })
               }
             />
-            {isAppAdvisorTarget && runInControls}
+            {isAppAdvisorTarget && (
+              <AutomationFormBotField
+                state={state}
+                disabled={saving || destinationOnlyEdit}
+                ownerDocument={ownerDocument}
+                onPick={handleBotChange}
+              />
+            )}
+            {isAppAdvisorTarget && customBotId === undefined && runInControls}
             {actionCategory === 'workspace' && (
               <>
                 <Field label="Project">
@@ -1983,7 +2019,7 @@ export function ActivityFormBody({
           </Notice>
         </Surface>
       )}
-      {error && (
+      {shownError && (
         <div className="shrink-0 px-4 pb-3">
           <Notice
             errorSource="automations-form-error-activity-body"
@@ -1991,7 +2027,7 @@ export function ActivityFormBody({
             intent="destructive"
             data-testid="automations-form-error"
           >
-            {error}
+            {shownError}
           </Notice>
         </div>
       )}

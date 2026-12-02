@@ -1,4 +1,5 @@
 import type { JSX, ReactNode } from 'react';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { SidebarContextHeader } from '@canopy/ui-app/sidebar';
 import {
   SidebarContextRow,
@@ -14,9 +15,10 @@ import { useSubscriptionStatus } from '@/hooks/useSubscriptionStatus';
 import { openSettingsPathOrWeb } from '@/lib/navigation/settings-destinations';
 import { useDesktopPendingInvitations } from './useDesktopPendingInvitations';
 import { useDesktopTeamDialogs } from './useDesktopTeamDialogs';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
 /**
- * Feed, Statistics, the AI Credits pool and Organization settings open inside
+ * Feed, Statistics, Digests, the AI Credits pool and Organization settings open inside
  * Settings when hosted settings are openable here, otherwise on the web.
  */
 const openSettingsPath = (path: string): void => {
@@ -60,6 +62,9 @@ function AvailableContextSwitcher({
     ? (account?.personalOrganizationId ?? null)
     : null;
   const creditsVisible = authenticated && subscription.aiCreditsVisible;
+  const digestsVisible = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key),
+  );
   const teamDialogs = useDesktopTeamDialogs({
     accountId,
     personalOrganizationId,
@@ -98,6 +103,7 @@ function AvailableContextSwitcher({
             authenticated,
             personalOrganizationId,
             creditsVisible,
+            digestsVisible,
             onOpenPath: openSettingsPath,
             onCreateTeam: teamDialogs.openCreateTeam,
             onInviteToTeam: teamDialogs.openInvite,

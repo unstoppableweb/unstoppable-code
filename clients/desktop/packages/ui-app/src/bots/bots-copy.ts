@@ -26,6 +26,11 @@ export const BOTS_COPY = {
   defaultBadge: 'Default',
   open: 'Open',
   morePins: (count: number): string => `+${count}`,
+  // BOTS-15: how many workflows run in a Bot, on its row and in settings.
+  workflowCount: (count: number): string =>
+    `${count} ${count === 1 ? 'workflow' : 'workflows'}`,
+  workflowCountInBot: (count: number, botName: string): string =>
+    `${count} ${count === 1 ? 'workflow runs' : 'workflows run'} in ${botName}.`,
   firstRunTitle: 'Only the Orchestrator so far',
   firstRunBody:
     'A Bot is an Orchestrator you name and point at a job, like release coordination or project triage. It works across your projects by starting and watching tasks in them. Pin a Bot to a project to keep it close at hand.',
@@ -72,6 +77,99 @@ export const BOTS_COPY = {
   showInList: 'Show in Bots list',
 } as const;
 
+/**
+ * The New Bot dialog (BOTS-26). "Create Bot" matches the proposal card's
+ * action, so both ways of making a Bot say the same thing.
+ */
+export const NEW_BOT_COPY = {
+  newBot: 'New Bot',
+  title: 'New Bot',
+  startFrom: 'Start from',
+  blankTemplate: 'Blank',
+  name: 'Name',
+  namePlaceholder: 'Release coordinator',
+  description: 'Description',
+  descriptionHelp:
+    'One line. Other agents read it to know when to message this Bot.',
+  descriptionPlaceholder: 'What this Bot is for',
+  pins: 'Pinned projects',
+  pinsHelp: 'The Bot also shows under these projects.',
+  pinsSummary: (on: number, total: number): string =>
+    on === 0 ? 'None' : on === total ? 'All projects' : `${on} of ${total}`,
+  instructions: 'Instructions',
+  instructionsHelp:
+    'Prefilled from the orchestration template, which follows the name and description until you edit it.',
+  create: 'Create Bot',
+  creating: 'Creating…',
+  tryAgain: 'Try again',
+  cancel: 'Cancel',
+  close: 'Close',
+  failedTitle: 'Couldn’t create this Bot',
+  instructionsNotSavedTitle: 'Bot created',
+  instructionsNotSaved:
+    'Its instructions weren’t saved. Try again to save them, or close to keep the template instructions.',
+} as const;
+
+/** Why a field can't be used, as one sentence. */
+/**
+ * Bot settings (BOTS-26): the Orchestrator's settings dialog, generalized.
+ * Delete stops everything the Bot is doing first, as Archive does, and only
+ * then removes it; the default Bot can't be deleted.
+ */
+export const BOT_SETTINGS_COPY = {
+  settings: 'Bot settings',
+  generalTab: 'General',
+  readOnlyTitle: 'Read-only here',
+  readOnlyBody: 'Change this Bot’s settings in the app on your computer.',
+  saveFailedTitle: 'Couldn’t save this Bot',
+  deleteTitle: 'Delete Bot',
+  deleteDescription:
+    'Stops everything this Bot is doing, then removes it from your Bots.',
+  deleteAction: 'Delete Bot',
+  deleteConfirmTitle: 'Delete this Bot?',
+  deleteConfirmBody:
+    'This first stops everything the Bot is doing: its schedules, workflow runs, queued messages, running chats and watchers. If any of it can’t be stopped, the Bot isn’t deleted.',
+  deleteConfirm: 'Delete Bot',
+  deleteBusy: 'Deleting…',
+  cancel: 'Cancel',
+  deleteFailedTitle: 'Couldn’t delete this Bot',
+  deleteFailedFallback:
+    'The Bot was not deleted. Some of its activity may still be running. Try again.',
+  insertGuidance: 'Insert orchestration guidance',
+  insertGuidanceHelp:
+    'Adds the orchestration paragraphs that new Bots start with. Your own text stays as it is.',
+} as const;
+
+/** Why a Bot settings Save failed, as one sentence. */
+export const BOT_SETTINGS_FAILURE_COPY = {
+  name_conflict: 'Another Bot already uses this name.',
+  unknown_project: 'A pinned project is no longer available.',
+  revision_conflict:
+    'This Bot changed somewhere else. Its settings were reloaded; check them and save again.',
+  experiment_off: 'Bots are turned off in Labs.',
+  offline:
+    'The change may not have been saved. Check the settings and try again.',
+  fallback: 'The change wasn’t saved. Try again.',
+} as const;
+
+export const NEW_BOT_FIELD_ERRORS = {
+  nameRequired: 'Enter a name.',
+  nameTooLong: 'Use 40 characters or fewer.',
+  nameTaken: 'Another Bot already uses this name.',
+  descriptionOneLine: 'Keep the description to one line.',
+  descriptionTooLong: 'Use 200 characters or fewer.',
+  instructionsTooLong: 'These instructions are too long.',
+} as const;
+
+/** Why a Create failed, as one sentence. */
+export const NEW_BOT_FAILURE_COPY = {
+  name_conflict: 'Another Bot already uses this name.',
+  unknown_project: 'A pinned project is no longer available.',
+  experiment_off: 'Bots are turned off in Labs.',
+  offline: 'The Bot may not have been created. Try again.',
+  fallback: 'The Bot wasn’t created. Try again.',
+} as const;
+
 /** Each kind of activity an archive stops, in the order it stops them. */
 export const BOT_ARCHIVE_STEP_LABELS = {
   schedules: 'Schedules',
@@ -91,6 +189,46 @@ export const BOT_ARCHIVE_STEP_COPY = {
     remaining === 0
       ? 'Could not be stopped'
       : `Could not be stopped, ${remaining} still running`,
+} as const;
+
+/**
+ * The creator mark on work a Bot created (BOTS-21).
+ * "Monitoring" is the Bot following the item's activity in its Primary chat.
+ */
+export const BOT_CREATOR_COPY = {
+  // The mark's accessible name is "Open" followed by the Bot's masked name.
+  open: 'Open',
+  createdAndMonitoring: (name: string): string =>
+    `${name} created this and is monitoring it.`,
+  created: (name: string): string => `${name} created this.`,
+  // The monitor list could not be read: say so rather than "not monitoring".
+  createdMonitoringUnknown: (name: string): string =>
+    `${name} created this. Monitoring could not be checked.`,
+  stopMonitoring: 'Stop monitoring',
+  stopFailed: 'Monitoring could not be stopped. Try again.',
+} as const;
+
+/**
+ * A Bot's monitors listed in the background tray and the Workflows panel
+ * (CAN-8332). A row names the task, then the Bot ("Monitored by" and the
+ * Bot's masked name).
+ */
+export const BOT_MONITOR_LIST_COPY = {
+  // The Workflows panel's kind word, as it says "Watcher" for a watcher.
+  kind: 'Monitor',
+  filter: 'Monitors',
+  monitoredBy: 'Monitored by',
+  // A Bot the directory cannot name (rows list only live Bots).
+  unnamedBot: 'a Bot',
+  // A monitor whose task title the host could not read.
+  untitledTask: 'Untitled task',
+  openTask: 'Open task',
+  stopMonitoring: BOT_CREATOR_COPY.stopMonitoring,
+  stopFailed: BOT_CREATOR_COPY.stopFailed,
+  // The monitor list could not be read: say so rather than list none.
+  unchecked: 'Bot monitors could not be checked.',
+  // The Library's search and filter match nothing while it lists monitors.
+  noMatch: 'No workflows, watchers or monitors match.',
 } as const;
 
 /** Why a sidebar placement write failed, as one sentence. */

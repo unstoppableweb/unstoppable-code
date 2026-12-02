@@ -110,7 +110,7 @@ export function WakeLockIndicatorView({
           <SnoozeIcon size={statusBar ? 14 : 16} />
         </span>
         <span
-          className={`truncate ${
+          className={`truncate-fade ${
             statusBar ? APP_STATUS_LABEL_CLASSNAME : 'fg-primary'
           } ${labelHidden ? 'w-0 opacity-0' : 'opacity-100'}`}
         >

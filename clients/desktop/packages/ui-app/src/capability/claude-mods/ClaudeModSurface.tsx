@@ -73,7 +73,9 @@ export type ClaudeModPaneRosterListener = (
 
 /**
  * A chat's composer, as its host lets a Mod read and fill it (site group M3).
- * Only the window showing the chat registers one, so only it answers.
+ * Only the view showing the chat registers one, so only it answers, and only
+ * requests for its own client: the desktop's, or the web Portal's once the
+ * person used the composer there last.
  */
 export interface ClaudeModComposerAnswerer {
   /** The draft and its caret, as a UTF-16 offset; `null` when unavailable. */
@@ -83,19 +85,46 @@ export interface ClaudeModComposerAnswerer {
   } | null;
   /**
    * Places a Mod's text as the person's draft, as one undoable change, and
-   * never sends it; false while a dialog holds the keys or the composer is
-   * unavailable.
+   * never sends it. Returns a function that takes the fill back while the
+   * draft is unchanged since, or `null` (nothing placed) while a dialog
+   * holds the keys or the composer is unavailable.
    */
   readonly fill: (
     fill: Extract<ClaudeModComposerRequest, { kind: 'fill' }>,
-  ) => boolean;
+  ) => (() => boolean) | null;
   /** The selection in the chat's own transcript, `null` for none. */
   readonly selection: () => string | null;
 }
 
 const COPY_TOAST_MS = 4000;
+/**
+ * A press or keystroke in a composer after this long without one counts as
+ * starting to use it again, and is reported; closer ones are not.
+ */
+const USE_PAUSE_MS = 2000;
+
+function newAnswererId(): string {
+  // `randomUUID` needs a secure context; ids only have to differ per client.
+  return typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
 /** How many withdrawn composer requests a store remembers, newest kept. */
 const WITHDRAWN_KEPT = 64;
+/**
+ * How long after its request's deadline a client keeps a fill's take-back.
+ * A composer answers only until the deadline, and main withdraws a request
+ * by its own answer timeout at the latest, so no withdrawal comes later.
+ */
+const FILL_KEEP_GRACE_MS = 5000;
+
+/** How to take back one fill this client placed, and when to forget it. */
+interface KeptFill {
+  /** The chat the fill went into, as `chatKey` names it. */
+  readonly key: string;
+  readonly takeBack: () => boolean;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
 
 /** A Mod moved a site's window or focus ring, or its host gave it the keyboard. */
 type SiteEvent =
@@ -152,6 +181,20 @@ class SurfaceStore {
   private readonly composers = new Map<string, ClaudeModComposerAnswerer>();
   /** Composer requests their asker withdrew. */
   private readonly withdrawn = new Set<string>();
+  /**
+   * How to take back each recent fill this client placed, by request id: a
+   * withdrawal that arrives after the fill (the asker gave up, so its answer
+   * came too late) takes it back, as nobody was told it landed. Desktop
+   * windows still need it. The desktop sends no fill to the web Portal now
+   * (canopy#56), so a web store keeps it only for a later return of web
+   * fills. Each is kept only until shortly after its request's deadline, or
+   * until the chat's surface ends.
+   */
+  private readonly fills = new Map<string, KeptFill>();
+  /** Names this client's composers in `composer-use`, for requests to name. */
+  private readonly answererId = newAnswererId();
+  /** Chats whose composer this client reported in use. */
+  private readonly used = new Set<string>();
   /** Chats a mounted view draws, and how many views draw each. */
   private readonly mounted = new Map<
     string,
@@ -226,7 +269,62 @@ class SurfaceStore {
     };
   }
 
-  /** Answers a Mod's request of a composer this window shows; silent otherwise. */
+  /**
+   * Reports that the person started using, or (`inUse: false`) stopped
+   * showing, the chat's composer in this client, so the chat's composer
+   * requests go to the client used last.
+   */
+  reportUse(chat: ClaudeModSurfaceChat, inUse: boolean): void {
+    const key = chatKey(chat);
+    if (inUse) this.used.add(key);
+    else if (!this.used.delete(key)) return;
+    this.client
+      .command('claudeMods.surfaceCommand', {
+        projectId: chat.projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+        command: { kind: 'composer-use', inUse, answererId: this.answererId },
+      })
+      .catch((): void => undefined);
+  }
+
+  /**
+   * Reports the person's use of a chat's composer from its root element, in
+   * whichever document the root lives (a desktop panel can move into a
+   * pop-out window): a press, a keystroke or focus arriving there after a
+   * pause, or after focus left it. Use closer together is one stretch and
+   * one report, so a web page sends the paired desktop one command, not one
+   * per key or click.
+   */
+  watchUse(chat: ClaudeModSurfaceChat, root: HTMLElement): () => void {
+    let lastActivity = Number.NEGATIVE_INFINITY;
+    let away = true;
+    const onActivity = (): void => {
+      const now = Date.now();
+      if (away || now - lastActivity >= USE_PAUSE_MS) {
+        away = false;
+        this.reportUse(chat, true);
+      }
+      lastActivity = now;
+    };
+    // Focus left the composer: for another control, or with its window.
+    const onFocusOut = (event: FocusEvent): void => {
+      const next = event.relatedTarget;
+      if (!(next instanceof Node) || !root.contains(next)) away = true;
+    };
+    root.addEventListener('pointerdown', onActivity, true);
+    root.addEventListener('beforeinput', onActivity, true);
+    root.addEventListener('focusin', onActivity, true);
+    root.addEventListener('focusout', onFocusOut, true);
+    return (): void => {
+      root.removeEventListener('pointerdown', onActivity, true);
+      root.removeEventListener('beforeinput', onActivity, true);
+      root.removeEventListener('focusin', onActivity, true);
+      root.removeEventListener('focusout', onFocusOut, true);
+    };
+  }
+
+  /** Answers a Mod's request of a composer this view shows; silent otherwise. */
   private async answerComposer(
     event: ClaudeModSurfaceEvent,
     push: Extract<ClaudeModSurfaceUpdate, { kind: 'composer-request' }>,
@@ -236,10 +334,13 @@ class SurfaceStore {
     const composer = this.composers.get(chatKey(event));
     const { requestId, request } = push;
     // The asker has stopped waiting: a late fill must not land unannounced.
+    // A request named for another client's composer (another tab) is not
+    // this one's to answer.
     if (
       composer === undefined ||
       this.withdrawn.has(requestId) ||
-      Date.now() > push.expiresAt
+      Date.now() > push.expiresAt ||
+      (push.answererId !== undefined && push.answererId !== this.answererId)
     ) {
       return;
     }
@@ -251,9 +352,14 @@ class SurfaceStore {
         answer = { kind: 'read', ...draft };
         break;
       }
-      case 'fill':
-        answer = { kind: 'fill', filled: composer.fill(request) };
+      case 'fill': {
+        const revert = composer.fill(request);
+        if (revert !== null) {
+          this.keepFill(chatKey(event), requestId, revert, push.expiresAt);
+        }
+        answer = { kind: 'fill', filled: revert !== null };
         break;
+      }
       case 'selection':
         answer = { kind: 'selection', text: composer.selection() };
         break;
@@ -289,6 +395,45 @@ class SurfaceStore {
           error,
         });
       });
+  }
+
+  /** Keeps a fill's take-back until its keep window ends. */
+  private keepFill(
+    key: string,
+    requestId: string,
+    takeBack: () => boolean,
+    expiresAt: number,
+  ): void {
+    this.dropFill(requestId);
+    const keepMs = Math.max(0, expiresAt - Date.now()) + FILL_KEEP_GRACE_MS;
+    const timer = setTimeout((): void => {
+      this.fills.delete(requestId);
+    }, keepMs);
+    this.fills.set(requestId, { key, takeBack, timer });
+    for (const id of this.fills.keys()) {
+      if (this.fills.size <= WITHDRAWN_KEPT) break;
+      this.dropFill(id);
+    }
+  }
+
+  /**
+   * Forgets every fill kept for a chat: its surface ended, so no withdrawal
+   * for its earlier requests comes any more (the bridge sends each pending
+   * withdrawal before it ends the surface).
+   */
+  private dropChatFills(key: string): void {
+    for (const [requestId, fill] of this.fills) {
+      if (fill.key === key) this.dropFill(requestId);
+    }
+  }
+
+  /** Forgets a kept fill, and returns its take-back if it was kept. */
+  private dropFill(requestId: string): (() => boolean) | undefined {
+    const fill = this.fills.get(requestId);
+    if (fill === undefined) return undefined;
+    clearTimeout(fill.timer);
+    this.fills.delete(requestId);
+    return fill.takeBack;
   }
 
   subscribe(listener: () => void): () => void {
@@ -338,6 +483,7 @@ class SurfaceStore {
     this.chats.delete(key);
     this.asked.delete(key);
     this.focusWaiting.delete(key);
+    this.dropChatFills(key);
     if (current.roster.panes.length > 0) {
       for (const listener of this.rosterListeners) {
         listener(chat, EMPTY_CLAUDE_MOD_PANE_ROSTER, current.roster, true);
@@ -381,6 +527,9 @@ class SurfaceStore {
       return;
     }
     if (push.kind === 'composer-withdraw') {
+      // Placed already: the asker did not take this answer, so take it back
+      // (only while the person changed nothing since).
+      this.dropFill(push.requestId)?.();
       this.withdrawn.add(push.requestId);
       for (const id of this.withdrawn) {
         if (this.withdrawn.size <= WITHDRAWN_KEPT) break;
@@ -408,6 +557,7 @@ class SurfaceStore {
     }
     const current = this.chat(key);
     if (push.kind === 'panes') {
+      if (push.reset === true) this.dropChatFills(key);
       const open = new Set(push.roster.panes.map((pane) => pane.id));
       // A keyboard grant is for the pane its ask was for, not a later one.
       const waiting = this.focusWaiting.get(key);
@@ -485,16 +635,22 @@ function storeFor(client: CanopyClient): SurfaceStore {
 /**
  * Lets a chat's Mods read and fill its composer, and read the selection in
  * its transcript, while the calling view shows the chat and the surface is
- * on. A host composer mounts this once per chat.
+ * on. A host composer mounts this once per chat, with the element that holds
+ * its editor (`null` until it mounts): use there tells the session that the
+ * person is using this client's composer, so the chat's requests come here.
  */
 export function useClaudeModComposerAnswerer(
   chat: ClaudeModSurfaceChat | null,
   answerer: ClaudeModComposerAnswerer,
+  composerRoot: HTMLElement | null,
 ): void {
   const client = useCanopyClient();
   const store =
     useCapabilities().claudeModSurface === true ? storeFor(client) : null;
   const key = chat === null ? null : chatKey(chat);
+  const projectId = chat?.projectId;
+  const worktreeId = chat?.worktreeId;
+  const chatId = chat?.chatId;
   useEffect(
     () =>
       store === null || key === null
@@ -502,6 +658,38 @@ export function useClaudeModComposerAnswerer(
         : store.registerComposer(key, answerer),
     [store, key, answerer],
   );
+  useEffect(() => {
+    if (
+      store === null ||
+      projectId === undefined ||
+      worktreeId === undefined ||
+      chatId === undefined
+    ) {
+      return undefined;
+    }
+    const used = { projectId, worktreeId, chatId };
+    // No longer shown here: the chat's requests go back to the desktop. A
+    // tab that closes or unloads never unmounts the composer, so its page
+    // exit gives the place back too (best effort while the page goes).
+    const release = (): void => store.reportUse(used, false);
+    window.addEventListener('pagehide', release);
+    return (): void => {
+      window.removeEventListener('pagehide', release);
+      release();
+    };
+  }, [store, projectId, worktreeId, chatId]);
+  useEffect(() => {
+    if (
+      store === null ||
+      composerRoot === null ||
+      projectId === undefined ||
+      worktreeId === undefined ||
+      chatId === undefined
+    ) {
+      return undefined;
+    }
+    return store.watchUse({ projectId, worktreeId, chatId }, composerRoot);
+  }, [store, composerRoot, projectId, worktreeId, chatId]);
 }
 
 /**

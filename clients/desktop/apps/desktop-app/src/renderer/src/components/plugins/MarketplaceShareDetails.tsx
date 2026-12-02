@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { mayChangeCanopyCloudIdentity } from '@/lib/canopyCloudAccountChange';
-import { DetailMoreMenu } from '@canopy/ui-shared/components';
+import {
+  DetailMoreMenu,
+  useContributeDetailMoreItems,
+} from '@canopy/ui-shared/components';
 import {
   useMarketplaceCopyLinkMenuItem,
   useResourceContext,
@@ -23,12 +26,14 @@ export function MarketplaceShareDetails({
   facts: suppliedFacts,
   name: suppliedName,
   readFacts,
+  presentation,
 }: {
   kind: 'pipeline' | 'automation';
   itemId: string;
   facts?: SharedByYouFacts;
   readFacts?: SharedByYouFacts;
   name?: string;
+  presentation?: 'dialog';
 }): JSX.Element {
   const [loaded, setLoaded] = useState<{
     id: string;
@@ -140,9 +145,16 @@ export function MarketplaceShareDetails({
     link && access && deleted !== itemId ? { link, access } : null,
     { write: copyTextToClipboard, notify: postShareToast },
   );
+  const copyInHeader = useContributeDetailMoreItems(
+    'workflow-share-copy',
+    presentation === 'dialog' && copy ? [copy] : [],
+  );
   return (
-    <div data-testid={`${kind}-public-share-row`}>
-      {copy && (
+    <div
+      className={presentation === 'dialog' ? 'contents' : undefined}
+      data-testid={`${kind}-public-share-row`}
+    >
+      {copy && !(presentation === 'dialog' && copyInHeader) && (
         <DetailMoreMenu
           name={name}
           items={[copy]}
@@ -156,6 +168,7 @@ export function MarketplaceShareDetails({
           shareId={itemId}
           name={name}
           facts={facts}
+          presentation={presentation}
           onRefresh={refresh}
           onUnshared={(audience) => {
             if (audience.id === 'account') setDeleted(itemId);

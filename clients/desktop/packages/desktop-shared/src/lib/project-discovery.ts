@@ -3,6 +3,7 @@ import type {
   AgentProviderType,
   ProjectOwnerContext,
   SharedRunMetadata,
+  TaskCreator,
   WorktreeData,
   WorktreeHealthIssue,
 } from '../types';
@@ -158,6 +159,8 @@ type ProjectTaskRowMetadata = {
   lastActivityAt?: string;
   chatCount: number;
   hasRunningChats: boolean | null;
+  /** BOTS-21: the Bot that created the task, when a Bot did. */
+  createdBy?: TaskCreator;
 };
 
 export type ProjectTaskRow = ProjectTaskRowMetadata &

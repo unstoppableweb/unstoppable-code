@@ -4,6 +4,7 @@ import {
   pluginDisplayAuthor,
 } from '@canopy/ui-shared';
 import { pluginHasContent } from '@canopy/ui-shared/lib/plugin-install-status';
+import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import type {
   MarketplaceSource,
   MarketplaceSourceError,
@@ -192,6 +193,7 @@ export function toMarketplaceSource(
 ): MarketplaceSource {
   const managed = isManagedMarketplace(marketplace);
   const href = managed ? null : marketplaceSourceHref(marketplace);
+  const official = verifiedOfficialMarketplaceProvider(marketplace);
   return {
     id: marketplace.id,
     name: marketplaceDisplayName(marketplace.name),
@@ -206,6 +208,7 @@ export function toMarketplaceSource(
           : marketplace.sourceType,
     sourceLabel: toSourceLabel(marketplace),
     ...(href ? { sourceUrl: href } : {}),
+    ...(official ? { officialProvider: official } : {}),
     status: toStatus(marketplace),
     ...(marketplace.lastUpdated
       ? { lastUpdatedAt: marketplace.lastUpdated }

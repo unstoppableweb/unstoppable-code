@@ -4,6 +4,7 @@ import { useEffect, useState, type JSX } from 'react';
 import { Stack, Disclosure, StatusGlyph } from '@canopy/ui-shared/components';
 import type { StatusGlyphState } from '@canopy/ui-shared/lib';
 import { Surface } from '@canopy/ui-shared/components';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 export interface TodoSectionBodyItem {
   readonly id: string;
@@ -83,7 +84,7 @@ function TodoItemRow({ item }: { item: TodoSectionBodyItem }): JSX.Element {
       >
         <StatusGlyph state={TODO_STATES[item.status]} />
         <span
-          className={`text-xs ${
+          className={`${REPLAY_BLOCK_CLASS} text-xs ${
             isCompleted
               ? 'fg-secondary/60 line-through'
               : isActive

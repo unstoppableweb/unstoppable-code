@@ -27,6 +27,7 @@ export function CostActivityPreviewSection({
       scope={scope}
       store={store}
       maxRows={maxRows}
+      layout={expandedCard ? 'card' : 'rail'}
     />
   );
   return expandedCard ? (

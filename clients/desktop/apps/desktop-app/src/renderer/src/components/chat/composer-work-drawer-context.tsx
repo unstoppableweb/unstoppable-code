@@ -25,6 +25,9 @@ export interface ComposerWorkDrawerLink {
   readonly queuedEditorPanelRef: RefCallback<HTMLDivElement>;
   readonly queuedCount: number;
   readonly setQueuedCount: (count: number) => void;
+  /** A queued row waits for background work before it sends. */
+  readonly queuedWaitingForBackgroundWork: boolean;
+  readonly setQueuedWaitingForBackgroundWork: (waiting: boolean) => void;
 }
 
 const ComposerWorkDrawerContext = createContext<ComposerWorkDrawerLink | null>(
@@ -56,6 +59,8 @@ function OwnComposerWorkDrawerLink({
 }): JSX.Element {
   const [queuedSlot, setQueuedSlot] = useState<HTMLDivElement | null>(null);
   const [queuedCount, setQueuedCount] = useState(0);
+  const [queuedWaitingForBackgroundWork, setQueuedWaitingForBackgroundWork] =
+    useState(false);
   const panels = useRef<
     { node: HTMLDivElement; owner: 'composer' | 'editor' }[]
   >([]);
@@ -101,8 +106,16 @@ function OwnComposerWorkDrawerLink({
       queuedEditorPanelRef,
       queuedCount,
       setQueuedCount,
+      queuedWaitingForBackgroundWork,
+      setQueuedWaitingForBackgroundWork,
     }),
-    [queuedSlot, queuedPanelRef, queuedEditorPanelRef, queuedCount],
+    [
+      queuedSlot,
+      queuedPanelRef,
+      queuedEditorPanelRef,
+      queuedCount,
+      queuedWaitingForBackgroundWork,
+    ],
   );
   return (
     <ComposerWorkDrawerContext.Provider value={value}>

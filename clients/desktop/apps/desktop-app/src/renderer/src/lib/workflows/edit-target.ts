@@ -1,3 +1,4 @@
+import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import type {
   ScheduledActivity,
   WorkflowEditSection,
@@ -28,9 +29,8 @@ export type AutomationDraftSeed =
       readonly trigger: 'cron' | 'one_time';
     }
   /**
-   * New workflow in a Bot workspace's side panel (BOTS-19): the built-in Bot
-   * opens on its own new-chat target; another Bot opens the plain draft, as
-   * the form has no Bot picker of its own yet.
+   * New workflow in a Bot workspace's side panel (BOTS-19): a prompt that
+   * runs in that Bot, in a new task each run (BOTS-15).
    */
   | { readonly botId: string };
 
@@ -133,6 +133,22 @@ export function workflowEditKey(target: WorkflowEditTarget): string {
       return `automation-draft:${target.draftKey}`;
     case 'shared-automation':
       return `shared-automation:${target.remoteId}`;
+  }
+}
+
+/** Storage-only identity of the resolved document, not the link that opened it. */
+export function workflowViewPreferenceKey(info: PipelineInfo): string | null {
+  switch (info.source) {
+    case 'shared':
+      return info.remoteId ? `shared:${info.remoteId}` : null;
+    case 'project':
+      return info.filePath ? `project:${info.filePath}` : null;
+    case 'curated':
+    case 'user':
+    case 'bundled':
+      return `${info.source}:${info.id}`;
+    default:
+      return null;
   }
 }
 

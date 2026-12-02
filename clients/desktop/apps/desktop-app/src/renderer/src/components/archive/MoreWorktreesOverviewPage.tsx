@@ -16,13 +16,11 @@ import type { ArchivedContainerSummary } from '@canopy/desktop-shared/types';
 import {
   Button,
   EmptyTrashDialog as SharedEmptyTrashDialog,
-  HeaderActionButton,
   MoreWorktreesPage,
   Notice,
   NoticeButton,
   type MoreWorktreeItem,
 } from '@canopy/ui-shared/components';
-import { BackIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { formatByteSize } from '@canopy/ui-shared/lib';
 import { formatCostAmount } from '@canopy/ui-shared/components/cost';
 import {
@@ -57,7 +55,7 @@ import {
   getArchivedGitChangesBadge,
 } from '@/lib/archivedContainerDisplay';
 import { startArchivedEmptyTrash } from './ArchivedContainersOverviewPage';
-import { MorePageFrame } from './MorePageFrame';
+import { MorePageTopBar } from './MorePageTopBar';
 import { useEarlierChatMoreItems } from './useEarlierChatMoreItems';
 import { useArchivedContainerBatchActions } from './useArchivedContainerActions';
 
@@ -383,75 +381,62 @@ export function MoreWorktreesOverviewPage({
 
   return (
     <>
-      <MorePageFrame>
-        <MoreWorktreesPage
-          projectName={sidebarWorkspace?.name ?? projectName ?? 'project'}
-          {...(sidebarWorkspace !== undefined
-            ? { unitLabelPlural: sidebarWorkspace.unitLabelPlural }
-            : isChatProject
-              ? { unitLabelPlural: CHAT_UNIT_LABEL_PLURAL }
-              : {})}
-          items={items}
-          {...(archiveLoadFailed
-            ? { emptyMessage: 'No hidden worktrees.' }
+      <MoreWorktreesPage
+        topBar={<MorePageTopBar />}
+        projectName={sidebarWorkspace?.name ?? projectName ?? 'project'}
+        {...(sidebarWorkspace !== undefined
+          ? { unitLabelPlural: sidebarWorkspace.unitLabelPlural }
+          : isChatProject
+            ? { unitLabelPlural: CHAT_UNIT_LABEL_PLURAL }
             : {})}
-          notices={
-            (!loaded && archiveLoadFailed) || earlierChats.loadFailed ? (
-              <>
-                {!loaded && archiveLoadFailed && (
-                  <Notice
-                    errorSource="more-worktrees-archive-load"
-                    intent="destructive"
-                    data-testid={`${TEST_ID}-archive-load-failed`}
-                    actions={
-                      <NoticeButton
-                        onClick={(): void => {
-                          setArchiveLoadFailed(false);
-                          setLoadAttempt((attempt) => attempt + 1);
-                        }}
-                      >
-                        Try again
-                      </NoticeButton>
-                    }
-                  >
-                    Archived and deleted worktrees couldn't load.
-                  </Notice>
-                )}
-                {earlierChats.loadFailed && (
-                  <Notice
-                    errorSource="more-worktrees-earlier-load"
-                    intent="destructive"
-                    data-testid={`${TEST_ID}-earlier-load-failed`}
-                    actions={
-                      <NoticeButton onClick={earlierChats.retryLoad}>
-                        Try again
-                      </NoticeButton>
-                    }
-                  >
-                    {`Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()} couldn't load.`}
-                  </Notice>
-                )}
-              </>
-            ) : undefined
-          }
-          actions={
+        items={items}
+        {...(archiveLoadFailed ? { emptyMessage: 'No hidden worktrees.' } : {})}
+        notices={
+          (!loaded && archiveLoadFailed) || earlierChats.loadFailed ? (
             <>
-              {emptyTrashButton}
-              {/* Leaves the page for the chat or worktree beneath it, as the
-                  cloud project's More page does. */}
-              <HeaderActionButton
-                tone="neutral"
-                data-testid={`${TEST_ID}-back`}
-                onClick={onClose}
-              >
-                <BackIcon size="sm" aria-hidden="true" />
-                Back
-              </HeaderActionButton>
+              {!loaded && archiveLoadFailed && (
+                <Notice
+                  errorSource="more-worktrees-archive-load"
+                  intent="destructive"
+                  data-testid={`${TEST_ID}-archive-load-failed`}
+                  actions={
+                    <NoticeButton
+                      onClick={(): void => {
+                        setArchiveLoadFailed(false);
+                        setLoadAttempt((attempt) => attempt + 1);
+                      }}
+                    >
+                      Try again
+                    </NoticeButton>
+                  }
+                >
+                  Archived and deleted worktrees couldn't load.
+                </Notice>
+              )}
+              {earlierChats.loadFailed && (
+                <Notice
+                  errorSource="more-worktrees-earlier-load"
+                  intent="destructive"
+                  data-testid={`${TEST_ID}-earlier-load-failed`}
+                  actions={
+                    <NoticeButton onClick={earlierChats.retryLoad}>
+                      Try again
+                    </NoticeButton>
+                  }
+                >
+                  {`Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()} couldn't load.`}
+                </Notice>
+              )}
             </>
-          }
-          testIdPrefix={TEST_ID}
-        />
-      </MorePageFrame>
+          ) : undefined
+        }
+        // No Back button (Daniil, 2026-11-30): the page is left by opening
+        // something in the sidebar, like every other page.
+        {...(emptyTrashButton === undefined
+          ? {}
+          : { actions: emptyTrashButton })}
+        testIdPrefix={TEST_ID}
+      />
       {earlierChats.dialogs}
       {confirmingEmptyTrash && (
         <DesktopEmptyTrashDialog

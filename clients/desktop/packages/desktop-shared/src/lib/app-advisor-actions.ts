@@ -7,7 +7,7 @@ import {
 } from './chat-send-actions';
 import { PROJECT_READ_ACTION_TYPES } from './project-reads';
 import { PROJECT_DISCOVERY_ACTION_TYPES } from './project-discovery';
-import { BOT_ACTION_TYPES } from './bot-discovery';
+import { BOT_ACTION_TYPES, BOT_MONITOR_TYPES } from './bot-discovery';
 import { PROJECT_ACTION_CATALOG } from '@canopy/agent-actions/families/projects/catalog';
 import { BOT_ACTION_CATALOG } from '@canopy/agent-actions/families/bots/catalog';
 import { BROWSER_ACTION_CATALOG } from '@canopy/agent-actions/families/browser/catalog';
@@ -108,6 +108,8 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   ...BOT_ACTION_TYPES,
   // A proposal changes no Bot; its accept checks the Bot's revision.
   'bots.propose',
+  // BOTS-21: monitors change no Bot or task.
+  ...BOT_MONITOR_TYPES,
   // Note: preferences.set_global_plugin_selections is intentionally NOT
   // revision-agnostic — a full-replacement write from a stale advisor
   // snapshot could silently undo a newer user edit.
@@ -424,6 +426,7 @@ const PROJECT_BOT_ROWS = [
   ...PROJECT_READ_ACTION_TYPES,
   ...BOT_ACTION_TYPES,
   'bots.propose',
+  ...BOT_MONITOR_TYPES,
 ].flatMap((type) =>
   [...PROJECT_ACTION_CATALOG, ...BOT_ACTION_CATALOG].filter(
     (entry) => entry.type === type,
@@ -1378,7 +1381,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'section',
           'SettingsSection',
           false,
-          "Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. The environment section opens Settings → Terminal at the Environments list, where environments, their variables, and their runtime assignments are managed. account opens Providers (Claude, Codex, Ollama and the other providers); chat opens Models; approvals opens Permissions; instructions opens Personalization (instructions, memory and suggestions). Sections that left the rail open the tab holding their rows: claude, codex, ollama, account-proxy and harnesses open Providers, app-advisor opens Models, memory opens Personalization, and plugins and mcp open Advanced. With hosted account settings on, open the cloud account, GitHub and Linear, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. section notifications still works for any account and lands on the hosted Notifications page.",
+          `Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. The environment section opens Settings → Terminal at the Environments list, where environments, their variables, and their runtime assignments are managed. account opens Providers (Claude, Codex, Ollama and the other providers); chat opens Models; approvals opens Permissions; instructions opens Personalization (instructions, memory and suggestions). Sections that left the rail open the tab holding their rows: claude, codex, ollama, account-proxy and harnesses open Providers, and app-advisor opens Models. plugins and mcp open ${CUSTOMIZE_LABEL} at the active plugins and the installed MCP servers (Advanced where ${CUSTOMIZE_LABEL} is unavailable). voice opens the Voice tab (read aloud's voice and speed, the speech models, and Dictation) while voice features are on, and Shortcuts otherwise. With hosted account settings on, open the cloud account, GitHub and Linear, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. section notifications still works for any account and lands on the hosted Notifications page.`,
         ),
       ],
       example: { type: 'navigation.open_settings', section: 'harnesses' },
@@ -10514,7 +10517,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       ],
       notes: [
         'input.name must be non-empty. schedule is the persisted trigger field: either { kind: "cron", expression: "<five fields>", timezone: "local" } or { kind: "one_time", runAt: "<ISO timestamp>", timezone: "local" }.',
-        'action variants are app_advisor_prompt { workEntryId?, sidebarGroupName?, prompt, approvalMode? }, standalone_prompt { chatProjectId, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, worktree_prompt { workspaceId, baseWorktreeId?, baseBranch?, existingBranch?, existingWorktreeId?, sidebarGroupName?, prompt, planMode?, interfaceMode?, approvalMode? }, or worktree_pipeline { target?, workspaceId?, baseWorktreeId?, repoId?, pipelineId, pipelineSource?, inputs? }.',
+        'action variants are app_advisor_prompt { botId?, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, standalone_prompt { chatProjectId, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, worktree_prompt { workspaceId, baseWorktreeId?, baseBranch?, existingBranch?, existingWorktreeId?, sidebarGroupName?, prompt, planMode?, interfaceMode?, approvalMode? }, or worktree_pipeline { target?, workspaceId?, baseWorktreeId?, repoId?, pipelineId, pipelineSource?, inputs? }.',
+        'app_advisor_prompt botId is the Bot that runs the prompt (a Bot ID from bots.list); omit it for the Orchestrator, the default Bot. A custom Bot needs Bots turned on in Labs, runs only as a workflow, and takes no sidebarGroupName.',
         'To schedule a workflow, use worktree_pipeline with its pipelineId, its pipelineSource from pipeline.list and inputs for the inputs it declares. For a saved workflow (pipelineSource "user") this is what Add schedule on the workflow\'s Trigger tab creates, and the schedule shows on that page. Choose the target from where the user wants it to run: { kind: "global" } only for no project (the workflow must declare scope: global), otherwise the project\'s workspaceId with a project, new_worktree or task target. A repository workflow (pipelineSource "project") needs the project\'s workspaceId and, in a multi-repository project, the repoId of the repository it lives in. Schedule a shared workflow only as an installed copy the person has reviewed (pipelineSource "user"), never the live share, which its publisher can change. Pass the projects, tasks, chats and bots the workflow acts on as inputs (project_id, task_id, chat_id, bot_id), not fixed IDs in its steps. When no workflow fits multi-step work, create one with pipeline.create first.',
         "A schedule an agent creates runs its workflow as Manual (dispatch), so a workflow an agent creates for schedules declares dispatch and workflow with the same inputs. An existing workflow without dispatch is refused with \"This workflow has no Manual trigger, which an agent's schedules and runs need.\" Do not add dispatch to it unasked: that changes how its existing schedules run and drops the person's approval they need. Read its on block with pipeline.get and includeYaml: true. For a saved workflow that declares workflow but not dispatch, the person selects Approve for schedules on its page, then uses Add schedule on its Trigger tab (before approval a schedule can only be saved paused); a workflow from a package installed with an automation can\'t be approved, so the person asks its publisher for a version with a Manual trigger and reinstalls it; a workflow with neither trigger needs one added. A repository or shared workflow that declares workflow but not dispatch cannot run on a schedule for anyone until it has a Manual trigger (or a shared one is installed and the copy scheduled). Never recreate the work as a chat prompt automation. A workflow whose only trigger is Workflow runs on a schedule only after a person approves it on its page; agents cannot approve it, and a pipeline.create or pipeline.update write clears the approval (a workflow assistant edit saved in the editor counts as the person's save and approves it). The app also refuses an agent's schedule on a workflow someone installed, or on one another agent wrote with authority granted to it.",
         'In the automation editor, the destination plus a Chat/Pipeline choice picks the variant: Orchestrator is app_advisor_prompt, code project + Chat is worktree_prompt, code project + Pipeline is worktree_pipeline, cowork project + Chat is standalone_prompt (chatProjectId IS the cowork project id), and cowork project + Pipeline is worktree_pipeline with the cowork workspaceId.',

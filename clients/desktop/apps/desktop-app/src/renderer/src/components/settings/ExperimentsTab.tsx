@@ -5,7 +5,6 @@ import type { PreferencesLoadResult } from '@canopy/desktop-shared/types';
 import { ManagedDelegationSettings } from './ManagedDelegationSettings';
 import { DesktopLabsSettingsSection } from './hosted/DesktopLabsSettingsSection';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
-import { ActivityCardSettingsRow } from './ActivityCardSettingsRow';
 import { OneWindowRow } from './OneWindowSection';
 import { RendererCodeCacheRow } from './RendererCodeCacheSection';
 import { SettingsLoading, SettingsPage } from './SettingsLayout';
@@ -17,9 +16,8 @@ const PAGE_TITLE = 'Labs';
  * Settings › Labs (redesign 2026-11-23): experiments only. Each lives here
  * until it ships, then becomes a normal setting or goes away.
  *
- * Experiments: the account's Labs experiments main lists, then the activity
- * card (a Labs choice that used to sit under Appearance; the sidebar style
- * is back there as a dropdown), the account proxy opt-in, one window for all computers (only
+ * Experiments: the account's Labs experiments main lists, then the account
+ * proxy opt-in, one window for all computers (only
  * in a window that shows this computer) and faster window opening (device
  * preferences). Managed delegation follows, with its limits shown only while
  * it is on. Providers still in Labs are not here: Settings, Providers lists
@@ -99,7 +97,6 @@ export function ExperimentsTab(): JSX.Element {
       <DesktopLabsSettingsSection
         trailingRows={
           <>
-            <ActivityCardSettingsRow />
             {localWindow && sharedSidebarEnabled && <OneWindowRow />}
             <RendererCodeCacheRow />
           </>

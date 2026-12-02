@@ -8,15 +8,18 @@ import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { gfm } from 'micromark-extension-gfm';
 import {
   WORKER_VISUAL_GRANTS,
-  WORKER_VISUAL_LIMITS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
   MAX_SHARED_ARTIFACT_POSTER_BYTES,
+  SHARED_ARTIFACT_MEDIA_TYPES,
   type SharedArtifactPosterMediaType,
 } from '@canopy/protocol/shared-artifacts';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import type { VisualFirstScreenRequest } from '../browser/visual-preview-types';
+import type {
+  VisualFirstScreenRequest,
+  VisualImageMediaType,
+} from '../browser/visual-preview-types';
 import type { PreparedSharedArtifact } from './prepare';
 
 // mdast's own types, through the parser desktop-app declares.
@@ -30,8 +33,9 @@ type MdastNodes = MdastRoot | MdastRoot['children'][number];
  * through `worker.visual.render` (the visual preview service's window on
  * desktop), under the viewer's sandbox rules (the agent visual frame's CSP
  * and the preview session's network policy, so nothing is fetched), and the
- * first screen is captured. Images are scaled
- * down; a PDF's first page comes from the system thumbnailer.
+ * first screen is captured. An image, of any type and size, is decoded and
+ * scaled by the same offscreen render, never by main (CAN-8322); a PDF's
+ * first page comes from the system thumbnailer.
  *
  * Capture never fails a publish: every failure, timeout or busy renderer
  * answers null and the artifact keeps its kind's placeholder.
@@ -76,12 +80,16 @@ export interface SharedArtifactPosterDeps {
   readonly firstScreen: (
     request: VisualFirstScreenRequest,
   ) => Promise<{ readonly png: Uint8Array | null }>;
-  /** PNG or JPEG bytes scaled within `sizes`, or null for another format. */
-  readonly encodeRaster: (
-    bytes: Buffer,
-    sizes: VisualFirstScreenRequest['sizes'],
-    maxBytes: number,
-  ) => Promise<Uint8Array | null>;
+  /** An image scaled within `sizes` as PNG, decoded outside main. */
+  readonly scaledImage: (request: {
+    readonly image: {
+      readonly mediaType: VisualImageMediaType;
+      readonly bytes: Buffer;
+    };
+    readonly sizes: VisualFirstScreenRequest['sizes'];
+    readonly maxBytes: number;
+    readonly deadlineMs: number;
+  }) => Promise<{ readonly png: Uint8Array | null }>;
   /** A PDF file's first page within `sizes`, or null where unsupported. */
   readonly pdfThumbnail: (
     path: string,
@@ -131,11 +139,33 @@ const DEFAULT_DEPS: SharedArtifactPosterDeps = {
       return { png: null };
     return { png: new Uint8Array(Buffer.from(result.png.base64, 'base64')) };
   },
-  encodeRaster: async (bytes, sizes, maxBytes) => {
-    const { encodePngWithin } =
-      await import('../browser/visual-preview-service');
-    const image = nativeImage.createFromBuffer(bytes);
-    return image.isEmpty() ? null : encodePngWithin(image, sizes, maxBytes);
+  // The render decodes and scales the image; main only encodes its bytes
+  // as base64 for the operation, as the worker's source reads do.
+  scaledImage: async (request) => {
+    const { getActiveDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
+    const result = await getActiveDesktopRuntime().query(
+      'worker.visual.render',
+      {
+        scope: {},
+        mode: 'image',
+        image: {
+          mediaType: request.image.mediaType,
+          base64: request.image.bytes.toString('base64'),
+        },
+        sizes: request.sizes.map((size) => ({ ...size })),
+        maxBytes: request.maxBytes,
+        deadlineMs: request.deadlineMs,
+      },
+      { caller: POSTER_CALLER },
+    );
+    if (
+      result.mode !== 'image' ||
+      result.status !== 'ok' ||
+      result.png === null
+    )
+      return { png: null };
+    return { png: new Uint8Array(Buffer.from(result.png.base64, 'base64')) };
   },
   pdfThumbnail: async (path, sizes, maxBytes) => {
     const { encodePngWithin } =
@@ -248,92 +278,6 @@ function renderMarkdownNode(node: MdastNodes): string {
   }
 }
 
-/**
- * An image of any accepted type, centered and contained in the viewport, or
- * null when the document would be longer than `worker.visual.render`
- * accepts (`WORKER_VISUAL_LIMITS.firstScreenMaxChars`), which is checked
- * before the string is built. Base64 holds no character an attribute needs
- * escaped, and the media type is the prepared, allowlisted one, so only the
- * type is escaped: the data URL can be about 11 MB, built on main's thread.
- */
-export function imagePosterDocument(
-  prepared: Pick<PreparedSharedArtifact, 'mediaType' | 'bytes'>,
-): string | null {
-  const head = `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#f4f4f5}body{display:flex;align-items:center;justify-content:center}img{max-width:100%;max-height:100%;object-fit:contain}</style><body><img alt="" src="data:${escapeHtml(prepared.mediaType)};base64,`;
-  const tail = '"></body>';
-  const base64Length = Math.ceil(prepared.bytes.byteLength / 3) * 4;
-  if (
-    head.length + base64Length + tail.length >
-    WORKER_VISUAL_LIMITS.firstScreenMaxChars
-  )
-    return null;
-  return `${head}${prepared.bytes.toString('base64')}${tail}`;
-}
-
-/**
- * Raster images up to this many pixels a side are scaled in main; larger
- * ones, or ones whose header can't be read, are decoded in the sandboxed
- * render instead, so main never holds a decompressed image bigger than about
- * 26 MB (2560 × 2560 × 4).
- */
-export const MAX_MAIN_RASTER_SIDE = 2560;
-
-/** A PNG's IHDR or a JPEG's first SOF size, from the header alone, or null. */
-export function rasterSize(
-  bytes: Buffer,
-): { width: number; height: number } | null {
-  if (
-    bytes.byteLength >= 24 &&
-    bytes.readUInt32BE(0) === 0x89504e47 &&
-    bytes.toString('latin1', 12, 16) === 'IHDR'
-  )
-    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
-  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8)
-    return null;
-  let offset = 2;
-  while (offset + 9 < bytes.byteLength) {
-    if (bytes[offset] !== 0xff) return null;
-    const marker = bytes[offset + 1] ?? 0;
-    // Fill bytes between markers.
-    if (marker === 0xff) {
-      offset += 1;
-      continue;
-    }
-    // Standalone markers carry no length.
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-      offset += 2;
-      continue;
-    }
-    const length = bytes.readUInt16BE(offset + 2);
-    const isFrame =
-      marker >= 0xc0 &&
-      marker <= 0xcf &&
-      marker !== 0xc4 &&
-      marker !== 0xc8 &&
-      marker !== 0xcc;
-    if (isFrame)
-      return {
-        height: bytes.readUInt16BE(offset + 5),
-        width: bytes.readUInt16BE(offset + 7),
-      };
-    if (length < 2) return null;
-    offset += 2 + length;
-  }
-  return null;
-}
-
-/** Whether main may decode this PNG or JPEG itself. */
-function fitsMainRaster(bytes: Buffer): boolean {
-  const size = rasterSize(bytes);
-  return (
-    size !== null &&
-    size.width >= 1 &&
-    size.height >= 1 &&
-    size.width <= MAX_MAIN_RASTER_SIDE &&
-    size.height <= MAX_MAIN_RASTER_SIDE
-  );
-}
-
 /** `work`, or null once `deadlineMs` passes; a timer never keeps it alive. */
 async function withinDeadline<T>(
   work: Promise<T | null>,
@@ -407,21 +351,20 @@ async function renderPoster(
         markdownPosterDocument(prepared.bytes.toString('utf8')),
       );
     case 'image': {
-      if (
-        (prepared.mediaType === 'image/png' ||
-          prepared.mediaType === 'image/jpeg') &&
-        fitsMainRaster(prepared.bytes)
-      )
-        return deps.encodeRaster(
-          prepared.bytes,
-          STILL_SIZES,
-          MAX_SHARED_ARTIFACT_POSTER_BYTES,
-        );
-      // GIF, WebP, SVG and large PNG or JPEG render in the sandboxed frame,
-      // as the viewer shows them, so the offscreen renderer decodes them, not
-      // main; an SVG's scripts don't run inside an <img>.
-      const document = imagePosterDocument(prepared);
-      return document === null ? null : screenPoster(deps, document);
+      // Every image, of any type and size, is decoded and scaled by the
+      // sandboxed render; main hands it the bytes and decodes nothing. An
+      // SVG's scripts don't run inside the render's <img>.
+      const mediaType = SHARED_ARTIFACT_MEDIA_TYPES.image.find(
+        (type) => type === prepared.mediaType,
+      );
+      if (mediaType === undefined) return null;
+      const { png } = await deps.scaledImage({
+        image: { mediaType, bytes: prepared.bytes },
+        sizes: STILL_SIZES,
+        maxBytes: MAX_SHARED_ARTIFACT_POSTER_BYTES,
+        deadlineMs: SHARED_ARTIFACT_POSTER_DEADLINE_MS,
+      });
+      return png;
     }
     case 'pdf':
       return pdfPoster(deps, prepared.bytes, deadlineMs);

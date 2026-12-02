@@ -2306,31 +2306,38 @@ export class ClaudeCodeProvider implements AgentProvider {
         trackSideAdmission(
           emitAiCreditsUsageLimitReached(emitDerivedNotice, 'claude', resetsAt),
         );
-        void (async (): Promise<void> => {
-          const interruptedUserMessageId = activeTurn?.userMessageId;
-          const detectedAt = Date.now();
-          const usageResumeAccountEmail =
-            peekProviderAccountIdentity('claude')?.accountEmail;
-          const workspace = await resolveWorkspaceRecordingSnapshot(
-            opts.projectId,
-          );
-          await recordUsageLimitedChat(
-            buildUsageLimitedEntry({
-              interruptedUserMessageId,
-              projectId: opts.projectId,
-              worktreeId: opts.worktreeId,
-              chatId: opts.chatId,
-              provider: 'claude',
-              detectedAt,
-              usageResumeAccountEmail,
-              resetsAt,
-              resumeReason,
-              workspaceName: workspace.name,
-              ...(workspace.type ? { workspaceType: workspace.type } : {}),
-              chatTitle: '',
-            }),
-          );
-        })();
+        // Recorded before this event, and so before the turn ends, reaches
+        // the chat: the notice reads the record again once the turn ends
+        // (CAN-8413). A failed write never holds the event back.
+        trackSideAdmission(
+          (async (): Promise<void> => {
+            const interruptedUserMessageId = activeTurn?.userMessageId;
+            const detectedAt = Date.now();
+            const usageResumeAccountEmail =
+              peekProviderAccountIdentity('claude')?.accountEmail;
+            const workspace = await resolveWorkspaceRecordingSnapshot(
+              opts.projectId,
+            );
+            await recordUsageLimitedChat(
+              buildUsageLimitedEntry({
+                interruptedUserMessageId,
+                projectId: opts.projectId,
+                worktreeId: opts.worktreeId,
+                chatId: opts.chatId,
+                provider: 'claude',
+                detectedAt,
+                usageResumeAccountEmail,
+                resetsAt,
+                resumeReason,
+                workspaceName: workspace.name,
+                ...(workspace.type ? { workspaceType: workspace.type } : {}),
+                chatTitle: '',
+              }),
+            );
+          })().catch((error: unknown) => {
+            logMainProcessError('Failed to record a usage-limited chat', error);
+          }),
+        );
       }
       // A turn's result is its last frame; its reset time never applies to a
       // later turn.

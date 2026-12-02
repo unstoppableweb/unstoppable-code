@@ -1,3 +1,4 @@
+import { stripPendingBind } from './remote-turn-pending-bind';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import type { ModelHarness } from '@canopy/execution-engine/model-harnesses';
 import { randomUUID } from 'node:crypto';
@@ -197,7 +198,8 @@ export function clonePersistedWorktreeTab(
       rewriteFilePath(source.filePath, sourceRoot, destinationRoot) ??
       source.filePath;
     const cloned: PersistedChatTab = {
-      ...structuredClone(source),
+      // The source turn's pending bind isn't the fork's (CAN-8423).
+      ...stripPendingBind(structuredClone(source)),
       id,
       filePath,
       description: filePath,
@@ -209,7 +211,9 @@ export function clonePersistedWorktreeTab(
   }
 
   const cloned: PersistedChatTab = {
-    ...structuredClone(source),
+    // The source turn's pending bind isn't the fork's; the fork keeps the
+    // latch until a turn of its own clears it (CAN-8423).
+    ...stripPendingBind(structuredClone(source)),
     id,
     createdAt,
     // Settle a snapshot cloned out of a still-streaming source so the fork is
@@ -357,7 +361,7 @@ async function forkOpenWorktreeTabsLocked(
       selected && sourceTab.kind !== 'file'
         ? {
             ...base,
-            ...structuredClone(selected.destinationTab),
+            ...stripPendingBind(structuredClone(selected.destinationTab)),
             id,
             messages: [],
           }

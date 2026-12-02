@@ -200,7 +200,9 @@ import {
   type DesktopStreamDefinitions,
 } from './desktop-stream-definitions';
 import { createCoreDictationAdapter } from './core-dictation-adapter';
+import { createCoreVoiceAdapter } from './core-voice-adapter';
 import type { CoreDictationHost } from '@canopy/core-runtime/dictation';
+import type { CoreVoiceConversationHost } from '@canopy/core-runtime/voice';
 import type { CoreUpdateHost } from '@canopy/core-runtime/update';
 import {
   createCoreSearchAdapter,
@@ -212,6 +214,10 @@ import { createDesktopWorkspaceTextItemProviders } from './core-workspace-note-i
 import { createCoreInitiatedWorkSourceAdapter } from './core-initiated-work-source-adapter';
 import { createCoreExecutionAdapter } from './core-execution-adapter';
 import { createCoreTerminalSettingsAdapter } from './core-terminal-settings-adapter';
+import {
+  createCoreLocalSandboxAdapter,
+  type DesktopLocalSandboxInstallation,
+} from './core-local-sandbox-adapter';
 import {
   createCoreConfigAdapter,
   type CoreConfigHost,
@@ -521,6 +527,7 @@ export interface CreateDesktopRuntimeOptions {
   summaryAdapterHost?: CoreSummaryAdapterHost;
   /** Store behind `core.terminal.settings.*`; tests may inject one. */
   terminalSettingsStore?: TerminalSettingsStore;
+  localSandbox?: DesktopLocalSandboxInstallation;
   /** Host behind `core.catalog.*`; tests may inject one. */
   catalogHost?: CoreCatalogHost;
   /** Namespace reads behind `core.config.get`; tests may inject them. */
@@ -553,6 +560,10 @@ export interface CreateDesktopRuntimeOptions {
   updateHost?: CoreUpdateHost;
   /** Speech model store behind `core.dictation.*`; defaults to this process's. */
   dictationHost?: CoreDictationHost;
+  /** The voices' store behind `core.voice.*`; defaults to this process's. */
+  voiceHost?: CoreDictationHost;
+  /** Voice mode's chats and model behind `core.voice.*`; defaults to this process's. */
+  voiceConversationHost?: CoreVoiceConversationHost;
   /** Read model for `core.observability.*`; tests may inject isolated stores. */
   observabilityReadModel?: ObservabilityReadModel;
   /** Host port for `core.workspace.instructions.*`; defaults to the desktop files. */
@@ -1550,6 +1561,17 @@ export function createDesktopRuntime(
       ? (): Promise<CoreDictationHost> => Promise.resolve(injectedDictationHost)
       : undefined,
   );
+  const injectedVoiceHost = options.voiceHost;
+  const injectedVoiceConversationHost = options.voiceConversationHost;
+  const voiceAdapter = createCoreVoiceAdapter(
+    injectedVoiceHost
+      ? (): Promise<CoreDictationHost> => Promise.resolve(injectedVoiceHost)
+      : undefined,
+    injectedVoiceConversationHost
+      ? (): Promise<CoreVoiceConversationHost> =>
+          Promise.resolve(injectedVoiceConversationHost)
+      : undefined,
+  );
   const workspaceInstructionsAdapter = createCoreWorkspaceInstructionsAdapter(
     options.workspaceInstructionsHost,
   );
@@ -1563,6 +1585,10 @@ export function createDesktopRuntime(
   const executionAdapter = createCoreExecutionAdapter();
   const terminalSettingsAdapter = createCoreTerminalSettingsAdapter(
     options.terminalSettingsStore,
+  );
+  const localSandboxAdapter = createCoreLocalSandboxAdapter(
+    hostOperatingSystem(),
+    options.localSandbox,
   );
   const configAdapter = createCoreConfigAdapter(options.configHost);
   const memoryStoreAdapter = createCoreMemoryAdapter(options.memoryHost);
@@ -1819,9 +1845,11 @@ export function createDesktopRuntime(
     },
     { queries: featureFlagAdapter.queries },
     dictationAdapter,
+    voiceAdapter,
     summaryAdapter,
     coreSearchAdapter,
     terminalSettingsAdapter,
+    localSandboxAdapter,
     configAdapter,
     memoryAdapter,
     memoryMaintenanceAdapter,
@@ -2029,9 +2057,11 @@ export function createDesktopRuntime(
         featureFlagAdapter.streams,
       ),
       ownedAdapter('core.dictation', dictationAdapter),
+      ownedAdapter('core.voice', voiceAdapter),
       ownedAdapter('core.summary', summaryAdapter),
       ownedAdapter('core.search', coreSearchAdapter),
       ownedAdapter('core.terminal.settings', terminalSettingsAdapter),
+      ownedAdapter('core.localSandbox', localSandboxAdapter),
       ownedAdapter('core.config', configAdapter),
       ownedAdapter('core.memory', memoryAdapter),
       ownedAdapter('core.memory.maintenance', memoryMaintenanceAdapter),

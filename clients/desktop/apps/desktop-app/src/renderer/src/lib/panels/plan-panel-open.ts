@@ -29,9 +29,14 @@ import {
   type PlanViewInnerTab,
 } from '@/stores/planViewStore';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
-import { useActivityCardStore } from '@/stores/activityCardStore';
-import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
+import {
+  activityCardChatKey,
+  activityCardHost,
+  useActivityCardStore,
+} from '@/stores/activityCardStore';
 import { openActivitySectionInSidePanel } from './activity-section-panel-open';
+import { openActivityCardBesideChat } from './open-activity-card';
+import { getActivitySectionDefinition } from '@/components/activity/activity-sections';
 import {
   openContentPanel,
   type ContentPanelIntent,
@@ -426,15 +431,13 @@ const PIPELINE_RUNS_SECTION_ID: ActivitySectionId = 'pipeline-runs';
 
 /**
  * Reveal where the owning worktree's pipeline runs appear (after a plan
- * started one): its Pipeline Runs card panel when one exists, else its
- * Activity panel, expanding a collapsed group and, in the Activity panel, a
- * collapsed Pipeline runs section (the card panel has no collapse). `false`
- * when the worktree has neither panel.
- *
- * Early access has no Activity panel (Activity is a card beside the chat):
- * it opens Pipeline runs as a Side Panel tab in Minimal, and in Advanced,
- * which has no Side Panel, shows the worktree's Activity card and reveals
- * the main chat that hosts it (a maximized plan panel would hide it).
+ * started one): its Pipeline Runs section tab when one exists, else its
+ * Activity panel (expanding a collapsed group and a collapsed Pipeline runs
+ * section), else a new Pipeline Runs tab in Minimal's Side Panel, else the
+ * Activity card on the chat that hosts it, revealing that chat (a maximized
+ * plan panel would hide it). With Workflow runs hidden from the card, that
+ * last step opens the section as a tab beside the chat. `false` when the
+ * worktree has no chat.
  */
 export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
   const worktreeKey = worktreeKeyOf(scope);
@@ -449,39 +452,54 @@ export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
     revealPanel(card);
     return true;
   }
-  if (getLabsFeatureEnabled('activity-card')) {
-    if (openActivitySectionInSidePanel(worktreeKey, PIPELINE_RUNS_SECTION_ID)) {
-      return true;
-    }
-    useActivityCardStore.getState().show(worktreeKey);
-    const chatGroup =
-      usePanelLayoutStore.getState().layouts[worktreeKey]?.groups[
-        DEFAULT_CHAT_GROUP_ID
-      ];
-    // The card shows only beside a chat: the active tab when it is one, else
-    // the group's first chat.
-    const chatTabs = chatGroup?.tabs.filter((tab) => tab.kind === 'chat') ?? [];
-    const chatPanelId = (
-      chatTabs.find((tab) => tab.panelId === chatGroup?.activePanelId) ??
-      chatTabs[0]
-    )?.panelId;
-    if (chatPanelId !== undefined) {
-      revealPanel({
-        layoutKey: worktreeKey,
-        groupId: DEFAULT_CHAT_GROUP_ID,
-        panelId: chatPanelId,
-      });
-    }
-    return true;
-  }
   const activity = findPanelByInstanceKey(
     worktreeKey,
     getPanelInstanceKey({ kind: 'activity-section' }),
   );
-  if (activity === null) return false;
-  revealPanel(activity);
-  useActivitySectionRevealStore
-    .getState()
-    .requestSectionExpand(worktreeKey, PIPELINE_RUNS_SECTION_ID);
+  if (activity !== null) {
+    revealPanel(activity);
+    useActivitySectionRevealStore
+      .getState()
+      .requestSectionExpand(worktreeKey, PIPELINE_RUNS_SECTION_ID);
+    return true;
+  }
+  if (openActivitySectionInSidePanel(worktreeKey, PIPELINE_RUNS_SECTION_ID)) {
+    return true;
+  }
+  const cardStore = useActivityCardStore.getState();
+  const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
+  // No chat shows (the main group shows a plan, say): its first chat will.
+  const firstMainChat = layout?.groups[DEFAULT_CHAT_GROUP_ID]?.tabs.find(
+    (tab) => tab.kind === 'chat' && tab.instance?.chatTabId !== undefined,
+  );
+  const host =
+    activityCardHost(layout, cardStore.focusedChatPanels[worktreeKey]) ??
+    (firstMainChat?.instance?.chatTabId === undefined
+      ? null
+      : {
+          groupId: DEFAULT_CHAT_GROUP_ID,
+          panelId: firstMainChat.panelId,
+          chatTabId: firstMainChat.instance.chatTabId,
+        });
+  if (host === null) return false;
+  const runsSection = getActivitySectionDefinition(PIPELINE_RUNS_SECTION_ID);
+  if (
+    cardStore.hiddenSections.has(PIPELINE_RUNS_SECTION_ID) &&
+    runsSection !== undefined
+  ) {
+    // Hidden from the card: open the section as its own tab beside the chat.
+    void openActivityCardBesideChat(
+      worktreeKey,
+      { id: PIPELINE_RUNS_SECTION_ID, title: runsSection.title },
+      host.chatTabId,
+    );
+    return true;
+  }
+  cardStore.show(activityCardChatKey(worktreeKey, host.chatTabId));
+  revealPanel({
+    layoutKey: worktreeKey,
+    groupId: host.groupId,
+    panelId: host.panelId,
+  });
   return true;
 }

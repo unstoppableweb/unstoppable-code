@@ -1,7 +1,7 @@
 import { Fieldset } from '@canopy/ui-shared/components';
 import { Stack } from '@canopy/ui-shared/components';
 import { useEffect, useState, type JSX } from 'react';
-import { CHAT_LABEL } from '@canopy/protocol';
+import { botTargetName, CHAT_LABEL } from '@canopy/protocol';
 import type {
   SharedAutomationTargetRequirement,
   TargetContext,
@@ -13,7 +13,7 @@ import type {
   AutomationTargetResolution,
 } from '@canopy/pipeline-interop/automation-target';
 import { isGlobalPipelineAutomationAction } from '@canopy/desktop-shared/lib/automation-pipeline-target';
-import { Button, Notice } from '@canopy/ui-shared';
+import { Button, Notice, useBotIdentity } from '@canopy/ui-shared';
 import { AutomationTargetContextsLine } from '@canopy/ui-shared/components/AutomationDefinitionSummary';
 import { ShareCheckbox } from '@canopy/ui-app/sharing';
 import {
@@ -67,6 +67,10 @@ export function AutomationAuthorTargetRequirement({
     // The complete serialized action invalidates host facts without rereading on each form render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
+  // The Bot an Orchestrator-target prompt picked names the line (CAN-8615).
+  const pickedBotId =
+    action?.type === 'app_advisor_prompt' ? action.botId : undefined;
+  const pickedBot = useBotIdentity(pickedBotId);
   const current = facts?.key === key ? facts : undefined;
   const checked =
     action && action.type !== 'pipeline_execution_resume' ? action : undefined;
@@ -118,6 +122,7 @@ export function AutomationAuthorTargetRequirement({
         <AutomationTargetContextsLine
           contexts={resolved.contexts}
           verified={resolved.status === 'resolved'}
+          botName={botTargetName(pickedBotId, () => pickedBot?.name)}
         />
       )}
       {!installed &&

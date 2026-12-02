@@ -24,6 +24,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { buildE2eProcessSnapshot } from '../../../../scripts/build-e2e-process-snapshot.mjs';
 import {
   applyDevScriptSafetyWithWait,
   DEV_SUITE_CONCURRENCY_ENV,
@@ -101,14 +102,23 @@ const REVIEWED_RELEASE_OVERLAYS = Object.freeze({
     '1f8f99a193256929cc4d70e8731e193a6482bff9e2334889449ae3f9af37a5f8',
   'apps/desktop-app/tests/performance/diagnostics.mjs':
     '401515b0ac2ffa36f8ceb8979044f987c79f12d9e517e600b107421f984a9120',
-  'apps/desktop-app/tests/electron/launchCanopy.mjs':
-    'fd591e8a4999aecea184e1201bc4167f2e954efcbab0e6fef1481f6254be7c4a',
+  'apps/desktop-app/tests/electron/launchCanopy.mjs': Object.freeze({
+    original:
+      'fd591e8a4999aecea184e1201bc4167f2e954efcbab0e6fef1481f6254be7c4a',
+    installed:
+      '79e0bdab6ee603785639eb1150cce5b59d65c98a9a43ba558cb60e8cf2f1a88b',
+  }),
   'apps/desktop-app/tests/electron/canopyApp.mjs':
     '32901c00d59424d256ae6d84e307da3204240d454a9a2c3a86f05e9ce92dde7a',
   'apps/desktop-app/tests/performance/monitor.mjs':
     '5d644bd000078fce4776cc0f8d09072cfc3ec719cf98da331dd1e27db53de02c',
   'apps/desktop-app/tests/performance/process-tree-supervisor.mjs':
-    '0cff1607b1d40332ef15c1e96135a4d53c73d3ca5e9aed45dc67eaf53851a04d',
+    Object.freeze({
+      original:
+        '0cff1607b1d40332ef15c1e96135a4d53c73d3ca5e9aed45dc67eaf53851a04d',
+      installed:
+        'af5c3f7088e440b9d6b59ff16c1a76714ca991c00cfe9764a67fb51900f11230',
+    }),
   'apps/desktop-app/tests/performance/profiles.mjs':
     '63217c1d9d4714ec0602a0f4cca00f157322ea101a2a207e3ea4d3c9f9a10667',
   'apps/desktop-app/tests/performance/browser-profiles-evidence.mjs': null,
@@ -186,11 +196,18 @@ export function assertReviewedReleaseOverlay(
     Object.hasOwn(REVIEWED_RELEASE_OVERLAYS, file),
     `Unreviewed release helper delta: ${file}`,
   );
+  const identity = REVIEWED_RELEASE_OVERLAYS[file];
   assert.equal(
     previousSha256,
-    REVIEWED_RELEASE_OVERLAYS[file],
+    identity && typeof identity === 'object' ? identity.original : identity,
     `Original release helper bytes changed: ${file}`,
   );
+  if (identity && typeof identity === 'object')
+    assert.equal(
+      installedSha256,
+      identity.installed,
+      `Installed release helper bytes changed: ${file}`,
+    );
 }
 export function assertReviewedFrameTraceDiagnosticOverlay(
   file,
@@ -2012,6 +2029,7 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
   }
   let studyLaunched = false;
   let immutable;
+  let snapshotSha256;
   async function verify(label) {
     const startedAtMs = Date.now();
     assert(
@@ -2019,6 +2037,14 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
       'Study work deadline reached; preserve partial evidence',
     );
     for (const [stage, root] of Object.entries(roots)) {
+      if (snapshotSha256)
+        assert.equal(
+          await hashFile(
+            path.join(root, 'out-e2e/native/process-snapshot.node'),
+          ),
+          snapshotSha256,
+          `${label}: ${stage} process snapshot addon changed`,
+        );
       equal(
         await manifest(path.join(root, 'out')),
         batch.stages[stage].bundles,
@@ -2398,6 +2424,17 @@ async function executeStudy(values, executionStartedAt, signal, owner) {
         previousSha256: previous,
         installedSha256: expected,
       });
+    }
+    const snapshot = buildE2eProcessSnapshot(output);
+    if (snapshot) {
+      const relative = 'out-e2e/native/process-snapshot.node';
+      snapshotSha256 = await hashFile(snapshot);
+      for (const root of Object.values(roots)) {
+        const destination = path.join(root, relative);
+        await mkdir(path.dirname(destination), { recursive: true });
+        await copyFile(snapshot, destination);
+      }
+      batch.processSnapshot = { relative, sha256: snapshotSha256 };
     }
     await saveJson('overlay-manifest.json', batch.overlay);
     batch.overlayManifestSha256 = digest(canonical(batch.overlay));

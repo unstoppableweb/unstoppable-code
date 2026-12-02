@@ -1,8 +1,10 @@
 import type { JSX } from 'react';
-import { Notice } from '@canopy/ui-shared';
+import type { OrgMemberFolderInspection } from '@canopy/desktop-shared/types';
+import { Notice, NoticeButton, TRYING_AGAIN_LABEL } from '@canopy/ui-shared';
 import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
 import { brandText } from '@/lib/brand';
 import {
+  orgCloneRefusalRemedy,
   orgCreateFolderRefusalText,
   type OrgCreateFolderCheck,
 } from '@/lib/orgCreateProject';
@@ -81,6 +83,71 @@ export function OrgProjectCreateErrorNotice({
         : {})}
     >
       {error.message}
+    </Notice>
+  );
+}
+
+/**
+ * A refused clone on Remote (CAN-8418), in place of Clone and add: cloning
+ * again would only offer the same copy back. Its action keeps the clone and
+ * either picks another download folder or checks the same copy again. It
+ * stays up while that check runs.
+ */
+export function OrgCloneRefusalNotice({
+  organizationName,
+  inspection,
+  busy,
+  checking,
+  onChooseFolder,
+  onCheckAgain,
+}: {
+  readonly organizationName: string;
+  readonly inspection: Extract<OrgMemberFolderInspection, { kind: 'refused' }>;
+  readonly busy: boolean;
+  /** Try again is checking the same copy. */
+  readonly checking: boolean;
+  readonly onChooseFolder: () => void;
+  readonly onCheckAgain: () => void;
+}): JSX.Element {
+  const remedy = orgCloneRefusalRemedy(inspection.reason);
+  return (
+    <Notice
+      intent="attention"
+      data-testid="add-workspace-org-folder-kind"
+      data-folder-kind="refused"
+      data-refusal-reason={inspection.reason}
+      {...(remedy === null
+        ? {}
+        : {
+            actions: (
+              <NoticeButton
+                variant="primary"
+                data-testid={
+                  remedy === 'choose-folder'
+                    ? 'add-workspace-org-clone-choose-folder'
+                    : 'add-workspace-org-clone-check-again'
+                }
+                busy={checking}
+                busyLabel={TRYING_AGAIN_LABEL}
+                // Keeps focus on the button through Try again, so a refusal
+                // that comes back finds it where the member left it.
+                aria-disabled={busy || undefined}
+                onClick={
+                  remedy === 'choose-folder' ? onChooseFolder : onCheckAgain
+                }
+              >
+                {remedy === 'choose-folder'
+                  ? 'Choose another folder'
+                  : 'Try again'}
+              </NoticeButton>
+            ),
+          })}
+    >
+      {orgCreateFolderRefusalText(
+        inspection.reason,
+        organizationName,
+        inspection.repositories,
+      )}
     </Notice>
   );
 }

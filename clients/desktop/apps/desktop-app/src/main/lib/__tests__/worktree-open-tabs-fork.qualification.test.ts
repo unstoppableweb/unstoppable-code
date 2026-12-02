@@ -3,7 +3,13 @@ import type {
   ChatTabsFile,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { forkOpenWorktreeTabs } from '../worktree-open-tabs-fork';
+import {
+  clonePersistedWorktreeTab,
+  forkOpenWorktreeTabs,
+} from '../worktree-open-tabs-fork';
+import { cloneChatTabForMigration } from '../adhoc-migrate-tabs';
+import { withRemoteTurnLatch } from '../remote-turn-input';
+import type { CanonicalChatState } from '../../services/chat-state-reducer';
 
 jest.mock('../../services/chat-state-service', () => ({
   getChatStateService: jest.fn(),
@@ -85,7 +91,7 @@ describe('branch fork provenance (CAN-4113)', () => {
     filePath: join(sourceRoot, 'src', 'a.ts'),
   };
 
-  async function branch(): Promise<{
+  async function branch(source: PersistedChatTab = chatTab): Promise<{
     bindings: Awaited<ReturnType<typeof forkOpenWorktreeTabs>>;
     written: ChatTabsFile | undefined;
     calls: number;
@@ -107,7 +113,7 @@ describe('branch fork provenance (CAN-4113)', () => {
       readTabs: () =>
         Promise.resolve({
           version: 1,
-          tabs: [structuredClone(chatTab), structuredClone(fileTab)],
+          tabs: [structuredClone(source), structuredClone(fileTab)],
           activeTabId: 'c1',
         }),
       writeTabs,
@@ -145,6 +151,107 @@ describe('branch fork provenance (CAN-4113)', () => {
     ).toEqual([['/attachments/a.png']]);
     expect(fork?.customTitle).toBeUndefined();
     expect(bindings.get('c1')).toEqual({ destinationTabId: 'd1' });
+  });
+
+  // CAN-8335: a copy of a chat another computer drives stays its until a
+  // turn of this computer's own starts there.
+  it("keeps another computer's remote-turn latch on a fork and an ad hoc migration", () => {
+    const driven: PersistedChatTab = {
+      ...structuredClone(chatTab),
+      remoteTurnLatch: 'remote-input',
+    };
+    expect(
+      clonePersistedWorktreeTab(
+        driven,
+        request,
+        sourceRoot,
+        destinationRoot,
+        'd1',
+        '2026-11-05T10:00:00.000Z',
+      )?.remoteTurnLatch,
+    ).toBe('remote-input');
+    expect(
+      cloneChatTabForMigration(
+        driven,
+        'd2',
+        '2026-11-05T10:00:00.000Z',
+        {
+          sourceWorkspaceId: 'p',
+          sourceWorktreeId: 'w-src',
+          destinationWorkspaceId: 'p',
+          destinationWorktreeId: 'w-dst',
+          filePathRewrites: [],
+          selectedRepoIdRewrites: {},
+        },
+        undefined,
+      ).remoteTurnLatch,
+    ).toBe('remote-input');
+  });
+
+  // CAN-8423: the source turn's pending bind isn't the fork's, so a read in
+  // the fork can't clear the latch on the source's turn.
+  it("gives a fork no pending bind of its source's, so it keeps the latch after a read", () => {
+    const fork = clonePersistedWorktreeTab(
+      {
+        ...structuredClone(chatTab),
+        remoteTurnLatch: 'remote-input',
+        remoteTurnPendingBind: { turnId: 'source-turn', inputId: 'm1' },
+      },
+      request,
+      sourceRoot,
+      destinationRoot,
+      'd1',
+      '2026-11-05T10:00:00.000Z',
+    );
+    if (!fork) throw new Error('no fork');
+    expect(fork.remoteTurnLatch).toBe('remote-input');
+    const state: CanonicalChatState = {
+      tabsFile: { version: 1, tabs: [fork], activeTabId: fork.id },
+      archivesFile: { version: 1, archived: [] },
+      runtimeByChatId: {},
+    };
+    const read = withRemoteTurnLatch(state, [
+      {
+        type: 'tab.metadata_patched',
+        tabId: fork.id,
+        patch: { title: 'read' },
+      },
+    ]);
+    expect(
+      read.some(
+        (mutation) =>
+          mutation.type === 'tab.metadata_patched' &&
+          mutation.patch.remoteTurnLatch === null,
+      ),
+    ).toBe(false);
+  });
+
+  it("writes a worktree fork and an ad hoc migration copy without the source's pending bind (CAN-8423)", async () => {
+    const bound: PersistedChatTab = {
+      ...structuredClone(chatTab),
+      remoteTurnLatch: 'remote-input',
+      remoteTurnPendingBind: { turnId: 'source-turn', inputId: 'm1' },
+    };
+    const { written } = await branch(bound);
+    const fork = written?.tabs.find((tab) => tab.id === 'd1');
+    expect(fork?.remoteTurnLatch).toBe('remote-input');
+    expect(fork?.remoteTurnPendingBind).toBeUndefined();
+    const migrated = cloneChatTabForMigration(
+      bound,
+      'd2',
+      '2026-11-05T10:00:00.000Z',
+      {
+        sourceWorkspaceId: 'p',
+        sourceWorktreeId: 'w-src',
+        destinationWorkspaceId: 'p',
+        destinationWorktreeId: 'w-dst',
+        filePathRewrites: [],
+        selectedRepoIdRewrites: {},
+      },
+      undefined,
+    );
+    expect(migrated.remoteTurnLatch).toBe('remote-input');
+    expect(migrated.remoteTurnPendingBind).toBeUndefined();
   });
 
   it('moves file tabs to the destination checkout', async () => {

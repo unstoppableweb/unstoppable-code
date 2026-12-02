@@ -18,6 +18,7 @@
       "chat.transcript.blocks.page",
       "chat.history.search",
       "chat.history.excerpt",
+      "experiments.get_choice",
       "experiments.set_enabled",
       "settings.open",
       "settings.ai_gateway.get",
@@ -52,7 +53,7 @@
           },
           "actionType": {
             "type": "string",
-            "description": "Optional exact action type: workspace.get, worktree.list, chat.list, chat.get, chat.create, chat.send_message, models.list, chat.transcript.page, chat.content.read, chat.transcript.blocks.page, chat.history.search, chat.history.excerpt, experiments.set_enabled, settings.open, chat.interrupt, chat.cancel, or chat.archive."
+            "description": "Optional exact action type: workspace.get, worktree.list, chat.list, chat.get, chat.create, chat.send_message, models.list, chat.transcript.page, chat.content.read, chat.transcript.blocks.page, chat.history.search, chat.history.excerpt, experiments.get_choice, experiments.set_enabled, settings.open, chat.interrupt, chat.cancel, or chat.archive."
           },
           "limit": {
             "type": "integer",
@@ -67,7 +68,7 @@
     {
       "key": "dispatch_action",
       "name": "DispatchAction",
-      "description": "Dispatch a typed Conformance Host action. Actions run in the current project; the scope is applied server-side, so do not provide projectId or worktreeId. Supports workspace.get, worktree.list, chat.list, chat.get, chat.create, chat.send_message, models.list, chat.transcript.page, chat.content.read, chat.transcript.blocks.page, chat.history.search, chat.history.excerpt, experiments.set_enabled, settings.open, chat.interrupt, chat.cancel, and chat.archive.",
+      "description": "Dispatch a typed Conformance Host action. Actions run in the current project; the scope is applied server-side, so do not provide projectId or worktreeId. Supports workspace.get, worktree.list, chat.list, chat.get, chat.create, chat.send_message, models.list, chat.transcript.page, chat.content.read, chat.transcript.blocks.page, chat.history.search, chat.history.excerpt, experiments.get_choice, experiments.set_enabled, settings.open, chat.interrupt, chat.cancel, and chat.archive.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -91,6 +92,7 @@
                   "chat.transcript.blocks.page",
                   "chat.history.search",
                   "chat.history.excerpt",
+                  "experiments.get_choice",
                   "experiments.set_enabled",
                   "settings.open",
                   "chat.interrupt",
@@ -726,6 +728,20 @@
                   "properties": { "type": { "const": "chat.history.excerpt" } }
                 },
                 "then": { "required": ["matchId"] }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": { "const": "experiments.get_choice" }
+                  }
+                },
+                "then": {
+                  "required": ["experimentId"],
+                  "properties": {
+                    "experimentId": { "const": "local-sandbox" },
+                    "enabled": false
+                  }
+                }
               },
               {
                 "if": {

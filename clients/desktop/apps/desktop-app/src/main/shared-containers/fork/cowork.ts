@@ -15,7 +15,8 @@ import { createHash } from 'node:crypto';
 import type { W5CommitOptions } from '../../lib/w5-commit-scope';
 import type { W5KeyedAttempt } from '../../lib/w5-keyed-operation';
 import { withWorkspaceCreationCommit } from '../../lib/w5-workspace-creation-commit';
-import { rm } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
+import type { InstalledItemFile } from '../../lib/item-file-install';
 import { join } from 'node:path';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import type {
@@ -164,13 +165,35 @@ export async function copyForkWorkspaceItems(options: {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
+      const target = join(
+        getCoworkManagedSubdir(root, kind),
+        `${destinationItemId}.md`,
+      );
+      // As soon as this fork's file lands, before the flush that can still
+      // fail, and only while that file is the one there, unchanged: a file
+      // another writer put at the name, or edited, is never removed (CAN-4735).
+      const save = {
+        preserveId: true,
+        onLanded: (installed: InstalledItemFile): void =>
+          options.rollback.defer(async () => {
+            const current = await stat(target).catch(() => null);
+            // An in-place edit keeps the inode, so size and mtime count too.
+            if (
+              current?.dev === installed.dev &&
+              current.ino === installed.ino &&
+              current.size === installed.size &&
+              current.mtimeMs === installed.mtimeMs
+            )
+              await rm(target, { force: true });
+          }),
+      };
       if (kind === 'notes') {
         await saveNote(
           options.workspaceId,
           item.title,
           content,
           destinationItemId,
-          { preserveId: true },
+          save,
         );
       } else {
         await savePrompt(
@@ -178,14 +201,9 @@ export async function copyForkWorkspaceItems(options: {
           item.title,
           content,
           destinationItemId,
-          { preserveId: true },
+          save,
         );
       }
-      const target = join(
-        getCoworkManagedSubdir(root, kind),
-        `${destinationItemId}.md`,
-      );
-      options.rollback.defer(() => rm(target, { force: true }));
     }
   }
 }

@@ -13,6 +13,22 @@ import type { OrgProjectPlaceholderState } from '@canopy/protocol/org-projects';
 import { readProjectedSidebarItemGroups } from '@canopy/protocol/sidebar';
 import type { PairedSnapshotWorkspace } from '@canopy/desktop-shared/lib/project-groups';
 import type { SnapshotWorktree } from '@canopy/ui-app';
+import {
+  forgetPairedTaskCatalogs,
+  publishPairedComputerProviderAvailability,
+  pairedTaskCatalogKey,
+  publishPairedTaskCatalog,
+  readPairedProviderAvailability,
+} from '@/stores/chat/paired-computer/model-catalog';
+import {
+  readModelCatalogPayload,
+  type ModelCatalog,
+} from '@canopy/protocol/models';
+import {
+  isPairedAccountUnconfirmed,
+  pairedReadFence,
+  subscribePairedAccountConfirmed,
+} from '@/stores/chat/paired-computer/account-generation';
 
 /**
  * The main window's view of its paired computers' sidebars (CAN-7766): which
@@ -92,6 +108,20 @@ export interface PairedSidebarComputer {
    * and always null otherwise.
    */
   readonly update: RemoteHostUpdateStatus | null;
+  /**
+   * Whether its groups, pins and hidden tasks can be edited from here
+   * (CAN-8093): it is connected and serves the `organize` capability. Off
+   * while it connects or needs an update, and on a computer released before
+   * the capability, whose groups and pins show read-only.
+   */
+  readonly organize: boolean;
+  /**
+   * Whether its groups can also be created and edited from here, collapse
+   * included (CAN-8400): it serves `organize` and `organizeGroups`. A
+   * computer that serves only `organize` (#11333) takes membership, pin
+   * and hide edits, and its groups collapse in this window only.
+   */
+  readonly organizeGroups: boolean;
 }
 
 export interface PairedSidebarStructureEntry {
@@ -630,6 +660,8 @@ const SNAPSHOT_CHANNEL = 'desktop:session-snapshot';
 const SNAPSHOT_STALE_CHANNEL = 'desktop:session-snapshot-stale';
 // The one-window list's `approvals` capability (CAN-7758), read only.
 const APPROVALS_CAPABILITY = 'approvals';
+const ORGANIZE_CAPABILITY = 'organize';
+const ORGANIZE_GROUPS_CAPABILITY = 'organizeGroups';
 const PENDING_APPROVALS_CHANNEL = 'approval:pending-requests';
 const APPROVAL_REQUEST_CHANNEL = 'approval:request';
 const APPROVAL_GONE_CHANNELS: ReadonlySet<string> = new Set([
@@ -697,6 +729,114 @@ function sameTaskIds(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
+/** The task a paired chat open in the main window is in, on its computer. */
+export interface PairedAvailabilityTarget {
+  readonly workspaceLocalId: string;
+  readonly worktreeLocalId: string;
+}
+
+// The open paired chat's task per computer (CAN-8351): the newest live
+// registration's. While one is set, the follower also reads that computer's
+// snapshot for the task, for its provider availability only.
+const availabilityTargets = new Map<string, PairedAvailabilityTarget>();
+const availabilityRegistrations = new Map<
+  string,
+  { readonly target: PairedAvailabilityTarget }[]
+>();
+const availabilityTargetListeners = new Set<(deviceId: string) => void>();
+
+function settleAvailabilityTarget(deviceId: string): void {
+  const list = availabilityRegistrations.get(deviceId) ?? [];
+  const next = list.length === 0 ? null : list[list.length - 1].target;
+  const current = availabilityTargets.get(deviceId) ?? null;
+  if (
+    current?.workspaceLocalId === next?.workspaceLocalId &&
+    current?.worktreeLocalId === next?.worktreeLocalId
+  )
+    return;
+  // A fresh object each change, so a read sent before a switch away and back
+  // to the same task never counts for it.
+  if (next === null) availabilityTargets.delete(deviceId);
+  else availabilityTargets.set(deviceId, { ...next });
+  // Another task's readiness never stands in for this one's.
+  publishPairedComputerProviderAvailability(deviceId, undefined);
+  for (const listener of availabilityTargetListeners) listener(deviceId);
+}
+
+/**
+ * Registers the task a paired chat open in the main window is in. The
+ * returned release removes this registration only, so closing one composer
+ * never clears a task another still has open.
+ */
+export function registerPairedAvailabilityTarget(
+  deviceId: string,
+  target: PairedAvailabilityTarget,
+): () => void {
+  const registration = { target };
+  const list = availabilityRegistrations.get(deviceId) ?? [];
+  availabilityRegistrations.set(deviceId, [...list, registration]);
+  settleAvailabilityTarget(deviceId);
+  return (): void => {
+    const rest = (availabilityRegistrations.get(deviceId) ?? []).filter(
+      (each) => each !== registration,
+    );
+    if (rest.length > 0) availabilityRegistrations.set(deviceId, rest);
+    else availabilityRegistrations.delete(deviceId);
+    settleAvailabilityTarget(deviceId);
+  };
+}
+
+const MAX_PAIRED_THINKING_LEVELS = 16;
+
+const boundedLevels = <T>(levels: readonly T[] | undefined): T[] | undefined =>
+  levels === undefined
+    ? undefined
+    : [...new Set(levels)].slice(0, MAX_PAIRED_THINKING_LEVELS);
+
+/** The effort picker renders one step per level, so another computer's lists are capped (CAN-8352). */
+function boundedCatalog(
+  catalog: ModelCatalog | undefined,
+): ModelCatalog | undefined {
+  return catalog?.map((row) => ({
+    ...row,
+    ...(row.supportedThinkingLevels === undefined
+      ? {}
+      : {
+          supportedThinkingLevels: boundedLevels(row.supportedThinkingLevels),
+        }),
+    ...(row.harnessChoices === undefined
+      ? {}
+      : {
+          harnessChoices: row.harnessChoices.map((choice) =>
+            choice.supportedThinkingLevels === undefined
+              ? choice
+              : {
+                  ...choice,
+                  supportedThinkingLevels: boundedLevels(
+                    choice.supportedThinkingLevels,
+                  ),
+                },
+          ),
+        }),
+  }));
+}
+
+const taskKey = (task: PairedAvailabilityTarget): string =>
+  pairedTaskCatalogKey(task.workspaceLocalId, task.worktreeLocalId);
+
+/** Each open paired chat's task on a computer, once each (CAN-8352). */
+function registeredTasks(deviceId: string): PairedAvailabilityTarget[] {
+  const tasks = new Map<string, PairedAvailabilityTarget>();
+  for (const { target } of availabilityRegistrations.get(deviceId) ?? [])
+    tasks.set(taskKey(target), target);
+  return [...tasks.values()];
+}
+
+/** Reads the open paired chats' tasks on a computer again (CAN-8352). */
+export function readPairedAvailabilityAgain(deviceId: string): void {
+  for (const listener of availabilityTargetListeners) listener(deviceId);
+}
+
 interface Followed {
   name: string;
   holdId: string | null;
@@ -710,8 +850,17 @@ interface Followed {
   dropped: boolean;
   reading: boolean;
   readAgain: boolean;
+  /** Each task read out, by `taskKey`: whether it owes another read. */
+  readingTasks: Map<string, boolean>;
   readingApprovals: boolean;
   readApprovalsAgain: boolean;
+  /** Connected now; a read only goes out on a connected computer. */
+  connected: boolean;
+  /**
+   * Bumped each time the computer leaves connected, so a reply to a read sent
+   * before a drop never sets availability, however late it arrives.
+   */
+  connectionEpoch: number;
   /** The computer announced the approvals capability in its last connected state. */
   approvalsServed: boolean;
   /** Pending tool approvals by request id, to the task each waits in. */
@@ -767,6 +916,7 @@ export class PairedComputersSidebarFollower {
 
   private readonly approvalJournalLimit: number;
   private readonly approvalReadTimeoutMs: number;
+  private readonly offAvailabilityTarget: () => void;
 
   constructor(
     private readonly api: PairedComputersApi,
@@ -782,6 +932,20 @@ export class PairedComputersSidebarFollower {
       1,
       options?.approvalReadTimeoutMs ?? DEFAULT_APPROVAL_READ_TIMEOUT_MS,
     );
+    // A paired chat opening on a held, connected computer reads its task.
+    const onTarget = (deviceId: string): void => {
+      const entry = this.followed.get(deviceId);
+      if (entry?.connected === true) this.readAvailability(deviceId, entry);
+    };
+    availabilityTargetListeners.add(onTarget);
+    // The account confirmed again: read what was dropped while it wasn't.
+    const offConfirmed = subscribePairedAccountConfirmed(() => {
+      for (const deviceId of this.followed.keys()) onTarget(deviceId);
+    });
+    this.offAvailabilityTarget = (): void => {
+      availabilityTargetListeners.delete(onTarget);
+      offConfirmed();
+    };
   }
 
   follow(computers: readonly PairedComputerToFollow[]): void {
@@ -809,6 +973,7 @@ export class PairedComputersSidebarFollower {
     for (const deviceId of Array.from(this.followed.keys()))
       this.stop(deviceId);
     this.disposed = true;
+    this.offAvailabilityTarget();
     writeComputers(new Map());
   }
 
@@ -821,8 +986,11 @@ export class PairedComputersSidebarFollower {
       dropped: false,
       reading: false,
       readAgain: false,
+      readingTasks: new Map(),
       readingApprovals: false,
       readApprovalsAgain: false,
+      connected: false,
+      connectionEpoch: 0,
       approvalsServed: false,
       approvals: new Map(),
       approvalJournal: null,
@@ -840,6 +1008,8 @@ export class PairedComputersSidebarFollower {
       live: EMPTY_LIVE,
       toolApprovals: EMPTY_TASK_IDS,
       update: null,
+      organize: false,
+      organizeGroups: false,
     }));
     // Subscribed before the hold, so no change between them is missed.
     const offState = this.api.onStateChanged(deviceId, (state) => {
@@ -895,6 +1065,8 @@ export class PairedComputersSidebarFollower {
     entry.stopped = true;
     if (!entry.dropped) this.letGo(entry);
     updateComputer(deviceId, () => null);
+    publishPairedComputerProviderAvailability(deviceId, undefined);
+    forgetPairedTaskCatalogs(deviceId);
   }
 
   private drop(deviceId: string, entry: Followed): void {
@@ -902,6 +1074,8 @@ export class PairedComputersSidebarFollower {
     entry.dropped = true;
     this.letGo(entry);
     updateComputer(deviceId, () => null);
+    publishPairedComputerProviderAvailability(deviceId, undefined);
+    forgetPairedTaskCatalogs(deviceId);
   }
 
   private applyState(
@@ -916,15 +1090,35 @@ export class PairedComputersSidebarFollower {
       return;
     }
     const update = state.status === 'needs-update' ? state.update : null;
+    const organize =
+      state.status === 'connected' &&
+      state.capabilities.includes(ORGANIZE_CAPABILITY);
+    const organizeGroups =
+      organize && state.capabilities.includes(ORGANIZE_GROUPS_CAPABILITY);
     updateComputer(deviceId, (current) =>
       current === undefined ||
-      (current.status === status && sameUpdateStatus(current.update, update))
+      (current.status === status &&
+        sameUpdateStatus(current.update, update) &&
+        current.organize === organize &&
+        current.organizeGroups === organizeGroups)
         ? (current ?? null)
-        : { ...current, status, update },
+        : { ...current, status, update, organize, organizeGroups },
     );
     if (state.status === 'connected')
       entry.approvalsServed = state.capabilities.includes(APPROVALS_CAPABILITY);
-    if (status === 'connected') this.read(deviceId, entry);
+    const connected = status === 'connected';
+    if (entry.connected && !connected) {
+      // A suspended or dropped link closes the provider rows and catalogs
+      // at once.
+      entry.connectionEpoch += 1;
+      publishPairedComputerProviderAvailability(deviceId, undefined);
+      forgetPairedTaskCatalogs(deviceId);
+    }
+    entry.connected = connected;
+    if (connected) {
+      this.read(deviceId, entry);
+      this.readAvailability(deviceId, entry);
+    }
   }
 
   private applyUpdate(
@@ -953,6 +1147,7 @@ export class PairedComputersSidebarFollower {
     ) {
       entry.approvalResyncs = 0;
       this.read(deviceId, entry);
+      this.readAvailability(deviceId, entry);
     }
   }
 
@@ -1162,6 +1357,95 @@ export class PairedComputersSidebarFollower {
         entry.reading = false;
         if (entry.readAgain && !entry.stopped && !entry.dropped)
           this.read(deviceId, entry);
+      });
+  }
+
+  /**
+   * Each open paired chat's task on this computer, read for its catalog
+   * (CAN-8352) and, for the newest one, its provider availability
+   * (CAN-8351); the sidebar's rows come from `read`. One read per task at a
+   * time. An answer or failure applies only to this entry, in the
+   * connection and under the account it was sent in: a catalog while its
+   * task is still open, availability while its task is still the newest.
+   */
+  private readAvailability(deviceId: string, entry: Followed): void {
+    for (const task of registeredTasks(deviceId))
+      this.readTask(deviceId, entry, task);
+  }
+
+  private readTask(
+    deviceId: string,
+    entry: Followed,
+    task: PairedAvailabilityTarget,
+  ): void {
+    const key = taskKey(task);
+    if (entry.stopped || entry.dropped) return;
+    if (entry.readingTasks.has(key)) {
+      entry.readingTasks.set(key, true);
+      return;
+    }
+    entry.readingTasks.set(key, false);
+    const epoch = entry.connectionEpoch;
+    const fence = pairedReadFence();
+    const newest = availabilityTargets.get(deviceId);
+    // Nor under an account notice since it was sent, or one not yet confirmed.
+    const current = (): boolean =>
+      !entry.stopped &&
+      !entry.dropped &&
+      entry.connectionEpoch === epoch &&
+      pairedReadFence() === fence &&
+      !isPairedAccountUnconfirmed();
+    const open = (): boolean =>
+      registeredTasks(deviceId).some((each) => taskKey(each) === key);
+    const forAvailability = (): boolean =>
+      newest !== undefined &&
+      taskKey(newest) === key &&
+      availabilityTargets.get(deviceId) === newest;
+    this.api
+      .invoke(deviceId, SNAPSHOT_CHANNEL, [
+        {
+          workspaceLocalId: task.workspaceLocalId,
+          worktreeLocalId: task.worktreeLocalId,
+        },
+      ])
+      .then(
+        (reply) => {
+          if (!current()) return;
+          // The task's own catalog, as that computer resolves it (CAN-8352).
+          // A list this window can read none of counts as a failed read.
+          const sent: unknown = isRecord(reply) ? reply.availableModels : [];
+          const catalog = boundedCatalog(
+            isRecord(reply) ? readModelCatalogPayload(reply) : undefined,
+          );
+          if (open())
+            publishPairedTaskCatalog(
+              deviceId,
+              task,
+              Array.isArray(sent) && sent.length > 0 && catalog?.length === 0
+                ? undefined
+                : catalog,
+            );
+          if (forAvailability())
+            publishPairedComputerProviderAvailability(
+              deviceId,
+              isRecord(reply)
+                ? readPairedProviderAvailability(reply.providerAvailability)
+                : undefined,
+            );
+        },
+        (error: unknown) => {
+          if (!current()) return;
+          this.onError(error);
+          if (open()) publishPairedTaskCatalog(deviceId, task, undefined);
+          if (forAvailability())
+            publishPairedComputerProviderAvailability(deviceId, undefined);
+        },
+      )
+      .finally(() => {
+        const again = entry.readingTasks.get(key) === true;
+        entry.readingTasks.delete(key);
+        if (again && entry.connected && open())
+          this.readTask(deviceId, entry, task);
       });
   }
 }

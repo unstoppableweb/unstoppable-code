@@ -43,6 +43,12 @@ import { acceptedInputReceiptSchema } from '@canopy/desktop-shared/lib/chat-send
 import { interpolateAutomationIfCommandOutput } from '@canopy/desktop-shared/lib/automations';
 import { mapConfiguredPromptText } from '@canopy/protocol/configured-prompt-references';
 import {
+  APP_ADVISOR_BOT_ID,
+  isBotId,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
   getExecutionHarnessForModel,
@@ -107,6 +113,12 @@ import {
   type PipelineHostOwnerCheck,
 } from './host-task-resolution';
 
+/** A resolved Bot target's ID; resolution only admits well-formed IDs. */
+function botIdOf(id: string): BotId {
+  if (!isBotId(id)) throw new Error('A Bot target holds a malformed Bot ID');
+  return id;
+}
+
 const LABEL = 'send-agent-message';
 
 /** How long decision C waits before it looks for the message a second time. */
@@ -114,6 +126,8 @@ const TRANSCRIPT_RECHECK_MS = 250;
 
 export interface SendAgentMessageHostDeps {
   assertTargetOwner: PipelineHostOwnerCheck;
+  /** Injected in tests; production reads the Labs gate and the Bot registry. */
+  resolveBot?: Parameters<typeof resolveTask>[2];
   /** Injected in tests; defaults to `dispatchPipelineProjectBotAction`. */
   dispatch?: typeof dispatchPipelineProjectBotAction;
   /** Injected in tests; defaults to the chat-state service's transcript lookup. */
@@ -291,6 +305,8 @@ async function resolveSendTarget(
           taskId: requested.taskId,
         }
       : { kind: 'bot', botId: requested.botId, taskId: requested.taskId },
+    caller,
+    deps.resolveBot,
   );
   await deps.assertTargetOwner(caller, target);
   const { chatId } = requested;
@@ -316,7 +332,7 @@ async function resolveSendTarget(
           kind: 'bot',
           id: target.botId,
           taskId: target.taskId,
-          tabsProjectId: APP_ADVISOR_PROJECT_ID,
+          tabsProjectId: projectIdForBotId(target.botId),
           ...(chatId !== undefined ? { chatId } : {}),
           baseOutputs: {
             ...emptySendAgentMessageOutputs(),
@@ -328,7 +344,7 @@ async function resolveSendTarget(
   if (resolved.kind === 'bot' && inputs.mode === 'steer') {
     throw new PipelineHostRefusal(
       'unsupported_action',
-      "Orchestrator chats can't be steered",
+      "Bot chats can't be steered",
     );
   }
   if (chatId !== undefined) {
@@ -660,8 +676,16 @@ async function automationPluginDefaults(
     target.chatId !== undefined
   )
     return undefined;
-  const { readPreferencesFile } = await import('../lib/preferences-store');
-  const defaults = (await readPreferencesFile()).appAdvisorPluginSelections;
+  const [{ readPreferencesFile }, { readBotTurnPluginSelections }] =
+    await Promise.all([
+      import('../lib/preferences-store'),
+      import('../bots/bot-settings'),
+    ]);
+  // The Orchestrator's defaults for the default Bot, a custom Bot's own.
+  const defaults = await readBotTurnPluginSelections(
+    botIdOf(target.id),
+    await readPreferencesFile(),
+  );
   return defaults && hasAnySelections(defaults) ? defaults : undefined;
 }
 
@@ -1155,14 +1179,17 @@ async function resolveSend(
     inputs.attachmentPaths !== undefined
       ? await containAttachmentPaths(target, inputs.attachmentPaths)
       : inputs.attachments;
-  // Bot prompts resolve against the Orchestrator workspace, as automations do.
+  // Default-Bot prompts resolve against the Orchestrator workspace, as
+  // automations do; a custom Bot's against the task it sends to.
   const workspace =
     target.kind === 'project'
       ? { projectId: target.id, worktreeId: target.taskId }
-      : {
-          projectId: APP_ADVISOR_PROJECT_ID,
-          worktreeId: APP_ADVISOR_WORKTREE_ID,
-        };
+      : target.id === APP_ADVISOR_BOT_ID
+        ? {
+            projectId: APP_ADVISOR_PROJECT_ID,
+            worktreeId: APP_ADVISOR_WORKTREE_ID,
+          }
+        : { projectId: target.tabsProjectId, worktreeId: target.taskId };
   const automation = caller.initiator?.kind === 'automation';
   let prompt: Awaited<ReturnType<typeof resolvePromptText>>;
   let resolvedSettings: ResolvedSettings;

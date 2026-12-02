@@ -29,6 +29,8 @@ export function getDisplayBlockKey(
       return `hook:${block.timestamp}:${block.triggerName}`;
     case 'automation_info':
       return `automation:${block.timestamp}:${block.activityName ?? ''}`;
+    case 'voice_turn':
+      return `voice-turn:${block.sessionId}:${block.speaker}:${block.timestamp}`;
     case 'claude_terminal_sync_warning':
       return `claude-terminal-sync-warning:${block.timestamp}:${index}`;
     case 'account_proxy_switch':

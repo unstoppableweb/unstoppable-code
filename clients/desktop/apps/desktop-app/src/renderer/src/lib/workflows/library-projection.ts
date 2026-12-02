@@ -9,6 +9,7 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   pipelineSharePath,
   type WorkflowChangedByRow,
@@ -463,6 +464,8 @@ interface AutomationChain {
   readonly summary: string;
   /** The pipeline this automation runs is not in the list. */
   readonly missingPipeline: boolean;
+  /** The custom Bot an Ask step asks (BOTS-15); the view names it. */
+  readonly askBotId?: string;
 }
 
 /**
@@ -490,11 +493,18 @@ function automationChain(
 ): AutomationChain {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return {
-        steps: ['advisor'],
-        summary: `Ask ${ORCHESTRATOR_LABEL}`,
-        missingPipeline: false,
-      };
+      return action.botId !== undefined && action.botId !== APP_ADVISOR_BOT_ID
+        ? {
+            steps: ['advisor'],
+            summary: 'Ask a Bot',
+            missingPipeline: false,
+            askBotId: action.botId,
+          }
+        : {
+            steps: ['advisor'],
+            summary: `Ask ${ORCHESTRATOR_LABEL}`,
+            missingPipeline: false,
+          };
     case 'standalone_prompt':
     case 'worktree_prompt': {
       const project = input.projectName(
@@ -670,6 +680,7 @@ function projectAutomationRow(
     // An If command is the automation's own gate, shown before its action.
     steps: activity.ifCommand ? ['gate', ...chain.steps] : chain.steps,
     summary: chain.summary,
+    ...(chain.askBotId !== undefined ? { askBotId: chain.askBotId } : {}),
     ...(searchText ? { searchText } : {}),
     // A copy keeps its suffix even after the share is revoked.
     source: installed ? 'shared' : 'mine',

@@ -695,3 +695,101 @@ describe('core.sharedContainer reads on desktop (CAN-6501 PR 7 golden)', () => {
     }
   });
 });
+
+// CAN-6501 PR 7b: the main window reads these through the renderer relay, as
+// `local-desktop-renderer:main` with the relay's grants.
+describe("the main window's recipient reads over the renderer relay (CAN-6501 PR 7b)", () => {
+  async function mainWindowRelay(): Promise<{
+    invoke: (method: string, params: Json) => Promise<unknown>;
+    dispose: () => void;
+  }> {
+    const { createRendererRelay } =
+      await import('../canopy-runtime/renderer-relay/relay');
+    const { createInterimInMemoryBindingProvider } =
+      await import('../canopy-runtime/renderer-relay/interim-in-memory-binding');
+    const { RENDERER_RELAY_GRANTS } = await import('../ipc/canopy-core-relay');
+    const { LOCAL_DESKTOP_AUTHORITY_ID } =
+      await import('../canopy-runtime/desktop-runtime-identity');
+    const frame = {
+      url: 'canopy://app',
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    const event = {
+      sender: {
+        id: 9,
+        mainFrame: frame,
+        getURL: (): string => frame.url,
+        isDestroyed: (): boolean => false,
+        on: (): undefined => undefined,
+        removeListener: (): undefined => undefined,
+      },
+      senderFrame: frame,
+    };
+    const relay = createRendererRelay({
+      bindingProvider: createInterimInMemoryBindingProvider(must()),
+      resolveSurface: () => ({
+        surface: 'main',
+        caller: {
+          principalId: 'local-desktop-renderer:main',
+          clientInstanceId: 'electron-web-contents:9',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: [...RENDERER_RELAY_GRANTS],
+        },
+      }),
+    });
+    return {
+      invoke: (method, params) =>
+        relay.invoke(event, { kind: 'request', method, params }),
+      dispose: () => relay.dispose(),
+    };
+  }
+
+  it('answers each read to the main window, and a refusal crosses with its code', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    const relay = await mainWindowRelay();
+    try {
+      const acceptance = await import('../shared-containers/acceptance-store');
+      await acceptance.acceptSharedContainer(
+        CONTAINER_ID,
+        ORG_ID,
+        at,
+        'organization',
+      );
+      expect(
+        await relay.invoke('core.sharedContainer.acceptance.list', {}),
+      ).toMatchObject({
+        ok: true,
+        value: {
+          containerIds: [CONTAINER_ID],
+          records: { [CONTAINER_ID]: { organizationId: ORG_ID } },
+        },
+      });
+      expect(
+        await relay.invoke('core.sharedContainer.forkProvenance.get', {
+          projectId: PROJECT_ID,
+          worktreeId: WORKTREE_ID,
+        }),
+      ).toEqual({ ok: true, value: { provenance: null } });
+      // Not accepted on this device: the window sees the code, and its run
+      // hook fails closed.
+      expect(
+        await relay.invoke('core.sharedContainer.run.get', {
+          containerId: OTHER_CONTAINER_ID,
+          revisionId: REVISION_ID,
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: {
+          kind: 'failed_precondition',
+          code: 'core.sharedContainer.notAccepted',
+        },
+      });
+    } finally {
+      relay.dispose();
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+  });
+});

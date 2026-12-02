@@ -1093,8 +1093,35 @@ export function persistedMessageToRemoteControlMessage(
       : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(agentSent !== undefined ? { agentSent } : {}),
+    ...botMessageFields(input.message),
     createdAtMs: input.message.timestamp,
   };
+}
+
+/**
+ * A Bot's silent-reply stamp on its reply and a person's message project on
+ * their message (BOTS-05, CAN-8412), only in the shapes the host stores.
+ */
+function botMessageFields(
+  message: PersistedChatMessage,
+): Pick<
+  RemoteControlChatMessage,
+  'silent' | 'silentInput' | 'contextProjectId'
+> {
+  if (message.role === 'assistant' && message.silent === true) {
+    return message.silentInput === 'person' ||
+      message.silentInput === 'background'
+      ? { silent: true, silentInput: message.silentInput }
+      : { silent: true };
+  }
+  if (
+    message.role === 'user' &&
+    typeof message.contextProjectId === 'string' &&
+    message.contextProjectId.length > 0
+  ) {
+    return { contextProjectId: message.contextProjectId };
+  }
+  return {};
 }
 
 export interface ImportedRemoteControlChatTranscript {

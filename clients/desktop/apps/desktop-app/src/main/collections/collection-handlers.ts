@@ -19,7 +19,10 @@ import type {
   CollectionsAPI,
 } from '@canopy/desktop-shared/types/collections';
 import { BrowserWindow } from 'electron';
-import { assertCanopyCloudCapability } from '../canopy-cloud/client';
+import {
+  assertCanopyCloudCapability,
+  CanopyCloudClientError,
+} from '../canopy-cloud/client';
 import { registerIpcHandler } from '../ipc/register';
 import {
   clearCollectionRemoteMetadataByRemoteId,
@@ -53,6 +56,10 @@ import {
 import { serializeSharedCollectionForHash } from '@canopy/protocol/collections';
 import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
 import { runSkillMutation } from '../skills/skill-mutations';
+import { assertStoredSkillContext } from '../skills/skill-install-context';
+import { getSkillDir, getSourceDir } from '../skills/paths';
+import { lstat, readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   getMcpServerStatusByCatalogId,
   getMcpServerStatusByName,
@@ -62,8 +69,46 @@ import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-se
 
 const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
 
+/** Whether `path` is still there; a stat that fails but not with ENOENT counts as there. */
+async function pathRemains(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    // Read by field: Node's errors fail `instanceof Error` under Jest's realms.
+    return !(
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    );
+  }
+}
+
 async function assertCollectionsSupported(): Promise<void> {
   await assertCanopyCloudCapability(COLLECTIONS_CAPABILITY);
+}
+
+/**
+ * Whether the custom skill list reads `name`, by its own test
+ * (skill-service.ts loadCustomSkills): a folder entry with exactly this
+ * stored name, not hidden, a real folder, and a root SKILL.md. Comparing the
+ * stored name catches a disk that finds the path under another case or
+ * Unicode form, which entry.get's exact match won't.
+ */
+async function listedAsSkill(name: string): Promise<boolean> {
+  if (name.startsWith('.')) return false;
+  const source = getSourceDir('custom:app');
+  try {
+    const entry = (await readdir(source, { withFileTypes: true })).find(
+      (candidate) => candidate.name === name,
+    );
+    if (!entry?.isDirectory()) return false;
+    await stat(join(source, name, 'SKILL.md'));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function resolveCollectionMcpRequirements(
@@ -236,8 +281,47 @@ export async function deleteSharedCollectionForCaller(
   await clearCollectionRemoteMetadataByRemoteId(request.collectionId);
 }
 
+/** Why a guarded install stopped before it wrote anything it keeps (CAN-4170 PR 4d). */
+export class CollectionInstallConflictError extends Error {
+  constructor(
+    readonly reason: 'package' | 'share' | 'targetMissing' | 'targetRevision',
+  ) {
+    super('The shared collection or its install target changed.');
+  }
+}
+
+/**
+ * What `core.catalog.entry.import` mode install pins (CAN-4170 PR 4d); the IPC
+ * and App Advisor callers pass none.
+ */
+export interface CollectionInstallGuard {
+  /** The existing target's revision the caller read. */
+  expectedRevision?: string;
+  /** Throws to stop: before the download, each blob, the first write and the final save. */
+  checkpoint(): void;
+  /** Aborts the install's hosted reads, also before they are sent. */
+  signal?: AbortSignal;
+  /** Throws when the share moved since the caller read it; before materialization. */
+  shareCurrent(): Promise<void>;
+  /** Which of the package's non-MCP requirements this host doesn't meet. */
+  unmetOtherRequirements(
+    requirements: PipelinePackageEnvironmentRequirement[],
+  ): Promise<PipelinePackageEnvironmentRequirement[]>;
+  /** Throws to refuse the final save of `prepared` with the install's answer. */
+  validateAnswer(
+    prepared: CollectionConfig,
+    answer: {
+      installedSkills: Array<{ name: string; localName: string }>;
+      unmetRequirements: PipelinePackageEnvironmentRequirement[];
+      uninstalledResourceLabels: string[];
+      keptLocalFiles: string[];
+    },
+  ): void;
+}
+
 export async function installCollectionPackageForCaller(
   request: InstallCollectionCapabilityPackageRequest,
+  guard?: CollectionInstallGuard,
 ): Promise<Awaited<ReturnType<CollectionsAPI['installCapabilityPackage']>>> {
   if (
     Boolean(request.localCollectionId) === Boolean(request.createCollection)
@@ -253,26 +337,60 @@ export async function installCollectionPackageForCaller(
         Boolean(request.fromPublicShare))
   )
     throw new Error('Collection install origin does not match the package.');
+  guard?.checkpoint();
   const existing = request.localCollectionId
-    ? await readCollectionConfig(request.localCollectionId)
+    ? await readCollectionConfig(
+        request.localCollectionId,
+        guard ? (): void => guard.checkpoint() : undefined,
+        guard?.signal,
+      )
     : undefined;
-  if (request.localCollectionId && !existing)
+  if (request.localCollectionId && !existing) {
+    if (guard) throw new CollectionInstallConflictError('targetMissing');
     throw new Error('Collection not found');
+  }
+  if (
+    guard?.expectedRevision !== undefined &&
+    existing?.collection.revision !== guard.expectedRevision
+  )
+    throw new CollectionInstallConflictError('targetRevision');
+  guard?.checkpoint();
   const download = request.fromPublicShare
     ? await getPublicCollectionPackage(
         request.collectionId,
         request.packageRef.digest,
+        guard?.signal,
       )
     : await getCollectionPackage(
         request.collectionId,
         request.packageRef.digest,
+        guard?.signal,
       );
+  // The digest pins the package. Its pipelineContentHash covers the bytes
+  // submitted at share time, not the share's canonical document, so it is
+  // not compared with the share's content hash.
+  if (guard && download.digest !== request.packageRef.digest)
+    throw new CollectionInstallConflictError('package');
+  guard?.checkpoint();
   const { mcpServerRefs, unmetRequirements } =
     await resolveCollectionMcpRequirements(
       download.manifest.environmentRequirements,
     );
+  if (guard)
+    unmetRequirements.push(
+      ...(await guard.unmetOtherRequirements(
+        download.manifest.environmentRequirements.filter(
+          (requirement) => requirement.kind !== 'mcp',
+        ),
+      )),
+    );
+  // A cancel during the download is seen before anything is written.
+  guard?.checkpoint();
   let ownedWrite: CollectionConfig | undefined;
   let ownedInitial: CollectionConfig | undefined;
+  // What a failed guarded install must leave absent: each skill folder it
+  // made, and in a reused folder each packaged path that was missing.
+  const mustBeGone: Array<{ path: string; label: string }> = [];
   try {
     const initial = request.createCollection
       ? await saveCollectionConfig(
@@ -287,6 +405,24 @@ export async function installCollectionPackageForCaller(
           (value) => {
             ownedWrite = value;
           },
+          guard
+            ? {
+                expectedRevision: undefined,
+                // Under the store lock, just before the first write.
+                assertCurrent: (): Promise<void> => {
+                  guard.checkpoint();
+                  return Promise.resolve();
+                },
+                // And once the file is staged, before each rename.
+                beforeRename: (): Promise<void> => {
+                  guard.checkpoint();
+                  return Promise.resolve();
+                },
+                // Before each of the save's hosted reads and its index read.
+                checkpoint: (): void => guard.checkpoint(),
+                signal: guard.signal,
+              }
+            : undefined,
         )
       : existing?.collection;
     if (!initial) throw new Error('Collection not found');
@@ -296,25 +432,122 @@ export async function installCollectionPackageForCaller(
     }
     const collection = { collection: initial };
     let savedCollection: CollectionConfig | undefined;
+    // The revision the final save prepared, once its config reached rename.
+    let renamedRevision: string | undefined;
+    let preparedRevision: string | undefined;
     const installed = await installSubjectCapabilityPackage({
       owner: { kind: 'collection', localId: initial.id },
       originExternalId: request.collectionId,
       packageRef: request.packageRef,
       download,
-      serializeMaterialization: runSkillMutation,
-      fetchBlob: (sha256) =>
-        request.fromPublicShare
+      serializeMaterialization: guard
+        ? <T>(run: () => Promise<T>): Promise<T> =>
+            runSkillMutation(async () => {
+              try {
+                return await run();
+              } catch (error) {
+                // The installer rolls back inside `run`, and drops failed
+                // removals. Still under the skill lock, so no other writer
+                // has made these paths since: confirm each is gone.
+                for (const { path, label } of mustBeGone)
+                  if (await pathRemains(path))
+                    throw new Error(
+                      `${error instanceof Error ? error.message : 'Install failed'}; rollback was incomplete: ${label} remains`,
+                    );
+                throw error;
+              }
+            })
+        : runSkillMutation,
+      ...(guard
+        ? {
+            checkBeforeMaterialization: async (): Promise<void> => {
+              guard.checkpoint();
+              // Before any folder is made, within PR-C's check budget: a
+              // cached package skips the hosted reads that see a share change.
+              await guard.shareCurrent();
+              guard.checkpoint();
+            },
+            onSkillFolderReserved: async (folder): Promise<void> => {
+              const dir = getSkillDir('custom:app', folder.localName);
+              if (folder.created) {
+                mustBeGone.push({ path: dir, label: folder.localName });
+                return;
+              }
+              const paths = new Set(
+                folder.files.flatMap(({ path }) =>
+                  path
+                    .split('/')
+                    .map((_, i, parts) => parts.slice(0, i + 1).join('/')),
+                ),
+              );
+              for (const path of paths)
+                if (!(await pathRemains(join(dir, path))))
+                  mustBeGone.push({
+                    path: join(dir, path),
+                    label: `${folder.localName}/${path}`,
+                  });
+            },
+          }
+        : {}),
+      fetchBlob: async (sha256) => {
+        guard?.checkpoint();
+        return request.fromPublicShare
           ? getPublicCollectionPackageBlob(
               request.collectionId,
               request.packageRef.digest,
               sha256,
+              guard?.signal,
             )
           : getCollectionPackageBlob(
               request.collectionId,
               request.packageRef.digest,
               sha256,
-            ),
+              guard?.signal,
+            );
+      },
       finalizeInstall: async (result) => {
+        guard?.checkpoint();
+        // The answer counts each installed skill as resolved; entry.get does
+        // only if (1) loadSkills succeeds, (2) the custom list reads the folder,
+        // (3) the context filter keeps it and (4) its name matches exactly.
+        // listedAsSkill covers 2 and 4; the context check covers 3. The
+        // installer rolls back a refusal.
+        if (guard) {
+          // A cancel starts no further read: each skill's checks, the hosted
+          // read inside the context check, and the final save's.
+          const cancelled = (): boolean => {
+            try {
+              guard.checkpoint();
+              return false;
+            } catch {
+              return true;
+            }
+          };
+          for (const skill of result.installedSkills) {
+            guard.checkpoint();
+            if (!(await listedAsSkill(skill.localName)))
+              throw new CollectionInstallConflictError('package');
+            try {
+              await assertStoredSkillContext(
+                `custom:app/${skill.localName}`,
+                undefined,
+                cancelled,
+                undefined,
+                guard.signal,
+              );
+            } catch (error) {
+              guard.checkpoint();
+              // A cloud outage is retryable (remoteUnavailable); a denial isn't.
+              if (
+                error instanceof CanopyCloudClientError &&
+                ![401, 403, 404].includes(error.status ?? 0)
+              )
+                throw error;
+              throw new CollectionInstallConflictError('package');
+            }
+          }
+          guard.checkpoint();
+        }
         const skills = new Map(
           collection.collection.skills.map((skill) => [
             `${skill.sourceId}/${skill.skillName}`,
@@ -332,11 +565,66 @@ export async function installCollectionPackageForCaller(
           skills: Array.from(skills.values()),
           mcpServers: mcpServerRefs,
         };
+        // A guarded install keeps an existing target's MCP members and adds
+        // the servers it matched.
+        if (guard) {
+          const kept = collection.collection.mcpServers;
+          nextCollection.mcpServers = [
+            ...kept,
+            ...mcpServerRefs.filter(
+              (ref) =>
+                !kept.some(
+                  (member) =>
+                    member.serverId === ref.serverId &&
+                    member.configId === ref.configId &&
+                    // Matched refs are local. An organization's ref resolves
+                    // through another connection (plugin-resolver), so both stay.
+                    member.owner?.type !== 'organization',
+                ),
+            ),
+          ];
+        }
+        // The guarded save keeps the implicit read-revision guard.
+        const saveGuard =
+          guard && nextCollection.revision
+            ? {
+                expectedRevision: nextCollection.revision,
+                // Under the store lock, just before the write.
+                assertCurrent: (): Promise<void> => {
+                  guard.checkpoint();
+                  return Promise.resolve();
+                },
+                // And once the file is staged, before each rename.
+                beforeRename: (): Promise<void> => {
+                  guard.checkpoint();
+                  renamedRevision = preparedRevision;
+                  return Promise.resolve();
+                },
+                // Before each of the save's hosted reads and its index read.
+                checkpoint: (): void => guard.checkpoint(),
+                signal: guard.signal,
+                validatePrepared: (prepared: CollectionConfig): void =>
+                  guard.validateAnswer(prepared, {
+                    ...result,
+                    unmetRequirements,
+                  }),
+              }
+            : undefined;
         savedCollection = request.createCollection
-          ? await saveCollectionConfig(nextCollection, (value) => {
-              ownedWrite = value;
-            })
-          : await saveCollectionConfig(nextCollection);
+          ? await saveCollectionConfig(
+              nextCollection,
+              (value) => {
+                ownedWrite = value;
+              },
+              saveGuard,
+            )
+          : await saveCollectionConfig(
+              nextCollection,
+              (value) => {
+                preparedRevision = value.revision;
+              },
+              saveGuard,
+            );
         if (request.createCollection) ownedWrite = savedCollection;
         return undefined;
       },
@@ -347,6 +635,23 @@ export async function installCollectionPackageForCaller(
           await saveCollectionConfig(collection.collection, undefined, {
             expectedRevision: savedCollection.revision,
           });
+        } else if (renamedRevision) {
+          // The store restores the target when a later write fails, and that
+          // restore can fail too.
+          const { id } = collection.collection;
+          const stored = await readCollectionConfig(id);
+          // A listing that can't be read, or that hides the target (another
+          // context), leaves the restore unconfirmed.
+          const listed = (
+            await readCollectionIndex().catch(() => null)
+          )?.collections.find((entry) => entry.id === id);
+          if (listed === undefined)
+            throw new Error("The Collection's restore could not be confirmed");
+          if (
+            stored?.collection.revision === renamedRevision ||
+            listed.revision === renamedRevision
+          )
+            throw new Error('The Collection still holds the failed install');
         }
       },
     });

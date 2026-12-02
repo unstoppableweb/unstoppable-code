@@ -34,6 +34,7 @@ import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-ali
 // `${activity.id}:${scheduledFor}`.
 
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import { validateSharedAutomationTargetRequirement } from '@canopy/protocol/automations';
 import type {
   AgentModelConfig,
@@ -707,6 +708,18 @@ export function validateAutomationAction(action: unknown): string | null {
       }
       if (action.planMode !== undefined && typeof action.planMode !== 'boolean')
         return `${ORCHESTRATOR_LABEL} prompt action planMode must be a boolean.`;
+      if (
+        action.botId !== undefined &&
+        (typeof action.botId !== 'string' || !isBotId(action.botId))
+      )
+        return 'The Bot ID (botId) of this prompt action is not valid.';
+      // A custom Bot's workspace has no sidebar groups yet.
+      if (
+        action.botId !== undefined &&
+        action.botId !== APP_ADVISOR_BOT_ID &&
+        action.sidebarGroupName !== undefined
+      )
+        return "A Bot's prompt action can't set sidebarGroupName yet.";
       if (
         action.workEntryId !== undefined &&
         !isNonEmptyString(action.workEntryId)

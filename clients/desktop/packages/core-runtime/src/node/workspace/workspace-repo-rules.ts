@@ -6,6 +6,10 @@ import type {
   CoreWorkspaceRepoRulesErrorCode,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
+import {
+  isStorageOutcomeUnknownError,
+  StorageWriteRefusedError,
+} from '../../storage';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { repoRulesPolicyErrorCode, type RepoRulesPolicy } from './repo-rules';
 
@@ -83,7 +87,12 @@ const ERROR_KINDS: Record<CoreWorkspaceRepoRulesErrorCode, CanopyErrorKind> = {
   'core.workspace.repoRules.checkoutChanged': 'conflict',
   'core.workspace.repoRules.policyTooLarge': 'resource_exhausted',
   'core.workspace.repoRules.saveFailed': 'internal',
+  'core.workspace.repoRules.outcomeUnknown': 'unavailable',
 };
+
+/** A saved policy may or may not persist; a retry is refused as changed. */
+export const REPO_RULES_OUTCOME_UNKNOWN_MESSAGE =
+  'Your rule settings may already be saved. Scan again before changing them.';
 
 // The original error stays the runtime cause so in-process projections can
 // rethrow it with its exact message. Unclassified failures stay untyped and
@@ -92,6 +101,29 @@ function typedError(
   error: unknown,
   binding: CoreWorkspaceRepoRulesBinding,
 ): unknown {
+  // The policy file is in place but its folder flush failed (CAN-4735).
+  if (isStorageOutcomeUnknownError(error))
+    return new CanopyOperationError(
+      {
+        kind: ERROR_KINDS['core.workspace.repoRules.outcomeUnknown'],
+        code: 'core.workspace.repoRules.outcomeUnknown',
+        message: REPO_RULES_OUTCOME_UNKNOWN_MESSAGE,
+        retry: { kind: 'never' },
+      },
+      // In-process projections rethrow this cause, so it carries the copy.
+      new Error(REPO_RULES_OUTCOME_UNKNOWN_MESSAGE),
+    );
+  // Electron main no longer owns the policy row (CAN-4735).
+  if (error instanceof StorageWriteRefusedError)
+    return new CanopyOperationError(
+      {
+        kind: 'capability_unavailable',
+        message: error.message,
+        details: { namespaceId: error.namespaceId, reason: error.reason },
+        retry: { kind: 'never' },
+      },
+      error,
+    );
   if (!(error instanceof Error) || !error.message) return error;
   const code = repoRulesPolicyErrorCode(error) ?? binding.errorCode?.(error);
   if (!code) return error;

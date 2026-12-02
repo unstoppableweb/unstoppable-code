@@ -25,6 +25,7 @@ import {
   resolveLaneForTarget,
   resolveBillingSeed,
   resolvePersistedDefaultChatInterfaceMode,
+  configuredBotStartSelection,
   resolveTabDefaults,
 } from '../defaults';
 import { getPersistedClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
@@ -412,7 +413,7 @@ export const createDiscoverySlice: StateCreator<
       !antigravityTransition &&
       !(
         modelIsOurs &&
-        (modelDefaults?.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL) ===
+        configuredBotStartSelection(modelDefaults).model ===
           DEFAULT_APP_ADVISOR_MODEL &&
         advisorLane?.outcome === 'resolved' &&
         !advisorLane.provisional &&
@@ -441,8 +442,13 @@ export const createDiscoverySlice: StateCreator<
     if (modelIsOurs && nextModel && !nextProviderType) return;
     const restampsAntigravity =
       antigravityTransition || nextProviderType === 'antigravity';
+    // A Bot home's model and level are ONE selection (CAN-7405): a re-stamp
+    // takes both from it, so the level the composer shows is the level the
+    // send carries in `modelConfig`. Only a level the person picked is kept.
+    const levelFollowsRestamp =
+      restampsAntigravity || isBotProjectId(sel.projectId);
     const restampedThinking =
-      restampsAntigravity && activeTab.thinkingLevelExplicit && nextModel
+      levelFollowsRestamp && activeTab.thinkingLevelExplicit && nextModel
         ? clampThinkingLevelForModel(activeTab.thinkingLevel, nextModel)
         : undefined;
     const nextThinking = modelIsOurs
@@ -529,9 +535,10 @@ export const createDiscoverySlice: StateCreator<
           modelConfigForProviderSupportsFastMode(nextProviderType ?? 'claude')
             ? codexSpeedFields(tabRequestedCodexSpeed(activeTab))
             : {}),
-          // Gemini reconciliation uses the same effort for display and dispatch.
-          // Other lane changes retain the existing per-tab config behavior.
-          ...(restampsAntigravity
+          // Gemini reconciliation and Bot homes use the same effort for display
+          // and dispatch. Other lane changes retain the existing per-tab config
+          // behavior.
+          ...(levelFollowsRestamp
             ? { thinkingLevel: nextThinking }
             : activeTab.modelConfig?.thinkingLevel && nextModel
               ? {

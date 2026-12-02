@@ -124,7 +124,7 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 29;
+export const REMOTE_PROTOCOL_VERSION = 30;
 
 /**
  * The first protocol a desktop controller reads `refusedSend` at: a send the
@@ -530,6 +530,13 @@ export const HelloResultSchema = z.object({
        * Absent means unsupported.
        */
       webPreview: WebPreviewHostFeatureSchema.optional(),
+      /**
+       * The host serves conversational voice calls to this mobile controller
+       * (`voice-call:signal`, `voice-call:event`). Sent to mobile controllers
+       * only, and only while the host has calls turned on. Absent means
+       * unsupported.
+       */
+      voiceCall: z.boolean().optional(),
       /**
        * The host admitted this desktop controller in one-window mode and
        * serves it the channels of these capabilities only

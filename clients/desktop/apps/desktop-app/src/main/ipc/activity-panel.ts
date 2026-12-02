@@ -10,7 +10,7 @@ import {
 } from '../canopy-runtime/worker-git-local-mutations-dispatch';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { realpathSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { open, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -393,6 +393,28 @@ function resolveRepoPath(
   return worktreePath;
 }
 
+/**
+ * {@link resolveRepoPath} for a read or write in a multi-repo task's
+ * checkout: `repos/<id>` must also resolve inside the worktree before Git
+ * runs there, since a symlinked repository folder would point it at another
+ * checkout on this computer (CAN-8656).
+ */
+async function resolveContainedRepoPath(
+  worktreePath: string,
+  projectId: string,
+  repoId?: string,
+): Promise<string> {
+  const repoPath = resolveRepoPath(worktreePath, projectId, repoId);
+  if (repoPath === worktreePath) return repoPath;
+  const [root, repo] = await Promise.all([
+    realpath(worktreePath),
+    realpath(repoPath),
+  ]);
+  if (!isPathInside(root, repo)) throw new Error('Invalid repoId');
+  // Git runs in the path that was checked, not an alias of it.
+  return repo;
+}
+
 function sortByPath(files: ChangedFileInfo[]): ChangedFileInfo[] {
   return files.sort((left, right) =>
     `${left.repoName ?? ''}/${left.path}`.localeCompare(
@@ -742,7 +764,7 @@ export function registerActivityPanelHandlers(
         request.projectId,
         request.worktreeId,
       );
-      const repoPath = resolveRepoPath(
+      const repoPath = await resolveContainedRepoPath(
         worktreePath,
         request.projectId,
         request.repoId,
@@ -827,7 +849,7 @@ export function registerActivityPanelHandlers(
         request.projectId,
         request.worktreeId,
       );
-      const repoPath = resolveRepoPath(
+      const repoPath = await resolveContainedRepoPath(
         worktreePath,
         request.projectId,
         request.repoId,
@@ -880,7 +902,7 @@ export function registerActivityPanelHandlers(
         request.projectId,
         request.worktreeId,
       );
-      const repoPath = resolveRepoPath(
+      const repoPath = await resolveContainedRepoPath(
         worktreePath,
         request.projectId,
         request.repoId,

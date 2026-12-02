@@ -63,6 +63,20 @@ export function ownerKeyForOrganizationId(
  * incrementing request id (which orders requests *within* one organization),
  * that is the same guarantee the pre-split refs gave.
  */
+/**
+ * The dialog's identity: a new project, worktree or container type is a new
+ * dialog, so the modal remounts and keeps nothing from the last target.
+ */
+export function shareModalKey(target: {
+  projectId: string;
+  worktreeId: string;
+  containerType: string;
+}): string {
+  return [target.projectId, target.worktreeId, target.containerType].join(
+    '\u0000',
+  );
+}
+
 export interface ShareRequestScope {
   cancelledRef: MutableRefObject<boolean>;
   /** The active owner key (see {@link organizationIdForOwnerKey}). */

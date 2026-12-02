@@ -1,6 +1,13 @@
 import { type StatusGlyphState } from '../lib/status-glyph';
 import { StatusGlyph } from '../primitives/StatusGlyph';
-import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type JSX,
+  type SyntheticEvent,
+} from 'react';
 import { BADGE_HOVER_CARD_SURFACE } from './ChatPreviewPopover';
 import { HoverCard } from '../primitives/HoverCard';
 import { Stack } from '../primitives/Stack';
@@ -99,9 +106,13 @@ function pipelineEntryStatusColor(
  */
 const MAX_VISIBLE_ENTRIES = 3;
 
+function stopPropagation(event: SyntheticEvent): void {
+  event.stopPropagation();
+}
+
 /**
  * Grace period hosts should wait before tearing the popover down after the
- * pointer leaves the badge, so it can travel the gap into a scrollable list.
+ * pointer leaves the badge, so it can travel the gap into the popover.
  */
 export const PIPELINE_POPOVER_HIDE_DELAY_MS = 160;
 
@@ -112,14 +123,12 @@ export interface PipelineStatusPopoverProps {
   /** Stable target used by the host badge's keyboard navigation. */
   listId?: string;
   /**
-   * Fired when the pointer enters the scrollable entry list. Hosts cancel
-   * their pending hide here so the list stays open long enough to scroll.
-   * Only fires while the list is actually scrollable — a short list keeps the
-   * popover fully click-through.
+   * Fired when the pointer enters the popover. Hosts cancel their pending
+   * hide here so the pointer can move from the badge onto the popover.
    */
-  onListMouseEnter?: () => void;
-  /** Fired when the pointer leaves the scrollable entry list. */
-  onListMouseLeave?: () => void;
+  onPopoverMouseEnter?: () => void;
+  /** Fired when the pointer leaves the popover. */
+  onPopoverMouseLeave?: () => void;
   /** Fired when keyboard focus enters the scrollable entry list. */
   onListFocus?: () => void;
   /** Fired when keyboard focus leaves the scrollable entry list. */
@@ -135,8 +144,8 @@ export function PipelineStatusPopover({
   entries,
   status,
   listId,
-  onListMouseEnter,
-  onListMouseLeave,
+  onPopoverMouseEnter,
+  onPopoverMouseLeave,
   onListFocus,
   onListBlur,
   onListDismiss,
@@ -232,8 +241,18 @@ export function PipelineStatusPopover({
       dataTestId="pipeline-status-popover"
       {...BADGE_HOVER_CARD_SURFACE}
       surfaceClassName="min-w-40 max-w-65"
+      interactive
+      onMouseEnter={onPopoverMouseEnter}
+      onMouseLeave={onPopoverMouseLeave}
       content={
-        <Stack gap="tight">
+        // The card is portaled, but React still bubbles its events to the
+        // row; a press here must not select, drag, or open the row's menu.
+        <Stack
+          gap="tight"
+          onPointerDown={stopPropagation}
+          onClick={stopPropagation}
+          onContextMenu={stopPropagation}
+        >
           {/* Header stays put; only the entry list below it scrolls. */}
           <div
             className="text-3xs font-semibold fg-secondary"
@@ -256,26 +275,9 @@ export function PipelineStatusPopover({
               aria-label={isScrollable ? 'Workflow runs' : undefined}
               tabIndex={isScrollable ? 0 : undefined}
               className={`grid grid-cols-1 content-start gap-1.5${
-                isScrollable ? ' pointer-events-auto overflow-y-auto pr-1' : ''
+                isScrollable ? ' overflow-y-auto pr-1' : ''
               }`}
               style={isScrollable ? { maxHeight: listMaxHeight } : undefined}
-              onMouseEnter={isScrollable ? onListMouseEnter : undefined}
-              onMouseLeave={isScrollable ? onListMouseLeave : undefined}
-              onPointerDown={
-                isScrollable
-                  ? (event): void => event.stopPropagation()
-                  : undefined
-              }
-              onClick={
-                isScrollable
-                  ? (event): void => event.stopPropagation()
-                  : undefined
-              }
-              onContextMenu={
-                isScrollable
-                  ? (event): void => event.stopPropagation()
-                  : undefined
-              }
               onFocus={(): void => {
                 listHasFocusRef.current = true;
                 onListFocus?.();

@@ -118,6 +118,7 @@ import {
   assertChatPairingAuthorized,
   ChatDispatchOutcomeError,
   ChatSendAuthorizationRevokedError,
+  ChatSendPromptWithdrawnError,
   getChatDispatchAuthorization,
   getChatDispatchOutcomeAction,
   type AuthorizedChatDispatch,
@@ -421,6 +422,11 @@ interface HostQueuedMessage extends PersistedHostQueuedMessage {
    * after a restart has none (CAN-7877).
    */
   canCommit?: ChatPairingCheck;
+  /**
+   * Host-only: read back from durable storage with #11341's remoteInput mark,
+   * so no live pairing check exists for its sender. Never saved or shown.
+   */
+  heldRemote?: true;
 }
 
 interface QueuedWatcherPart {
@@ -433,6 +439,20 @@ interface QueuedWatcherPart {
 }
 
 interface ChatQueueEntry {
+  /**
+   * Rows another operation owns until its durable write commits. Hydration
+   * leaves them alone. They are a pairing-checked send or restore, whose
+   * commit adds the one live row with its sender's check (CAN-8526), and a
+   * steered row between its splice and its claim's queue write (CAN-8498).
+   */
+  reservedRowIds?: Set<string>;
+  /**
+   * The reserved rows that are arriving: a guarded send or restore whose
+   * durable save may have landed before its live row. A writer keeps such an
+   * id where the durable queue already has it, and never adds one. A steered
+   * row is leaving, and is never kept (CAN-8526).
+   */
+  arrivingRowIds?: Set<string>;
   /** Chat identity for activity-driven phase refreshes; never a request payload. */
   readonly target: ChatQueueTarget;
   operationEpoch?: number;
@@ -596,6 +616,11 @@ export interface ChatQueueServiceDependencies {
     canSteerNow: () => boolean,
     claimed: () => void,
   ): Promise<GeneratedSteeringResult>;
+  /** Releases a refused steer's restore marker once the queue's restore settles (CAN-8550). */
+  releaseSteerRestoration?(
+    target: { projectId: string; worktreeId: string; chatId: string },
+    rowId: string,
+  ): Promise<void>;
   dispatch(
     request: ChatSendMessageRequest,
     origin: ChatQueueOrigin,
@@ -741,6 +766,18 @@ function chatTurnScope(target: ChatQueueTarget): ChatQueueTarget {
 
 function chatQueueRowKey(target: ChatQueueTarget, rowId: string): string {
   return `${chatQueueKey(target)}:${rowId}`;
+}
+
+/** The queue with `message` added where `insertQueuedMessage` puts it. */
+function withQueuedMessage(
+  queue: readonly HostQueuedMessage[],
+  message: HostQueuedMessage,
+): HostQueuedMessage[] {
+  return [...queue, message].sort(
+    (left, right) =>
+      Number(isInternalChatRequest(left.request)) -
+      Number(isInternalChatRequest(right.request)),
+  );
 }
 
 function prioritizeQueue(entry: ChatQueueEntry): void {
@@ -990,6 +1027,17 @@ function watcherPartsForMessage(
   return part ? [part] : undefined;
 }
 
+/**
+ * The one test of a held remote row (CAN-7947): a row another computer
+ * queued, read back from durable storage, has no live pairing check and its
+ * sender can't be re-authorized from a later session. Every path that can
+ * claim, send, steer or merge a queued row goes through this; the steer path
+ * census lists them.
+ */
+function isHeldRemoteRow(message: HostQueuedMessage): boolean {
+  return message.heldRemote === true;
+}
+
 function mergeableWatcherParts(
   previous: HostQueuedMessage,
   next: HostQueuedMessage,
@@ -1005,7 +1053,8 @@ function mergeableWatcherParts(
         row.watcherConsolidationBoundary ||
         // A remote send's row carries its own pairing check (CAN-7877): it
         // never merges, so no row ever mixes input under different checks.
-        row.canCommit !== undefined,
+        row.canCommit !== undefined ||
+        isHeldRemoteRow(row),
     ) ||
     previous.origin !== next.origin ||
     previous.requiredAccountProxyConnectionId !==
@@ -1121,6 +1170,7 @@ function canSteerQueuedMessage(
     entry.worktreeSetupHold !== undefined ||
     entry.backgroundWorkHold?.has(message.id) === true ||
     message.ordinaryOnly === true ||
+    isHeldRemoteRow(message) ||
     message.editLocked ||
     message.watcherParts ||
     isGeneratedInputRequest(message.request) ||
@@ -1436,6 +1486,10 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
       claimed,
     );
   },
+  releaseSteerRestoration: async (target, rowId) => {
+    const { getChatStateService } = await import('./chat-state-service');
+    getChatStateService().inputDelivery.releaseSteerRestoration(target, rowId);
+  },
   steerQueuedGenerated: async (
     request,
     origin,
@@ -1603,6 +1657,7 @@ export class ChatQueueService {
     return entry.queue.findIndex(
       (message) =>
         !message.watcherDeliveryHeld &&
+        !isHeldRemoteRow(message) &&
         !entry.backgroundWorkHold?.has(message.id),
     );
   }
@@ -1715,6 +1770,7 @@ export class ChatQueueService {
     const untried = entry.queue.filter((candidate) => {
       if (
         candidate.ordinaryOnly === true ||
+        isHeldRemoteRow(candidate) ||
         candidate.watcherDeliveryHeld !== undefined ||
         entry.backgroundWorkHold?.has(candidate.id) === true ||
         entry.externalRetryParked === candidate.id ||
@@ -1883,6 +1939,10 @@ export class ChatQueueService {
         throw error;
       }
     } finally {
+      // Its refused steer's restore marker, held until this restore settled.
+      void this.dependencies
+        .releaseSteerRestoration?.(target, steeredRequest.userMessageId)
+        .catch(() => undefined);
       if (entry.recoveryOwner === owner) {
         delete entry.recoveryOwner;
         entry.recoveryInFlight = false;
@@ -1912,6 +1972,7 @@ export class ChatQueueService {
       entry.queue.includes(message) &&
       entry.creditHold === undefined &&
       message.ordinaryOnly !== true &&
+      !isHeldRemoteRow(message) &&
       message.watcherDeliveryHeld === undefined &&
       !entry.backgroundWorkHold?.has(message.id) &&
       entry.externalRetryParked !== message.id &&
@@ -1965,6 +2026,7 @@ export class ChatQueueService {
         !isInternalChatRequest(message.request) ||
         entry.queue[0] === message) &&
       message.ordinaryOnly !== true &&
+      !isHeldRemoteRow(message) &&
       message.watcherDeliveryHeld === undefined &&
       !entry.backgroundWorkHold?.has(message.id) &&
       entry.externalRetryParked !== message.id &&
@@ -3594,6 +3656,10 @@ export class ChatQueueService {
           );
         }
       } finally {
+        // Its refused steer's restore marker, held until this restore settled.
+        void this.dependencies
+          .releaseSteerRestoration?.(request, request.userMessageId)
+          .catch(() => undefined);
         if (entry.recoveryOwner === owner) {
           delete entry.recoveryOwner;
           entry.recoveryInFlight = false;
@@ -4413,8 +4479,11 @@ export class ChatQueueService {
     if (!entry || !message) {
       // Existing-channel terminal-local edits are canonical input policy, not IPC policy.
       const { getChatStateService } = await import('./chat-state-service');
+      // A terminal's retained input takes its origin in CAN-8335 PR B.
+      const { remoteInput: _remoteInput, ...terminalRequest } = request;
+      void _remoteInput;
       return getChatStateService().editRetainedTerminalAgentInput(
-        request,
+        terminalRequest,
         guard,
         canCommit,
       );
@@ -4440,6 +4509,9 @@ export class ChatQueueService {
             }
           : {}),
         ...(request.inputMode ? { inputMode: request.inputMode } : {}),
+        // Another computer's edit marks the row (CAN-8335); an edit never
+        // unmarks one.
+        ...(request.remoteInput === true ? { remoteInput: true as const } : {}),
       };
       delete row.watcherParts;
       delete row.request.watcherPartSnapshots;
@@ -4488,7 +4560,26 @@ export class ChatQueueService {
         );
         if (persistence) await persistence;
       } catch (error) {
-        message.request = previousRequest;
+        // The edit never changes an ordinary row's plugin fields: keep them,
+        // so a plugin change made while this save was pending stays. Generated
+        // input takes no plugin change, so it gets its own back (CAN-8601).
+        const {
+          pluginSelections: _pluginSelections,
+          deferredToolsAllowed: _deferredToolsAllowed,
+          ...restored
+        } = previousRequest;
+        void _pluginSelections;
+        void _deferredToolsAllowed;
+        const { pluginSelections, deferredToolsAllowed } = message.request;
+        message.request = isGeneratedInputRequest(previousRequest)
+          ? previousRequest
+          : {
+              ...restored,
+              ...(pluginSelections === undefined ? {} : { pluginSelections }),
+              ...(deferredToolsAllowed === undefined
+                ? {}
+                : { deferredToolsAllowed }),
+            };
         if (previousRevision === undefined) delete message.revision;
         else message.revision = previousRevision;
         if (previousWatcherParts) message.watcherParts = previousWatcherParts;
@@ -4744,6 +4835,9 @@ export class ChatQueueService {
     if (!entry) return 'not_found';
     const message = entry.queue.find((candidate) => candidate.id === entryId);
     if (!message) return 'not_found';
+    // Nothing re-authorizes a held remote row; it is refused before any turn
+    // is interrupted (CAN-7947). Clearing the hold locally is PR 2.
+    if (isHeldRemoteRow(message)) return 'busy';
     // A row behind a worktree setup hold is locked from Run now
     // (`forceLocked`): its worktree has no checkout until setup ends.
     if (entry.worktreeSetupHold !== undefined) return 'busy';
@@ -5187,7 +5281,18 @@ export class ChatQueueService {
     entryId: string,
     receipt: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7947). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    // Like Run now, a steer starts from the queue a pending pairing-checked
+    // save leaves, and is refused once its controller is unpaired.
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
+    assertChatPairingAuthorized(canCommit);
     const entry = this.entries.get(chatQueueKey(target));
     const index =
       entry?.queue.findIndex((message) => message.id === entryId) ?? -1;
@@ -5222,9 +5327,19 @@ export class ChatQueueService {
     )
       return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
+    assertChatPairingAuthorized(canCommit);
     entry.recoveryInFlight = true;
     const wait = this.beginRecoveryWait(entry, 'chat_queue.steer_queued');
     entry.queue.splice(current, 1);
+    // Its durable copy remains until the claim's queue write commits, or
+    // until a refused steer puts the row back.
+    (entry.reservedRowIds ??= new Set()).add(message.id);
+    const releaseRow = (): void => {
+      entry.reservedRowIds?.delete(message.id);
+      // A state read that captured the old queue may still be hydrating; the
+      // known id is pruned only after every overlapping read has ended.
+      entry.persistedInputIds.add(message.id);
+    };
     this.clearBackgroundWorkHold(entry, message.id);
     let claimed = false;
     let restoredDurably = false;
@@ -5247,9 +5362,13 @@ export class ChatQueueService {
           // restore this same row as ordinary queued input.
           entry.recoveryInFlight = false;
           this.finishRecoveryWait(entry, wait);
-          this.broadcastBestEffort(target, entry);
+          this.broadcastBestEffort(target, entry, true, releaseRow);
         },
         message.origin,
+        'restore',
+        // The controller steering now and the sender that queued the row:
+        // either one unpaired stops the steer (CAN-7947).
+        { actor: canCommit, row: message.canCommit },
       );
       return 'applied';
     } catch (error) {
@@ -5292,6 +5411,9 @@ export class ChatQueueService {
           // row is sent now if no turn holds the gate, or at that turn's
           // terminal.
           suppressDrain = false;
+          // Not reported as applied to a controller unpaired meanwhile: the
+          // row stays queued under its own sender's check (CAN-7947).
+          assertChatPairingAuthorized(canCommit);
           return 'applied';
         }
         if (hasOrdinarySteerFallback(error)) {
@@ -5301,6 +5423,7 @@ export class ChatQueueService {
       }
       throw error;
     } finally {
+      if (!claimed) releaseRow();
       entry.recoveryInFlight = false;
       this.finishRecoveryWait(entry, wait);
       this.broadcastBestEffort(target, entry, restoredDurably);
@@ -5333,6 +5456,8 @@ export class ChatQueueService {
       waitForQueue?: boolean;
       allowUncertain?: true;
       continuation?: { attemptId: string; epoch: number };
+      /** A remote sender's live pairing check, kept on the restored row (CAN-7947). */
+      canCommit?: ChatPairingCheck;
     },
   ): Promise<void> {
     const restorationKey = `${chatQueueKey(request)}:${rowId}:${receipt?.commandId ?? ''}`;
@@ -5422,6 +5547,7 @@ export class ChatQueueService {
           waitForQueue?: boolean;
           allowUncertain?: true;
           continuation?: { attemptId: string; epoch: number };
+          canCommit?: ChatPairingCheck;
         }
       | undefined,
   ): Promise<void> {
@@ -5474,8 +5600,13 @@ export class ChatQueueService {
       origin,
       enqueuedAtMs: this.dependencies.now(),
       ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
+      ...(options?.canCommit ? { canCommit: options.canCommit } : {}),
     };
-    this.insertQueuedMessage(entry, message);
+    const canCommit = options?.canCommit;
+    // A remote sender's row joins the live queue only once its
+    // pairing-checked save commits, so no other save can write it first
+    // (CAN-7947).
+    if (!canCommit) this.insertQueuedMessage(entry, message);
     try {
       if (request.watcherFired && request.watcherDeliveryId) {
         wait.phase('watcher_ingress');
@@ -5488,7 +5619,7 @@ export class ChatQueueService {
         }
       }
       wait.phase('queue_persistence');
-      await this.broadcast(request, entry, {
+      const restoreMutation: ChatQueuePersistenceMutation = {
         type: 'restore-input',
         rowId,
         request,
@@ -5500,7 +5631,30 @@ export class ChatQueueService {
           : {}),
         ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
         ...(receipt ? { commandResult: receipt } : {}),
-      });
+      };
+      if (canCommit) {
+        while (entry.guardedSave) await entry.guardedSave;
+        (entry.reservedRowIds ??= new Set()).add(rowId);
+        (entry.arrivingRowIds ??= new Set()).add(rowId);
+        try {
+          const persistence = this.commitGuarded(
+            request,
+            entry,
+            withQueuedMessage(entry.queue, message),
+            restoreMutation,
+            canCommit,
+            () => {
+              // Exactly one live row, the one carrying the sender's check.
+              entry.queue = entry.queue.filter((r) => r.id !== rowId);
+              this.insertQueuedMessage(entry, message);
+            },
+          );
+          if (persistence) await persistence;
+        } finally {
+          entry.reservedRowIds?.delete(rowId);
+          entry.arrivingRowIds?.delete(rowId);
+        }
+      } else await this.broadcast(request, entry, restoreMutation);
     } catch (error) {
       entry.queue = entry.queue.filter((r) => r !== message);
       throw error;
@@ -5546,6 +5700,7 @@ export class ChatQueueService {
       entry.creditHold = { funded: false };
     if (
       entry.persistedInputIds.has(rowId) ||
+      entry.reservedRowIds?.has(rowId) === true ||
       entry.dispatching?.id === rowId ||
       entry.queue.some((message) => message.id === rowId)
     )
@@ -5571,6 +5726,7 @@ export class ChatQueueService {
         enqueuedAtMs,
         ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
         ...(creditRefused ? { creditRefused: true } : {}),
+        ...(request.remoteInput === true ? { heldRemote: true } : {}),
         ...(requiredAccountProxyConnectionId !== undefined
           ? { requiredAccountProxyConnectionId }
           : {}),
@@ -5779,20 +5935,18 @@ export class ChatQueueService {
       });
       return;
     }
-    entry.queue = entry.queue.map((message) =>
-      isGeneratedInputRequest(message.request)
-        ? message
-        : {
-            ...message,
-            request: {
-              ...message.request,
-              pluginSelections,
-              ...(typeof deferredToolsAllowed === 'boolean'
-                ? { deferredToolsAllowed }
-                : {}),
-            },
-          },
-    );
+    // In place: a row's edit-lock owner and saves are keyed by the row, so a
+    // copy could never be unlocked by the acquisition that locked it.
+    for (const message of entry.queue) {
+      if (isGeneratedInputRequest(message.request)) continue;
+      message.request = {
+        ...message.request,
+        pluginSelections,
+        ...(typeof deferredToolsAllowed === 'boolean'
+          ? { deferredToolsAllowed }
+          : {}),
+      };
+    }
     this.clearBackgroundWorkHold(entry);
     this.broadcastBestEffort(target, entry);
     this.markSteeringEligibility(entry);
@@ -5804,6 +5958,27 @@ export class ChatQueueService {
    * BOTS-56: the worktrees of `projectId` that hold a queue entry, for a
    * caller that freezes each with {@link beginWorktreeDeletion}.
    */
+  /**
+   * Per chat, the guarded sends and restores whose live rows are still
+   * arriving. Recovery keeps their ids where the durable queue has them
+   * (CAN-8526).
+   */
+  public arrivingRowIds(
+    projectId: string,
+    worktreeId: string,
+  ): Map<string, ReadonlySet<string>> {
+    const arriving = new Map<string, ReadonlySet<string>>();
+    for (const entry of this.entries.values()) {
+      if (
+        entry.target.projectId === projectId &&
+        entry.target.worktreeId === worktreeId &&
+        entry.arrivingRowIds?.size
+      )
+        arriving.set(entry.target.chatId, new Set(entry.arrivingRowIds));
+    }
+    return arriving;
+  }
+
   public worktreeIdsWithEntries(projectId: string): string[] {
     const ids = new Set<string>();
     this.entries.forEach((entry) => {
@@ -6756,6 +6931,20 @@ export class ChatQueueService {
                 lastErrorMessage: error.message,
               },
         );
+        this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
+      // A replay of a send whose prompt was withdrawn can never be sent:
+      // cancel it with its message rather than retry and park it.
+      if (
+        error instanceof ChatSendPromptWithdrawnError &&
+        entry.discardedForDeletion !== true
+      ) {
+        await this.persistRestoredQueueUntilDurable(message.request, entry, {
+          type: 'cancel',
+          request: message.request,
+          lastErrorMessage: error.message,
+        });
         this.releaseWatcherAuthority(message.request);
         return 'refused';
       }
@@ -7999,6 +8188,13 @@ export class ChatQueueService {
       'queued',
       message.id,
     );
+    // A guarded row goes live only once its save commits. Hydration leaves
+    // its durable copy to that commit meanwhile, even after a finished read
+    // prunes the id (CAN-8526).
+    if (canCommit) {
+      (entry.reservedRowIds ??= new Set()).add(message.id);
+      (entry.arrivingRowIds ??= new Set()).add(message.id);
+    }
     try {
       const persistence = canCommit
         ? this.commitGuarded(
@@ -8023,6 +8219,11 @@ export class ChatQueueService {
         this.broadcastBestEffort(target, entry);
       }
       throw error;
+    } finally {
+      if (canCommit) {
+        entry.reservedRowIds?.delete(message.id);
+        entry.arrivingRowIds?.delete(message.id);
+      }
     }
     if (
       message.ordinaryOnly !== true &&
@@ -8350,7 +8551,10 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     persist = true,
+    /** Called once the write settles, whether it commits or fails. */
+    settled?: () => void,
   ): void {
+    let pending: Promise<void> | undefined;
     try {
       if (!persist) {
         if (entry.broadcastPersistencePending === true) {
@@ -8366,7 +8570,7 @@ export class ChatQueueService {
       }
       const persistence = this.broadcast(target, entry);
       if (persistence) {
-        void persistence.catch((error: unknown) => {
+        pending = persistence.catch((error: unknown) => {
           logMainProcessWarn(
             '[chat-queue] Refusing to broadcast queue state before canonical persistence:',
             error,
@@ -8379,6 +8583,8 @@ export class ChatQueueService {
         error,
       );
     }
+    if (pending) void pending.then(settled);
+    else settled?.();
   }
 }
 

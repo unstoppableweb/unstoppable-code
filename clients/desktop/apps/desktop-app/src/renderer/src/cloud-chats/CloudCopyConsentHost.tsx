@@ -22,6 +22,8 @@ export interface CloudCopyConsentRequest {
   /** The web core entry to select: the cloud copy, not the desktop entry. */
   readonly onDone: (cloudEntryId: string) => void;
   readonly onCancel: () => void;
+  /** The picker's document, so consent opens in the same window. */
+  readonly ownerDocument?: Document;
 }
 
 const REFUSALS: Record<
@@ -51,6 +53,7 @@ export function CloudCopyConsentHost({
   accountId,
   onDone,
   onCancel,
+  ownerDocument,
 }: CloudCopyConsentRequest): JSX.Element {
   const entry = row.localEntry;
   const kind =
@@ -117,6 +120,7 @@ export function CloudCopyConsentHost({
         confirmLabel="Close"
         onConfirm={onCancel}
         onCancel={onCancel}
+        {...(ownerDocument === undefined ? {} : { ownerDocument })}
       />
     );
 
@@ -183,6 +187,7 @@ export function CloudCopyConsentHost({
       }}
       onAdd={add}
       onClose={onCancel}
+      {...(ownerDocument === undefined ? {} : { ownerDocument })}
     />
   );
 }

@@ -14,6 +14,10 @@
 // and a refused send leaves the window alone. Everything else here is
 // unchanged from the capture.
 //
+// CAN-7405 adds the model an Orchestrator automation that names none starts
+// on with Labs › Bots on: the Default Bot model, through the same stored
+// profile replacement as #10559.
+//
 // #10559 adds the model of a scheduled Cowork prompt that names none: the
 // same real service runs a native `standalone_prompt`. For those tests only,
 // the preferences file is replaced by the real normalization of a stored
@@ -30,6 +34,7 @@ import type {
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
 import type * as Types from '@canopy/desktop-shared/types';
+import type * as BotsGate from '../../bots/gate';
 import type * as CatalogFacts from '@canopy/desktop-shared/node/preferences/catalog-model-facts';
 import type * as NormalizationEnvironment from '@canopy/desktop-shared/node/preferences/normalization-environment';
 import type * as NormalizePreferences from '@canopy/desktop-shared/node/preferences/normalize-preferences';
@@ -224,6 +229,12 @@ jest.mock('../automation-send', () => ({
 // sends, D11 agent settings, an Agent-route pin), so the gate is open unless
 // a test closes it.
 const mockGate: { open: boolean } = { open: true };
+// Labs › Bots (CAN-7405). Off, the real gate's answer in a test.
+const mockBots: { on: boolean } = { on: false };
+jest.mock('../../bots/gate', () => ({
+  ...jest.requireActual<typeof BotsGate>('../../bots/gate'),
+  isBotsExperimentEnabled: (): boolean => mockBots.on,
+}));
 jest.mock('../native-chat-dispatch', () => {
   const actual = jest.requireActual<typeof NativeChatDispatch>(
     '../native-chat-dispatch',
@@ -316,6 +327,7 @@ beforeEach(async () => {
   mockPort.workEntryIds = [];
   mockWindow.selectionFails = false;
   mockGate.open = true;
+  mockBots.on = false;
   delete mockModel.stored;
   delete mockModel.lane;
   mockModel.ollama = [];
@@ -599,5 +611,47 @@ describe('a scheduled Cowork prompt that names no model, on a saved local defaul
 
     expect(sentModels()).toEqual(['opus[1m]']);
     expect(mockModel.laneCalls).toEqual(['chat']);
+  });
+});
+
+describe('an Orchestrator automation that names no model, with Labs › Bots on (CAN-7405)', () => {
+  // A seeded Default Bot model the person chose apart from the Orchestrator's.
+  const STORED = {
+    appAdvisorModel: 'opus[1m]',
+    appAdvisorThinkingLevel: 'high',
+    defaultBotProvider: 'claude',
+    defaultBotModelByProvider: {
+      claude: { model: 'sonnet', thinkingLevel: 'low' },
+      codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+      aiCredits: null,
+    },
+  };
+
+  async function sentSelection(model?: string): Promise<unknown> {
+    mockModel.stored = STORED;
+    await seed(advisorActivity(model === undefined ? {} : { model }));
+    configure();
+    expect(await runToEnd()).toMatchObject({ status: 'success' });
+    return mockSends.map(({ options }) => options.newChatSeed);
+  }
+
+  it('starts the chat on the Default Bot model and thinking level', async () => {
+    mockBots.on = true;
+    expect(await sentSelection()).toMatchObject([
+      { model: 'sonnet', modelConfig: { thinkingLevel: 'low' } },
+    ]);
+  });
+
+  it('keeps the Orchestrator model with Bots off', async () => {
+    expect(await sentSelection()).toMatchObject([
+      { model: 'opus[1m]', modelConfig: { thinkingLevel: 'high' } },
+    ]);
+  });
+
+  it('keeps a model the automation names', async () => {
+    mockBots.on = true;
+    expect(await sentSelection('opus[1m]')).toMatchObject([
+      { model: 'opus[1m]', modelConfig: { thinkingLevel: 'high' } },
+    ]);
   });
 });

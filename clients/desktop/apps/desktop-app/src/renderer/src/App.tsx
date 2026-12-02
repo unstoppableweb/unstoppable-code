@@ -192,6 +192,7 @@ import { useInAppNotificationPlacement } from './lib/useInAppNotificationPlaceme
 import { WatcherDeliveryDeduplicator } from './lib/watcherDeliveryDeduplicator';
 import { WatcherDeliveryScheduler } from './lib/watcherDeliveryScheduler';
 import { installWorkspaceContextSelectionSync } from './lib/workspaceContextSelection';
+import { followWorkspaceContext } from './lib/followWorkspaceContext';
 import { canNavigateToWorktreeFromSidebarItems } from './lib/worktreeNavigation';
 import { useAppAdvisorStore } from './stores/appAdvisorStore';
 import { setMainContentCoveredByAppAdvisorDock } from './stores/appAdvisorDockCover';
@@ -217,6 +218,7 @@ import {
 import { useChatSidebarStore } from './stores/chatSidebarStore';
 import {
   initializeClaudeTerminalChatSync,
+  acknowledgeWorktreeChatPageEntry,
   initializeVisibleContextSync,
   useChatStore,
 } from './stores/chatStore';
@@ -245,7 +247,6 @@ import { useReleaseHighlightsStore } from './stores/releaseHighlightsStore';
 import { useSidebarPageHandoffStore } from './stores/sidebarPageHandoffStore';
 import { useSidebarStore } from './stores/sidebarStore';
 import { isWorkerUnsettled, useWorkersStore } from './stores/workersStore';
-import { useWorkspaceContextStore } from './stores/workspaceContextStore';
 import { useMemoryReportStore } from './stores/memoryReportStore';
 
 const staleChatCatchUpHost: StaleChatCatchUpHost = {
@@ -537,9 +538,6 @@ function App(): JSX.Element {
     (s) => s.loadEnabled,
   );
   const loadModelDefaults = useChatStore((s) => s.loadModelDefaults);
-  const acknowledgeSelectedWorktreeAttention = useChatStore(
-    (s) => s.acknowledgeSelectedWorktreeAttention,
-  );
   const activePage = useNavigationStore((s) => s.activePage);
   const mainReplayBlockClass = replayBlockClassFor(
     NAVIGATION_PAGE_REPLAY_PRIVACY[activePage],
@@ -852,10 +850,7 @@ function App(): JSX.Element {
   // Same shape for the Personal/organization context (CAN-2952): hydrate once,
   // then mirror every main-process broadcast so all windows agree.
   useEffect(() => {
-    void useWorkspaceContextStore.getState().hydrate();
-    const unsubscribe = window.api.workspaceContext.onChanged((broadcast) => {
-      useWorkspaceContextStore.getState().applyBroadcast(broadcast);
-    });
+    const unsubscribe = followWorkspaceContext();
     // Selection follows the context (CAN-2954): clear on the way into a
     // context, restore that context's last selection on the way back.
     const unsubscribeSelection = installWorkspaceContextSelectionSync();
@@ -1154,12 +1149,8 @@ function App(): JSX.Element {
   useEffect(() => {
     const previousActivePage = previousActivePageRef.current;
     previousActivePageRef.current = activePage;
-    if (activePage !== 'main' || previousActivePage === 'main') {
-      return;
-    }
-
-    acknowledgeSelectedWorktreeAttention();
-  }, [acknowledgeSelectedWorktreeAttention, activePage]);
+    acknowledgeWorktreeChatPageEntry(previousActivePage, activePage);
+  }, [activePage]);
 
   useLayoutEffect(() => {
     void window.api.loadPreferences().then((prefs) => {

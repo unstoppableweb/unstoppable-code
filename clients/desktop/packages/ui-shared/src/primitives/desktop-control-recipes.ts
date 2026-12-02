@@ -318,11 +318,12 @@ export const DESKTOP_CONTROL_RECIPES = {
         ? 'cursor-not-allowed fg-destructive'
         : 'fg-info hover:bg-destructive-subtle hover:fg-destructive'
     }`,
+  // The worktree name while its launch script runs: hover turns the name
+  // destructive, with no fill. A fill was clipped and faded by the subtitle
+  // line it sits in, which truncates with a fade (Slack, 2026-11-30).
   'worktree-stop-launch-label': (stopping: boolean) =>
-    `focus-ring -mx-1 inline-flex h-4 items-center rounded px-1 align-bottom leading-4 transition-colors ${
-      stopping
-        ? 'cursor-not-allowed fg-destructive'
-        : 'hover:bg-destructive-subtle hover:fg-destructive'
+    `focus-ring inline-flex h-4 items-center rounded-sm align-bottom leading-4 transition-colors ${
+      stopping ? 'cursor-not-allowed fg-destructive' : 'hover:fg-destructive'
     }`,
   'worktree-apply': (standalone: boolean) =>
     `focus-ring inline-flex items-center gap-2 ${standalone ? 'rounded-full' : 'rounded-l-full'} bg-info px-3 py-1.5 pointer-coarse:min-h-11 text-xs font-medium fg-emphasis disabled:opacity-60`,

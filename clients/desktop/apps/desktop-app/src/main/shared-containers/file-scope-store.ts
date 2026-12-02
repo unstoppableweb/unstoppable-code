@@ -554,13 +554,25 @@ export function writeSharedContainerFileScope(
  * carried through. A rewrite that would push a list past the cap is refused
  * before this scope is written, since normalization would truncate it.
  */
+/** Which of a worktree's note or prompt lists a rename's pre-add gave the new ID. */
+export interface ScopeItemIdPreAdd {
+  worktreeId: string;
+  included: boolean;
+  excluded: boolean;
+}
+
 async function rewriteScopeItemIds(
   projectId: string,
   worktreeId: string,
   kind: 'note' | 'prompt',
   itemId: string,
   rewrite: (ids: string[]) => string[],
-  onInstalled?: () => void,
+  // Runs once the scope is in place, with the lists as they were before.
+  onInstalled?: (before: { included: string[]; excluded: string[] }) => void,
+  lists: { included: boolean; excluded: boolean } = {
+    included: true,
+    excluded: true,
+  },
 ): Promise<void> {
   const filePath = getWorktreeShareFileScopePath(projectId, worktreeId);
   await withScopeFileWriteLock(filePath, async () => {
@@ -573,8 +585,8 @@ async function rewriteScopeItemIds(
         ? persisted.excludedNoteIds
         : persisted.excludedPromptIds) ?? [];
     if (!included.includes(itemId) && !excluded.includes(itemId)) return;
-    const nextIncluded = rewrite(included);
-    const nextExcluded = rewrite(excluded);
+    const nextIncluded = lists.included ? rewrite(included) : included;
+    const nextExcluded = lists.excluded ? rewrite(excluded) : excluded;
     if (
       new Set(nextIncluded).size > MAX_SHARED_CONTAINER_SELECTED_ITEM_IDS ||
       new Set(nextExcluded).size > MAX_SHARED_CONTAINER_SELECTED_ITEM_IDS
@@ -594,7 +606,7 @@ async function rewriteScopeItemIds(
             }),
       },
       undefined,
-      onInstalled,
+      () => onInstalled?.({ included, excluded }),
     );
   });
 }
@@ -645,15 +657,18 @@ export async function replaceSharedContainerScopeItemId(
   // the rename lands (CAN-4735). `preAdd` marks that first step, the only one
   // refused up front when a list is full. `onInstalled` runs each time a
   // worktree's scope is in place, so a caller knows whether a failure left
-  // anything written.
+  // anything written, and `onPreAdded` says which of its lists gained the new
+  // ID, so a failed rename takes it out of exactly those.
   {
     keepPrevious = false,
     preAdd = false,
     onInstalled,
+    onPreAdded,
   }: {
     keepPrevious?: boolean;
     preAdd?: boolean;
     onInstalled?: () => void;
+    onPreAdded?: (preAdd: ScopeItemIdPreAdd) => void;
   } = {},
 ): Promise<void> {
   if (previousId === nextId) return;
@@ -677,21 +692,58 @@ export async function replaceSharedContainerScopeItemId(
   const results = await Promise.allSettled(
     entries
       .filter((entry) => entry.isDirectory())
-      .map((entry) =>
-        rewriteScopeItemIds(
+      .map((entry) => {
+        const worktreeId = worktreeIdForStorageKey(projectId, entry.name);
+        const gained = (ids: string[]): boolean =>
+          keepPrevious && ids.includes(previousId) && !ids.includes(nextId);
+        return rewriteScopeItemIds(
           projectId,
-          worktreeIdForStorageKey(projectId, entry.name),
+          worktreeId,
           kind,
           previousId,
           (ids) => ids.flatMap(rewrite),
-          onInstalled,
-        ),
-      ),
+          (before) => {
+            onInstalled?.();
+            onPreAdded?.({
+              worktreeId,
+              included: gained(before.included),
+              excluded: gained(before.excluded),
+            });
+          },
+        );
+      }),
   );
   const failure = results.find(
     (result): result is PromiseRejectedResult => result.status === 'rejected',
   );
   if (failure) throw failure.reason;
+}
+
+/**
+ * Takes a failed rename's new ID back out of exactly the lists its pre-add
+ * gave it, so an entry that was already there stays (CAN-4735).
+ */
+export async function undoSharedContainerScopePreAdd(
+  projectId: string,
+  kind: 'note' | 'prompt',
+  nextId: string,
+  preAdds: readonly ScopeItemIdPreAdd[],
+): Promise<void> {
+  await Promise.all(
+    preAdds
+      .filter((preAdd) => preAdd.included || preAdd.excluded)
+      .map((preAdd) =>
+        rewriteScopeItemIds(
+          projectId,
+          preAdd.worktreeId,
+          kind,
+          nextId,
+          (ids) => ids.filter((id) => id !== nextId),
+          undefined,
+          preAdd,
+        ),
+      ),
+  );
 }
 
 export async function removeSharedContainerScopeItemId(

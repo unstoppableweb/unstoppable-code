@@ -128,7 +128,6 @@ import { DesktopSharedFileViewer } from '@/components/chat/DesktopSharedFileView
 import { TerminalPanelSurface } from '@/components/terminal/TerminalPanelSurface';
 import { SharedActivityPanelAdapter } from '@/components/activity/SharedActivityPanelAdapter';
 import { ActivityCardChatLayout } from '@/components/activity/ActivityCardControl';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   getActivitySectionDefinition,
   getActivitySectionsForSurface,
@@ -378,14 +377,13 @@ const VisiblePanelChatContent = memo(function VisiblePanelChatContent(
 const PanelChatContent = memo(function PanelChatContent(
   props: PanelContentProps,
 ): JSX.Element {
-  // Early access places the Activity card inside the chat surface. The
-  // layout stays mounted with it off, so toggling keeps the chat's state.
-  const activityCardEnabled = useLabsExperimentEnabled('activity-card');
+  // The Activity card sits inside the chat surface.
   return (
     <PanelContentFrame kind="chat" panelId={props.panelId}>
       <ActivityCardChatLayout
         panelId={props.panelId}
-        enabled={activityCardEnabled}
+        chatTabId={props.instance?.chatTabId}
+        active={props.isActive}
         visible={props.isVisible}
       >
         {props.isVisible ? <VisiblePanelChatContent {...props} /> : null}
@@ -1354,7 +1352,10 @@ const PanelActivityCardContent = memo(function PanelActivityCardContent(
 const PanelUsageContent = memo(function PanelUsageContent(
   props: PanelContentProps,
 ): JSX.Element {
-  const selectedWorktree = useSelectedWorktree();
+  // A task on another computer is the shown task too (CAN-8568).
+  const localWorktree = useSelectedWorktree();
+  const pairedChatSelection = useChatStore((s) => s.pairedChatSelection);
+  const selectedWorktree = localWorktree ?? pairedChatSelection;
   const hostVisible = usePanelHostState().visible !== false;
   const documentVisible = useDocumentVisible(usePanelOwnerDocument());
   const variant = isUsagePanelVariant(props.instance?.variant)

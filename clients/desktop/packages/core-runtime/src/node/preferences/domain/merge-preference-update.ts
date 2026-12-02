@@ -19,7 +19,6 @@ import {
   SUGGESTION_IDS,
 } from '@canopy/protocol/suggestions';
 import { DEFAULT_PREFERENCES } from './defaults';
-import { mirrorOrchestratorChoiceIntoDefaultBot } from './default-bot-model';
 import { nextTerminalSettingsRevision } from './terminal-settings';
 import {
   isLocalModelChoice,
@@ -330,7 +329,6 @@ export function mergePreferenceUpdate(
   normalized.defaultChatModelByProvider = structuredClone(
     normalized.defaultWorktreeModelByProvider,
   );
-  mirrorOrchestratorChoiceIntoDefaultBot(existing, normalized);
   // Terminal shells and presets carry their own revision (CAN-4148): it moves
   // exactly when either committed value changes, whoever writes.
   normalized.terminalSettingsRevision = nextTerminalSettingsRevision(

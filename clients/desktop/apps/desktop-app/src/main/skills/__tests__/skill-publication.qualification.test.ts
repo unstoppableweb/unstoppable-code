@@ -26,6 +26,7 @@ import type * as InstallReceipts from '../../lib/resource-install-receipts';
 import type * as LocalAtomicFile from '../../lib/atomic-file';
 import type { PathLike as FsPathLike } from 'node:fs';
 import type * as CloudClient from '../../canopy-cloud/client';
+import type { AgentResourceActionRuntime } from '../../canopy-tools/resource-actions';
 import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type {
@@ -208,6 +209,222 @@ function seedInstallReceipt(from: string): {
       Promise.resolve({ owner: { type: 'user', id: 'u', name: null } }),
   }));
   return { receipts, before };
+}
+
+/** The aliases the seeded receipt (remote `rs`) holds, as stored. */
+function receiptAliases(receipts: string): string[] {
+  const file: unknown = JSON.parse(fs.readFileSync(receipts, 'utf8'));
+  const rows: unknown[] =
+    typeof file === 'object' &&
+    file !== null &&
+    'byAccount' in file &&
+    typeof file.byAccount === 'object' &&
+    file.byAccount !== null
+      ? Object.values(file.byAccount).flat()
+      : [];
+  return rows.flatMap((row) =>
+    typeof row === 'object' &&
+    row !== null &&
+    'remoteId' in row &&
+    row.remoteId === 'rs' &&
+    'localResourceIds' in row &&
+    Array.isArray(row.localResourceIds)
+      ? row.localResourceIds.filter(
+          (id): id is string => typeof id === 'string',
+        )
+      : [],
+  );
+}
+
+/** Sets a field of the stored receipt, as a later update would. */
+function setReceiptField(receipts: string, field: string, value: string): void {
+  const text = fs.readFileSync(receipts, 'utf8');
+  fs.writeFileSync(
+    receipts,
+    JSON.stringify(
+      JSON.parse(text, (key: string, stored: unknown) =>
+        key === field ? value : stored,
+      ),
+    ),
+  );
+}
+
+/** A field of the stored receipt. */
+function receiptField(receipts: string, field: string): unknown {
+  let found: unknown;
+  JSON.parse(
+    fs.readFileSync(receipts, 'utf8'),
+    (key: string, value: unknown) => {
+      if (key === field) found = value;
+      return value;
+    },
+  );
+  return found;
+}
+
+/** Another remote's receipt row in the same account, its alias kept after an uninstall. */
+const foreignRow = (alias: string): object => ({
+  localResourceIds: [alias],
+  uninstalledLocalResourceIds: [alias],
+  family: 'skills',
+  remoteId: 'rf',
+  shareScope: 'private',
+  ownerContext: { kind: 'personal' },
+  hash: 'hf',
+  authorizedAt: '2026-11-01T00:00:00.000Z',
+});
+
+/** The stored receipt rows by account. */
+function receiptRows(receipts: string): Record<string, unknown[]> {
+  const file: unknown = JSON.parse(fs.readFileSync(receipts, 'utf8'));
+  if (
+    typeof file !== 'object' ||
+    file === null ||
+    !('byAccount' in file) ||
+    typeof file.byAccount !== 'object' ||
+    file.byAccount === null
+  )
+    throw new Error('Unexpected receipts file');
+  return Object.fromEntries(
+    Object.entries(file.byAccount).map(([id, rows]) => [
+      id,
+      Array.isArray(rows) ? rows : [],
+    ]),
+  );
+}
+
+/** Rewrites the stored receipts by account, as another install's write would. */
+function editReceipts(
+  receipts: string,
+  edit: (byAccount: Record<string, unknown[]>) => void,
+): void {
+  const byAccount = receiptRows(receipts);
+  edit(byAccount);
+  fs.writeFileSync(receipts, JSON.stringify({ version: 1, byAccount }));
+}
+
+/** The seeded receipt (remote `rs`) also keeps `alias` as a removed alias. */
+function addRemovedAlias(receipts: string, alias: string): void {
+  const list = (value: unknown): unknown[] =>
+    Array.isArray(value) ? value : [];
+  editReceipts(receipts, (byAccount) => {
+    byAccount.acct = (byAccount.acct ?? []).map((row) =>
+      typeof row === 'object' &&
+      row !== null &&
+      'localResourceIds' in row &&
+      'uninstalledLocalResourceIds' in row
+        ? {
+            ...row,
+            localResourceIds: [...list(row.localResourceIds), alias],
+            uninstalledLocalResourceIds: [
+              ...list(row.uninstalledLocalResourceIds),
+              alias,
+            ],
+          }
+        : row,
+    );
+  });
+}
+
+/** The seeded receipt marks `alias` removed, as an uninstall of it does. */
+function markRemoved(receipts: string, alias: string): void {
+  const list = (value: unknown): unknown[] =>
+    Array.isArray(value) ? value : [];
+  editReceipts(receipts, (byAccount) => {
+    byAccount.acct = (byAccount.acct ?? []).map((row) =>
+      typeof row === 'object' && row !== null
+        ? {
+            ...row,
+            uninstalledLocalResourceIds: [
+              ...list(
+                'uninstalledLocalResourceIds' in row
+                  ? row.uninstalledLocalResourceIds
+                  : [],
+              ),
+              alias,
+            ],
+          }
+        : row,
+    );
+  });
+}
+
+/** Sets the seeded receipt's per-copy hash for `alias`. */
+function setPerCopyHash(receipts: string, alias: string, hash: string): void {
+  editReceipts(receipts, (byAccount) => {
+    byAccount.acct = (byAccount.acct ?? []).map((row) =>
+      typeof row === 'object' && row !== null
+        ? {
+            ...row,
+            localContentHashes: {
+              ...('localContentHashes' in row &&
+              typeof row.localContentHashes === 'object' &&
+              row.localContentHashes !== null
+                ? row.localContentHashes
+                : {}),
+              [alias]: hash,
+            },
+          }
+        : row,
+    );
+  });
+}
+
+/** The seeded receipt's per-copy hash for `alias`. */
+function perCopyHash(receipts: string, alias: string): unknown {
+  const [row] = receiptRows(receipts).acct ?? [];
+  if (
+    typeof row !== 'object' ||
+    row === null ||
+    !('localContentHashes' in row) ||
+    typeof row.localContentHashes !== 'object' ||
+    row.localContentHashes === null
+  )
+    return undefined;
+  const hashes: [string, unknown][] = Object.entries(row.localContentHashes);
+  return hashes.find(([id]) => id === alias)?.[1];
+}
+
+/**
+ * What an exit leaves once a rename's restore put the old copy back but
+ * didn't reconcile: the swap holds only its intent and claim record, and
+ * `link` still names the new name. Returns the restored folder.
+ */
+async function seedRestoredRename(link: ShareRemoteMetadata): Promise<string> {
+  const restored = await seedCustomSkill('a', 'Old');
+  const { dev, ino, birthtimeNs } = fs.lstatSync(restored, { bigint: true });
+  const holder = join(await customDir(), `.canopy-skill-swap-${SEEDED_ID}`);
+  fs.mkdirSync(holder);
+  fs.writeFileSync(join(holder, '.claimed'), `${dev}:${ino}:${birthtimeNs}`);
+  fs.writeFileSync(
+    join(holder, '.origin'),
+    JSON.stringify({
+      version: 1,
+      from: 'a',
+      to: 'b',
+      stage: '0:0',
+      link: { remote: remote('ra'), previousDestination: null },
+      receipt: null,
+    }),
+  );
+  fs.writeFileSync(
+    linksPath(),
+    JSON.stringify({ [await customId('b')]: link }),
+  );
+  return restored;
+}
+
+/** Folders a recovery or rollback kept aside for a person. */
+/** Swaps recovery hasn't settled. */
+async function swapsLeft(): Promise<string[]> {
+  return fs
+    .readdirSync(await customDir())
+    .filter((name) => name.startsWith('.canopy-skill-swap-'));
+}
+async function keptAside(): Promise<string[]> {
+  return fs
+    .readdirSync(await customDir())
+    .filter((name) => name.startsWith('.canopy-skill-kept-'));
 }
 
 /**
@@ -1917,13 +2134,21 @@ describe('custom skill save', () => {
     // The install fails and rolls back what it reserved.
     if (installerOwns) fs.rmSync(destination, { recursive: true, force: true });
     jest.dontMock('node:fs/promises');
-    const custom = await customDir();
-    const copies = fs
-      .readdirSync(custom, { recursive: true })
-      .map(String)
-      .filter((entry) => entry.endsWith('SKILL.md'))
-      .map((entry) => fs.readFileSync(join(custom, entry), 'utf8'));
-    expect(copies.some((text) => text.includes('Old'))).toBe(true);
+    // Recovery's path check sees the name free and the installer takes it
+    // there, so the restore's claim is refused and the copy is kept aside whole.
+    expect(installerOwns).toBe(true);
+    expect(await keptAside()).toEqual([`.canopy-skill-kept-${SEEDED_ID}`]);
+    expect(
+      fs.readFileSync(
+        join(
+          await customDir(),
+          `.canopy-skill-kept-${SEEDED_ID}`,
+          'a',
+          'SKILL.md',
+        ),
+        'utf8',
+      ),
+    ).toBe('---\nname: a\ndescription: a skill\n---\n\nOld\n');
   });
 
   test('a restore whose move fails part way deletes nothing and finishes on the next run', async () => {
@@ -2087,8 +2312,11 @@ describe('custom skill save', () => {
       // still missing its entries.
       const claim = join(await customDir(), 'a');
       fs.mkdirSync(claim);
-      const { dev, ino } = fs.lstatSync(claim, { bigint: true });
-      fs.writeFileSync(join(holder, '.claimed'), `${dev}:${ino}`);
+      const { dev, ino, birthtimeNs } = fs.lstatSync(claim, { bigint: true });
+      fs.writeFileSync(
+        join(holder, '.claimed'),
+        `${dev}:${ino}:${birthtimeNs}`,
+      );
       let faults = 0;
       let rootChecks = 0;
       const eio = (): Error =>
@@ -2164,8 +2392,8 @@ describe('custom skill save', () => {
     const holder = await seedMovedAside('Helper');
     const claim = join(await customDir(), 'Helper');
     fs.mkdirSync(claim);
-    const { dev, ino } = fs.lstatSync(claim, { bigint: true });
-    fs.writeFileSync(join(holder, '.claimed'), `${dev}:${ino}`);
+    const { dev, ino, birthtimeNs } = fs.lstatSync(claim, { bigint: true });
+    fs.writeFileSync(join(holder, '.claimed'), `${dev}:${ino}:${birthtimeNs}`);
     const moved = join(holder, 'Helper');
     jest.doMock('node:fs/promises', (): object => {
       const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
@@ -2565,7 +2793,14 @@ describe('custom skill save', () => {
   }, 30_000);
 
   // Case variants too: macOS and Windows volumes resolve them as the marker.
-  test.each(['.committed', '.claimed', '.CLAIMED', '.Committed'])(
+  test.each([
+    '.committed',
+    '.claimed',
+    '.origin',
+    '.CLAIMED',
+    '.Committed',
+    '.Origin',
+  ])(
     'a rename of a skill named %s is refused and its copy stays in place',
     async (name) => {
       const original = join(await seedCustomSkill(name, 'Legacy'), 'SKILL.md');
@@ -2604,7 +2839,15 @@ describe('custom skill save', () => {
       });
       // Refused before anything moves: the copy stays where it was, and no
       // swap holds it.
-      expect((await save('renamed', name)).success).toBe(false);
+      expect(await save('renamed', name)).toMatchObject({
+        success: false,
+        error: `Couldn't save this skill because ${name} is a reserved name. Save its content as a new skill with another name.`,
+      });
+      expect(
+        fs
+          .readdirSync(await customDir())
+          .filter((entry) => entry.startsWith('.canopy-skill-swap-')),
+      ).toEqual([]);
       jest.dontMock('node:fs/promises');
       jest.resetModules();
 
@@ -3079,6 +3322,149 @@ describe('custom skill save', () => {
     ).toEqual([]);
   }, 30_000);
 
+  test('a rename onto a name another origin’s receipt keeps is refused before anything moves', async () => {
+    await seedCustomSkill('a', 'Old');
+    const { receipts } = seedInstallReceipt(await customId('a'));
+    const foreign = foreignRow(await customId('b'));
+    editReceipts(receipts, (byAccount) => {
+      byAccount.acct = [...(byAccount.acct ?? []), foreign];
+    });
+    const dir = await customDir();
+    const moved: string[] = [];
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+          moved.push(String(from), String(to));
+          await actual.rename(from, to);
+        },
+      };
+    });
+
+    expect((await save('b', 'a')).success).toBe(false);
+    // Refused before the swap: neither name is ever renamed from or to.
+    expect(
+      moved.filter((at) => at === join(dir, 'a') || at === join(dir, 'b')),
+    ).toEqual([]);
+    expect(
+      fs.readdirSync(dir).filter((name) => name.startsWith('.canopy-skill-')),
+    ).toEqual([]);
+    expect(await listedNames()).toEqual(['a']);
+    expect(fs.readFileSync(join(dir, 'a', 'SKILL.md'), 'utf8')).toMatch(/Old/);
+    expect(receiptRows(receipts).acct).toContainEqual(foreign);
+    expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+  });
+
+  test('a rename whose new name another origin’s receipt takes during its swap is refused by the receipt write and rolled back', async () => {
+    await seedCustomSkill('a', 'Old');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('ra') }),
+    );
+    const { receipts } = seedInstallReceipt(await customId('a'));
+    const foreign = foreignRow(await customId('b'));
+    let taken = 0;
+    jest.doMock(
+      '@canopy/execution-engine/node/lib/atomic-file',
+      (): typeof AtomicFile => {
+        const actual = jest.requireActual<typeof AtomicFile>(
+          '@canopy/execution-engine/node/lib/atomic-file',
+        );
+        return {
+          ...actual,
+          writeFileAtomicallySync: (
+            ...args: Parameters<typeof actual.writeFileAtomicallySync>
+          ): void => {
+            actual.writeFileAtomicallySync(...args);
+            // Between the link move and the receipt write, as an install
+            // that takes no skill lock records one.
+            if (String(args[0]) === linksPath() && taken++ === 0)
+              editReceipts(receipts, (byAccount) => {
+                byAccount.acct = [...(byAccount.acct ?? []), foreign];
+              });
+          },
+        };
+      },
+    );
+
+    expect((await save('b', 'a')).success).toBe(false);
+    expect(taken).toBeGreaterThan(0);
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+    expect(receiptRows(receipts).acct).toContainEqual(foreign);
+    expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+  });
+
+  test('a rename onto a name its own origin’s receipt removed makes that alias live again', async () => {
+    await seedCustomSkill('a', 'Old');
+    const { receipts } = seedInstallReceipt(await customId('a'));
+    addRemovedAlias(receipts, await customId('b'));
+
+    expect((await save('b', 'a')).success).toBe(true);
+    expect(receiptAliases(receipts)).toContain(await customId('b'));
+    expect(receiptField(receipts, 'uninstalledLocalResourceIds')).toEqual([
+      'custom:app/gone',
+    ]);
+  });
+
+  test('a rename rollback cut short once its copy left the live path puts the old copy, receipt and link back on recovery', async () => {
+    await seedCustomSkill('a', 'Old');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('ra') }),
+    );
+    const { receipts } = seedInstallReceipt(await customId('a'));
+    let trashed = false;
+    let cut = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        mkdir: async (
+          ...args: Parameters<typeof actual.mkdir>
+        ): Promise<string | undefined> => {
+          if (String(args[0]).endsWith('.committed'))
+            throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+          return actual.mkdir(...args);
+        },
+        rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+          await actual.rename(from, to);
+          if (String(to).includes('.canopy-skill-trash-')) trashed = true;
+        },
+        // The restore's first write after its claim: what an exit right
+        // after the trash rename leaves, as the claim is undone.
+        chmod: async (target: FsPathLike, mode: number): Promise<void> => {
+          if (trashed && cut++ === 0)
+            throw Object.assign(new Error('the process exited'), {
+              code: 'EIO',
+            });
+          await actual.chmod(target, mode);
+        },
+      };
+    });
+
+    expect((await save('b', 'a')).success).toBe(false);
+    expect(cut).toBe(1);
+    // The new copy is in trash, the old one in the swap, and the link and
+    // receipt still name the new name.
+    expect(storedLinks()).toEqual({ [await customId('b')]: remote('ra') });
+    expect(receiptAliases(receipts)).toContain(await customId('b'));
+    jest.dontMock('node:fs/promises');
+    jest.resetModules();
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+    expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+    expect(
+      fs
+        .readdirSync(await customDir())
+        .filter((name) => name.startsWith('.canopy-skill-')),
+    ).toEqual([]);
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
   test('a rename rollback restores the link even when the receipt undo fails', async () => {
     await seedCustomSkill('a', 'Old');
     fs.writeFileSync(
@@ -3119,20 +3505,916 @@ describe('custom skill save', () => {
     expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
   });
 
+  test('a rename whose rollback restore fails puts its receipt and link back on recovery, however often it runs', async () => {
+    await seedCustomSkill('a', 'Old');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('ra') }),
+    );
+    const { receipts } = seedInstallReceipt(await customId('a'));
+    const restored = join(await customDir(), 'a');
+    let flushFaults = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        mkdir: async (
+          ...args: Parameters<typeof actual.mkdir>
+        ): Promise<string | undefined> => {
+          if (String(args[0]).endsWith('.committed'))
+            throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+          return actual.mkdir(...args);
+        },
+      };
+    });
+    jest.doMock(
+      '@canopy/execution-engine/node/lib/atomic-file',
+      (): typeof AtomicFile => {
+        const actual = jest.requireActual<typeof AtomicFile>(
+          '@canopy/execution-engine/node/lib/atomic-file',
+        );
+        return {
+          ...actual,
+          syncDirectory: async (dir: string): Promise<void> => {
+            // The rollback can't flush the folder it put back.
+            if (dir === restored && flushFaults++ === 0)
+              throw Object.assign(new Error('flush failed'), { code: 'EIO' });
+            await actual.syncDirectory(dir);
+          },
+        };
+      },
+    );
+    expect((await save('b', 'a')).success).toBe(false);
+    expect(flushFaults).toBe(1);
+    jest.dontMock('node:fs/promises');
+    jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+    jest.resetModules();
+
+    // The first recovery can't discard the swap, so the next reconciles again.
+    let discardFaults = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+          if (
+            String(from).includes('.canopy-skill-swap-') &&
+            String(to).includes('.canopy-skill-trash-') &&
+            discardFaults++ === 0
+          )
+            throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+          await actual.rename(from, to);
+        },
+      };
+    });
+    await recoverNow();
+    expect(discardFaults).toBe(1);
+    // Reconciled before the failed cleanup: the retry only removes the swap.
+    const reconciled = async (): Promise<void> => {
+      expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+      const aliases = receiptAliases(receipts);
+      expect(aliases).toContain(await customId('a'));
+      expect(aliases).not.toContain(await customId('b'));
+    };
+    await reconciled();
+    expect(await swapsLeft()).toHaveLength(1);
+    jest.dontMock('node:fs/promises');
+    jest.resetModules();
+    await recoverNow();
+
+    expect(await listedNames()).toEqual(['a']);
+    await reconciled();
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a swap whose intent can’t be read stays, and its skill waits for it', async () => {
+    const holder = await seedMovedAside('a');
+    fs.writeFileSync(join(holder, '.origin'), '{"version":');
+
+    await recoverNow();
+    expect(fs.existsSync(join(holder, 'a', 'SKILL.md'))).toBe(true);
+    expect(await listedNames()).toEqual([]);
+    expect((await save('a')).success).toBe(false);
+  }, 30_000);
+
+  /**
+   * Renames `a` to `b`, past its link move, then fails the commit, and the
+   * rollback can't flush the folder it put back: the swap and its intent
+   * stay, with `b` gone and the link at `b`.
+   */
+  async function leaveRenameUnsettled(): Promise<void> {
+    const restored = join(await customDir(), 'a');
+    let flushFaults = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        mkdir: async (
+          ...args: Parameters<typeof actual.mkdir>
+        ): Promise<string | undefined> => {
+          if (String(args[0]).endsWith('.committed'))
+            throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+          return actual.mkdir(...args);
+        },
+      };
+    });
+    jest.doMock(
+      '@canopy/execution-engine/node/lib/atomic-file',
+      (): typeof AtomicFile => {
+        const actual = jest.requireActual<typeof AtomicFile>(
+          '@canopy/execution-engine/node/lib/atomic-file',
+        );
+        return {
+          ...actual,
+          syncDirectory: async (dir: string): Promise<void> => {
+            if (dir === restored && flushFaults++ === 0)
+              throw Object.assign(new Error('flush failed'), { code: 'EIO' });
+            await actual.syncDirectory(dir);
+          },
+        };
+      },
+    );
+    expect((await save('b', 'a')).success).toBe(false);
+    expect(flushFaults).toBe(1);
+    jest.dontMock('node:fs/promises');
+    jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+    jest.resetModules();
+  }
+
+  test('a share deleted before recovery settles a rename never comes back at the new name the rename linked before', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    // `b` holds a link whose folder went: the rename saves it in its intent.
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    expect(storedLinks()).toEqual({ [b]: remote('ra') });
+
+    // Before any listing queues recovery, the user deletes `b`'s old share.
+    const { clearSkillRemoteMetadataByRemoteId } =
+      await import('../skill-service');
+    await clearSkillRemoteMetadataByRemoteId('rp');
+    await recoverNow();
+
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a delete of the renamed skill’s share before recovery puts back the new name’s earlier link', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    // `b` held another share's link: the rename saves it in its intent.
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    expect(storedLinks()).toEqual({ [b]: remote('ra') });
+
+    const { clearSkillRemoteMetadataByRemoteId } =
+      await import('../skill-service');
+    await clearSkillRemoteMetadataByRemoteId('ra');
+    // The rollback writes back what the move overwrote; the deleted share's
+    // link goes nowhere.
+    expect(storedLinks()).toEqual({ [b]: remote('rp') });
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [b]: remote('rp') });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a share delete that exits once its recovery settled a rename never leaves the deleted share’s link', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    expect(storedLinks()).toEqual({ [b]: remote('ra') });
+
+    // The delete's recovery settles the rename, and the app exits as the
+    // swap goes: no later write reaches the links file.
+    let exited = false;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+          await actual.rename(from, to);
+          if (
+            String(from).includes('.canopy-skill-swap-') &&
+            String(to).includes('.canopy-skill-trash-')
+          )
+            exited = true;
+        },
+      };
+    });
+    jest.doMock(
+      '@canopy/execution-engine/node/lib/atomic-file',
+      (): typeof AtomicFile => {
+        const actual = jest.requireActual<typeof AtomicFile>(
+          '@canopy/execution-engine/node/lib/atomic-file',
+        );
+        return {
+          ...actual,
+          writeFileAtomicallySync: (
+            ...args: Parameters<typeof actual.writeFileAtomicallySync>
+          ): void => {
+            if (exited) throw new Error('the process exited');
+            actual.writeFileAtomicallySync(...args);
+          },
+        };
+      },
+    );
+    const { clearSkillRemoteMetadataByRemoteId } =
+      await import('../skill-service');
+    await clearSkillRemoteMetadataByRemoteId('rp').catch(() => 0);
+    expect(exited).toBe(true);
+    jest.dontMock('node:fs/promises');
+    jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+    jest.resetModules();
+
+    await recoverNow();
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(await listedNames()).toEqual(['a']);
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('recovery never puts the new name’s earlier link on a folder another writer puts there while it settles', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    // An install that takes no skill lock fills the free name after
+    // recovery's emptiness check, as it reads the deleted-share list.
+    const custom = await customDir();
+    let installs = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        open: async (
+          ...args: Parameters<typeof actual.open>
+        ): ReturnType<typeof actual.open> => {
+          if (
+            String(args[0]).endsWith('.deleted-share-remotes.json') &&
+            installs++ === 0
+          ) {
+            fs.mkdirSync(join(custom, 'b'));
+            fs.writeFileSync(
+              join(custom, 'b', 'SKILL.md'),
+              '---\nname: b\ndescription: b skill\n---\n\nOther writer\n',
+            );
+          }
+          return actual.open(...args);
+        },
+      };
+    });
+    await recoverNow();
+    expect(installs).toBe(1);
+    jest.dontMock('node:fs/promises');
+    jest.resetModules();
+
+    expect(await listedNames()).toEqual(['a', 'b']);
+    // Keep-in-step would upload the other writer's folder to `rp`.
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('recovery never puts the new name’s earlier link on a folder another writer put there', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    // Another writer takes the free name before recovery runs.
+    await seedCustomSkill('b', 'Other writer');
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a', 'b']);
+    // Keep-in-step would upload the other writer's folder to `rp`.
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  // The renamed skill's share deleted: the new name's earlier link goes back
+  // (this row pinned its loss until R12).
+  test.each([
+    {
+      deleted: 'the new name’s earlier share',
+      remoteId: 'rp',
+      kept: { name: 'a', link: 'ra' },
+    },
+    {
+      deleted: 'the renamed skill’s share',
+      remoteId: 'ra',
+      kept: { name: 'b', link: 'rp' },
+    },
+  ])(
+    'a delete of $deleted while recovery can’t settle the rename keeps its link from coming back',
+    async ({ remoteId, kept }) => {
+      await seedCustomSkill('a', 'Old');
+      const a = await customId('a');
+      const b = await customId('b');
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+      );
+      seedInstallReceipt(a);
+      const custom = await customDir();
+      // The rollback's restore and the delete's recovery both fail to claim
+      // the old name; the next recovery succeeds.
+      let claimFaults = 0;
+      jest.doMock('node:fs/promises', (): object => {
+        const actual =
+          jest.requireActual<typeof FsPromises>('node:fs/promises');
+        return {
+          ...actual,
+          mkdir: async (
+            ...args: Parameters<typeof actual.mkdir>
+          ): Promise<string | undefined> => {
+            if (String(args[0]).endsWith('.committed'))
+              throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+            if (String(args[0]) === join(custom, 'a') && claimFaults < 2) {
+              claimFaults++;
+              throw Object.assign(new Error('busy'), { code: 'EIO' });
+            }
+            return actual.mkdir(...args);
+          },
+        };
+      });
+      expect((await save('b', 'a')).success).toBe(false);
+      const { clearSkillRemoteMetadataByRemoteId } =
+        await import('../skill-service');
+      await clearSkillRemoteMetadataByRemoteId(remoteId);
+      expect(claimFaults).toBe(2);
+      jest.dontMock('node:fs/promises');
+      jest.resetModules();
+
+      await recoverNow();
+      expect(await listedNames()).toEqual(['a']);
+      expect(storedLinks()).toEqual({
+        [kept.name === 'a' ? a : b]: remote(kept.link),
+      });
+      expect(
+        fs
+          .readdirSync(custom)
+          .filter((name) => name.startsWith('.canopy-skill-swap-')),
+      ).toEqual([]);
+    },
+    30_000,
+  );
+
+  const deletedRemotesPath = (): string =>
+    join(skillsDir(), '.deleted-share-remotes.json');
+
+  test('a share deleted while a pending intent can’t be read never comes back once the intent can be read', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    const [swap] = await swapsLeft();
+    const intent = join(await customDir(), swap ?? '', '.origin');
+    const written = fs.readFileSync(intent);
+    fs.writeFileSync(intent, '{');
+
+    const { clearSkillRemoteMetadataByRemoteId } =
+      await import('../skill-service');
+    await expect(clearSkillRemoteMetadataByRemoteId('rp')).resolves.toBe(0);
+    expect(JSON.parse(fs.readFileSync(deletedRemotesPath(), 'utf8'))).toEqual([
+      'rp',
+    ]);
+    if (process.platform !== 'win32')
+      expect(fs.statSync(deletedRemotesPath()).mode & 0o777).toBe(0o600);
+
+    // The intent can be read again: recovery settles it, the deleted share's
+    // link stays gone and, with every swap settled, so does the list.
+    fs.writeFileSync(intent, written);
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(fs.existsSync(deletedRemotesPath())).toBe(false);
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a deleted-share list that can’t be read lets recovery restore no link', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    fs.writeFileSync(deletedRemotesPath(), '{');
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    // Fails closed: neither the moved link nor the name's earlier one.
+    expect(storedLinks()).toEqual({});
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('an agent’s shared skill delete clears the link on this computer and the one a pending rename saved', async () => {
+    await seedCustomSkill('a', 'Old');
+    const a = await customId('a');
+    const b = await customId('b');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [a]: remote('ra'), [b]: remote('rp') }),
+    );
+    seedInstallReceipt(a);
+    await leaveRenameUnsettled();
+    const deleted: string[] = [];
+    jest.doMock('electron', () => ({
+      app: {
+        getPath: (): string => '/nonexistent/canopy-test',
+        isPackaged: false,
+      },
+      BrowserWindow: { getAllWindows: (): unknown[] => [] },
+      ipcMain: { on: jest.fn(), handle: jest.fn(), removeHandler: jest.fn() },
+    }));
+    jest.doMock('../../canopy-cloud/client', (): object => ({
+      ...jest.requireActual<object>('../../canopy-cloud/client'),
+      assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
+    }));
+    jest.doMock('../canopy-server-client', (): object => ({
+      ...jest.requireActual<object>('../canopy-server-client'),
+      getSharedSkill: (): Promise<object> =>
+        Promise.resolve({ id: 'rp', canDelete: true }),
+      deleteSharedSkill: (request: { skillId: string }): Promise<void> => {
+        deleted.push(request.skillId);
+        return Promise.resolve();
+      },
+    }));
+    const { dispatchAgentResourceAction } =
+      await import('../../canopy-tools/resource-actions');
+    const runtime: AgentResourceActionRuntime = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      cwd: '/worktrees/project-1/worktree-1',
+      getWindow: () => null,
+    };
+
+    await expect(
+      dispatchAgentResourceAction(
+        { type: 'skills.delete_shared', skillId: 'rp' },
+        runtime,
+      ),
+    ).resolves.toMatchObject({ ok: true });
+    jest.dontMock('electron');
+    expect(deleted).toEqual(['rp']);
+    // Recovery settled the rename first, so the delete saw its saved link.
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    await recoverNow();
+    expect(storedLinks()).toEqual({ [a]: remote('ra') });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('an agent’s shared skill delete whose local cleanup fails says the shared copy is gone', async () => {
+    await seedCustomSkill('a', 'Old');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('ra') }),
+    );
+    const deleted: string[] = [];
+    jest.doMock('electron', () => ({
+      app: {
+        getPath: (): string => '/nonexistent/canopy-test',
+        isPackaged: false,
+      },
+      BrowserWindow: { getAllWindows: (): unknown[] => [] },
+      ipcMain: { on: jest.fn(), handle: jest.fn(), removeHandler: jest.fn() },
+    }));
+    jest.doMock('../../canopy-cloud/client', (): object => ({
+      ...jest.requireActual<object>('../../canopy-cloud/client'),
+      assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
+    }));
+    jest.doMock('../canopy-server-client', (): object => ({
+      ...jest.requireActual<object>('../canopy-server-client'),
+      getSharedSkill: (): Promise<object> =>
+        Promise.resolve({ id: 'ra', canDelete: true }),
+      deleteSharedSkill: (request: { skillId: string }): Promise<void> => {
+        deleted.push(request.skillId);
+        return Promise.resolve();
+      },
+    }));
+    // The links file can't be written after the cloud delete.
+    jest.doMock(
+      '@canopy/execution-engine/node/lib/atomic-file',
+      (): typeof AtomicFile => {
+        const actual = jest.requireActual<typeof AtomicFile>(
+          '@canopy/execution-engine/node/lib/atomic-file',
+        );
+        return {
+          ...actual,
+          writeFileAtomicallySync: (
+            ...args: Parameters<typeof actual.writeFileAtomicallySync>
+          ): void => {
+            if (String(args[0]) === linksPath())
+              throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+            actual.writeFileAtomicallySync(...args);
+          },
+        };
+      },
+    );
+    const { dispatchAgentResourceAction } =
+      await import('../../canopy-tools/resource-actions');
+    const runtime: AgentResourceActionRuntime = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      cwd: '/worktrees/project-1/worktree-1',
+      getWindow: () => null,
+    };
+
+    await expect(
+      dispatchAgentResourceAction(
+        { type: 'skills.delete_shared', skillId: 'ra' },
+        runtime,
+      ),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'validation_failed',
+        message:
+          "The shared copy was deleted, but its link on this computer couldn't be cleared.",
+      },
+    });
+    jest.dontMock('electron');
+    jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+    expect(deleted).toEqual(['ra']);
+    expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+  }, 30_000);
+
+  test('an earlier build’s swap holding a skill named .origin recovers it and lets saves go on', async () => {
+    const holder = await seedMovedAside('.origin');
+    const seeded = fs.readFileSync(join(holder, '.origin', 'SKILL.md'));
+    await seedCustomSkill('z', 'Unrelated');
+
+    await recoverNow();
+    expect(fs.existsSync(holder)).toBe(false);
+    // A safe name that is free: the old copy returns under it, whole.
+    const restored = join(await customDir(), '.origin', 'SKILL.md');
+    expect(fs.readFileSync(restored)).toEqual(seeded);
+    expect(await keptAside()).toEqual([]);
+    expect((await save('z', 'z')).success).toBe(true);
+  }, 30_000);
+
+  test('recovery never moves a rename’s link onto a skill that took the old name after its restore', async () => {
+    const restored = await seedRestoredRename(remote('ra'));
+    // Another skill replaces the restored one; both exist for a moment, so
+    // the new folder can't reuse the old one's identity.
+    const other = await seedCustomSkill('other', 'Other writer');
+    fs.rmSync(restored, { recursive: true });
+    fs.renameSync(other, restored);
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    // Keep-in-step would upload the new skill under the old consent.
+    expect(storedLinks()).toEqual({});
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('recovery moves the link the new name holds now back to the restored skill', async () => {
+    const newer = { ...remote('ra'), contentHash: 'hash-newer' };
+    await seedRestoredRename(newer);
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [await customId('a')]: newer });
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a swap left with only an intent that can’t be read makes every save wait', async () => {
+    const holder = join(await customDir(), `.canopy-skill-swap-${SEEDED_ID}`);
+    fs.mkdirSync(holder, { recursive: true });
+    fs.writeFileSync(join(holder, '.origin'), '{"version":');
+    await seedCustomSkill('z', 'Unrelated');
+
+    await recoverNow();
+    expect(fs.existsSync(join(holder, '.origin'))).toBe(true);
+    expect((await save('z', 'z')).success).toBe(false);
+  }, 30_000);
+
+  /** An outside editor runs `edit` as the swap starts. Returns how often. */
+  function duringSwap(edit: () => void): () => number {
+    let edits = 0;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        mkdir: async (
+          ...args: Parameters<typeof actual.mkdir>
+        ): Promise<string | undefined> => {
+          if (basename(String(args[0])).startsWith('.canopy-skill-swap-')) {
+            edits++;
+            edit();
+          }
+          return actual.mkdir(...args);
+        },
+      };
+    });
+    return () => edits;
+  }
+
+  // A share during the swap waits for the lock and follows the rename: CAN-8020's
+  // 'a share update that arrives during a rename waits for it and links the
+  // new name'. Only an outside edit changes what the rename planned, and a
+  // value absent at the plan counts as a change too.
+  test.each([
+    {
+      change: 'changes the old name’s share link',
+      linked: true,
+      edit: { a: remote('ra2') },
+      record: null,
+    },
+    {
+      change: 'changes the new name’s share link',
+      linked: true,
+      edit: { a: remote('ra'), b: remote('rx') },
+      record: null,
+    },
+    {
+      change: 'adds a share link at an unlinked skill’s old name',
+      linked: false,
+      edit: { a: remote('rx') },
+      record: null,
+    },
+    {
+      change: 'adds a share link at an unlinked skill’s new name',
+      linked: false,
+      edit: { b: remote('rx') },
+      record: null,
+    },
+    {
+      change: 'adds an install record for an unrecorded skill',
+      linked: false,
+      edit: null,
+      record: 'add',
+    },
+    {
+      change: 'removes the old name’s install record',
+      linked: false,
+      edit: null,
+      record: 'remove',
+    },
+    {
+      change: 'replaces the old name’s install record',
+      linked: false,
+      edit: null,
+      record: 'replace',
+    },
+  ])(
+    'a rename is refused when an outside edit $change during its swap, and the edit stays as found',
+    async ({ linked, edit, record }) => {
+      await seedCustomSkill('a', 'Old');
+      const a = await customId('a');
+      const b = await customId('b');
+      // The record row binds `a`, except where the edit adds one.
+      const { receipts } = seedInstallReceipt(
+        record === 'add' ? await customId('z') : a,
+      );
+      const before = linked ? { [a]: remote('ra') } : {};
+      fs.writeFileSync(linksPath(), JSON.stringify(before));
+      const links =
+        edit === null
+          ? before
+          : Object.fromEntries(
+              Object.entries(edit).map(([name, link]) => [
+                name === 'a' ? a : b,
+                link,
+              ]),
+            );
+      let edited = '';
+      const edits = duringSwap(() => {
+        fs.writeFileSync(linksPath(), JSON.stringify(links));
+        editReceipts(receipts, (byAccount) => {
+          const rows = byAccount.acct ?? [];
+          if (record === 'add')
+            byAccount.acct = [
+              ...rows,
+              { ...foreignRow(a), uninstalledLocalResourceIds: [] },
+            ];
+          if (record === 'remove') byAccount.acct = [];
+          if (record === 'replace')
+            byAccount.acct = rows.map((row) =>
+              typeof row === 'object' && row !== null
+                ? { ...row, hash: 'h2' }
+                : row,
+            );
+        });
+        edited = fs.readFileSync(receipts, 'utf8');
+      });
+
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(edits()).toBe(1);
+      expect(storedLinks()).toEqual(links);
+      expect(fs.readFileSync(receipts, 'utf8')).toBe(edited);
+      expect(await listedNames()).toEqual(['a']);
+      expect(receiptAliases(receipts)).not.toContain(b);
+    },
+  );
+
+  // Every exit after the intent and before the link move leaves the link
+  // unmoved, so recovery must not undo it. A crash in that window is a Known
+  // limit: no catch runs to rewrite the intent.
+  test.each([
+    {
+      exit: 'the share-link re-check refuses',
+      error: 'share link changed',
+      recorded: false,
+      fault: null,
+    },
+    {
+      exit: 'the install-record re-check refuses',
+      error: 'install record changed',
+      recorded: true,
+      fault: null,
+    },
+    {
+      exit: 'moving the new copy in fails',
+      error: 'fault at new moved in',
+      recorded: false,
+      fault: 'new moved in',
+    },
+    // No cleanup runs here: the swap holds no copy, so it stays as it is.
+    {
+      exit: 'moving the old copy aside fails',
+      error: 'fault at old moved aside',
+      recorded: false,
+      fault: 'old moved aside',
+    },
+  ])(
+    'when $exit and the swap stays, recovery leaves an outside link with the same remote at the new name as found',
+    async ({ error, recorded, fault }) => {
+      await seedCustomSkill('a', 'Old');
+      const a = await customId('a');
+      const b = await customId('b');
+      const { receipts } = seedInstallReceipt(await customId('z'));
+      fs.writeFileSync(linksPath(), JSON.stringify({ [a]: remote('ra') }));
+      // An outside editor copies the link to the new name as the swap starts.
+      const links = { [a]: remote('ra'), [b]: remote('ra') };
+      const custom = await customDir();
+      let edits = 0;
+      let cleanupFaults = 0;
+      const eio = (step: string): never => {
+        throw Object.assign(new Error(`fault at ${step}`), { code: 'EIO' });
+      };
+      jest.doMock('node:fs/promises', (): object => {
+        const actual =
+          jest.requireActual<typeof FsPromises>('node:fs/promises');
+        return {
+          ...actual,
+          mkdir: async (
+            ...args: Parameters<typeof actual.mkdir>
+          ): Promise<string | undefined> => {
+            if (
+              edits === 0 &&
+              basename(String(args[0])).startsWith('.canopy-skill-swap-')
+            ) {
+              edits++;
+              fs.writeFileSync(linksPath(), JSON.stringify(links));
+              if (recorded)
+                editReceipts(receipts, (byAccount) => {
+                  byAccount.acct = [
+                    ...(byAccount.acct ?? []),
+                    { ...foreignRow(a), uninstalledLocalResourceIds: [] },
+                  ];
+                });
+            }
+            return actual.mkdir(...args);
+          },
+          rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+            if (
+              fault === 'new moved in' &&
+              String(from).includes('.canopy-skill-stage-')
+            )
+              eio(fault);
+            if (
+              fault === 'old moved aside' &&
+              String(from) === join(custom, 'a') &&
+              String(to).includes('.canopy-skill-swap-')
+            )
+              eio(fault);
+            // The save's swap cleanup fails, so its intent stays for recovery.
+            // A swap left with no copy gets no cleanup, so recovery's isn't faulted.
+            if (
+              fault !== 'old moved aside' &&
+              basename(String(from)).startsWith('.canopy-skill-swap-') &&
+              String(to).includes('.canopy-skill-trash-') &&
+              cleanupFaults++ === 0
+            )
+              eio('cleanup');
+            await actual.rename(from, to);
+          },
+        };
+      });
+
+      const result = await save('b', 'a');
+      jest.dontMock('node:fs/promises');
+      expect(result.success).toBe(false);
+      // Each row exits where it says: its own error, not another check's.
+      expect(JSON.stringify(result)).toContain(error);
+      expect(edits).toBe(1);
+      expect(cleanupFaults).toBe(fault === 'old moved aside' ? 0 : 1);
+      const swaps = (): string[] =>
+        fs
+          .readdirSync(custom)
+          .filter((entry) => entry.startsWith('.canopy-skill-swap-'));
+      expect(swaps()).toHaveLength(1);
+      await recoverNow();
+      expect(swaps()).toEqual([]);
+      expect(await listedNames()).toEqual(['a']);
+      expect(storedLinks()).toEqual(links);
+    },
+  );
+
+  test('a swap an earlier build left without an intent recovers as before', async () => {
+    await seedMovedAside('a');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('ra') }),
+    );
+    const { receipts, before } = seedInstallReceipt(await customId('a'));
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+    const after: unknown = JSON.parse(fs.readFileSync(receipts, 'utf8'));
+    expect(after).toEqual(before);
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
+  test('a restore an earlier build claimed by device and inode only finishes after the upgrade', async () => {
+    const holder = await seedMovedAside('a');
+    const moved = join(holder, 'a');
+    fs.writeFileSync(join(moved, 'notes.md'), 'notes');
+    const skill = fs.readFileSync(join(moved, 'SKILL.md'), 'utf8');
+    // The earlier build exited mid-restore: the claim is recorded in its
+    // two-part form and holds one entry; SKILL.md, which moves last, is aside.
+    const claim = join(await customDir(), 'a');
+    fs.mkdirSync(claim);
+    const { dev, ino } = fs.lstatSync(claim, { bigint: true });
+    fs.writeFileSync(join(holder, '.claimed'), `${dev}:${ino}`);
+    fs.renameSync(join(moved, 'notes.md'), join(claim, 'notes.md'));
+
+    await recoverNow();
+    expect(await listedNames()).toEqual(['a']);
+    expect(fs.readFileSync(join(claim, 'SKILL.md'), 'utf8')).toBe(skill);
+    expect(fs.readFileSync(join(claim, 'notes.md'), 'utf8')).toBe('notes');
+    expect(await keptAside()).toEqual([]);
+    expect(await swapsLeft()).toEqual([]);
+  }, 30_000);
+
   describe('a save interrupted at each step keeps the old copy, the new copy or both', () => {
     type Mode = 'throws' | 'exits';
     const STEPS = [
       'stage written',
       'stage flushed',
+      'intent written',
       'old moved aside',
       'new moved in',
       'folder flushed',
       'link moved',
+      'receipt recorded',
       'committed written',
       'committed flushed',
       'cleanup',
     ] as const;
     type Step = (typeof STEPS)[number];
+    /** Steps only a rename has: its link, receipt and their intent. */
+    const RENAME_STEPS: readonly Step[] = [
+      'intent written',
+      'link moved',
+      'receipt recorded',
+    ];
 
     /**
      * Faults one step; after an exit nothing else reaches the disk. Returns
@@ -3180,6 +4462,7 @@ describe('custom skill save', () => {
             const target = String(to);
             if (
               step === 'old moved aside' &&
+              source === join(custom, 'a') &&
               target.includes('.canopy-skill-swap-')
             )
               fault();
@@ -3246,9 +4529,51 @@ describe('custom skill save', () => {
                 fault();
               actual.writeFileAtomicallySync(...args);
             },
+            writeFileAtomically: async (
+              ...args: Parameters<typeof actual.writeFileAtomically>
+            ): Promise<void> => {
+              alive();
+              if (
+                step === 'intent written' &&
+                String(args[0]).endsWith('.origin')
+              )
+                fault();
+              await actual.writeFileAtomically(...args);
+            },
           };
         },
       );
+      jest.doMock('../../lib/resource-install-receipts', (): object => {
+        const actual = jest.requireActual<typeof InstallReceipts>(
+          '../../lib/resource-install-receipts',
+        );
+        return {
+          ...actual,
+          createResourceInstallReceiptsStore: (
+            ...args: Parameters<
+              typeof actual.createResourceInstallReceiptsStore
+            >
+          ): object => {
+            const store = actual.createResourceInstallReceiptsStore(...args);
+            return {
+              ...store,
+              record: async (
+                ...receipt: Parameters<typeof store.record>
+              ): Promise<void> => {
+                alive();
+                if (step === 'receipt recorded') fault();
+                await store.record(...receipt);
+              },
+              rollbackInstall: async (
+                ...undo: Parameters<typeof store.rollbackInstall>
+              ): Promise<void> => {
+                alive();
+                await store.rollbackInstall(...undo);
+              },
+            };
+          },
+        };
+      });
       return () => fired;
     }
 
@@ -3257,11 +4582,44 @@ describe('custom skill save', () => {
     /** Steps by which a rename's link move is on disk and not undone. */
     const linkMoved = (step: Step, mode: Mode): boolean =>
       COMMITTED_STEPS.includes(step) ||
-      (mode === 'exits' && step === 'committed written');
+      (mode === 'exits' &&
+        (step === 'committed written' || step === 'receipt recorded'));
+
+    /** Steps after which an exit leaves the new copy live beside the swap. */
+    const LIVE_STEPS: readonly Step[] = [
+      'folder flushed',
+      'link moved',
+      'receipt recorded',
+      'committed written',
+    ];
+    /**
+     * The live copies recovery leaves, by name, and the one it keeps aside:
+     * the save stands once committed. Before that an exit with the new copy
+     * live keeps it, and the old copy goes back only under a free name: a
+     * rename's old name is free, an edit's isn't, so its old copy is kept
+     * aside whole. Otherwise the old copy is back.
+     */
+    function expected(
+      step: Step,
+      kind: 'edit' | 'rename',
+      mode: Mode,
+    ): { live: Record<string, 'Old' | 'New'>; keptAside: 'Old' | null } {
+      if (COMMITTED_STEPS.includes(step))
+        return {
+          live: kind === 'edit' ? { a: 'New' } : { b: 'New' },
+          keptAside: null,
+        };
+      if (mode === 'exits' && LIVE_STEPS.includes(step))
+        return kind === 'edit'
+          ? { live: { a: 'New' }, keptAside: 'Old' }
+          : { live: { a: 'Old', b: 'New' }, keptAside: null };
+      return { live: { a: 'Old' }, keptAside: null };
+    }
 
     async function recoveredNames(): Promise<string[]> {
       jest.dontMock('node:fs/promises');
       jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+      jest.dontMock('../../lib/resource-install-receipts');
       jest.resetModules();
       await listedNames();
       const { runSkillMutation } = await import('../skill-mutations');
@@ -3271,7 +4629,7 @@ describe('custom skill save', () => {
 
     const cases = STEPS.flatMap((step) =>
       (['edit', 'rename'] as const)
-        .filter((kind) => step !== 'link moved' || kind === 'rename')
+        .filter((kind) => kind === 'rename' || !RENAME_STEPS.includes(step))
         .flatMap((kind) =>
           (['throws', 'exits'] as const).map(
             (mode) => [step, kind, mode] as const,
@@ -3291,6 +4649,10 @@ describe('custom skill save', () => {
             [await customId('z')]: remote('rz'),
           }),
         );
+        const { receipts } = seedInstallReceipt(await customId('a'));
+        const original = fs.readFileSync(
+          join(await customDir(), 'a', 'SKILL.md'),
+        );
         const target = kind === 'edit' ? 'a' : 'b';
         const fired = await installFault(step, mode);
         const saved = await save(target, 'a');
@@ -3299,11 +4661,20 @@ describe('custom skill save', () => {
 
         const names = await recoveredNames();
         const dir = await customDir();
-        const copies = names
-          .filter((name) => name === 'a' || name === target)
-          .map((name) => fs.readFileSync(join(dir, name, 'SKILL.md'), 'utf8'));
-        // The old copy, the new copy or both: never neither.
-        expect(copies.some((text) => /Old|New/.test(text))).toBe(true);
+        const { live, keptAside: kept } = expected(step, kind, mode);
+        // Exactly the copies this step leaves, each with its content.
+        expect(
+          Object.fromEntries(
+            names
+              .filter((name) => name === 'a' || name === 'b')
+              .map((name) => [
+                name,
+                /Old|New/.exec(
+                  fs.readFileSync(join(dir, name, 'SKILL.md'), 'utf8'),
+                )?.[0],
+              ]),
+          ),
+        ).toEqual(live);
         // No live skill folder is deleted.
         expect(names).toContain('z');
         // Both seeded links survive, each naming a folder that exists.
@@ -3314,6 +4685,474 @@ describe('custom skill save', () => {
           [await customId('z')]: remote('rz'),
         });
         expect(names).toContain(linked);
+        // Every copy of the skill left live keeps its receipt, and the new
+        // name has an alias only while its copy is live.
+        const aliases = receiptAliases(receipts);
+        for (const name of Object.keys(live))
+          expect(aliases).toContain(await customId(name));
+        if (!(target in live))
+          expect(aliases).not.toContain(await customId(target));
+        // The listing skips hidden folders: a kept-aside copy is checked
+        // here, whole, and none is kept where the old copy went back.
+        const aside = await keptAside();
+        if (kept) {
+          expect(aside).toHaveLength(1);
+          expect(
+            fs.readFileSync(join(dir, aside[0] ?? '', 'a', 'SKILL.md')),
+          ).toEqual(original);
+        } else expect(aside).toEqual([]);
+        expect(await swapsLeft()).toEqual([]);
+      },
+      30_000,
+    );
+
+    test('a folder another writer puts at the new name is never taken for the new copy, even on the inode the copy freed', async () => {
+      await seedCustomSkill('a', 'Old');
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [await customId('a')]: remote('ra') }),
+      );
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('committed written', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      const dir = await customDir();
+      const copy = join(dir, 'b');
+      const freed = fs.lstatSync(copy, { bigint: true }).ino;
+      // Another writer replaces the new copy; as Linux does, the new folder
+      // gets the inode the copy freed.
+      fs.rmSync(copy, { recursive: true });
+      await seedCustomSkill('b', 'Other writer');
+      jest.dontMock('node:fs/promises');
+      jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+      jest.dontMock('../../lib/resource-install-receipts');
+      jest.resetModules();
+      jest.doMock('node:fs/promises', (): object => {
+        const actual =
+          jest.requireActual<typeof FsPromises>('node:fs/promises');
+        return {
+          ...actual,
+          lstat: async (
+            ...args: Parameters<typeof actual.lstat>
+          ): Promise<unknown> => {
+            const stats = await actual.lstat(...args);
+            if (String(args[0]) !== copy) return stats;
+            return {
+              ...stats,
+              ino: freed,
+              isDirectory: () => stats.isDirectory(),
+              isFile: () => stats.isFile(),
+              isSymbolicLink: () => stats.isSymbolicLink(),
+            };
+          },
+        };
+      });
+      await recoverNow();
+      jest.dontMock('node:fs/promises');
+      jest.resetModules();
+
+      expect(await listedNames()).toEqual(['a', 'b']);
+      // Keep-in-step would upload the other writer's folder to `ra`.
+      expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test('a rename an exit cut short takes its link off a folder another writer put at the new name and leaves that name’s receipt as found', async () => {
+      await seedCustomSkill('a', 'Old');
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [await customId('a')]: remote('ra') }),
+      );
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('committed written', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      // What the exit leaves: the new copy, with the link and receipt alias.
+      const dir = await customDir();
+      expect(fs.existsSync(join(dir, 'b', 'SKILL.md'))).toBe(true);
+      expect(storedLinks()).toEqual({ [await customId('b')]: remote('ra') });
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      // Another writer replaces the new copy before recovery runs.
+      fs.rmSync(join(dir, 'b'), { recursive: true });
+      await seedCustomSkill('b', 'Other writer');
+
+      expect(await recoveredNames()).toEqual(['a', 'b']);
+      expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+      // The name's binding may be a later install's: dropping it would read
+      // that copy as personal.
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test('a rename an exit cut short never puts an older receipt back over a later update', async () => {
+      await seedCustomSkill('a', 'Old');
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      setPerCopyHash(receipts, await customId('a'), 'a'.repeat(64));
+      const fired = await installFault('committed written', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      // A later update records newer package content for the receipt and
+      // for the new copy.
+      setReceiptField(receipts, 'hash', 'h2');
+      setPerCopyHash(receipts, await customId('b'), 'b'.repeat(64));
+
+      expect(await recoveredNames()).toEqual(['a', 'b']);
+      expect(await swapsLeft()).toEqual([]);
+      expect(receiptField(receipts, 'hash')).toBe('h2');
+      expect(perCopyHash(receipts, await customId('b'))).toBe('b'.repeat(64));
+    }, 30_000);
+
+    test('a rename an exit cut short before its receipt, onto a name another origin’s receipt took since, ends as a refused rename', async () => {
+      await seedCustomSkill('a', 'Old');
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [await customId('a')]: remote('ra') }),
+      );
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('receipt recorded', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      // An earlier build, or an install before recovery, binds the new name.
+      const foreign = foreignRow(await customId('b'));
+      editReceipts(receipts, (byAccount) => {
+        byAccount.acct = [...(byAccount.acct ?? []), foreign];
+      });
+
+      expect(await recoveredNames()).toEqual(['a']);
+      const [kept] = await keptAside();
+      expect(
+        fs.readFileSync(
+          join(await customDir(), kept ?? '', 'SKILL.md'),
+          'utf8',
+        ),
+      ).toMatch(/New/);
+      expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
+      expect(receiptAliases(receipts)).toContain(await customId('a'));
+      expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+      expect(receiptRows(receipts).acct).toContainEqual(foreign);
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test('a rename an exit cut short before its receipt, onto a name its own origin’s receipt removed, makes that alias live', async () => {
+      await seedCustomSkill('a', 'Old');
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('receipt recorded', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      addRemovedAlias(receipts, await customId('b'));
+
+      expect(await recoveredNames()).toEqual(['a', 'b']);
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      expect(receiptField(receipts, 'uninstalledLocalResourceIds')).toEqual([
+        'custom:app/gone',
+      ]);
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    // (A) guards the reviewer's sequence: the replay records what the plan
+    // did, so rollback's snapshot path puts the marker back. (B) adds a
+    // same-remote update in between, which takes the fallback path.
+    test.each([
+      { label: '', update: false },
+      { label: ', after a same-remote update', update: true },
+    ])(
+      'a rename onto a removed alias that recovery replayed and then rolled back marks the alias removed again$label',
+      async ({ update }) => {
+        await seedCustomSkill('a', 'Old');
+        const a = await customId('a');
+        const b = await customId('b');
+        const { receipts } = seedInstallReceipt(a);
+        addRemovedAlias(receipts, b);
+        const fired = await installFault('receipt recorded', 'exits');
+        expect((await save('b', 'a')).success).toBe(false);
+        expect(fired()).toBe(1);
+        jest.dontMock('node:fs/promises');
+        jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+        jest.dontMock('../../lib/resource-install-receipts');
+        jest.resetModules();
+
+        // Recovery replays the receipt, reviving `b`, and can't discard.
+        let discardFaults = 0;
+        jest.doMock('node:fs/promises', (): object => {
+          const actual =
+            jest.requireActual<typeof FsPromises>('node:fs/promises');
+          return {
+            ...actual,
+            rename: async (from: FsPathLike, to: FsPathLike): Promise<void> => {
+              if (
+                String(from).includes('.canopy-skill-swap-') &&
+                String(to).includes('.canopy-skill-trash-') &&
+                discardFaults++ === 0
+              )
+                throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+              await actual.rename(from, to);
+            },
+          };
+        });
+        await recoverNow();
+        expect(discardFaults).toBe(1);
+        jest.dontMock('node:fs/promises');
+        jest.resetModules();
+        expect(receiptField(receipts, 'uninstalledLocalResourceIds')).toEqual([
+          'custom:app/gone',
+        ]);
+
+        // The new copy goes before the retry, so the retry rolls it back.
+        fs.rmSync(join(await customDir(), 'b'), { recursive: true });
+        if (update) setPerCopyHash(receipts, a, 'c'.repeat(64));
+        await recoverNow();
+
+        expect(await listedNames()).toEqual(['a']);
+        expect(receiptAliases(receipts)).toContain(a);
+        expect(receiptAliases(receipts)).toContain(b);
+        expect(receiptField(receipts, 'uninstalledLocalResourceIds')).toEqual(
+          expect.arrayContaining(['custom:app/gone', b]),
+        );
+        // The later update stays.
+        if (update) expect(perCopyHash(receipts, a)).toBe('c'.repeat(64));
+        expect(await swapsLeft()).toEqual([]);
+      },
+      30_000,
+    );
+
+    test('a rename’s intent, which holds receipt data, is readable by its owner only', async () => {
+      await seedCustomSkill('a', 'Old');
+      seedInstallReceipt(await customId('a'));
+      const fired = await installFault('old moved aside', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      const dir = await customDir();
+      const [holder] = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith('.canopy-skill-swap-'));
+      const intent = join(dir, holder ?? '', '.origin');
+      const written: unknown = JSON.parse(fs.readFileSync(intent, 'utf8'));
+      expect(written).toMatchObject({ version: 1, from: 'a', to: 'b' });
+      // Windows reports mode bits from the read-only attribute, not its ACLs.
+      if (process.platform !== 'win32')
+        expect(fs.statSync(intent).mode & 0o777).toBe(0o600);
+    }, 30_000);
+
+    test.each([
+      { when: 'commits', exits: false },
+      { when: 'replays after an exit', exits: true },
+    ])(
+      'a rename that $when records its alias beside an unrelated malformed receipt row, which stays as found',
+      async ({ exits }) => {
+        await seedCustomSkill('a', 'Old');
+        const { receipts } = seedInstallReceipt(await customId('a'));
+        const malformed = { family: 'skills', remoteId: 'other' };
+        editReceipts(receipts, (byAccount) => {
+          byAccount.acct = [...(byAccount.acct ?? []), malformed];
+        });
+        if (exits) {
+          // Before the live commit reads the receipts, so only the replay does.
+          const fired = await installFault('folder flushed', 'exits');
+          expect((await save('b', 'a')).success).toBe(false);
+          expect(fired()).toBe(1);
+          expect(await recoveredNames()).toEqual(['a', 'b']);
+        } else {
+          expect((await save('b', 'a')).success).toBe(true);
+          expect(await listedNames()).toEqual(['b']);
+        }
+        expect(receiptAliases(receipts)).toContain(await customId('b'));
+        expect(receiptRows(receipts).acct).toContainEqual(malformed);
+        expect(await swapsLeft()).toEqual([]);
+      },
+      30_000,
+    );
+
+    test('a rename an exit cut short before its receipt keeps an update recorded before recovery', async () => {
+      await seedCustomSkill('a', 'Old');
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('receipt recorded', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      // A later update records newer package content before recovery runs.
+      setReceiptField(receipts, 'hash', 'h2');
+
+      expect(await recoveredNames()).toEqual(['a', 'b']);
+      expect(receiptField(receipts, 'hash')).toBe('h2');
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test('a kept-aside rename never writes its link at its old name, even when its receipt undo fails, and the next recovery finishes', async () => {
+      await seedCustomSkill('a', 'Old');
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [await customId('a')]: remote('ra') }),
+      );
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      // After the receipt write, so recovery has an alias to take off.
+      const fired = await installFault('committed written', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      expect(storedLinks()).toEqual({ [await customId('b')]: remote('ra') });
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      jest.dontMock('node:fs/promises');
+      jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+      jest.dontMock('../../lib/resource-install-receipts');
+      const dir = await customDir();
+      // The new copy is gone and another writer holds the old name.
+      fs.rmSync(join(dir, 'b'), { recursive: true });
+      await seedCustomSkill('a', 'Other writer');
+      // Every links write during both recoveries, as written.
+      const written: unknown[] = [];
+      jest.doMock(
+        '@canopy/execution-engine/node/lib/atomic-file',
+        (): typeof AtomicFile => {
+          const actual = jest.requireActual<typeof AtomicFile>(
+            '@canopy/execution-engine/node/lib/atomic-file',
+          );
+          return {
+            ...actual,
+            writeFileAtomicallySync: (
+              ...args: Parameters<typeof actual.writeFileAtomicallySync>
+            ): void => {
+              if (String(args[0]) === linksPath())
+                written.push(JSON.parse(String(args[1])));
+              actual.writeFileAtomicallySync(...args);
+            },
+          };
+        },
+      );
+
+      let undone = 0;
+      jest.doMock('../../lib/resource-install-receipts', (): object => {
+        const actual = jest.requireActual<typeof InstallReceipts>(
+          '../../lib/resource-install-receipts',
+        );
+        return {
+          ...actual,
+          createResourceInstallReceiptsStore: (
+            ...args: Parameters<
+              typeof actual.createResourceInstallReceiptsStore
+            >
+          ): object => ({
+            ...actual.createResourceInstallReceiptsStore(...args),
+            rollbackInstall: (): Promise<void> => {
+              undone++;
+              return Promise.reject(new Error('receipts unavailable'));
+            },
+          }),
+        };
+      });
+      jest.resetModules();
+      await recoverNow();
+      expect(undone).toBe(1);
+      expect(await keptAside()).toEqual([]);
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      // Keep-in-step would upload the other writer's folder under it.
+      expect(storedLinks()).toEqual({});
+      jest.dontMock('../../lib/resource-install-receipts');
+      jest.resetModules();
+
+      await recoverNow();
+      expect(await keptAside()).toHaveLength(1);
+      expect(await listedNames()).toEqual(['a']);
+      expect(storedLinks()).toEqual({});
+      expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+      // Not even for a moment: keep-in-step would upload the other writer's folder.
+      expect(written.length).toBeGreaterThan(0);
+      const from = await customId('a');
+      for (const links of written) expect(links).not.toHaveProperty([from]);
+      jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test('a rename an exit cut short after its receipt keeps the new name’s alias an uninstall marked removed before recovery', async () => {
+      await seedCustomSkill('a', 'Old');
+      const { receipts } = seedInstallReceipt(await customId('a'));
+      const fired = await installFault('committed written', 'exits');
+      expect((await save('b', 'a')).success).toBe(false);
+      expect(fired()).toBe(1);
+      // The new copy is uninstalled first: its folder goes and its alias is
+      // marked removed.
+      fs.rmSync(join(await customDir(), 'b'), { recursive: true });
+      markRemoved(receipts, await customId('b'));
+
+      expect(await recoveredNames()).toEqual(['a']);
+      expect(receiptAliases(receipts)).toContain(await customId('b'));
+      // Still removed: the alias isn't made live again.
+      expect(receiptField(receipts, 'uninstalledLocalResourceIds')).toEqual(
+        expect.arrayContaining([await customId('b')]),
+      );
+      // The row stays valid, so a strict read of the account still works.
+      const { createResourceInstallReceiptsStore } =
+        await import('../../lib/resource-install-receipts');
+      await expect(
+        createResourceInstallReceiptsStore('acct').listForAccount(true),
+      ).resolves.toHaveLength(1);
+      expect(await swapsLeft()).toEqual([]);
+    }, 30_000);
+
+    test.each(['its new copy', 'another writer’s copy'] as const)(
+      'a kept-aside rename with %s at the new name settles its receipt and drops the link its old name holds, retrying a failed receipt write',
+      async (atNewName) => {
+        await seedCustomSkill('a', 'Old');
+        fs.writeFileSync(
+          linksPath(),
+          JSON.stringify({ [await customId('a')]: remote('ra') }),
+        );
+        const { receipts } = seedInstallReceipt(await customId('a'));
+        const fired = await installFault('folder flushed', 'exits');
+        expect((await save('b', 'a')).success).toBe(false);
+        expect(fired()).toBe(1);
+        jest.dontMock('node:fs/promises');
+        jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
+        jest.dontMock('../../lib/resource-install-receipts');
+        const dir = await customDir();
+        // Other writers take the old name, and maybe the new one, first.
+        fs.rmSync(join(dir, 'a'), { recursive: true, force: true });
+        await seedCustomSkill('a', 'Other writer');
+        if (atNewName === 'another writer’s copy') {
+          fs.rmSync(join(dir, 'b'), { recursive: true });
+          await seedCustomSkill('b', 'Other writer');
+        }
+
+        // A receipt write that fails keeps the swap for the next run.
+        let refused = 0;
+        jest.doMock('../../lib/resource-install-receipts', (): object => {
+          const actual = jest.requireActual<typeof InstallReceipts>(
+            '../../lib/resource-install-receipts',
+          );
+          return {
+            ...actual,
+            createResourceInstallReceiptsStore: (
+              ...args: Parameters<
+                typeof actual.createResourceInstallReceiptsStore
+              >
+            ): object => ({
+              ...actual.createResourceInstallReceiptsStore(...args),
+              record: (): Promise<void> => {
+                refused++;
+                return Promise.reject(new Error('receipts unavailable'));
+              },
+            }),
+          };
+        });
+        jest.resetModules();
+        await recoverNow();
+        if (atNewName === 'its new copy') {
+          expect(refused).toBe(1);
+          expect(await keptAside()).toEqual([]);
+        }
+        jest.dontMock('../../lib/resource-install-receipts');
+        jest.resetModules();
+
+        await recoverNow();
+        expect(await keptAside()).toHaveLength(1);
+        expect(await listedNames()).toEqual(['a', 'b']);
+        // Keep-in-step would upload the other writer's folder under it.
+        expect(storedLinks()).toEqual({});
+        if (atNewName === 'its new copy')
+          expect(receiptAliases(receipts)).toContain(await customId('b'));
+        else
+          expect(receiptAliases(receipts)).not.toContain(await customId('b'));
+        expect(await swapsLeft()).toEqual([]);
       },
       30_000,
     );

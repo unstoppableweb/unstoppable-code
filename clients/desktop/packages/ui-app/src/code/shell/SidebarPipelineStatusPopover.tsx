@@ -33,8 +33,8 @@ export interface SidebarPipelineStatusPopoverProps {
     workspaceLocalId: string,
     onChange: () => void,
   ) => () => void;
-  readonly onListMouseEnter?: () => void;
-  readonly onListMouseLeave?: () => void;
+  readonly onPopoverMouseEnter?: () => void;
+  readonly onPopoverMouseLeave?: () => void;
   readonly onListFocus?: () => void;
   readonly onListBlur?: () => void;
   readonly onListDismiss?: () => void;
@@ -62,8 +62,8 @@ export function SidebarPipelineStatusPopover({
       }
       status={props.status}
       listId={props.listId}
-      onListMouseEnter={props.onListMouseEnter}
-      onListMouseLeave={props.onListMouseLeave}
+      onPopoverMouseEnter={props.onPopoverMouseEnter}
+      onPopoverMouseLeave={props.onPopoverMouseLeave}
       onListFocus={props.onListFocus}
       onListBlur={props.onListBlur}
       onListDismiss={props.onListDismiss}
@@ -80,8 +80,8 @@ function LivePipelineStatusPopover({
   listId,
   getEntries,
   subscribeEntries,
-  onListMouseEnter,
-  onListMouseLeave,
+  onPopoverMouseEnter,
+  onPopoverMouseLeave,
   onListFocus,
   onListBlur,
   onListDismiss,
@@ -108,8 +108,8 @@ function LivePipelineStatusPopover({
       entries={entries}
       status={status}
       listId={listId}
-      onListMouseEnter={onListMouseEnter}
-      onListMouseLeave={onListMouseLeave}
+      onPopoverMouseEnter={onPopoverMouseEnter}
+      onPopoverMouseLeave={onPopoverMouseLeave}
       onListFocus={onListFocus}
       onListBlur={onListBlur}
       onListDismiss={onListDismiss}

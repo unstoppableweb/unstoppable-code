@@ -102,7 +102,29 @@ const EMPTY_REMOTE_WORKSPACES: ReadonlyMap<string, string> = new Map();
  */
 const pairedRowRemoteWorkspacesStore = createStore<{
   readonly byRowKey: ReadonlyMap<string, string>;
-}>(() => ({ byRowKey: EMPTY_REMOTE_WORKSPACES }));
+  /** Each paired group's project on its own computer (CAN-8093). */
+  readonly byGroupId: ReadonlyMap<string, string>;
+}>(() => ({
+  byRowKey: EMPTY_REMOTE_WORKSPACES,
+  byGroupId: EMPTY_REMOTE_WORKSPACES,
+}));
+
+/**
+ * The project on its own computer that a paired row or group in this
+ * sidebar project belongs to, for an edit that names that computer's ids
+ * (CAN-8093); undefined when the sidebar doesn't list it.
+ */
+export function pairedRemoteWorkspaceId(
+  sidebarWorkspaceId: string,
+  target: { readonly taskId: string } | { readonly groupId: string },
+): string | undefined {
+  const state = pairedRowRemoteWorkspacesStore.getState();
+  if ('groupId' in target) return state.byGroupId.get(target.groupId);
+  const mapped = state.byRowKey.get(
+    pairedRowWorkspaceKey(sidebarWorkspaceId, target.taskId),
+  );
+  return mapped ?? pairedComputerAddress(sidebarWorkspaceId)?.localId;
+}
 
 function resolveRemoteWorkspaceId(
   computer: PairedSidebarComputer | undefined,
@@ -307,13 +329,15 @@ export function usePairedSidebarRows(): PairedSidebarRows {
   useEffect(() => {
     pairedRowRemoteWorkspacesStore.setState({
       byRowKey: rows.rowRemoteWorkspaceIds,
+      byGroupId: rows.groupRemoteWorkspaceIds,
     });
     return (): void => {
       pairedRowRemoteWorkspacesStore.setState({
         byRowKey: EMPTY_REMOTE_WORKSPACES,
+        byGroupId: EMPTY_REMOTE_WORKSPACES,
       });
     };
-  }, [rows.rowRemoteWorkspaceIds]);
+  }, [rows.rowRemoteWorkspaceIds, rows.groupRemoteWorkspaceIds]);
   const collapsed = useStore(
     pairedProjectCollapseStore,
     (state) => state.collapsed,

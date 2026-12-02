@@ -1,4 +1,5 @@
 import type { SourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
@@ -50,8 +51,10 @@ import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/wo
 import { validateAbsolutePath } from './validation';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import {
+  admitWorktreeBeforeCheckout,
   readWorkspaceConfig,
   readWorkspaceWorktrees,
+  type WorktreeSandboxAdmission,
 } from './workspace-persistence';
 import {
   applyWorktreeListRemoval,
@@ -186,16 +189,7 @@ async function rollbackCreatedProjectWorktree(
   projectId: string,
   context: TargetProjectContext,
 ): Promise<void> {
-  try {
-    await git.removeWorktree(context.referenceRepoPath, context.worktreePath);
-  } catch {
-    await rm(context.worktreePath, { recursive: true, force: true });
-    git.bestEffortPruneWorktrees(
-      context.referenceRepoPath,
-      'project-source-change-apply rollbackCreatedProjectWorktree',
-    );
-  }
-
+  await removeCreatedProjectCheckout(git, context);
   await applyWorktreeListRemoval(
     projectId,
     {
@@ -206,6 +200,21 @@ async function rollbackCreatedProjectWorktree(
   );
 }
 
+async function removeCreatedProjectCheckout(
+  git: SourceChangeGit,
+  context: TargetProjectContext,
+): Promise<void> {
+  try {
+    await git.removeWorktree(context.referenceRepoPath, context.worktreePath);
+  } catch {
+    await rm(context.worktreePath, { recursive: true, force: true });
+    git.bestEffortPruneWorktrees(
+      context.referenceRepoPath,
+      'project-source-change-apply rollbackCreatedProjectWorktree',
+    );
+  }
+}
+
 /**
  * Records a target worktree created for a source change: one row appended to
  * the list read under its lock, so rows written while the checkout was made
@@ -214,11 +223,13 @@ async function rollbackCreatedProjectWorktree(
 async function appendTargetWorktree(
   projectId: string,
   row: WorktreeData,
+  admission: WorktreeSandboxAdmission,
 ): Promise<void> {
   await applyWorktreeListUpdate(
     projectId,
     { kind: 'workspace.sourceChanges.target.record', worktree: row },
     {},
+    admission,
   );
 }
 
@@ -278,6 +289,14 @@ async function ensureTargetProjectWorktree(
   const worktreePath = runWithCapturedWorktreeKeys(capturedKeys, () =>
     getWorktreeDir(request.projectId, worktreeId),
   );
+  const createdAt = new Date().toISOString();
+  const admission = await runWithCapturedWorktreeKeys(capturedKeys, () =>
+    admitWorktreeBeforeCheckout(request.projectId, worktreeId, createdAt),
+  ).catch((error: unknown) => {
+    if (error instanceof LocalSandboxStateError)
+      throw transition?.confirmEffectsAbsent?.(error) ?? error;
+    throw error;
+  });
 
   transition?.beforeEffects?.();
   const branchName = await runWithCapturedWorktreeKeys(
@@ -303,12 +322,16 @@ async function ensureTargetProjectWorktree(
       transition?.commit,
       transition ? w5CompositionLocks({ lists: [request.projectId] }) : [],
       () =>
-        appendTargetWorktree(request.projectId, {
-          uuid: worktreeId,
-          displayName,
-          branchName,
-          createdAt: new Date().toISOString(),
-        }),
+        appendTargetWorktree(
+          request.projectId,
+          {
+            uuid: worktreeId,
+            displayName,
+            branchName,
+            createdAt,
+          },
+          admission,
+        ),
     );
   } catch (error) {
     if (
@@ -389,9 +412,11 @@ async function applyAdmittedProjectSourceChanges(
     transition,
   );
   transition?.beforeEffects?.();
-  await ensureWorktreeMetadataDirectory(
-    getWorktreeDataDir(request.projectId, targetContext.worktreeId),
-  );
+  if (!targetContext.createdWorktree) {
+    await ensureWorktreeMetadataDirectory(
+      getWorktreeDataDir(request.projectId, targetContext.worktreeId),
+    );
+  }
 
   let manifest: CanopyJsonFile;
   try {

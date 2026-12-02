@@ -15,11 +15,14 @@ import {
   type CoreWorkspaceTextItemSave,
   type CoreWorkspaceTextItemsHost,
 } from '@canopy/core-runtime/node/workspace/workspace-note-items';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isPathInside } from '../lib/path-safety';
 import { getWorkspaceNotesDir, getWorkspacePromptsDir } from '../lib/paths';
 import {
+  assertCoworkItemWriteAllowed,
+  forgetItemDate,
   listNotes as listCoworkNotes,
   listPrompts as listCoworkPrompts,
   readNote as readCoworkNote,
@@ -108,13 +111,14 @@ function isWorkEntry(scope: CoreWorkspaceItemAdmittedScope): boolean {
 /**
  * Storage ownership admission for a workspace's notes or prompts (CAN-4735),
  * before a write reads the store. Cowork items live in the Cowork folder, a
- * different store.
+ * different store; a Bot's live in its home, admitted by neither yet.
  */
 export function admitTextItemWrite(
   workspaceId: string,
   kind: CoreWorkspaceTextItemKind,
 ): void {
   if (!isWorkEntryWorkspace(workspaceId)) assertWorkspaceItemWriteAllowed(kind);
+  else if (!isBotProjectId(workspaceId)) assertCoworkItemWriteAllowed();
 }
 
 /** The scope's notes or prompts folder; a legacy chat-project ID resolves to its Cowork workspace. */
@@ -484,6 +488,7 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
       // (CAN-7448); its items sit in its own home (CAN-7410).
       await guardBotEntry(workspaceId, [dir, target]);
       await rm(target, { force: true });
+      await forgetItemDate(dir, name);
       return;
     }
     await (kind === 'note'

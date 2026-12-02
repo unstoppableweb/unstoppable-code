@@ -1,5 +1,5 @@
 import type { PreferencesData } from '@canopy/desktop-shared/types';
-import { useCallback, useEffect, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import {
   normalizeManagedDelegationModelPolicy,
   type ManagedDelegationModelPolicy,
@@ -85,23 +85,40 @@ export function ManagedDelegationSettings({
   const [catalog, setCatalog] = useState<ManagedDelegationPolicyCatalogState>({
     status: 'loading',
   });
-  const loadCatalog = useCallback((): void => {
-    setCatalog({ status: 'loading' });
+  const catalogRead = useRef({ version: 0 });
+  const loadCatalog = useCallback((showLoading = true): void => {
+    const reads = catalogRead.current;
+    const read = ++reads.version;
+    if (showLoading) setCatalog({ status: 'loading' });
     window.api.managedDelegation.getModelPolicyCatalog().then(
-      (result) =>
+      (result) => {
+        if (read !== reads.version) return;
         setCatalog(
           result.ok
             ? { status: 'ready', catalog: result.catalog }
             : { status: 'error', error: result.error },
-        ),
-      () =>
+        );
+      },
+      () => {
+        if (read !== reads.version) return;
         setCatalog({
           status: 'error',
           error: "Couldn't load the model catalog.",
-        }),
+        });
+      },
     );
   }, []);
-  useEffect(loadCatalog, [loadCatalog]);
+  useEffect(() => {
+    const reads = catalogRead.current;
+    const unsubscribe = window.api.onModelRegistryUpdated(() =>
+      loadCatalog(false),
+    );
+    loadCatalog();
+    return (): void => {
+      unsubscribe();
+      reads.version++;
+    };
+  }, [loadCatalog]);
   const [mode, setMode] = useState(initialMode);
   const [maxConcurrent, setMaxConcurrent] = useState(
     normalizeManagedDelegationMaxConcurrent(initialMaxConcurrent),

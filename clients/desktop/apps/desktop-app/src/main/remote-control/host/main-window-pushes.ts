@@ -52,10 +52,9 @@ const SIGN_IN_CHANNELS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Install progress main sends only to the windows waiting on that install
- * (`ipc/antigravity-runtime.ts`). A controller that joined an install hears it
- * through its own bridge; a copy for this computer's window must not reach
- * controllers that never joined it.
+ * A controller receives install progress through its own bridge. The host
+ * window also receives the installed CLI status after sign-in repairs it.
+ * Neither update should reach other controllers.
  */
 const INSTALL_PROGRESS_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.antigravityRuntimeProgress,

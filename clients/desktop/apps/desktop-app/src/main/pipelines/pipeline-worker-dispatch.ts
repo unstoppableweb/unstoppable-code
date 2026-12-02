@@ -1,4 +1,5 @@
 import type { ExecutionSecretGrantHandle } from '@canopy/core-runtime/node/execution-secrets';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import {
   DAEMON_PIPELINE_CONTROL_REFUSED_MESSAGE,
@@ -16,6 +17,7 @@ import {
   INITIATED_WORK_PIPELINE_TRANSIENT_RETRY_SOURCE,
   InitiatedWorkPipelineTransientRetryOriginContextSchema,
   OPERATION_GRANTS,
+  pipelineSandboxErrorCodeFromWorker,
   type CanopyCallerDescriptor,
   type OperationRecord,
   WORKER_PIPELINE_INITIATION_SOURCES,
@@ -222,6 +224,12 @@ export async function startPipelineThroughLocalWorker(
   }
   if (result.status === 'completed' && capture.handle) return capture.handle;
   if (capture.error instanceof Error) throw capture.error;
+  if (
+    result.status !== 'completed' &&
+    result.error &&
+    pipelineSandboxErrorCodeFromWorker(result.error.code)
+  )
+    throw new CanopyOperationError(result.error);
   throw new Error(
     result.status === 'completed'
       ? 'The workflow run could not start.'
@@ -368,6 +376,12 @@ export async function controlPipelineThroughLocalWorker(
     if (state) return { outcome: result.outcome, state };
   }
   if (capture.error instanceof Error) throw capture.error;
+  if (
+    result.status !== 'completed' &&
+    result.error &&
+    pipelineSandboxErrorCodeFromWorker(result.error.code)
+  )
+    throw new CanopyOperationError(result.error);
   throw new Error(
     result.status === 'completed'
       ? 'The workflow run could not be changed.'

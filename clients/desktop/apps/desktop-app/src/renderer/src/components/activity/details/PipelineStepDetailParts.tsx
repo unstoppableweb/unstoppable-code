@@ -1,3 +1,4 @@
+import { Tooltip } from '@canopy/ui-shared/components';
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
 import {
@@ -70,12 +71,21 @@ export function KeyValueTable({
             className="grid min-w-0 grid-cols-1 @xs:grid-cols-[minmax(120px,180px)_minmax(0,1fr)]"
             data-testid="pipeline-key-value-row"
           >
-            <div
-              className="truncate font-mono text-2xs fg-secondary"
-              title={key}
+            <Tooltip
+              replayBlock
+              label={key}
+              clamp={false}
+              disabled={!key}
+              className="min-w-0 max-w-full"
+              allowShrink
             >
-              {key}
-            </div>
+              <span
+                tabIndex={0}
+                className="block truncate font-mono text-2xs fg-secondary"
+              >
+                {key}
+              </span>
+            </Tooltip>
             <div className="min-w-0 break-words font-mono text-2xs fg-primary/80">
               {text}
             </div>
@@ -230,15 +240,24 @@ function TimingField({
       >
         {label}
       </div>
-      <div
-        className={`fg-primary/80 ${compact ? 'text-2xs' : 'text-s'} ${
-          text === undefined ? 'whitespace-nowrap' : 'truncate'
-        }`}
-        title={text}
-        data-testid="pipeline-timing-field-value"
+      <Tooltip
+        replayBlock
+        label={text}
+        clamp={false}
+        disabled={!text}
+        className="min-w-0 max-w-full"
+        allowShrink
       >
-        {value}
-      </div>
+        <span
+          tabIndex={0}
+          className={`fg-primary/80 ${compact ? 'text-2xs' : 'text-s'} ${
+            text === undefined ? 'whitespace-nowrap' : 'truncate'
+          }`}
+          data-testid="pipeline-timing-field-value"
+        >
+          {value}
+        </span>
+      </Tooltip>
     </div>
   );
 }

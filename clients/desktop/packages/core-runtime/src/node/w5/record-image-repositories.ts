@@ -23,6 +23,11 @@ import {
   type WorktreeListRepository,
 } from './worktree-list-repository';
 
+export {
+  CoreWorkspaceRecordsWorkspaceIdSchema,
+  CoreWorkspaceRecordsWorktreeIdSchema,
+} from '@canopy/protocol/canopy-core/core';
+
 /** Staged record images only; a direct atomic file writer cannot bind here. */
 export type W5RecordImageStore = W5FileStore &
   Pick<W5CommitLogFileStore, 'withCommit'>;

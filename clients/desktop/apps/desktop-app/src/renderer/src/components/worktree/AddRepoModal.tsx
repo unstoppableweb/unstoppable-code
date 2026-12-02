@@ -96,6 +96,7 @@ import {
   useOrgProjectCatalogWithheld,
 } from '@canopy/ui-app/org-project-catalog';
 import {
+  OrgCloneRefusalNotice,
   OrgFolderOutcome,
   OrgProjectCreateErrorNotice,
   OrgProjectOwnershipNotice,
@@ -778,6 +779,11 @@ function AddRepoModalDraft({
   });
   const [orgFolderCheck, setOrgFolderCheck] =
     useState<OrgCreateFolderCheck | null>(null);
+  // A refused clone's notice stays up while Try again checks it.
+  const [orgCloneRecheck, setOrgCloneRecheck] = useState<Extract<
+    OrgMemberFolderInspection,
+    { kind: 'refused' }
+  > | null>(null);
   const [orgError, setOrgError] = useState<{
     readonly source: OrgCreateSource;
     readonly error: AddOrgProjectCreateError;
@@ -2591,6 +2597,32 @@ function AddRepoModalDraft({
     }
   };
 
+  // Checks a refused clone's copy again: nothing is cloned or removed, and
+  // the copy is added at most once.
+  const handleCheckOrgCloneAgain = async (): Promise<void> => {
+    if (context?.kind !== 'organization' || orgFolder === null) return;
+    const submission = beginSubmission();
+    if (!submission) return;
+    setOrgCloneRecheck(
+      orgFolderInspection?.kind === 'refused' ? orgFolderInspection : null,
+    );
+    try {
+      await addOrgFolder(
+        context.organizationId,
+        orgFolder,
+        submission,
+        orgFolderOrigin,
+      );
+    } catch (cause) {
+      const appError = toAppError(resolveClientAppError(cause));
+      if (appError && isCurrent(submission))
+        setErrorFailure(inlineFailure(appError, "Couldn't add this copy."));
+    } finally {
+      if (alive.current) setOrgCloneRecheck(null);
+      endSubmission();
+    }
+  };
+
   const handleBrowseCloneDir = async (): Promise<void> => {
     const submission = beginSubmission();
     if (!submission) return;
@@ -2805,6 +2837,24 @@ function AddRepoModalDraft({
           : null;
   const orgFolderLinked =
     orgFolderForMode !== null && orgLinkedProject !== null;
+  // A refused clone takes the place of Clone and add (CAN-8418).
+  const orgCloneRechecking =
+    orgCloneRecheck !== null && orgFolderCheck?.status === 'checking';
+  const orgCloneRefusedInspection =
+    orgFolderInspection?.kind === 'refused'
+      ? orgFolderInspection
+      : orgCloneRechecking
+        ? orgCloneRecheck
+        : null;
+  const orgCloneRefusal =
+    mode === 'remote' && orgFolderForMode !== null && !orgRetrying
+      ? orgCloneRefusedInspection
+      : null;
+  // The reuse prompt and the owner nudge take the footer first.
+  const orgCloneRefusalNotice =
+    reuseClonePrompt === null && orgOwnerNudge?.pending.kind !== 'remote'
+      ? orgCloneRefusal
+      : null;
   const orgFolderOutcome =
     orgFolderForMode === null ? null : (
       <Stack gap="inline">
@@ -2818,7 +2868,7 @@ function AddRepoModalDraft({
               }
             : {})}
         />
-        {orgFolderCheck !== null && (
+        {orgFolderCheck !== null && orgCloneRefusal === null && (
           <OrgFolderOutcome
             organizationName={organizationName}
             folderCheck={orgFolderCheck}
@@ -2876,6 +2926,7 @@ function AddRepoModalDraft({
     orgFolderForMode !== null ||
     existingNudgeFolder !== null ||
     orgConflict !== null;
+  const formLocked = isSubmitting || privateMemoryPending !== null;
 
   return (
     <DialogModal
@@ -2912,7 +2963,7 @@ function AddRepoModalDraft({
       <fieldset
         // A project waiting on its Private memory save locks the form, so the
         // only way forward is to finish that project rather than add another.
-        disabled={isSubmitting || privateMemoryPending !== null}
+        disabled={formLocked}
         className="flex min-h-0 min-w-0 flex-col gap-4 text-s"
         data-testid="add-workspace-drop-target"
         onDragOver={handleFolderDragOver}
@@ -3251,7 +3302,7 @@ function AddRepoModalDraft({
               </Notice>
             ) : orgOwnerNudge?.pending.kind === 'remote' ? (
               ownerNudgeNotice
-            ) : (
+            ) : orgCloneRefusal !== null ? null : (
               <div className="flex items-center justify-between gap-4">
                 {privateMemoryField ?? <span />}
                 {/* A cloned folder waiting on the member, or a set up to try
@@ -3476,6 +3527,25 @@ function AddRepoModalDraft({
           />
         )}
       </fieldset>
+      {orgCloneRefusalNotice !== null && (
+        // Outside the fieldset: disabling it blurs a focused Try again in
+        // Chromium, so busy stands in for the lock.
+        <div
+          className="min-w-0 text-s"
+          onDragOver={handleFolderDragOver}
+          onDragLeave={handleFolderDragLeave}
+          onDrop={handleFolderDrop}
+        >
+          <OrgCloneRefusalNotice
+            organizationName={organizationName}
+            inspection={orgCloneRefusalNotice}
+            busy={formLocked}
+            checking={orgCloneRechecking}
+            onChooseFolder={() => void handleBrowseCloneDir()}
+            onCheckAgain={() => void handleCheckOrgCloneAgain()}
+          />
+        </div>
+      )}
     </DialogModal>
   );
 }

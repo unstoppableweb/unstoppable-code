@@ -10,6 +10,7 @@ import {
 } from '@canopy/protocol/ledger-view';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
+  botChatDestination,
   openAutomationRunDestination,
   type AutomationRunDestination,
 } from '@/components/automations/resolveAutomationRunDestination';
@@ -134,8 +135,7 @@ function chatDestination(
 ): AutomationRunDestination {
   if (isBotProjectId(target.projectId)) {
     return {
-      kind: 'app-advisor-chat',
-      chatId: target.chatId,
+      ...botChatDestination(target.projectId, target.chatId),
       ...(target.delegationId !== undefined && !target.archived
         ? { delegationId: target.delegationId }
         : {}),

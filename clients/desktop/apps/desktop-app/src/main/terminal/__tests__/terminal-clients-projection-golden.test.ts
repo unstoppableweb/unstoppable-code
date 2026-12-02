@@ -31,6 +31,10 @@ import type { WindowAccessors } from '../../ipc';
 import type { RoutedWorkerTerminal as RoutedWorkerTerminalClass } from '../routed-worker-terminal';
 import { registerTerminalHandlers } from '../../ipc/terminal';
 import {
+  resetTerminalInputOriginForTests,
+  takeTerminalPromptOrigin,
+} from '../../remote-control/host/terminal-input-origin';
+import {
   forgetBotTerminalInput,
   takeBotTerminalPromptOrigin,
 } from '../../bots/memory-session';
@@ -161,9 +165,15 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
 jest.mock('../../remote-control/host/bridge-window', () => ({
   resolveRemoteBridgeSender: (sender: object): string | null =>
     sender === mockState.bridge?.webContents ? 'controller-1' : null,
+  isRemoteBridgeSender: (sender: object): boolean =>
+    sender === mockState.bridge?.webContents,
 }));
+const mockSessionLaunch = jest.fn<Promise<unknown>, [unknown, unknown]>();
 jest.mock('../../integration/claude-terminal-session-service', () => ({
   getClaudeTerminalSessionService: jest.fn(() => ({
+    getState: (): undefined => undefined,
+    launch: (request: unknown, options: unknown): Promise<unknown> =>
+      mockSessionLaunch(request, options),
     setEventSender: (): void => undefined,
     setChatSummaryScheduler: (): void => undefined,
     authorizeAgentInputTerminalWrite: (): undefined => undefined,
@@ -1367,6 +1377,74 @@ describe('terminal clients project one worker terminal (CAN-4148)', () => {
         ]);
       });
     });
+  });
+
+  it("claude-terminal:launch hands its sender's origin to the session and records nothing itself (CAN-8491)", async () => {
+    resetTerminalInputOriginForTests();
+    const chatId = 'launch-origin-chat';
+    const launchFrom = (window: BrowserWindow): Promise<unknown> =>
+      invoke(
+        IPC_CHANNELS.claudeTerminalLaunch,
+        { ...REQUEST, chatId, initialPrompt: 'hello' },
+        window,
+      ).catch(() => undefined);
+    // The session refuses the launch: no terminal starts, so no prompt is
+    // recorded for the next one.
+    mockSessionLaunch.mockRejectedValue(new Error('launch refused'));
+    await launchFrom(bridge);
+    await launchFrom(main);
+    expect(
+      mockSessionLaunch.mock.calls.map(
+        ([, options]) =>
+          (options as { initialPromptOrigin?: string }).initialPromptOrigin,
+      ),
+    ).toEqual(['remote', 'local']);
+    expect(takeTerminalPromptOrigin(chatId, true)).toBe('none');
+    mockSessionLaunch.mockReset();
+  });
+
+  it("terminal:write records whether another computer wrote a chat terminal's input, counting only writes the terminal newly took (CAN-8335, CAN-8489)", async () => {
+    resetTerminalInputOriginForTests();
+    await invoke(IPC_CHANNELS.terminalSpawn, REQUEST);
+    const id = engineId();
+    const session = engine.get(id);
+    if (!session) throw new Error('Scripted engine lost its terminal');
+    const chatId = 'terminal-origin-chat';
+    Object.assign(session, { chatId });
+    const writeFrom = (
+      window: BrowserWindow,
+      data = 'hi',
+      idempotencyKey?: string,
+    ): Promise<unknown> =>
+      invoke(
+        IPC_CHANNELS.terminalWrite,
+        { terminalId: id, data, ...(idempotencyKey ? { idempotencyKey } : {}) },
+        window,
+      );
+    const prompt = (): string => takeTerminalPromptOrigin(chatId, true);
+
+    // Nothing written reads `none`, which the session reads as remote.
+    expect(prompt()).toBe('none');
+    await writeFrom(main);
+    expect(prompt()).toBe('local');
+    // A paired computer's bridge makes that prompt, and the next, remote.
+    await writeFrom(main);
+    await writeFrom(bridge);
+    expect(prompt()).toBe('remote');
+    await writeFrom(main);
+    expect(prompt()).toBe('remote');
+    await writeFrom(main);
+    expect(prompt()).toBe('local');
+    // The emulator answering a program's query is not input.
+    await writeFrom(main);
+    await writeFrom(bridge, '\x1b[I');
+    expect(prompt()).toBe('local');
+    // A replayed write the terminal already took doesn't count again.
+    await writeFrom(main, 'a', 'origin-key');
+    expect(prompt()).toBe('local');
+    await writeFrom(bridge, 'a', 'origin-key');
+    await writeFrom(main);
+    expect(prompt()).toBe('local');
   });
 
   it("terminal:write records whether a Bot chat terminal's input came from this computer's own window (CAN-7385)", async () => {

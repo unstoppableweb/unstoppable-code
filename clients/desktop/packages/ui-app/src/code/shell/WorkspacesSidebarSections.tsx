@@ -17,8 +17,11 @@ import {
   type CodeSidebarItemGroupEditorHandle,
 } from './sidebar/CodeSidebarItemGroups';
 import {
+  applySidebarItemGroupLocalCollapse,
   buildSidebarItemGroupBlocks,
+  currentSidebarItemGroupLocalCollapse,
   type SidebarItemGroupBlock,
+  type SidebarItemGroupLocalCollapse,
 } from './sidebar/sidebar-item-groups-model';
 import {
   SidebarDropLine,
@@ -65,6 +68,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type JSX,
   type ReactNode,
@@ -316,6 +320,8 @@ const WORKTREE_ROW_OVERRIDE_KEYS = [
   'onHookIconFocus',
   'onHookIconBlur',
   'onHookIconKeyDown',
+  // The Bot that created the task, when one did (BOTS-21).
+  'creatorSlot',
 ] as const;
 
 export type WorktreeRowOverrideKey =
@@ -453,6 +459,149 @@ function pairedItemGroupBlocks(
   );
 }
 
+const NO_LOCAL_COLLAPSE: SidebarItemGroupLocalCollapse = new Map();
+
+const pairedCollapseKey = (
+  workspaceLocalId: string,
+  computer: string,
+): string => `${workspaceLocalId}\n${computer}`;
+
+/**
+ * The collapse this window keeps for a paired computer's groups in a
+ * project: none where that computer takes their collapse itself.
+ */
+function pairedCollapseOf(
+  held: ReadonlyMap<string, SidebarItemGroupLocalCollapse>,
+  workspaceLocalId: string,
+  computer: string,
+  commands: CodeSidebarItemGroupCommands | undefined,
+): SidebarItemGroupLocalCollapse {
+  return commands?.update === undefined
+    ? (held.get(pairedCollapseKey(workspaceLocalId, computer)) ??
+        NO_LOCAL_COLLAPSE)
+    : NO_LOCAL_COLLAPSE;
+}
+
+/**
+ * A project's paired blocks as this window shows them: each computer's
+ * groups with the collapse this window keeps for them, which its list
+ * applies too. Which rows show (CAN-8347) and the selected row's pinned
+ * group header (CAN-8346) read these, so they match the list.
+ */
+function pairedShownBlocks(
+  blocks: readonly SidebarItemGroupBlock[],
+  collapseOf: (computer: string) => SidebarItemGroupLocalCollapse,
+  selectedId: string | undefined,
+): SidebarItemGroupBlock[] {
+  const byComputer = new Map<string, SidebarItemGroupBlock[]>();
+  for (const block of blocks) {
+    const computer = parseAuthorityQualifiedId(block.id)?.authorityId ?? '';
+    const list = byComputer.get(computer);
+    if (list) list.push(block);
+    else byComputer.set(computer, [block]);
+  }
+  return Array.from(byComputer, ([computer, list]) =>
+    applySidebarItemGroupLocalCollapse(
+      list,
+      currentSidebarItemGroupLocalCollapse(collapseOf(computer), list),
+      selectedId,
+    ),
+  ).flat();
+}
+
+const splitPairedCollapseKey = (
+  key: string,
+): { workspaceLocalId: string; computer: string } => {
+  const split = key.lastIndexOf('\n');
+  return {
+    workspaceLocalId: key.slice(0, split),
+    computer: key.slice(split + 1),
+  };
+};
+
+/**
+ * Whether a collapse held in this window still applies to a paired group:
+ * the group is in its project's groups now, unchanged since it was held, and
+ * that computer's groups can't be edited from here. It outlasts its project
+ * being collapsed and reopened, as the person left it.
+ */
+function heldPairedCollapseApplies(
+  held: { readonly base: SidebarItemGroup },
+  group: SidebarItemGroup | undefined,
+  editable: boolean,
+): boolean {
+  return !editable && group === held.base;
+}
+
+/**
+ * `held` with only the entries that still apply. `editable` holds the keys
+ * whose computer's groups can now be edited from here. The same map when
+ * nothing goes.
+ */
+function allowedPairedCollapse(
+  held: ReadonlyMap<string, SidebarItemGroupLocalCollapse>,
+  workspaces: readonly SnapshotWorkspace[],
+  editable: ReadonlySet<string>,
+): ReadonlyMap<string, SidebarItemGroupLocalCollapse> {
+  let changed = false;
+  const next = new Map<string, SidebarItemGroupLocalCollapse>();
+  for (const [key, collapse] of held) {
+    const groups =
+      workspaces.find(
+        (workspace) =>
+          workspace.localId === splitPairedCollapseKey(key).workspaceLocalId,
+      )?.itemGroups ?? [];
+    const kept = [...collapse].filter(([id, value]) =>
+      heldPairedCollapseApplies(
+        value,
+        groups.find((group) => group.id === id),
+        editable.has(key),
+      ),
+    );
+    if (kept.length !== collapse.size) changed = true;
+    if (kept.length > 0) next.set(key, new Map(kept));
+  }
+  return changed ? next : held;
+}
+
+/**
+ * A project's paired rows its lists don't show (CAN-8347): members of a group
+ * collapsed there or here, except pinned rows and the selected one. Each row
+ * belongs to its computer's first group naming it, as its list draws it. One
+ * pass over the groups, without building their blocks.
+ */
+function pairedRowsHiddenByGroups(
+  workspace: SnapshotWorkspace,
+  pinned: ReadonlySet<string>,
+  held: ReadonlyMap<string, SidebarItemGroupLocalCollapse>,
+  editable: ReadonlySet<string>,
+  selectedId: string | undefined,
+): ReadonlySet<string> {
+  const hidden = new Set<string>();
+  const claimed = new Set<string>();
+  for (const group of workspace.itemGroups ?? []) {
+    if (!isPairedComputerId(group.id)) continue;
+    const computer = parseAuthorityQualifiedId(group.id)?.authorityId ?? '';
+    const key = pairedCollapseKey(workspace.localId, computer);
+    const local = held.get(key)?.get(group.id);
+    const collapsed =
+      local !== undefined &&
+      heldPairedCollapseApplies(local, group, editable.has(key))
+        ? local.collapsed
+        : group.collapsed;
+    for (const id of group.memberIds) {
+      if (
+        claimed.has(id) ||
+        parseAuthorityQualifiedId(id)?.authorityId !== computer
+      )
+        continue;
+      claimed.add(id);
+      if (collapsed && id !== selectedId && !pinned.has(id)) hidden.add(id);
+    }
+  }
+  return hidden;
+}
+
 interface PairedGroupMemberStatus {
   readonly active: boolean;
   readonly unread: boolean;
@@ -482,17 +631,35 @@ function PairedGroupMemberProbe({
   return null;
 }
 
+interface PairedGroupSummary {
+  readonly active: boolean;
+  readonly unread: boolean;
+  readonly backgroundTasks: number;
+}
+
+const NO_PAIRED_GROUP_STATUS: PairedGroupSummary = {
+  active: false,
+  unread: false,
+  backgroundTasks: 0,
+};
+
 /**
- * A collapsed paired group's status (CAN-8093): its rows are unmounted and a
- * paired task's live status is never on the list's rows, so each member's
- * is read as its row reads it, through the host's row overrides.
+ * Reads each member of a collapsed paired group as its row reads it, through
+ * the host's row overrides (CAN-8093): its rows are unmounted and a paired
+ * task's live status is never on the list's rows. Shows the group's status
+ * itself, or publishes it to `channel` for the selected group (CAN-8486),
+ * whose entry it clears when it unmounts.
  */
-function PairedGroupStatus({
+function PairedGroupProbes({
   contexts,
   useRowOverrides,
+  channel,
+  blockId,
 }: {
   readonly contexts: readonly WorktreeRowSlotContext[];
   readonly useRowOverrides: UseWorktreeRowOverrides;
+  readonly channel?: PairedStatusChannel;
+  readonly blockId?: string;
 }): JSX.Element {
   const [statuses, setStatuses] = useState<
     ReadonlyMap<string, PairedGroupMemberStatus>
@@ -514,9 +681,21 @@ function PairedGroupStatus({
   );
   const ids = new Set(contexts.map((context) => context.worktree.localId));
   const members = [...statuses].filter(([id]) => ids.has(id));
+  const active = members.some(([, status]) => status.active);
+  const unread = members.some(([, status]) => status.unread);
   const backgroundTasks = members.reduce(
     (total, [, status]) => total + status.backgroundTasks,
     0,
+  );
+  useLayoutEffect(() => {
+    if (channel && blockId !== undefined)
+      channel.set(blockId, { active, unread, backgroundTasks });
+  }, [channel, blockId, active, unread, backgroundTasks]);
+  useLayoutEffect(
+    () => (): void => {
+      if (channel && blockId !== undefined) channel.clear(blockId);
+    },
+    [channel, blockId],
   );
   return (
     <>
@@ -528,16 +707,108 @@ function PairedGroupStatus({
           onStatus={onStatus}
         />
       ))}
-      {members.some(([, status]) => status.active) ? (
-        <span aria-label="Active work in group">
-          <LoadingSpinner sizePx={14} decorative />
-        </span>
-      ) : members.some(([, status]) => status.unread) ? (
-        <Dot tone="unread" label="Unread work in group" />
-      ) : backgroundTasks > 0 ? (
-        <AgentStateGlyph state="background" backgroundTasks={backgroundTasks} />
-      ) : null}
+      {channel === undefined && (
+        <PairedGroupIndicator summary={{ active, unread, backgroundTasks }} />
+      )}
     </>
+  );
+}
+
+function PairedGroupIndicator({
+  summary,
+}: {
+  readonly summary: PairedGroupSummary;
+}): JSX.Element | null {
+  return summary.active ? (
+    <span aria-label="Active work in group">
+      <LoadingSpinner sizePx={14} decorative />
+    </span>
+  ) : summary.unread ? (
+    <Dot tone="unread" label="Unread work in group" />
+  ) : summary.backgroundTasks > 0 ? (
+    <AgentStateGlyph
+      state="background"
+      backgroundTasks={summary.backgroundTasks}
+    />
+  ) : null;
+}
+
+/** A collapsed paired group's status, read where it shows. */
+function PairedGroupStatus({
+  contexts,
+  useRowOverrides,
+}: {
+  readonly contexts: readonly WorktreeRowSlotContext[];
+  readonly useRowOverrides: UseWorktreeRowOverrides;
+}): JSX.Element {
+  return (
+    <PairedGroupProbes contexts={contexts} useRowOverrides={useRowOverrides} />
+  );
+}
+
+/**
+ * The selected paired group's status, read once and shown by its in-flow
+ * header and both pinned copies, which stay mounted while hidden (CAN-8486).
+ */
+interface PairedStatusChannel {
+  readonly get: () =>
+    | { readonly blockId: string; readonly summary: PairedGroupSummary }
+    | undefined;
+  readonly set: (blockId: string, summary: PairedGroupSummary) => void;
+  readonly clear: (blockId: string) => void;
+  readonly subscribe: (listener: () => void) => () => void;
+}
+
+function createPairedStatusChannel(): PairedStatusChannel {
+  let value:
+    | { readonly blockId: string; readonly summary: PairedGroupSummary }
+    | undefined;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set: (blockId, summary): void => {
+      if (
+        value?.blockId === blockId &&
+        value.summary.active === summary.active &&
+        value.summary.unread === summary.unread &&
+        value.summary.backgroundTasks === summary.backgroundTasks
+      )
+        return;
+      value = { blockId, summary };
+      for (const listener of listeners) listener();
+    },
+    clear: (blockId): void => {
+      if (value?.blockId !== blockId) return;
+      value = undefined;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener): (() => void) => {
+      listeners.add(listener);
+      return (): void => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+function SharedPairedGroupIndicator({
+  channel,
+  blockId,
+}: {
+  readonly channel: PairedStatusChannel;
+  readonly blockId: string;
+}): JSX.Element | null {
+  const value = useSyncExternalStore(
+    channel.subscribe,
+    channel.get,
+    channel.get,
+  );
+  return (
+    <PairedGroupIndicator
+      summary={
+        value?.blockId === blockId ? value.summary : NO_PAIRED_GROUP_STATUS
+      }
+    />
   );
 }
 
@@ -715,6 +986,7 @@ interface PopoverWorktreeRowProps {
   readonly renderPipelinePopover?: (
     context: WorktreePipelinePopoverSlotContext,
   ) => ReactNode;
+  readonly onPipelineBadgeClick?: () => void;
   readonly renderTerminalPopover?: (
     context: WorktreePopoverSlotContext,
   ) => ReactNode;
@@ -727,6 +999,7 @@ const PopoverWorktreeRow = memo(function PopoverWorktreeRow({
   useRowOverrides = useNoWorktreeRowOverrides,
   spaceMuted = false,
   renderPipelinePopover,
+  onPipelineBadgeClick,
   renderTerminalPopover,
 }: PopoverWorktreeRowProps): JSX.Element {
   const autoDelete = useSidebarAutoDelete({
@@ -761,9 +1034,9 @@ const PopoverWorktreeRow = memo(function PopoverWorktreeRow({
   const terminalEnabled = renderTerminalPopover !== undefined;
   const pipelinePopoverListId = useId();
 
-  // A long entry list turns the pipeline popover into a scroll region, so
-  // leaving the badge cannot close it instantly — the pointer needs a moment
-  // to cross the gap into the list, which then cancels the pending hide.
+  // Leaving the badge cannot close the pipeline popover instantly: the
+  // pointer needs a moment to cross the gap into it, which then cancels the
+  // pending hide.
   const pipelineHideTimerRef = useRef<number | null>(null);
   const pipelineFocusWithinRef = useRef(false);
   const pipelineBadgeRef = useRef<HTMLElement | null>(null);
@@ -835,7 +1108,12 @@ const PopoverWorktreeRow = memo(function PopoverWorktreeRow({
       onPipelineIconClick={
         pipelineEnabled
           ? (event): void => {
-              if (event.detail !== 0) return;
+              // A mouse click also reaches the row, which selects it.
+              if (event.detail !== 0) {
+                hidePipelineNow();
+                onPipelineBadgeClick?.();
+                return;
+              }
               event.stopPropagation();
               if (pipelineAnchorRect) {
                 pipelineFocusWithinRef.current = false;
@@ -1224,6 +1502,12 @@ export interface WorkspacesSidebarSectionsProps {
   readonly renderPipelinePopover?: (
     context: WorktreePipelinePopoverSlotContext,
   ) => ReactNode;
+  /**
+   * A mouse click on a row's pipeline badge, after the row takes the click
+   * and selects itself. Desktop opens the activity panel, which marks the
+   * row's finished runs seen.
+   */
+  readonly onPipelineBadgeClick?: () => void;
   /** Desktop host point for the existing per-row terminal status popover. */
   readonly renderTerminalPopover?: (
     context: WorktreePopoverSlotContext,
@@ -1388,6 +1672,15 @@ export interface WorkspacesSidebarSectionsProps {
   readonly itemGroupCommandsFor?: (
     workspaceLocalId: string,
   ) => CodeSidebarItemGroupCommands | undefined;
+  /**
+   * A paired computer's group commands in this project, by its authority
+   * id (`computer-<deviceId>`), for its groups listed here (CAN-8093).
+   * Undefined lists its groups read-only.
+   */
+  readonly pairedItemGroupCommandsFor?: (
+    workspaceLocalId: string,
+    computerId: string,
+  ) => CodeSidebarItemGroupCommands | undefined;
   readonly onReorderGroupedChild?: (
     workspaceLocalId: string,
     activeId: string,
@@ -1509,6 +1802,7 @@ export function WorkspacesSidebarSections({
   hiddenWorktreeActions,
   renderWorktreeDialogs,
   renderPipelinePopover,
+  onPipelineBadgeClick,
   renderTerminalPopover,
   useWorktreeRowOverrides,
   derivePrStatus,
@@ -1543,6 +1837,7 @@ export function WorkspacesSidebarSections({
   creationEnabled = false,
   isWorkspaceCommandDisabled,
   itemGroupCommandsFor,
+  pairedItemGroupCommandsFor,
   onReorderGroupedChild,
   branchGroupingEnabled = false,
   getBranchGrouping,
@@ -1562,11 +1857,38 @@ export function WorkspacesSidebarSections({
   const itemGroupEditorsRef = useRef(
     new Map<string, CodeSidebarItemGroupEditorHandle>(),
   );
+  // Per project and paired computer: opens that computer's group editor from
+  // the selected row's pinned copy (CAN-8370).
+  const pairedGroupEditorsRef = useRef(
+    new Map<string, CodeSidebarItemGroupEditorHandle>(),
+  );
   // Per workspace: its section root, for the collapse scroll correction.
   const sectionRootsRef = useRef(new Map<string, HTMLElement>());
   const [collapsedOverrides, setCollapsedOverrides] = useState<
     Record<string, boolean>
   >({});
+  // This window's collapse of paired groups their computer can't have
+  // edited from here, per project and computer. Held here rather than in
+  // each list so the rows it hides count as off screen (CAN-8347) and the
+  // selected row's pinned group header matches the list's (CAN-8346).
+  const [pairedCollapse, setPairedCollapse] = useState<
+    ReadonlyMap<string, SidebarItemGroupLocalCollapse>
+  >(new Map());
+  // The held entries whose computer's groups can now be edited from here.
+  // Asked each render, since a host may pass its commands inline, but only
+  // for computers holding an entry; its readers depend on this key instead.
+  const editablePairedCollapseKey = [...pairedCollapse.keys()]
+    .filter((key) => {
+      const { workspaceLocalId, computer } = splitPairedCollapseKey(key);
+      return (
+        pairedItemGroupCommandsFor?.(workspaceLocalId, computer)?.update !==
+        undefined
+      );
+    })
+    .join('\0');
+  // The selected row's pinned group header controls nothing it could name.
+  const selectedGroupContentId = useId();
+  const [selectedPairedStatus] = useState(createPairedStatusChannel);
   const [hiddenWorktreesExpanded, setHiddenWorktreesExpanded] = useState<
     Record<string, boolean>
   >({});
@@ -1754,7 +2076,14 @@ export function WorkspacesSidebarSections({
     paginateProjects,
     projectPaginationKey,
   );
+  const selectedWorktreeWorkspace =
+    selected?.kind === 'worktree' ? selected.workspaceLocalId : undefined;
+  const selectedWorktreeId =
+    selected?.kind === 'worktree' ? selected.worktreeLocalId : undefined;
   const renderedWorktreeKeys = useMemo((): readonly string[] => {
+    const editablePairedCollapse = new Set(
+      editablePairedCollapseKey.split('\0'),
+    );
     const keys: string[] = [];
     const worktreesByWorkspace = new Map<string, SnapshotWorktree[]>();
     for (const worktree of worktrees) {
@@ -1772,9 +2101,25 @@ export function WorkspacesSidebarSections({
         hiddenWorktreesPlacement?.(workspace.localId) ?? 'inline';
       const hiddenExpanded =
         hiddenWorktreesExpanded[workspace.localId] === true;
+      // A paired row in a group collapsed there or here isn't on screen
+      // (CAN-8347): its list shows only the selected one.
+      const pairedHidden = pairedRowsHiddenByGroups(
+        workspace,
+        new Set(
+          workspaceWorktrees
+            .filter((worktree) => worktree.pinned === true)
+            .map((worktree) => worktree.localId),
+        ),
+        pairedCollapse,
+        editablePairedCollapse,
+        selectedWorktreeWorkspace === workspace.localId
+          ? selectedWorktreeId
+          : undefined,
+      );
       for (const worktree of workspaceWorktrees) {
         if (worktree.hidden !== true) {
-          keys.push(worktreeRowKey(workspace.localId, worktree.localId));
+          if (!pairedHidden.has(worktree.localId))
+            keys.push(worktreeRowKey(workspace.localId, worktree.localId));
         } else if (
           hiddenExpanded &&
           (hiddenPlacement === 'inline' || isPairedComputerId(worktree.localId))
@@ -1796,6 +2141,10 @@ export function WorkspacesSidebarSections({
     collapsedOverrides,
     hiddenWorktreesExpanded,
     hiddenWorktreesPlacement,
+    pairedCollapse,
+    editablePairedCollapseKey,
+    selectedWorktreeWorkspace,
+    selectedWorktreeId,
   ]);
   const onRenderedWorktreeKeysChangeRef = useRef(onRenderedWorktreeKeysChange);
   onRenderedWorktreeKeysChangeRef.current = onRenderedWorktreeKeysChange;
@@ -2065,6 +2414,17 @@ export function WorkspacesSidebarSections({
   // The rows each workspace renders, in order, for ranges and select-all.
   // Filled while rendering and reported once the render commits.
   const selectionRowsDraft = new Map<string, SidebarSelectionRow[]>();
+  // Every reader already ignores a held paired collapse its group no longer
+  // allows; it is dropped too, so it can't return however the group left.
+  useEffect(() => {
+    setPairedCollapse((held) =>
+      allowedPairedCollapse(
+        held,
+        state.workspaces,
+        new Set(editablePairedCollapseKey.split('\0')),
+      ),
+    );
+  }, [pairedCollapse, state.workspaces, editablePairedCollapseKey]);
   const reportSelectionRows = worktreeMultiSelect?.onRowsChange;
   useEffect(() => {
     reportSelectionRows?.(selectionRowsDraft);
@@ -2512,16 +2872,55 @@ export function WorkspacesSidebarSections({
     const persistedCollapsed = workspace.collapsed === true;
     const collapsed =
       collapsedOverrides[workspace.localId] ?? persistedCollapsed;
+    // Each paired computer's group commands, where it serves them here.
+    const pairedComputerOf = (id: string): string =>
+      parseAuthorityQualifiedId(id)?.authorityId ?? '';
+    const pairedCommands = new Map<string, CodeSidebarItemGroupCommands>();
+    if (pairedItemGroupCommandsFor !== undefined)
+      for (const id of [
+        ...pairedVisibleRows.map((row) => row.localId),
+        ...pairedItemGroups.map((group) => group.id),
+      ]) {
+        const computer = pairedComputerOf(id);
+        if (pairedCommands.has(computer)) continue;
+        const commands = pairedItemGroupCommandsFor(
+          workspace.localId,
+          computer,
+        );
+        if (commands !== undefined) pairedCommands.set(computer, commands);
+      }
     // With its groups, a paired computer's rows list as that computer has
-    // them, read-only (CAN-8093); a group it keeps while empty lists too.
+    // them (CAN-8093); a group it keeps while empty lists too. One whose
+    // groups can be edited from here lists that way before its first
+    // group, so its rows' menus can start one.
     const pairedBlocks =
-      collapsed || pairedItemGroups.length === 0
+      collapsed || (pairedItemGroups.length === 0 && pairedCommands.size === 0)
         ? []
         : pairedItemGroupBlocks(
             pairedVisibleRows,
             pairedItemGroups,
             selectedItemId,
           );
+    const pairedLocalCollapse = (
+      computer: string,
+    ): SidebarItemGroupLocalCollapse =>
+      pairedCollapseOf(
+        pairedCollapse,
+        workspace.localId,
+        computer,
+        pairedCommands.get(computer),
+      );
+    // The selected paired row's block as its list shows it, for its pinned
+    // group header (CAN-8346). Its menu stays the list's (CAN-8370).
+    const selectedPairedBlock =
+      selectedItemId === undefined || selectedItemBlock !== undefined
+        ? undefined
+        : pairedShownBlocks(
+            pairedBlocks,
+            pairedLocalCollapse,
+            selectedItemId,
+          ).find((block) => block.visibleItemIds.includes(selectedItemId));
+    const selectedGroupBlock = selectedItemBlock ?? selectedPairedBlock;
     if (worktreeMultiSelect !== undefined) {
       const visibleById =
         itemGroupsEnabled && !collapsed
@@ -2998,6 +3397,9 @@ export function WorkspacesSidebarSections({
             renderPipelinePopover={
               isPairedRow ? undefined : renderPipelinePopover
             }
+            onPipelineBadgeClick={
+              isPairedRow ? undefined : onPipelineBadgeClick
+            }
             renderTerminalPopover={
               isPairedRow ? undefined : renderTerminalPopover
             }
@@ -3186,7 +3588,7 @@ export function WorkspacesSidebarSections({
     const pairedVisibleList =
       collapsed ||
       pairedVisibleRows.length === 0 ||
-      pairedItemGroups.length > 0 ? null : (
+      pairedBlocks.length > 0 ? null : (
         <SidebarRowsList
           className={pairedListClassName}
           rowGap={worktreeRowGap ?? 'hairline'}
@@ -3249,12 +3651,10 @@ export function WorkspacesSidebarSections({
     // No commands: no drag and no group menus, and collapsing a group does
     // so in this window only. A collapsed group reads its members' live
     // status as their rows do.
-    const renderPairedGroupStatus = (
+    const pairedStatusContexts = (
       block: SidebarItemGroupBlock,
-    ): ReactNode => {
-      if (useWorktreeRowOverrides === undefined)
-        return renderGroupStatus(block);
-      const contexts = block.units
+    ): WorktreeRowSlotContext[] =>
+      block.units
         .flatMap((unit) => unit.itemIds)
         .flatMap((id): WorktreeRowSlotContext[] => {
           const worktree = pairedVisibleRows.find((row) => row.localId === id);
@@ -3271,13 +3671,48 @@ export function WorkspacesSidebarSections({
               ]
             : [];
         });
+    const renderPairedGroupStatus = (
+      block: SidebarItemGroupBlock,
+    ): ReactNode => {
+      if (useWorktreeRowOverrides === undefined)
+        return renderGroupStatus(block);
+      // The selected group's members are read once, below, for its header
+      // and both pinned copies (CAN-8486).
+      if (block.id === selectedPairedBlock?.id)
+        return (
+          <SharedPairedGroupIndicator
+            channel={selectedPairedStatus}
+            blockId={block.id}
+          />
+        );
       return (
         <PairedGroupStatus
-          contexts={contexts}
+          contexts={pairedStatusContexts(block)}
           useRowOverrides={useWorktreeRowOverrides}
         />
       );
     };
+    // One list per paired computer, in its order, so each takes its own
+    // commands: editable where that computer serves them (CAN-8093), and
+    // read-only otherwise, with collapse kept in this window only.
+    const pairedEditor = (
+      computer: string,
+    ): CodeSidebarItemGroupEditorHandle => {
+      const key = pairedCollapseKey(workspace.localId, computer);
+      let handle = pairedGroupEditorsRef.current.get(key);
+      if (!handle) {
+        handle = { current: null };
+        pairedGroupEditorsRef.current.set(key, handle);
+      }
+      return handle;
+    };
+    const pairedBlocksByComputer = new Map<string, SidebarItemGroupBlock[]>();
+    for (const block of pairedBlocks) {
+      const computer = pairedComputerOf(block.id);
+      const list = pairedBlocksByComputer.get(computer);
+      if (list) list.push(block);
+      else pairedBlocksByComputer.set(computer, [block]);
+    }
     const pairedGroupedList =
       pairedBlocks.length === 0 ? null : (
         <div
@@ -3287,54 +3722,77 @@ export function WorkspacesSidebarSections({
               : undefined
           }
         >
-          <CodeSidebarItemGroups
-            // A long list windows its blocks as this computer's own grouped
-            // list does (CAN-8077): its rows are read-only and wait on
-            // nothing off screen. It windows only while its section is at
-            // rest (CAN-8136); the selected row's block and a row waiting to
-            // be revealed stay rendered.
-            windowRows
-            atRest={sectionAtRest}
-            blocks={pairedBlocks}
-            selectedItemId={selectedItemId}
-            groups={pairedItemGroups}
-            keepRenderedItemIds={pairedVisibleRows
-              .filter(
-                (row) =>
-                  pendingRevealTarget?.workspaceLocalId === workspace.localId &&
-                  pendingRevealTarget.worktreeLocalId === row.localId,
-              )
-              .map((row) => row.localId)}
-            mode="manual"
-            rowGap={worktreeRowGap}
-            itemGap={worktreeRowGap}
-            unitLabel={itemGroupUnitLabel}
-            dragEnabled={false}
-            canDragRow={(): boolean => false}
-            canCreate={false}
-            onCreate={(): void => undefined}
-            onError={onItemGroupError}
-            renderStatus={renderPairedGroupStatus}
-            renderPreview={(): ReactNode => null}
-            renderRow={(id, _menu, _nested, position): ReactNode => {
-              const worktree = pairedVisibleRows.find(
-                (row) => row.localId === id,
-              );
-              return worktree
-                ? pairedRowElements.stabilize(
-                    worktreeRowKey(workspace.localId, worktree.localId),
-                    renderRow(
-                      worktree,
-                      false,
-                      undefined,
-                      undefined,
-                      undefined,
-                      position,
+          {Array.from(pairedBlocksByComputer, ([computer, blocks]) => (
+            <CodeSidebarItemGroups
+              key={computer}
+              // A long list windows its blocks as this computer's own grouped
+              // list does (CAN-8077): its rows wait on nothing off screen. It
+              // windows only while its section is at rest (CAN-8136); the
+              // selected row's block and a row waiting to be revealed stay
+              // rendered.
+              windowRows
+              atRest={sectionAtRest}
+              blocks={blocks}
+              selectedItemId={selectedItemId}
+              groups={pairedItemGroups.filter(
+                (group) => pairedComputerOf(group.id) === computer,
+              )}
+              // Editable where that computer serves `organize` (CAN-8093),
+              // read-only otherwise.
+              commands={pairedCommands.get(computer)}
+              editorHandle={pairedEditor(computer)}
+              localCollapse={{
+                value: pairedLocalCollapse(computer),
+                onChange: (next): void =>
+                  setPairedCollapse((held) =>
+                    new Map(held).set(
+                      pairedCollapseKey(workspace.localId, computer),
+                      next,
                     ),
-                  )
-                : null;
-            }}
-          />
+                  ),
+              }}
+              keepRenderedItemIds={pairedVisibleRows
+                .filter(
+                  (row) =>
+                    pairedComputerOf(row.localId) === computer &&
+                    pendingRevealTarget?.workspaceLocalId ===
+                      workspace.localId &&
+                    pendingRevealTarget.worktreeLocalId === row.localId,
+                )
+                .map((row) => row.localId)}
+              mode="manual"
+              rowGap={worktreeRowGap}
+              itemGap={worktreeRowGap}
+              unitLabel={itemGroupUnitLabel}
+              // Edited from menus only: never dragged, and a group's order
+              // stays that computer's.
+              dragEnabled={false}
+              canDragRow={(): boolean => false}
+              canCreate={false}
+              onCreate={(): void => undefined}
+              onError={onItemGroupError}
+              renderStatus={renderPairedGroupStatus}
+              renderPreview={(): ReactNode => null}
+              renderRow={(id, menu, _nested, position): ReactNode => {
+                const worktree = pairedVisibleRows.find(
+                  (row) => row.localId === id,
+                );
+                return worktree
+                  ? pairedRowElements.stabilize(
+                      worktreeRowKey(workspace.localId, worktree.localId),
+                      renderRow(
+                        worktree,
+                        false,
+                        undefined,
+                        undefined,
+                        menu,
+                        position,
+                      ),
+                    )
+                  : null;
+              }}
+            />
+          ))}
         </div>
       );
     let itemGroupEditor = itemGroupEditorsRef.current.get(workspace.localId);
@@ -3371,6 +3829,42 @@ export function WorkspacesSidebarSections({
             selectedItemId,
           )
         : undefined;
+    // A selected paired task's pinned copy offers that computer's group
+    // entries, from the same blocks, groups and commands as its row in flow
+    // (CAN-8370).
+    const selectedPairedMenu = (
+      surface: 'pin-top' | 'pin-bottom',
+    ): WorktreeMenuItem[] | undefined => {
+      if (
+        selectedPairedBlock === undefined ||
+        selectedItemId === undefined ||
+        !selectedPairedBlock.units.some(
+          (unit) => unit.rootId === selectedItemId,
+        )
+      )
+        return undefined;
+      const computer = pairedComputerOf(selectedItemId);
+      const commands = pairedCommands.get(computer);
+      if (commands === undefined) return undefined;
+      const editor = pairedEditor(computer);
+      return codeSidebarItemGroupRowMenu(
+        {
+          blocks: pairedBlocksByComputer.get(computer) ?? [],
+          groups: pairedItemGroups.filter(
+            (group) => pairedComputerOf(group.id) === computer,
+          ),
+          mode: 'manual',
+          commands,
+          unitLabel: itemGroupUnitLabel,
+          canDragRow: (): boolean => false,
+          onError: onItemGroupError,
+          onEdit: (groupId, itemId): void =>
+            editor.current?.(groupId, itemId, surface),
+        },
+        selectedPairedBlock,
+        selectedItemId,
+      );
+    };
     const visibleList = itemGroupsEnabled ? (
       <CodeSidebarItemGroups
         windowRows
@@ -3389,7 +3883,7 @@ export function WorkspacesSidebarSections({
         isItemSelected={isItemRowSelected}
         renderStatus={renderGroupStatus}
         onCreate={(groupId): void => {
-          void itemGroupCommands?.update(groupId, { collapsed: false });
+          void itemGroupCommands?.update?.(groupId, { collapsed: false });
           createWorktree(workspace.localId, groupId);
         }}
         canCreate={canCreateWorktree}
@@ -3777,6 +4271,16 @@ export function WorkspacesSidebarSections({
             and renders nothing where they do not exist, which is every host
             but a rail. Headerless rows have no header to pin, and the Chats
             header above them owns the sticky seat. */}
+        {selectedPairedBlock?.group?.collapsed === true &&
+          useWorktreeRowOverrides !== undefined && (
+            <PairedGroupProbes
+              key={selectedPairedBlock.id}
+              contexts={pairedStatusContexts(selectedPairedBlock)}
+              useRowOverrides={useWorktreeRowOverrides}
+              channel={selectedPairedStatus}
+              blockId={selectedPairedBlock.id}
+            />
+          )}
         {!headerless && (
           <WorkspaceStickyPins
             workspaceLocalId={workspace.localId}
@@ -3804,9 +4308,9 @@ export function WorkspacesSidebarSections({
               </WorkspaceHeaderCopyFrame>
             )}
             renderSelectedGroupHeader={
-              selectedItemBlock?.group &&
-              (!selectedItemBlock.group.labelHidden ||
-                selectedItemBlock.group.collapsed)
+              selectedGroupBlock?.group &&
+              (!selectedGroupBlock.group.labelHidden ||
+                selectedGroupBlock.group.collapsed)
                 ? (surface): ReactNode => (
                     <div
                       className="relative pointer-events-none"
@@ -3815,20 +4319,37 @@ export function WorkspacesSidebarSections({
                     >
                       <SidebarGroupStrip
                         color={sidebarItemGroupColor(
-                          selectedItemBlock.group?.color ?? 'neutral',
+                          selectedGroupBlock.group?.color ?? 'neutral',
                         )}
                       />
-                      {selectedItemBlock.group && (
+                      {selectedGroupBlock.group && (
                         <SidebarItemGroupHeader
-                          group={selectedItemBlock.group}
+                          group={selectedGroupBlock.group}
                           testIdSuffix={`-${surface}`}
-                          status={renderGroupStatus(selectedItemBlock)}
-                          count={selectedItemBlock.units.length}
+                          // A paired group's copy is its list's header:
+                          // that computer's live status, no create, and no
+                          // menu where its groups can't be edited from here
+                          // (CAN-8346).
+                          status={
+                            selectedPairedBlock
+                              ? renderPairedGroupStatus(selectedPairedBlock)
+                              : renderGroupStatus(selectedGroupBlock)
+                          }
+                          readOnly={
+                            selectedPairedBlock !== undefined &&
+                            !pairedCommands.has(
+                              pairedComputerOf(selectedPairedBlock.id),
+                            )
+                          }
+                          canCreate={selectedPairedBlock === undefined}
+                          count={selectedGroupBlock.units.length}
                           unitLabel={{
                             singular: childUnitLabel,
                             plural: childUnitLabelPlural,
                           }}
-                          contentId={`${workspace.localId}-${selectedItemBlock.id}-${surface}`}
+                          // Opaque, as the list's own header's: a paired
+                          // group's id names its computer.
+                          contentId={`${selectedGroupContentId}-${surface}`}
                           onToggle={(): void => undefined}
                           onCreate={(): void => undefined}
                           onMenu={(): void => undefined}
@@ -3843,10 +4364,10 @@ export function WorkspacesSidebarSections({
                 ? undefined
                 : (surface): ReactNode => (
                     <div className="relative">
-                      {selectedItemBlock?.group && (
+                      {selectedGroupBlock?.group && (
                         <SidebarGroupStrip
                           color={sidebarItemGroupColor(
-                            selectedItemBlock.group.color,
+                            selectedGroupBlock.group.color,
                           )}
                         />
                       )}
@@ -3855,7 +4376,8 @@ export function WorkspacesSidebarSections({
                         false,
                         undefined,
                         surface,
-                        selectedItemMenu(surface),
+                        selectedItemMenu(surface) ??
+                          selectedPairedMenu(surface),
                       )}
                     </div>
                   )

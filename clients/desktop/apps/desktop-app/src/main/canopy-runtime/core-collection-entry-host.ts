@@ -8,6 +8,9 @@ import type {
   CollectionEntryRead,
   CollectionEntryRemoval,
   CollectionEntryWrite,
+  CollectionEntryInstall,
+  CollectionEntryInstallParts,
+  CollectionEntryInstallRefusal,
   CollectionImportReadinessRead,
   CollectionImportReadinessRefusal,
   CoreCollectionEntryHost,
@@ -33,6 +36,7 @@ import {
   type PipelinePackageRef,
 } from '@canopy/protocol/pipelines';
 import type { ShareFailureKind } from '@canopy/protocol/sharing';
+import { PipelinePackageInvalidError } from '@canopy/execution-engine/node/pipelines/package-contract';
 import type {
   AnalyzeSubjectCapabilityPackageInput,
   probePipelinePackageRequirement,
@@ -41,7 +45,10 @@ import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import type {
   CollectionConfig,
   CollectionMcpRef,
+  InstallCollectionCapabilityPackageRequest,
+  InstallCollectionCapabilityPackageResult,
 } from '@canopy/desktop-shared/types/collections';
+import type { CollectionInstallGuard } from '../collections/collection-handlers';
 import type {
   CollectionSaveGuard,
   CollectionStoredBytesState,
@@ -49,8 +56,11 @@ import type {
 
 /** The collection store calls the host makes; tests inject fakes. */
 export interface DesktopCollectionEntryStore {
-  /** Null when the store has no such collection; throws when it can't read one. */
-  read(id: string): Promise<CollectionConfig | null>;
+  /**
+   * Null when the store has no such collection; throws when it can't read
+   * one, or once `signal` aborts before a hosted read or receipt refresh.
+   */
+  read(id: string, signal?: AbortSignal): Promise<CollectionConfig | null>;
   /** The store's local management read, as its own delete makes it. */
   readLocal(id: string): Promise<CollectionConfig | null>;
   save(
@@ -105,6 +115,17 @@ export interface DesktopCollectionEntryStore {
       }
     >;
   }>;
+  /** A shared collection's live content hash and package digest (PR 4d). */
+  liveShare(
+    remoteId: string,
+    fromPublicShare: boolean,
+    signal: AbortSignal,
+  ): Promise<{ contentHash: string; digest: string | null }>;
+  /** The import channel's install, under core's guard (PR 4d). */
+  install(
+    request: InstallCollectionCapabilityPackageRequest,
+    guard: CollectionInstallGuard,
+  ): Promise<InstallCollectionCapabilityPackageResult>;
 }
 
 const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
@@ -330,6 +351,82 @@ async function commitFailure(
   return shareFailureFromError(error, 'prepare', { writeSent: true }).kind;
 }
 
+/** CAN-4170 PR 4d: the answer to an install that failed; null is internal. */
+async function installFailure(
+  error: unknown,
+): Promise<CollectionEntryInstallRefusal | 'targetRevision' | null> {
+  const [
+    { CollectionInstallConflictError },
+    { MaterializationCheckTimeoutError },
+    { CanopyCloudClientError },
+  ] = await Promise.all([
+    import('../collections/collection-handlers'),
+    import('../skills/skill-package-install'),
+    import('../canopy-cloud/client'),
+  ]);
+  // The share moved between the live read and the package or blob download.
+  if (
+    error instanceof CanopyCloudClientError &&
+    error.serverCode === 'pipeline_share_changed'
+  )
+    return 'remoteVersionConflict';
+  if (error instanceof CollectionInstallConflictError) {
+    if (error.reason === 'package') return 'packageInvalid';
+    if (error.reason === 'share') return 'remoteVersionConflict';
+    if (error.reason === 'targetMissing') return 'entryNotFound';
+    return 'targetRevision';
+  }
+  // A manifest or blob the package cache couldn't verify.
+  if (error instanceof PipelinePackageInvalidError) return 'packageInvalid';
+  if (error instanceof EntryTooLargeError) return 'answerTooLarge';
+  if (error instanceof MaterializationCheckTimeoutError) return 'checkTimedOut';
+  // shortcut: matched by message (the install wraps a failed rollback in a
+  // plain error); give it a code if the message changes.
+  const message = error instanceof Error ? error.message : '';
+  if (message.includes('; rollback was incomplete: '))
+    return 'installRollbackIncomplete';
+  // shortcut: matched by the store's messages when re-authorizing a new
+  // collection finds the share changed; upgrade to a typed error when the
+  // store's owners add one.
+  if (
+    message === 'The shared collection changed. Open the link again.' ||
+    message === 'The shared collection changed. Open it again.'
+  )
+    return 'remoteVersionConflict';
+  // shortcut: matched by message; give folderTakenError a code if it changes
+  if (message.startsWith("Couldn't reserve the folder name "))
+    return 'folderTaken';
+  const remote = await readinessFailure(error);
+  return remote === 'answerTooLarge' ? null : remote;
+}
+
+/** The install answer's parts, in the contract's shape. */
+function installParts(
+  result: Pick<
+    InstallCollectionCapabilityPackageResult,
+    | 'installedSkills'
+    | 'unmetRequirements'
+    | 'uninstalledResourceLabels'
+    | 'keptLocalFiles'
+  >,
+): CollectionEntryInstallParts {
+  return {
+    installedSkills: result.installedSkills.map(({ name, localName }) => ({
+      name,
+      localName,
+    })),
+    unmetRequirements: result.unmetRequirements.map((requirement) => ({
+      id: requirement.id,
+      kind: requirement.kind,
+      displayName: requirement.displayName,
+      required: requirement.required,
+      setupHint: requirement.setupHint,
+    })),
+    uninstalledResourceLabels: result.uninstalledResourceLabels,
+    keptLocalFiles: result.keptLocalFiles,
+  };
+}
+
 type RevisedCollection = CollectionConfig & { revision: string };
 
 /** A replace's prepared entry failed the caller's `fits`, before any write. */
@@ -341,11 +438,19 @@ const isRevised = (
   CatalogCollectionRevisionSchema.safeParse(collection.revision).success;
 
 const defaultStore: DesktopCollectionEntryStore = {
-  read: async (id) =>
+  read: async (id, signal) =>
     (
       await (
         await import('../collections/collection-store')
-      ).readCollectionConfig(id)
+      ).readCollectionConfig(
+        id,
+        signal
+          ? (): void => {
+              if (signal.aborted) throw new Error('The read was cancelled.');
+            }
+          : undefined,
+        signal,
+      )
     )?.collection ?? null,
   readLocal: async (id) =>
     (
@@ -479,6 +584,28 @@ const defaultStore: DesktopCollectionEntryStore = {
       requirements: readiness?.requirements ?? [],
     };
   },
+  liveShare: async (remoteId, fromPublicShare, signal) => {
+    if (fromPublicShare) {
+      const snapshot = await (
+        await import('../canopy-cloud/public-share-client')
+      ).getPublicCollectionShareSnapshot(remoteId, signal);
+      return {
+        contentHash: snapshot.contentHash,
+        digest: snapshot.package?.digest ?? null,
+      };
+    }
+    const shared = await (
+      await import('../collections/canopy-server-client')
+    ).getSharedCollection(remoteId, signal);
+    return {
+      contentHash: shared.contentHash,
+      digest: shared.package?.digest ?? null,
+    };
+  },
+  install: async (request, guard) =>
+    (
+      await import('../collections/collection-handlers')
+    ).installCollectionPackageForCaller(request, guard),
   commit: async (request, account, stillInTime) => {
     const committed = await (
       await import('../pipelines/pipeline-package-service')
@@ -653,10 +780,13 @@ export function createDesktopCollectionEntryHost(
   const readRevised = async (
     id: string,
     local: boolean,
+    signal?: AbortSignal,
   ): Promise<RevisedCollection | null | 'unreadable'> => {
     let collection: CollectionConfig | null;
     try {
-      collection = local ? await store.readLocal(id) : await store.read(id);
+      collection = local
+        ? await store.readLocal(id)
+        : await store.read(id, signal);
     } catch {
       return 'unreadable';
     }
@@ -666,12 +796,13 @@ export function createDesktopCollectionEntryHost(
   // One whose projection the contract refuses can't be answered or replaced.
   const read = async (
     id: string,
+    signal?: AbortSignal,
   ): Promise<
     | { collection: RevisedCollection; entry: StoredCollectionEntry }
     | null
     | 'unreadable'
   > => {
-    const collection = await readRevised(id, false);
+    const collection = await readRevised(id, false, signal);
     if (collection === null || collection === 'unreadable') return collection;
     const entry = projected(collection);
     return entry === null ? 'unreadable' : { collection, entry };
@@ -682,8 +813,8 @@ export function createDesktopCollectionEntryHost(
     return storedEntry(collection);
   };
   return {
-    async read(id): Promise<CollectionEntryRead> {
-      const stored = await read(id);
+    async read(id, signal): Promise<CollectionEntryRead> {
+      const stored = await read(id, signal);
       if (stored === 'unreadable') return { status: 'unreadable' };
       if (stored === null) return { status: 'missing' };
       return { status: 'found', entry: stored.entry };
@@ -859,6 +990,133 @@ export function createDesktopCollectionEntryHost(
       )
         return { status: 'refused', refusal: 'answerTooLarge' };
       return { status: 'found', readiness };
+    },
+    async install(request): Promise<CollectionEntryInstall> {
+      const { signal, target } = request;
+      const stillWanted = (): void => {
+        if (signal.aborted) throw new Error('The install was cancelled.');
+      };
+      try {
+        stillWanted();
+        // A share that moved since its readiness read is refused before its
+        // package is read.
+        const live = await store.liveShare(
+          request.remoteId,
+          request.fromPublicShare,
+          signal,
+        );
+        if (
+          live.contentHash !== request.expectedContentHash ||
+          live.digest !== request.package.digest
+        )
+          return { status: 'refused', refusal: 'remoteVersionConflict' };
+        stillWanted();
+        const installed = await store.install(
+          {
+            collectionId: request.remoteId,
+            packageRef: request.package,
+            fromPublicShare: request.fromPublicShare,
+            ...('create' in target
+              ? {
+                  createCollection: {
+                    name: target.create.name,
+                    description: target.create.description,
+                    sharedSource: {
+                      remoteId: request.remoteId,
+                      contentHash: live.contentHash,
+                      fromPublicShare: request.fromPublicShare,
+                      fetchedAt: new Date().toISOString(),
+                    },
+                  },
+                }
+              : { localCollectionId: target.id }),
+          },
+          {
+            ...('id' in target
+              ? { expectedRevision: target.expectedRevision }
+              : {}),
+            checkpoint: stillWanted,
+            signal,
+            shareCurrent: async () => {
+              const now = await store.liveShare(
+                request.remoteId,
+                request.fromPublicShare,
+                signal,
+              );
+              if (
+                now.contentHash !== request.expectedContentHash ||
+                now.digest !== request.package.digest
+              ) {
+                const { CollectionInstallConflictError } =
+                  await import('../collections/collection-handlers');
+                throw new CollectionInstallConflictError('share');
+              }
+            },
+            // The readiness read's probes, over what the MCP match leaves.
+            unmetOtherRequirements: async (requirements) => {
+              const service =
+                await import('../pipelines/pipeline-package-service');
+              const { requirements: probed } =
+                await service.evaluatePipelinePackageRequirements(
+                  requirements,
+                  boundedProbe(service.probePipelinePackageRequirement, signal),
+                );
+              return requirements.filter(
+                (_, index) => probed[index]?.status === 'missing',
+              );
+            },
+            validateAnswer: (prepared, answer) => {
+              const entry = isRevised(prepared) ? projected(prepared) : null;
+              if (entry === null || !request.fits(entry, installParts(answer)))
+                throw new EntryTooLargeError();
+            },
+          },
+        );
+        return {
+          status: 'installed',
+          entry: written(installed.collection),
+          ...installParts(installed),
+        };
+      } catch (error) {
+        if (signal.aborted) {
+          // A cancel must not hide a rollback that left changes behind.
+          if ((await installFailure(error)) === 'installRollbackIncomplete')
+            return { status: 'refused', refusal: 'installRollbackIncomplete' };
+          throw error;
+        }
+        // A share edit can drop its package link and leave the share readable;
+        // the package or blob read then answers 404. A share that's gone stays
+        // remoteNotFound.
+        const { CanopyCloudClientError } =
+          await import('../canopy-cloud/client');
+        if (error instanceof CanopyCloudClientError && error.status === 404) {
+          const live = await store
+            .liveShare(request.remoteId, request.fromPublicShare, signal)
+            .catch(() => null);
+          if (live !== null && live.digest !== request.package.digest)
+            return { status: 'refused', refusal: 'remoteVersionConflict' };
+        }
+        const storeRefusal = store.refusalOf(error);
+        const refusal =
+          storeRefusal === 'conflict'
+            ? 'targetRevision'
+            : storeRefusal === 'not_found'
+              ? 'entryNotFound'
+              : await installFailure(error);
+        if (refusal === null) throw error;
+        if (refusal !== 'targetRevision') return { status: 'refused', refusal };
+        // The target moved between core's read and the install's. A cancel
+        // during the mapping above reads nothing more.
+        if (signal.aborted) throw error;
+        const latest = 'id' in target ? await read(target.id, signal) : null;
+        if (latest === null)
+          return { status: 'refused', refusal: 'entryNotFound' };
+        if (latest === 'unreadable') throw error;
+        return {
+          status: 'conflict',
+          currentRevision: latest.collection.revision,
+        };
+      }
     },
     async delete(id, expectedRevision): Promise<CollectionEntryRemoval> {
       const current = await readRevised(id, true);

@@ -133,6 +133,62 @@ export type CollectionImportReadinessRead =
     }
   | { status: 'refused'; refusal: CollectionImportReadinessRefusal };
 
+/** An install's answer (CAN-4170 PR 4d). */
+type InstallAnswer = Extract<
+  Awaited<
+    ReturnType<
+      CoreCollectionEntryHandlers['instructions']['core.catalog.entry.import']
+    >
+  >,
+  { mode: 'install' }
+>;
+
+/** What an install answers besides its entry. */
+export type CollectionEntryInstallParts = Omit<
+  InstallAnswer,
+  'kind' | 'mode' | 'entry'
+>;
+
+/** A shared collection's package to install, pinned to what its caller read. */
+export interface CollectionEntryInstallRequest {
+  remoteId: string;
+  fromPublicShare: boolean;
+  /** The share's content hash the caller read; a moved share is refused. */
+  expectedContentHash: string;
+  package: { version: 1; digest: string };
+  target:
+    | { create: { name: string; description: string } }
+    | { id: string; expectedRevision: string };
+  /** The caller's abort; the install rolls back until its final save. */
+  signal: AbortSignal;
+  /** Whether the ledger can record this answer; checked before the final save. */
+  fits(
+    entry: StoredCollectionEntry,
+    parts: CollectionEntryInstallParts,
+  ): boolean;
+}
+
+/** Why a host refused an install; it wrote nothing it kept. */
+export type CollectionEntryInstallRefusal =
+  | 'entryNotFound'
+  | 'remoteNotFound'
+  | 'remoteAccessDenied'
+  | 'remoteUnavailable'
+  | 'remoteVersionConflict'
+  | 'packageInvalid'
+  | 'installRollbackIncomplete'
+  | 'answerTooLarge'
+  | 'checkTimedOut'
+  | 'folderTaken';
+
+export type CollectionEntryInstall =
+  | ({
+      status: 'installed';
+      entry: StoredCollectionEntry;
+    } & CollectionEntryInstallParts)
+  | { status: 'refused'; refusal: CollectionEntryInstallRefusal }
+  | { status: 'conflict'; currentRevision: string };
+
 export interface CollectionEntryDraft {
   name: string;
   description: string;
@@ -141,8 +197,12 @@ export interface CollectionEntryDraft {
 
 /** The local collection store behind `core.catalog.entry.*` (CAN-4170 PR 3b). */
 export interface CoreCollectionEntryHost {
-  /** A config that exists but can't be read is `unreadable`, never `missing`. */
-  read(id: string): Promise<CollectionEntryRead>;
+  /**
+   * A config that exists but can't be read is `unreadable`, never `missing`.
+   * `signal` stops its hosted reads and receipt refresh once aborted
+   * (CAN-4170 PR 4d); the caller checks it after the read.
+   */
+  read(id: string, signal?: AbortSignal): Promise<CollectionEntryRead>;
   create(draft: CollectionEntryDraft): Promise<StoredCollectionEntry>;
   /**
    * Replaces at `expectedRevision`, keeping provenance and the share link;
@@ -187,6 +247,13 @@ export interface CoreCollectionEntryHost {
     fromPublicShare: boolean,
     signal: AbortSignal,
   ): Promise<CollectionImportReadinessRead>;
+  /**
+   * Installs a shared collection's package (PR 4d) through the install the
+   * import channel makes, after a live read of the share.
+   */
+  install(
+    request: CollectionEntryInstallRequest,
+  ): Promise<CollectionEntryInstall>;
 }
 
 type LocalInstructionDefinitions =
@@ -274,6 +341,61 @@ const COMMIT_REFUSALS: Record<
     fail('unavailable', 'The cloud catalog cannot be reached right now.', {
       code: codes.remoteUnavailable,
     }),
+};
+
+/** The answer to each install refusal (CAN-4170 PR 4d). */
+const INSTALL_REFUSALS: Record<
+  CollectionEntryInstallRefusal,
+  () => CanopyOperationError
+> = {
+  entryNotFound: () =>
+    fail('not_found', 'This collection does not exist.', {
+      code: codes.entryNotFound,
+    }),
+  remoteNotFound: () =>
+    fail(
+      'not_found',
+      "This shared collection doesn't exist or isn't shared with you.",
+      { code: codes.remoteNotFound },
+    ),
+  remoteAccessDenied: () =>
+    fail(
+      'permission_denied',
+      "The cloud account can't read this shared collection.",
+      { code: codes.remoteAccessDenied },
+    ),
+  // Recorded under its key, like commit's, so only a new request retries.
+  remoteUnavailable: () =>
+    fail('unavailable', 'The cloud catalog cannot be reached right now.', {
+      code: codes.remoteUnavailable,
+    }),
+  remoteVersionConflict: () =>
+    fail(
+      'conflict',
+      'This shared collection changed since it was read. Read it again.',
+      { code: codes.remoteVersionConflict },
+    ),
+  packageInvalid: () =>
+    fail(
+      'failed_precondition',
+      "This shared collection's package can't be installed.",
+      { code: codes.packageInvalid },
+    ),
+  installRollbackIncomplete: () =>
+    fail(
+      'internal',
+      "The install failed and its changes couldn't all be undone.",
+      { code: codes.installRollbackIncomplete },
+    ),
+  answerTooLarge: () =>
+    fail('resource_exhausted', "This install's answer can't be recorded."),
+  // PR-C's serialized checks ran out of time; nothing was written.
+  checkTimedOut: () =>
+    fail('unavailable', "Couldn't check the package in time. Try again."),
+  // Another skill change took a folder name this install planned; there is
+  // no `aborted` kind, so it is a conflict with no code.
+  folderTaken: () =>
+    fail('conflict', 'Another skill change got there first. Try again.'),
 };
 
 /** The answer to each readiness refusal (CAN-4170 PR 4b-1). */
@@ -498,8 +620,8 @@ function unresolvedMembers(
 /**
  * `core.catalog.entry.get`, `upsert` and `delete` for local collections
  * (CAN-4170 PR 3b-1), `get` `read: "importReadiness"` (PR 4b-1), and
- * `import` modes `analyze` (PR 4a) and `commit` (PR 4c). Shared updates and
- * install arrive in PRs 4 and 5; each answers `capability_unavailable` until
+ * `import` modes `analyze` (PR 4a), `commit` (PR 4c) and `install` (PR 4d).
+ * Shared updates arrive in PR 5 and answer `capability_unavailable` until
  * then.
  */
 export function createCoreCollectionEntryHandlers(options: {
@@ -582,6 +704,154 @@ export function createCoreCollectionEntryHandlers(options: {
       retry: REFRESH,
       currentRevision,
     });
+
+  // An install answer the operation ledger can record (CAN-5898).
+  const answerRecordable = (answer: InstallAnswer): boolean =>
+    CatalogCollectionImportResultSchema.safeParse(answer).success &&
+    isBoundedCanopyJsonValue(answer);
+
+  const importInstall = async (
+    params: Extract<
+      Parameters<
+        CoreCollectionEntryHandlers['instructions']['core.catalog.entry.import']
+      >[0],
+      { mode: 'install' }
+    >,
+    context: Parameters<
+      CoreCollectionEntryHandlers['instructions']['core.catalog.entry.import']
+    >[1],
+  ): Promise<InstallAnswer> => {
+    // Reads an existing target as entry.get does, before any cloud read, and
+    // refuses a stale revision.
+    const targetOf = async (): Promise<
+      CollectionEntryInstallRequest['target']
+    > => {
+      if ('create' in params.target) return { create: params.target.create };
+      const id = storeIdOf(params.target.entryId);
+      const read = await host.read(id, context.signal);
+      if (context.signal.aborted) throw canopyCancelledError();
+      if (read.status === 'missing') throw notFound();
+      if (read.status === 'unreadable') throw unreadable();
+      if (read.entry.revision !== params.target.expectedRevision)
+        throw conflict(read.entry.revision);
+      return { id, expectedRevision: params.target.expectedRevision };
+    };
+    // A new key reads the installed catalog before admission, as upsert does,
+    // so a failed read refuses with nothing written. It checks the target
+    // first, so a stale request never builds the catalog.
+    const unclaimed = async (): Promise<boolean> =>
+      (await runs.receiptState({
+        kind: 'core.catalog.entry.import',
+        context,
+        params,
+      })) === 'none';
+    let fresh = await unclaimed();
+    if (fresh)
+      try {
+        await targetOf();
+      } catch (error) {
+        // A same-key install admitted during the read (its commit may be
+        // what moved the revision): join or replay it instead.
+        if (context.signal.aborted || (await unclaimed())) throw error;
+        fresh = false;
+      }
+    const installedFirst = fresh ? await readInstalled() : null;
+    return runs.run({
+      kind: 'core.catalog.entry.import',
+      context,
+      params,
+      codes: CATALOG_COLLECTION_OPERATION_CODES.import,
+      keyReused,
+      decode: (outcome) => {
+        const result = CatalogCollectionImportResultSchema.safeParse(outcome);
+        return result.success && result.data.mode === 'install'
+          ? result.data
+          : null;
+      },
+      effect: async () => {
+        if (context.signal.aborted) throw canopyCancelledError();
+        // Read again once admitted: this check is the one that counts.
+        const target = await targetOf();
+        const installed = installedFirst ?? (await readInstalled());
+        const answerOf = (
+          entry: StoredCollectionEntry,
+          parts: CollectionEntryInstallParts,
+          resolved: CatalogSelectionRefs,
+        ): InstallAnswer => ({
+          kind: 'collection',
+          mode: 'install',
+          entry: withUnresolved(entry, resolved),
+          ...parts,
+        });
+        // What the size check expects to resolve once the install is saved:
+        // the inventory read before it (an install enables no MCP server),
+        // plus its skills.
+        const resolvedAfter = (
+          parts: CollectionEntryInstallParts,
+        ): CatalogSelectionRefs => ({
+          ...installed,
+          skillRefs: [
+            ...installed.skillRefs,
+            ...parts.installedSkills.map((skill) => ({
+              // The source every package install writes its skills under.
+              sourceId: 'custom:app',
+              skillName: skill.localName,
+            })),
+          ],
+        });
+        let outcome: CollectionEntryInstall;
+        try {
+          outcome = await host.install({
+            remoteId: params.remoteId,
+            fromPublicShare: params.fromPublicShare,
+            expectedContentHash: params.expectedContentHash,
+            package: params.package,
+            target,
+            signal: context.signal,
+            // CAN-5898: the answer success records must fit.
+            // shortcut: install refuses shares whose unmet requirement exceeds the shared schema caps (readiness still answers them); widen or truncate if real shares hit it
+            fits: (entry, parts) =>
+              answerRecordable(answerOf(entry, parts, resolvedAfter(parts))),
+          });
+        } catch (error) {
+          if (context.signal.aborted) throw canopyCancelledError();
+          throw error;
+        }
+        if (outcome.status === 'conflict') {
+          if (context.signal.aborted) throw canopyCancelledError();
+          throw conflict(outcome.currentRevision);
+        }
+        if (outcome.status === 'refused') {
+          // An incomplete rollback is answered even after a cancel.
+          if (
+            context.signal.aborted &&
+            outcome.refusal !== 'installRollbackIncomplete'
+          )
+            throw canopyCancelledError();
+          throw INSTALL_REFUSALS[outcome.refusal]();
+        }
+        // After the final save the install is answered, even if the caller
+        // left: its skills now resolve.
+        const { entry } = outcome;
+        const parts: CollectionEntryInstallParts = {
+          installedSkills: outcome.installedSkills,
+          unmetRequirements: outcome.unmetRequirements,
+          uninstalledResourceLabels: outcome.uninstalledResourceLabels,
+          keptLocalFiles: outcome.keptLocalFiles,
+        };
+        // Every member, the install's own skills included, resolves as
+        // entry.get reads it now, under the context current after the
+        // install: one removed, disabled or hidden meanwhile is unresolved.
+        // Read outside the skill lock, which the install has released.
+        const after = await options.installed().catch(() => null);
+        const current = after && answerOf(entry, parts, after);
+        // shortcut: the install has committed, so a failed re-read, or an answer it would grow past the record cap, keeps the answer checked before the save; upgrade if either shows up
+        return current && answerRecordable(current)
+          ? current
+          : answerOf(entry, parts, resolvedAfter(parts));
+      },
+    });
+  };
 
   const written = (
     write: CollectionEntryWrite,
@@ -746,8 +1016,7 @@ export function createCoreCollectionEntryHandlers(options: {
               };
             },
           });
-        if (params.mode === 'install')
-          throw notYet('Installing a shared collection package');
+        if (params.mode === 'install') return importInstall(params, context);
         if (
           params.dismissedInvocations !== undefined &&
           !storableDismissals(params.dismissedInvocations)

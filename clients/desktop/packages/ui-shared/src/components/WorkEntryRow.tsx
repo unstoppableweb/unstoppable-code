@@ -222,6 +222,12 @@ export interface WorkEntryRowProps {
    * {@link pinnedSurface}, which marks a sticky copy of the selected row.
    */
   pinnedToTop?: boolean;
+  /**
+   * The creator mark of an entry a Bot created (BOTS-21), right after the
+   * title, left of the pin and status. It stays left of the hover actions,
+   * inside the title's action reserve. Absent, the row renders as before.
+   */
+  creatorSlot?: ReactNode;
   /** Agent-armed removal intent, outside the live-status priority chain. */
   autoDelete?: WorkEntryAutoDeleteRowState;
   onAutoDeleteActivate?: () => void;
@@ -383,6 +389,7 @@ function WorkEntryRowImpl({
   hasUnread = false,
   sharedWithTeammates = false,
   pinnedToTop = false,
+  creatorSlot,
   autoDelete,
   onAutoDeleteActivate,
   autoDeleteReadOnly = false,
@@ -624,6 +631,9 @@ function WorkEntryRowImpl({
   // Compact rows draw the pin beside the age instead of as a badge.
   const pinnedBadge = pinnedToTop && !compactActions;
   const hasMetadataBadge = sharedWithTeammates || pinnedBadge;
+  const titleReserve = compactActions
+    ? compactTitleReserveClassName(coarseActionCount, hasMetadataBadge)
+    : titleReserveClassName(actionCount, hasTrailingStatus, hasMetadataBadge);
   const coarseReserveClassName = hasTrailingStatus
     ? ''
     : coarseActionCount === 2
@@ -736,20 +746,49 @@ function WorkEntryRowImpl({
       )}
       {/* Done titles keep full text color: the state lives in the leading
           checkmark, matching code-worktree rows. */}
-      <p
-        className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s font-normal leading-snug ${
-          compactActions
-            ? compactTitleReserveClassName(coarseActionCount, hasMetadataBadge)
-            : titleReserveClassName(
-                actionCount,
-                hasTrailingStatus,
-                hasMetadataBadge,
-              )
-        }`}
-        title={title}
-      >
-        {title}
-      </p>
+      {creatorSlot == null ? (
+        <Tooltip
+          label={title}
+          clamp
+          replayBlock
+          disabled={!title}
+          className="min-w-0 max-w-full flex-1"
+          allowShrink
+        >
+          <span
+            className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s font-normal leading-snug ${titleReserve}`}
+          >
+            {title}
+          </span>
+        </Tooltip>
+      ) : (
+        // The mark sits inside the title's action reserve, so the hover
+        // actions never cover it.
+        <span
+          className={`flex min-w-0 flex-1 items-center gap-1 ${titleReserve}`}
+        >
+          <Tooltip
+            label={title}
+            clamp
+            replayBlock
+            disabled={!title}
+            className="min-w-0 max-w-full flex-1"
+            allowShrink
+          >
+            <span
+              className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate-fade text-s font-normal leading-snug`}
+            >
+              {title}
+            </span>
+          </Tooltip>
+          <span
+            className="inline-flex shrink-0"
+            data-testid={testIdFor('-creator')}
+          >
+            {creatorSlot}
+          </span>
+        </span>
+      )}
       {/* Persistent metadata, outside the leading slot's priority contest:
           neither pinning nor shared-ness may hide the live status glyph. */}
       {pinnedBadge && (
@@ -1597,30 +1636,56 @@ export function WorkEntryRowMenuItems({
         </MenuItem>
       )}
       {onArchive && (
-        <MenuItem
-          onClick={run(onArchive)}
-          disabled={removalDisabled}
-          data-testid={menu.testIdFor('-archive')}
-          title={removalDisabledReason ?? archiveTitle}
+        <Tooltip
+          label={removalDisabledReason ?? archiveTitle}
+          clamp={false}
+          replayBlock
+          disabled={!(removalDisabledReason ?? archiveTitle)}
+          className="w-full"
+          allowShrink
         >
-          <MenuItemIcon>
-            <ArchiveIcon />
-          </MenuItemIcon>
-          Archive
-        </MenuItem>
+          <span
+            className="w-full"
+            tabIndex={removalDisabledReason ? 0 : undefined}
+          >
+            <MenuItem
+              onClick={run(onArchive)}
+              disabled={removalDisabled}
+              data-testid={menu.testIdFor('-archive')}
+            >
+              <MenuItemIcon>
+                <ArchiveIcon />
+              </MenuItemIcon>
+              Archive
+            </MenuItem>
+          </span>
+        </Tooltip>
       )}
       {onDelete && (
-        <MenuItem
-          onClick={run(onDelete)}
-          disabled={removalDisabled}
-          data-testid={menu.testIdFor('-delete')}
-          title={removalDisabledReason ?? deleteTitle}
+        <Tooltip
+          label={removalDisabledReason ?? deleteTitle}
+          clamp={false}
+          replayBlock
+          disabled={!(removalDisabledReason ?? deleteTitle)}
+          className="w-full"
+          allowShrink
         >
-          <MenuItemIcon>
-            <TrashIcon />
-          </MenuItemIcon>
-          Delete
-        </MenuItem>
+          <span
+            className="w-full"
+            tabIndex={removalDisabledReason ? 0 : undefined}
+          >
+            <MenuItem
+              onClick={run(onDelete)}
+              disabled={removalDisabled}
+              data-testid={menu.testIdFor('-delete')}
+            >
+              <MenuItemIcon>
+                <TrashIcon />
+              </MenuItemIcon>
+              Delete
+            </MenuItem>
+          </span>
+        </Tooltip>
       )}
     </ActionMenuRowStyle>
   );

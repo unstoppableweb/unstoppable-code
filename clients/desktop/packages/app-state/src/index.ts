@@ -26,6 +26,7 @@ export {
   getRemoteControlTurnOutcomeSteps,
   hasLiveTurnTimer,
   isTurnTimerMessage,
+  readStructuredChatFailureHeadline,
   type TurnGroupCache,
 } from './chat/turn-groups';
 export {

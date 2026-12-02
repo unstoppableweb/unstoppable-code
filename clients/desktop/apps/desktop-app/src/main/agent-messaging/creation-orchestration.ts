@@ -24,7 +24,11 @@ import {
   type ChatCommand,
   type ChatCommandEnvelope,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import type { TaskCreator } from '@canopy/desktop-shared/types';
 import {
   AgentChatSendError,
   authorizeAgentChatBots,
@@ -139,7 +143,25 @@ export async function dispatchAgentChatCreation(
   context: AgentChatSendContext,
 ): Promise<CreatedTaskChatReceipt> {
   try {
-    return await create(action, context);
+    let createdBy: TaskCreator | undefined;
+    const receipt = await create(action, context, (creator) => {
+      createdBy = creator;
+    });
+    // BOTS-21: a Bot monitors the project task it created. The task is
+    // committed already, so monitoring never fails the creation.
+    if (
+      createdBy === undefined ||
+      !receipt.taskCreated ||
+      !('projectId' in receipt.address)
+    )
+      return receipt;
+    const { startCreationMonitor } = await import('../bots/monitors-host');
+    const monitoring = await startCreationMonitor(createdBy, {
+      projectId: receipt.address.projectId,
+      taskId: receipt.address.taskId,
+      title: 'title' in action ? (action.title?.trim() ?? null) : null,
+    });
+    return { ...receipt, monitoring };
   } catch (error) {
     if (isAgentSenderContextError(error)) {
       const hidden =
@@ -242,9 +264,29 @@ async function resolveDefaultCreationSeed(
   }
 }
 
+/**
+ * BOTS-21: the Bot behind a trusted creation caller, or undefined. A Bot's own
+ * chat is checked to be a Bot project before this runs; a run counts only when
+ * a Bot's agent started it (its revalidated agent origin).
+ */
+function creatorOf(
+  trusted: AgentChatSendContext['caller'],
+  sourceProjectId: string | undefined,
+): TaskCreator | undefined {
+  const projectId =
+    trusted.kind === 'app_advisor'
+      ? sourceProjectId
+      : trusted.kind === 'pipeline'
+        ? trusted.source.agentOrigin?.projectId
+        : undefined;
+  const botId = projectId === undefined ? null : botIdForProjectId(projectId);
+  return botId === null ? undefined : { kind: 'bot', botId };
+}
+
 async function create(
   input: ChatCreationAction,
   context: AgentChatSendContext,
+  noteCreator: (creator: TaskCreator) => void,
 ): Promise<CreatedTaskChatReceipt> {
   const parsed = parseChatCreationAction(input);
   if (!parsed.ok)
@@ -378,6 +420,13 @@ async function create(
   let workspaceKind: 'single-repo' | 'multi-repo' = 'single-repo';
   const createTaskAction =
     action.type === 'projects.create_task' ? action : undefined;
+  // BOTS-21: a project task a Bot creates records that Bot, taken from the
+  // trusted caller (its own chat, or the agent that started the run), never
+  // from the action.
+  const createdBy = createTaskAction
+    ? creatorOf(trusted, source?.projectId)
+    : undefined;
+  if (createdBy) noteCreator(createdBy);
   const projectCreation =
     action.type === 'projects.create_task' ||
     action.type === 'projects.create_task_chat'
@@ -785,6 +834,7 @@ async function create(
             branchName: createTaskAction.branchName,
             baseBranch: createTaskAction.baseBranch,
             baseTaskId: createTaskAction.baseTaskId,
+            ...(createdBy ? { createdBy } : {}),
           });
           // A worktree has no title of its own; the founding chat carries it.
           const title = createTaskAction.title?.trim();
@@ -860,6 +910,7 @@ async function create(
               id: taskId,
               createdAt: new Date().toISOString(),
               ...(title ? { title } : {}),
+              ...(createdBy ? { createdBy } : {}),
               ...(botAdmission
                 ? { assertCanCommit: assertCurrent, botAdmission }
                 : {}),

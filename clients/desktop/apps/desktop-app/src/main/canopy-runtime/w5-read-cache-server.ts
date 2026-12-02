@@ -20,7 +20,7 @@ import { W5_AGGREGATE_KEYS } from '../lib/w5-work-counters';
  * dispatcher adapter or the cache itself. Seam A's dispatcher reads open a
  * cached view (`runDesktopW5CachedReadView`); Seam B's direct readers
  * (CAN-7835) wrap their unchanged read in `readThroughDesktopW5Cache`.
- * Retained with the cache (CAN-7153 q-1) until CAN-8359.
+ * Retained with the cache (CAN-7153 q-1) until W15 (CAN-3795).
  */
 
 /** A cached capture of one query's files and the data root it is under. */

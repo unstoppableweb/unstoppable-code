@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  SharedContainerFileScope,
   SharedContainerPreferredLayoutRequest,
   SharedContainerPreferredLayoutState,
   SharedContainerSharePreview,
@@ -14,9 +15,22 @@ import {
 } from '@canopy/desktop-shared/lib/shared-container-scope-mode';
 import { flushPanelLayoutSaveForWorktree } from '@/lib/panels/persistence-bridge';
 import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
-import { SCOPE_SAVE_ERROR_LABEL, buildShareSummaryLines } from './shareCopy';
+import {
+  ShareScopeUnconfirmedError,
+  getSharePreview,
+  saveShareFileScope,
+} from '@/client/shared-container-client';
+import { timedOut } from '@/client/relay-call';
+import { CANOPY_CORE_RELAY_DEADLINE_MS } from '../../../../../shared/canopy-core-relay';
+import {
+  SCOPE_SAVE_ERROR_LABEL,
+  SCOPE_SAVE_UNCONFIRMED_LABEL,
+  SCOPE_SAVE_UNREAD_LABEL,
+  buildShareSummaryLines,
+} from './shareCopy';
 import {
   organizationFieldsForOwnerKey,
+  shareModalKey,
   type ShareRequestScope,
 } from './shareRequestScope';
 
@@ -181,6 +195,7 @@ export interface UseSharePreviewOptions {
   newInvitesEnabled: boolean;
   eligible: boolean;
   scope: ShareRequestScope;
+  /** Clears the dialog's inline error when the owner starts a save. */
   onScopeError: (message: string | null) => void;
   /** Bumped by the shell on organization switch so the scope resets whole. */
   resetToken: number;
@@ -218,6 +233,8 @@ export interface UseSharePreviewResult {
    * empty rather than disappear.
    */
   previewFailed: boolean;
+  /** The failed preview request ran past the relay's deadline. */
+  previewTimedOut: boolean;
   approvedFilePaths: string[];
   approvedExcludedPaths: string[] | undefined;
   /** The files this share carries, already resolved against scope and budget. */
@@ -250,6 +267,17 @@ export interface UseSharePreviewResult {
   budgetPush: ShareBudgetPush;
   /** Re-saves the approved scope, which forces main to schedule publication. */
   retryPublication: () => void;
+  /**
+   * A retry would write the scope, but no read has settled it and none can
+   * run here (sharing is off, not eligible or has no owner), so it is off.
+   */
+  retryBlocked: boolean;
+  /**
+   * What a save its reply didn't settle owes the owner, once a read decides
+   * it. Kept apart from the dialog's invite and revocation errors, so a reset
+   * or a clean read clears only this.
+   */
+  scopeNotice: string | null;
   /** Run sharing is on by default; the owner can turn it off. */
   runSharingEnabled: boolean;
   /** The scripts that publish: the first eight the owner did not untick. */
@@ -283,9 +311,61 @@ export interface UseSharePreviewResult {
  *
  * The preview is supporting detail, never a gate: its absence must not block
  * the invite, so every failure here is swallowed rather than surfaced as a
- * refusal. The one exception is a failed scope *save*, which is a decision the
- * owner made that did not stick, so it rolls back and reports.
+ * refusal. The one exception is a scope *save* its reply doesn't confirm,
+ * which is a decision the owner made that may not have stuck: the dialog reads
+ * the scope from core again, shows that and reports, and writes nothing built
+ * from the unconfirmed selections until that read replaces them.
  */
+/**
+ * The dialog's one error slot: an invite or revocation failure first, then a
+ * scope notice, so a scope outcome never hides or clears the others.
+ */
+export function shareDialogError(
+  inlineError: string | null,
+  scopeNotice: string | null,
+): string | null {
+  return inlineError ?? scopeNotice;
+}
+
+/**
+ * Scope saves still in flight, by target. Not by owner: the store keeps one
+ * scope per worktree, whoever shares it, so a dialog for that worktree under
+ * another owner waits too. A dialog left behind
+ * (closed, or retargeted away and back) drops its save's reply, and the scope
+ * read takes no write lock, so a new dialog for the same target could settle
+ * its selections from the scope that save replaces and write the full lists
+ * back over it. Its first read waits for them instead, for at most the relay
+ * deadline, since a remote window's channel save has none of its own. After
+ * that bound the read may predate a late commit. shortcut: one renderer only;
+ * another window's save and a commit after the bound are the CAN-8040 Known
+ * limit until core serves a scope revision.
+ */
+const pendingScopeSaves = new Map<string, Promise<void>>();
+
+async function waitForPendingScopeSave(key: string): Promise<void> {
+  const pending = pendingScopeSaves.get(key);
+  if (!pending) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    pending,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, CANOPY_CORE_RELAY_DEADLINE_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+function trackPendingScopeSave(key: string, save: Promise<unknown>): void {
+  const settled = Promise.allSettled([pendingScopeSaves.get(key), save]).then(
+    () => undefined,
+  );
+  pendingScopeSaves.set(key, settled);
+  // A failed or cancelled save settles too, so no entry outlives its save.
+  void settled.finally(() => {
+    if (pendingScopeSaves.get(key) === settled) pendingScopeSaves.delete(key);
+  });
+}
+
 export function useSharePreview({
   projectId,
   worktreeId,
@@ -301,6 +381,8 @@ export function useSharePreview({
     null,
   );
   const [previewFailed, setPreviewFailed] = useState(false);
+  const [previewTimedOut, setPreviewTimedOut] = useState(false);
+  const [scopeNotice, setScopeNotice] = useState<string | null>(null);
   const [approvedFilePaths, setApprovedFilePaths] = useState<string[]>([]);
   const [approvedExcludedPaths, setApprovedExcludedPaths] = useState<
     string[] | undefined
@@ -317,14 +399,79 @@ export function useSharePreview({
   // the moved base without clearing what is on screen.
   const [reloadToken, setReloadToken] = useState(0);
   const previewRequestRef = useRef(0);
+  // Whether the selections on screen came from core: a preview read or a
+  // save's own reply. After a save its reply doesn't settle, they are only
+  // what was asked for, so no scope write is built from them until a fresh
+  // read replaces them.
+  const selectionsFromCoreRef = useRef(false);
+  // The same, as state: a handler created before a read settled the
+  // selections carries false, so it can't write them after the ref flips.
+  const [selectionsFromCore, setSelectionsFromCore] = useState(false);
+  // What a save its reply didn't settle owes the owner, reported by the newest
+  // read of that owner's scope, whichever request makes it: `onRead` when the
+  // read lands, `onReadFailure` when it fails. It stays until a read lands,
+  // so a later one replaces a failure's warning. A target change clears it.
+  const pendingNoticeRef = useRef<{
+    ownerKey: string;
+    onRead: string | null;
+    onReadFailure: string;
+  } | null>(null);
+  // Only the newest save or push may settle its busy state; an older one's
+  // answer, from a target the dialog has left, must not clear a newer one's.
+  const saveRequestRef = useRef(0);
+  const pushRequestRef = useRef(0);
+  // Bumped by every reset, so a save started for an earlier target, owner or
+  // worktree, applies nothing to the one the dialog shows now.
+  const resetGenerationRef = useRef(0);
+
+  const reportPendingNotice = useCallback(
+    (ownerKey: string, readSucceeded: boolean): void => {
+      const pending = pendingNoticeRef.current;
+      if (pending?.ownerKey !== ownerKey) return;
+      // A failed read keeps it for the next read that succeeds to replace.
+      if (readSucceeded) pendingNoticeRef.current = null;
+      setScopeNotice(readSucceeded ? pending.onRead : pending.onReadFailure);
+    },
+    [],
+  );
+
+  const unsettleSelections = useCallback((): void => {
+    selectionsFromCoreRef.current = false;
+    setSelectionsFromCore(false);
+  }, []);
+
+  const applyScope = useCallback(
+    (fileScope: SharedContainerFileScope): void => {
+      setApprovedFilePaths(fileScope.includedPaths);
+      setApprovedExcludedPaths(fileScope.excludedPaths);
+      setApprovedLegacyAllowlist(fileScope.legacyAllowlist === true);
+      setExcludedNoteIds(fileScope.excludedNoteIds ?? []);
+      setExcludedPromptIds(fileScope.excludedPromptIds ?? []);
+      setRunSharingDisabled(fileScope.runSharingDisabled === true);
+      setExcludedRunScripts(fileScope.excludedRunScripts ?? []);
+      selectionsFromCoreRef.current = true;
+      setSelectionsFromCore(true);
+    },
+    [],
+  );
 
   // The approved scope is one unit, so all three lists reset together with the
   // preview that hydrates them. A half-cleared scope is exactly the state
-  // `persistFileScope` would write back for the newly selected target.
+  // `persistFileScope` would write back for the newly selected target. A new
+  // worktree under the same owner is a new target too, and so is a new owner
+  // the modal bumps no reset token for (an eligibility re-probe, or an
+  // audience change before eligibility is known).
   useEffect(() => {
     previewRequestRef.current += 1;
+    saveRequestRef.current += 1;
+    resetGenerationRef.current += 1;
+    pushRequestRef.current += 1;
+    pendingNoticeRef.current = null;
+    setScopeNotice(null);
+    unsettleSelections();
     setPreview(null);
     setPreviewFailed(false);
+    setPreviewTimedOut(false);
     setApprovedFilePaths([]);
     setApprovedExcludedPaths(undefined);
     setApprovedLegacyAllowlist(false);
@@ -334,7 +481,14 @@ export function useSharePreview({
     setExcludedRunScripts([]);
     setFileScopeSaving(false);
     setBudgetPushState('idle');
-  }, [resetToken]);
+  }, [
+    resetToken,
+    ownerKey,
+    projectId,
+    worktreeId,
+    containerType,
+    unsettleSelections,
+  ]);
 
   useEffect(() => {
     if (!newInvitesEnabled || !eligible || !ownerKey) return;
@@ -342,7 +496,17 @@ export function useSharePreview({
     const requestOwnerKey = ownerKey;
     void (async (): Promise<void> => {
       try {
-        const next = await window.api.sharedContainers.preview({
+        await waitForPendingScopeSave(
+          shareModalKey({ projectId, worktreeId, containerType }),
+        );
+        // A dialog that closed or moved on while it waited sends nothing.
+        if (
+          scope.cancelledRef.current ||
+          scope.isStale(requestOwnerKey) ||
+          previewRequestRef.current !== requestId
+        )
+          return;
+        const next = await getSharePreview({
           projectId,
           worktreeId,
           ...organizationFieldsForOwnerKey(requestOwnerKey),
@@ -354,21 +518,11 @@ export function useSharePreview({
         ) {
           setPreview(next);
           setPreviewFailed(false);
-          setApprovedFilePaths(next.approvedFileScope.includedPaths);
-          setApprovedExcludedPaths(next.approvedFileScope.excludedPaths);
-          setApprovedLegacyAllowlist(
-            next.approvedFileScope.legacyAllowlist === true,
-          );
-          setExcludedNoteIds(next.approvedFileScope.excludedNoteIds ?? []);
-          setExcludedPromptIds(next.approvedFileScope.excludedPromptIds ?? []);
-          setRunSharingDisabled(
-            next.approvedFileScope.runSharingDisabled === true,
-          );
-          setExcludedRunScripts(
-            next.approvedFileScope.excludedRunScripts ?? [],
-          );
+          setPreviewTimedOut(false);
+          applyScope(next.approvedFileScope);
+          reportPendingNotice(requestOwnerKey, true);
         }
-      } catch {
+      } catch (error) {
         // The preview is supporting detail, not a gate, so this still fails
         // open and leaves the invite available. It is recorded rather than
         // swallowed because the blockers render from this same object: a
@@ -379,11 +533,17 @@ export function useSharePreview({
           !scope.isStale(requestOwnerKey) &&
           previewRequestRef.current === requestId
         ) {
+          // Selections no read has settled can't stay editable.
+          if (!selectionsFromCoreRef.current) setPreview(null);
           setPreviewFailed(true);
+          setPreviewTimedOut(timedOut(error));
+          reportPendingNotice(requestOwnerKey, false);
         }
       }
     })();
   }, [
+    applyScope,
+    reportPendingNotice,
     eligible,
     projectId,
     worktreeId,
@@ -549,6 +709,12 @@ export function useSharePreview({
   // invite modal; clearing a checkbox revokes that part of the approval.
   const persistFileScope = useCallback(
     (next: ApprovedShareScope): void => {
+      // Nothing a read settled to build the write from: read again instead,
+      // so the next attempt can write.
+      if (!selectionsFromCoreRef.current || !selectionsFromCore) {
+        setReloadToken((current) => current + 1);
+        return;
+      }
       // The worktree model is permanently opt-out. Sanitize legacy preview
       // state here so changing any other scope control also removes the old
       // allowlist fields instead of carrying them back across IPC.
@@ -556,15 +722,6 @@ export function useSharePreview({
         containerType === 'COWORK_WORK_ENTRY'
           ? next
           : { ...next, includedPaths: [], legacyAllowlist: undefined };
-      const previous: ApprovedShareScope = {
-        includedPaths: approvedFilePaths,
-        excludedPaths: approvedExcludedPaths,
-        legacyAllowlist: approvedLegacyAllowlist || undefined,
-        excludedNoteIds,
-        excludedPromptIds,
-        runSharingDisabled,
-        excludedRunScripts,
-      };
       const requestOwnerKey = ownerKey;
       const preferredLayoutRequest = nextScope.preferredLayout ?? 'keep';
       const previousPreferredLayout =
@@ -595,105 +752,131 @@ export function useSharePreview({
       setExcludedRunScripts(nextScope.excludedRunScripts);
       setFileScopeSaving(true);
       onScopeError(null);
+      setScopeNotice(null);
+      const saveRequestId = ++saveRequestRef.current;
+      const resetGeneration = resetGenerationRef.current;
+      const isStale = (): boolean =>
+        scope.isStale(requestOwnerKey) ||
+        resetGenerationRef.current !== resetGeneration;
       void (async (): Promise<void> => {
         try {
-          if (preferredLayoutRequest === 'pin-current') {
-            await flushShareLayoutSave(projectId, worktreeId);
+          // What the save's own reply settled, or why the dialog must read the
+          // scope from core instead. No failure rolls the selections back: a
+          // failed save may still have written (a pin that fails after the
+          // scope commits answers as a failure), so the next read decides.
+          let saved: SharedContainerFileScope | null = null;
+          let failureLabel: string | null = null;
+          try {
+            const save = (async (): Promise<SharedContainerFileScope> => {
+              if (preferredLayoutRequest === 'pin-current') {
+                await flushShareLayoutSave(projectId, worktreeId);
+              }
+              return (
+                await saveShareFileScope({
+                  projectId,
+                  worktreeId,
+                  includedPaths: nextScope.includedPaths,
+                  // Omitted rather than sent empty: an absent field is what keeps a
+                  // legacy Cowork allowlist reading as an allowlist in main.
+                  ...(nextScope.excludedPaths !== undefined
+                    ? { excludedPaths: nextScope.excludedPaths }
+                    : {}),
+                  ...(nextScope.legacyAllowlist === true
+                    ? { legacyAllowlist: true }
+                    : {}),
+                  excludedNoteIds: nextScope.excludedNoteIds,
+                  excludedPromptIds: nextScope.excludedPromptIds,
+                  runSharingDisabled: nextScope.runSharingDisabled,
+                  excludedRunScripts: nextScope.excludedRunScripts,
+                  ...(preferredLayoutRequest !== 'keep'
+                    ? { preferredLayout: preferredLayoutRequest }
+                    : {}),
+                })
+              ).fileScope;
+            })();
+            trackPendingScopeSave(
+              shareModalKey({ projectId, worktreeId, containerType }),
+              save,
+            );
+            saved = await save;
+          } catch (error) {
+            failureLabel =
+              error instanceof ShareScopeUnconfirmedError
+                ? error.committed
+                  ? null
+                  : SCOPE_SAVE_UNCONFIRMED_LABEL
+                : SCOPE_SAVE_ERROR_LABEL;
           }
-          const result = await window.api.sharedContainers.saveFileScope({
-            projectId,
-            worktreeId,
-            includedPaths: nextScope.includedPaths,
-            // Omitted rather than sent empty: an absent field is what keeps a
-            // legacy Cowork allowlist reading as an allowlist in main.
-            ...(nextScope.excludedPaths !== undefined
-              ? { excludedPaths: nextScope.excludedPaths }
-              : {}),
-            ...(nextScope.legacyAllowlist === true
-              ? { legacyAllowlist: true }
-              : {}),
-            excludedNoteIds: nextScope.excludedNoteIds,
-            excludedPromptIds: nextScope.excludedPromptIds,
-            runSharingDisabled: nextScope.runSharingDisabled,
-            excludedRunScripts: nextScope.excludedRunScripts,
-            ...(preferredLayoutRequest !== 'keep'
-              ? { preferredLayout: preferredLayoutRequest }
-              : {}),
-          });
-          if (scope.isStale(requestOwnerKey)) return;
-          setApprovedFilePaths(result.fileScope.includedPaths);
-          setApprovedExcludedPaths(result.fileScope.excludedPaths);
-          setApprovedLegacyAllowlist(result.fileScope.legacyAllowlist === true);
-          setExcludedNoteIds(result.fileScope.excludedNoteIds ?? []);
-          setExcludedPromptIds(result.fileScope.excludedPromptIds ?? []);
-          setRunSharingDisabled(result.fileScope.runSharingDisabled === true);
-          setExcludedRunScripts(result.fileScope.excludedRunScripts ?? []);
-          setPreview((current) =>
-            current
-              ? { ...current, approvedFileScope: result.fileScope }
-              : current,
-          );
+          if (isStale()) return;
+          if (saved) {
+            const fileScope = saved;
+            applyScope(fileScope);
+            setPreview((current) =>
+              current ? { ...current, approvedFileScope: fileScope } : current,
+            );
+          } else {
+            unsettleSelections();
+            pendingNoticeRef.current = {
+              ownerKey: requestOwnerKey,
+              onRead: failureLabel,
+              onReadFailure:
+                failureLabel === SCOPE_SAVE_ERROR_LABEL
+                  ? SCOPE_SAVE_ERROR_LABEL
+                  : SCOPE_SAVE_UNREAD_LABEL,
+            };
+          }
           const requestId = ++previewRequestRef.current;
           try {
-            const refreshed = await window.api.sharedContainers.preview({
+            const refreshed = await getSharePreview({
               projectId,
               worktreeId,
               ...organizationFieldsForOwnerKey(requestOwnerKey),
               containerType,
             });
-            if (
-              !scope.isStale(requestOwnerKey) &&
-              previewRequestRef.current === requestId
-            ) {
-              setPreview({
-                ...refreshed,
-                // The save response is newer than a concurrently computed
-                // preview and remains authoritative for the selected scope.
-                approvedFileScope: result.fileScope,
-              });
+            if (isStale()) return;
+            if (previewRequestRef.current === requestId) {
+              // This read started after the save settled or was given up on,
+              // so it is the newest the dialog has. After a lost save it may
+              // still predate a late commit, so the copy says to check the
+              // scope rather than that it saved.
+              setPreview(refreshed);
+              setPreviewFailed(false);
+              setPreviewTimedOut(false);
+              applyScope(refreshed.approvedFileScope);
+              reportPendingNotice(requestOwnerKey, true);
+            } else if (!selectionsFromCoreRef.current) {
+              // A newer read is on its way and reports the notice; until it
+              // lands, nothing editable.
+              setPreview(null);
             }
-          } catch {
-            // The saved scope is authoritative, but the old candidate ranking
-            // and budget are not. Hide those controls rather than showing a
-            // checked set that publication may omit under the new scope.
-            if (
-              !scope.isStale(requestOwnerKey) &&
-              previewRequestRef.current === requestId
-            ) {
+          } catch (error) {
+            // A saved scope is authoritative, but the old candidate ranking
+            // and budget are not, and selections no read settled can't stay
+            // editable. Hide the controls in both cases.
+            if (isStale()) return;
+            if (previewRequestRef.current === requestId) {
               setPreview(null);
               setPreviewFailed(true);
+              setPreviewTimedOut(timedOut(error));
+              reportPendingNotice(requestOwnerKey, false);
+            } else if (!selectionsFromCoreRef.current) {
+              setPreview(null);
             }
           }
-        } catch {
-          if (scope.isStale(requestOwnerKey)) return;
-          setApprovedFilePaths(previous.includedPaths);
-          setApprovedExcludedPaths(previous.excludedPaths);
-          setApprovedLegacyAllowlist(previous.legacyAllowlist === true);
-          setExcludedNoteIds(previous.excludedNoteIds);
-          setExcludedPromptIds(previous.excludedPromptIds);
-          setRunSharingDisabled(previous.runSharingDisabled);
-          setExcludedRunScripts(previous.excludedRunScripts);
-          if (preferredLayoutRequest !== 'keep') {
-            setPreview((current) =>
-              current
-                ? withPreferredLayout(current, previousPreferredLayout)
-                : current,
-            );
-          }
-          onScopeError(SCOPE_SAVE_ERROR_LABEL);
         } finally {
-          if (!scope.cancelledRef.current) setFileScopeSaving(false);
+          if (
+            !scope.cancelledRef.current &&
+            saveRequestRef.current === saveRequestId
+          )
+            setFileScopeSaving(false);
         }
       })();
     },
     [
-      approvedFilePaths,
-      approvedLegacyAllowlist,
-      approvedExcludedPaths,
-      excludedNoteIds,
-      excludedPromptIds,
-      runSharingDisabled,
-      excludedRunScripts,
+      applyScope,
+      reportPendingNotice,
+      unsettleSelections,
+      selectionsFromCore,
       containerType,
       ownerKey,
       projectId,
@@ -894,6 +1077,7 @@ export function useSharePreview({
   const pushForBudget = useCallback((): void => {
     if (!ownerKey) return;
     const requestOwnerKey = ownerKey;
+    const pushRequestId = ++pushRequestRef.current;
     setBudgetPushState('pushing');
     void (async (): Promise<void> => {
       try {
@@ -903,6 +1087,8 @@ export function useSharePreview({
           ...organizationFieldsForOwnerKey(requestOwnerKey),
           containerType,
         });
+        // A newer push, or a target change, owns the state now.
+        if (pushRequestRef.current !== pushRequestId) return;
         // Always leave `pushing`: it feeds the modal's busy flag. The push
         // itself is safe and idempotent even when this answer is stale.
         if (scope.isStale(requestOwnerKey)) {
@@ -920,6 +1106,7 @@ export function useSharePreview({
           response.status === 'blocked' ? 'push-blocked' : 'push-error',
         );
       } catch {
+        if (pushRequestRef.current !== pushRequestId) return;
         setBudgetPushState(
           scope.isStale(requestOwnerKey) ? 'idle' : 'push-error',
         );
@@ -946,6 +1133,7 @@ export function useSharePreview({
     worktreeId,
     preview,
     previewFailed,
+    previewTimedOut,
     approvedFilePaths,
     approvedExcludedPaths,
     includedFilePaths,
@@ -968,6 +1156,9 @@ export function useSharePreview({
     withheldSymlinkPaths,
     budgetPush,
     retryPublication,
+    retryBlocked:
+      !selectionsFromCore && !(newInvitesEnabled && eligible && ownerKey),
+    scopeNotice,
     runSharingEnabled,
     includedRunScripts,
     preferredLayoutEnabled,

@@ -33,6 +33,7 @@ export function TurnTimer({
   autoRoutedModel,
   copyText,
   planCopy,
+  readAloud,
   moreMenu,
   liveLine,
   completionStatus,
@@ -80,6 +81,8 @@ export function TurnTimer({
   copyText?: string;
   /** The turn's plan, whose Copy plan replaces the reply's Copy (CAN-5354). */
   planCopy?: PlanCopyState;
+  /** The finished reply's read aloud action, right after Copy (CAN-8467). */
+  readAloud?: ReactNode;
   /** Clean chat look: the "…" menu with the turn's less-used actions. */
   moreMenu?: ReactNode;
   /** Clean chat look: the running turn's live line; see the shared row. */
@@ -151,6 +154,7 @@ export function TurnTimer({
       {...(workingLabel ? { workingLabel } : {})}
       {...(copyText !== undefined ? { copyText } : {})}
       {...(planCopy !== undefined ? { planCopy } : {})}
+      {...(readAloud != null ? { readAloud } : {})}
       {...(moreMenu != null ? { moreMenu } : {})}
       {...(autoRoutedModel !== undefined
         ? { modelLabel: getModelDisplayName(autoRoutedModel) }

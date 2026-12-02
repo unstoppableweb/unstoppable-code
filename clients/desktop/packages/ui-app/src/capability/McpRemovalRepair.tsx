@@ -20,18 +20,18 @@ import {
 } from '@canopy/protocol/mcp-removal';
 import {
   Button,
+  ChoiceField,
+  ChoiceList,
   ConfirmDialog,
-  Disclosure,
   FormField,
   Heading,
-  Inline,
   Notice,
   NoticeButton,
+  PackageProblemSection,
+  PackageProblemTray,
   Stack,
   TextInput,
-  Tooltip,
 } from '@canopy/ui-shared/components';
-import { CheckIcon, CloseIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   dismissMcpDeleteCleanup,
   registerMcpDeleteCleanupSurface,
@@ -65,13 +65,63 @@ export function requestMcpRemovalRepair(serverId: string): boolean {
 }
 
 const stateLabels = {
-  valid: 'Readable',
-  absent: 'Missing',
-  malformed: 'Damaged',
-  unsupported: 'Newer format',
-  unreadable: 'Cannot be read',
-  unexpected: 'Unexpected file',
+  valid: 'readable',
+  absent: 'missing',
+  malformed: 'damaged',
+  unsupported: 'from a newer version',
+  unreadable: "can't be read",
+  unexpected: 'not a server file',
 };
+
+const recoveryIndexLabels = {
+  pending: 'not updated yet',
+  unresolved: "can't be updated",
+  complete: 'updated',
+};
+
+/** A long name truncates; the ID that tells servers apart stays visible. */
+function CandidateLabel({
+  name,
+  suffix,
+}: {
+  readonly name: string;
+  readonly suffix: string;
+}): JSX.Element {
+  return (
+    <span className="flex min-w-0">
+      <span className="truncate">{name}</span>
+      {suffix && <span className="shrink-0 whitespace-pre">{suffix}</span>}
+    </span>
+  );
+}
+
+/**
+ * A server's name from the host's list or, once deleted, its cleanup notice;
+ * a short ID when neither has one, as for a damaged file.
+ */
+function serverName(
+  serverId: string,
+  serverNames: ReadonlyMap<string, string> | undefined,
+  cleanups: readonly McpDeleteCleanupIncomplete[],
+): string | undefined {
+  const name =
+    serverNames?.get(serverId)?.trim() ||
+    cleanups
+      .find((cleanup) => cleanup.serverId === serverId)
+      ?.serverName.trim();
+  return name ? name : undefined;
+}
+
+/**
+ * How much of an ID tells it apart from the others in its group: at least 8
+ * characters, the whole ID when needed. IDs are unique, so it ends there.
+ */
+function distinctIdLength(ids: ReadonlySet<string>): number {
+  let length = 8;
+  while (new Set([...ids].map((id) => id.slice(0, length))).size < ids.size)
+    length += 1;
+  return length;
+}
 
 function mcpRemovalRepairAvailable(client: CanopyClient | null): boolean {
   return (
@@ -188,6 +238,9 @@ export function McpDeleteCleanupNotice({
 export function McpRemovalRepair({
   client,
   pageKey,
+  serverNames,
+  pageServerId = null,
+  showWhenIdle = true,
 }: {
   readonly client: CanopyClient | null;
   /**
@@ -195,14 +248,40 @@ export function McpRemovalRepair({
    * where a failed deletion opened this tool hides it again (CAN-7362).
    */
   readonly pageKey?: string | null;
+  /** Device server names by ID; the repair protocol carries only IDs. */
+  readonly serverNames?: ReadonlyMap<string, string>;
+  /** The device server this page shows; Repair starts with it chosen. */
+  readonly pageServerId?: string | null;
+  /**
+   * Off New Customize, whether this page shows Repair before a deletion asks
+   * for it (the MCP server pages do). A request shows it on any page.
+   */
+  readonly showWhenIdle?: boolean;
 }): JSX.Element {
   const id = useId();
+  const bodyId = useId();
   const serverInput = useRef<HTMLInputElement | null>(null);
+  const serverList = useRef<HTMLDivElement | null>(null);
+  // A request moves focus to its server once the list it may be in loads.
+  const focusRequested = useRef(false);
   const [repairRequest, setRepairRequest] = useState(0);
+  // The person asked to type an ID instead of choosing a listed server.
+  const [typingId, setTypingId] = useState(false);
   // New Customize hides this recovery tool until a deletion has failed; the
   // failure opens it already pointed at that server. Off, it always shows.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const [revealed, setRevealed] = useState(false);
+  // The server a failed deletion asked to repair.
+  const [requestedServerId, setRequestedServerId] = useState<string | null>(
+    null,
+  );
+  // Its name when asked, kept for after its cleanup notice is dismissed.
+  const [requestedServerName, setRequestedServerName] = useState<
+    string | undefined
+  >(undefined);
+  // Bumped whenever the shown check is cleared, so a check or removal still
+  // running for an earlier server or page can't show its result here.
+  const checkGeneration = useRef(0);
   const [serverId, setServerId] = useState('');
   const [open, setOpen] = useState(false);
   const [candidates, setCandidates] =
@@ -211,6 +290,8 @@ export function McpRemovalRepair({
     null,
   );
   const [outcome, setOutcome] = useState<ForceMcpRemovalResult | null>(null);
+  // Labelled when confirmed: the host's list drops a server once it's removed.
+  const [outcomeLabel, setOutcomeLabel] = useState('');
   const [confirmation, setConfirmation] =
     useState<ForceMcpRemovalRequest | null>(null);
   const [busy, setBusy] = useState(false);
@@ -234,16 +315,25 @@ export function McpRemovalRepair({
   useEffect(() => {
     if (!canRemove) setConfirmation(null);
   }, [canRemove]);
-  const openRepair = useCallback((requestedId: string): void => {
-    setServerId(requestedId);
-    setRevealed(true);
-    setInspection(null);
-    setOutcome(null);
-    setConfirmation(null);
-    setError(null);
-    setOpen(true);
-    setRepairRequest((previous) => previous + 1);
-  }, []);
+  const openRepair = useCallback(
+    (requestedId: string, requestedName: string | undefined): void => {
+      checkGeneration.current += 1;
+      setServerId(requestedId);
+      setRequestedServerId(requestedId);
+      setRequestedServerName(requestedName);
+      setTypingId(false);
+      setRevealed(true);
+      // Reloaded below; focus waits for the list the server may be in.
+      setCandidates(null);
+      setInspection(null);
+      setOutcome(null);
+      setConfirmation(null);
+      setError(null);
+      setOpen(true);
+      setRepairRequest((previous) => previous + 1);
+    },
+    [],
+  );
   // Use one path for idle and busy requests. Only the latest request on the
   // current page and port can open Repair once there is no operation running.
   const cleanupNotices = usePendingMcpDeleteCleanups();
@@ -286,6 +376,13 @@ export function McpRemovalRepair({
     if (shownPage.current === pageKey) return;
     shownPage.current = pageKey;
     hide();
+    // Another page starts over, with its own server chosen.
+    checkGeneration.current += 1;
+    setServerId('');
+    setTypingId(false);
+    setInspection(null);
+    setOutcome(null);
+    setError(null);
   }, [pageKey, hide]);
   useLayoutEffect(() => {
     if (!pendingRequest) return;
@@ -300,13 +397,25 @@ export function McpRemovalRepair({
     setPendingRequest((current) =>
       current === pendingRequest ? null : current,
     );
-    if (stillRelevant) openRepair(pendingRequest.serverId);
-  }, [busy, pendingRequest, port, pageKey, cleanupNotices, openRepair]);
+    if (stillRelevant)
+      openRepair(
+        pendingRequest.serverId,
+        serverName(pendingRequest.serverId, serverNames, cleanupNotices),
+      );
+  }, [
+    busy,
+    pendingRequest,
+    port,
+    pageKey,
+    cleanupNotices,
+    serverNames,
+    openRepair,
+  ]);
   useEffect(() => {
-    if (repairRequest > 0) serverInput.current?.focus();
+    if (repairRequest > 0) focusRequested.current = true;
   }, [repairRequest]);
   // Each accepted request reloads, so a receipt saved since the last load
-  // still offers Finish saved uninstall for the requested server.
+  // still offers Finish cleanup for the requested server.
   useEffect(() => {
     if (!open || !port) return;
     let active = true;
@@ -323,6 +432,68 @@ export function McpRemovalRepair({
       active = false;
     };
   }, [open, port, outcome, repairRequest]);
+  const listedIds = new Set(
+    candidates?.candidates.map((candidate) => candidate.serverId) ?? [],
+  );
+  // The ID field is the fallback for a server the list can't offer: a
+  // partial list, or a request for an unlisted (or not yet listed) server.
+  const idFieldShown =
+    typingId ||
+    candidates?.incomplete === true ||
+    (serverId !== '' && !listedIds.has(serverId));
+  const pageServerListed =
+    pageServerId !== null &&
+    candidates?.candidates.some(
+      (candidate) => candidate.serverId === pageServerId,
+    ) === true;
+  useEffect(() => {
+    if (pageServerListed && pageServerId !== null)
+      setServerId((current) => (current === '' ? pageServerId : current));
+  }, [pageServerListed, pageServerId]);
+  useEffect(() => {
+    if (!focusRequested.current || !candidates) return;
+    focusRequested.current = false;
+    if (idFieldShown) serverInput.current?.focus();
+    else
+      serverList.current?.querySelector<HTMLElement>('input:checked')?.focus();
+  });
+  const nameOf = (id: string): string | undefined =>
+    serverName(id, serverNames, cleanupNotices) ??
+    (id === requestedServerId ? requestedServerName : undefined);
+  // Listed servers plus an unlisted one being checked or removed.
+  const shownIds = new Set(listedIds);
+  if (inspection) shownIds.add(inspection.serverId);
+  if (confirmation) shownIds.add(confirmation.serverId);
+  // Shown servers by name; unnamed ones group under undefined.
+  const sameName = new Map<string | undefined, Set<string>>();
+  for (const shownId of shownIds) {
+    const name = nameOf(shownId);
+    const group = sameName.get(name) ?? new Set<string>();
+    group.add(shownId);
+    sameName.set(name, group);
+  }
+  const idLengths = new Map<string, number>();
+  for (const group of sameName.values()) {
+    const length = distinctIdLength(group);
+    for (const grouped of group) idLengths.set(grouped, length);
+  }
+  // A shared name, or none, also shows as much of the ID as tells the shown
+  // servers apart, so the list, check result and confirmation each name one
+  // server. The list truncates only the name, never the ID.
+  const labelParts = (
+    id: string,
+  ): { readonly name: string; readonly suffix: string } => {
+    const name = nameOf(id);
+    // Every labelled server is shown; the whole ID is the safe fallback.
+    const shortId = id.slice(0, idLengths.get(id) ?? id.length);
+    if (!name) return { name: 'Unnamed server', suffix: ` ${shortId}` };
+    const others = (sameName.get(name)?.size ?? 0) - (shownIds.has(id) ? 1 : 0);
+    return { name, suffix: others > 0 ? ` (ID ${shortId})` : '' };
+  };
+  const label = (id: string): string => {
+    const { name, suffix } = labelParts(id);
+    return `${name}${suffix}`;
+  };
   const inspect = async (): Promise<void> => {
     if (!port || busy) return;
     const request = InspectMcpRemovalRequestSchema.safeParse({
@@ -330,42 +501,47 @@ export function McpRemovalRepair({
     });
     if (!request.success) {
       setError(
-        'Enter the exact device server ID, using lowercase letters a–f, numbers and hyphens.',
+        "Enter the server's ID exactly: lowercase letters a–f, numbers and hyphens.",
       );
       return;
     }
+    const generation = checkGeneration.current;
+    const current = (): boolean =>
+      activePort.current === port && checkGeneration.current === generation;
     setBusy(true);
     setError(null);
     setInspection(null);
     setOutcome(null);
     try {
       const result = await port.inspect(request.data);
-      if (activePort.current === port) setInspection(result);
+      if (current()) setInspection(result);
     } catch {
-      if (activePort.current === port)
-        setError(
-          'The device server could not be inspected. Connect the desktop and try again.',
-        );
+      if (current()) setError("Couldn't check the server. Try again.");
     } finally {
       if (activePort.current === port) setBusy(false);
     }
   };
   const force = async (): Promise<void> => {
     if (!port || !canRemove || !confirmation || busy) return;
+    const generation = checkGeneration.current;
+    const current = (): boolean =>
+      activePort.current === port && checkGeneration.current === generation;
+    const removing = label(confirmation.serverId);
     setBusy(true);
     setError(null);
     try {
       const result = await port.force(confirmation);
       if (result.status === 'complete' && result.uninstall === 'complete')
         reportMcpDeleteCleanupComplete(result.serverId);
-      if (activePort.current !== port) return;
+      if (!current()) return;
+      setOutcomeLabel(removing);
       setOutcome(result);
       setConfirmation(null);
       setInspection(null);
     } catch {
-      if (activePort.current !== port) return;
+      if (!current()) return;
       setError(
-        'Removal could not be confirmed. Inspect the server again to find its saved recovery record.',
+        "Couldn't confirm the removal. Check the server again to see what's left.",
       );
       setConfirmation(null);
       setInspection(null);
@@ -373,295 +549,377 @@ export function McpRemovalRepair({
       if (activePort.current === port) setBusy(false);
     }
   };
-  if (discoveryEnabled && !revealed) return <></>;
-  const disclosure = (
-    <Disclosure
-      label="Repair device MCP removal"
-      dataTestId="mcp-removal-repair"
-      open={open}
-      onOpenChange={setOpen}
-      className={discoveryEnabled ? 'min-w-0 flex-1' : 'max-w-prose'}
-    >
-      <div className="text-s text-pretty">
-        <Stack gap="group">
-          <p>
-            Repair a device MCP server that cannot be deleted normally. Files
-            are preserved as evidence; account connections are not removed.
-          </p>
-          {!port ? (
-            <Notice intent="neutral" title="Repair is unavailable">
-              Connect a desktop that supports device MCP repair to continue.
-            </Notice>
-          ) : (
-            <>
-              {!canRemove && (
-                <Notice
-                  intent="neutral"
-                  title="Removal is unavailable"
-                  role="none"
-                >
-                  You can inspect server files. Use a session that allows
-                  removal to remove a server or finish a saved uninstall.
+  if ((discoveryEnabled || !showWhenIdle) && !revealed) return <></>;
+  // Servers whose cleanup is incomplete lead the list: they need repair.
+  const listed = candidates
+    ? [...candidates.candidates].sort(
+        (left, right) =>
+          Number(right.pendingUninstall) - Number(left.pendingUninstall),
+      )
+    : [];
+  // Neutral and fixed at request time: cleanup can finish elsewhere, so only
+  // the check and outcome below say what's left; the delete error and cleanup
+  // notice carry the warning. Only the name: the host's names include account
+  // rows, so the ID that tells device servers apart shows on the chosen row.
+  const requested = revealed && requestedServerId !== null;
+  const requestedTitle = !requested
+    ? "Can't delete an MCP server?"
+    : requestedServerName !== undefined
+      ? `Deleting ${requestedServerName} didn't finish`
+      : "Deleting an MCP server didn't finish";
+  const chooseServer = (id: string, typed: boolean): void => {
+    checkGeneration.current += 1;
+    setServerId(id);
+    setTypingId(typed);
+    setInspection(null);
+    setOutcome(null);
+    setError(null);
+  };
+  return (
+    <PackageProblemTray data-testid="mcp-removal-repair">
+      <Notice
+        intent="neutral"
+        surface="none"
+        // Idle, the banner is part of the page; a request announces it.
+        role={revealed ? 'status' : 'none'}
+        liveRegionScope="content"
+        title={requestedTitle}
+        actions={
+          <NoticeButton
+            variant={requested && !open ? 'primary' : 'secondary'}
+            aria-expanded={open}
+            aria-controls={bodyId}
+            onClick={(): void => setOpen((current) => !current)}
+            data-testid="mcp-removal-repair-toggle"
+          >
+            {open ? 'Close repair' : 'Open repair'}
+          </NoticeButton>
+        }
+        {...(discoveryEnabled
+          ? {
+              onDismiss: hide,
+              dismissLabel: 'Dismiss repair',
+              dismissTestId: 'mcp-removal-repair-dismiss',
+              dismissDisabled: busy,
+            }
+          : {})}
+      >
+        {requested
+          ? // Names no button: which steps show depends on what the check finds.
+            'Check the server to see whether anything is left to remove, and follow any step it shows.'
+          : "You only need repair when deleting a server from this device fails or doesn't finish."}
+      </Notice>
+      {open && (
+        <PackageProblemSection id={bodyId} small>
+          <div className="text-pretty py-1">
+            <Stack gap="group">
+              <p>
+                Repair clears a server's sign-ins, removes it from this device
+                and keeps a private copy of its files. Account connections
+                aren't changed.
+              </p>
+              {!port ? (
+                <Notice intent="neutral" title="Repair is unavailable">
+                  Repair a server on the computer where it's installed.
                 </Notice>
-              )}
-              {candidates && (
-                <Stack gap="inline" data-testid="mcp-removal-candidates">
-                  <Heading level={2} variant="label">
-                    Device server files and saved removals
-                  </Heading>
-                  <Inline gap="inline" wrap>
-                    {candidates.candidates.map((candidate) => (
-                      <Button
-                        key={candidate.serverId}
-                        variant={
-                          serverId === candidate.serverId
-                            ? 'secondary'
-                            : 'ghost'
-                        }
-                        size="compact"
-                        className="max-w-full"
-                        aria-pressed={serverId === candidate.serverId}
-                        disabled={busy}
-                        onClick={() => {
-                          setServerId(candidate.serverId);
-                          setInspection(null);
-                          setOutcome(null);
-                          setError(null);
-                        }}
-                      >
-                        {serverId === candidate.serverId && (
-                          <CheckIcon size="sm" aria-hidden="true" />
-                        )}
-                        <span className="truncate">{candidate.serverId}</span>
-                        {candidate.pendingUninstall
-                          ? ' · Uninstall pending'
-                          : ''}
-                      </Button>
-                    ))}
-                  </Inline>
-                  {candidates.incomplete && (
-                    <Notice
-                      intent="attention"
-                      title="Couldn't list some servers"
-                    >
-                      The list may be incomplete. A server selected after a
-                      failed deletion can still be inspected.
-                    </Notice>
-                  )}
-                  {!candidates.incomplete &&
-                    candidates.candidates.length === 0 && (
-                      <p>
-                        No device server files or saved removals were found.
-                      </p>
-                    )}
-                </Stack>
-              )}
-              <FormField label="Device server ID" id={id}>
-                <TextInput
-                  ref={serverInput}
-                  id={id}
-                  value={serverId}
-                  disabled={busy}
-                  onChange={(event) => {
-                    setServerId(event.target.value);
-                    setInspection(null);
-                    setOutcome(null);
-                    setError(null);
-                  }}
-                  data-testid="mcp-removal-server-id"
-                />
-              </FormField>
-              <div>
-                <Button
-                  loading={busy && confirmation === null}
-                  loadingLabel="Inspecting server…"
-                  disabled={busy || serverId.trim() === ''}
-                  onClick={() => {
-                    void inspect();
-                  }}
-                  data-testid="mcp-removal-inspect"
-                >
-                  Inspect server
-                </Button>
-              </div>
-              {inspection && (
+              ) : (
                 <>
-                  <p>
-                    Server file: {stateLabels[inspection.target]}. Shared index:{' '}
-                    {stateLabels[inspection.index]}.
-                  </p>
-                  <p>
-                    If the shared index cannot be read safely, it stays
-                    unchanged. Other servers are not rebuilt.
-                  </p>
-                  {canRemove && inspection.scope === 'preserve-evidence' && (
-                    <div>
-                      <Button
-                        variant="destructive"
-                        disabled={busy}
-                        onClick={() =>
-                          setConfirmation({
-                            serverId: inspection.serverId,
-                            mode: 'preserve-evidence',
-                            inspectedState: inspection.inspectedState,
-                          })
-                        }
-                        data-testid="mcp-removal-force"
-                      >
-                        Remove server and keep evidence
-                      </Button>
-                    </div>
-                  )}
-                  {inspection.scope === 'unavailable' && (
-                    <Notice intent="attention" title="Repair cannot start">
-                      The device server files could not be safely preserved.
-                      They have not been removed.
+                  {!canRemove && (
+                    <Notice
+                      intent="neutral"
+                      title="Removal is unavailable"
+                      role="none"
+                    >
+                      You can check servers here. To remove one, repair it on
+                      the computer where it's installed.
                     </Notice>
                   )}
-                  {inspection.recoveries.map((recovery) => (
-                    <div
-                      key={recovery.recoveryId}
-                      className="flex flex-col items-start gap-2"
-                    >
-                      <p>
-                        Saved recovery {recovery.recoveryId}: files{' '}
-                        {recovery.custody ? 'preserved' : 'pending'}, sign-ins{' '}
-                        {recovery.credentials ? 'cleared' : 'pending'}, index{' '}
-                        {recovery.index}.
-                      </p>
-                      {canRemove && (
-                        <Button
-                          disabled={busy}
-                          onClick={() =>
-                            setConfirmation({
-                              serverId: inspection.serverId,
-                              mode: 'preserve-evidence',
-                              recoveryId: recovery.recoveryId,
-                            })
-                          }
-                        >
-                          Resume saved removal
-                        </Button>
-                      )}
-                      {canRemove &&
-                        candidates?.candidates.some(
-                          (candidate) =>
-                            candidate.serverId === inspection.serverId &&
-                            candidate.pendingUninstall,
-                        ) && (
-                          <Button
-                            disabled={busy}
-                            onClick={() =>
-                              setConfirmation({
-                                serverId: inspection.serverId,
-                                mode: 'preserve-evidence',
-                                recoveryId: recovery.recoveryId,
-                                finishUninstall: true,
-                              })
-                            }
-                            data-testid="mcp-removal-finish-uninstall"
+                  {candidates && (
+                    <Stack gap="inline" data-testid="mcp-removal-candidates">
+                      {listed.length > 0 && (
+                        <>
+                          <Heading level={2} variant="label">
+                            Choose a server
+                          </Heading>
+                          <ChoiceList
+                            ref={serverList}
+                            kind="radio"
+                            aria-label="Choose a server"
+                            height="bounded"
                           >
-                            Finish saved uninstall
-                          </Button>
+                            {listed.map((candidate) => (
+                              <ChoiceField
+                                key={candidate.serverId}
+                                layout="row"
+                                kind="radio"
+                                checked={serverId === candidate.serverId}
+                                disabled={busy}
+                                end={
+                                  candidate.pendingUninstall
+                                    ? 'Cleanup incomplete'
+                                    : undefined
+                                }
+                                onChange={() =>
+                                  chooseServer(candidate.serverId, false)
+                                }
+                                label={
+                                  <CandidateLabel
+                                    {...labelParts(candidate.serverId)}
+                                  />
+                                }
+                              />
+                            ))}
+                          </ChoiceList>
+                        </>
+                      )}
+                      {candidates.incomplete && (
+                        <Notice
+                          intent="attention"
+                          title="Couldn't list some servers"
+                        >
+                          If yours is missing, enter its ID below.
+                        </Notice>
+                      )}
+                      {!candidates.incomplete &&
+                        candidates.candidates.length === 0 && (
+                          <p>No MCP servers were found on this device.</p>
                         )}
-                    </div>
-                  ))}
+                      {!idFieldShown && (
+                        <p>
+                          {listed.length > 0 ? 'Not listed? ' : ''}
+                          <Button
+                            variant="link"
+                            disabled={busy}
+                            onClick={() => {
+                              chooseServer('', true);
+                              // The field mounts with this render.
+                              focusRequested.current = true;
+                            }}
+                            data-testid="mcp-removal-enter-id"
+                          >
+                            {listed.length > 0
+                              ? 'Enter its ID'
+                              : 'Enter a server ID'}
+                          </Button>
+                        </p>
+                      )}
+                    </Stack>
+                  )}
+                  {idFieldShown && (
+                    <FormField label="Server ID" id={id}>
+                      <TextInput
+                        ref={serverInput}
+                        id={id}
+                        value={serverId}
+                        disabled={busy}
+                        onChange={(event) =>
+                          chooseServer(event.target.value, true)
+                        }
+                        data-testid="mcp-removal-server-id"
+                      />
+                    </FormField>
+                  )}
+                  <div>
+                    <Button
+                      loading={busy && confirmation === null}
+                      loadingLabel="Checking server…"
+                      disabled={busy || serverId.trim() === ''}
+                      onClick={() => {
+                        void inspect();
+                      }}
+                      data-testid="mcp-removal-inspect"
+                    >
+                      Check server
+                    </Button>
+                  </div>
+                  {inspection && (
+                    <>
+                      <p>
+                        {label(inspection.serverId)}: settings file{' '}
+                        {stateLabels[inspection.target]}, server list{' '}
+                        {stateLabels[inspection.index]}.
+                      </p>
+                      <p>
+                        Repair never rewrites a damaged server list or changes
+                        your other servers.
+                      </p>
+                      {canRemove &&
+                        inspection.scope === 'preserve-evidence' && (
+                          <div>
+                            <Button
+                              variant="destructive"
+                              disabled={busy}
+                              onClick={() =>
+                                setConfirmation({
+                                  serverId: inspection.serverId,
+                                  mode: 'preserve-evidence',
+                                  inspectedState: inspection.inspectedState,
+                                })
+                              }
+                              data-testid="mcp-removal-force"
+                            >
+                              Remove server
+                            </Button>
+                          </div>
+                        )}
+                      {inspection.scope === 'unavailable' && (
+                        <Notice
+                          intent="attention"
+                          title="Couldn't start repair"
+                        >
+                          A safe copy of the server's files couldn't be made, so
+                          nothing was removed. Check the server again later.
+                        </Notice>
+                      )}
+                      {inspection.recoveries.map((recovery) => (
+                        <div
+                          key={recovery.recoveryId}
+                          className="flex flex-col items-start gap-2"
+                        >
+                          <p>
+                            Earlier removal: files{' '}
+                            {recovery.custody ? 'kept' : 'not kept yet'},
+                            sign-ins{' '}
+                            {recovery.credentials
+                              ? 'cleared'
+                              : 'not cleared yet'}
+                            , server list {recoveryIndexLabels[recovery.index]}.
+                          </p>
+                          {canRemove && (
+                            <Button
+                              disabled={busy}
+                              onClick={() =>
+                                setConfirmation({
+                                  serverId: inspection.serverId,
+                                  mode: 'preserve-evidence',
+                                  recoveryId: recovery.recoveryId,
+                                })
+                              }
+                            >
+                              Resume removal
+                            </Button>
+                          )}
+                          {canRemove &&
+                            candidates?.candidates.some(
+                              (candidate) =>
+                                candidate.serverId === inspection.serverId &&
+                                candidate.pendingUninstall,
+                            ) && (
+                              <Button
+                                disabled={busy}
+                                onClick={() =>
+                                  setConfirmation({
+                                    serverId: inspection.serverId,
+                                    mode: 'preserve-evidence',
+                                    recoveryId: recovery.recoveryId,
+                                    finishUninstall: true,
+                                  })
+                                }
+                                data-testid="mcp-removal-finish-uninstall"
+                              >
+                                Finish cleanup
+                              </Button>
+                            )}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {outcome && (
+                    <Notice
+                      intent={
+                        outcome.status !== 'complete' ||
+                        outcome.uninstall === 'pending'
+                          ? 'attention'
+                          : outcome.uninstall === 'complete'
+                            ? 'positive'
+                            : // A removal without Finish cleanup can't say
+                              // whether any cleanup is left.
+                              'neutral'
+                      }
+                      title={
+                        outcome.status === 'complete'
+                          ? outcome.uninstall === 'pending'
+                            ? 'Cleanup is incomplete'
+                            : `${outcomeLabel} removed`
+                          : outcome.status === 'refused'
+                            ? `Couldn't remove ${outcomeLabel}`
+                            : `Couldn't finish removing ${outcomeLabel}`
+                      }
+                      data-testid="mcp-removal-outcome"
+                    >
+                      {/* Names no button: the next check decides which
+                          steps show, and this notice clears when it runs. */}
+                      {outcome.code === 'previous_removal_pending'
+                        ? "An earlier removal of this server didn't finish. Check the server again to continue it."
+                        : outcome.status === 'complete'
+                          ? outcome.uninstall === 'complete'
+                            ? 'Its sign-ins are cleared, workspaces and chats no longer use it, and a private copy of its files is kept. A damaged server list may still not load.'
+                            : outcome.uninstall === 'pending'
+                              ? 'The server is removed and a copy of its files is kept, but some workspaces or chats may still list it. Check the server again and follow any step it shows.'
+                              : 'Its sign-ins are cleared and a private copy of its files is kept. If it was marked Cleanup incomplete, check it again and follow any step it shows.'
+                          : outcome.status === 'unresolved'
+                            ? "A copy of its files is kept, but the server list wasn't changed. Check the server again to continue."
+                            : outcome.status === 'refused'
+                              ? outcome.code === 'authorization_required'
+                                ? "Nothing changed. Remove it on the computer where it's installed."
+                                : // Also an expired check or missing saved
+                                  // removal record, not only a changed server.
+                                  "Nothing changed. Repair couldn't confirm this removal is still safe. Check the server again and follow any step it shows."
+                              : "Some steps may have run. Check the server again before you try again; repair keeps track of what's left."}
+                    </Notice>
+                  )}
                 </>
               )}
-              {outcome && (
+              {error && (
                 <Notice
-                  intent={
-                    outcome.status === 'complete' &&
-                    outcome.uninstall !== 'pending'
-                      ? 'positive'
-                      : 'attention'
-                  }
-                  title={
-                    outcome.status === 'complete'
-                      ? outcome.uninstall === 'complete'
-                        ? 'Device server uninstalled'
-                        : outcome.uninstall === 'pending'
-                          ? 'Saved uninstall is incomplete'
-                          : 'Device server removed'
-                      : outcome.status === 'refused'
-                        ? 'Device server removal was refused'
-                        : 'Device server removal is incomplete'
-                  }
-                  data-testid="mcp-removal-outcome"
+                  intent="destructive"
+                  errorSource="mcp-removal-repair"
+                  title="Repair needs attention"
                 >
-                  {outcome.code === 'previous_removal_pending'
-                    ? 'An earlier removal for this server ID is incomplete. Resolve that saved removal before removing this server.'
-                    : outcome.status === 'complete'
-                      ? outcome.uninstall === 'complete'
-                        ? 'The server files are preserved, its sign-ins and index entry are cleared, and saved references are removed. The server list may still be unavailable.'
-                        : outcome.uninstall === 'pending'
-                          ? 'The server files are preserved, but saved references could not be confirmed. Inspect again and choose Finish saved uninstall.'
-                          : 'The server files are preserved and its sign-ins and index entry are cleared. Inspect again to finish any saved uninstall.'
-                      : outcome.status === 'unresolved'
-                        ? 'The server files are preserved, but the shared index is unchanged. Inspect again to review the saved recovery.'
-                        : 'Some steps may have changed. Inspect again before retrying. The saved recovery record tracks what remains.'}
+                  {error}
                 </Notice>
               )}
-            </>
-          )}
-          {error && (
-            <Notice
-              intent="destructive"
-              errorSource="mcp-removal-repair"
-              title="Repair needs attention"
-            >
-              {error}
-            </Notice>
-          )}
-          {canRemove && confirmation && (
-            <ConfirmDialog
-              title={
-                confirmation.finishUninstall
-                  ? 'Finish saved device server uninstall?'
-                  : 'Remove device server and keep evidence?'
-              }
-              message={
-                confirmation.finishUninstall
-                  ? 'This resumes the exact saved removal and clears its saved workspace and chat references only after removal is confirmed; account connections are not removed.'
-                  : "This clears this device server's sign-ins and moves its files into private evidence storage; a damaged shared index stays unchanged and removal remains incomplete."
-              }
-              confirmLabel={
-                confirmation.finishUninstall
-                  ? 'Finish saved uninstall'
-                  : 'Remove server and keep evidence'
-              }
-              destructive
-              busy={busy}
-              busyLabel="Removing server…"
-              onConfirm={() => {
-                void force();
-              }}
-              onCancel={() => setConfirmation(null)}
-              dataTestId="mcp-removal-confirm"
-            />
-          )}
-        </Stack>
-      </div>
-    </Disclosure>
-  );
-  // Off, the tool always shows; new Customize reveals it, so it can go again.
-  if (!discoveryEnabled) return disclosure;
-  return (
-    <div className="flex max-w-prose items-start gap-2">
-      {disclosure}
-      <Tooltip label="Dismiss repair">
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          disabled={busy}
-          onClick={hide}
-          aria-label="Dismiss repair"
-          data-testid="mcp-removal-repair-dismiss"
-        >
-          <CloseIcon size="md" aria-hidden="true" />
-        </Button>
-      </Tooltip>
-    </div>
+              {canRemove && confirmation && (
+                <ConfirmDialog
+                  title={
+                    confirmation.finishUninstall
+                      ? `Finish cleaning up ${label(confirmation.serverId)}?`
+                      : `Remove ${label(confirmation.serverId)} from this device?`
+                  }
+                  message={
+                    <Stack gap="inline">
+                      <p>
+                        {confirmation.finishUninstall
+                          ? "Workspaces and chats stop using this server once its removal is confirmed. Account connections aren't changed."
+                          : 'Its sign-ins are cleared and its files move to private storage on this device. A damaged server list stays as it is, so removal may not finish.'}
+                      </p>
+                      {/* A label that needs an ID gets the whole one here. */}
+                      {labelParts(confirmation.serverId).suffix !== '' && (
+                        <p className="break-all">
+                          Server ID: {confirmation.serverId}
+                        </p>
+                      )}
+                    </Stack>
+                  }
+                  confirmLabel={
+                    confirmation.finishUninstall
+                      ? 'Finish cleanup'
+                      : 'Remove server'
+                  }
+                  destructive
+                  busy={busy}
+                  busyLabel="Removing server…"
+                  onConfirm={() => {
+                    void force();
+                  }}
+                  onCancel={() => setConfirmation(null)}
+                  dataTestId="mcp-removal-confirm"
+                />
+              )}
+            </Stack>
+          </div>
+        </PackageProblemSection>
+      )}
+    </PackageProblemTray>
   );
 }

@@ -30,6 +30,7 @@ function SharedByYouBound({
   facts,
   onUnshared,
   onRefresh,
+  presentation,
 }: {
   kind: SharedLinkKind;
   shareId: string;
@@ -37,6 +38,7 @@ function SharedByYouBound({
   facts: SharedByYouFacts;
   onUnshared: (audience: SharedByYouAudience) => void;
   onRefresh?: () => Promise<void>;
+  presentation?: 'dialog';
 }): JSX.Element | null {
   const { personalOrganizationId } = useResourceContext();
   const origin = useCloudOrigin();
@@ -129,6 +131,7 @@ function SharedByYouBound({
       kind={kind}
       name={name}
       row={row}
+      presentation={presentation}
       onUnshared={(mode) => {
         if (!active.current) return;
         if (mode === 'revoke') setRemovedSnapshot(snapshotKey);

@@ -1,8 +1,7 @@
 import type { JSX } from 'react';
 import type { BrowserSessionSnapshot } from '@canopy/desktop-shared/types';
-import { SHARE_ACTION_LABEL } from '@canopy/ui-shared/components';
 import {
-  SharedArtifactShareButton,
+  ShareAsArtifactButton,
   useSharedArtifactShareControl,
 } from '@canopy/ui-app/shared-artifacts';
 import {
@@ -12,7 +11,7 @@ import {
 import { useWorkspaceFileShareSource } from '@/lib/shared-artifacts/workspace-file-share-source';
 import {
   requestShare,
-  useShareHostAvailable,
+  useArtifactShareHostAvailable,
 } from '@/stores/shareRequestStore';
 
 /**
@@ -21,13 +20,17 @@ import {
  * saved on disk, under the same source as the file viewer's Share, so both
  * show the same audience; the dialog proposes the page's `<title>`. Any
  * other page (a web address, a file outside the worktree) has no Share.
+ *
+ * It is the file viewer's `ShareAsArtifactButton`, so an `index.html` below
+ * its file root opens the same menu: share the folder as a site (first), whose
+ * local stylesheets and scripts are inlined, or share this page alone.
  */
 export function BrowserShareButton({
   snapshot,
 }: {
   readonly snapshot: BrowserSessionSnapshot;
 }): JSX.Element | null {
-  const shareHostAvailable = useShareHostAvailable();
+  const shareHostAvailable = useArtifactShareHostAvailable();
   const control = useSharedArtifactShareControl(shareHostAvailable);
   const path = fileUrlToAbsolutePath(snapshot.url);
   const page = path !== null && isBrowserRenderedFile(path) ? path : null;
@@ -38,26 +41,35 @@ export function BrowserShareButton({
     control.state !== 'hidden',
   );
   if (control.state === 'hidden') return null;
-  if (source === null || source.type === 'chatVisual') return null;
-  const filename = source.relativePath.split('/').pop() ?? source.relativePath;
+  if (source === null || source.type !== 'workspaceFile') return null;
   return (
-    <SharedArtifactShareButton
-      source={source}
-      control={control}
-      ariaLabel={`${SHARE_ACTION_LABEL} ${filename}`}
-      dataTestId="browser-share"
-      onShare={(anchor): void => {
-        requestShare(
-          { kind: 'artifact', source, title: filename },
-          {
-            source: 'browser_preview',
-            ...(anchor === null ? {} : { anchor }),
-            ...(anchor !== null && anchor.ownerDocument !== document
-              ? { ownerDocument: anchor.ownerDocument }
-              : {}),
-          },
-        );
+    <ShareAsArtifactButton
+      file={{
+        projectId: source.projectId,
+        worktreeId: source.worktreeId,
+        ...(source.repoId === undefined ? {} : { repoId: source.repoId }),
+        ...(source.fileRootLocalId === undefined
+          ? {}
+          : { fileRootLocalId: source.fileRootLocalId }),
+        relativePath: source.relativePath,
       }}
+      dataTestId="browser-share"
+      {...(shareHostAvailable
+        ? {
+            onShare: (shared, title, anchor): void => {
+              requestShare(
+                { kind: 'artifact', source: shared, title },
+                {
+                  source: 'browser_preview',
+                  ...(anchor === null ? {} : { anchor }),
+                  ...(anchor !== null && anchor.ownerDocument !== document
+                    ? { ownerDocument: anchor.ownerDocument }
+                    : {}),
+                },
+              );
+            },
+          }
+        : {})}
     />
   );
 }

@@ -9,6 +9,7 @@ export {
   APP_ERROR_CODES,
   getAppErrorDefinition,
   isAppErrorCode,
+  remoteDisplayAppErrorCode,
 } from './catalog';
 export type { AppErrorCode, AppErrorDefinition } from './catalog';
 export { AppErrorSchema } from './types';

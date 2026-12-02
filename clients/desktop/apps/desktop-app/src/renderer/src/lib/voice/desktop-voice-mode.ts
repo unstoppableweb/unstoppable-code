@@ -1,0 +1,456 @@
+import type {
+  VoiceFeaturesClient,
+  VoiceModeComposer,
+  VoiceModeSnapshot,
+} from '@canopy/app-core/client';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError } from '@canopy/protocol/app-errors';
+import type {
+  VoiceCallEndReason,
+  VoiceCallEvent,
+} from '@canopy/protocol/remote-control';
+import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
+import type { VoiceCallApi } from '@canopy/desktop-shared/types';
+import { VOICE_MODE_HOME_HANDOVER_MS } from '@canopy/desktop-shared/voice-call/local-call';
+import { LocalVoiceMedia } from '@/lib/voice-call/local-voice-media';
+import { voiceModeFailureReason } from '@/lib/voice-call/voice-mode-state';
+
+type VoiceMode = VoiceFeaturesClient['voiceMode'];
+
+/** A speech model's status, as `core.dictation.model.*` and `core.voice.model.*` report it. */
+interface SpeechModelStatus {
+  readonly state:
+    | 'unsupported'
+    | 'notInstalled'
+    | 'downloading'
+    | 'verifying'
+    | 'installed'
+    | 'failed';
+  readonly progress: {
+    readonly receivedBytes: number;
+    readonly totalBytes: number;
+  } | null;
+  readonly failure: { readonly message: string } | null;
+}
+
+interface SpeechModelApi {
+  status(): Promise<SpeechModelStatus>;
+  install(): Promise<SpeechModelStatus>;
+}
+
+/** The window's microphone and speakers for a session. */
+interface VoiceMedia {
+  dispose(): void;
+}
+
+export interface DesktopVoiceModeDeps {
+  readonly api: VoiceCallApi;
+  /** The recognition model, then the voices: both download on first use. */
+  readonly models: {
+    readonly speechModel: SpeechModelApi;
+    readonly voiceModel: SpeechModelApi;
+  };
+  /** The microphone the person chose, or null for the default. */
+  microphoneId(): Promise<string | null>;
+  /** Opens this window's media side; injected in tests. */
+  createMedia?(onLevel: (level: number) => void): VoiceMedia;
+  readonly timers?: {
+    setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
+    clearTimeout(handle: ReturnType<typeof setTimeout>): void;
+  };
+  readonly pollMs?: number;
+  /** How long a session outlives its last composer (a remount). */
+  readonly detachGraceMs?: number;
+  /** How long Home's session waits for the chat its turn started. */
+  readonly homeHandoverMs?: number;
+}
+
+const IDLE: VoiceModeSnapshot = {
+  key: null,
+  phase: 'idle',
+  percent: null,
+  liveText: '',
+  failure: null,
+  failureKey: null,
+};
+
+const MICROPHONE_OFF =
+  'Microphone access is off for this app. Turn it on in System Settings, then try again.';
+const SPEAKERS_FAILED = 'The microphone or speakers stopped working.';
+
+/** What the composer says when voice mode couldn't start or ended early. */
+export function voiceModeFailureMessage(reason: string): string {
+  switch (reason) {
+    case 'voice_call_microphone_denied':
+    case 'microphone_denied':
+      return MICROPHONE_OFF;
+    case 'voice_call_busy':
+    case 'busy':
+      return 'Voice is in use on a paired phone. End it there, then try again.';
+    case 'language_model_unavailable':
+      return "Your voice agent model can't answer right now. Check Settings, Voice.";
+    case 'speech_models_missing':
+      return "Couldn't get voice ready. Try again.";
+    case 'disabled':
+      return 'Voice mode is off.';
+    case 'voice_call_media_timeout':
+    case 'connect_timeout':
+      return "The microphone didn't open in time. Try again.";
+    case 'speech_failed':
+      return 'The speech engine stopped. Try again.';
+    case 'expired':
+      return 'Voice mode reached its time limit.';
+    case 'voice_call_media_failed':
+    case 'media_failed':
+      return SPEAKERS_FAILED;
+    default:
+      return "Voice mode can't start right now.";
+  }
+}
+
+/** Ends that need no explanation: the person stopped, or a new start replaced it. */
+const QUIET_ENDS: ReadonlySet<VoiceCallEndReason> = new Set([
+  'hangup',
+  'replaced',
+  'session_closed',
+]);
+
+function percentOf(status: SpeechModelStatus): number | null {
+  const progress = status.progress;
+  if (!progress || progress.totalBytes <= 0) return null;
+  return Math.min(
+    100,
+    Math.floor((progress.receivedBytes / progress.totalBytes) * 100),
+  );
+}
+
+class ModelUnavailableError extends Error {}
+
+/** A stop main couldn't take; the call still ends when the window's media closes. */
+function reportStopFailure(error: unknown): void {
+  reportClientAppError(error);
+}
+
+interface Session {
+  composer: VoiceModeComposer;
+  callId: string | null;
+}
+
+/**
+ * Desktop voice mode (CAN-8468): one session in the app at a time, run by
+ * main (`voice-call:local`) with this window's microphone and speakers.
+ * Starting downloads the recognition model and the voices when missing,
+ * showing progress in the composer. Captions arrive as events: the live
+ * text shows in the composer; finished turns are saved in the chat by
+ * core and arrive with it.
+ */
+export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
+  const timers = deps.timers ?? {
+    setTimeout: (
+      callback: () => void,
+      ms: number,
+    ): ReturnType<typeof setTimeout> => setTimeout(callback, ms),
+    clearTimeout: (handle: ReturnType<typeof setTimeout>): void =>
+      clearTimeout(handle),
+  };
+  const listeners = new Set<() => void>();
+  const homeListeners = new Set<(text: string) => void>();
+  const attached = new Map<string, number>();
+  let snapshot: VoiceModeSnapshot = IDLE;
+  let session: Session | null = null;
+  let level = 0;
+  let media: VoiceMedia | null = null;
+  let offEvents: (() => void) | null = null;
+  let adoptNext = false;
+  let adoptTimer: ReturnType<typeof setTimeout> | null = null;
+  let detachTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const publish = (patch: Partial<VoiceModeSnapshot>): void => {
+    snapshot = { ...snapshot, ...patch };
+    for (const listener of listeners) listener();
+  };
+
+  const setLevel = (next: number): void => {
+    level = next;
+  };
+
+  const releaseMedia = (): void => {
+    offEvents?.();
+    offEvents = null;
+    media?.dispose();
+    media = null;
+    setLevel(0);
+  };
+
+  const cancelDetach = (): void => {
+    if (detachTimer !== null) timers.clearTimeout(detachTimer);
+    detachTimer = null;
+  };
+
+  /** Home stops waiting for a chat to open (one did, or none will). */
+  const stopAdopting = (): void => {
+    adoptNext = false;
+    if (adoptTimer !== null) timers.clearTimeout(adoptTimer);
+    adoptTimer = null;
+  };
+
+  /** Ends the session; `failure` explains an early end to its composer. */
+  const end = (failure: string | null): void => {
+    const ending = session;
+    session = null;
+    stopAdopting();
+    cancelDetach();
+    if (ending?.callId)
+      void deps.api.stop(ending.callId).catch(reportStopFailure);
+    releaseMedia();
+    snapshot = {
+      ...IDLE,
+      failure,
+      failureKey: failure === null ? null : (ending?.composer.key ?? null),
+    };
+    for (const listener of listeners) listener();
+  };
+
+  const onEvent = (event: VoiceCallEvent): void => {
+    const current = session;
+    if (!current) return;
+    if (current.callId === null) {
+      // The call's greeting can arrive before `start` returns its ID; an
+      // earlier call's late end must not name this one.
+      if (event.kind === 'state' && event.state === 'ended') return;
+      current.callId = event.callId;
+    }
+    if (event.callId !== current.callId) return;
+    switch (event.kind) {
+      case 'state':
+        if (event.state === 'ended') {
+          const reason = event.reason;
+          end(
+            reason === undefined || QUIET_ENDS.has(reason)
+              ? null
+              : voiceModeFailureMessage(reason),
+          );
+          return;
+        }
+        publish({
+          phase: event.state === 'connecting' ? 'starting' : event.state,
+          ...(event.state === 'muted' ? { liveText: '' } : {}),
+        });
+        return;
+      case 'caption':
+        if (event.role !== 'user') return;
+        if (!event.final) {
+          publish({ liveText: event.text });
+          return;
+        }
+        publish({ liveText: '' });
+        // Home's first turn starts a chat; later ones wait for it to open.
+        if (current.composer.target === null && !adoptNext)
+          for (const listener of homeListeners) listener(event.text);
+        return;
+      case 'handoff':
+      case 'ice':
+        return;
+    }
+  };
+
+  /** Moves `current`'s call to the chat Home opened. */
+  const retarget = (
+    current: Session,
+    callId: string,
+    target: VoiceChatTarget,
+  ): void => {
+    void deps.api.retarget(callId, target).catch((error: unknown) => {
+      reportClientAppError(error);
+      if (session === current) end(voiceModeFailureMessage('media_failed'));
+    });
+  };
+
+  const wait = (ms: number): Promise<void> =>
+    new Promise((resolve) => timers.setTimeout(resolve, ms));
+
+  /** Downloads `api`'s model when it is missing, reporting progress. */
+  const ensureModel = async (
+    api: SpeechModelApi,
+    owns: () => boolean,
+  ): Promise<void> => {
+    let status = await api.status();
+    if (status.state === 'installed') return;
+    if (status.state === 'unsupported')
+      throw new ModelUnavailableError('Voice mode is off.');
+    if (status.state !== 'downloading' && status.state !== 'verifying')
+      status = await api.install();
+    for (;;) {
+      if (!owns()) return;
+      switch (status.state) {
+        case 'installed':
+          return;
+        case 'downloading':
+        case 'verifying':
+          publish({ percent: percentOf(status) });
+          break;
+        case 'failed':
+          throw new ModelUnavailableError(
+            status.failure
+              ? `Couldn't get voice ready. ${status.failure.message}`
+              : "Couldn't get voice ready. Try again.",
+          );
+        case 'unsupported':
+          throw new ModelUnavailableError('Voice mode is off.');
+        case 'notInstalled':
+          throw new ModelUnavailableError(
+            'The voice download was cancelled. Try again.',
+          );
+      }
+      await wait(deps.pollMs ?? 250);
+      status = await api.status();
+    }
+  };
+
+  const run = async (current: Session): Promise<void> => {
+    const owns = (): boolean => session === current;
+    try {
+      publish({ phase: 'preparing', percent: null });
+      await ensureModel(deps.models.speechModel, owns);
+      if (!owns()) return;
+      await ensureModel(deps.models.voiceModel, owns);
+      if (!owns()) return;
+      publish({ phase: 'starting', percent: null });
+      const capabilities = await deps.api.capabilities();
+      if (!owns()) return;
+      if (!capabilities.available) {
+        end(voiceModeFailureMessage(capabilities.reason ?? 'disabled'));
+        return;
+      }
+      offEvents ??= deps.api.onEvent(onEvent);
+      media ??= deps.createMedia
+        ? deps.createMedia(setLevel)
+        : new LocalVoiceMedia({
+            api: deps.api,
+            microphoneId: (): Promise<string | null> => deps.microphoneId(),
+            onLevel: setLevel,
+          });
+      const startedFor = current.composer.target;
+      const { callId } = await deps.api.start(startedFor);
+      if (!owns()) {
+        void deps.api.stop(callId).catch(reportStopFailure);
+        return;
+      }
+      current.callId = callId;
+      // Home's chat opened while the call was starting: move the call there.
+      const target = current.composer.target;
+      if (startedFor === null && target !== null)
+        retarget(current, callId, target);
+    } catch (error) {
+      if (!owns()) return;
+      if (error instanceof ModelUnavailableError) {
+        end(error.message);
+        return;
+      }
+      reportClientAppError(error);
+      end(voiceModeFailureMessage(voiceModeFailureReason(toAppError(error))));
+    }
+  };
+
+  const start = (composer: VoiceModeComposer): void => {
+    if (session?.composer.key === composer.key) return;
+    if (session) end(null);
+    const current: Session = { composer, callId: null };
+    session = current;
+    snapshot = { ...IDLE, key: composer.key, phase: 'preparing' };
+    for (const listener of listeners) listener();
+    void run(current);
+  };
+
+  /** A composer went away: end its session unless one shows again soon. */
+  const scheduleDetach = (key: string): void => {
+    cancelDetach();
+    const waitMs =
+      adoptNext && session?.composer.target === null
+        ? (deps.homeHandoverMs ?? VOICE_MODE_HOME_HANDOVER_MS)
+        : (deps.detachGraceMs ?? 300);
+    detachTimer = timers.setTimeout(() => {
+      detachTimer = null;
+      if (session?.composer.key === key && (attached.get(key) ?? 0) === 0)
+        end(null);
+    }, waitMs);
+  };
+
+  return {
+    snapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return (): void => {
+        listeners.delete(listener);
+      };
+    },
+    level: () => level,
+    attach(composer) {
+      attached.set(composer.key, (attached.get(composer.key) ?? 0) + 1);
+      const current = session;
+      if (
+        current &&
+        adoptNext &&
+        current.composer.target === null &&
+        composer.target !== null
+      ) {
+        // Home's first turn opened this chat: voice mode carries on here.
+        stopAdopting();
+        cancelDetach();
+        current.composer = composer;
+        publish({ key: composer.key });
+        // A call still starting moves once `start` returns its ID.
+        if (current.callId) retarget(current, current.callId, composer.target);
+      } else if (current?.composer.key === composer.key) {
+        cancelDetach();
+      }
+      let detached = false;
+      return (): void => {
+        if (detached) return;
+        detached = true;
+        const count = (attached.get(composer.key) ?? 1) - 1;
+        if (count <= 0) attached.delete(composer.key);
+        else attached.set(composer.key, count);
+        if (count <= 0 && session?.composer.key === composer.key)
+          scheduleDetach(composer.key);
+      };
+    },
+    start,
+    stop: () => {
+      if (session) end(null);
+    },
+    setMuted(muted) {
+      const callId = session?.callId;
+      if (callId)
+        void deps.api
+          .control(callId, muted ? 'mute' : 'unmute')
+          .catch(reportClientAppError);
+    },
+    interrupt() {
+      const callId = session?.callId;
+      if (callId)
+        void deps.api
+          .control(callId, 'stop-speaking')
+          .catch(reportClientAppError);
+    },
+    onHomeTurn(listener) {
+      homeListeners.add(listener);
+      return (): void => {
+        homeListeners.delete(listener);
+      };
+    },
+    continueInNextChat() {
+      const current = session;
+      if (current === null || current.composer.target !== null) return;
+      stopAdopting();
+      adoptNext = true;
+      // Home's send may open no chat (it failed, or was refused): Home then
+      // hears turns again instead of dropping them.
+      adoptTimer = timers.setTimeout(() => {
+        adoptTimer = null;
+        if (session === current && current.composer.target === null)
+          adoptNext = false;
+      }, deps.homeHandoverMs ?? VOICE_MODE_HOME_HANDOVER_MS);
+    },
+  };
+}

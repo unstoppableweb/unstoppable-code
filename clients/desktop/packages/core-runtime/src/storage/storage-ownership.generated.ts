@@ -154,6 +154,16 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none"
   },
   {
+    "id": "cowork_managed_dir",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main",
+      "provider_native"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
     "id": "cowork_migration_map",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -558,6 +568,15 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_prompts",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "workspace_repo_rules",
     "transitionOwner": "legacy",
     "currentWriters": [
       "electron_main"

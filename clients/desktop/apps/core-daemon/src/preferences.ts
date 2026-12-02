@@ -46,6 +46,7 @@ import type {
 import type { CanopyHandlerContext } from '@canopy/core-runtime/runtime/types';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
+  CONFIG_DOCUMENT_WRITES_HELD_REASON,
   CONFIG_GRANTS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
@@ -68,9 +69,12 @@ import { createWriteLatch, type WriteLatch } from './write-latch';
  * profile's authority mode until the flip, and the proven owner writes on
  * the owner path.
  * At load (CAN-8139, slice F1a) it runs the owner-flip activation (CAN-8052)
- * and saves at envelope version 2. Reads are served throughout; writes wait
- * behind one latch until the activation admits them, the format migrations
- * ran from the payload captured before it, and the generation is stamped.
+ * and saves at envelope version 2. The daemon loads only once it holds its
+ * endpoint, and its readiness waits up to `PREFERENCE_ACTIVATION_READINESS_MS`
+ * for it (CAN-8592), so a daemon that loses the endpoint never writes here.
+ * Reads are served throughout; writes are refused by one latch until the
+ * activation admits them, the format migrations ran from the payload captured
+ * before it, and the generation is stamped.
  */
 
 /** What a peer connection gets where the daemon serves the document. */
@@ -100,7 +104,7 @@ export interface DaemonPreferencePeer {
   readonly hostKind: string;
   /**
    * The peer's build saves preferences through the daemon, as the flip
-   * builds do: the presence fact CAN-8141 adds. False until it lands.
+   * builds do: its presence record carries CAN-8141's fact.
    */
   readonly flipBuild: boolean;
 }
@@ -189,9 +193,10 @@ export interface DaemonPreferenceDocument {
    * Captures the stored payload, runs the owner-flip activation, and on an
    * outcome that admits writes runs the format migrations that need the
    * payload as stored (finding 8) from that capture, stamps the generation
-   * once and opens writes. The module's service runs it once at graph start,
-   * before the daemon serves; every outcome is logged, nothing is thrown.
-   * A later call only waits for a retry in flight.
+   * once and opens writes. The host runs it once, after it publishes its
+   * endpoint and before it serves it, never at graph start: a daemon that
+   * loses the endpoint must not write (CAN-8592). Every outcome is logged,
+   * nothing is thrown. A later call only waits for a retry in flight.
    */
   load(): Promise<void>;
   /**
@@ -201,6 +206,14 @@ export interface DaemonPreferenceDocument {
    * than that, runs once when both allow.
    */
   retryActivation(): void;
+  /**
+   * Stops retries and resolves once no activation attempt or queued save can
+   * still write the family; never rejects. Memoized: the stop hook and the
+   * host's own wait share one (CAN-8592). A phase deadline can end the
+   * hook's wait early, so the host awaits this before it withdraws its
+   * endpoint.
+   */
+  quiesce(): Promise<void>;
 }
 
 /** Every outcome but a deferral either admits writes or holds them until restart. */
@@ -265,6 +278,15 @@ function logStamp(
       { stamp },
     );
 }
+
+/**
+ * How long the daemon's readiness waits for the first activation attempt
+ * (CAN-8592): about 15 ms at steady state and 95 ms on the first flip launch.
+ * 1 s absorbs a slow disk; past it the attempt finishes in the background and
+ * the latch refuses writes meanwhile, which the outbox holds. Revisit if
+ * first-flip-launch readiness regresses materially.
+ */
+export const PREFERENCE_ACTIVATION_READINESS_MS = 1_000;
 
 /** A write handler that asks the latch first. */
 function gated<P, R>(
@@ -340,18 +362,6 @@ export function createDaemonPreferenceDocument(
     epoch: options.daemonEpoch,
     ...(options.journal && { journal: options.journal }),
   });
-  const preferences = createDaemonPreferences({
-    dataRoot: options.dataRoot,
-    codec: DOMAIN_PREFERENCES_RECORD_CODEC,
-    usageDataKeys: USAGE_DATA_KEYS,
-    syncDirectory: options.syncDirectory,
-    ownership: options.ownership,
-    writeVersion: DAEMON_PREFERENCES_WRITE_VERSION,
-    hooks: events.hooks,
-    log,
-  });
-  const { repository, codec } = preferences;
-  const handlers = createCoreConfigDocumentHandlers({ preferences, events });
   const clock = options.clock ?? Date.now;
   const retryMs = options.activationRetryMs ?? ACTIVATION_RETRY_MS;
 
@@ -364,17 +374,20 @@ export function createDaemonPreferenceDocument(
   let triggeredDuringAttempt = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let stopping = false;
+  let quiescing: Promise<void> | undefined;
   const cancelRetryTimer = (): void => {
     if (retryTimer === undefined) return;
     clearTimeout(retryTimer);
     retryTimer = undefined;
   };
   const retryActivation = (): void => {
-    if (phase !== 'deferred' || stopping) return;
+    if (stopping) return;
+    // Also during the first attempt: clients connect while it runs.
     if (attempting !== undefined) {
       triggeredDuringAttempt = true;
       return;
     }
+    if (phase !== 'deferred') return;
     const wait = lastAttemptAt + retryMs - clock();
     if (wait > 0) {
       retryTimer ??= setTimeout(() => {
@@ -391,8 +404,25 @@ export function createDaemonPreferenceDocument(
   };
   const latch = createWriteLatch({
     message: "Preferences can't be saved yet.",
+    reason: CONFIG_DOCUMENT_WRITES_HELD_REASON,
     onRefused: retryActivation,
   });
+  const preferences = createDaemonPreferences({
+    dataRoot: options.dataRoot,
+    codec: DOMAIN_PREFERENCES_RECORD_CODEC,
+    usageDataKeys: USAGE_DATA_KEYS,
+    syncDirectory: options.syncDirectory,
+    ownership: options.ownership,
+    writeVersion: DAEMON_PREFERENCES_WRITE_VERSION,
+    // Until the activation admits writes, an app from before the flip may
+    // still save the family: a read serves a damaged primary's last-good
+    // without restoring it (CAN-8592). Every save already asks the latch.
+    readMayRecover: () => latch.state() !== 'closed',
+    hooks: events.hooks,
+    log,
+  });
+  const { repository, codec } = preferences;
+  const handlers = createCoreConfigDocumentHandlers({ preferences, events });
 
   // The activation's version 2 save publishes its commit as any other does.
   const activationRepository: Pick<
@@ -528,6 +558,8 @@ export function createDaemonPreferenceDocument(
     logStamp(log, await repository.stampGeneration(() => stopping));
     phase = 'admitted';
     latch.open();
+    // The one signal that the saves this latch refused can be sent now.
+    events.writesOpened();
     log.info('Preference saves are open.', { outcome: outcome.kind });
   };
   const run = (): Promise<void> => {
@@ -545,9 +577,27 @@ export function createDaemonPreferenceDocument(
     attempting = current;
     return current;
   };
-  // Runs once; a later call waits for a retry in flight.
+  // Runs once; a later call waits for a retry in flight. Never after stop.
   const load = (): Promise<void> =>
-    attempting ?? (phase === 'loading' ? run() : Promise.resolve());
+    attempting ??
+    (phase === 'loading' && !stopping ? run() : Promise.resolve());
+
+  const quiesce = (): Promise<void> => {
+    stopping = true;
+    cancelRetryTimer();
+    quiescing ??= (async (): Promise<void> => {
+      try {
+        await attempting;
+        await repository.flush();
+      } catch (error) {
+        log.error(
+          'Preferences did not settle before the daemon stopped.',
+          error,
+        );
+      }
+    })();
+    return quiescing;
+  };
 
   const keepAwake: KeepAwakePreferenceSource = {
     read: async () => {
@@ -566,19 +616,12 @@ export function createDaemonPreferenceDocument(
         {
           name: 'core.config.document',
           plane: 'core',
-          // Runs at graph start, before the daemon publishes its endpoint.
-          migrations: [{ id: 'preferences', run: load }],
-          // After the dispatcher's drain, as Electron's quit: no queued save
-          // or the last-good refresh it started is cut short, and no retried
-          // activation starts or is cut short either.
-          stop: {
-            7: async (): Promise<void> => {
-              stopping = true;
-              cancelRetryTimer();
-              await attempting;
-              await repository.flush();
-            },
-          },
+          // No graph-start hook: the host calls `load` once it holds the
+          // endpoint (CAN-8592). Stop runs after the dispatcher's drain, as
+          // Electron's quit: no queued save or the last-good refresh it
+          // started is cut short, and no retried activation starts or is cut
+          // short either.
+          stop: { 7: () => quiesce() },
         },
       ],
       definitions: {
@@ -615,5 +658,6 @@ export function createDaemonPreferenceDocument(
     writes: latch,
     load,
     retryActivation,
+    quiesce,
   };
 }

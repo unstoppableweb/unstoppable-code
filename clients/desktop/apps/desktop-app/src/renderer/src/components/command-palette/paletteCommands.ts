@@ -25,7 +25,11 @@ import {
   openCostPanel,
   openSessionBreakdownPanel,
 } from '@/lib/cost/open-cost-panels';
-import { PANEL_COMMANDS, runPanelCommand } from '@/lib/panels/commands';
+import {
+  closesPairedChat,
+  PANEL_COMMANDS,
+  runPanelCommand,
+} from '@/lib/panels/commands';
 import {
   PAIRED_COMPUTER_COMMAND_UNAVAILABLE_MESSAGE,
   shownTaskBlocksCommand,
@@ -34,6 +38,7 @@ import {
 import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -200,8 +205,11 @@ export function buildPanelCommands(
     selectedWorktree.projectId,
     selectedWorktree.worktreeId,
   );
-  return PANEL_COMMANDS.filter((command) =>
-    command.isAvailable(panelViewModel, worktreeKey),
+  return PANEL_COMMANDS.filter(
+    (command) =>
+      command.isAvailable(panelViewModel, worktreeKey) &&
+      // Not listed where the runner would refuse it (CAN-8568).
+      !(command.id === 'panel-close-group' && closesPairedChat(worktreeKey)),
   ).flatMap((command) => {
     const definition = COMMAND_DEFINITIONS.find(
       (entry) => entry.id === command.id,
@@ -217,7 +225,8 @@ export function buildPanelCommands(
         priority: getCommandPriority(definition.id),
         execute: (): CommandExecutionResult => {
           const navigation = useNavigationStore.getState();
-          const latestSelection = useChatStore.getState().selectedWorktree;
+          // The task the window shows, on any computer (CAN-8568).
+          const latestSelection = activeChatSelection(useChatStore.getState());
           if (
             !latestSelection ||
             isCoworkChatTarget(latestSelection.projectId)

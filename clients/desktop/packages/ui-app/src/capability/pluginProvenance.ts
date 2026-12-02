@@ -134,7 +134,10 @@ export function marketplacePluginCatalogKeys(
 
 /** The plugin package's own source URL, from either host's input shape. */
 function pluginExternalSourceUrl(
-  plugin: UnifiedMarketplacePluginInput,
+  plugin: Pick<
+    UnifiedMarketplacePluginInput,
+    'externalSource' | 'externalSourceUrl'
+  >,
 ): string | undefined {
   return plugin.externalSourceUrl ?? plugin.externalSource?.url;
 }
@@ -183,7 +186,10 @@ export function pluginSourceLabel(
  * a package collapses by name like one that publishes no source.
  */
 export function pluginPackageKey(
-  plugin: UnifiedMarketplacePluginInput,
+  plugin: Pick<
+    UnifiedMarketplacePluginInput,
+    'externalSource' | 'externalSourceUrl'
+  >,
 ): string | undefined {
   const url = pluginExternalSourceUrl(plugin);
   if (url === undefined || url === '') return undefined;

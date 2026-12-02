@@ -1,8 +1,10 @@
 import { isPlanFileWrite } from '@canopy/protocol/plan-tool-input';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import { isCodexAccountModelAccessFailure } from '@canopy/protocol/auth-recovery';
+import { readSessionResumeFailure } from '@canopy/protocol/session-recovery';
 import type {
   RemoteControlChatMessage,
+  RemoteControlChatPart,
   RemoteControlChatToolFamily,
   RemoteControlChatTurnGroup,
   TurnOutcomeCounts,
@@ -459,6 +461,28 @@ function isExitPlanModeMessage(message: RemoteControlChatMessage): boolean {
   });
 }
 
+function readFailurePartHeadline(
+  part: RemoteControlChatPart,
+): string | undefined {
+  if (part.kind !== 'text' || !isRecord(part.data)) return undefined;
+  const { text, providerErrorDetails, sessionResumeFailure } = part.data;
+  if (typeof text !== 'string') return undefined;
+  if (typeof providerErrorDetails === 'string') return text.trim() || undefined;
+  if (readSessionResumeFailure(sessionResumeFailure))
+    return text.replace(/^Error: /, '').trim() || undefined;
+  return undefined;
+}
+
+export function readStructuredChatFailureHeadline(
+  message: RemoteControlChatMessage,
+): string | undefined {
+  for (const part of message.parts ?? []) {
+    const headline = readFailurePartHeadline(part);
+    if (headline !== undefined) return headline;
+  }
+  return undefined;
+}
+
 function hasDisplayText(message: RemoteControlChatMessage): boolean {
   return (
     message.text.trim().length > 0 ||
@@ -469,7 +493,9 @@ function hasDisplayText(message: RemoteControlChatMessage): boolean {
         (isClaudeAiCreditsFallbackErrorCode(part.data['errorCode']) ||
           // The Codex account model notice (CAN-4716) rides a text part
           // whose message text is empty, like the AI Credits notice above.
-          isCodexAccountModelAccessFailure(part.data['modelAccessFailure'])),
+          isCodexAccountModelAccessFailure(part.data['modelAccessFailure']) ||
+          // Provider failure and recovery headlines also live in the part.
+          readFailurePartHeadline(part) !== undefined),
     )
   );
 }

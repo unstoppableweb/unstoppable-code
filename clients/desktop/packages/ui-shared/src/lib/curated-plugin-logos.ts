@@ -42,12 +42,15 @@ function tile(glyph: string): string {
 /**
  * The curated catalog's marketplaces: the cloud-synced `curated/cloud` and
  * its provider-facing copy, brand-namespaced as `<brand>-curated`
- * (`unstoppable-code-curated`). Codex's own `openai-curated` is not ours.
+ * (`unstoppable-code-curated`). Codex's own `openai-curated`, and
+ * `openai-api-curated` as Codex 0.169+ lists it while signed out, are not ours.
  */
 export function isCuratedCatalogMarketplaceId(marketplaceId: string): boolean {
   return (
     marketplaceId === CURATED_PLUGIN_MARKETPLACE_ID ||
-    (marketplaceId.endsWith('-curated') && marketplaceId !== 'openai-curated')
+    (marketplaceId.endsWith('-curated') &&
+      marketplaceId !== 'openai-curated' &&
+      marketplaceId !== 'openai-api-curated')
   );
 }
 

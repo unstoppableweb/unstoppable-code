@@ -6,6 +6,8 @@
  * Neither is ever a grant, and neither reads as an unknown provenance.
  * CAN-4481: a damaged or newer plugin catalog is read as-is, so it never
  * refuses by itself; a plugin it can't decode is missing.
+ * An organization's shared connection is in no local inventory: it is
+ * authorized by its organization, so a watcher in that organization arms.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,7 +26,10 @@ jest.mock('../../skills/skill-service', () => ({
 }));
 
 import { backgroundExecutionDeniedMessage } from '@canopy/desktop-shared/node/background-execution-context';
-import type { ResourceContextDecision } from '@canopy/execution-engine/lib/resource-context-policy';
+import {
+  decideResourceContext,
+  type ResourceContextDecision,
+} from '@canopy/execution-engine/lib/resource-context-policy';
 import { createBackgroundCapabilityResolver } from '../background-capability-context';
 import { authorizeBackgroundExecution } from '../background-execution-context';
 import {
@@ -209,5 +214,55 @@ describe('bounded retries for a watcher authorization (CAN-6900)', () => {
     expect(backgroundExecutionDeniedMessage('plugin-catalog-damaged')).toBe(
       "The plugin catalog is damaged, so this didn't run.",
     );
+  });
+});
+
+describe("an organization's shared connection (CAN-6246)", () => {
+  const inContext =
+    (
+      context:
+        | { kind: 'personal' }
+        | { kind: 'organization'; organizationId: string },
+    ) =>
+    (resource: { owner: unknown }): Promise<ResourceContextDecision> =>
+      Promise.resolve(
+        decideResourceContext({
+          resource,
+          invocation: { mode: 'background', context },
+        }),
+      );
+  const sharedConnection = {
+    selections: {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [
+        {
+          serverId: 'context7',
+          configId: 'org-config',
+          owner: { type: 'organization' as const, organizationId: 'org-a' },
+        },
+      ],
+    },
+  };
+
+  it('is authorized in its organization without a device or account row', async () => {
+    await expect(
+      createBackgroundCapabilityResolver(
+        inContext({ kind: 'organization', organizationId: 'org-a' }),
+      )(sharedConnection),
+    ).resolves.toEqual({ allow: true });
+  });
+
+  it('is refused in another organization or Personal', async () => {
+    for (const context of [
+      { kind: 'organization' as const, organizationId: 'org-b' },
+      { kind: 'personal' as const },
+    ])
+      await expect(
+        createBackgroundCapabilityResolver(inContext(context))(
+          sharedConnection,
+        ),
+      ).resolves.toEqual({ allow: false, reason: 'context-mismatch' });
   });
 });

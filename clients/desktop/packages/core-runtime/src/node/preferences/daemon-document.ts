@@ -93,6 +93,8 @@ export interface DaemonPreferencesOptions<K extends string> {
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly writeVersion?: number;
+  /** The repository's `readMayRecover`: the host's write latch. */
+  readonly readMayRecover?: () => boolean;
   readonly hooks?: Omit<
     PreferencesRepositoryHooks<DaemonStoredPreferences>,
     'beforeSave'
@@ -317,6 +319,7 @@ export function createDaemonPreferences<K extends string>(
     document: () => document,
     codec,
     writeVersion: options.writeVersion,
+    ...(options.readMayRecover && { readMayRecover: options.readMayRecover }),
     log: options.log,
     hooks: {
       ...options.hooks,

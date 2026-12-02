@@ -1,3 +1,5 @@
+import { Tooltip } from '@canopy/ui-shared/components';
+
 import { Stack } from '@canopy/ui-shared/components';
 /**
  * Read-only viewer for an archived container (a deleted-but-retained worktree
@@ -790,19 +792,28 @@ export function ArchivedContainerView({
               ? `${repositoryLabel}base branch ${baseBranch.branchName} at ${baseBranch.commit}`
               : `${repositoryLabel}base branch ${branchLabel}; archive-time commit unavailable`;
           return (
-            <span
-              className="text-xs fg-secondary"
+            <Tooltip
               key={baseBranch.repoId}
-              data-testid={`archived-base-branch-${baseBranch.repoId}`}
-              title={title}
+              label={title}
+              clamp
+              replayBlock
+              disabled={!title}
+              className="min-w-0 max-w-full"
+              allowShrink
             >
-              <span className="font-mono">
-                {repositoryLabel}Base {branchLabel}
-                {baseBranch.status === 'complete'
-                  ? ` @ ${baseBranch.commit.slice(0, 8)}`
-                  : ' @ unavailable'}
+              <span
+                tabIndex={0}
+                className="text-xs fg-secondary"
+                data-testid={`archived-base-branch-${baseBranch.repoId}`}
+              >
+                <span className="font-mono">
+                  {repositoryLabel}Base {branchLabel}
+                  {baseBranch.status === 'complete'
+                    ? ` @ ${baseBranch.commit.slice(0, 8)}`
+                    : ' @ unavailable'}
+                </span>
               </span>
-            </span>
+            </Tooltip>
           );
         })}
         {/* Immutable archive-time pull requests, refreshed on demand. Read
@@ -880,19 +891,27 @@ export function ArchivedContainerView({
           );
         })}
         {changesBadge !== null && (
-          <span
-            data-testid="archived-header-diff-badge"
-            title={getArchivedGitChangesTooltip(changesBadge)}
-            aria-label={getArchivedGitChangesTooltip(changesBadge)}
-            className="shrink-0"
+          <Tooltip
+            replayBlock
+            label={getArchivedGitChangesTooltip(changesBadge)}
+            clamp={false}
+            disabled={!getArchivedGitChangesTooltip(changesBadge)}
+            className="min-w-0 max-w-full"
           >
-            <DiffCounts
-              stats={{
-                insertions: changesBadge.insertions,
-                deletions: changesBadge.deletions,
-              }}
-            />
-          </span>
+            <span
+              tabIndex={0}
+              data-testid="archived-header-diff-badge"
+              aria-label={getArchivedGitChangesTooltip(changesBadge)}
+              className="shrink-0"
+            >
+              <DiffCounts
+                stats={{
+                  insertions: changesBadge.insertions,
+                  deletions: changesBadge.deletions,
+                }}
+              />
+            </span>
+          </Tooltip>
         )}
         {/* Retained state: "Archived" (kept until deleted) or "Deleted"
             (removed at expiry). Same icon vocabulary as the overview list
@@ -936,15 +955,21 @@ export function ArchivedContainerView({
             · Removed {formatDateOrEmpty(summary.expiresAt)}
           </span>
         )}
-        <span
-          data-testid="archived-disk-usage"
-          className="shrink-0 text-2xs fg-secondary"
-          title="Measured archive footprint; retained Git objects may be shared"
+        <Tooltip
+          label="Measured archive footprint; retained Git objects may be shared"
+          clamp={false}
+          className="min-w-0 max-w-full"
         >
-          {diskUsageBytes !== null
-            ? `· ${diskUsageComplete ? '' : 'At least '}${formatByteSize(diskUsageBytes, { precision: 'adaptive' })} on disk`
-            : '· Measuring size…'}
-        </span>
+          <span
+            tabIndex={0}
+            data-testid="archived-disk-usage"
+            className="shrink-0 text-2xs fg-secondary"
+          >
+            {diskUsageBytes !== null
+              ? `· ${diskUsageComplete ? '' : 'At least '}${formatByteSize(diskUsageBytes, { precision: 'adaptive' })} on disk`
+              : '· Measuring size…'}
+          </span>
+        </Tooltip>
         {/* Same shell as the worktree top bar's git actions
             (`HeaderActionButton`): 28px pill, ghost tone, icon + label. */}
         <div className="ml-auto flex shrink-0 items-center gap-1">

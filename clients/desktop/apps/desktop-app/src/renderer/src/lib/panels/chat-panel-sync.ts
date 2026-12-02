@@ -66,7 +66,6 @@ import {
   findPanelByInstanceKey,
   getAuxPanelLayoutOwnerKey,
   getPanelInstanceKey,
-  restrictedChatGroupId,
   usePanelLayoutStore,
   type PanelInstanceLocation,
   type PanelTabDescriptor,
@@ -704,23 +703,20 @@ function replaceOrphanedFinalChatPanel(
 /**
  * Where a chat/file panel that arrives on its own (a remote, delegated, or
  * forked chat, an opened file) goes, rather than from a gesture into a group:
- * the preferred group. A chat restricted to the chat group (early access)
- * goes there instead, since the store would move it out of any other group.
- * `null` when the worktree has no layout or the preferred group is unknown.
+ * the preferred group. `null` when the worktree has no layout or the
+ * preferred group is unknown.
  */
 function placementGroupId(
   worktreeKey: string,
   preferredGroupId: string,
-  kind: PanelTabDescriptor['kind'],
 ): string | null {
   const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
   if (layout === undefined) {
     return null;
   }
-  return (
-    (kind === 'chat' ? restrictedChatGroupId(layout) : null) ??
-    (layout.groups[preferredGroupId] !== undefined ? preferredGroupId : null)
-  );
+  return layout.groups[preferredGroupId] !== undefined
+    ? preferredGroupId
+    : null;
 }
 
 /** Chat tab ids bound to a panel that is currently in a COLLAPSED group. */
@@ -1566,11 +1562,7 @@ function runSweep(): void {
                 };
           // Resolved only when the placement hints below do not apply.
           const addToPlacementGroup = (): string | null => {
-            const groupId = placementGroupId(
-              worktreeKey,
-              preferredGroupId,
-              seed.kind,
-            );
+            const groupId = placementGroupId(worktreeKey, preferredGroupId);
             if (groupId === null) {
               return null;
             }

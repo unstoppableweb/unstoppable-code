@@ -957,7 +957,13 @@ function WorktreeItemContent({
   }, [schedulePipelinePopoverHide]);
   const handlePipelineIconClick = useCallback(
     (event: MouseEvent<HTMLSpanElement>): void => {
-      if (event.detail !== 0) return;
+      // A mouse click also reaches the row, which selects it; the open
+      // activity panel then marks its finished runs seen.
+      if (event.detail !== 0) {
+        hidePipelinePopover();
+        useActivityStore.getState().setPanelExpanded(true);
+        return;
+      }
       event.stopPropagation();
       if (pipelineHoverRect) {
         pipelineFocusWithinRef.current = false;
@@ -2007,8 +2013,8 @@ function WorktreeItemContent({
         entries={pipelineSummaries ?? []}
         status={pipelineStatus}
         listId={pipelinePopoverListId}
-        onListMouseEnter={cancelPipelinePopoverHide}
-        onListMouseLeave={schedulePipelinePopoverHide}
+        onPopoverMouseEnter={cancelPipelinePopoverHide}
+        onPopoverMouseLeave={schedulePipelinePopoverHide}
         onListFocus={() => {
           pipelineFocusWithinRef.current = true;
           cancelPipelinePopoverHide();

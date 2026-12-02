@@ -9,6 +9,8 @@ import {
   CoreIntegrationSchema,
   LINEAR_INTEGRATION_ID,
 } from '../core/integration/operations';
+import { CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS } from '../core/workEntry/lifecycle';
+import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '../core/sidebar/groups';
 import {
   CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   CORE_FEEDBACK_QUERY_DEFINITIONS,
@@ -47,6 +49,8 @@ import {
   chatInitiatedIsLive,
   CanopyCallerDescriptorSchema,
   CanopyErrorPayloadSchema,
+  CANOPY_JSON_VALUE_SCHEMA_MARKER,
+  CanopyJsonValueSchema,
   CanopyRequestMetadataSchema,
   CanopyQueryRequestMetadataSchema,
   CanopyUnkeyedInstructionRequestMetadataSchema,
@@ -194,8 +198,10 @@ type _QueryNamesAreExact = Expect<
     | 'core.bots.list'
     | 'core.bots.get'
     | 'core.bots.archive.progress'
+    | 'core.bots.monitors.list'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
+    | 'core.voice.model.status.get'
     | 'core.search.query'
     | 'core.annotation.document.get'
     | 'core.annotation.thread.get'
@@ -287,8 +293,10 @@ type _CoreNamesAreExact = Expect<
     | 'core.bots.list'
     | 'core.bots.get'
     | 'core.bots.archive.progress'
+    | 'core.bots.monitors.list'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
+    | 'core.voice.model.status.get'
     | 'core.search.query'
     | 'core.annotation.document.get'
     | 'core.annotation.thread.get'
@@ -1535,10 +1543,13 @@ describe('universal Canopy query registry', () => {
       'core.bots.list',
       'core.bots.get',
       'core.bots.archive.progress',
+      'core.bots.monitors.list',
       // CAN-5899.
       'core.update.status.get',
       // CAN-7231.
       'core.dictation.model.status.get',
+      // CAN-8467.
+      'core.voice.model.status.get',
       // CAN-4114.
       'core.summary.get',
       'core.search.query',
@@ -2422,6 +2433,7 @@ describe('common request and error contracts', () => {
       'core.bots.archive.progress',
       'core.bots.get',
       'core.bots.list',
+      'core.bots.monitors.list',
       'core.chat.content.read',
       'core.chat.directory.list',
       'core.chat.list',
@@ -2470,6 +2482,7 @@ describe('common request and error contracts', () => {
       'core.summary.get',
       'core.terminal.settings.get',
       'core.update.status.get',
+      'core.voice.model.status.get',
       'core.workspace.get',
       'core.workspace.instructions.get',
       'core.workspace.item.get',
@@ -2493,6 +2506,7 @@ describe('common request and error contracts', () => {
       'core.bots.archive',
       'core.bots.create',
       'core.bots.delete',
+      'core.bots.monitors.stop',
       'core.bots.pins.set',
       'core.bots.placement.pins.set',
       'core.bots.placement.update',
@@ -2539,6 +2553,14 @@ describe('common request and error contracts', () => {
       'core.update.apply.cancel',
       'core.update.check',
       'core.update.download',
+      // CAN-8468.
+      'core.voice.agent.reply',
+      'core.voice.handoff.answer',
+      'core.voice.handoff.report',
+      // CAN-8467.
+      'core.voice.model.install',
+      'core.voice.model.install.cancel',
+      'core.voice.model.remove',
       'core.workspace.instructions.update',
       'core.workspace.item.delete',
       'core.workspace.item.import',
@@ -3166,6 +3188,18 @@ describe('chat queue entry revisions (CAN-4112)', () => {
       expect(schema.safeParse(params).success).toBe(true);
     },
   );
+
+  it("force takes Send now's options only at revision 2 (CAN-6924)", () => {
+    const parse = (params: object): boolean =>
+      CoreChatQueueEntryForceParamsSchema.safeParse({ ...base, ...params })
+        .success;
+    expect(parse({ interruptTurnId: 'turn-1', revision: 2 })).toBe(true);
+    expect(parse({ settings: 'kept', revision: 2 })).toBe(true);
+    expect(parse({ revision: 2 })).toBe(true);
+    expect(parse({ interruptTurnId: 'turn-1' })).toBe(false);
+    expect(parse({ settings: 'kept' })).toBe(false);
+    expect(parse({ settings: 'changed', revision: 2 })).toBe(false);
+  });
 
   it('the lock mutation is strict', () => {
     const parse = (mutation: unknown): boolean =>
@@ -3972,5 +4006,389 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       CoreConfigInvalidatedPayloadSchema.safeParse({ reason: 'applied' })
         .success,
     ).toBe(false);
+  });
+});
+
+describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () => {
+  const workEntry = CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS;
+  const sidebar = CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS;
+  const refusal = (code: string): Record<string, unknown> => ({
+    kind: 'conflict',
+    message: 'refused',
+    code,
+    details: { currentRevision: 'wer1-abc' },
+    retry: { kind: 'after_refresh', resource: 'core.workEntry' },
+  });
+  const customBotProject = 'bot--01j9zx8k3m4n5p6q7r8s9t0v1w';
+
+  it('keeps every write keyed, grant-gated and core-only, outside every composed registry', () => {
+    for (const [grant, definitions] of [
+      ['core.workEntry.write', workEntry],
+      ['core.sidebar.write', sidebar],
+    ] as const)
+      for (const [name, definition] of Object.entries(definitions)) {
+        expect(definition).toMatchObject({
+          kind: 'instruction',
+          plane: 'core',
+          version: 1,
+          placement: 'core-only',
+          idempotency: 'keyed',
+          requiredGrants: [grant],
+        });
+        expect(Object.hasOwn(CANOPY_INSTRUCTION_DEFINITIONS, name)).toBe(false);
+        expect(Object.hasOwn(CANOPY_QUERY_DEFINITIONS, name)).toBe(false);
+        expect(canopyOperationAcceptsHostExecution(name)).toBe(false);
+      }
+  });
+
+  it("carries today's Work Entry requests and refuses host paths and unknown fields", () => {
+    const create = workEntry['core.workEntry.create'].params;
+    expect(create.safeParse({ workspaceId: 'cowork-1' }).success).toBe(true);
+    expect(
+      create.safeParse({
+        workspaceId: 'bot--b1',
+        entryId: 'entry-1',
+        title: '  ',
+        sidebarItemGroupId: 'grp-1',
+      }).success,
+    ).toBe(true);
+    for (const params of [
+      {},
+      { workspaceId: 'Cowork' },
+      { workspaceId: 'cowork-1', path: '/host' },
+      { workspaceId: 'cowork-1', sidebarItemGroupId: 'group-1' },
+      { workspaceId: 'cowork-1', createdBy: 'bot' },
+    ])
+      expect(create.safeParse(params).success).toBe(false);
+    // Delete and archive never remove these scopes, so create never makes them.
+    for (const [workspaceId, entryId] of [
+      [customBotProject, 'home'],
+      ['app-advisor', 'global'],
+    ])
+      expect(create.safeParse({ workspaceId, entryId }).success).toBe(false);
+    for (const [workspaceId, entryId] of [
+      [customBotProject, 'task-01j9zx8k3m4n5p6q7r8s9t0v1w'],
+      [customBotProject, 'global'],
+      [customBotProject, 'home-2'],
+      ['app-advisor', 'home'],
+      ['app-advisor', 'global-2'],
+      ['cowork-1', 'home'],
+      ['cowork-1', 'global'],
+      ['bot--b1', 'home'],
+      [`${customBotProject}0`, 'home'],
+    ])
+      expect(create.safeParse({ workspaceId, entryId }).success).toBe(true);
+
+    const update = workEntry['core.workEntry.update'].params;
+    const target = { workspaceId: 'cowork-1', entryId: 'entry-1' };
+    expect(update.safeParse({ ...target, title: null }).success).toBe(true);
+    expect(update.safeParse(target).success).toBe(true);
+    expect(update.safeParse({ ...target, status: 'archived' }).success).toBe(
+      false,
+    );
+    expect(update.safeParse({ ...target, lastTouchedAt: 'x' }).success).toBe(
+      false,
+    );
+
+    const reorder = workEntry['core.workEntry.reorder'].params;
+    expect(
+      reorder.safeParse({ workspaceId: 'app-advisor', entryIds: [] }).success,
+    ).toBe(true);
+    expect(
+      reorder.safeParse({
+        workspaceId: 'cowork-1',
+        entryIds: ['a', 'b'],
+        expectedRevision: 'wer1-0123456789abcdef0123456789abcdef',
+      }).success,
+    ).toBe(true);
+    expect(
+      reorder.safeParse({
+        workspaceId: 'cowork-1',
+        entryIds: ['a'],
+        expectedRevision: '',
+      }).success,
+    ).toBe(false);
+
+    const archive = workEntry['core.workEntry.archive'].params;
+    expect(
+      archive.safeParse({
+        ...target,
+        lockAfterArchive: true,
+        expectedCreatedAt: '2026-12-01T00:00:00.000Z',
+        expectedLastTouchedAt: '2026-12-01T00:00:00.000Z',
+      }).success,
+    ).toBe(true);
+    expect(
+      archive.safeParse({ ...target, requireArchivedContainer: false }).success,
+    ).toBe(false);
+    expect(
+      workEntry['core.workEntry.delete'].params.safeParse({
+        ...target,
+        lockAfterArchive: true,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('answers reorder with its installed revision, null only for an absent Bot registry', () => {
+    const result = workEntry['core.workEntry.reorder'].result;
+    expect(result.safeParse({ written: false, revision: null }).success).toBe(
+      true,
+    );
+    expect(
+      result.safeParse({ written: true, revision: 'wer1-abc' }).success,
+    ).toBe(true);
+    expect(result.safeParse({ written: true }).success).toBe(false);
+    // A write carries the revision it installed; a no-op carries none.
+    expect(result.safeParse({ written: true, revision: null }).success).toBe(
+      false,
+    );
+    expect(
+      result.safeParse({ written: false, revision: 'wer1-abc' }).success,
+    ).toBe(false);
+  });
+
+  it('declares the revision conflict on reorder only', () => {
+    const revisionConflict = refusal('core.workEntry.revisionConflict');
+    const reorderError = workEntry['core.workEntry.reorder'].error;
+    expect(reorderError.safeParse(revisionConflict).success).toBe(true);
+    // The conflict must hand back the revision to retry with.
+    const withoutDetails = Object.fromEntries(
+      Object.entries(revisionConflict).filter(([key]) => key !== 'details'),
+    );
+    for (const invalid of [
+      withoutDetails,
+      { ...revisionConflict, details: {} },
+      { ...revisionConflict, details: { currentRevision: '' } },
+      {
+        ...revisionConflict,
+        details: { currentRevision: 'wer1-abc', extra: true },
+      },
+      { ...revisionConflict, kind: 'failed_precondition' },
+      {
+        ...revisionConflict,
+        retry: { kind: 'after_refresh', resource: 'core.sidebar' },
+      },
+      { ...revisionConflict, retry: { kind: 'never' } },
+    ])
+      expect(reorderError.safeParse(invalid).success).toBe(false);
+    for (const name of [
+      'core.workEntry.create',
+      'core.workEntry.update',
+      'core.workEntry.delete',
+      'core.workEntry.archive',
+    ] as const)
+      expect(workEntry[name].error.safeParse(revisionConflict).success).toBe(
+        false,
+      );
+    expect(
+      workEntry['core.workEntry.reorder'].error.safeParse({
+        ...revisionConflict,
+        retry: { kind: 'same_request' },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('declares the folder refusal on create only, and no workspace-index refusal on archive', () => {
+    const declared = (
+      name: keyof typeof workEntry,
+      kind: string,
+      code: string,
+      details?: Record<string, unknown>,
+    ): boolean =>
+      workEntry[name].error.safeParse({
+        kind,
+        message: 'refused',
+        code,
+        ...(details === undefined ? {} : { details }),
+        retry: { kind: 'never' },
+      }).success;
+    const folder = { folderName: 'Client notes' };
+    expect(
+      declared(
+        'core.workEntry.create',
+        'failed_precondition',
+        'core.workEntry.folderMissing',
+        folder,
+      ),
+    ).toBe(true);
+    expect(
+      declared(
+        'core.workEntry.update',
+        'failed_precondition',
+        'core.workEntry.folderMissing',
+        folder,
+      ),
+    ).toBe(false);
+    // The refusal names the missing folder.
+    for (const details of [undefined, {}, { folderName: '' }])
+      expect(
+        declared(
+          'core.workEntry.create',
+          'failed_precondition',
+          'core.workEntry.folderMissing',
+          details,
+        ),
+      ).toBe(false);
+    // As `CoworkFolderMissingSchema`, the name has no upper bound.
+    expect(
+      declared(
+        'core.workEntry.create',
+        'failed_precondition',
+        'core.workEntry.folderMissing',
+        { folderName: 'x'.repeat(600) },
+      ),
+    ).toBe(true);
+    expect(
+      declared(
+        'core.workEntry.create',
+        'not_found',
+        'core.workEntry.folderMissing',
+        folder,
+      ),
+    ).toBe(false);
+    // Each workspace refusal in its documented kind and retry.
+    for (const payload of [
+      {
+        kind: 'failed_precondition',
+        message: 'refused',
+        code: 'core.workEntry.notWorkEntryWorkspace',
+        retry: { kind: 'never' },
+      },
+      {
+        kind: 'unavailable',
+        message: 'refused',
+        code: 'core.workEntry.workspaceUnavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    ]) {
+      expect(
+        workEntry['core.workEntry.delete'].error.safeParse(payload).success,
+      ).toBe(true);
+      expect(
+        workEntry['core.workEntry.archive'].error.safeParse(payload).success,
+      ).toBe(false);
+    }
+  });
+
+  it('keeps group collapse out and admits at most one move anchor', () => {
+    const scope = { workspaceId: 'project-1' };
+    const update = sidebar['core.sidebar.group.update'].params;
+    expect(
+      update.safeParse({ scope, groupId: 'grp-1', name: 'Review' }).success,
+    ).toBe(true);
+    expect(
+      update.safeParse({ scope, groupId: 'grp-1', collapsed: true }).success,
+    ).toBe(false);
+    expect(
+      sidebar['core.sidebar.group.create'].params.safeParse({
+        scope: { appAdvisor: true },
+        itemId: 'entry-1',
+      }).success,
+    ).toBe(true);
+    expect(
+      sidebar['core.sidebar.group.create'].params.safeParse({
+        scope: { workspaceLocalId: 'project-1' },
+        itemId: 'entry-1',
+      }).success,
+    ).toBe(false);
+
+    const moveItem = sidebar['core.sidebar.group.item.move'].params;
+    const item = { scope, itemId: 'wt-1', groupId: null };
+    expect(moveItem.safeParse(item).success).toBe(true);
+    expect(moveItem.safeParse({ ...item, before: 'grp-2' }).success).toBe(true);
+    expect(moveItem.safeParse({ ...item, after: 'wt-2' }).success).toBe(true);
+    expect(
+      moveItem.safeParse({ ...item, before: 'wt-2', after: 'wt-3' }).success,
+    ).toBe(false);
+    const moveGroup = sidebar['core.sidebar.group.move'].params;
+    expect(
+      moveGroup.safeParse({ scope, groupId: 'grp-1', after: 'wt-2' }).success,
+    ).toBe(true);
+    expect(
+      moveGroup.safeParse({
+        scope,
+        groupId: 'grp-1',
+        before: 'wt-2',
+        after: 'wt-3',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('answers create with the new group as stored: expanded, one member', () => {
+    const result = sidebar['core.sidebar.group.create'].result;
+    const group = {
+      id: 'grp-1',
+      name: 'Review',
+      color: 'neutral',
+      collapsed: false,
+      memberIds: ['entry-1'],
+    };
+    expect(result.safeParse({ group }).success).toBe(true);
+    expect(
+      result.safeParse({
+        group: { ...group, name: 'Group 2', labelHidden: true },
+      }).success,
+    ).toBe(true);
+    for (const invalid of [
+      { ...group, collapsed: true },
+      { ...group, memberIds: [] },
+      { ...group, memberIds: ['entry-1', 'entry-2'] },
+      { ...group, keepWhenEmpty: true },
+      { ...group, emptyAnchorId: 'entry-2' },
+    ])
+      expect(result.safeParse({ group: invalid }).success).toBe(false);
+  });
+
+  it('declares the commit-time pairing refusal on every group write', () => {
+    const callerRefused = {
+      kind: 'permission_denied',
+      message: 'refused',
+      code: 'core.sidebar.callerRefused',
+      retry: { kind: 'never' },
+    };
+    for (const name of Object.keys(sidebar) as (keyof typeof sidebar)[])
+      expect(sidebar[name].error.safeParse(callerRefused).success).toBe(true);
+  });
+
+  it('keeps every rule in the published JSON Schema: no refinements', () => {
+    // The catalog's JSON Schema drops zod refinements, so a refined rule
+    // would hold at runtime but not for a client validating the catalog.
+    const refinedNodes = (schema: z.ZodType): string[] => {
+      const found: string[] = [];
+      z.toJSONSchema(schema, {
+        io: 'input',
+        unrepresentable: 'any',
+        override: ({ zodSchema }): void => {
+          const def = zodSchema._zod.def;
+          // The catalog renders a marked JSON value as its own schema.
+          if (CANOPY_JSON_VALUE_SCHEMA_MARKER in zodSchema) return;
+          if (def.type === 'custom') found.push(def.type);
+          for (const check of def.checks ?? [])
+            if (check._zod.def.check === 'custom') found.push(def.type);
+        },
+      });
+      return found;
+    };
+    // The probe sees refinements and custom schemas wherever they sit.
+    expect(
+      refinedNodes(
+        z.union([
+          z.strictObject({ a: z.number().refine(() => true) }),
+          z.strictObject({ b: z.string() }).superRefine((): void => {}),
+          z.strictObject({ c: z.custom<string>(() => true) }),
+          z.strictObject({ d: CanopyJsonValueSchema }),
+        ]),
+      ).sort(),
+    ).toEqual(['custom', 'number', 'object']);
+    for (const definition of [
+      ...Object.values(workEntry),
+      ...Object.values(sidebar),
+    ])
+      for (const schema of [
+        definition.params,
+        definition.result,
+        definition.error,
+      ])
+        expect(refinedNodes(schema)).toEqual([]);
   });
 });

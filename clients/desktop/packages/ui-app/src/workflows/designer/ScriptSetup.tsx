@@ -139,7 +139,7 @@ export function ScriptSetup({
       </FormField>
       <FormField
         label="Working directory"
-        description="Relative to where the step runs. Blank uses the job’s or workflow’s, if one is set; . is where the step runs."
+        description="Relative to where the step runs. Leave blank to use the job’s or workflow’s directory, if set."
         error={
           problem === null ? undefined : (
             <span className={REPLAY_BLOCK_CLASS}>{problem}</span>

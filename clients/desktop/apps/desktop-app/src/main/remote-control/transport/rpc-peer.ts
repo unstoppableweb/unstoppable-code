@@ -86,9 +86,14 @@ export class RpcRemoteError extends Error {
 /**
  * A host failure whose message is fixed copy, already safe for the paired
  * device. Any other host error reaches the peer as its code and catalog copy.
+ * `code` is sent as the RPC error code: a bridged failure's app error code
+ * (CAN-8365), or a fixed protocol code.
  */
 export class RpcPublicError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
     super(message);
     this.name = 'RpcPublicError';
   }

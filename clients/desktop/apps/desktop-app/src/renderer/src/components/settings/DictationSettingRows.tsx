@@ -125,13 +125,21 @@ function readinessProblem(
 export function DictationSettingRows(): JSX.Element | null {
   const platform = localPlatform();
   if (!isVoiceDictationPlatform(platform)) return null;
-  return <DictationRows systemAccess={isVoiceSystemAccessPlatform(platform)} />;
+  return (
+    <DictationRows
+      systemAccess={isVoiceSystemAccessPlatform(platform)}
+      managedModel={platform === 'linux'}
+    />
+  );
 }
 
 function DictationRows({
   systemAccess,
+  managedModel,
 }: {
   readonly systemAccess: boolean;
+  /** Linux dictation loads the managed speech model; macOS uses the system's. */
+  readonly managedModel: boolean;
 }): JSX.Element {
   const [enabled, setEnabled] = useState(DEFAULT_VOICE_DICTATION_ENABLED);
   const [support, setSupport] = useState<SupportState>({ status: 'checking' });
@@ -264,7 +272,9 @@ function DictationRows({
           </>
         }
       />
-      <SpeechModelRow onInstalledChange={handleModelInstalledChange} />
+      {managedModel ? (
+        <SpeechModelRow onInstalledChange={handleModelInstalledChange} />
+      ) : null}
     </>
   );
 }

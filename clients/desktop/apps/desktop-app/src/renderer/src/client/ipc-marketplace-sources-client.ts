@@ -16,6 +16,7 @@ import type {
 } from '@canopy/execution-engine/types/plugins';
 import type { IPCResultWithAppError } from '@canopy/execution-engine/types/pipeline';
 import {
+  getCommittedMarketplaceEpoch,
   getCurrentMarketplaceCache,
   marketplaceSourceOperations,
   subscribeMarketplaceCachePatches,
@@ -47,10 +48,16 @@ export interface IpcMarketplaceSourcesCacheSync {
   readonly subscribe?: (
     listener: (patch: MarketplaceCachePatcher) => void,
   ) => () => void;
-  readonly cache: (next: PluginsCache) => void;
+  /** Publish a refresh's answer or a plain read; returns what was published. */
+  readonly cache: (
+    next: PluginsCache,
+    answer: 'refresh' | 'read',
+  ) => PluginsCache;
   readonly upsert: (marketplace: MarketplaceInfo) => void;
   readonly remove: (id: string, result: MarketplaceRemovalResult) => void;
   readonly plugin: typeof applyPluginUpdateToMarketplaceCaches;
+  /** The epoch of committed changes, from any surface or window. */
+  readonly committedChanges: () => number;
 }
 
 const LIST_READ_ATTEMPTS = 3;
@@ -62,6 +69,7 @@ const DEFAULT_CACHE_SYNC: IpcMarketplaceSourcesCacheSync = {
   upsert: applyMarketplaceUpsertToMarketplaceCaches,
   remove: applyMarketplaceRemovalToMarketplaceCaches,
   plugin: applyPluginUpdateToMarketplaceCaches,
+  committedChanges: getCommittedMarketplaceEpoch,
 };
 
 async function unwrap<T>(
@@ -140,6 +148,28 @@ export function createIpcMarketplaceSourcesClient(
     return loaded;
   };
 
+  // A read that a mutation overtook is discarded and retried, so it can never
+  // resurrect a removed source. A change committed meanwhile in any window
+  // overtakes it too: its installed-items notice already reloads every
+  // mounted list, and publishing this older read would discard that load.
+  // Bound the retries: steady cache patches must not keep re-issuing reads.
+  const readCurrent = async (): Promise<PluginsCache> => {
+    for (let attempt = 0; attempt < LIST_READ_ATTEMPTS; attempt += 1) {
+      const revision = mutationRevision;
+      const committed = sync.committedChanges();
+      const read = await unwrap(
+        plugins.loadMarketplaces(),
+        'Failed to load marketplaces',
+      );
+      if (
+        revision === mutationRevision &&
+        committed === sync.committedChanges()
+      )
+        return read;
+    }
+    throw new Error('Marketplaces changed while loading. Try again.');
+  };
+
   return {
     operations: marketplaceSourceOperations,
     ...(addMarketplace
@@ -170,26 +200,11 @@ export function createIpcMarketplaceSourcesClient(
       return cache ? snapshotFrom(cache) : null;
     },
     async list(): Promise<MarketplaceSourcesSnapshot> {
-      // A read that a mutation overtook is discarded and retried, so it can
-      // never resurrect a removed source. Bound the retries: steady cache
-      // patches must not keep re-issuing reads.
-      let cache: PluginsCache | null = null;
-      for (let attempt = 0; attempt < LIST_READ_ATTEMPTS; attempt += 1) {
-        const revision = mutationRevision;
-        const read = await unwrap(
-          plugins.loadMarketplaces(),
-          'Failed to load marketplaces',
-        );
-        if (revision === mutationRevision) {
-          cache = read;
-          break;
-        }
-      }
-      if (cache === null)
-        throw new Error('Marketplaces changed while loading. Try again.');
+      const read = await readCurrent();
       publishingRead = true;
+      let cache: PluginsCache;
       try {
-        sync.cache(cache);
+        cache = sync.cache(read, 'read');
       } finally {
         publishingRead = false;
       }
@@ -210,12 +225,22 @@ export function createIpcMarketplaceSourcesClient(
 
     async refreshAll(): Promise<MarketplaceSourcesSnapshot> {
       // A deliberate user gesture, so provider updates always run.
+      const committed = sync.committedChanges();
       const cache = await unwrap(
         plugins.refreshMarketplaces('always'),
         'Failed to refresh marketplaces',
       );
-      sync.cache(cache);
-      return snapshotFrom(cache);
+      // A change committed during the refresh, here or on any other surface,
+      // overtook it: answer with a fresh read instead, published like the
+      // refresh itself so Sources subscribers, which have already moved past
+      // this request, receive it too. A read published meanwhile is no newer
+      // than this response.
+      const current =
+        committed !== sync.committedChanges()
+          ? sync.cache(await readCurrent(), 'read')
+          : sync.cache(cache, 'refresh');
+      cacheOperations = marketplaceSourceOperations.getSnapshot();
+      return snapshotFrom(current);
     },
 
     async update(sourceId): Promise<MarketplaceSource> {

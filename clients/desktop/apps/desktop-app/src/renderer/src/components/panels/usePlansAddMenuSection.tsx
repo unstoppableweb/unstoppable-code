@@ -46,6 +46,7 @@ import {
   openPlanPanel,
   type PlanPanelScope,
 } from '@/lib/panels/plan-panel-open';
+import { layoutScopeServesActivitySection } from '@/lib/panels/scope-panel-kinds';
 import { isActivitySectionAllowedForAccess } from '@/lib/shared-containers/panel-allowlist';
 import { useWorkspaceAccess } from '@/lib/workspace-access';
 import { useActivityStore } from '@/stores/activityStore';
@@ -95,6 +96,10 @@ function usePlansCardDefinition(
   const access = useWorkspaceAccess();
   if (excludeKinds?.includes('activity-card') === true) return null;
   if (!isActivitySectionAllowedForAccess(PLANS_SECTION_ID, access)) return null;
+  // A scope that doesn't serve plans (a task on another computer, a cloud
+  // task) offers no card, so its plans are never read from this computer.
+  if (!layoutScopeServesActivitySection(worktreeKey, PLANS_SECTION_ID))
+    return null;
   const surface =
     panelSurfaceForWorktreeKey(worktreeKey) === 'cowork'
       ? 'cowork'

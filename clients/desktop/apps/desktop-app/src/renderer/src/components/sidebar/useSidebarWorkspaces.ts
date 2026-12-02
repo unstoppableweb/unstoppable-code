@@ -31,7 +31,11 @@ import {
 import { useBranchGroupingPreferenceStore } from '@/stores/branchGroupingPreferenceStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
 import { useLinkedPersonalWorkspacesStore } from '@/stores/linkedPersonalWorkspacesStore';
-import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import {
+  isListedChatProject,
+  useStandaloneChatStore,
+} from '@/stores/standaloneChatStore';
+import { isWebCoreScope } from '@/lib/chat-authority';
 import { useGitHubStore } from '@/stores/githubStore';
 import { workEntryRecencyMs } from '@/lib/sidebar-ordering';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
@@ -326,6 +330,14 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   }, [chatProjectsLoaded, loadChatProjects]);
   useEffect(() => {
     if (!chatProjectsLoaded || chatInitialized) return;
+    // Main refuses Work Entry reads for an id no read registered (CAN-8420).
+    // Read here, not subscribed: a later list must not trigger this load.
+    const { chatProjects } = useStandaloneChatStore.getState();
+    if (
+      !isWebCoreScope(activeChatProjectId) &&
+      !isListedChatProject(chatProjects, activeChatProjectId)
+    )
+      return;
     void refreshWorkEntries(activeChatProjectId).catch(() => {
       // Non-fatal: the chat page's initialize will retry.
     });

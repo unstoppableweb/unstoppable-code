@@ -221,7 +221,12 @@ function watchersStop(
         await service.deleteWatcher(watcher.id);
       }
     },
-    commit: noop,
+    // BOTS-21: once the Bot is archived its task monitors end, with any
+    // update not yet sent. Rollback keeps them: the Bot is active again.
+    commit: async () => {
+      const { getBotMonitorService } = await import('./monitors-host');
+      await getBotMonitorService().endForBot(target.botId);
+    },
     rollback: noop,
   };
 }

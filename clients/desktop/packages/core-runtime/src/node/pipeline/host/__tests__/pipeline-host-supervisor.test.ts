@@ -6,6 +6,7 @@ import {
   WORKER_PIPELINE_STREAM_DEFINITIONS,
   type CanopyErrorPayload,
   type CanopyHostExecution,
+  type PipelineSandboxErrorCode,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionDetail,
   type WorkerPipelineExecutionEventsItem,
@@ -1046,6 +1047,70 @@ describe('PipelineHostSupervisor recovery controls', () => {
     r.host().reply(r.host().last('get').id, projection(status));
     await settle();
   }
+
+  it.each<[PipelineSandboxErrorCode, string, string]>([
+    [
+      'sandbox_worktree_required',
+      'worker.pipeline.sandboxWorktreeRequired',
+      'Choose a worktree to run this workflow with Local sandbox.',
+    ],
+    [
+      'invalid_sandbox_state',
+      'worker.pipeline.invalidSandboxState',
+      'Local sandbox settings are invalid. Review them in the desktop app before trying again.',
+    ],
+    [
+      'sandbox_state_unavailable',
+      'worker.pipeline.sandboxStateUnavailable',
+      'Local sandbox settings are unavailable. Check that the desktop app data is accessible before trying again.',
+    ],
+    [
+      'unsafe_sandbox_path',
+      'worker.pipeline.unsafeSandboxPath',
+      'Local sandbox storage or a requested path is unsafe. Review local sandbox settings before trying again.',
+    ],
+  ])(
+    'preserves %s guidance on start and rerun refusals',
+    async (hostCode, workerCode, message) => {
+      const h = harness();
+      const { host, result } = await started(h);
+      const payload = {
+        code: workerCode,
+        message,
+        retry: { kind: 'never' },
+      };
+      host.send({
+        kind: 'response',
+        id: host.last('start').id,
+        ok: false,
+        error: { code: hostCode, message: 'Host refusal.' },
+      });
+      await expect(result).rejects.toMatchObject({ payload });
+
+      const r = runner();
+      await startPortable(r);
+      const retried = r.supervisor.control(
+        {
+          operation: 'worker.pipeline.execution.retry',
+          params: {
+            requestId: 'rerun',
+            executionId: 'run',
+            mode: 'from_start',
+          },
+        },
+        new AbortController().signal,
+        NO_EXECUTION_SECRETS,
+      );
+      await settle();
+      r.host().send({
+        kind: 'response',
+        id: r.host().last('control').id,
+        ok: false,
+        error: { code: hostCode, message: 'Host refusal.' },
+      });
+      await expect(retried).rejects.toMatchObject({ payload });
+    },
+  );
 
   it('does not keep a run that ended as its live resume answered', async () => {
     const r = runner();

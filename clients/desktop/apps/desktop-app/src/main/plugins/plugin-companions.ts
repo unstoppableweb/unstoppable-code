@@ -10,7 +10,7 @@ import {
   type MarketplaceInfo,
 } from '@canopy/protocol/plugins';
 import { marketplaceBrowseNameKey } from '@canopy/ui-shared/lib/marketplace-browse-curation';
-import { officialMarketplaceProvider as officialPluginMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
 
 /**
  * The native copies one Add brings along (Sergii's QA): for every harness
@@ -24,6 +24,8 @@ import { officialMarketplaceProvider as officialPluginMarketplaceProvider } from
  * is listed in a provider's official marketplace, or both listings name the
  * same author. An official item alone vouches for nothing, so an unrelated
  * plugin that shares a name in some third-party catalog never comes along.
+ * A marketplace that only takes Codex's signed-out catalog id is not official
+ * (`verifiedOfficialMarketplaceProvider`).
  * Official copies are chosen before same-author ones.
  */
 export function pluginCompanionsFromCatalog(
@@ -55,8 +57,7 @@ export function pluginCompanionsFromCatalog(
               marketplaceBrowseNameKey(
                 candidate.displayName ?? candidate.name,
               ) === key &&
-              (officialPluginMarketplaceProvider(marketplace.id) !==
-                undefined ||
+              (verifiedOfficialMarketplaceProvider(marketplace) !== undefined ||
                 (author !== undefined &&
                   author !== '' &&
                   candidate.author?.trim().toLowerCase() === author)),
@@ -65,7 +66,7 @@ export function pluginCompanionsFromCatalog(
             marketplace,
             candidate,
             official:
-              officialPluginMarketplaceProvider(marketplace.id) !== undefined,
+              verifiedOfficialMarketplaceProvider(marketplace) !== undefined,
             rows: pluginInfoHarnessRows(candidate, PLUGIN_HARNESSES, false),
           })),
   );

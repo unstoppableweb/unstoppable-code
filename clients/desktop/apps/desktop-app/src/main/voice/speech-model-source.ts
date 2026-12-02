@@ -3,8 +3,11 @@ import { app, net } from 'electron';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   DEFAULT_SPEECH_MODEL,
+  MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE,
   SpeechModelInstallError,
+  type SpeechModelManifestEntry,
 } from '@canopy/core-runtime/dictation';
+import { DEFAULT_VOICE_MODEL } from '@canopy/core-runtime/voice';
 import { getBrandEnv } from '@canopy/execution-engine/brand/env';
 import {
   getCanopyReleaseFlavor,
@@ -15,7 +18,9 @@ import { localOnlyBlockedHost } from '../local-only/egress-policy';
 import {
   createDesktopDictationHost,
   type DesktopDictationHostOptions,
+  type SpeechModelFetch,
 } from './speech-model-host';
+import { voiceFeaturesEnabled } from './voice-features';
 
 /**
  * Where release builds download the speech model from.
@@ -29,6 +34,14 @@ import {
  */
 export const RELEASE_SPEECH_MODEL_BASE_URL: string | null =
   'https://download.moonshine.ai/model';
+
+/**
+ * Where the voices (the synthesis model) download from: Moonshine's own
+ * `tts/` location, under the same interim exception and with the same
+ * checks as the recognition model (CAN-8467). Redirects are refused. The
+ * Canopy-controlled mirror (CAN-7275) replaces this URL too.
+ */
+export const RELEASE_VOICE_MODEL_BASE_URL = 'https://download.moonshine.ai/tts';
 
 /** The development-only override, named `<BRAND>_DEV_SPEECH_MODEL_BASE_URL`. */
 export const DEV_SPEECH_MODEL_BASE_URL_SUFFIX = 'DEV_SPEECH_MODEL_BASE_URL';
@@ -70,31 +83,73 @@ export function resolveSpeechModelBaseUrl(
 export function speechModelRedirectMode(
   baseUrl: string | null,
 ): 'error' | 'follow' {
-  return baseUrl === RELEASE_SPEECH_MODEL_BASE_URL ? 'error' : 'follow';
+  return baseUrl === RELEASE_SPEECH_MODEL_BASE_URL ||
+    baseUrl === RELEASE_VOICE_MODEL_BASE_URL
+    ? 'error'
+    : 'follow';
 }
 
-/** This process's speech model store, fetching through Electron's network stack. */
+/**
+ * Fetches through Electron's `net`, which uses the session's proxy
+ * settings: the system proxy, PAC and `--proxy-server`, which Node's own
+ * fetch ignores. A local-only build that doesn't allow the host says how to
+ * allow it, and sends nothing.
+ */
+function speechModelFetch(baseUrl: string | null): SpeechModelFetch {
+  const redirect = speechModelRedirectMode(baseUrl);
+  return async (url, init) => {
+    const blocked = await localOnlyBlockedHost(url);
+    if (blocked !== null) {
+      throw new SpeechModelInstallError(
+        'network',
+        `This local-only build blocks ${blocked}. Add it to allowedHosts in local-only.json, then try again.`,
+      );
+    }
+    return net.fetch(url, { ...init, redirect });
+  };
+}
+
+/**
+ * The recognition model this desktop installs. Linux dictation's helper
+ * reads {@link DEFAULT_SPEECH_MODEL}. Elsewhere the store serves only voice
+ * mode (macOS dictation uses the system's own speech engine), whose engine
+ * reads {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE} (CAN-8468); Linux
+ * doesn't offer voice mode yet.
+ */
+export function desktopSpeechModel(
+  os: string = hostPlatformOperatingSystem(),
+): SpeechModelManifestEntry {
+  return os === 'linux'
+    ? DEFAULT_SPEECH_MODEL
+    : MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE;
+}
+
+/**
+ * The recognition model's store, fetching through Electron's network stack:
+ * for Linux dictation, and for voice mode elsewhere while voice features are
+ * on (CAN-8468).
+ */
 export function desktopSpeechModelHostOptions(): DesktopDictationHostOptions {
   const baseUrl = resolveSpeechModelBaseUrl();
-  const redirect = speechModelRedirectMode(baseUrl);
   return {
-    supported: hostPlatformOperatingSystem() === 'linux',
+    supported: () =>
+      hostPlatformOperatingSystem() === 'linux' || voiceFeaturesEnabled(),
     modelsDir: getDictationModelsDir(),
     baseUrl,
-    // Electron's `net` uses the session's proxy settings: the system proxy,
-    // PAC and `--proxy-server`, which Node's own fetch ignores. A local-only
-    // build that doesn't allow the host says how to allow it, and sends
-    // nothing.
-    fetch: async (url, init) => {
-      const blocked = await localOnlyBlockedHost(url);
-      if (blocked !== null) {
-        throw new SpeechModelInstallError(
-          'network',
-          `This local-only build blocks ${blocked}. Add it to allowedHosts in local-only.json, then try again.`,
-        );
-      }
-      return net.fetch(url, { ...init, redirect });
-    },
+    fetch: speechModelFetch(baseUrl),
+  };
+}
+
+/**
+ * The voices' store: the same directory as the recognition model, on every
+ * desktop platform while voice features are on (CAN-8467).
+ */
+export function desktopVoiceModelHostOptions(): DesktopDictationHostOptions {
+  return {
+    supported: voiceFeaturesEnabled,
+    modelsDir: getDictationModelsDir(),
+    baseUrl: RELEASE_VOICE_MODEL_BASE_URL,
+    fetch: speechModelFetch(RELEASE_VOICE_MODEL_BASE_URL),
   };
 }
 
@@ -111,11 +166,25 @@ export interface InstalledSpeechModel {
  */
 export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechModel | null> {
   const options = desktopSpeechModelHostOptions();
-  if (!options.supported) return null;
+  if (!options.supported()) return null;
   const host = createDesktopDictationHost(options);
-  if (!(await host.isInstalled(DEFAULT_SPEECH_MODEL))) return null;
+  const model = desktopSpeechModel();
+  if (!(await host.isInstalled(model))) return null;
   return {
-    directory: join(options.modelsDir, DEFAULT_SPEECH_MODEL.id),
-    architecture: DEFAULT_SPEECH_MODEL.architecture,
+    directory: join(options.modelsDir, model.id),
+    architecture: model.architecture,
   };
+}
+
+/**
+ * The directory of this version's verified voices, or null when none is
+ * installed or voice features are off. The speech engine is only ever
+ * given a directory whose marker matches the manifest.
+ */
+export async function resolveInstalledVoiceModel(): Promise<string | null> {
+  const options = desktopVoiceModelHostOptions();
+  if (!options.supported()) return null;
+  const host = createDesktopDictationHost(options);
+  if (!(await host.isInstalled(DEFAULT_VOICE_MODEL))) return null;
+  return join(options.modelsDir, DEFAULT_VOICE_MODEL.id);
 }

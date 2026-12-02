@@ -13,9 +13,16 @@ export interface DesktopFilesGuestGate {
   readonly captureAccess: () => () => boolean;
 }
 
-/** Host authentication stays in the existing singleton gate; files are never retained. */
+/**
+ * Host authentication stays in the existing singleton gate; files are never
+ * retained. Only a cloud chat's files, which Canopy Cloud holds, need an
+ * account; the shared-container viewer gates itself. Pass
+ * `requireAccount: false` for files on this computer, which then always
+ * count as `signed-in` while keeping the scope fence.
+ */
 export function useDesktopFilesGuestGate(
   scope?: string,
+  { requireAccount = true }: { readonly requireAccount?: boolean } = {},
 ): DesktopFilesGuestGate {
   const account = useTryItAccount();
   const [settledAccount, setSettledAccount] = useState(account);
@@ -28,8 +35,11 @@ export function useDesktopFilesGuestGate(
   }
   // Routine account refreshes briefly report loading. Keep the confirmed
   // identity so they neither cancel a picker nor ask a signed-in user to sign in.
-  const { status, accountId } =
-    account.status === 'loading' ? settledAccount : account;
+  const { status, accountId } = !requireAccount
+    ? { status: 'signed-in' as const, accountId: null }
+    : account.status === 'loading'
+      ? settledAccount
+      : account;
   const activation = useRef({ status, accountId, scope });
   useLayoutEffect(() => {
     const current = { status, accountId, scope };

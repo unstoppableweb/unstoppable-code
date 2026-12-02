@@ -130,7 +130,7 @@ export const projectDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     projectId: {
       type: 'string',
       description:
-        'Explicit canonical project target from projects.list, for projects.* actions only.',
+        'Explicit canonical project target from projects.list, for projects.* and bots.monitor.* actions only.',
     },
     ...PROJECT_READ_JSON_PROPERTIES,
     queueForSetup: {

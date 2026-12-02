@@ -1,12 +1,9 @@
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type {
   TelemetrySharingPreferences,
   TelemetrySharingVisibility,
 } from '@canopy/desktop-shared/types';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   Notice,
-  SettingsLockedLabel,
   SettingsMarkLabel,
   SettingsSelect,
 } from '@canopy/ui-shared/components';
@@ -17,7 +14,6 @@ import {
   MessagesSquare,
   ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { DataSharingFeaturePills } from '@canopy/ui-shared/components/DataSharingFeaturePills';
 import {
   DATA_SHARING_PREREQUISITE_SCOPE,
   dataSharingDependencyNote,
@@ -48,10 +44,11 @@ const DATA_TYPE_MARKS: Readonly<
 };
 
 /**
- * Agent Ledger entries sync under the Session summaries choice (LD02), so
- * that row says so while the Ledger is available.
+ * A kind shared with the organization can be opened by its owners; the row
+ * says so in one line while it is shared there.
  */
-const LEDGER_SHARING_NOTE = 'Also covers Feed entries.';
+const ORGANIZATION_ACCESS_NOTE =
+  "Your organization's owners can view and download it.";
 
 const SHARE_ACTIVITY_LABEL = 'Share activity';
 /** The row's one line while no single visibility is chosen (Off, Custom). */
@@ -168,9 +165,6 @@ export function TelemetrySharingControls({
   status,
   problem,
 }: TelemetrySharingControlsProps): JSX.Element {
-  const ledgerEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
-  );
   const [customChosen, setCustomChosen] = useState(false);
   // Persist edits from the stored preference so display-only org locks are
   // never baked into storage; fall back to `value` when no raw value is supplied.
@@ -330,12 +324,19 @@ export function TelemetrySharingControls({
               shared &&
               !prerequisiteShared &&
               dataType.key !== DATA_SHARING_PREREQUISITE_SCOPE;
-            const accessNote = dataSharingOrganizationAccessNote(dataType.key);
-            const lockNote = isLocked
-              ? lockValue === 'off'
-                ? blockedTooltip
-                : lockTooltip
-              : undefined;
+            const lockNote =
+              isLocked && lockOrganizationName
+                ? `${lockValue === 'off' ? 'Turned off by' : 'Required by'} ${lockOrganizationName}.`
+                : isLocked
+                  ? ((lockValue === 'off' ? blockedTooltip : lockTooltip) ??
+                    null)
+                  : null;
+            const note =
+              lockNote ??
+              (shared &&
+              dataSharingOrganizationAccessNote(dataType.key) !== null
+                ? ORGANIZATION_ACCESS_NOTE
+                : null);
             return (
               // The wrapper is the group's row: it carries the lock state the
               // row itself has no attribute for.
@@ -345,41 +346,24 @@ export function TelemetrySharingControls({
                 data-locked={isLocked ? 'true' : undefined}
               >
                 <SettingsRow
+                  // Minimal, like the other settings rows (Daniil,
+                  // 2026-11-30): the kind's name, what it is, and at most one
+                  // note: who enforces a locked kind, or that the
+                  // organization's owners can open what it shares.
                   label={
                     <SettingsMarkLabel
                       mark={DATA_TYPE_MARKS[dataType.key]}
-                      title={
-                        <SettingsLockedLabel
-                          label={dataType.label}
-                          reason={
-                            isLocked && lockOrganizationName
-                              ? `${lockValue === 'off' ? 'Turned off by' : 'Required by'} ${lockOrganizationName}`
-                              : null
-                          }
-                          dataTestId={`telemetry-sharing-lock-badge-${dataType.key}`}
-                        />
-                      }
+                      title={dataType.label}
                       subtitle={
                         <>
                           <span className="block">{dataType.description}.</span>
-                          {ledgerEnabled && dataType.key === 'summaries' ? (
+                          {note !== null ? (
                             <span
                               className="block"
-                              data-testid="telemetry-sharing-ledger-note"
+                              data-testid={`telemetry-sharing-note-${dataType.key}`}
                             >
-                              {LEDGER_SHARING_NOTE}
+                              {note}
                             </span>
-                          ) : null}
-                          {accessNote ? (
-                            <span
-                              className="block"
-                              data-testid={`telemetry-sharing-owner-access-note-${dataType.key}`}
-                            >
-                              {accessNote}
-                            </span>
-                          ) : null}
-                          {lockNote ? (
-                            <span className="block">{lockNote}</span>
                           ) : null}
                         </>
                       }
@@ -405,32 +389,16 @@ export function TelemetrySharingControls({
                     />
                   }
                 >
-                  {/*
-                    Unlike the org admin card, a member's setting always has a
-                    consequence, so the pills render on every row rather than
-                    only on the rows an org has an opinion about.
-                    `includeEnforcementOnly` is false because run sharing
-                    bypasses the ambient gate: claiming the member's own
-                    Transcripts-off turns off Shared runs would be a lie.
-                    They sit under the row's text, past the mark column.
-                  */}
-                  <div className="flex flex-col gap-2 pl-8 empty:hidden">
-                    <DataSharingFeaturePills
-                      scope={dataType.key}
-                      sharing={shared}
-                      includeEnforcementOnly={false}
-                      tone="quiet"
-                      dataTestId={`telemetry-sharing-features-${dataType.key}`}
-                    />
-                    {showDependencyNote ? (
-                      <p
-                        className="text-xs fg-warning"
-                        data-testid={`telemetry-sharing-dependency-note-${dataType.key}`}
-                      >
-                        {dataSharingDependencyNote(dataType.key)}
-                      </p>
-                    ) : null}
-                  </div>
+                  {/* Only when sharing is set up so that it uploads nothing:
+                      under the row's text, past the mark column. */}
+                  {showDependencyNote ? (
+                    <p
+                      className="pl-8 text-xs fg-warning"
+                      data-testid={`telemetry-sharing-dependency-note-${dataType.key}`}
+                    >
+                      {dataSharingDependencyNote(dataType.key)}
+                    </p>
+                  ) : null}
                 </SettingsRow>
               </div>
             );

@@ -7,9 +7,6 @@
 // panel lifecycle coordinator, and the Pick & Polish attachment flow. Mounted
 // once (idempotently) by Browser panel surfaces.
 
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-// Type only: the module itself loads lazily, on the first interaction.
-import type * as BrowserPanelSync from '@/lib/panels/browser-panel-sync';
 import type {
   BrowserEvent,
   BrowserHandoff,
@@ -75,27 +72,6 @@ function isCurrentBrowserEvent(event: BrowserEvent): boolean {
   );
 }
 
-/**
- * The panel-sync module, resolved once: the interaction event fires on every
- * pointerdown and keydown in a page, so it never re-imports per event.
- */
-let browserPanelSync: Promise<typeof BrowserPanelSync> | null = null;
-
-/** Focuses the panel group of a page the person clicked or typed in. */
-function focusInteractedBrowserGroup(browserId: string): void {
-  browserPanelSync ??= import('@/lib/panels/browser-panel-sync');
-  void browserPanelSync
-    .then(
-      ({ focusBrowserPanelGroup }) => focusBrowserPanelGroup(browserId),
-      (error: unknown) => {
-        // A failed chunk load is retried on the next interaction.
-        browserPanelSync = null;
-        reportClientAppError(error);
-      },
-    )
-    .catch(reportClientAppError);
-}
-
 function handleBrowserEvent(event: BrowserServiceEvent): void {
   if (event.type === 'handoff-requested' || event.type === 'handoff-released') {
     // Ordered by main's handoff revision, not by runtime generation: a release
@@ -140,7 +116,6 @@ function handleBrowserEvent(event: BrowserServiceEvent): void {
       return;
     case 'user-interaction':
       noteBrowserUserInteraction();
-      focusInteractedBrowserGroup(event.browserId);
       return;
     case 'find-result':
       // Native find-in-page counts (CAN-3048); consumed by the find bar.

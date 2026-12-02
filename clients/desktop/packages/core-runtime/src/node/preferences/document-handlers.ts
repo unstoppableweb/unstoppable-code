@@ -30,7 +30,10 @@ import type {
   DaemonStoredPreferences,
 } from './daemon-document';
 import { PreferencesRecoveryRequiredError } from './errors';
-import { readLegacyClientLocal } from './legacy-client-local';
+import {
+  legacyClientLocalOf,
+  readLegacyClientLocal,
+} from './legacy-client-local';
 
 /*
  * The preferences document operations on the daemon's module (CAN-7956).
@@ -168,6 +171,25 @@ function operationError(error: unknown): unknown {
   return error;
 }
 
+/**
+ * A `usageData` patch is a record of switches. The codec turns anything
+ * else into on, and the consent journal then lifts the stored opt-out
+ * (CAN-8592), so it is refused before any byte.
+ */
+function assertUsageDataPatch(patch: Record<string, unknown>): void {
+  if (!('usageData' in patch)) return;
+  const { usageData } = patch;
+  if (
+    isRecord(usageData) &&
+    Object.values(usageData).every((choice) => typeof choice === 'boolean')
+  )
+    return;
+  throw refusal(
+    'invalid_argument',
+    'Usage data choices must each be on or off.',
+  );
+}
+
 /** A settled answer a keyed retry replays; anything else may run again. */
 function isFinal(error: unknown): boolean {
   return (
@@ -195,7 +217,12 @@ export function createCoreConfigDocumentHandlers(
   const updates = keyed<ConfigDocumentUpdateResult>();
   const ownerUpdates = keyed<ConfigDocumentGetResult>();
 
-  /** Every answer: the stored record and its projection (CAN-8045). */
+  /**
+   * Every answer: the stored record and its projection (CAN-8045). Whole,
+   * `gitExecutablePath` included: it is this machine's document, and main
+   * reads the member's Git choice back from it (`git-executable.ts`, the
+   * pipeline environment, Settings). Stripped, it would read as cleared.
+   */
   const documentOf = (
     stored: DaemonStoredPreferences,
   ): ConfigDocumentGetResult => {
@@ -216,6 +243,7 @@ export function createCoreConfigDocumentHandlers(
     expectedRevision: ConfigDocumentRevision | undefined,
     context: Context,
   ): Promise<ConfigDocumentGetResult> => {
+    assertUsageDataPatch(patch);
     let previous: DaemonStoredPreferences | undefined;
     try {
       const change = await repository.update(
@@ -275,7 +303,13 @@ export function createCoreConfigDocumentHandlers(
   return {
     queries: {
       'core.config.document.get': async () => {
-        const document = documentOf(await repository.read('persisted'));
+        const served = await repository.readServed('persisted');
+        // Judged on this same read: authority never comes from another one.
+        const document = {
+          ...documentOf(served.preferences),
+          ...(served.provisional && { restoreHeld: true as const }),
+          legacyClientLocal: legacyClientLocalOf(served),
+        };
         // After the read, so a recovery it latched reads as unconfirmed. A
         // choice that can't be proven never fails the document read: the
         // field is left out, which the client reads as `unconfirmed`.

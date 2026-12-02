@@ -132,11 +132,11 @@ export function ParentSelect({
   );
 
   return (
-    // The group's Name field is a text field: both take the 208px field
-    // width so their edges line up.
+    // The dialog's fields all fill its width, so the Name field, this
+    // dropdown and the variables share both edges (Daniil, 2026-11-30).
     <SettingsSelect
       id={id}
-      width="field"
+      width="fill"
       options={options}
       value={value ?? ''}
       onValueChange={(next) => onChange(next.length === 0 ? null : next)}

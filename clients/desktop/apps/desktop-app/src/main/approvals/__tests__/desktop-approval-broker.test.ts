@@ -151,12 +151,14 @@ function open(
   options: {
     revalidate?: () => Promise<ApprovalRevalidation>;
     timeoutMs?: number;
+    localWindowOnly?: boolean;
   } = {},
 ): Promise<Awaited<ReturnType<typeof requestApprovalDecision>>> {
   return requestApprovalDecision({
     sessionKey: SESSION,
     event: EVENT,
     getWindow,
+    localWindowOnly: options.localWindowOnly,
     revalidate:
       options.revalidate ??
       ((): Promise<ApprovalRevalidation> => Promise.resolve('prompt')),
@@ -478,6 +480,28 @@ describe('desktop approvals through the core broker', () => {
     await expect(mainDecision).resolves.toMatchObject({ kind: 'decision' });
     rejectAllApprovalsForSession(SESSION);
     await expect(advisorDecision).rejects.toThrow(ApprovalRequestEndedError);
+  });
+
+  it('local-only requests reject mirrored answers without settling', async () => {
+    const window = mainWindow;
+    if (!window) throw new Error('no window');
+    const decision = open(() => window, { localWindowOnly: true });
+    const [card] = requestsTo(window);
+    const respond = (id: string, owners: object[]): boolean =>
+      resolveApproval(
+        card?.requestId ?? '',
+        ALLOW,
+        { id, owners },
+        IDENTITY,
+        card?.policyRevision,
+      );
+
+    expect(respond('bridge', [{}, window.webContents])).toBe(false);
+    expect(respond('local', [window.webContents])).toBe(true);
+    await expect(decision).resolves.toMatchObject({
+      kind: 'decision',
+      by: 'client',
+    });
   });
 
   it('a dismiss denies at any revision', async () => {

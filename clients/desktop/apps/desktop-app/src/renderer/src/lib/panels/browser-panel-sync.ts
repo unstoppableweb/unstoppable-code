@@ -286,51 +286,6 @@ export function findBrowserPanelBindings(
   return bindings;
 }
 
-/**
- * The page {@link focusBrowserPanelGroup} last settled, and the layouts it
- * left. The store replaces `layouts` on every change, so the same object
- * means nothing has moved since.
- */
-let lastFocusedBrowser: {
-  readonly browserId: string;
-  readonly layouts: object;
-} | null = null;
-
-/**
- * Makes the group showing `browserId` the layout's focused group after a
- * click or key press in its page (CAN-8222), which happens in a native view
- * and never reaches the group's own mousedown. The top row's Share follows
- * it. Logical focus only: no DOM or native keyboard focus moves, so typing
- * in the page keeps working. A group already at the head of the MRU, or a
- * browser with no panel (closed mid-event), is a no-op, so a keystroke never
- * writes the store. A docked or popped-out browser focuses its group in its
- * own auxiliary layout, which no top row hosts. Repeat events for the same
- * page with no layout change in between skip the walk entirely.
- */
-export function focusBrowserPanelGroup(browserId: string): void {
-  const store = usePanelLayoutStore.getState();
-  if (
-    lastFocusedBrowser?.browserId === browserId &&
-    lastFocusedBrowser.layouts === store.layouts
-  )
-    return;
-  for (const { layoutKey, groupId, panelId } of findBrowserPanelBindings(
-    browserId,
-  )) {
-    // Read per binding: an earlier focus in this loop replaced `layouts`.
-    const layout = usePanelLayoutStore.getState().layouts[layoutKey];
-    if (layout === undefined) continue;
-    if (layout.groups[groupId]?.activePanelId !== panelId) continue;
-    if (layout.mruGroupIds[0] === groupId && layout.activeGroupId === groupId)
-      continue;
-    store.focusGroup(layoutKey, groupId);
-  }
-  lastFocusedBrowser = {
-    browserId,
-    layouts: usePanelLayoutStore.getState().layouts,
-  };
-}
-
 /** Closes every panel bound to `browserId`; returns whether any existed. */
 function closeBoundBrowserPanels(browserId: string): boolean {
   const bindings = findBrowserPanelBindings(browserId);

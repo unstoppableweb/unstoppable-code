@@ -1,16 +1,25 @@
 import type {
+  BotMonitoredTask,
+  BotMonitorStopOutcome,
+  BotMonitorsSnapshot,
   BotsArchiveProgress,
   BotsArchiveResult,
   BotsClient,
+  BotsEditRequest,
+  BotsNewBotRequest,
+  BotsNewBotResult,
   BotsSnapshot,
   BotsWriteFailureReason,
   BotsWriteResult,
+  OrchestratorSettingsDraftClient,
 } from '@canopy/app-core';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BotArchiveProgressResultSchema,
   BotArchiveResultSchema,
   BotListResultSchema,
+  BotMonitorStopResultSchema,
+  BotMonitorsListResultSchema,
   BotResultSchema,
   type BotOperationErrorReason,
   type CanopyErrorPayload,
@@ -21,13 +30,72 @@ import {
   isLabsExperimentEnabled,
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
+import { detectChatStoreSurface } from '@/stores/chat/surface';
+
+/**
+ * A custom Bot's instructions and chat retention through main's window
+ * route (`bots:settings:*`, CAN-7405), shaped as the Orchestrator's settings
+ * draft client so Bot settings reuse the same draft. Failures reject, as the
+ * Orchestrator's do, and the draft shows them.
+ */
+export function createDesktopBotSettingsDraftClient(
+  botId: string,
+): OrchestratorSettingsDraftClient {
+  const route = (): NonNullable<typeof window.api>['bots'] => {
+    const bots = window.api?.bots;
+    if (!bots) throw new Error('Bot settings are not available here.');
+    return bots;
+  };
+  return {
+    loadInstructions: async () =>
+      (await route().loadSettings({ botId })).instructions,
+    loadRetention: async () => {
+      const settings = await route().loadSettings({ botId });
+      return {
+        archiveRetentionDays: settings.archiveRetentionDays,
+        autoArchiveDays: settings.autoArchiveDays,
+      };
+    },
+    saveInstructions: async (draft) => {
+      const saved = await route().saveSettings({
+        botId,
+        kind: 'instructions',
+        content: draft.content,
+        revision: draft.revision,
+      });
+      if (saved.kind !== 'instructions')
+        throw new Error('Unexpected Bot settings reply.');
+      return saved.revision;
+    },
+    saveRetention: async (patch) => {
+      const saved = await route().saveSettings({
+        botId,
+        kind: 'retention',
+        ...(patch.archiveRetentionDays === undefined
+          ? {}
+          : { archiveRetentionDays: patch.archiveRetentionDays }),
+        ...(patch.autoArchiveDays === undefined
+          ? {}
+          : { autoArchiveDays: patch.autoArchiveDays }),
+      });
+      if (saved.kind !== 'retention')
+        throw new Error('Unexpected Bot settings reply.');
+      return {
+        archiveRetentionDays: saved.archiveRetentionDays,
+        autoArchiveDays: saved.autoArchiveDays,
+      };
+    },
+  };
+}
 
 const UNAVAILABLE: BotsSnapshot = { status: 'unavailable' };
 
 /**
  * The generic registry writes (create, update, pins, delete) need
  * `core.bots.write`, which no renderer holds: they are refused here, never
- * sent, and never written locally. Their callers are BOTS-26 and BOTS-27.
+ * sent, and never written locally. The person's New Bot goes through main's
+ * window route instead (`newBot`, CAN-7405), and so do Bot settings' edit and
+ * delete (`editBot`, `deleteBot`).
  */
 const WRITE_UNAVAILABLE: BotsWriteResult = {
   ok: false,
@@ -77,7 +145,8 @@ function botsExperimentEnabled(): boolean {
  * the person's sidebar placement writes `core.bots.placement.update` and
  * `.pins.set` (BOTS-08), which the main renderer reaches under the narrow
  * `core.bots.placement.write` grant, and Archive and Unarchive (BOTS-56)
- * under `core.bots.archive.write`. Never throws: reads answer
+ * under `core.bots.archive.write`, and the Bot monitor listing and Stop
+ * monitoring (BOTS-21) under `core.bots.monitors.write`. Never throws: reads answer
  * `unavailable` while the `bots` Labs experiment is off or when the read
  * fails, so shared UI renders as it does without Bots; writes answer a typed
  * failure and are never applied locally.
@@ -210,6 +279,81 @@ export function createDesktopBotsClient(): BotsClient {
       }
     },
     create: () => Promise.resolve(WRITE_UNAVAILABLE),
+    newBot: async (request: BotsNewBotRequest): Promise<BotsNewBotResult> => {
+      const route = window.api?.bots;
+      if (!route || !botsExperimentEnabled())
+        return { ok: false, reason: 'unavailable' };
+      try {
+        const reply = await route.create({
+          idempotencyKey: request.idempotencyKey,
+          name: request.name,
+          description: request.description,
+          ...(request.glyph === undefined ? {} : { glyph: request.glyph }),
+          pins: [...request.pins],
+          ...(request.instructions === undefined
+            ? {}
+            : { instructions: request.instructions }),
+        });
+        if (!reply.ok) return { ok: false, reason: reply.reason };
+        // Main tells every window after the commit (`bots:changed`); this
+        // window re-reads at once too.
+        notify();
+        return {
+          ok: true,
+          bot: reply.bot,
+          instructionsSaved: reply.instructionsSaved,
+        };
+      } catch (error) {
+        reportClientAppError(error);
+        return { ok: false, reason: 'offline' };
+      }
+    },
+    editBot: async (request: BotsEditRequest): Promise<BotsWriteResult> => {
+      const route = window.api?.bots;
+      if (!route || !botsExperimentEnabled())
+        return { ok: false, reason: 'unavailable' };
+      try {
+        const reply = await route.edit({
+          botId: request.botId,
+          expectedRevision: request.expectedRevision,
+          idempotencyKey: request.idempotencyKey,
+          ...(request.name === undefined ? {} : { name: request.name }),
+          ...(request.description === undefined
+            ? {}
+            : { description: request.description }),
+          ...(request.glyph === undefined ? {} : { glyph: request.glyph }),
+          ...(request.pins === undefined ? {} : { pins: [...request.pins] }),
+        });
+        // Part of an edit may have landed even when another part failed:
+        // re-read the snapshot either way, so a retry sends what's left.
+        notify();
+        return reply.ok
+          ? { ok: true, bot: reply.bot }
+          : { ok: false, reason: reply.reason };
+      } catch (error) {
+        reportClientAppError(error);
+        notify();
+        return { ok: false, reason: 'offline' };
+      }
+    },
+    deleteBot: async (botId: string): Promise<BotsArchiveResult> => {
+      const route = window.api?.bots;
+      if (!route || !botsExperimentEnabled())
+        return { ok: false, reason: 'unavailable', message: null };
+      try {
+        const reply = await route.delete({ botId });
+        notify();
+        return reply.ok
+          ? { ok: true, bot: reply.bot }
+          : { ok: false, reason: reply.reason, message: reply.message };
+      } catch (error) {
+        reportClientAppError(error);
+        notify();
+        return { ok: false, reason: 'offline', message: null };
+      }
+    },
+    botSettings: (botId: string): OrchestratorSettingsDraftClient =>
+      createDesktopBotSettingsDraftClient(botId),
     update: () => Promise.resolve(WRITE_UNAVAILABLE),
     setPins: () => Promise.resolve(WRITE_UNAVAILABLE),
     updatePlacement: (params) =>
@@ -245,6 +389,77 @@ export function createDesktopBotsClient(): BotsClient {
         return { status: 'unavailable' };
       }
     },
+    monitors: async (): Promise<BotMonitorsSnapshot> => {
+      const relay = window.canopyCore;
+      if (!relay || !botsExperimentEnabled()) return { status: 'unavailable' };
+      try {
+        const reply = await relay.invoke({
+          kind: 'request',
+          method: 'core.bots.monitors.list',
+          params: {},
+        });
+        // Only a host without monitors (Bots off in main) has none to show;
+        // any other refusal is a failed read, never an empty list.
+        if (!reply.ok)
+          return reply.error.kind === 'capability_unavailable'
+            ? { status: 'unavailable' }
+            : { status: 'failed' };
+        const parsed = BotMonitorsListResultSchema.safeParse(reply.value);
+        if (!parsed.success) {
+          reportClientAppError(parsed.error);
+          return { status: 'failed' };
+        }
+        return { status: 'ready', monitors: parsed.data.monitors };
+      } catch (error) {
+        reportClientAppError(error);
+        return { status: 'failed' };
+      }
+    },
+    stopMonitor: async (params): Promise<BotMonitorStopOutcome> => {
+      const relay = window.canopyCore;
+      if (!relay || !botsExperimentEnabled())
+        return { ok: false, reason: 'unavailable' };
+      try {
+        const reply = await relay.invoke({
+          kind: 'request',
+          method: 'core.bots.monitors.stop',
+          params: {
+            botId: params.botId,
+            projectId: params.projectId,
+            taskId: params.taskId,
+          },
+        });
+        if (!reply.ok)
+          return {
+            ok: false,
+            reason:
+              reply.error.kind === 'deadline_exceeded'
+                ? 'offline'
+                : botsWriteFailureReason(reply.error),
+          };
+        const parsed = BotMonitorStopResultSchema.safeParse(reply.value);
+        if (!parsed.success) {
+          reportClientAppError(parsed.error);
+          return { ok: false, reason: 'unavailable' };
+        }
+        return { ok: true, state: parsed.data.state };
+      } catch (error) {
+        reportClientAppError(error);
+        return { ok: false, reason: 'offline' };
+      }
+    },
+    // The Bot window cannot show a project's task, so its listings offer
+    // no Open (CAN-8332). Loaded on first use: it reaches the chat stores.
+    ...(detectChatStoreSurface() === 'app-advisor'
+      ? {}
+      : {
+          openMonitoredTask: (task: BotMonitoredTask): void => {
+            void import('./open-monitored-task').then(
+              (module) => module.openMonitoredTask(task),
+              reportClientAppError,
+            );
+          },
+        }),
     subscribe: (listener) => {
       // Re-read after this window's own writes, after main commits any
       // registry change (the proposal card, an agent action), when the

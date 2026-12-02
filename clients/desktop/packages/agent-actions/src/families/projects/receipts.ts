@@ -60,4 +60,15 @@ export type CreatedTaskChatReceipt = {
   /** The selected Agent's id, when the selected model is an Agent. */
   agentId?: string;
   input?: AcceptedInputReceipt;
+  /**
+   * BOTS-21: present when a Bot created the task. `started` means the Bot now
+   * receives the task's updates in its Primary chat; otherwise `message`
+   * says why it does not. The task exists either way.
+   */
+  monitoring?: TaskMonitoringReceipt;
 };
+
+/** Whether a Bot that created a task monitors it (BOTS-21). */
+export type TaskMonitoringReceipt =
+  | { state: 'started' }
+  | { state: 'not_started'; message: string };

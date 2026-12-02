@@ -4,14 +4,14 @@ import type {
 } from '@canopy/protocol/organizations';
 import type { PersonalOrganizationUpgradeFailure } from '@canopy/app-state/personal-organization-upgrade';
 
-/** Copy for promoting Personal into a team and inviting into it (CAN-3706). */
+/** Copy for promoting Personal into an organization and inviting into it (CAN-3706). */
 export const TEAM_UPGRADE_COPY = {
-  createTitle: 'Create a team',
-  inviteTitle: 'Invite a teammate',
-  inviteTeamTitle: 'Invite your team',
+  createTitle: 'Create an organization from Personal',
+  inviteTitle: 'Invite someone',
+  inviteTeamTitle: 'Invite people',
   description:
     'Work together in one shared place. Teammates see the projects you include and use the same settings.',
-  nameLabel: 'Team name',
+  nameLabel: 'Organization name',
   namePlaceholder: 'Acme',
   projectsLegend: 'Projects to include',
   projectsLoading: 'Loading your projects…',
@@ -26,20 +26,20 @@ export const TEAM_UPGRADE_COPY = {
   projectsSkipped:
     'Continuing without projects. You can add them from the desktop app later.',
   projectsUnavailable:
-    'To include projects, create the team from the desktop app. You can also add them later.',
-  multiRepoHint: 'Moves after its repositories are in the team',
+    'To include projects, create the organization from the desktop app. You can also add them later.',
+  multiRepoHint: 'Moves after its repositories are in the organization',
   inviteLabel: 'Invite by email',
   inviteOptionalLabel: 'Invite by email (optional)',
   inviteMoreLabel: 'Invite more people',
   inviteMoreSubmit: 'Invite',
-  createSubmit: 'Create team',
-  createAndInviteSubmit: 'Create team and invite',
-  creating: 'Creating team…',
+  createSubmit: 'Create organization',
+  createAndInviteSubmit: 'Create organization and invite',
+  creating: 'Creating organization…',
   inviteSubmit: 'Send invite',
   inviting: 'Sending invite…',
   manage: 'Manage',
-  createAnotherTeam: 'Create another team',
-  restartUnavailable: "Couldn't open a new team setup. Try again.",
+  createAnotherTeam: 'Create another organization',
+  restartUnavailable: "Couldn't open a new organization setup. Try again.",
   retryProjects: 'Try projects again',
   checkAgain: 'Check again',
   retryInvite: 'Try the invite again',
@@ -96,7 +96,7 @@ export function projectOutcomeLabel(
     case 'moved':
       return `Moved to ${team}`;
     case 'converted-private':
-      return 'Moved, not shared with the team yet';
+      return 'Moved, not shared with the organization yet';
     case 'not-personal':
       return 'No longer in Personal';
     case 'workspace-not-found':
@@ -164,23 +164,23 @@ export function promotionFailureMessage(
 ): string {
   switch (failure.code) {
     case 'rate_limited':
-      return "Couldn't create the team right now. Wait a moment, then try again.";
+      return "Couldn't create the organization right now. Wait a moment, then try again.";
     case 'creation_disabled':
-      return "Teams can't be created for this account yet.";
+      return "Organizations can't be created for this account yet.";
     case 'not_found':
     case 'forbidden':
-      return "Couldn't create the team. Only the owner of Personal can turn it into a team.";
+      return "Couldn't create the organization. Only the owner of Personal can turn it into an organization.";
     case 'operation_conflict':
     case 'conflict':
-      return "Couldn't create the team because another change is in progress. Try again.";
+      return "Couldn't create the organization because another change is in progress. Try again.";
     case 'invalid_request':
-      return 'Enter a team name of up to 256 characters.';
+      return 'Enter an organization name of up to 256 characters.';
     default:
-      return "Couldn't create the team. Try again.";
+      return "Couldn't create the organization. Try again.";
   }
 }
 
 export function conversionFailureMessage(code?: string | null): string {
   if (code === 'invalid-canopy-json') return INVALID_CONFIG_MESSAGE;
-  return "Couldn't reach the desktop app to move projects. The team is ready; retry the projects when the desktop app is open.";
+  return "Couldn't reach the desktop app to move projects. The organization is ready; retry the projects when the desktop app is open.";
 }

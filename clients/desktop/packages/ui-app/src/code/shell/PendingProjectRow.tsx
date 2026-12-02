@@ -117,7 +117,7 @@ export function PendingProjectRow({
               masked in session replay. */}
           <div
             id={titleId}
-            className={`truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
+            className={`truncate-fade text-s fg-primary ${REPLAY_MASK_CLASS}`}
             title={project.name}
           >
             {project.name}

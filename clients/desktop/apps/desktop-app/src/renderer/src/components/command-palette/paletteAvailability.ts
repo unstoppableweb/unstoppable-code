@@ -21,10 +21,20 @@ export interface PaletteCommandAvailability {
 }
 
 export function getPaletteCommandAvailability(
-  selectedWorktree: { projectId: string; worktreeId: string } | null,
-  selectedWorktreeKey: string | null,
+  localSelectedWorktree: { projectId: string; worktreeId: string } | null,
+  localSelectedWorktreeKey: string | null,
   shownProjectId: string | null = shownTaskProjectId(useChatStore.getState()),
 ): PaletteCommandAvailability {
+  // The task the window shows, on any computer: a task on another computer
+  // is held in the paired chat selection (CAN-8568). The CAN-7769 table then
+  // drops the commands it can't serve.
+  const selectedWorktree =
+    localSelectedWorktree ?? useChatStore.getState().pairedChatSelection;
+  const selectedWorktreeKey =
+    localSelectedWorktreeKey ??
+    (selectedWorktree === null
+      ? null
+      : `${selectedWorktree.projectId}/${selectedWorktree.worktreeId}`);
   const isCowork =
     selectedWorktree !== null && isCoworkChatTarget(selectedWorktree.projectId);
   const activeTabId =

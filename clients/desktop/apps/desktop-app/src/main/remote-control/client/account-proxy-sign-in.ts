@@ -83,7 +83,7 @@ const PROVIDER_LABELS: Readonly<Record<AccountProxySignInProvider, string>> = {
  * `RpcPublicError` and reach the computer that asked for the sign-in.
  */
 export class AccountProxySignInPortBusyError extends RpcPublicError {
-  readonly code = 'account_proxy_sign_in_port_busy';
+  override readonly code = 'account_proxy_sign_in_port_busy';
   constructor(provider: AccountProxySignInProvider, port: number) {
     const label = PROVIDER_LABELS[provider];
     super(

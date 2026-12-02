@@ -11,6 +11,9 @@ import {
   botsListActionSchema,
   botsListTaskChatsActionSchema,
   botsListTasksActionSchema,
+  botsMonitorListActionSchema,
+  botsMonitorStartActionSchema,
+  botsMonitorStopActionSchema,
   botsProposeActionSchema,
   botsReadHistoryActionSchema,
   botWriteActionSchema,
@@ -25,7 +28,7 @@ const BOT_ID_FIELD = field(
   'Canonical bot ID returned by bots.list.',
 );
 const BOT_PRIMARY_ADDRESS_NOTE =
-  "For custom Bots, chatId: 'primary' names the Bot's current Primary chat. Primary rows have role: 'primary' and taskId: 'home'; taskId: 'home' is not a Task.";
+  "chatId: 'primary' names the Bot's current Primary chat: a custom Bot's, or the Orchestrator's (app_advisor) while the Bots experiment is on. Primary rows have role: 'primary' and taskId: 'home'; taskId: 'home' is not a Task.";
 const BOT_LIST_PAGE_FIELDS: readonly AgentActionField[] = [
   field(
     'query',
@@ -103,6 +106,25 @@ const BOT_PROPOSE_NOTES: readonly string[] = [
   'Names, pins and limits are checked now and again on accept. Pins name only projects this caller may discover. A stale expectedRevision is refused when the person accepts, not now; read the Bot first with bots.get and pass its revision unchanged, never a guess.',
   'Proposals expire after 24 hours or when this chat is archived. Each chat may hold at most 5 open proposals (quota_exceeded). An unknown, deleted or unavailable Bot returns unknown_bot. Project agents need the Orchestrator access setting; available only while the Bots experiment is on.',
 ];
+const BOT_MONITOR_NOTES: readonly string[] = [
+  'Bot agents only, for their own monitors; other callers get unsupported_action. Available only while the Bots experiment is on and the Bot has a Primary chat.',
+  "A monitored task sends its finished chat turns and its archive or deletion to this Bot's Primary chat as one batched update at most once a minute, newest state per task. Reply [SILENCE] when no action is needed.",
+  'A project task this Bot creates with projects.create_task is monitored automatically. Monitoring ends when the task is archived or deleted, when it is stopped, or when the Bot is archived. A Bot monitors at most 100 tasks; start returns limit_reached past that.',
+];
+const MONITOR_TARGET_FIELDS: readonly AgentActionField[] = [
+  field(
+    'projectId',
+    'string',
+    true,
+    'Canonical project ID from projects.list; never a Bot project.',
+  ),
+  field(
+    'taskId',
+    'string',
+    true,
+    'Canonical task ID from projects.list_tasks.',
+  ),
+];
 const BOT_REGISTRY_LIST_FIELDS: readonly AgentActionField[] = [
   field(
     'pinnedToProjectId',
@@ -114,7 +136,7 @@ const BOT_REGISTRY_LIST_FIELDS: readonly AgentActionField[] = [
 const BOT_REGISTRY_LIST_NOTES: readonly string[] = [
   "With the registry capability enabled, every row includes kind ('default' for the Orchestrator or 'custom' for a user-created Bot), description (a string or null), scope ('default' for the default Bot, 'global' for a custom Bot with no caller-visible pins, otherwise 'pinned'), ordered pins ({ projectId, name } for only projects this caller may discover), the raw showInSidebar preference, and revision (the Bot's registry revision, which bots.propose update takes as expectedRevision).",
   'The list labels the default Bot Default, a custom Bot with no caller-visible pins Global, and a custom Bot with visible pins Pinned to projects. Pinning is placement, not authority: it may add project context but never grants access.',
-  'The `capabilities` object reports `listTasks`, `readChats`, `sendMessages`, `createTasks`, `createChats`, and `watchChats`. Custom Bots report `listTasks`, `readChats`, `createTasks`, `createChats`, and `watchChats` as available; `sendMessages` stays unavailable until a custom Bot can run; `taskCount` is a count when available and `null` when it cannot be provided; `null` is not zero.',
+  'The `capabilities` object reports `listTasks`, `readChats`, `sendMessages`, `createTasks`, `createChats`, and `watchChats`. Custom Bots report all six as available; `taskCount` is a count when available and `null` when it cannot be provided; `null` is not zero.',
   'cursor_expired and cursor_context_changed require restarting from the first page without a cursor. Keep filters, sort, and order unchanged during continuation.',
 ];
 const BOT_READ_NOTES: readonly string[] = [
@@ -204,6 +226,52 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     notes: BOT_PROPOSE_NOTES,
   },
   {
+    type: 'bots.monitor.list',
+    category: 'bots',
+    summary:
+      'List the project tasks this Bot monitors, with how each monitor started.',
+    fields: [],
+    example: botsMonitorListActionSchema.parse({ type: 'bots.monitor.list' }),
+    keywords: ['bots', 'monitor', 'monitoring', 'watch', 'tasks', 'list'],
+    notes: [
+      'Returns { monitors: [{ projectId, taskId, title, startedBy, startedAt }], limit }. startedBy is creation or bot.',
+      ...BOT_MONITOR_NOTES,
+    ],
+  },
+  {
+    type: 'bots.monitor.start',
+    category: 'bots',
+    summary:
+      "Start monitoring a project task so its updates reach this Bot's Primary chat.",
+    fields: MONITOR_TARGET_FIELDS,
+    example: botsMonitorStartActionSchema.parse({
+      type: 'bots.monitor.start',
+      projectId: 'project-id',
+      taskId: 'task-id',
+    }),
+    keywords: ['bots', 'monitor', 'start', 'watch', 'task', 'updates'],
+    notes: [
+      'Returns { state: started | already_monitoring }. The task must be one this Bot can discover; otherwise not_found.',
+      ...BOT_MONITOR_NOTES,
+    ],
+  },
+  {
+    type: 'bots.monitor.stop',
+    category: 'bots',
+    summary: 'Stop monitoring a project task; the task itself is unchanged.',
+    fields: MONITOR_TARGET_FIELDS,
+    example: botsMonitorStopActionSchema.parse({
+      type: 'bots.monitor.stop',
+      projectId: 'project-id',
+      taskId: 'task-id',
+    }),
+    keywords: ['bots', 'monitor', 'stop', 'unwatch', 'task'],
+    notes: [
+      'Returns { state: stopped | not_monitoring }. The task keeps its createdBy mark.',
+      ...BOT_MONITOR_NOTES,
+    ],
+  },
+  {
     type: 'bots.list_tasks',
     category: 'bots',
     summary:
@@ -247,14 +315,14 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     type: 'bots.list_task_chats',
     category: 'bots',
     summary:
-      'List retained chat metadata for an explicit bot, with custom Bot home chats first and optional Task filtering.',
+      "List retained chat metadata for an explicit bot, with home chats first (a custom Bot's, or the Orchestrator's Primary while the Bots experiment is on) and optional Task filtering.",
     fields: [
       BOT_ID_FIELD,
       field(
         'taskId',
         'string',
         false,
-        "Canonical task ID returned by bots.list_tasks; for a custom Bot, home chats come first and taskId: 'home' lists only home chats. Omit to list chats across the bot.",
+        "Canonical task ID returned by bots.list_tasks; home chats come first and taskId: 'home' lists only home chats, for a custom Bot or for the Orchestrator while the Bots experiment is on. Omit to list chats across the bot.",
       ),
       ...BOT_DISCOVERY_PAGE_FIELDS,
       field(

@@ -15,6 +15,7 @@ import {
 // actions are its discovery and reads; the writes live in chat-send-actions.
 export {
   APP_ADVISOR_BOT_ID,
+  BOT_MONITOR_TYPES,
   BOT_READ_TYPES as BOT_ACTION_TYPES,
   botReadActionSchema as botActionSchema,
   botsGetActionSchema,
@@ -23,10 +24,14 @@ export {
   botsListActionSchema,
   botsListTaskChatsActionSchema,
   botsListTasksActionSchema,
+  botsMonitorListActionSchema,
+  botsMonitorStartActionSchema,
+  botsMonitorStopActionSchema,
   botsProposeActionSchema,
   botsReadHistoryActionSchema,
   type BotReadAction as BotAction,
   type BotsProposeAction,
+  type BotMonitorAction,
   type BotsGetAction,
   type BotsGetLastAgentResponseAction,
   type BotsGetLastUserMessageAction,

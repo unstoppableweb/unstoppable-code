@@ -58,7 +58,10 @@ import {
 import { captureLocalBotEffectAdmission } from '../bots/bot-effect-admission';
 import { isArchiveRecoveryReviewer } from '../canopy-runtime/archive-recovery-reviewer';
 import { isBotsExperimentEnabled } from '../bots/gate';
-import { forwardBotRegistryChanges } from '../bots/registry-change-events';
+import {
+  forwardBotRegistryChanges,
+  onBotMonitorsWritten,
+} from '../bots/registry-change-events';
 import { onBotRegistryCommitted } from '../bots/registry-store';
 import { sendToAllWindows } from '../lib/window-send';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -248,7 +251,16 @@ export function registerBotRegistryHandlers(
 ): void {
   stopChangeEvents?.();
   stopChangeEvents = forwardBotRegistryChanges({
-    onCommitted: onBotRegistryCommitted,
+    // Registry commits, and Bot monitor starts and stops (BOTS-21).
+    onCommitted: (listener): (() => void) => {
+      const stops = [
+        onBotRegistryCommitted(listener),
+        onBotMonitorsWritten(listener),
+      ];
+      return (): void => {
+        for (const stop of stops) stop();
+      };
+    },
     isEnabled: isBotsExperimentEnabled,
     send: (): void => {
       sendToAllWindows(IPC_CHANNELS.botsChanged);

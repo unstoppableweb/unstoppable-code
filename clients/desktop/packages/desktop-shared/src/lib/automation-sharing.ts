@@ -1,4 +1,5 @@
 import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   AGENT_MODEL_ID_PREFIX,
   formatAgentRouteModelId,
@@ -112,6 +113,7 @@ export const AUTOMATION_SHARE_NOTICES = [
   'plan_mode_stripped',
   'shared_connection_writes_stripped',
   'artifact_republish_stripped',
+  'bot_target_stripped',
 ] as const;
 
 export type AutomationShareNotice = (typeof AUTOMATION_SHARE_NOTICES)[number];
@@ -290,6 +292,8 @@ export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
   // CAN-8019: a grant is bound to this automation and this account.
   artifact_republish_stripped:
     'The artifact this automation keeps updated stays with you. Recipients choose their own artifact.',
+  // BOTS-15: the shared action has no botId, so a copy runs in the default Bot.
+  bot_target_stripped: `The Bot this automation runs in stays on this machine. Recipients' copies run in ${ORCHESTRATOR_LABEL}.`,
 };
 
 export interface ResolvedAutomationPlugins {
@@ -759,6 +763,14 @@ export function buildSharedAutomationDocument(
       return { ok: false, reasons: ['local_agent_unavailable'] };
     }
     if (packagedAgent) notices.push('local_agent_model_stripped');
+    // The shared action has no botId (BOTS-15): a custom Bot stays behind.
+    if (
+      action.type === 'app_advisor_prompt' &&
+      action.botId !== undefined &&
+      action.botId !== APP_ADVISOR_BOT_ID
+    ) {
+      notices.push('bot_target_stripped');
+    }
     const plugins = resolveSharedPlugins(action, options.resolvedPlugins);
     if (plugins.stripped) {
       notices.push('local_plugins_stripped');

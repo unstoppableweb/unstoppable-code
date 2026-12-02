@@ -265,8 +265,12 @@ export function createResourceInstallReceiptsStore(
               row.remoteId !== receipt.remoteId
             )
               return row;
+            // An alias an uninstall marked removed since stays with its
+            // marker: a marker without its alias makes the row invalid.
             const added = (receipt.localResourceIds ?? []).filter(
-              (id) => !previous?.localResourceIds?.includes(id),
+              (id) =>
+                !previous?.localResourceIds?.includes(id) &&
+                !row.uninstalledLocalResourceIds?.includes(id),
             );
             const aliases = (row.localResourceIds ?? []).filter(
               (id) => !added.includes(id),
@@ -312,8 +316,27 @@ export function createResourceInstallReceiptsStore(
                 localResourceIds: aliases,
               };
             }
+            // A later update keeps the row, but an alias the attempt revived
+            // from removed is removed again: its copy didn't stay.
+            const revived = (
+              previous?.uninstalledLocalResourceIds ?? []
+            ).filter(
+              (id) =>
+                aliases.includes(id) &&
+                (receipt.localResourceIds ?? []).includes(id) &&
+                !receipt.uninstalledLocalResourceIds?.includes(id),
+            );
+            const removed = [
+              ...new Set([
+                ...(row.uninstalledLocalResourceIds ?? []),
+                ...revived,
+              ]),
+            ];
             return {
               ...row,
+              ...(revived.length > 0
+                ? { uninstalledLocalResourceIds: removed }
+                : {}),
               localResourceIds: aliases,
               ...(row.localContentHashes
                 ? {

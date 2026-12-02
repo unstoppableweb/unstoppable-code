@@ -114,6 +114,8 @@ export interface CloudCopyConsentDialogProps {
    */
   readonly onAdd: (choice: CloudCopyConsentChoice) => Promise<void>;
   readonly onClose: () => void;
+  /** The document the dialog portals into, such as a popped-out window's. */
+  readonly ownerDocument?: Document;
 }
 
 /**
@@ -136,6 +138,7 @@ export function CloudCopyConsentDialog({
   onRetry,
   onAdd,
   onClose,
+  ownerDocument,
 }: CloudCopyConsentDialogProps): JSX.Element {
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -170,6 +173,7 @@ export function CloudCopyConsentDialog({
 
   return (
     <DialogModal
+      ownerDocument={ownerDocument}
       title={
         <>
           {replacing ? 'Update ' : 'Add '}

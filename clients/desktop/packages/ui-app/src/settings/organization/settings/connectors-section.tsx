@@ -382,7 +382,7 @@ export function ConnectorsSection({
         <div className="flex flex-col gap-10">
           <SettingsCard
             title="Shared connections"
-            subtitle="Tools connected as the organization. People on the projects that use one can use it without seeing its sign-in."
+            subtitle="Signed in as the organization. People on its projects use them without the sign-in."
             testId="organization-connectors-connections"
           >
             {state.connections.length === 0 ? (

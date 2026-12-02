@@ -118,6 +118,7 @@ import {
   getCachedAppAdvisorUiStateForChat,
   requestAppAdvisorRendererTool,
   takeAppAdvisorAnswerProvenance,
+  takeAppAdvisorRemoteAnswer,
   requestCurrentAppAdvisorUiStateThroughLease,
 } from '../ipc/app-advisor';
 import { AskUserDismissedError } from '../lib/ask-user-outcomes';
@@ -833,6 +834,13 @@ export function createAppAdvisorToolRuntime(
             });
         }
         const answeredBy = takeAppAdvisorAnswerProvenance(requestId);
+        // Another computer's answer makes the waiting turn that computer's
+        // before the turn sees it; a failed write fails the question.
+        if (takeAppAdvisorRemoteAnswer(requestId) && response.ok)
+          await getChatStateService().recordRemoteAnswer(
+            destination,
+            requestId,
+          );
         if (!response.ok || !response.answer) {
           if (response.error?.code === 'timeout') {
             throw new Error('ask_user_timeout');
@@ -1132,15 +1140,19 @@ export function createAppAdvisorToolRuntime(
         const [
           { dispatchAdvisorCollectionSharingAction },
           { mainAdvisorCollectionSharingHost },
+          { isRemoteTurn },
         ] = await Promise.all([
           import('./advisor-collection-sharing-actions'),
           import('./advisor-collection-sharing-actions-host'),
+          import('../remote-control/host/remote-turn'),
         ]);
         return {
           ...(await dispatchAdvisorCollectionSharingAction(
             action,
             mainAdvisorCollectionSharingHost({
-              chatId: destination.chatId,
+              // The calling turn decides its principal, read after each
+              // confirmation (CAN-8335).
+              resolveRemote: () => isRemoteTurn(destination),
               requestUserAnswers: (questions) =>
                 runtime.requestUserAnswers(
                   questions,
@@ -1481,6 +1493,20 @@ export function createAppAdvisorToolRuntime(
             },
             requestKey: requestId,
           },
+        );
+        return { ...result, requestId };
+      }
+      if (
+        action.type === 'bots.monitor.list' ||
+        action.type === 'bots.monitor.start' ||
+        action.type === 'bots.monitor.stop'
+      ) {
+        const { dispatchBotMonitorAction } =
+          await import('../project-discovery/bots/monitor');
+        const result = await dispatchBotMonitorAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          { chat: { projectId: destination.projectId } },
         );
         return { ...result, requestId };
       }

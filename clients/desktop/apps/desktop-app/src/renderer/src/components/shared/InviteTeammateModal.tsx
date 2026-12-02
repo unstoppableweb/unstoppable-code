@@ -98,6 +98,7 @@ import { useShareEligibility } from './invite-teammate/useShareEligibility';
 import { useShareMembers } from './invite-teammate/useShareMembers';
 import {
   flushShareLayoutSave,
+  shareDialogError,
   useSharePreview,
 } from './invite-teammate/useSharePreview';
 import { useShareRecipients } from './invite-teammate/useShareRecipients';
@@ -105,6 +106,7 @@ import {
   organizationFieldsForOwnerKey,
   organizationIdForOwnerKey,
   ownerKeyForOrganizationId,
+  shareModalKey,
   useShareRequestScope,
 } from './invite-teammate/shareRequestScope';
 import { postShareToast } from '@/lib/share-toast';
@@ -162,7 +164,16 @@ export interface InviteTeammateModalProps {
  * one component per pane. This file is deliberately the only public entry: its
  * callers and the App Advisor action must not have to know about the split.
  */
-export function InviteTeammateModal({
+export function InviteTeammateModal(
+  props: InviteTeammateModalProps,
+): JSX.Element {
+  // A new target is a new dialog: remounting resets every piece of state the
+  // last one held (errors, recipients, link, pending confirmations) and drops
+  // its in-flight answers. An agent's share request can retarget it in place.
+  return <InviteTeammateModalForTarget key={shareModalKey(props)} {...props} />;
+}
+
+function InviteTeammateModalForTarget({
   projectId,
   worktreeId,
   containerType,
@@ -1187,6 +1198,9 @@ export function InviteTeammateModal({
                 budgetPush={share.budgetPush}
                 onRetry={share.retryPublication}
                 retrying={share.fileScopeSaving}
+                // Never true here: this section shows the issue only in the
+                // invite view, where the scope can always be read.
+                retryBlocked={share.retryBlocked}
               />
             ),
           }
@@ -1381,7 +1395,8 @@ export function InviteTeammateModal({
       : undefined;
   const frameSharing =
     modalState === 'sharing' || githubPushState === 'pushing';
-  const frameError = inlineError !== null;
+  const dialogError = shareDialogError(inlineError, share.scopeNotice);
+  const frameError = dialogError !== null;
   const managementOnly = managingExistingAccess || !sharedContainersEnabled;
 
   return (
@@ -1473,8 +1488,8 @@ export function InviteTeammateModal({
         ? {
             errorMessage:
               modalState === 'error'
-                ? shareFailureMessage(inlineError ?? FAILURE_LABEL)
-                : (inlineError ?? FAILURE_LABEL),
+                ? shareFailureMessage(dialogError ?? FAILURE_LABEL)
+                : (dialogError ?? FAILURE_LABEL),
           }
         : {})}
       {...(contextChangedLabel && !gate

@@ -85,7 +85,7 @@ export * from './CustomizeDiscoveryProvider';
 export * from './MarketplaceOwnerRow';
 export * from './marketplaceCopyLinkMenuItem';
 export * from './claude-mods';
-export { githubRepoRef } from './pluginProvenance';
+export { githubRepoRef, pluginPackageKey } from './pluginProvenance';
 export * from './CopyMcpServerDialog';
 export * from './CloudCopyConsentDialog';
 export {
@@ -95,3 +95,5 @@ export {
 } from './customizeCopyIdentity';
 
 export * from './McpRemovalRepair';
+
+export * from './PluginsPickerFooter';

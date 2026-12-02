@@ -105,6 +105,7 @@ import type {
 } from '../../installed-items';
 import type { RemoteControlMcpServerStatus } from './mcp-management';
 export * from './mcp-management';
+export { pluginCatalogFromResult } from './plugin-catalog-result';
 import { normalizeRepositoryCloneUrl } from './repository-clone';
 import { normalizeGitHubRepositoryIdentity } from '../../portable-tasks/pull-request-reference';
 export {
@@ -2570,6 +2571,12 @@ export interface RemoteControlAppAdvisorSendPayload {
   pluginSelections?: RemoteControlChatTabPluginSelections;
   providerType?: RemoteControlChatAgentProviderType;
   inputMode?: 'typed' | 'voice';
+  /**
+   * The project a custom Bot's Primary composer names for this message only
+   * (BOTS-09, CAN-8412). The client passes it on only for a custom Bot; the
+   * Orchestrator's sends never carry it.
+   */
+  contextProjectId?: string;
 }
 
 /**
@@ -2712,13 +2719,19 @@ export interface RemoteControlAppAdvisorSettings {
   projectAgentAccessOwnerOptions?: RemoteControlAppAdvisorProjectAgentAccessOwnerOption[];
   /**
    * The saved model the desktop replaces with `model` for new chats
-   * (CAN-8111). Absent when nothing is replaced, and from a desktop that
-   * predates it.
+   * (CAN-8111): the Default Bot model's with `modelScope` `default-bot`.
+   * Absent when nothing is replaced, and from a desktop that predates it.
    */
   modelFallback?: RemoteControlAppAdvisorModelFallback;
+  /**
+   * `default-bot` while `model` and `thinkingLevel` are the Default Bot
+   * model's (Labs › Bots on, CAN-7405), so the row names Bot chats. Absent
+   * when they are the Orchestrator's own, and from a desktop that predates it.
+   */
+  modelScope?: 'default-bot';
 }
 
-/** A replaced saved Orchestrator model, named the way the desktop names it. */
+/** A replaced saved model of the settings' model row, named the way the desktop names it. */
 export interface RemoteControlAppAdvisorModelFallback {
   storedModelLabel: string;
   /** Null when no model stands in: the automatic one runs. */
@@ -8412,6 +8425,18 @@ export interface RemoteControlChatMessage {
    * ordinary messages.
    */
   agentSent?: AgentSentInfo;
+  /**
+   * A Bot's reply that was exactly `[SILENCE]` (BOTS-05). Absent on every
+   * other message and from hosts or projections without Bots (CAN-8412).
+   */
+  silent?: true;
+  /** What started a silent turn: a person's own message, or background input. */
+  silentInput?: 'person' | 'background';
+  /**
+   * The project a person sent this message to a Bot about, from a custom
+   * Bot's project chip (BOTS-09). User messages only; absent otherwise.
+   */
+  contextProjectId?: string;
 }
 
 /** Provenance also travels in parts so cached Portal history retains it. */
@@ -8525,9 +8550,10 @@ export interface RemoteControlAppAdvisorChatSummary extends Omit<
   /** True only for the chat selected in the desktop's current Work Entry. */
   desktopCurrent?: boolean;
   /**
-   * `primary` on a custom Bot's Primary chat (CAN-7400). Its `workEntryId` is
-   * the Bot's Primary scope, which is not a Work Entry. Absent on every
-   * other chat.
+   * `primary` on a Bot's Primary chat: a custom Bot's (CAN-7400), or the
+   * Orchestrator's while the Bots experiment is on (CAN-7420). Its
+   * `workEntryId` is the Bot's Primary scope, which is not a Work Entry.
+   * Absent on every other chat.
    */
   role?: 'primary';
   /**

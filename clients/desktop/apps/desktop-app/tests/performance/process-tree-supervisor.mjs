@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import {
   appendFileSync,
@@ -8,12 +8,15 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
+const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
 const SUPERVISED_EXECUTABLE_ENV = 'CANOPY_E2E_SUPERVISED_EXECUTABLE';
 const SUPERVISED_PID_FILE_ENV = 'CANOPY_E2E_SUPERVISED_PID_FILE';
 const SUPERVISED_GROUPS_FILE_ENV = 'CANOPY_E2E_SUPERVISED_GROUPS_FILE';
@@ -322,6 +325,7 @@ export function parsePosixProcessList(stdout) {
 }
 
 export async function listPosixProcesses() {
+  if (process.platform === 'darwin') return listDarwinProcesses();
   const { stdout } = await execFileAsync(
     'ps',
     ['-axo', 'pid=,ppid=,pgid=,lstart='],
@@ -333,6 +337,70 @@ export async function listPosixProcesses() {
     },
   );
   return parsePosixProcessList(stdout);
+}
+
+function listDarwinProcesses() {
+  const artifact = path.resolve(
+    repoRoot,
+    process.env.CANOPY_E2E_OUT_DIR ?? 'out-e2e',
+    'native',
+    'process-snapshot.node',
+  );
+  let snapshot;
+  try {
+    snapshot = require(artifact);
+  } catch (cause) {
+    throw new Error(
+      `Cannot load ${artifact}. Run \`pnpm run build:e2e\` or \`node scripts/build-e2e-process-snapshot.mjs\` before launching the harness.`,
+      { cause },
+    );
+  }
+  const rows = snapshot.listProcesses();
+  const pids = new Set();
+  if (!Array.isArray(rows)) throw new Error('Invalid Darwin process snapshot');
+  for (const row of rows) {
+    if (
+      !row ||
+      !Number.isInteger(row.pid) ||
+      row.pid <= 0 ||
+      pids.has(row.pid) ||
+      !Number.isInteger(row.parentPid) ||
+      row.parentPid < 0 ||
+      !Number.isInteger(row.pgid) ||
+      row.pgid < 0 ||
+      typeof row.startTime !== 'string' ||
+      !/^[1-9]\d*\.\d{6}$/.test(row.startTime) ||
+      (row.state !== 'T' && row.state !== 'Z' && row.state !== '?')
+    )
+      throw new Error('Invalid Darwin process snapshot row');
+    pids.add(row.pid);
+  }
+  if (!pids.has(process.pid))
+    throw new Error('Darwin process snapshot is missing the caller');
+  return rows;
+}
+
+function preflightProcessSnapshot(role) {
+  if (process.platform !== 'darwin') return true;
+  try {
+    listDarwinProcesses();
+    return true;
+  } catch (error) {
+    process.stderr.write(`[e2e-${role}] ${error.message}\n`);
+    process.exitCode = 1;
+    return false;
+  }
+}
+
+export function listPosixProcessesSync() {
+  if (process.platform === 'darwin') return listDarwinProcesses();
+  return parsePosixProcessList(
+    execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,lstart='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
+      timeout: PROCESS_LIST_TIMEOUT_MS,
+    }),
+  );
 }
 
 async function listWindowsProcesses({
@@ -3155,6 +3223,7 @@ export function createPosixProcessTreeOwner(child, options = {}) {
   const retainedMembers = new Map();
   let rootStart;
   let inFlightRefresh;
+  let initialSnapshotError;
   let sidecarInitialized = false;
   let sidecarWriteFailed = false;
   let lastSidecarContents;
@@ -3193,7 +3262,7 @@ export function createPosixProcessTreeOwner(child, options = {}) {
       }
     }
   };
-  const performRefresh = async () => {
+  const performRefresh = async (initial) => {
     try {
       const rows = await listProcesses();
       const byPid = new Map(rows.map((row) => [row.pid, row]));
@@ -3262,17 +3331,19 @@ export function createPosixProcessTreeOwner(child, options = {}) {
       if (error?.code === 'SUPERVISED_GROUPS_SIDECAR_WRITE_FAILED') {
         throw error;
       }
+      if (initial && process.platform === 'darwin')
+        initialSnapshotError = error;
       // Do not use bare pgids when stable identities cannot be revalidated.
       return false;
     }
   };
-  const refresh = () => {
-    inFlightRefresh ??= performRefresh().finally(() => {
+  const refresh = (initial = false) => {
+    inFlightRefresh ??= performRefresh(initial).finally(() => {
       inFlightRefresh = undefined;
     });
     return inFlightRefresh;
   };
-  const initialized = refresh().then(
+  const initialized = refresh(true).then(
     (refreshed) =>
       refreshed &&
       rootStart !== undefined &&
@@ -3343,7 +3414,10 @@ export function createPosixProcessTreeOwner(child, options = {}) {
       async initializeSidecar() {
         if (!trackedGroupsFile || !runNonce) return;
         if (!(await initialized)) {
-          throw new Error('could not establish the supervised root identity');
+          throw (
+            initialSnapshotError ??
+            new Error('could not establish the supervised root identity')
+          );
         }
         const rootMembers = Array.from(
           trackedGroups.get(child.pid)?.members.entries() ?? [
@@ -3860,6 +3934,7 @@ async function runWatchdog(args) {
   const trackedGroupsFile = args[3];
   const runNonce = args[4];
   if (supervisorPid === null || targetPid === null) process.exit(2);
+  if (!preflightProcessSnapshot('watchdog')) return;
   const target = { pid: targetPid };
   const record = createWindowsBoundaryRecorder(args, 'watchdog');
   const owner = createPlatformProcessTreeOwner(target, {
@@ -3981,8 +4056,18 @@ function spawnWatchdog(targetPid, trackedGroupsFile, runNonce) {
       String(targetPid),
       ...trackingArgs,
     ],
-    { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] },
+    {
+      detached: true,
+      stdio: [
+        'ignore',
+        'ignore',
+        process.platform === 'darwin' ? 'pipe' : 'ignore',
+        'ipc',
+      ],
+    },
   );
+  watchdog.stderr?.pipe(process.stderr, { end: false });
+  watchdog.stderr?.unref();
   watchdog.unref();
   watchdog.channel?.unref();
   return watchdog;
@@ -4014,6 +4099,7 @@ export function describeSupervisorExit({
 }
 
 async function runSupervisor(args) {
+  if (!preflightProcessSnapshot('supervisor')) return;
   const record = createWindowsBoundaryRecorder(args, 'supervisor');
   const ownership = record?.ownership;
   const admissionEmission = record?.admissionEmission;

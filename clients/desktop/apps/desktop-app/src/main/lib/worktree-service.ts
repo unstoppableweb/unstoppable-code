@@ -100,6 +100,7 @@ import {
 import { isFilesOnlyRestoreGitless } from './files-only-restore-git';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import { listUnmanagedWorktreeRepositories } from './unmanaged-worktree-repository';
 import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
 import { lstat, mkdir, rm } from 'node:fs/promises';
@@ -139,6 +140,7 @@ import {
   type WorktreeStatsRequestSource,
   type WorktreeNeedsRepairEvent,
   type WorktreeCliRecord,
+  type TaskCreator,
   type WorktreeData,
   type WorktreeEffectiveOverrides,
   type UsageRepoScope,
@@ -204,7 +206,10 @@ import {
   withWorktreeRemovalLock,
   runWorktreeNameProbeGit,
 } from './git';
+import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import {
+  getDataDir,
   getWorktreeDataDir,
   getWorktreeDir,
   getWorkspaceWorktreeDir,
@@ -397,6 +402,11 @@ export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
     ) => Promise<boolean>;
   };
   sidebarItemGroupId?: string;
+  /**
+   * BOTS-21: the Bot that creates this worktree, from the trusted caller
+   * only. Recorded on the row; never part of a keyed fingerprint.
+   */
+  createdBy?: TaskCreator;
   workspaceId: string;
   existingWorktreeIds?: string[];
   /** Trusted archive restore offer; carried only while unused in this workspace. */
@@ -2070,14 +2080,18 @@ async function stageWorktreeCreationReservation(
   workspaceId: string,
   decision: WorktreeCreationReservationDecision,
   expectedRevision: number | undefined,
-  onAdmitted?: () => void,
-  options?: { persistCollisionCleanup?: false },
+  beforeWrite?: () => void,
+  options?: {
+    persistCollisionCleanup?: false;
+    onListLockHeld?: (elapsedMs: number) => void;
+    localSandboxEnabled?: boolean;
+  },
 ): Promise<boolean> {
   const reserved = await applyWorktreeCreationReservation(
     workspaceId,
     decision,
     { expectedRevision },
-    onAdmitted,
+    beforeWrite,
     options,
   );
   return reserved.status === 'collision';
@@ -2107,6 +2121,8 @@ async function isRegisteredCreationCheckoutPath(
   }
   return false;
 }
+
+const reservationTiming = channel('canopy:worktree-reservation-timing');
 
 async function reserveAndPersistWorktree(
   workspaceId: string,
@@ -2170,6 +2186,7 @@ async function reserveAndPersistWorktree(
       : undefined;
 
   let candidatesCleaned = true;
+  const reservationAttempt = keyed?.attempt ?? boundaryAttempt;
   for (let attempt = 0; attempt < MAX_RESERVATION_ATTEMPTS; attempt += 1) {
     boundaryAttempt?.beforeEffects();
     let reservation: ReservedWorktree;
@@ -2204,7 +2221,7 @@ async function reserveAndPersistWorktree(
                 true,
                 undefined,
                 onReserved,
-                keyed !== undefined,
+                reservationAttempt !== undefined,
               );
             },
           )
@@ -2217,7 +2234,7 @@ async function reserveAndPersistWorktree(
             false,
             attempt === 0 ? claim : undefined,
             onReserved,
-            keyed !== undefined,
+            reservationAttempt !== undefined,
           );
     } catch (error) {
       if (keyed && !acquired && candidatesCleaned)
@@ -2225,7 +2242,7 @@ async function reserveAndPersistWorktree(
       throw error;
     }
     const removeEmptyReservation = async (): Promise<void> => {
-      if (!keyed) {
+      if (!reservationAttempt) {
         await rm(reservation.metadataDir, { recursive: true, force: true });
         return;
       }
@@ -2309,7 +2326,14 @@ async function reserveAndPersistWorktree(
       let collision = false;
 
       try {
-        publicationStarted = !keyed;
+        const dataRoot = getDataDir();
+        const timing = reservationTiming.hasSubscribers
+          ? { settingsReadMs: 0, listLockHeldMs: 0 }
+          : undefined;
+        const settingsStartedAt = timing ? performance.now() : 0;
+        const sandboxEnabled = await readDesktopLocalSandboxEnabled(dataRoot);
+        if (timing)
+          timing.settingsReadMs = performance.now() - settingsStartedAt;
         await commitW5BoundaryStep(
           boundaryCommit,
           boundaryCommit ? w5CompositionLocks({ lists: [workspaceId] }) : [],
@@ -2325,12 +2349,27 @@ async function reserveAndPersistWorktree(
               () => {
                 publicationStarted = true;
               },
-              keyed ? { persistCollisionCleanup: false } : undefined,
+              {
+                localSandboxEnabled: sandboxEnabled,
+                persistCollisionCleanup: keyed ? false : undefined,
+                onListLockHeld: timing
+                  ? (elapsedMs): void => {
+                      timing.listLockHeldMs = elapsedMs;
+                    }
+                  : undefined,
+              },
             );
           },
         );
+        if (timing && !collision) reservationTiming.publish(timing);
       } catch (error) {
-        if (keyed) throw error;
+        if (
+          keyed ||
+          (boundaryAttempt &&
+            !publicationStarted &&
+            error instanceof LocalSandboxStateError)
+        )
+          throw error;
         // Reconciliation can fail after the row is durable. Only remove the
         // reservation when an authoritative read confirms it is unregistered.
         let unregistered = false;
@@ -2362,7 +2401,11 @@ async function reserveAndPersistWorktree(
     } catch (error) {
       // Only keyed creates add cleanup for thrown pre-publication probes;
       // unkeyed candidate-probe, refusal and collision cleanup stays local.
-      if (!publicationStarted && keyed) {
+      if (
+        !publicationStarted &&
+        reservationAttempt &&
+        (keyed || error instanceof LocalSandboxStateError)
+      ) {
         let removed = false;
         try {
           await removeEmptyReservation();
@@ -2371,7 +2414,7 @@ async function reserveAndPersistWorktree(
           // Failed cleanup retains uncertainty, but never replaces the cause.
         }
         if (removed && candidatesCleaned)
-          throw keyed.attempt.confirmEffectsAbsent(normalizeError(error));
+          throw reservationAttempt.confirmEffectsAbsent(normalizeError(error));
       }
       throw error;
     }
@@ -3618,6 +3661,7 @@ async function createAdmittedSingleRepoWorktree(
           ),
         createdAt,
         setupPhase: 'git-pending',
+        ...(options.createdBy ? { createdBy: options.createdBy } : {}),
         creation: {
           operationId: options.w5KeyedCreation?.operationId ?? randomUUID(),
           state: 'pending',
@@ -4522,6 +4566,7 @@ async function createAdmittedMultiRepoWorktree(
           ),
         createdAt,
         setupPhase: 'git-pending',
+        ...(options.createdBy ? { createdBy: options.createdBy } : {}),
         creation: {
           operationId: options.w5KeyedCreation?.operationId ?? randomUUID(),
           state: 'pending',

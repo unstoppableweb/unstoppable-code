@@ -55,6 +55,13 @@ const providerType = z.enum([
   'antigravity',
 ]);
 const fileViewMode = z.enum(['raw', 'preview', 'table', 'diff']);
+/**
+ * A capability state detail, bounded by a framed binding's 8 MiB frame
+ * rather than the 32 KiB JSON detail bound: a large selection's pruning list
+ * exceeds that, and the PUT answers it whole (CAN-6092).
+ */
+const capabilityStateJson = canopyJsonValueSchemaWithin(8 * 1024 * 1024);
+
 const createTab = z.strictObject({
   type: z.literal('chat.create_tab'),
   tabId: id,
@@ -75,6 +82,28 @@ const createTab = z.strictObject({
   approvalMode: z.string().optional(),
   aiCreditsRouting: json.optional(),
   subscriptionBillingOverride: z.boolean().optional(),
+});
+/**
+ * `core.chat.create`'s own tab create. Revision 2 (CAN-6924) adds the cloud
+ * create's fields; a replacement tab stays the plain create above.
+ */
+const createChatTab = createTab.extend({
+  /** Revision 2 also takes `thinkingLevel: null`, the cloud's explicit default. */
+  modelConfig: modelConfig
+    .extend({ thinkingLevel: z.string().nullable().optional() })
+    .optional(),
+  /** A capability selection, sized as the capability state it builds. */
+  pluginSelections: capabilityStateJson.optional(),
+  /** Revision 2: the cloud sidebar group a new task joins. */
+  sidebarItemGroupId: z
+    .string()
+    .max(80)
+    .regex(/^grp-[a-z0-9][a-z0-9-]*$/)
+    .optional(),
+  /** Revision 2: the cloud chat picks its model per turn. */
+  modelSelectionMode: z.literal('auto').optional(),
+  /** Revision 2: the cloud repository worktree a tab runs in (its CloudWorktree id). */
+  cloudWorktreeId: id.optional(),
 });
 const createFileTab = z.strictObject({
   type: z.literal('chat.create_file_tab'),
@@ -144,7 +173,10 @@ const settingsPatch = z.strictObject({
   agentArtifactCarryByTurn: json.nullable().optional(),
 });
 
-const createAction = z.discriminatedUnion('type', [createTab, createFileTab]);
+const createAction = z.discriminatedUnion('type', [
+  createChatTab,
+  createFileTab,
+]);
 const updateAction = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('chat.reject_plan_implementation_delivery'),
@@ -282,9 +314,20 @@ const envelope = {
   _meta: keyedMetadata,
 };
 
+/**
+ * The minor schema revision `core.chat.create` serves (protocol rule 5,
+ * CAN-6924): revision 2 takes the cloud create's fields (sidebar group, Auto,
+ * repository worktree, a null thinking level) and answers the created chat
+ * and the sidebar groups as `POST /cloud/workspaces/:id/chats` answers them.
+ * Sent only when advertised; a client that does not send it gets revision 1.
+ */
+export const CORE_CHAT_CREATE_SCHEMA_REVISION = 2;
+
 export const CoreChatCreateParamsSchema = z.strictObject({
   ...envelope,
   action: createAction,
+  /** Revision 2, sent only when the runtime advertises it. */
+  revision: z.literal(CORE_CHAT_CREATE_SCHEMA_REVISION).optional(),
 });
 /**
  * The minor schema revision `core.chat.update` serves (protocol rule 5,
@@ -313,17 +356,19 @@ export const CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION = 2;
  */
 export const CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION = 3;
 
+/**
+ * Revision 4 of `core.chat.message.send` (CAN-6924): everything revision 3
+ * takes, and `modelConfig.thinkingLevel` may be null, the reset to the
+ * model's default, and `retryUncertain` marks a resend whose first answer
+ * was lost, so the runtime looks for the turn it accepted under the key
+ * before anything else. Its output is revision 2's.
+ */
+export const CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION = 4;
+
 const capabilityBundleRef = z.strictObject({
   version: z.number().int(),
   digest: z.string().min(1),
 });
-
-/**
- * A capability state detail, bounded by a framed binding's 8 MiB frame
- * rather than the 32 KiB JSON detail bound: a large selection's pruning list
- * exceeds that, and the PUT answers it whole (CAN-6092).
- */
-const capabilityStateJson = canopyJsonValueSchemaWithin(8 * 1024 * 1024);
 
 /**
  * A chat's capability state, with the fields `PUT /cloud/chats/:id/capabilities`

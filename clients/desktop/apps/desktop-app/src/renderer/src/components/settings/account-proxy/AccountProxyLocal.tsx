@@ -28,11 +28,7 @@ import {
   SettingsSegmentedControl,
 } from '../SettingsLayout';
 import { AccountProxyErrorMessage } from './AccountProxyErrorMessage';
-import {
-  ACCOUNT_PROXY_PAGE_DESCRIPTION,
-  ACCOUNT_PROXY_SETTINGS_TITLE,
-  accountProxyProviderLabel,
-} from './accountProxyCopy';
+import { accountProxyProviderLabel } from './accountProxyCopy';
 import { SettingsMarkLabel, StatusLabel } from '@canopy/ui-shared/components';
 
 export type AccountProxyMode = 'server' | 'local';
@@ -50,7 +46,7 @@ const MODE_OPTIONS = [
   },
 ] as const;
 
-/** "Where the proxy runs", offered where a release exists for this device. */
+/** Where the proxy runs, offered where a release exists for this device. */
 export function AccountProxyModeRow({
   mode,
   onChange,
@@ -60,11 +56,10 @@ export function AccountProxyModeRow({
 }): JSX.Element {
   return (
     <SettingsRow
-      label="Where the proxy runs"
-      description="Connect to a server someone already runs, or run one on this device."
+      label="Runs on"
       control={
         <SettingsSegmentedControl
-          label="Where the proxy runs"
+          label="Runs on"
           value={mode}
           options={MODE_OPTIONS}
           onChange={onChange}
@@ -162,9 +157,9 @@ export function AccountProxyLocalSetup({
             {errorMessage(error)}
           </ErrorText>
         ) : local.phase === 'not-installed' ? (
-          `Downloads CLIProxyAPI ${version} and runs it on this device. Your other devices can't use it.`
+          `Downloads CLIProxyAPI ${version} and runs it on this device only.`
         ) : (
-          `Runs CLIProxyAPI ${version} on this device. Your other devices can't use it.`
+          `Runs CLIProxyAPI ${version} on this device only.`
         )
       }
       control={
@@ -240,11 +235,7 @@ export function AccountProxyLocalConnection({
   };
 
   return (
-    <SettingsSection
-      title={ACCOUNT_PROXY_SETTINGS_TITLE}
-      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-      dataTestId="settings-account-proxy-section"
-    >
+    <SettingsSection dataTestId="settings-account-proxy-section">
       <SettingsGroup>
         <SettingsRow
           dataTestId="account-proxy-local-connection"
@@ -311,7 +302,7 @@ export function AccountProxyLocalConnection({
         <SettingsRow
           label="Start with the app"
           htmlFor={startWithAppId}
-          description="Starts the proxy when this app opens and stops it when the app quits."
+          description="Starts and stops the proxy with the app."
           control={
             <ToggleSwitch
               id={startWithAppId}
@@ -337,7 +328,7 @@ export function AccountProxyLocalConnection({
         />
         <SettingsRow
           label="Disconnect"
-          description="Stops the proxy and forgets its keys. Signed-in accounts stay on this device for next time."
+          description="Stops the proxy and forgets its keys. Signed-in accounts stay for next time."
           control={
             <Button
               size="compact"
@@ -413,7 +404,7 @@ function PendingSignInRow({
             )}
           </ErrorText>
         ) : (
-          'Finish signing in with your browser. This row updates when you do.'
+          'Finish signing in with your browser.'
         )
       }
       control={
@@ -504,7 +495,7 @@ export function AccountProxyAddAccount({
               {error}
             </ErrorText>
           ) : running ? (
-            'Sign in through the proxy. Agents on this device can then use the account.'
+            'Sign in through the proxy so agents on this device can use it.'
           ) : (
             'Start the proxy to add an account.'
           )

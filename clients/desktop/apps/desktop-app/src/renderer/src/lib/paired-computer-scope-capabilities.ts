@@ -9,11 +9,21 @@ import type { CanopyCapabilities } from '@canopy/app-core';
  * - `composer`: the paired model list and approval mode, read-only
  * - `send`: text-only send and exact Stop
  * - `settings`: the model picker and Auto
+ * - `modes`: the thinking level and Codex speed (CAN-8142)
+ * - `readState`: the tab menu's Mark as read and Mark as unread (CAN-8515)
+ * - `pluginCatalog`: that computer's plugin catalog, which with `settings`
+ *   opens the chat's plugin picker (CAN-8379)
+ * - `answerApprovals`: Allow once, Deny and Deny and stop on its tool
+ *   approvals, and Deny on its secret approvals (CAN-8566)
  */
 export const PAIRED_COMPOSER_CAPABILITIES = [
   'composer',
   'send',
   'settings',
+  'modes',
+  'readState',
+  'pluginCatalog',
+  'answerApprovals',
 ] as const;
 
 export type PairedComposerCapability =
@@ -39,6 +49,16 @@ export function announcedPairedComputerScopeOptions(
 }
 
 /**
+ * The Activity sections a task on another computer shows (CAN-7777): its
+ * agent tasks, which its chats' transcripts already carry to this window.
+ * Every other section reads this computer's checkout, projects or settings,
+ * so it stays off until a capability serves it from that computer. Its
+ * background processes wait for their live status from that computer
+ * (CAN-7777 part 4): from the transcript alone a finished one reads running.
+ */
+const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = ['todo'];
+
+/**
  * Allowlist-only capability set for a paired computer's chat scope in
  * one-window mode (CAN-7767).
  *
@@ -50,16 +70,21 @@ export function announcedPairedComputerScopeOptions(
  * - Transcript read & live streaming, text-only send, exact Stop
  * - Read-only paired model list and read-only approval mode (`composer`)
  * - The model picker and Auto (`settings`, CAN-8345)
- * - Read-only pending approval requests and ask-user prompts
+ * - The thinking level and Codex speed (`modes`, CAN-8142), one setting
+ *   per change
+ * - Plugin selections from that computer's own catalog (`settings` with
+ *   `pluginCatalog`, CAN-8379)
+ * - Tool approvals answered once (`answerApprovals`, CAN-8566); without it
+ *   they stay read-only
+ * - Read-only ask-user prompts and secret entry (`false` until CAN-8566's
+ *   question answers; secrets never)
  *
  * Deferred (explicitly `false` so UI hides them rather than calling local IPC):
  * - New Chat / tab lifecycle / rename (`CAN-7907`)
  * - Queue edit, steer, Run now, reorder, cancel (`CAN-7877`)
- * - Thinking / fast-mode / approval-mode settings (`CAN-8142`) and plugin
- *   selections (`CAN-8345` B2)
- * - Answering approvals & questions (`CAN-7865`)
- * - Mark read / unread (`CAN-7866`)
- * - Plan mode, attachments, file mentions, files, terminal, browser, etc.
+ * - Approval-mode settings (`CAN-8345` B2)
+ * - Session approval rules (`CAN-8629`) and answering questions (`CAN-8566`)
+ * - Plan mode (`CAN-8360`), attachments, file mentions, files, terminal, browser, etc.
  */
 function buildPairedComputerScopeCapabilities(
   host: CanopyCapabilities,
@@ -89,16 +114,20 @@ function buildPairedComputerScopeCapabilities(
     },
     chatApprovalMode: false,
     ...(options.composer === true ? { chatApprovalModeReadOnly: true } : {}),
-    chatApprovalRespond: false,
+    chatApprovalRespond: options.answerApprovals === true,
+    chatQuestionAnswer: false,
+    chatQuestionDismiss: false,
+    chatSecretAnswers: false,
     chatModelChange: options.settings === true,
     chatSend: options.send === true,
     chatTabCreation: false,
-    chatThinkingLevel: false,
-    chatFastMode: false,
+    chatThinkingLevel: options.modes === true,
+    chatFastMode: options.modes === true,
     chatTabFork: false,
     chatTaskFork: false,
     chatRootTabLifecycle: false,
-    chatPluginSelections: false,
+    chatPluginSelections:
+      options.settings === true && options.pluginCatalog === true,
     chatQueueEdits: false,
     chatQueueCancel: false,
     chatResetToPoint: false,
@@ -108,7 +137,7 @@ function buildPairedComputerScopeCapabilities(
     chatContextUsage: false,
     chatSessionTransfer: false,
     chatTranscriptSearch: false,
-    chatReadState: false,
+    chatReadState: options.readState === true,
     chatArchives: false,
     taskSummary: false,
     ledger: false,
@@ -116,7 +145,7 @@ function buildPairedComputerScopeCapabilities(
     chatVisuals: false,
     costInsights: false,
     sessionBreakdown: false,
-    activitySectionIds: [],
+    activitySectionIds: PAIRED_ACTIVITY_SECTION_IDS,
     wholeWorktreeDiff: false,
   };
 }
@@ -143,4 +172,22 @@ export function pairedComputerScopeCapabilities(
   const built = buildPairedComputerScopeCapabilities(host, options);
   byKey.set(key, built);
   return built;
+}
+
+/**
+ * Which of this computer's plugin controls a chat's composer offers
+ * (CAN-8379). The Plugins modal and the inline plugin pick read this
+ * computer's plugins and write its selections, so a paired computer's chat
+ * gets neither, even once its scope allows plugin selections: it picks from
+ * that computer's own catalog. A cloud chat has its own picker too.
+ */
+export function localComposerPluginControls(chat: {
+  readonly canChangePluginSelections: boolean;
+  readonly cloud: boolean;
+  readonly paired: boolean;
+}): { readonly modal: boolean; readonly inlinePick: boolean } {
+  return {
+    modal: !chat.cloud && !chat.paired,
+    inlinePick: chat.canChangePluginSelections && !chat.cloud && !chat.paired,
+  };
 }

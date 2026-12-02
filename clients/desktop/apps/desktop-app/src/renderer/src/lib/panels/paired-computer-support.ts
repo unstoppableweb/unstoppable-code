@@ -13,12 +13,18 @@ import type { ChatState } from '@/stores/chat/state';
  * all read this table. The preload's id check (CAN-8065) is the backstop.
  */
 export type PairedComputerFeature =
+  | 'activity'
   | 'files'
   | 'diff'
   | 'pullRequest'
   | 'terminal'
   | 'scripts'
-  | 'browser';
+  | 'browser'
+  | 'chatTabs'
+  | 'worktrees'
+  | 'ledger'
+  | 'cost'
+  | 'sessionBreakdown';
 
 export interface PairedComputerFeatureSupport {
   /** Whether a task on another computer shows it. */
@@ -34,19 +40,25 @@ export interface PairedComputerFeatureSupport {
 export const PAIRED_COMPUTER_FEATURES: Readonly<
   Record<PairedComputerFeature, PairedComputerFeatureSupport>
 > = {
+  // The Activity tab and its cards show the sections the task's scope
+  // serves (`activitySectionIds` in paired-computer-scope-capabilities.ts):
+  // only what that computer's chats already carry here, never a section
+  // that would read this computer's checkout, projects or settings.
+  activity: {
+    supported: true,
+    panelKinds: ['activity-section', 'activity-card'],
+    commands: [],
+    ticket: 'CAN-7777',
+  },
   files: {
     supported: false,
     panelKinds: ['file-explorer', 'change-diagram'],
     commands: ['open-file-search-palette'],
     ticket: 'CAN-7777',
   },
-  // The Activity panel and its cards read this computer's changed files,
-  // diffs and background work for the task. Refresh Task Status and the
-  // Activity toggle stay: they act only on this computer's own projects and
-  // a saved preference.
   diff: {
     supported: false,
-    panelKinds: ['file-diff', 'activity-section', 'activity-card'],
+    panelKinds: ['file-diff'],
     commands: [],
     ticket: 'CAN-7777',
   },
@@ -76,6 +88,38 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
       'browser-history-back',
       'browser-history-forward',
     ],
+  },
+  // A chat tab is created and archived by the computer that runs it. The
+  // panel tab strip's own close (and ⌘/Ctrl+W) only closes this window's
+  // view of it.
+  chatTabs: {
+    supported: false,
+    panelKinds: [],
+    commands: ['new-chat-tab', 'close-chat-tab'],
+    ticket: 'CAN-8567',
+  },
+  // Worktrees are created on the computer that owns the project.
+  worktrees: {
+    supported: false,
+    panelKinds: [],
+    commands: ['new-worktree-current-context'],
+  },
+  // The Feed, Cost and Session breakdown read this computer's own records,
+  // which hold nothing for a task on another computer.
+  ledger: {
+    supported: false,
+    panelKinds: [],
+    commands: ['open-ledger-panel'],
+  },
+  cost: {
+    supported: false,
+    panelKinds: [],
+    commands: ['open-cost-panel'],
+  },
+  sessionBreakdown: {
+    supported: false,
+    panelKinds: [],
+    commands: ['open-session-breakdown'],
   },
 };
 

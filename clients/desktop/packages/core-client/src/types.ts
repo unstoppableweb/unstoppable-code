@@ -126,6 +126,12 @@ export interface CanopyClientInstructionOptions {
    * requests (HTTP): the web's same-origin wake proof (CAN-6110).
    */
   readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * Lets this call's own request outlive the page and the connection's close,
+   * on bindings whose messages are requests (HTTP): a queued-edit hold
+   * released as the page hides (CAN-6924). Its reply may never arrive.
+   */
+  readonly keepalive?: boolean;
 }
 export interface CanopyClientStreamOptions<Frame = unknown> extends Omit<
   CanopyClientQueryOptions,

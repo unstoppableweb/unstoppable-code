@@ -56,11 +56,7 @@ import {
 import {
   getAuxPanelLayoutOwnerKey,
   isAuxPanelLayoutKey,
-  usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
-import { DEFAULT_CHAT_GROUP_ID } from '@/lib/panels/panel-group-ids';
-import { isSharedContainerViewerLayout } from '@/lib/panels/shared-container-viewer-layout';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   listAddablePanels,
   type AddablePanelEntry,
@@ -151,24 +147,8 @@ export function PanelAddTabMenu({
   worktreeKey,
   onSelect,
   onClose,
-  excludeKinds: requestedExcludeKinds,
+  excludeKinds,
 }: PanelAddTabMenuProps): JSX.Element {
-  // Early access keeps chats in the main chat group (early-access-panel-rules),
-  // so every other group of a layout that has one offers no chats.
-  const earlyAccess = useLabsExperimentEnabled('activity-card');
-  const chatsBelongElsewhere = usePanelLayoutStore(
-    (state) =>
-      earlyAccess &&
-      groupId !== DEFAULT_CHAT_GROUP_ID &&
-      state.layouts[worktreeKey]?.groups[DEFAULT_CHAT_GROUP_ID] !== undefined,
-  );
-  const excludeKinds = useMemo(
-    (): readonly PanelKind[] | undefined =>
-      chatsBelongElsewhere
-        ? [...(requestedExcludeKinds ?? []), 'chat']
-        : requestedExcludeKinds,
-    [chatsBelongElsewhere, requestedExcludeKinds],
-  );
   const terminalPresetColorMode = useTerminalPresetColorMode();
   const anchorRef = useRef<HTMLSpanElement | null>(null);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -330,11 +310,6 @@ export function PanelAddTabMenu({
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
   );
   const access = useWorkspaceAccess();
-  // Early access: Activity sections open from the Activity card, as Side
-  // Panel tabs, so the menu leaves them (and the whole Activity panel) out.
-  // A shared-container viewer has no card and keeps them.
-  const activityFromCard =
-    earlyAccess && !isSharedContainerViewerLayout(worktreeKey);
 
   // Snapshot the addable catalog when the menu opens (it derives from live
   // chat + layout store state; the menu is ephemeral, so open-time is enough).
@@ -348,7 +323,6 @@ export function PanelAddTabMenu({
     return catalog.filter(
       (entry) =>
         !excludeKinds?.includes(entry.kind) &&
-        !(activityFromCard && entry.kind === 'activity-section') &&
         (entry.kind !== 'activity-card' ||
           isActivitySectionAllowedForAccess(
             entry.instance?.sectionId ?? '',
@@ -362,7 +336,6 @@ export function PanelAddTabMenu({
     copilotEnabled,
     ledgerEnabled,
     access,
-    activityFromCard,
   ]);
   // Primary (singletons + chat/file) lead; the labeled "Usage",
   // "Workflows", and "Activity" groups each follow their own divider.
@@ -384,7 +357,6 @@ export function PanelAddTabMenu({
   // Plans entry, so neither is repeated under Activity.
   const sectionEntries = entries.filter(
     (entry) =>
-      !activityFromCard &&
       entry.kind === 'activity-card' &&
       entry.instance?.sectionId !== 'memory' &&
       entry.instance?.sectionId !== 'plans',
@@ -595,16 +567,11 @@ export function PanelAddTabMenu({
                   },
                 ]
               : []),
-            // Early access leaves no Activity entries, so no heading either.
-            ...(!activityFromCard || sectionEntries.length > 0
-              ? [
-                  {
-                    id: 'activity',
-                    label: 'Activity',
-                    entries: sectionEntries.map(toViewEntry),
-                  },
-                ]
-              : []),
+            {
+              id: 'activity',
+              label: 'Activity',
+              entries: sectionEntries.map(toViewEntry),
+            },
           ]}
           onClose={onClose}
         />

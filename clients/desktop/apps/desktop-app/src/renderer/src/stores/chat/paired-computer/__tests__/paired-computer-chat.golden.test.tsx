@@ -66,7 +66,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
-import { RemoteControlModelPicker } from '@canopy/ui-app';
+import { BackgroundTasksList, RemoteControlModelPicker } from '@canopy/ui-app';
+import { backgroundProcessToTask } from '@/lib/background-tasks';
 import {
   isPairedComputerId,
   qualifyId,
@@ -97,7 +98,10 @@ import type {
 import { NotificationsPanel } from '@/components/overview/NotificationsPanel';
 import { ToastContainer } from '@/components/shared/ToastContainer';
 import { ensureWorktreePanelLayout } from '@/lib/panels/persistence-bridge';
-import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
+import {
+  getPanelLayoutViewModel,
+  usePanelLayoutStore,
+} from '@/stores/panelLayoutStore';
 import {
   resetToastStack,
   toastStack,
@@ -109,15 +113,26 @@ import {
   ipcCanopyClient,
 } from '@/client/ipc-canopy-client';
 import type { PanelKind } from '@canopy/protocol/panels';
+import {
+  readModelCatalogPayload,
+  type AgentExecutionHarness,
+  type ModelCatalog,
+} from '@canopy/protocol/models';
 import { PanelSurfacePicker } from '@/components/panels/SidePanelEmptyState';
 import type { CommandId } from '@/lib/keyboardShortcuts';
 import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
 import { requestBrowserUrlFocus } from '@/lib/browserUrlFocus';
 import { openCurrentWorktreePr } from '@/components/pr-picker/openCurrentPr';
-import { buildBaseCommands } from '@/components/command-palette/paletteCommands';
+import {
+  buildBaseCommands,
+  buildPanelCommands,
+} from '@/components/command-palette/paletteCommands';
+import { getPaletteCommandAvailability } from '@/components/command-palette/paletteAvailability';
 import { handleGlobalShortcutKeyDown } from '@/hooks/useGlobalShortcuts';
 import { runNewTabShortcut } from '@/lib/newTabShortcut';
-import { listAddablePanels } from '@/lib/panels/registry';
+import { listAddablePanels, renderPanelContent } from '@/lib/panels/registry';
+import { useObservabilityStore } from '@/stores/observabilityStore';
+import { useAutomationsStore } from '@/stores/automationsStore';
 import {
   isPairedComputerTask,
   PAIRED_COMPUTER_BLOCKED_COMMANDS,
@@ -128,7 +143,15 @@ import {
 import {
   ensureScopePanelRules,
   removeScopeUnavailablePanels,
+  scopeServesActivitySection,
 } from '@/lib/panels/scope-panel-kinds';
+import {
+  SharedActivityPanelAdapter,
+  type SharedActivityPanelAdapterProps,
+} from '@/components/activity/SharedActivityPanelAdapter';
+import { ACTIVITY_SECTIONS } from '@/components/activity/activity-sections';
+import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
+import { usePlansAddMenuSection } from '@/components/panels/usePlansAddMenuSection';
 import { ChatStateNotices } from '@/components/chat/ChatStateNotices';
 import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import {
@@ -154,6 +177,7 @@ import { ChatMarkdownFileTargetContext } from '@/components/chat/chat-markdown-f
 import { useImagePreviews } from '@/hooks/useSentAttachments';
 import { QueuedMessageCompactRow } from '@/components/chat/QueuedMessageCompactRow';
 import { ToolApprovalDock } from '@/components/chat/ToolApprovalDock';
+import { webCoreScopeCapabilities } from '@/lib/web-core-scope-capabilities';
 import type { BackgroundTaskHostActions } from '@canopy/ui-app';
 import type { BackgroundTask } from '@canopy/protocol/background-tasks';
 import type { BackgroundProcess } from '@canopy/desktop-shared/types';
@@ -202,8 +226,10 @@ import { isTurnDiffEventData } from '../../turn-diffs';
 import { hasPairedComputerTarget } from '../../../../../../shared/paired-computer-target';
 import { useActivityStore } from '@/stores/activityStore';
 import { setChatInterestRedeclareHandler } from '@/lib/chat-interest/redeclare';
+import { PairedChatPluginsPicker } from '@/paired-computers/PairedChatPluginsPicker';
 import {
   announcedPairedComputerScopeOptions,
+  localComposerPluginControls,
   pairedComputerScopeCapabilities,
 } from '@/lib/paired-computer-scope-capabilities';
 import { resolveTurnFileLocations } from '@/lib/turn-file-locations';
@@ -214,10 +240,43 @@ import {
 } from '@/stores/oneWindowStore';
 import {
   defaultRemoteControlState,
+  pairedComputerAddress,
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
-import { initializeVisibleContextSync, useChatStore } from '@/stores/chatStore';
+import {
+  acknowledgeWorktreeChatPageEntry,
+  initializeVisibleContextSync,
+  useChatStore,
+} from '@/stores/chatStore';
+import { composerEffortControl } from '@/components/chat/composerEffortControl';
+import { getEffectiveSupportedThinkingLevelsForModel } from '@canopy/desktop-shared/types';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
+import { createAppError } from '@canopy/protocol/app-errors';
+
+/** What main sends for a paired call past its deadline (CAN-8536). */
+const pairedCallTimedOut = (): Error =>
+  Object.assign(
+    new Error("The other computer didn't answer in time."),
+    createAppError('external.remote_request_timed_out'),
+  );
+import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
+import { setCurrentChatPanelVisible } from '@/lib/worktree-layout-prefs';
+import { evictChatTabTranscript } from '../../transcript-residency';
+import {
+  beginWorktreeEntry,
+  cancelWorktreeEntry,
+  getWorktreeEntry,
+  settleWorktreeEntry,
+} from '../../attention-landing-intent';
+import {
+  chatReadStateServices,
+  useChatReadStateServices,
+} from '@/lib/panels/chat-read-state';
+import { PanelTabContextMenu } from '@canopy/ui-app/panel-tab-context-menu';
+// eslint-disable-next-line no-restricted-imports
+import { readdirSync, readFileSync } from 'node:fs';
+// eslint-disable-next-line no-restricted-imports
+import { join, relative } from 'node:path';
 import {
   isWorktreeKeyVisible,
   refreshInAppNotificationPrefs,
@@ -239,7 +298,8 @@ import {
 } from '@/lib/chatDraftStorage';
 import { webCorePanelLayouts } from '@/lib/panels/panel-layout-storage';
 import {
-  ACTIVITY_CARD_OPEN_STORAGE_KEY,
+  ACTIVITY_CARD_HIDDEN_STORAGE_KEY,
+  activityCardChatKey,
   useActivityCardStore,
 } from '@/stores/activityCardStore';
 import {
@@ -287,9 +347,18 @@ import {
 import {
   clearPairedComputerModelCatalog,
   pairedComputerModelLabel,
-  pairedComputerModelList,
   pairedComputerPickerModels,
-  projectPairedModelRegistrySnapshot,
+  pairedChatHarness,
+  pairedChatThinkingLevels,
+  pairedComputerOfferedThinkingLevels,
+  pairedComputerProviderAvailability,
+  pairedCatalogNotice,
+  pairedPickedRoute,
+  pairedPickerLockedHarness,
+  pairedTaskCatalog,
+  publishPairedComputerProviderAvailability,
+  publishPairedTaskCatalog,
+  readPairedProviderAvailability,
   usePairedComputerModelCatalogStore,
 } from '../model-catalog';
 import { createPairedComputerChatBackendCore } from '../paired-computer-chat-backend';
@@ -300,9 +369,12 @@ import {
   dispatchPairedSend,
   dispatchPairedStop,
   pairedComputerChatBackend,
+  readPairedComputerPluginCatalog,
   setPairedComputerChatModelSelectionMode,
+  setPairedComputerChatPluginSelections,
 } from '../index';
 import { mintFenceTokenFor } from '../dispatch-fence';
+import { pairedPluginSelections } from '../translate';
 import type { PairedFenceToken } from '../account-generation';
 
 const MAC = 'Mb8kQz3Vh2xN0pRt5LwY7a';
@@ -545,6 +617,48 @@ const REMOTE_MODEL_SNAPSHOT: ModelRegistrySnapshot = {
   aliases: { 'remote-alias': 'claude-remote-only' },
 };
 
+/**
+ * The same models as a paired computer projects them in its targeted
+ * session snapshot, the paired picker's one catalog source (CAN-8352).
+ */
+const REMOTE_CATALOG: ModelCatalog = [
+  {
+    id: 'claude-remote-only',
+    label: 'Claude Remote Only',
+    description: 'Only installed on paired Mac',
+    kind: 'model',
+    provider: 'claude',
+    harness: 'claude',
+    available: true,
+    aliases: ['remote-alias'],
+  },
+  {
+    id: 'codex-remote-1',
+    label: 'Codex Remote',
+    description: 'Paired Mac Codex',
+    kind: 'model',
+    provider: 'codex',
+    harness: 'codex',
+    available: true,
+  },
+];
+
+/** Publishes a paired chat's task catalog, as its computer's read does. */
+function publishCatalogFor(
+  target: { readonly projectId: string; readonly worktreeId: string },
+  catalog: ModelCatalog,
+): void {
+  const project = pairedComputerAddress(target.projectId);
+  const worktree = pairedComputerAddress(target.worktreeId);
+  if (project === null || worktree === null)
+    throw new Error('not a paired task');
+  publishPairedTaskCatalog(
+    project.deviceId,
+    { workspaceLocalId: project.localId, worktreeLocalId: worktree.localId },
+    catalog,
+  );
+}
+
 function makeWireApproval(
   requestId: string,
   overrides?: Partial<ApprovalRequestEvent>,
@@ -713,9 +827,6 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
         switch (channel) {
           case 'chat:get-state':
             return snapshotsByRevision.get(1);
-          case 'model-registry:get':
-            expect(args).toEqual([]);
-            return REMOTE_MODEL_SNAPSHOT;
           case 'approval:resolved-default':
             return 'auto';
           case 'approval:pending-requests':
@@ -744,16 +855,6 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
       getApi: () => fake.api,
       onConnectionState: publishPairedComputerConnectionState,
       onConnectionCleared: clearPairedComputerConnectionState,
-      onModelCatalog: (deviceId, snapshot) => {
-        const models = projectPairedModelRegistrySnapshot(snapshot);
-        usePairedComputerModelCatalogStore.setState((current) => ({
-          byDevice: { ...current.byDevice, [deviceId]: models },
-          aliasesByDevice: {
-            ...current.aliasesByDevice,
-            [deviceId]: snapshot.aliases,
-          },
-        }));
-      },
       onPendingApprovalsSnapshot: (_deviceId, approvals) => {
         syncedApprovals.push([...approvals]);
       },
@@ -786,23 +887,17 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     expect(snapshot.tabsFile.tabs[0]?.id).toBe(qMac('chat-1'));
     expect(snapshot.runtimeByChatId[qMac('chat-1')]?.status).toBe('idle');
 
-    // Wait for background model catalog + pending approvals sync.
+    // Wait for the background pending approvals sync. The model catalog
+    // isn't read here: it comes with the task's targeted session snapshot
+    // (CAN-8352), so a model-registry:get would fail this fake.
     await Promise.resolve();
     await Promise.resolve();
-    expect(
-      pairedComputerModelLabel(
-        usePairedComputerModelCatalogStore.getState(),
-        qMac('proj-1'),
-        'claude-remote-only',
-      ),
-    ).toBe('Claude Remote Only');
-    expect(
-      pairedComputerModelLabel(
-        usePairedComputerModelCatalogStore.getState(),
-        qMac('proj-1'),
-        'remote-alias',
-      ),
-    ).toBe('Claude Remote Only');
+    expect(pairedComputerModelLabel(REMOTE_CATALOG, 'claude-remote-only')).toBe(
+      'Claude Remote Only',
+    );
+    expect(pairedComputerModelLabel(REMOTE_CATALOG, 'remote-alias')).toBe(
+      'Claude Remote Only',
+    );
     expect(syncedApprovals.at(-1)?.[0]?.requestId).toBe(qMac('req-1'));
 
     // Read-only resolved default mode crosses approval:resolved-default with stripped IDs.
@@ -1286,16 +1381,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
 
     // Two paired computers with identical local IDs never collide in catalogs or picker rows.
     const pickerRows = pairedComputerPickerModels(
-      pairedComputerModelList(
-        {
-          byDevice: {
-            [MAC]: projectPairedModelRegistrySnapshot(REMOTE_MODEL_SNAPSHOT),
-          },
-          aliasesByDevice: {},
-          failed: {},
-        },
-        qMac('proj-1'),
-      ),
+      REMOTE_CATALOG,
       'unlisted-remote-model',
     );
     expect(pickerRows.map((m) => m.id)).toEqual([
@@ -1901,16 +1987,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     // Read-only RemoteControlModelPicker opens to browse models without calling onSelect.
     const onSelect = jest.fn();
     const pickerModels = pairedComputerPickerModels(
-      pairedComputerModelList(
-        {
-          byDevice: {
-            [MAC]: projectPairedModelRegistrySnapshot(REMOTE_MODEL_SNAPSHOT),
-          },
-          aliasesByDevice: {},
-          failed: {},
-        },
-        qMac('proj-1'),
-      ),
+      REMOTE_CATALOG,
       'claude-remote-only',
     );
     const container = document.createElement('div');
@@ -7193,6 +7270,8 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
             live: new Map(),
             toolApprovals: new Set(),
             update: null,
+            organize: false,
+            organizeGroups: false,
           },
         ],
       ]),
@@ -9436,14 +9515,19 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       expect(webCorePanelLayouts.loadLayout(scope).layout).not.toBeNull();
       useActivityCardStore
         .getState()
-        .toggle(`${scope.projectId}/${scope.worktreeId}`);
+        .toggle(
+          activityCardChatKey(
+            `${scope.projectId}/${scope.worktreeId}`,
+            qMac('chat-1'),
+          ),
+        );
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index) ?? '';
         expect(`${key}=${localStorage.getItem(key) ?? ''}`).not.toContain(
           'computer-',
         );
       }
-      expect(localStorage.getItem(ACTIVITY_CARD_OPEN_STORAGE_KEY)).toBe('[]');
+      expect(localStorage.getItem(ACTIVITY_CARD_HIDDEN_STORAGE_KEY)).toBe('[]');
     } finally {
       localStorage.removeItem(draftKey(localChat));
       localStorage.removeItem(draftKey(pairedChat));
@@ -10019,6 +10103,74 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       await send;
     });
     expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("says a paired Stop its computer didn't answer in time couldn't be confirmed, and reads the chat again (CAN-8536)", async () => {
+    let finishSend: (() => void) | undefined;
+    let reads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return makeWireSnapshot();
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        // Past its deadline: main names it, as for any paired call.
+        if (channel === 'chat:cancel')
+          return Promise.reject(pairedCallTimedOut());
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          return new Promise((resolve) => {
+            finishSend = (): void => {
+              resolve({
+                commandId: envelope.commandId,
+                revision: 2,
+                outcome: 'applied',
+              });
+            };
+          });
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+    const send = useChatStore
+      .getState()
+      .sendMessage('running there', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+      });
+    await settle(() => finishSend !== undefined);
+    const readsBefore = reads;
+
+    await act(async () => {
+      await useChatStore.getState().cancelSession(target);
+    });
+    // It may have stopped there: nothing says it failed.
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+      kind: 'unconfirmed',
+      message: 'Your view has been refreshed.',
+    });
+    await settle(() => reads > readsBefore);
+    finishSend?.();
+    await act(async () => {
+      await send;
+    });
   });
 
   it('drops a paired first send whose account check timed out, with its rows and the title it made', async () => {
@@ -10893,6 +11045,171 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     };
   }
 
+  it("says a paired model change its computer didn't answer in time couldn't be confirmed, and reads the chat again (CAN-8536)", async () => {
+    const fake = settingsFake({
+      modelChange: () => Promise.reject(pairedCallTimedOut()),
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { key, target } = await openPairedChatTab();
+    const reads = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:get-state').length;
+    const readsBefore = reads();
+
+    await expect(
+      useChatStore.getState().setModelAndWait('remote-alias', target, 'claude'),
+    ).resolves.toBe(false);
+    // It may have changed there: nothing says it wasn't.
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+      kind: 'unconfirmed',
+      message: 'Your view has been refreshed.',
+    });
+    await settle(() => reads() > readsBefore);
+  });
+
+  it("tells the caller a paired model change its computer didn't answer in time is unconfirmed, and a refusal not, so the switch dialog closes instead of offering a retry (CAN-8536)", async () => {
+    let calls = 0;
+    const fake = settingsFake({
+      modelChange: () => {
+        calls += 1;
+        return calls === 1 ? Promise.reject(pairedCallTimedOut()) : false;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { target } = await openPairedChatTab();
+    let unconfirmed = 0;
+    const options = {
+      switchesProvider: true,
+      onUnconfirmed: (): void => {
+        unconfirmed += 1;
+      },
+    };
+
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait('remote-alias', target, 'claude', undefined, options),
+    ).resolves.toBe(false);
+    expect(unconfirmed).toBe(1);
+
+    // A refusal is still only false: the dialog keeps its retry.
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait('remote-alias', target, 'claude', undefined, options),
+    ).resolves.toBe(false);
+    expect(unconfirmed).toBe(1);
+  });
+
+  it('drops a paired timeout that answers after its chat closed, keeping the notice another chat in that worktree shows and reading nothing (CAN-8536)', async () => {
+    const timeouts: (() => void)[] = [];
+    const fake = settingsFake({
+      modelChange: () =>
+        new Promise<boolean>((_resolve, reject) => {
+          timeouts.push(() => {
+            reject(pairedCallTimedOut());
+          });
+        }),
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { key, target } = await openPairedChatTab();
+    const reads = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:get-state').length;
+    const otherNotice = {
+      kind: 'command_failed',
+      message: 'Try again.',
+      title: 'Message not sent',
+      chatId: 'chat-2',
+    } as const;
+
+    const pick = useChatStore.getState().setModelAndWait('held-model', target);
+    await settle(() => timeouts.length === 1);
+    // The chat closes while its change is out, and another chat in the
+    // same worktree shows its own failure.
+    act(() => {
+      useChatStore.setState((state) => {
+        const worktreeChat = state.worktreeChats[key];
+        if (worktreeChat === undefined) return {};
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...worktreeChat,
+              tabs: worktreeChat.tabs.map((tab) =>
+                tab.id === target.chatId ? { ...tab, id: 'chat-2' } : tab,
+              ),
+            },
+          },
+          chatStateNotices: { ...state.chatStateNotices, [key]: otherNotice },
+        };
+      });
+    });
+    const readsBefore = reads();
+    timeouts[0]?.();
+    await act(async () => {
+      await expect(pick).resolves.toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual(otherNotice);
+    expect(reads()).toBe(readsBefore);
+  });
+
+  it('waits for an account check under way before showing a paired timeout, and shows nothing once another account is confirmed (CAN-8536)', async () => {
+    const timeouts: (() => void)[] = [];
+    const fake = settingsFake({
+      modelChange: () =>
+        new Promise<boolean>((_resolve, reject) => {
+          timeouts.push(() => {
+            reject(pairedCallTimedOut());
+          });
+        }),
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const { key, target } = await openPairedChatTab();
+    const notice = (): unknown => useChatStore.getState().chatStateNotices[key];
+    // A pick out when a notice that doesn't say why starts an account
+    // check, whose answer comes after the pick's deadline.
+    const timeOutDuringCheck = async (index: number): Promise<void> => {
+      const pick = useChatStore
+        .getState()
+        .setModelAndWait('held-model', target);
+      await settle(() => timeouts.length === index + 1);
+      account.hold();
+      announceUnexplained();
+      expect(isPairedAccountUnconfirmed()).toBe(true);
+      timeouts[index]?.();
+      await act(async () => {
+        await expect(pick).resolves.toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(notice()).toBeUndefined();
+    };
+
+    // The same account: the notice shows once it is confirmed.
+    await timeOutDuringCheck(0);
+    account.answer('acct-1');
+    await settle(() => notice() !== undefined);
+    expect(notice()).toEqual({
+      kind: 'unconfirmed',
+      message: 'Your view has been refreshed.',
+    });
+
+    // Another account: nothing shows.
+    act(() => {
+      useChatStore.setState({ chatStateNotices: {} });
+    });
+    await timeOutDuringCheck(1);
+    account.answer('acct-2');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(notice()).toBeUndefined();
+  });
+
   it("changes a paired chat's model on that computer with only the pick, moves it to another provider only on a confirmed switch, and names a refusal under the chat", async () => {
     let answerHeld: ((taken: boolean) => void) | undefined;
     const fake = settingsFake({
@@ -10928,12 +11245,12 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       ],
     ]);
 
-    // The switch dialog's Switch chat: the move is confirmed, and its
-    // transcript line stays on this side.
+    // The switch dialog's Switch chat: the move is confirmed for the harness
+    // the dialog showed (CAN-8352), and its transcript line stays on this side.
     await expect(
       useChatStore
         .getState()
-        .setModelAndWait('claude-remote-only', target, undefined, undefined, {
+        .setModelAndWait('claude-remote-only', target, 'claude', undefined, {
           switchesProvider: true,
           notice: { id: 'n-1', timestamp: 1, text: 'This chat switched.' },
         }),
@@ -10944,6 +11261,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
         worktreeId: 'wt-1',
         chatId: 'chat-1',
         model: 'claude-remote-only',
+        executionHarness: 'claude',
         providerSwitchConfirmed: true,
       },
     ]);
@@ -11014,6 +11332,87 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           call.path === 'chat.changeModel' || call.path === 'chat.command',
       ),
     ).toEqual([]);
+  });
+
+  it('drops a paired refusal that answers after its chat closed, keeping the notice another chat in that worktree shows', async () => {
+    const holders: ((value: unknown) => void)[] = [];
+    const hold = <T,>(): Promise<T> =>
+      new Promise<T>((resolve) => {
+        holders.push(resolve as (value: unknown) => void);
+      });
+    const fake = settingsFake({
+      modelChange: () => hold<boolean>(),
+      patch: () => hold<Record<string, unknown>>(),
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { key, target } = await openPairedChatTab();
+    const otherNotice = {
+      kind: 'command_failed',
+      message: 'Try again.',
+      title: 'Message not sent',
+      chatId: 'chat-2',
+    } as const;
+    // The chat closes while its change is out, and another chat in the
+    // same worktree shows its own failure.
+    const closeChatBehindAnother = (): void => {
+      act(() => {
+        useChatStore.setState((state) => {
+          const worktreeChat = state.worktreeChats[key];
+          if (worktreeChat === undefined) return {};
+          return {
+            worktreeChats: {
+              ...state.worktreeChats,
+              [key]: {
+                ...worktreeChat,
+                tabs: worktreeChat.tabs.map((tab) =>
+                  tab.id === target.chatId ? { ...tab, id: 'chat-2' } : tab,
+                ),
+              },
+            },
+            chatStateNotices: { ...state.chatStateNotices, [key]: otherNotice },
+          };
+        });
+      });
+    };
+
+    // A model pick the paired computer refuses after the chat closed.
+    const pick = useChatStore.getState().setModelAndWait('held-model', target);
+    await settle(() => holders.length === 1);
+    closeChatBehindAnother();
+    holders[0]?.(false);
+    await act(async () => {
+      await expect(pick).resolves.toBe(false);
+    });
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual(otherNotice);
+
+    // An Auto change the paired computer refuses after the chat closed.
+    act(() => {
+      useChatStore.setState((state) => {
+        const worktreeChat = state.worktreeChats[key];
+        if (worktreeChat === undefined) return {};
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...worktreeChat,
+              tabs: worktreeChat.tabs.map((tab) =>
+                tab.id === 'chat-2' ? { ...tab, id: target.chatId } : tab,
+              ),
+            },
+          },
+          chatStateNotices: {},
+        };
+      });
+    });
+    const auto = useChatStore.getState().setModelSelectionMode('auto', target);
+    await settle(() => holders.length === 2);
+    closeChatBehindAnother();
+    holders[1]?.({ outcome: 'rejected', reason: AUTO_REFUSAL });
+    await act(async () => {
+      await auto;
+    });
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual(otherNotice);
   });
 
   it("turns a paired chat's Auto on through that computer's settings patch, showing only that computer's value and its refusal, and leaves Auto only by a model pick", async () => {
@@ -11175,6 +11574,654 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
   // pick from that computer's catalog (CAN-8379). Every plugin save goes
   // through saveChatPluginSelections, which refuses a paired chat before
   // any IPC.
+  const CURSOR_CATALOG: ModelCatalog = [
+    ...REMOTE_CATALOG,
+    {
+      id: 'cursor-remote',
+      label: 'Cursor Remote',
+      kind: 'model',
+      provider: 'cursor',
+      harness: 'cursor',
+      available: true,
+    },
+  ];
+
+  function cursorRowDisabled(
+    availability: ReturnType<typeof pairedComputerProviderAvailability>,
+    modelId = 'cursor-remote',
+  ): boolean {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const catalog = pairedComputerPickerModels(
+      CURSOR_CATALOG,
+      'claude-remote-only',
+    );
+    for (const openSignal of [0, 1]) {
+      act(() => {
+        root.render(
+          createElement(RemoteControlModelPicker, {
+            catalog,
+            currentModel: 'claude-remote-only',
+            ...(availability === undefined
+              ? {}
+              : { providerAvailability: availability }),
+            openSignal,
+            onSelect: () => undefined,
+          }),
+        );
+      });
+    }
+    const row = document.querySelector(`[data-model-id="${modelId}"]`);
+    const disabled = row?.getAttribute('aria-disabled') === 'true';
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    if (row === null) throw new Error(`${modelId} is not listed`);
+    return disabled;
+  }
+
+  it("opens a paired computer's managed-runtime models only as that computer reports them ready, from its validated report (CAN-8351)", () => {
+    const availability = (): ReturnType<
+      typeof pairedComputerProviderAvailability
+    > =>
+      pairedComputerProviderAvailability(
+        usePairedComputerModelCatalogStore.getState(),
+        qMac('proj-1'),
+      );
+    // Without a report, Cursor stays closed.
+    expect(cursorRowDisabled(undefined)).toBe(true);
+    // Only the managed runtimes count, as true or false: a native Claude or
+    // Codex sign-out there never closes rows that AI Credits still run.
+    const reported = readPairedProviderAvailability({
+      claude: false,
+      codex: false,
+      cursor: true,
+      copilot: 'yes',
+      bogus: true,
+    });
+    expect(reported).toEqual({ cursor: true });
+    expect(readPairedProviderAvailability('ready')).toBeUndefined();
+    act(() => {
+      publishPairedComputerProviderAvailability(MAC, reported);
+    });
+    expect(availability()).toEqual({ cursor: true });
+    expect(cursorRowDisabled(availability())).toBe(false);
+    expect(cursorRowDisabled(availability(), 'codex-remote-1')).toBe(false);
+    // Another computer's chats never take it.
+    expect(
+      pairedComputerProviderAvailability(
+        usePairedComputerModelCatalogStore.getState(),
+        qLinux('proj-1'),
+      ),
+    ).toBeUndefined();
+    act(() => {
+      publishPairedComputerProviderAvailability(MAC, { cursor: false });
+    });
+    expect(cursorRowDisabled(availability())).toBe(true);
+    // Forgotten (a failed or missing report): closed again.
+    act(() => {
+      publishPairedComputerProviderAvailability(MAC, undefined);
+    });
+    expect(availability()).toBeUndefined();
+    expect(cursorRowDisabled(availability())).toBe(true);
+  });
+
+  it("forgets a paired computer's provider availability when another account signs in or the computer is unpaired (CAN-8351)", async () => {
+    const fake = settingsFake({});
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const availability = (): ReturnType<
+      typeof pairedComputerProviderAvailability
+    > =>
+      pairedComputerProviderAvailability(
+        usePairedComputerModelCatalogStore.getState(),
+        qMac('proj-1'),
+      );
+    await openPairedChatTab();
+    act(() => {
+      publishPairedComputerProviderAvailability(MAC, { cursor: true });
+    });
+    expect(availability()).toEqual({ cursor: true });
+
+    // Another account signs in: nothing read for the earlier one stays.
+    await act(async () => {
+      announceCanopyCloudAccountChanged('identity');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(availability()).toBeUndefined();
+
+    // Set again, then the computer is unpaired: it goes with the pairing.
+    await openPairedChatTab();
+    act(() => {
+      publishPairedComputerProviderAvailability(MAC, { cursor: true });
+    });
+    expect(availability()).toEqual({ cursor: true });
+    await act(async () => {
+      useRemoteControlStore.setState({
+        hydrated: true,
+        state: { ...pairedWithMac, hosts: [] },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(availability()).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  // CAN-8352: the paired computer's own projection of a task's catalog,
+  // with each row's harness as that computer runs it.
+  const ROUTED_CATALOG: ModelCatalog = [
+    ...REMOTE_CATALOG,
+    {
+      id: 'gpt-remote',
+      label: 'GPT Remote',
+      kind: 'model',
+      provider: 'codex',
+      // That computer runs it on OpenCode, whatever its provider says.
+      harness: 'opencode',
+      available: true,
+      harnessChoices: [
+        { harness: 'codex', provider: 'codex' },
+        { harness: 'opencode', provider: 'opencode' },
+      ],
+    },
+    {
+      id: 'llama-remote',
+      label: 'Llama Remote',
+      kind: 'model',
+      provider: 'ollama',
+      source: 'ollama',
+      harness: 'claude',
+      available: true,
+      harnessChoices: [{ harness: 'claude', provider: 'ollama' }],
+    },
+  ];
+
+  /** What the shared picker hands the paired composer for a row's click. */
+  function pickedFromPicker(
+    catalog: ModelCatalog,
+    modelId: string,
+    capturedHarness?: AgentExecutionHarness,
+    currentModel = 'claude-remote-only',
+  ): readonly unknown[] | undefined {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const onSelect = jest.fn<void, [modelId: string, harness?: string]>();
+    for (const openSignal of [0, 1]) {
+      act(() => {
+        root.render(
+          createElement(RemoteControlModelPicker, {
+            catalog,
+            currentModel,
+            providerAvailability: { opencode: true },
+            ...(capturedHarness === undefined ? {} : { capturedHarness }),
+            openSignal,
+            onSelect,
+          }),
+        );
+      });
+    }
+    const row = document.querySelector<HTMLElement>(
+      `[data-model-id="${modelId}"]`,
+    );
+    act(() => {
+      row?.click();
+    });
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    if (row === null) throw new Error(`${modelId} is not listed`);
+    return onSelect.mock.calls[0];
+  }
+
+  it("decides a paired pick's switch dialog by the harness that computer runs it on, from that task's own catalog (CAN-8352)", () => {
+    // The picker hands over the route the paired computer resolved: GPT
+    // Remote on OpenCode, as that computer assigns it, not Codex by label.
+    const gpt = pickedFromPicker(ROUTED_CATALOG, 'gpt-remote');
+    expect(gpt).toEqual(['gpt-remote', 'opencode']);
+    expect(pairedPickedRoute(ROUTED_CATALOG, 'gpt-remote', 'opencode')).toEqual(
+      { provider: 'opencode', harness: 'opencode' },
+    );
+    // An Ollama model on Claude's harness is still Ollama's.
+    const llama = pickedFromPicker(ROUTED_CATALOG, 'llama-remote');
+    expect(llama).toEqual(['llama-remote', 'claude']);
+    expect(pairedPickedRoute(ROUTED_CATALOG, 'llama-remote', 'claude')).toEqual(
+      { provider: 'ollama', harness: 'claude' },
+    );
+    // A pick the picker hands over without a harness, as from a catalog
+    // with no harness choices, runs on the row's own harness, and an
+    // unlisted model has none to open the dialog by.
+    expect(
+      pairedPickedRoute(ROUTED_CATALOG, 'codex-remote-1', undefined),
+    ).toEqual({ provider: 'codex', harness: 'codex' });
+    expect(pairedPickedRoute(ROUTED_CATALOG, 'not-listed', undefined)).toEqual({
+      provider: undefined,
+      harness: undefined,
+    });
+  });
+
+  it("keeps a paired OpenCode chat's picks on OpenCode, so a pick from All reaches that computer named for it (CAN-8352)", async () => {
+    const catalog: ModelCatalog = [
+      {
+        id: 'gpt-mixed',
+        label: 'GPT Mixed',
+        kind: 'model',
+        provider: 'codex',
+        harness: 'codex',
+        available: true,
+        harnessChoices: [
+          { harness: 'codex', provider: 'codex' },
+          { harness: 'opencode', provider: 'opencode' },
+        ],
+      },
+      {
+        id: 'codex-only',
+        label: 'Codex Only',
+        kind: 'model',
+        provider: 'codex',
+        harness: 'codex',
+        available: true,
+        harnessChoices: [{ harness: 'codex', provider: 'codex' }],
+      },
+    ];
+    // A chat that runs on OpenCode stays there; others switch providers
+    // through the dialog, so nothing locks them.
+    const locked = pairedPickerLockedHarness({ executionHarness: 'opencode' });
+    expect(locked).toBe('opencode');
+    expect(
+      pairedPickerLockedHarness({ executionHarness: 'claude' }),
+    ).toBeUndefined();
+    // A pick from All runs on the row's OpenCode route, and a row with none
+    // can't be picked.
+    expect(pickedFromPicker(catalog, 'gpt-mixed', locked)).toEqual([
+      'gpt-mixed',
+      'opencode',
+    ]);
+    expect(pickedFromPicker(catalog, 'codex-only', locked)).toBeUndefined();
+    const route = pairedPickedRoute(catalog, 'gpt-mixed', 'opencode');
+    expect(route).toEqual({ provider: 'opencode', harness: 'opencode' });
+
+    // The pick reaches the paired computer named for OpenCode.
+    const fake = settingsFake({ modelChange: () => true });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { target } = await openPairedChatTab();
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait('gpt-mixed', target, route.harness),
+    ).resolves.toBe(true);
+    expect(
+      fake.invokes
+        .filter((call) => call.channel === 'chat:model-change')
+        .map((call) => call.args),
+    ).toEqual([
+      [
+        {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          model: 'gpt-mixed',
+          executionHarness: 'opencode',
+        },
+      ],
+    ]);
+  });
+
+  it('keeps a hosted paired OpenCode chat on its hosted route for a model with a native entry under the same id (CAN-8352)', () => {
+    const merged: ModelCatalog = [
+      {
+        id: 'gpt-current',
+        label: 'GPT Current',
+        kind: 'model',
+        provider: 'codex',
+        source: 'codex',
+        harness: 'codex',
+        available: true,
+        harnessChoices: [
+          { harness: 'codex', provider: 'codex' },
+          { harness: 'opencode', provider: 'opencode' },
+        ],
+      },
+      {
+        id: 'opencode/gpt-native-current',
+        label: 'GPT Native Current',
+        kind: 'model',
+        provider: 'opencode',
+        source: 'opencode',
+        harness: 'opencode',
+        available: true,
+      },
+      {
+        id: 'gpt-shared',
+        label: 'GPT Shared',
+        kind: 'model',
+        provider: 'codex',
+        source: 'codex',
+        harness: 'codex',
+        available: true,
+        harnessChoices: [
+          { harness: 'codex', provider: 'codex' },
+          { harness: 'opencode', provider: 'opencode' },
+        ],
+      },
+      {
+        id: 'opencode/gpt-shared',
+        label: 'GPT Shared',
+        kind: 'model',
+        provider: 'opencode',
+        source: 'opencode',
+        harness: 'opencode',
+        available: true,
+        canonicalModelId: 'gpt-shared',
+      },
+    ];
+    // The chat runs on a hosted route: the pick takes the hosted route, not
+    // the native entry its billing guard would refuse.
+    expect(
+      pickedFromPicker(merged, 'gpt-shared', 'opencode', 'gpt-current'),
+    ).toEqual(['gpt-shared', 'opencode']);
+    // A native OpenCode chat takes the native entry.
+    expect(
+      pickedFromPicker(
+        merged,
+        'gpt-shared',
+        'opencode',
+        'opencode/gpt-native-current',
+      ),
+    ).toEqual(['opencode/gpt-shared', 'opencode']);
+  });
+
+  it("confirms a paired switch from a catalog with no harness choices for the row's own harness, which that computer accepts (CAN-8352)", async () => {
+    const fake = settingsFake({ modelChange: () => true });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { target } = await openPairedChatTab();
+    // No row lists choices: the picker hands over the model alone.
+    expect(pickedFromPicker(REMOTE_CATALOG, 'codex-remote-1')).toEqual([
+      'codex-remote-1',
+    ]);
+    const route = pairedPickedRoute(
+      REMOTE_CATALOG,
+      'codex-remote-1',
+      undefined,
+    );
+    expect(route).toEqual({ provider: 'codex', harness: 'codex' });
+    // Switch chat names that harness, so the paired computer takes it.
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait('codex-remote-1', target, route.harness, undefined, {
+          switchesProvider: true,
+        }),
+    ).resolves.toBe(true);
+    expect(
+      fake.invokes
+        .filter((call) => call.channel === 'chat:model-change')
+        .map((call) => call.args),
+    ).toEqual([
+      [
+        {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          model: 'codex-remote-1',
+          executionHarness: 'codex',
+          providerSwitchConfirmed: true,
+        },
+      ],
+    ]);
+  });
+
+  it("offers the thinking levels of the route a paired chat runs on, so OpenCode's empty list never takes Codex's (CAN-8352)", () => {
+    const catalog: ModelCatalog = [
+      {
+        id: 'gpt-remote',
+        label: 'GPT Remote',
+        kind: 'model',
+        provider: 'codex',
+        harness: 'codex',
+        available: true,
+        supportedThinkingLevels: ['low', 'high'],
+        harnessChoices: [
+          {
+            harness: 'codex',
+            provider: 'codex',
+            supportedThinkingLevels: ['low', 'high'],
+          },
+          {
+            harness: 'opencode',
+            provider: 'opencode',
+            supportedThinkingLevels: [],
+          },
+        ],
+      },
+    ];
+    expect(
+      pairedChatThinkingLevels(catalog, {
+        model: 'gpt-remote',
+        executionHarness: 'opencode',
+      }),
+    ).toEqual([]);
+    expect(
+      pairedChatThinkingLevels(catalog, {
+        model: 'gpt-remote',
+        executionHarness: 'codex',
+      }),
+    ).toEqual(['low', 'high']);
+    // The computer stops listing the OpenCode route: a chat saved on it gets
+    // OpenCode's own defaults, never the Codex row's levels.
+    const withoutOpenCode: ModelCatalog = catalog.map((row) => ({
+      ...row,
+      harnessChoices: row.harnessChoices?.filter(
+        (choice) => choice.harness !== 'opencode',
+      ),
+    }));
+    expect(
+      pairedChatThinkingLevels(withoutOpenCode, {
+        model: 'gpt-remote',
+        executionHarness: 'opencode',
+      }),
+    ).toEqual(
+      getEffectiveSupportedThinkingLevelsForModel(undefined, false, 'opencode'),
+    );
+  });
+
+  it("confirms a paired switch for the harness the dialog showed, even when that computer's catalog changes while it is open (CAN-8352)", async () => {
+    const fake = settingsFake({ modelChange: () => true });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { target } = await openPairedChatTab();
+    act(() => {
+      publishCatalogFor(target, ROUTED_CATALOG);
+    });
+    // The dialog opens for GPT Remote on OpenCode.
+    const [model, harness] =
+      pickedFromPicker(ROUTED_CATALOG, 'gpt-remote') ?? [];
+    expect(harness).toBe('opencode');
+    // Meanwhile that computer assigns GPT Remote to Codex.
+    act(() => {
+      publishCatalogFor(
+        target,
+        ROUTED_CATALOG.map((row) =>
+          row.id === 'gpt-remote' ? { ...row, harness: 'codex' } : row,
+        ),
+      );
+    });
+    // Switch chat sends the move as confirmed for OpenCode, the harness
+    // the person agreed to; that computer runs the harness it is named.
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait(String(model), target, 'opencode', undefined, {
+          switchesProvider: true,
+        }),
+    ).resolves.toBe(true);
+    expect(
+      fake.invokes
+        .filter((call) => call.channel === 'chat:model-change')
+        .map((call) => call.args),
+    ).toEqual([
+      [
+        {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          model: 'gpt-remote',
+          executionHarness: 'opencode',
+          providerSwitchConfirmed: true,
+        },
+      ],
+    ]);
+  });
+
+  it("says what a paired chat's picker waits for, offers a retry when the read failed, and never shows a failed read as an empty list (CAN-8352)", () => {
+    const retry = jest.fn();
+    expect(pairedCatalogNotice(undefined, retry)).toEqual({
+      title: "Waiting for the paired computer's models",
+    });
+    expect(pairedCatalogNotice(ROUTED_CATALOG, retry)).toBeUndefined();
+    // An empty catalog says so, with a way out, rather than an empty list.
+    expect(pairedCatalogNotice([], retry)).toEqual({
+      title: 'The paired computer offers no models for this task',
+      action: { label: 'Try again', onClick: retry },
+    });
+    const failed = pairedCatalogNotice('failed', retry);
+    expect(failed?.title).toBe("Couldn't load the paired computer's models");
+
+    // The shared picker shows it in place of the list, and its Try again
+    // reads the task again.
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    for (const openSignal of [0, 1]) {
+      act(() => {
+        root.render(
+          createElement(RemoteControlModelPicker, {
+            catalog: pairedComputerPickerModels(
+              undefined,
+              'claude-remote-only',
+            ),
+            currentModel: 'claude-remote-only',
+            ...(failed === undefined ? {} : { emptyCatalog: failed }),
+            openSignal,
+            onSelect: () => undefined,
+          }),
+        );
+      });
+    }
+    const empty = document.querySelector(
+      '[data-testid="remote-control-chat-model-catalog-empty"]',
+    );
+    expect(empty?.textContent).toContain(
+      "Couldn't load the paired computer's models",
+    );
+    act(() => {
+      empty
+        ?.querySelector<HTMLButtonElement>(
+          '[data-testid="remote-control-chat-model-catalog-empty-action"]',
+        )
+        ?.click();
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("forgets a paired task's catalog when another account signs in, an account notice needs checking, or the computer is unpaired (CAN-8352)", async () => {
+    const fake = settingsFake({});
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const catalogOf = (target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+    }): unknown =>
+      pairedTaskCatalog(
+        usePairedComputerModelCatalogStore.getState(),
+        target.projectId,
+        target.worktreeId,
+      );
+    let { target } = await openPairedChatTab();
+    act(() => {
+      publishCatalogFor(target, ROUTED_CATALOG);
+    });
+    expect(catalogOf(target)).toBe(ROUTED_CATALOG);
+
+    // A notice that doesn't say why: read again once the account is checked.
+    await act(async () => {
+      announceCanopyCloudAccountChanged();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(catalogOf(target)).toBeUndefined();
+
+    // Another account signs in: nothing read for the earlier one stays.
+    act(() => {
+      publishCatalogFor(target, ROUTED_CATALOG);
+    });
+    await act(async () => {
+      announceCanopyCloudAccountChanged('identity');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(catalogOf(target)).toBeUndefined();
+
+    // The computer is unpaired: it goes with the pairing.
+    ({ target } = await openPairedChatTab());
+    act(() => {
+      publishCatalogFor(target, ROUTED_CATALOG);
+    });
+    await act(async () => {
+      useRemoteControlStore.setState({
+        hydrated: true,
+        state: { ...pairedWithMac, hosts: [] },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(catalogOf(target)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("keeps this computer's Plugins modal closed for a paired chat that may change plugins (CAN-8379)", () => {
+    // That modal reads this computer's plugins and writes its selections.
+    expect(
+      localComposerPluginControls({
+        canChangePluginSelections: true,
+        cloud: false,
+        paired: true,
+      }).modal,
+    ).toBe(false);
+    expect(
+      localComposerPluginControls({
+        canChangePluginSelections: true,
+        cloud: false,
+        paired: false,
+      }).modal,
+    ).toBe(true);
+  });
+
+  it("keeps this computer's inline plugin pick off for a paired chat that may change plugins (CAN-8379)", () => {
+    // The inline pick lists this computer's marketplaces and writes its
+    // selection.
+    expect(
+      localComposerPluginControls({
+        canChangePluginSelections: true,
+        cloud: false,
+        paired: true,
+      }).inlinePick,
+    ).toBe(false);
+    expect(
+      localComposerPluginControls({
+        canChangePluginSelections: true,
+        cloud: false,
+        paired: false,
+      }).inlinePick,
+    ).toBe(true);
+  });
+
   it("refuses a paired chat's plugin selections before any IPC, so neither computer sees them", async () => {
     const fake = settingsFake({});
     await setOneWindowSwitchForTest(true, fake.api);
@@ -11314,6 +12361,980 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     expect(localCallsWithPairedIds).toEqual([]);
   });
 
+  // CAN-8142, through CAN-8207: a computer that announces `modes` takes a
+  // thinking level or a speed picked here, one setting per command, on its
+  // own chat. Plan mode stays its own (CAN-8360).
+  // CAN-8379: a computer that announces `settings` and `pluginCatalog` lets
+  // this window pick its chat's plugins from its own catalog. Its ids are
+  // that computer's: they go back only to it, in the chat's plugin patch.
+  describe("a paired chat's plugins from that computer's catalog (CAN-8379)", () => {
+    const CONNECTED_WITH_PLUGINS: PairedComputerState = {
+      ...CONNECTED_WITH_SETTINGS,
+      capabilities: [...CONNECTED_WITH_SETTINGS.capabilities, 'pluginCatalog'],
+    };
+    // Its catalog names a marketplace and plugin this computer also has.
+    const REMOTE_PLUGIN_CATALOG = {
+      collections: [],
+      skills: [],
+      plugins: [
+        {
+          marketplaceId: 'local-market',
+          pluginName: 'local-plugin',
+          name: 'Local Plugin',
+          description: 'Same ids as one installed here',
+          marketplaceName: 'Market',
+          claudeSupported: true,
+          codexSupported: true,
+        },
+      ],
+      mcpServers: [],
+    };
+    const PICKED = {
+      collectionIds: ['col-1'],
+      bundleIds: ['legacy-1'],
+      unresolvedCapabilities: [],
+      skillRefs: [
+        {
+          sourceId: 'src-1',
+          skillName: 'skill-1',
+          owner: { type: 'organization' as const, organizationId: 'org-1' },
+        },
+      ],
+      pluginRefs: [
+        { marketplaceId: 'local-market', pluginName: 'local-plugin' },
+      ],
+      mcpServerRefs: [{ serverId: 'srv-1', configId: 'cfg-1' }],
+    };
+
+    function pluginsFake(
+      state: PairedComputerState,
+      patch?: (envelope: ChatCommandEnvelope) => Record<string, unknown>,
+    ): FakePairedComputersApi {
+      return makeFakePairedComputersApi({
+        initialState: state,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') return makeWireSnapshot();
+          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'plugin-catalog:list') return REMOTE_PLUGIN_CATALOG;
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return {
+              commandId: envelope.commandId,
+              revision: 2,
+              outcome: 'applied',
+              ...patch?.(envelope),
+            };
+          }
+          return undefined;
+        },
+      });
+    }
+    const pluginCalls = (fake: FakePairedComputersApi): unknown[] =>
+      fake.invokes.filter(
+        (call) =>
+          call.channel === 'plugin-catalog:list' ||
+          call.channel === 'chat:command',
+      );
+    const localPluginCalls = (): string[] =>
+      localCalls
+        .map((call) => call.path)
+        .filter((path) => /plugin|skill|mcp|marketplace/i.test(path));
+
+    it('opens the picker only where that computer announces settings and pluginCatalog, and reads the catalog only from it', async () => {
+      const localCaps = createDesktopCanopyClient().capabilities;
+      const capsFor = (announced: readonly string[]): boolean =>
+        pairedComputerScopeCapabilities(
+          localCaps,
+          announcedPairedComputerScopeOptions((capability) =>
+            announced.includes(capability),
+          ),
+        ).chatPluginSelections === true;
+      expect(capsFor(['settings'])).toBe(false);
+      expect(capsFor(['pluginCatalog'])).toBe(false);
+      expect(capsFor(['settings', 'pluginCatalog'])).toBe(true);
+
+      // A computer without pluginCatalog is asked nothing.
+      const fake = pluginsFake(CONNECTED_WITH_SETTINGS);
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      await openPairedChatTab();
+      await expect(
+        readPairedComputerPluginCatalog(qMac('proj-1')),
+      ).rejects.toMatchObject({ code: 'capability_unavailable' });
+      expect(pluginCalls(fake)).toEqual([]);
+
+      fake.emitState(MAC, CONNECTED_WITH_PLUGINS);
+      await expect(
+        readPairedComputerPluginCatalog(qMac('proj-1')),
+      ).resolves.toEqual({
+        ...REMOTE_PLUGIN_CATALOG,
+        plugins: REMOTE_PLUGIN_CATALOG.plugins.map((row) => ({
+          ...row,
+          harnessCompatibility: undefined,
+        })),
+      });
+      expect(pluginCalls(fake)).toEqual([
+        {
+          deviceId: MAC,
+          channel: 'plugin-catalog:list',
+          args: [{ projectId: 'proj-1' }],
+        },
+      ]);
+      expect(localPluginCalls()).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it("saves a pick only to that computer, in the hosted shape, even when its ids match this computer's plugins", async () => {
+      const fake = pluginsFake(CONNECTED_WITH_PLUGINS);
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { target } = await openPairedChatTab();
+      await readPairedComputerPluginCatalog(target.projectId);
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .setPairedChatPluginSelections(target, PICKED);
+      });
+      const commands = fake.invokes.filter(
+        (call) => call.channel === 'chat:command',
+      );
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.deviceId).toBe(MAC);
+      expect(commands[0]?.args[0]).toMatchObject({
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        command: {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: {
+            pluginSelections: {
+              // A legacy bundle id folds into the collections.
+              collectionIds: ['col-1', 'legacy-1'],
+              skillRefs: [{ sourceId: 'src-1', skillName: 'skill-1' }],
+              pluginRefs: [
+                { marketplaceId: 'local-market', pluginName: 'local-plugin' },
+              ],
+              mcpServerRefs: [{ serverId: 'srv-1', configId: 'cfg-1' }],
+            },
+          },
+        },
+      });
+      // Exactly those fields: no owner, legacy or try-it field goes out.
+      const sentCommand = commands[0];
+      if (sentCommand === undefined) throw new Error('nothing was sent');
+      const patch = (
+        sentCommand.args[0] as {
+          command: { patch: { pluginSelections: Record<string, unknown> } };
+        }
+      ).command.patch;
+      expect(Object.keys(patch)).toEqual(['pluginSelections']);
+      expect(Object.keys(patch.pluginSelections).sort()).toEqual([
+        'collectionIds',
+        'mcpServerRefs',
+        'pluginRefs',
+        'skillRefs',
+      ]);
+      // Nothing local reads or writes plugins for it, though the ids match.
+      expect(localPluginCalls()).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it("sends nothing for a pick another account's sign-in overtook, and shows a refusal under the chat", async () => {
+      const REFUSAL = 'That computer no longer has this plugin.';
+      const fake = pluginsFake(CONNECTED_WITH_PLUGINS, (envelope) =>
+        (
+          envelope.command as {
+            patch: { pluginSelections: { collectionIds: string[] } };
+          }
+        ).patch.pluginSelections.collectionIds.includes('refused')
+          ? { outcome: 'rejected', reason: REFUSAL }
+          : {},
+      );
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+
+      await act(async () => {
+        await expect(
+          useChatStore.getState().setPairedChatPluginSelections(target, {
+            ...PICKED,
+            collectionIds: ['refused'],
+          }),
+        ).rejects.toThrow('Plugins not changed');
+      });
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'command_failed',
+        message: REFUSAL,
+        title: 'Plugins not changed',
+        chatId: target.chatId,
+      });
+      // A later Save that lands clears it.
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .setPairedChatPluginSelections(target, PICKED);
+      });
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+
+      const sent = fake.invokes.length;
+      const pressed = fenceFor(target.projectId);
+      const overtaken = setPairedComputerChatPluginSelections(pressed, {
+        ...target,
+        selections: PICKED,
+      });
+      announceCanopyCloudAccountChanged('identity');
+      await expect(overtaken).rejects.toBeDefined();
+      expect(
+        fake.invokes
+          .slice(sent)
+          .filter((call) => call.channel === 'chat:command'),
+      ).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('opens the picker on the selection that computer saved, offers no Save before that read, and keeps that selection on Save', async () => {
+      const HOST_SELECTIONS = {
+        collectionIds: ['col-1'],
+        bundleIds: ['legacy-1'],
+        skillRefs: [
+          {
+            sourceId: 'src-1',
+            skillName: 'skill-1',
+            owner: { type: 'organization', organizationId: 'org-1' },
+          },
+        ],
+        pluginRefs: [
+          { marketplaceId: 'local-market', pluginName: 'local-plugin' },
+        ],
+      };
+      let stateRead: 'serve' | 'hold' | 'fail' = 'serve';
+      const held: (() => void)[] = [];
+      const fake = makeFakePairedComputersApi({
+        initialState: CONNECTED_WITH_PLUGINS,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') {
+            const snapshot = makeWireSnapshot();
+            snapshot.tabsFile.tabs = snapshot.tabsFile.tabs.map((tab) => ({
+              ...tab,
+              // Off the wire: whatever that computer saved.
+              pluginSelections: HOST_SELECTIONS as typeof tab.pluginSelections,
+            }));
+            if (stateRead === 'fail')
+              return Promise.reject(new Error('read failed'));
+            if (stateRead === 'hold')
+              return new Promise((resolve) => {
+                held.push(() => resolve(snapshot));
+              });
+            return snapshot;
+          }
+          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'plugin-catalog:list') return REMOTE_PLUGIN_CATALOG;
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return {
+              commandId: envelope.commandId,
+              revision: 2,
+              outcome: 'applied',
+            };
+          }
+          return undefined;
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      // That computer's selection never reaches this window's chat tab.
+      expect(
+        useChatStore.getState().worktreeChats[key]?.tabs[0]?.pluginSelections,
+      ).toBeUndefined();
+
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      let root: Root = createRoot(container);
+      const save = (): HTMLButtonElement | null =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-testid="remote-control-plugins-save"]',
+        );
+      const commands = (): InvokeCall[] =>
+        fake.invokes.filter((call) => call.channel === 'chat:command');
+      stateRead = 'hold';
+      act(() => {
+        root.render(
+          createElement(PairedChatPluginsPicker, {
+            target,
+            onClose: () => undefined,
+          }),
+        );
+      });
+      await settle(() => held.length === 1);
+      expect(save()).toBeNull();
+      await act(async () => {
+        held.shift()?.();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      await settle(() => save() !== null);
+      expect(save()?.disabled).toBe(false);
+      act(() => save()?.click());
+      await settle(() => commands().length === 1);
+      const saved = commands()[0];
+      if (saved === undefined) throw new Error('nothing was saved');
+      expect(
+        (
+          saved.args[0] as {
+            command: { patch: { pluginSelections: unknown } };
+          }
+        ).command.patch.pluginSelections,
+      ).toEqual({
+        collectionIds: ['col-1', 'legacy-1'],
+        skillRefs: [{ sourceId: 'src-1', skillName: 'skill-1' }],
+        pluginRefs: [
+          { marketplaceId: 'local-market', pluginName: 'local-plugin' },
+        ],
+      });
+
+      // A failed read offers no Save to make from an empty selection.
+      act(() => root.unmount());
+      root = createRoot(container);
+      stateRead = 'fail';
+      act(() => {
+        root.render(
+          createElement(PairedChatPluginsPicker, {
+            target,
+            onClose: () => undefined,
+          }),
+        );
+      });
+      await settle(() => save() !== null);
+      expect(save()?.disabled).toBe(true);
+      act(() => save()?.click());
+      expect(commands()).toHaveLength(1);
+      act(() => root.unmount());
+      container.remove();
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('reads one ref per id pair, so owner variants never push a selection past the hosted limit', () => {
+      // 60 connectors, each saved as a personal and an organization variant.
+      const variants = Array.from({ length: 60 }, (_, index) => [
+        { serverId: `server-${index}`, configId: 'default' },
+        {
+          serverId: `server-${index}`,
+          configId: 'default',
+          owner: { type: 'organization', organizationId: 'org-1' },
+        },
+      ]).flat();
+      const read = pairedPluginSelections({
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+        mcpServerRefs: variants,
+      });
+      expect(read?.mcpServerRefs).toHaveLength(60);
+    });
+
+    it('reopened while a Save is in flight, reads only once that Save lands, so the next Save keeps it', async () => {
+      // That computer's saved selection, replaced by each Save it applies.
+      let stored: unknown = {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+      };
+      const held: (() => void)[] = [];
+      let reads = 0;
+      const fake = makeFakePairedComputersApi({
+        initialState: CONNECTED_WITH_PLUGINS,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') {
+            reads += 1;
+            const snapshot = makeWireSnapshot();
+            snapshot.tabsFile.tabs = snapshot.tabsFile.tabs.map((tab) => ({
+              ...tab,
+              pluginSelections: stored as typeof tab.pluginSelections,
+            }));
+            return snapshot;
+          }
+          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'plugin-catalog:list') return REMOTE_PLUGIN_CATALOG;
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return new Promise((resolve) => {
+              held.push(() => {
+                stored = (
+                  envelope.command as { patch: { pluginSelections: unknown } }
+                ).patch.pluginSelections;
+                resolve({
+                  commandId: envelope.commandId,
+                  revision: 2,
+                  outcome: 'applied',
+                });
+              });
+            });
+          }
+          return undefined;
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { target } = await openPairedChatTab();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const save = (): HTMLButtonElement | null =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-testid="remote-control-plugins-save"]',
+        );
+      const mount = (): Root => {
+        const root = createRoot(container);
+        act(() => {
+          root.render(
+            createElement(PairedChatPluginsPicker, {
+              target,
+              onClose: () => undefined,
+            }),
+          );
+        });
+        return root;
+      };
+      const sentSelections = (): unknown[] =>
+        fake.invokes
+          .filter((call) => call.channel === 'chat:command')
+          .map(
+            (call) =>
+              (
+                call.args[0] as {
+                  command: { patch: { pluginSelections: unknown } };
+                }
+              ).command.patch.pluginSelections,
+          );
+
+      // Pick that computer's plugin and Save; the Save stays in flight.
+      const first = mount();
+      await settle(() => save() !== null);
+      act(() =>
+        document
+          .querySelector<HTMLElement>(
+            '[data-testid="remote-control-plugins-row-checkbox"]',
+          )
+          ?.click(),
+      );
+      act(() => save()?.click());
+      await settle(() => held.length === 1);
+      act(() => first.unmount());
+
+      // Reopened meanwhile: nothing is read until that Save lands.
+      const readsBefore = reads;
+      const second = mount();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(reads).toBe(readsBefore);
+      await act(async () => {
+        held.shift()?.();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      await settle(() => save() !== null && !save()?.disabled);
+      expect(reads).toBe(readsBefore + 1);
+      // The next Save starts from what the first one saved.
+      act(() => save()?.click());
+      await settle(() => held.length === 1);
+      expect(sentSelections()[1]).toEqual(sentSelections()[0]);
+      expect(sentSelections()[0]).toMatchObject({
+        pluginRefs: [
+          { marketplaceId: 'local-market', pluginName: 'local-plugin' },
+        ],
+      });
+      await act(async () => {
+        held.shift()?.();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      act(() => second.unmount());
+      container.remove();
+    });
+
+    it("opens its picker in a popped-out chat's own window", async () => {
+      const fake = pluginsFake(CONNECTED_WITH_PLUGINS);
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { target } = await openPairedChatTab();
+      // The popped-out window's document.
+      const popout = document.implementation.createHTMLDocument('pop-out');
+      const container = popout.createElement('div');
+      popout.body.appendChild(container);
+      const root: Root = createRoot(container);
+      act(() => {
+        root.render(
+          createElement(PairedChatPluginsPicker, {
+            target,
+            onClose: () => undefined,
+            ownerDocument: popout,
+          }),
+        );
+      });
+      const saveIn = (doc: Document): Element | null =>
+        doc.querySelector('[data-testid="remote-control-plugins-save"]');
+      await settle(() => saveIn(popout) !== null);
+      expect(saveIn(document)).toBeNull();
+      act(() => root.unmount());
+    });
+  });
+
+  describe('thinking level and speed (CAN-8142)', () => {
+    const CONNECTED_WITH_MODES: PairedComputerState = {
+      ...CONNECTED_FULL,
+      capabilities: [...CONNECTED_FULL.capabilities, 'modes'],
+    };
+    // The paired computer's own refusal for a chat its Claude terminal runs.
+    const TERMINAL_REFUSAL =
+      'This chat runs in a terminal on the other computer. Change it there.';
+    // That computer's catalog lists the chat's model with two levels.
+    const MODES_MODEL_SNAPSHOT: ModelRegistrySnapshot = {
+      ...REMOTE_MODEL_SNAPSHOT,
+      codex: [
+        {
+          id: 'codex-remote-1',
+          label: 'Codex Remote',
+          description: 'Paired Mac Codex',
+          supportedThinkingLevels: ['low', 'high'],
+        },
+      ],
+    };
+    const MODES_CATALOG: ModelCatalog = REMOTE_CATALOG.map((row) =>
+      row.id === 'codex-remote-1'
+        ? { ...row, supportedThinkingLevels: ['low', 'high'] }
+        : row,
+    );
+
+    // That computer's own refusal for a speed on a chat not on Codex.
+    const SPEED_REFUSAL = 'Speed applies only to chats on Codex.';
+
+    /** The chat as that computer holds it: on Codex unless told otherwise. */
+    function modesSnapshot(
+      providerType: 'codex' | 'claude',
+      tabOverrides?: Record<string, unknown>,
+    ): ChatStateSnapshot {
+      const snapshot = makeWireSnapshot({ model: 'codex-remote-1' });
+      snapshot.tabsFile.tabs = snapshot.tabsFile.tabs.map((tab) => ({
+        ...tab,
+        providerType,
+        // Values off the wire: whatever the other computer sent.
+        ...(tabOverrides as Partial<typeof tab> | undefined),
+      }));
+      return snapshot;
+    }
+
+    function modesFake(options?: {
+      readonly state?: PairedComputerState;
+      readonly providerType?: 'codex' | 'claude';
+      readonly tab?: Record<string, unknown>;
+      readonly answer?: (
+        envelope: ChatCommandEnvelope,
+      ) => Record<string, unknown> | undefined;
+    }): FakePairedComputersApi {
+      const providerType = options?.providerType ?? 'codex';
+      return makeFakePairedComputersApi({
+        initialState: options?.state ?? CONNECTED_WITH_MODES,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state')
+            return modesSnapshot(providerType, options?.tab);
+          if (channel === 'model-registry:get') return MODES_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            const command = envelope.command as {
+              patch?: { modelConfig?: { speed?: unknown } };
+            };
+            // As that computer decides on the saved chat: a speed only on
+            // Codex.
+            const refused =
+              command.patch?.modelConfig?.speed !== undefined &&
+              providerType !== 'codex';
+            return {
+              commandId: envelope.commandId,
+              revision: 2,
+              outcome: refused ? 'rejected' : 'applied',
+              ...(refused ? { reason: SPEED_REFUSAL } : {}),
+              ...options?.answer?.(envelope),
+            };
+          }
+          return undefined;
+        },
+      });
+    }
+
+    const patchesSent = (fake: FakePairedComputersApi): unknown[] =>
+      fake.invokes
+        .filter((call) => call.channel === 'chat:command')
+        .map((call) => (call.args[0] as ChatCommandEnvelope).command);
+
+    async function flush(): Promise<void> {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+
+    it('opens thinking and speed only for a computer that announces modes, and never plan mode', () => {
+      const localCaps = createDesktopCanopyClient().capabilities;
+      const capsFor = (
+        announced: readonly string[],
+      ): ReturnType<typeof pairedComputerScopeCapabilities> =>
+        pairedComputerScopeCapabilities(
+          localCaps,
+          announcedPairedComputerScopeOptions((capability) =>
+            announced.includes(capability),
+          ),
+        );
+      const withoutModes = capsFor(CONNECTED_WITH_SETTINGS.capabilities);
+      expect(withoutModes.chatThinkingLevel).toBe(false);
+      expect(withoutModes.chatFastMode).toBe(false);
+      const withModes = capsFor(CONNECTED_WITH_MODES.capabilities);
+      expect(withModes.chatThinkingLevel).toBe(true);
+      expect(withModes.chatFastMode).toBe(true);
+      expect(withModes.chatWorkflows?.planMode).toBe(false);
+      // Modes opens these two alone.
+      expect(withModes.chatModelChange).toBe(false);
+      expect(capsFor(['modes'])).toBe(capsFor(['modes']));
+      expect(capsFor(['modes'])).not.toBe(capsFor(['settings']));
+    });
+
+    it('keeps the thinking levels the computer lists, absent as absent and a malformed list as none', () => {
+      // The paired catalog is read with the web's one validator (CAN-8352).
+      const levelsOf = (value?: unknown): unknown =>
+        readModelCatalogPayload({
+          availableModels: [
+            {
+              id: 'codex-remote-1',
+              label: 'Codex Remote',
+              kind: 'model',
+              provider: 'codex',
+              available: true,
+              ...(value === undefined
+                ? {}
+                : { supportedThinkingLevels: value }),
+            },
+          ],
+        })?.[0]?.supportedThinkingLevels;
+      expect(levelsOf(['low', 'high'])).toEqual(['low', 'high']);
+      // None sent: the harness's default levels apply.
+      expect(levelsOf()).toBeUndefined();
+      // An empty list means no thinking control, and so does a malformed
+      // one, which fails safe rather than offering levels it can't vouch for.
+      expect(levelsOf([])).toEqual([]);
+      expect(levelsOf(['low', 'bogus'])).toEqual([]);
+      expect(levelsOf('high')).toEqual([]);
+    });
+
+    it("sends a thinking level or a speed picked here as one setting, changing nothing here until that computer's push, and no cycle", async () => {
+      const fake = modesFake();
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      publishCatalogFor(target, MODES_CATALOG);
+      const shownTab = (): ChatTab | undefined =>
+        useChatStore
+          .getState()
+          .worktreeChats[key]?.tabs.find((tab) => tab.id === target.chatId);
+      const before = {
+        thinkingLevel: shownTab()?.thinkingLevel,
+        modelConfig: shownTab()?.modelConfig,
+      };
+
+      await act(async () => {
+        await useChatStore.getState().setThinkingLevel('low', target);
+      });
+      await act(async () => {
+        await useChatStore.getState().setSpeed('fast', target);
+      });
+      await settle(() => patchesSent(fake).length === 2);
+      expect(patchesSent(fake)).toEqual([
+        {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: { modelConfig: { thinkingLevel: 'low' } },
+        },
+        {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: { modelConfig: { speed: 'fast' } },
+        },
+      ]);
+      // The thinking cycle (and its shortcut) stays inert for a paired chat
+      // (CAN-8414): nothing is sent, and nothing changes here.
+      act(() => {
+        useChatStore.getState().cycleThinkingLevel(target);
+      });
+      await flush();
+      expect(patchesSent(fake)).toHaveLength(2);
+      // Nothing changed here: the paired computer's push shows its value.
+      expect({
+        thinkingLevel: shownTab()?.thinkingLevel,
+        modelConfig: shownTab()?.modelConfig,
+      }).toEqual(before);
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+      expect(localClaudeTerminalCalls).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('offers the speed-only panel for a paired model that lists no effort levels but runs fast mode', () => {
+      // Another computer's model, or a cloud one, that runs fast mode with
+      // no effort levels: speed alone.
+      expect(
+        composerEffortControl({
+          effortVisible: false,
+          supportsFastMode: true,
+          runsElsewhere: true,
+        }),
+      ).toBe('speed-only');
+      expect(
+        composerEffortControl({
+          effortVisible: true,
+          supportsFastMode: true,
+          runsElsewhere: true,
+        }),
+      ).toBe('effort');
+      // No fast mode, or this computer's own chat: no speed-only panel.
+      expect(
+        composerEffortControl({
+          effortVisible: false,
+          supportsFastMode: false,
+          runsElsewhere: true,
+        }),
+      ).toBe('none');
+      expect(
+        composerEffortControl({
+          effortVisible: false,
+          supportsFastMode: true,
+          runsElsewhere: false,
+        }),
+      ).toBe('none');
+    });
+
+    it("shows that computer's refusal of a speed on a chat not on Codex", async () => {
+      const fake = modesFake({ providerType: 'claude' });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      await act(async () => {
+        await useChatStore.getState().setSpeed('fast', target);
+      });
+      expect(patchesSent(fake)).toHaveLength(1);
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'command_failed',
+        message: SPEED_REFUSAL,
+        title: 'Change not saved',
+        chatId: target.chatId,
+      });
+    });
+
+    it("shows that computer's refusal under the chat", async () => {
+      const fake = modesFake({
+        answer: () => ({ outcome: 'rejected', reason: TERMINAL_REFUSAL }),
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      await act(async () => {
+        await useChatStore.getState().setThinkingLevel('high', target);
+      });
+      expect(patchesSent(fake)).toHaveLength(1);
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'command_failed',
+        message: TERMINAL_REFUSAL,
+        title: 'Change not saved',
+        chatId: target.chatId,
+      });
+    });
+
+    it('clears its refusal once a later pick is saved, and a late answer to an earlier pick never brings it back', async () => {
+      // Each pick waits for an answer the test gives.
+      const answers: ((outcome: Record<string, unknown>) => void)[] = [];
+      const fake = makeFakePairedComputersApi({
+        initialState: CONNECTED_WITH_MODES,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') return modesSnapshot('codex');
+          if (channel === 'model-registry:get') return MODES_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return new Promise((resolve) => {
+              answers.push((outcome) =>
+                resolve({
+                  commandId: envelope.commandId,
+                  revision: 2,
+                  ...outcome,
+                }),
+              );
+            });
+          }
+          return undefined;
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      const notice = (): unknown =>
+        useChatStore.getState().chatStateNotices[key];
+      const answer = async (
+        index: number,
+        outcome: Record<string, unknown>,
+      ): Promise<void> => {
+        await act(async () => {
+          answers[index]?.(outcome);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+      };
+
+      // Refused: the reason shows.
+      void useChatStore.getState().setThinkingLevel('high', target);
+      await settle(() => answers.length === 1);
+      await answer(0, { outcome: 'rejected', reason: TERMINAL_REFUSAL });
+      expect(notice()).toEqual({
+        kind: 'command_failed',
+        message: TERMINAL_REFUSAL,
+        title: 'Change not saved',
+        chatId: target.chatId,
+      });
+
+      // Two more picks; the later one is saved first and clears it, and the
+      // earlier one's late refusal doesn't bring it back.
+      void useChatStore.getState().setThinkingLevel('low', target);
+      void useChatStore.getState().setThinkingLevel('high', target);
+      await settle(() => answers.length === 3);
+      await answer(2, { outcome: 'applied' });
+      expect(notice()).toBeUndefined();
+      await answer(1, { outcome: 'rejected', reason: TERMINAL_REFUSAL });
+      expect(notice()).toBeUndefined();
+    });
+
+    it("offers the harness defaults for a paired model the computer lists no levels for, never this computer's catalog", () => {
+      expect(pairedComputerOfferedThinkingLevels(undefined, 'codex')).toEqual(
+        getEffectiveSupportedThinkingLevelsForModel(undefined, false, 'codex'),
+      );
+      expect(pairedComputerOfferedThinkingLevels(undefined, 'claude')).toEqual(
+        getEffectiveSupportedThinkingLevelsForModel(undefined, false, 'claude'),
+      );
+      // Listed, the computer's own list; listed empty, no levels.
+      expect(pairedComputerOfferedThinkingLevels(['low'], 'codex')).toEqual([
+        'low',
+      ]);
+      expect(pairedComputerOfferedThinkingLevels([], 'codex')).toEqual([]);
+    });
+
+    it('keeps a refusal that waited on the account check from showing once a later pick is out', async () => {
+      const answers: ((outcome: Record<string, unknown>) => void)[] = [];
+      const fake = makeFakePairedComputersApi({
+        initialState: CONNECTED_WITH_MODES,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') return modesSnapshot('codex');
+          if (channel === 'model-registry:get') return MODES_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return new Promise((resolve) => {
+              answers.push((outcome) =>
+                resolve({
+                  commandId: envelope.commandId,
+                  revision: 2,
+                  ...outcome,
+                }),
+              );
+            });
+          }
+          return undefined;
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      const notice = (): unknown =>
+        useChatStore.getState().chatStateNotices[key];
+
+      // The first pick is out; the account check starts before its refusal
+      // arrives, so the refusal waits on it.
+      void useChatStore.getState().setThinkingLevel('high', target);
+      await settle(() => answers.length === 1);
+      setPairedAccountUnconfirmed(true);
+      await act(async () => {
+        answers[0]?.({ outcome: 'rejected', reason: TERMINAL_REFUSAL });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      // A later pick, made while the check runs, goes out once it settles.
+      void useChatStore.getState().setThinkingLevel('low', target);
+      setPairedAccountUnconfirmed(false);
+      await settle(() => answers.length === 2);
+      // The earlier refusal doesn't show for the later pick.
+      expect(notice()).toBeUndefined();
+      await act(async () => {
+        answers[1]?.({ outcome: 'applied' });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(notice()).toBeUndefined();
+    });
+
+    it('offers the levels of the harness that runs the chat, and an empty list for one this window does not know', async () => {
+      // A model from Ollama's catalog that the chat runs on Codex.
+      const fake = modesFake({
+        tab: {
+          model: 'ollama-remote-only',
+          providerType: 'ollama',
+          capturedHarness: 'codex',
+          // At Codex's top level: Ollama's list would step on to Max.
+          thinkingLevel: 'xhigh',
+          modelConfig: { thinkingLevel: 'xhigh' },
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { key, target } = await openPairedChatTab();
+      publishCatalogFor(target, MODES_CATALOG);
+      const codexLevels = getEffectiveSupportedThinkingLevelsForModel(
+        undefined,
+        false,
+        'codex',
+      );
+      const shownTab = useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === target.chatId);
+      if (shownTab === undefined)
+        throw new Error('the paired chat is not open');
+      // The composer's one source: Codex's levels, never Ollama's Max.
+      const offered = pairedChatThinkingLevels(MODES_CATALOG, shownTab);
+      expect(offered).toEqual(codexLevels);
+      expect(offered).not.toContain('max');
+
+      // A harness this window doesn't know offers no levels, never a crash.
+      expect(
+        pairedComputerOfferedThinkingLevels(undefined, 'a-newer-harness'),
+      ).toEqual([]);
+      expect(
+        pairedChatHarness({ providerType: 'ollama', capturedHarness: 'codex' }),
+      ).toBe('codex');
+      expect(pairedChatHarness({ providerType: 'a-newer-harness' })).toBe(
+        undefined,
+      );
+    });
+
+    it('asks a computer without modes nothing', async () => {
+      const fake = modesFake({ state: CONNECTED_WITH_SETTINGS });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const { target } = await openPairedChatTab();
+      await act(async () => {
+        await useChatStore.getState().setThinkingLevel('high', target);
+        await useChatStore.getState().setSpeed('fast', target);
+      });
+      await flush();
+      expect(patchesSent(fake)).toEqual([]);
+      expect(localClaudeTerminalCalls).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+  });
+
   // CAN-7769, folded in by CAN-8207: a task on another computer, opened in
   // this window through openPairedChat (so it is held in
   // pairedChatSelection with selectedWorktree empty), holds none of the
@@ -11338,13 +13359,16 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
 
     /**
      * This window's bridge, recording every call: a member the paired
-     * chat's bridge serves runs as it does, any other resolves with nothing.
+     * chat's bridge serves runs as it does, a subscription (`on…`) returns
+     * its unsubscribe, and any other resolves with nothing.
      */
     function recording(base: unknown, path: string): unknown {
       const call = (...args: unknown[]): unknown => {
         calls.push({ path, args });
-        return typeof base === 'function'
-          ? Reflect.apply(base, undefined, args)
+        if (typeof base === 'function')
+          return Reflect.apply(base, undefined, args);
+        return /\.on[A-Z]\w*$/.test(path)
+          ? (): void => undefined
           : Promise.resolve(undefined);
       };
       return new Proxy(call, {
@@ -11448,7 +13472,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       browser: { browserId: BROWSER_ID },
     };
 
-    function openLayout(worktreeKey: string): void {
+    function openLayout(worktreeKey: string, chatTabId = 'chat-1'): void {
       usePanelLayoutStore.getState().disposeLayout(worktreeKey);
       usePanelLayoutStore.getState().initializeLayout(worktreeKey, {
         orientation: 'horizontal',
@@ -11456,7 +13480,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           {
             groupId: GROUP_ID,
             kind: 'chat',
-            instance: { chatTabId: 'chat-1' },
+            instance: { chatTabId },
           },
         ],
         containerSize: { width: 1200, height: 800 },
@@ -11569,6 +13593,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     };
     const shortcutCases = Object.entries(SHORTCUTS);
     const features = Object.entries(PAIRED_COMPUTER_FEATURES);
+    const hiddenFeatures = features.filter(([, support]) => !support.supported);
 
     beforeAll(() => {
       ensureScopePanelRules();
@@ -11597,7 +13622,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       expect(isPairedComputerTask(null)).toBe(false);
     });
 
-    it.each(features)(
+    it.each(hiddenFeatures)(
       'refuses a new %s tab for it and adds one for a task on this computer',
       async (_feature, support) => {
         expect(support.supported).toBe(false);
@@ -11671,12 +13696,387 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       }
     });
 
+    describe('its Activity (CAN-7777)', () => {
+      /** The sections its chats carry, which read nothing on that computer. */
+      const SERVED = ['todo'];
+
+      const pairedCapabilities = (): ReturnType<
+        typeof pairedComputerScopeCapabilities
+      > =>
+        ipcCanopyClient.capabilitiesFor?.(PAIRED_PROJECT) ??
+        ipcCanopyClient.capabilities;
+
+      it('adds the Activity tab and a card of a section it serves, as for a task on this computer', async () => {
+        await openPairedTask();
+        openLayout(PAIRED_KEY);
+        expect(
+          usePanelLayoutStore
+            .getState()
+            .addTab(PAIRED_KEY, GROUP_ID, 'activity-section'),
+        ).not.toBeNull();
+        expect(
+          usePanelLayoutStore
+            .getState()
+            .addTab(PAIRED_KEY, GROUP_ID, 'activity-card', {
+              instance: { sectionId: 'todo' },
+            }),
+        ).not.toBeNull();
+        expect(tabKinds(PAIRED_KEY)).toEqual([
+          'chat',
+          'activity-section',
+          'activity-card',
+        ]);
+      });
+
+      it('serves only the sections its chats carry, never one that reads a checkout, settings or projects', async () => {
+        await openPairedTask();
+        const capabilities = pairedCapabilities();
+        const served = ACTIVITY_SECTIONS.map((section) => section.id).filter(
+          (id) => scopeServesActivitySection(capabilities, id),
+        );
+        expect(served.sort()).toEqual([...SERVED].sort());
+        const local = ipcCanopyClient.capabilities;
+        for (const id of SERVED)
+          expect(scopeServesActivitySection(local, id)).toBe(true);
+      });
+
+      it("carries its chats' agent tasks to this window, well-formed rows only", () => {
+        const rows: unknown[] = [
+          { id: 't1', content: 'Read the routing module', status: 'completed' },
+          { id: 't2', content: 'Add the route', status: 'in_progress' },
+          { id: 't3', content: 'Bad status', status: 'deleted' },
+          { id: 4, content: 'Bad id', status: 'pending' },
+          'not a row',
+        ];
+        const tabs = qualifyTabsFile(MAC, {
+          version: 1,
+          activeTabId: 'chat-todo',
+          tabs: [
+            {
+              id: 'chat-todo',
+              title: 'Chat',
+              messages: [],
+              createdAt: '2026-12-01T00:00:00.000Z',
+              transcript: {
+                format: 'complete-message-jsonl-v1',
+                committedMessageCount: 0,
+                committedByteLength: 0,
+                transcriptRevision: 1,
+                hasActiveSidecar: false,
+                ...({
+                  todos: rows,
+                  taskTodos: [{ id: 'k1', content: 'Task', status: 'pending' }],
+                } as Record<string, unknown>),
+              },
+            },
+          ],
+        });
+        const transcript = tabs.tabs[0]?.transcript;
+        expect(transcript?.todos).toEqual([
+          { id: 't1', content: 'Read the routing module', status: 'completed' },
+          { id: 't2', content: 'Add the route', status: 'in_progress' },
+        ]);
+        expect(transcript?.taskTodos).toEqual([
+          { id: 'k1', content: 'Task', status: 'pending' },
+        ]);
+      });
+
+      it('its Agent tasks card shows the agent tasks of its active chat', async () => {
+        await openPairedTask();
+        const chats = useChatStore.getState().worktreeChats[PAIRED_KEY];
+        const activeTabId = chats?.activeTabId;
+        expect(activeTabId).toBeDefined();
+        useChatStore.setState((state) => ({
+          worktreeChats: {
+            ...state.worktreeChats,
+            [PAIRED_KEY]: {
+              ...state.worktreeChats[PAIRED_KEY],
+              tabs: (state.worktreeChats[PAIRED_KEY]?.tabs ?? []).map((tab) =>
+                tab.id === activeTabId
+                  ? {
+                      ...tab,
+                      currentTodos: [
+                        {
+                          id: 't1',
+                          content: 'Add the settings page route',
+                          status: 'in_progress',
+                        },
+                      ],
+                    }
+                  : tab,
+              ),
+            },
+          },
+        }));
+        const section = ACTIVITY_SECTIONS.find((entry) => entry.id === 'todo');
+        expect(section).toBeDefined();
+        const container = document.createElement('div');
+        document.body.append(container);
+        const root: Root = createRoot(container);
+        try {
+          await act(async () => {
+            root.render(
+              section?.render({
+                projectId: PAIRED_PROJECT,
+                worktreeId: PAIRED_WORKTREE,
+              }) ?? null,
+            );
+            await Promise.resolve();
+          });
+          expect(container.textContent).toContain(
+            'Add the settings page route',
+          );
+          // Its text is that computer's conversation: kept out of replay.
+          const row = Array.from(
+            container.querySelectorAll(
+              '[data-testid="activity-todo-item"] span',
+            ),
+          ).find((node) => node.textContent === 'Add the settings page route');
+          expect(row?.classList.contains(POSTHOG_REPLAY_BLOCK_CLASS)).toBe(
+            true,
+          );
+        } finally {
+          act(() => root.unmount());
+        }
+      });
+
+      it('offers no Plans card for it and reads no plans from this computer with its ids, while a task on this computer keeps it', async () => {
+        await openPairedTask();
+        const sections: Record<string, string | null> = {};
+        function Menu({ worktreeKey }: { worktreeKey: string }): null {
+          const section = usePlansAddMenuSection({
+            worktreeKey,
+            groupId: GROUP_ID,
+            onSelect: () => undefined,
+            onClose: () => undefined,
+          });
+          sections[worktreeKey] = section === null ? null : 'offered';
+          return null;
+        }
+        const local = `${LOCAL_PROJECT}/${LOCAL_WORKTREE}`;
+        const container = document.createElement('div');
+        document.body.append(container);
+        const root: Root = createRoot(container);
+        calls.length = 0;
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                'div',
+                null,
+                createElement(Menu, { worktreeKey: PAIRED_KEY }),
+                createElement(Menu, { worktreeKey: local }),
+              ),
+            );
+            await Promise.resolve();
+          });
+          expect(sections).toEqual({ [PAIRED_KEY]: null, [local]: 'offered' });
+          expect(callsNamingThePairedComputer()).toEqual([]);
+          expect(localCallsWithPairedIds).toEqual([]);
+        } finally {
+          act(() => root.unmount());
+        }
+      });
+
+      it("keeps a background process's text out of replay, running or finished", () => {
+        const base = {
+          chatId: qMac('chat-1'),
+          toolName: 'Bash',
+          kind: 'bash' as const,
+          startedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          outputLines: [],
+          canStop: false,
+        };
+        const tasks = [
+          {
+            ...base,
+            id: 'bg-1',
+            toolUseId: 't1',
+            taskId: 'k1',
+            description: 'pnpm run dev',
+            status: 'running' as const,
+          },
+          {
+            ...base,
+            id: 'bg-2',
+            toolUseId: 't2',
+            taskId: 'k2',
+            description: 'pnpm test',
+            status: 'completed' as const,
+          },
+        ].map(backgroundProcessToTask);
+        const container = document.createElement('div');
+        document.body.append(container);
+        const root: Root = createRoot(container);
+        try {
+          act(() => root.render(<BackgroundTasksList tasks={tasks} />));
+          const toggle = container.querySelector(
+            '[data-testid="activity-bg-stopped-toggle"]',
+          );
+          if (toggle instanceof HTMLElement) act(() => toggle.click());
+          for (const label of ['pnpm run dev', 'pnpm test']) {
+            const node = Array.from(container.querySelectorAll('div')).find(
+              (element) => element.textContent === label,
+            );
+            expect({
+              label,
+              blocked: node?.classList.contains(POSTHOG_REPLAY_BLOCK_CLASS),
+            }).toEqual({ label, blocked: true });
+          }
+        } finally {
+          act(() => root.unmount());
+        }
+      });
+
+      it("keeps that computer's background work and every section it can't serve out of its Activity, and asks this computer nothing with its ids", async () => {
+        await openPairedTask();
+        const previous = useActivityStore.getState().bgProcesses;
+        useActivityStore.setState({
+          bgProcesses: {
+            ...previous,
+            [PAIRED_KEY]: [
+              {
+                id: 'bg-1',
+                chatId: qMac('chat-1'),
+                toolUseId: 'tool-1',
+                taskId: 'task-1',
+                toolName: 'Bash',
+                kind: 'bash',
+                description: 'pnpm run dev on the other computer',
+                status: 'running',
+                startedAt: 1_700_000_000_000,
+                updatedAt: 1_700_000_000_000,
+                outputLines: [],
+                canStop: false,
+              },
+              {
+                id: 'bg-2',
+                chatId: qMac('chat-1'),
+                toolUseId: 'tool-2',
+                taskId: 'task-2',
+                toolName: 'Bash',
+                kind: 'bash',
+                description: 'pnpm test on the other computer',
+                status: 'completed',
+                startedAt: 1_700_000_000_000,
+                updatedAt: 1_700_000_000_000,
+                outputLines: [],
+                canStop: false,
+              },
+            ],
+          },
+        });
+        // App Advisor's watchers, already read: the Hooks model follows them.
+        const { watchers, loading, hydrated } =
+          useAppAdvisorWatchersStore.getState();
+        useAppAdvisorWatchersStore.setState({
+          watchers: [],
+          loading: false,
+          hydrated: true,
+        });
+        // This computer's MCP servers, recording every read.
+        const mcpReads: unknown[] = [];
+        const previousMcpServers = Reflect.get(window, 'mcpServers');
+        Object.defineProperty(window, 'mcpServers', {
+          value: {
+            onAuthChanged: (): (() => void) => {
+              mcpReads.push('onAuthChanged');
+              return () => undefined;
+            },
+            listDetected: (request: unknown): Promise<unknown> => {
+              mcpReads.push(request);
+              return Promise.resolve({ servers: [], warnings: [] });
+            },
+          },
+          configurable: true,
+          writable: true,
+        });
+        const container = document.createElement('div');
+        document.body.append(container);
+        const root: Root = createRoot(container);
+        const adapter: SharedActivityPanelAdapterProps = {
+          worktreeSelection: {
+            projectId: PAIRED_PROJECT,
+            worktreeId: PAIRED_WORKTREE,
+          },
+        };
+        const subscribeBridge = jest.spyOn(
+          useAppAdvisorWatchersStore.getState(),
+          'subscribeBridge',
+        );
+        calls.length = 0;
+        try {
+          await act(async () => {
+            root.render(
+              createElement(CanopyClientProvider, {
+                client: createDesktopCanopyClient(),
+                children: <SharedActivityPanelAdapter {...adapter} />,
+              }),
+            );
+            await Promise.resolve();
+          });
+          // Titles follow the window's title case, so compare in lower case.
+          const text = (container.textContent ?? '').toLowerCase();
+          // Its processes' status lives only on that computer until it is
+          // served (PR 4), so none shows here as running.
+          expect(text).not.toContain('agent background processes');
+          expect(text).not.toContain('pnpm run dev on the other computer');
+          for (const title of [
+            'Changed Files',
+            'Summary',
+            'Plans',
+            'Pull Request',
+            'Scripts',
+            'Hooks',
+            'MCP Servers',
+          ])
+            expect({
+              title,
+              shown: text.includes(title.toLowerCase()),
+            }).toEqual({
+              title,
+              shown: false,
+            });
+          expect(callsNamingThePairedComputer()).toEqual([]);
+          expect(localCallsWithPairedIds).toEqual([]);
+          // It serves no MCP servers section, so this computer's MCP model
+          // never runs for it: no subscription and no read.
+          expect(mcpReads).toEqual([]);
+          // Nor its Hooks model: no App Advisor watcher subscription.
+          expect(subscribeBridge).not.toHaveBeenCalled();
+        } finally {
+          subscribeBridge.mockRestore();
+          act(() => root.unmount());
+          useActivityStore.setState({ bgProcesses: previous });
+          useAppAdvisorWatchersStore.setState({ watchers, loading, hydrated });
+          Object.defineProperty(window, 'mcpServers', {
+            value: previousMcpServers,
+            configurable: true,
+            writable: true,
+          });
+        }
+      });
+    });
+
     it('gives each feature it keeps off a panel or command, and a stage-2 ticket where one exists', () => {
       for (const [feature, support] of features) {
         expect(
           support.panelKinds.length + support.commands.length,
         ).toBeGreaterThan(0);
-        if (feature === 'scripts' || feature === 'browser') continue;
+        // Features with no stage-2 ticket yet: the computer that owns the task
+        // serves them only through its own window.
+        if (
+          [
+            'scripts',
+            'browser',
+            'worktrees',
+            'ledger',
+            'cost',
+            'sessionBreakdown',
+          ].includes(feature)
+        )
+          continue;
         expect(support.ticket).toMatch(/^CAN-\d+$/);
       }
     });
@@ -11794,8 +14194,241 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       expect(localCallsWithPairedIds).toEqual([]);
     });
 
-    it('covers every blocked command by a shortcut case or the palette', () => {
+    // CAN-8568: the shortcuts, palette and Usage panel act on the task the
+    // window shows, also when it is on another computer.
+    it('splits its layout from the panel shortcut, like a task on this computer', async () => {
+      await openPairedTask();
+      openLayout(PAIRED_KEY);
+      useNavigationStore.setState({ activePage: 'main' });
+      const groups = (): number =>
+        Object.keys(
+          usePanelLayoutStore.getState().layouts[PAIRED_KEY]?.groups ?? {},
+        ).length;
+      expect(groups()).toBe(1);
+      press({ key: '\\' });
+      expect(groups()).toBe(2);
+      expect(callsNamingThePairedComputer()).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('creates no chat tab from the new-tab shortcut for it, as a task on this computer does', async () => {
       showLocalTask();
+      openLayout(`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`);
+      useNavigationStore.setState({ activePage: 'main' });
+      press({ key: 't' });
+      expect(createTab).toHaveBeenCalledTimes(1);
+
+      createTab.mockClear();
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      openLayout(PAIRED_KEY);
+      useNavigationStore.setState({ activePage: 'main' });
+      useChatStore.setState({ createTab });
+      press({ key: 't' });
+      expect(createTab).not.toHaveBeenCalled();
+      // It offers the "new ..." commands instead of doing nothing.
+      expect(useNavigationStore.getState().commandPaletteOpen).toBe(true);
+    });
+
+    /** The paired task's hydrated active chat, as its panel binds it. */
+    function pairedChatId(): string {
+      const id = useChatStore.getState().worktreeChats[PAIRED_KEY]?.activeTabId;
+      if (!id) throw new Error('no paired chat');
+      return id;
+    }
+
+    it('keeps its last chat panel open on the close-tab shortcut, which would ask the other computer for a replacement', async () => {
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      openLayout(PAIRED_KEY, pairedChatId());
+      useNavigationStore.setState({ activePage: 'main' });
+      calls.length = 0;
+      press({ key: 'w' });
+      expect(tabKinds(PAIRED_KEY)).toEqual(['chat']);
+      expect(createTab).not.toHaveBeenCalled();
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('keeps a group holding its chat on Close Group, which would ask the other computer to close the chat', async () => {
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      const chatId = pairedChatId();
+      openLayout(PAIRED_KEY, chatId);
+      useNavigationStore.setState({ activePage: 'main' });
+      // Split, then focus the chat's group again and close it.
+      press({ key: '\\' });
+      usePanelLayoutStore.getState().focusGroup(PAIRED_KEY, GROUP_ID);
+      // The palette doesn't offer it there either.
+      expect(
+        buildPanelCommands(
+          { projectId: PAIRED_PROJECT, worktreeId: PAIRED_WORKTREE },
+          getPanelLayoutViewModel(PAIRED_KEY),
+        ).map((command) => command.id),
+      ).not.toContain('panel-close-group');
+      calls.length = 0;
+      press({ key: 'w', shiftKey: true });
+      const layout = usePanelLayoutStore.getState().layouts[PAIRED_KEY];
+      expect(Object.keys(layout?.groups ?? {})).toHaveLength(2);
+      expect(
+        layout?.groups[GROUP_ID]?.tabs.map((tab) => tab.instance?.chatTabId),
+      ).toEqual([chatId]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('lists and runs the panel commands for it from the palette', async () => {
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      openLayout(PAIRED_KEY);
+      const shown = { projectId: PAIRED_PROJECT, worktreeId: PAIRED_WORKTREE };
+      const split = buildPanelCommands(
+        shown,
+        getPanelLayoutViewModel(PAIRED_KEY),
+      ).find((command) => command.id === 'panel-split-right');
+      if (!split) throw new Error('no Split Right for it');
+      expect(await Promise.resolve(split.execute())).toEqual({
+        closePalette: true,
+      });
+      expect(
+        Object.keys(
+          usePanelLayoutStore.getState().layouts[PAIRED_KEY]?.groups ?? {},
+        ),
+      ).toHaveLength(2);
+    });
+
+    it('gives the palette its task and active chat, so only the table drops its commands', async () => {
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      const availability = getPaletteCommandAvailability(null, null);
+      expect(availability.hasNormalSelectedWorktree).toBe(true);
+      expect(availability.hasActiveChatTab).toBe(
+        useChatStore.getState().worktreeChats[PAIRED_KEY]?.activeTabId !==
+          undefined,
+      );
+      expect(availability.shownTaskProjectId).toBe(PAIRED_PROJECT);
+    });
+
+    it("shows its Usage panel's active chat as running on the other computer, with none of this computer's usage", async () => {
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      // This computer's own account, which the panel must not show for it.
+      const observability = useObservabilityStore.getState();
+      const automations = useAutomationsStore.getState();
+      useAutomationsStore.setState({
+        subscribeBridge: () => (): void => undefined,
+        hydrate: () => Promise.resolve(),
+      });
+      useObservabilityStore.setState({
+        initialize: () => Promise.resolve(),
+        usage: {
+          updatedAt: new Date(0).toISOString(),
+          providers: [
+            {
+              provider: 'codex',
+              authState: 'authenticated',
+              hasRemainingLimits: true,
+              accountEmail: 'local-account@example.com',
+              subscriptionLabel: 'Local plan',
+            },
+            {
+              provider: 'claude',
+              authState: 'authenticated',
+              hasRemainingLimits: true,
+              accountEmail: 'local-claude@example.com',
+              subscriptionLabel: 'Local Claude plan',
+            },
+          ],
+        },
+      });
+      // The 'all' view is this computer's usage by design, so the fixture is
+      // known to render there.
+      const allHost = document.createElement('div');
+      document.body.append(allHost);
+      const allRoot = createRoot(allHost);
+      act(() => {
+        allRoot.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: renderPanelContent({
+              panelId: 'usage-all',
+              kind: 'usage',
+              instance: { variant: 'all' },
+              isActive: true,
+              isVisible: true,
+            }),
+          }),
+        );
+      });
+      await settle(() =>
+        (allHost.textContent ?? '').includes('local-claude@example.com'),
+      );
+      expect(allHost.textContent).toContain('local-claude@example.com');
+      act(() => allRoot.unmount());
+      allHost.remove();
+      const host = document.createElement('div');
+      document.body.append(host);
+      const root = createRoot(host);
+      act(() => {
+        root.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: renderPanelContent({
+              panelId: 'usage-1',
+              kind: 'usage',
+              instance: { variant: 'active-chat' },
+              isActive: true,
+              isVisible: true,
+            }),
+          }),
+        );
+      });
+      await settle(
+        () => host.querySelector('[data-testid="usage-panel"]') !== null,
+      );
+      try {
+        expect(
+          host.querySelector('[data-testid="usage-panel-paired-chat"]'),
+        ).not.toBeNull();
+        expect(
+          host.querySelector('[data-testid="usage-panel-cloud-chat"]'),
+        ).toBeNull();
+        expect(host.textContent).not.toContain('local-account@example.com');
+        expect(host.textContent).not.toContain('local-claude@example.com');
+        expect(host.textContent).not.toContain('AI Credits');
+        // It names no billing source: the other computer may route the chat
+        // through an account or AI Credits.
+        expect(host.textContent).toContain(
+          "This chat runs on the other computer. Its usage isn't available here.",
+        );
+        // Nor this computer's update time and Refresh.
+        expect(
+          host.querySelector('[data-testid="usage-updated-line"]'),
+        ).toBeNull();
+      } finally {
+        act(() => root.unmount());
+        host.remove();
+        useObservabilityStore.setState({
+          initialize: observability.initialize,
+          usage: observability.usage,
+        });
+        useAutomationsStore.setState({
+          subscribeBridge: automations.subscribeBridge,
+          hydrate: automations.hydrate,
+        });
+      }
+    });
+
+    it('covers every blocked command by a shortcut case or the palette', async () => {
+      // A local task with an active chat lists the commands that need one.
+      await openPairedTask();
+      const chats = useChatStore.getState().worktreeChats[PAIRED_KEY];
+      showLocalTask();
+      if (chats)
+        useChatStore.setState((state) => ({
+          worktreeChats: {
+            ...state.worktreeChats,
+            [`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`]: chats,
+          },
+        }));
       const inPalette = new Set<string>(
         buildBaseCommands({
           projectId: LOCAL_PROJECT,
@@ -11875,6 +14508,10 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       answer: ChatCommandOutcome;
       /** The chat's revision there, which each push moves. */
       revision: number;
+      /** The chats whose transcript head this window read (CAN-8362). */
+      readonly headReads: string[];
+      /** The transcript head it answers a read with. */
+      head: number;
     }
 
     function readStateHost(options?: {
@@ -11888,6 +14525,8 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
         received: [],
         answer: options?.answer ?? 'applied',
         revision: 1,
+        headReads: [],
+        head: 9,
         fake: makeFakePairedComputersApi({
           initialState: options?.state ?? SERVES_READ_STATE,
           onInvoke: (_deviceId, channel, args) => {
@@ -11904,6 +14543,16 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
             if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
             if (channel === 'approval:pending-requests') return [];
             if (channel === 'approval:resolved-default') return 'ask';
+            if (channel === 'chat:get-transcript-page') {
+              host.headReads.push(
+                String((args[0] as { chatId: string }).chatId),
+              );
+              return {
+                messages: [],
+                totalMessages: 0,
+                transcriptRevision: host.head,
+              };
+            }
             if (channel === 'chat:command') {
               const envelope = args[0] as ChatCommandEnvelope;
               const command = envelope.command as Record<string, unknown>;
@@ -12049,6 +14698,8 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       stopVisibleSync?.();
       stopVisibleSync = null;
       useArchivedContainersStore.getState().closeOverview();
+      useSharedContainerReplicasStore.getState().closePastShares();
+      setCurrentChatPanelVisible(true);
       usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
       useNavigationStore.setState({ activePage: 'main', settingsOpen: false });
     });
@@ -12450,6 +15101,935 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       useChatStore.getState().acknowledgeSelectedWorktreeAttention();
       await settle(() => host.received.length === 4);
       expect(host.received.slice(2)).toEqual(acknowledgements(6, 7));
+    });
+
+    describe('from every surface that reads a chat (CAN-8362)', () => {
+      const tabOf = (chatId: string): ChatTab | undefined =>
+        useChatStore
+          .getState()
+          .worktreeChats[PAIRED_KEY]?.tabs.find((tab) => tab.id === chatId);
+
+      /** Test setup: the second chat is held as main hydrates a hidden tab. */
+      function unloadSecondChat(): void {
+        act(() => {
+          useChatStore.setState((state) => {
+            const chats = state.worktreeChats[PAIRED_KEY];
+            if (chats === undefined) return state;
+            const tabs = chats.tabs.map((tab) =>
+              tab.id === qMac('chat-2') ? evictChatTabTranscript(tab) : tab,
+            );
+            return {
+              worktreeChats: {
+                ...state.worktreeChats,
+                [PAIRED_KEY]: { ...chats, tabs },
+              },
+            };
+          });
+        });
+      }
+
+      /**
+       * Every way this window reads the shown chat, each after the other
+       * computer raised it again while nothing here showed it.
+       */
+      const surfaces: readonly [string, () => void][] = [
+        // Store-level: no paired Overview card (CAN-8516) or paired tab menu
+        // read item (CAN-8515) reaches these yet.
+        [
+          'an Overview card dismissal, at the store',
+          () =>
+            useChatStore
+              .getState()
+              .dismissOverviewChatCard(
+                PAIRED_PROJECT,
+                PAIRED_WORKTREE,
+                qMac('chat-1'),
+              ),
+        ],
+        [
+          'Mark as read, at the store',
+          () =>
+            chatReadStateServices(
+              PAIRED_PROJECT,
+              PAIRED_WORKTREE,
+            )?.onSetChatUnread(qMac('chat-1'), false),
+        ],
+        [
+          'the Kanban page entered with its chat panel open',
+          () => {
+            useNavigationStore.setState({ activePage: 'kanban' });
+            // What App does once the page's panels commit.
+            acknowledgeWorktreeChatPageEntry('home', 'kanban');
+          },
+        ],
+        [
+          "Kanban's chat panel shown",
+          () => {
+            setCurrentChatPanelVisible(true);
+            // What WorktreeManager does once the panel shows.
+            useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+          },
+        ],
+        [
+          'the archive page over it closed',
+          () => useArchivedContainersStore.getState().closeOverview(),
+        ],
+      ];
+
+      it.each(surfaces)(
+        'acknowledges the chat there, naming the marker and transcript it saw, with %s',
+        async (surface, read) => {
+          const host = readStateHost();
+          await openInView(host);
+          await settle(() => host.received.length === 2);
+          // Out of view here: on Kanban with its panel hidden, or under an
+          // archive page.
+          act(() => {
+            if (surface.startsWith('Kanban')) {
+              useNavigationStore.setState({ activePage: 'kanban' });
+              setCurrentChatPanelVisible(false);
+            } else if (surface.startsWith('the archive'))
+              useArchivedContainersStore
+                .getState()
+                .openOverview(PAIRED_PROJECT);
+            else useNavigationStore.setState({ activePage: 'home' });
+          });
+          await raiseOnTheOtherComputer(host, 4);
+          useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+          await flush();
+          expect(host.received).toHaveLength(2);
+
+          act(read);
+          await settle(() => host.received.length === 4);
+          expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+          expect(shownTab()?.unread).toBe(false);
+          await flush();
+          expect(host.received).toHaveLength(4);
+          expect(host.headReads).toEqual([]);
+        },
+      );
+
+      it('sends the attention dismissal a landed view held back, for the same marker and transcript', async () => {
+        const host = readStateHost();
+        await openInView(host);
+        await settle(() => host.received.length === 2);
+        // Test setup: the person lands on the chat from its notice, which
+        // reads it but keeps its attention.
+        beginWorktreeEntry(PAIRED_KEY, true);
+        const entry = getWorktreeEntry(PAIRED_KEY);
+        if (entry === null) throw new Error('no worktree entry');
+        settleWorktreeEntry(entry, qMac('chat-1'), {
+          tabId: qMac('chat-1'),
+          attended: true,
+        });
+        try {
+          await raiseOnTheOtherComputer(host, 4);
+          useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+          await settle(() => host.received.length === 3);
+          expect(host.received[2]).toEqual(acknowledgements(4, 7)[0]);
+        } finally {
+          cancelWorktreeEntry();
+        }
+
+        act(() => {
+          useChatStore
+            .getState()
+            .dismissOverviewChatCard(
+              PAIRED_PROJECT,
+              PAIRED_WORKTREE,
+              qMac('chat-1'),
+            );
+        });
+        await settle(() => host.received.length === 5);
+        expect(host.received.slice(3)).toEqual(acknowledgements(4, 7));
+      });
+
+      it('waits for a page that opens as the archive page closes, and acknowledges once nothing covers the chat', async () => {
+        const host = readStateHost();
+        await openInView(host);
+        await settle(() => host.received.length === 2);
+        act(() => {
+          useArchivedContainersStore.getState().openOverview(PAIRED_PROJECT);
+        });
+        await raiseOnTheOtherComputer(host, 4);
+        // One action closes the archive page and opens Past shares.
+        act(() => {
+          useArchivedContainersStore.getState().closeOverview();
+          useSharedContainerReplicasStore.getState().openPastShares();
+        });
+        await flush();
+        expect(host.received).toHaveLength(2);
+        expect(shownTab()?.unread).toBe(true);
+
+        act(() => {
+          useSharedContainerReplicasStore.getState().closePastShares();
+        });
+        await settle(() => host.received.length === 4);
+        expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+      });
+
+      // Store-level, as above: no UI reaches the explicit path yet.
+      it.each([
+        [
+          'an Overview card dismissal, at the store',
+          (): void =>
+            useChatStore
+              .getState()
+              .dismissOverviewChatCard(
+                PAIRED_PROJECT,
+                PAIRED_WORKTREE,
+                qMac('chat-2'),
+              ),
+        ],
+        [
+          'Mark as read, at the store',
+          (): void =>
+            chatReadStateServices(
+              PAIRED_PROJECT,
+              PAIRED_WORKTREE,
+            )?.onSetChatUnread(qMac('chat-2'), false),
+        ],
+      ])(
+        'acknowledges a chat not loaded here up to its transcript head at the mark, with %s',
+        async (_surface, read) => {
+          const host = readStateHost({ secondChat: true });
+          await openInView(host);
+          await settle(() => host.received.length === 2);
+          unloadSecondChat();
+          expect(tabOf(qMac('chat-2'))?.transcriptLoaded).toBe(false);
+
+          act(read);
+          // The head it read first: anything written after stays unread there.
+          await settle(() => host.received.length === 4);
+          expect(host.headReads).toEqual(['chat-2']);
+          expect(host.received.slice(2)).toEqual(
+            acknowledgements(2, 9, 'chat-2'),
+          );
+          expect(tabOf(qMac('chat-2'))?.unread).toBe(false);
+        },
+      );
+
+      it("never reads the transcript head for a view, only for the person's own mark", async () => {
+        const host = readStateHost({ secondChat: true });
+        await openInView(host);
+        await settle(() => host.received.length === 2);
+        unloadSecondChat();
+        // The shown chat falls behind what the other computer committed.
+        await pushFromTheOtherComputer(host, [
+          { type: 'messages.omitted', chatId: 'chat-1' },
+          {
+            type: 'tab.metadata_patched',
+            tabId: 'chat-1',
+            patch: { unread: true, markerRevision: 4 },
+          },
+        ]);
+        // Every implicit read: a view, a tab selection, and a read that is
+        // not the person's own mark, of the stale chat and of one not loaded.
+        useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+        useChatStore.getState().acknowledgeShownPairedChat();
+        useChatStore
+          .getState()
+          .markTargetRead(PAIRED_PROJECT, PAIRED_WORKTREE, {
+            allTabs: true,
+          });
+        await flush();
+        expect(host.headReads).toEqual([]);
+        expect(host.received).toHaveLength(2);
+      });
+
+      it('has one module that sends a paired acknowledgement', () => {
+        const rendererRoot = join(__dirname, '../../../..');
+        const senders: string[] = [];
+        const walk = (dir: string): void => {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const path = join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (entry.name !== '__tests__') walk(path);
+            } else if (
+              /\.tsx?$/.test(entry.name) &&
+              readFileSync(path, 'utf8').includes('dispatchPairedReadState(')
+            )
+              senders.push(relative(rendererRoot, path));
+          }
+        };
+        walk(rendererRoot);
+        expect(senders.sort()).toEqual([
+          'stores/chat/paired-computer/index.ts',
+          'stores/chat/slices/attention.ts',
+        ]);
+      });
+    });
+
+    describe("from a paired chat's tab menu (CAN-8515)", () => {
+      /** The chat panel's id in the task's laid-out panels. */
+      function chatPanelId(chatId: string): string {
+        const group = usePanelLayoutStore
+          .getState()
+          .layouts[
+            PAIRED_KEY
+          ]?.viewModel.groups.find((candidate) => candidate.groupId === CHAT_GROUP);
+        const tab = group?.tabs.find(
+          (candidate) =>
+            candidate.kind === 'chat' &&
+            candidate.instance?.chatTabId === chatId,
+        );
+        if (tab === undefined) throw new Error('no panel shows the chat');
+        return tab.panelId;
+      }
+
+      /** The panel grid's tab menu for the chat, with its read items. */
+      function TabMenu(): ReturnType<typeof createElement> {
+        const services = useChatReadStateServices({
+          projectId: PAIRED_PROJECT,
+          worktreeId: PAIRED_WORKTREE,
+        });
+        return createElement(PanelTabContextMenu, {
+          layoutKey: PAIRED_KEY,
+          target: {
+            groupId: CHAT_GROUP,
+            panelId: chatPanelId(qMac('chat-1')),
+            x: 0,
+            y: 0,
+          },
+          onClose: () => undefined,
+          getChatReadState: services?.getChatReadState,
+          onSetChatUnread: services?.onSetChatUnread,
+        });
+      }
+
+      /** Opens the chat's tab menu, clicks `item` if given, and closes it. */
+      function inTabMenu(item?: 'mark-read'): {
+        readonly markRead: boolean;
+        readonly markUnread: boolean;
+      } {
+        const container = document.createElement('div');
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          act(() => {
+            root.render(
+              createElement(CanopyClientProvider, {
+                client: createDesktopCanopyClient(),
+                children: createElement(TabMenu),
+              }),
+            );
+          });
+          const find = (id: string): HTMLElement | null =>
+            document.querySelector<HTMLElement>(
+              `[data-testid="panel-tab-context-${id}"]`,
+            );
+          const shown = {
+            markRead: find('mark-read') !== null,
+            markUnread: find('mark-unread') !== null,
+          };
+          if (item !== undefined) {
+            const element = find(item);
+            if (element === null) throw new Error(`no ${item} item`);
+            act(() => {
+              element.click();
+            });
+          }
+          return shown;
+        } finally {
+          act(() => {
+            root.unmount();
+          });
+          container.remove();
+        }
+      }
+
+      it('marks an unread paired chat read on its computer from the tab menu, and offers no Mark as unread', async () => {
+        const host = readStateHost();
+        await openInView(host);
+        await settle(() => host.received.length === 2);
+        // Read here and there: no read item, since Mark as unread is CAN-8537.
+        expect(inTabMenu()).toEqual({ markRead: false, markUnread: false });
+
+        await raiseOnTheOtherComputer(host, 4);
+        expect(inTabMenu('mark-read')).toEqual({
+          markRead: true,
+          markUnread: false,
+        });
+        await settle(() => host.received.length === 4);
+        expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+        expect(shownTab()?.unread).toBe(false);
+      });
+
+      it('offers no read item for a computer that does not serve read state', async () => {
+        const host = readStateHost({ state: CONNECTED_FULL });
+        await openInView(host);
+        await raiseOnTheOtherComputer(host, 4);
+        expect(inTabMenu()).toEqual({ markRead: false, markUnread: false });
+      });
+    });
+  });
+
+  describe('answering tool approvals on the other computer (CAN-8566)', () => {
+    const CONNECTED_WITH_ANSWERS: PairedComputerState = {
+      ...CONNECTED_FULL,
+      capabilities: [...CONNECTED_FULL.capabilities, 'answerApprovals'],
+    };
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+
+    interface AnswersHost {
+      readonly fake: FakePairedComputersApi;
+      /** The approval answers that reached that computer. */
+      readonly answers: () => unknown[];
+      /** The approvals that computer still lists as pending. */
+      pending: ApprovalRequestEvent[];
+      readonly state: PairedComputerState;
+    }
+
+    function answersHost(options?: {
+      readonly state?: PairedComputerState;
+      readonly respond?: (request: unknown) => unknown;
+    }): AnswersHost {
+      const host: AnswersHost = {
+        fake: makeFakePairedComputersApi({
+          initialState: options?.state ?? CONNECTED_WITH_ANSWERS,
+          onInvoke: (_deviceId, channel, args) => {
+            if (channel === 'chat:get-state') return makeWireSnapshot();
+            if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+            if (channel === 'approval:pending-requests') return host.pending;
+            if (channel === 'approval:resolved-default') return 'ask';
+            if (channel === 'approval:respond')
+              return options?.respond?.(args[0]) ?? true;
+            return undefined;
+          },
+        }),
+        answers: () =>
+          host.fake.invokes
+            .filter((call) =>
+              ['approval:respond', 'approval:dismiss'].includes(call.channel),
+            )
+            .map((call) => call.args[0]),
+        pending: [],
+        state: options?.state ?? CONNECTED_WITH_ANSWERS,
+      };
+      return host;
+    }
+
+    // That computer asks for an approval on the chat this window opens.
+    async function openWithApproval(
+      host: AnswersHost,
+      overrides?: Partial<ApprovalRequestEvent>,
+    ): Promise<{ readonly requestId: string }> {
+      host.pending = [
+        makeWireApproval('req-1', { policyRevision: 3, ...overrides }),
+      ];
+      await setOneWindowSwitchForTest(true, host.fake.api);
+      guardLocalBridge(hostBridge);
+      await resetAccountBaseline();
+      publishPairedComputerConnectionState(MAC, host.state);
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          useChatStore.getState().pendingApprovals[qMac('req-1')] !== undefined,
+      );
+      return { requestId: qMac('req-1') };
+    }
+
+    // That computer asks again, at a newer revision.
+    async function askAgain(
+      host: AnswersHost,
+      policyRevision: number,
+    ): Promise<void> {
+      host.pending = [makeWireApproval('req-1', { policyRevision })];
+      act(() => {
+        useChatStore.getState().handleApprovalRequest(
+          makeWireApproval(qMac('req-1'), {
+            projectId: qMac('proj-1'),
+            worktreeId: qMac('wt-1'),
+            chatId: qMac('chat-1'),
+            policyRevision,
+          }),
+        );
+      });
+      await settle(
+        () =>
+          useChatStore.getState().pendingApprovals[qMac('req-1')] !== undefined,
+      );
+    }
+
+    function renderDock(): {
+      readonly container: HTMLDivElement;
+      readonly unmount: () => void;
+    } {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      act(() => {
+        root.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: createElement(ToolApprovalDock, {
+              projectId: qMac('proj-1'),
+              worktreeId: qMac('wt-1'),
+              chatId: qMac('chat-1'),
+            }),
+          }),
+        );
+      });
+      return {
+        container,
+        unmount: () => {
+          act(() => {
+            root.unmount();
+          });
+          container.remove();
+        },
+      };
+    }
+
+    async function press(element: Element | null | undefined): Promise<void> {
+      if (!(element instanceof HTMLElement))
+        throw new Error('nothing to press');
+      await act(async () => {
+        element.click();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+
+    it('answers tool approvals only where that computer announces answerApprovals, keeping questions and secret entry read-only there and open for local and cloud chats', () => {
+      const localCaps = createDesktopCanopyClient().capabilities;
+      const capsFor = (
+        announced: readonly string[],
+      ): ReturnType<typeof pairedComputerScopeCapabilities> =>
+        pairedComputerScopeCapabilities(
+          localCaps,
+          announcedPairedComputerScopeOptions((capability) =>
+            announced.includes(capability),
+          ),
+        );
+      const older = capsFor(CONNECTED_FULL.capabilities);
+      const answering = capsFor(CONNECTED_WITH_ANSWERS.capabilities);
+      expect(older.chatApprovalRespond).toBe(false);
+      expect(answering.chatApprovalRespond).toBe(true);
+      for (const caps of [older, answering]) {
+        expect(caps.chatQuestionAnswer).toBe(false);
+        expect(caps.chatQuestionDismiss).toBe(false);
+        expect(caps.chatSecretAnswers).toBe(false);
+        expect(caps.chatApprovalMode).toBe(false);
+      }
+      expect(answering).not.toBe(older);
+      // This computer's chats and cloud chats answer all of them, as before.
+      for (const caps of [localCaps, webCoreScopeCapabilities(localCaps)]) {
+        expect(caps.chatApprovalRespond).toBe(true);
+        expect(caps.chatQuestionAnswer).toBe(true);
+        expect(caps.chatQuestionDismiss).toBe(true);
+        expect(caps.chatSecretAnswers).toBe(true);
+      }
+    });
+
+    it('keeps the card read-only for a computer that does not announce answerApprovals, and answers on one that does', async () => {
+      const older = answersHost({ state: CONNECTED_FULL });
+      await openWithApproval(older);
+      const dock = renderDock();
+      expect(
+        dock.container.querySelector('[data-testid="tool-approval-allow"]'),
+      ).toBeNull();
+      expect(dock.container.textContent).toContain(
+        'Answer on the paired computer.',
+      );
+      act(() => {
+        publishPairedComputerConnectionState(MAC, CONNECTED_WITH_ANSWERS);
+      });
+      expect(dock.container.textContent).not.toContain(
+        'Answer on the paired computer.',
+      );
+      // Allow once only: no rule for this session, project or everywhere.
+      expect(
+        dock.container.querySelector('[aria-label="More allow options"]'),
+      ).toBeNull();
+      expect(
+        dock.container.querySelector('[data-testid="tool-approval-allow"]'),
+      ).not.toBeNull();
+      dock.unmount();
+    });
+
+    it("sends Allow once, Deny with its reason and Deny and stop in that computer's ids, never a target, and takes the card down once it settles", async () => {
+      const host = answersHost();
+      const { requestId } = await openWithApproval(host, {
+        suggestedTarget: { kind: 'tool', toolName: 'Bash' },
+      });
+      const dock = renderDock();
+      const ids = {
+        requestId: 'req-1',
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+      };
+
+      await press(
+        dock.container.querySelector('[data-testid="tool-approval-allow"]'),
+      );
+      await settle(() => host.answers().length === 1);
+      expect(host.answers()).toEqual([
+        {
+          ...ids,
+          decision: { behavior: 'allow', scope: 'once' },
+          policyRevision: 3,
+        },
+      ]);
+      await settle(
+        () => useChatStore.getState().pendingApprovals[requestId] === undefined,
+      );
+
+      // Deny with a reason.
+      await askAgain(host, 4);
+      await press(
+        dock.container.querySelector(
+          '[data-testid="tool-approval-reason-toggle"]',
+        ),
+      );
+      const reason = dock.container.querySelector(
+        '[data-testid="tool-approval-reason"]',
+      );
+      if (!(reason instanceof HTMLTextAreaElement))
+        throw new Error('no reason field');
+      act(() => {
+        Object.getOwnPropertyDescriptor(
+          HTMLTextAreaElement.prototype,
+          'value',
+        )?.set?.call(reason, 'Not that folder');
+        reason.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await press(
+        dock.container.querySelector('[data-testid="tool-approval-deny"]'),
+      );
+      await settle(() => host.answers().length === 2);
+      expect(host.answers()[1]).toEqual({
+        ...ids,
+        decision: {
+          behavior: 'deny',
+          scope: 'once',
+          message: 'Not that folder',
+        },
+        policyRevision: 4,
+      });
+
+      // Deny and stop, from the Deny menu.
+      await askAgain(host, 5);
+      await press(
+        dock.container.querySelector('[aria-label="More deny options"]'),
+      );
+      await press(
+        Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+          (item) => item.textContent?.includes('Deny and stop'),
+        ),
+      );
+      await settle(() => host.answers().length === 3);
+      expect(host.answers()[2]).toEqual({
+        ...ids,
+        decision: { behavior: 'deny', scope: 'once', stopTurn: true },
+        policyRevision: 5,
+      });
+      // A rule's scope never goes out from here, whatever the card offers:
+      // the card is live again, so only the answer's own guard stops it.
+      await settle(
+        () => useChatStore.getState().pendingApprovals[requestId] === undefined,
+      );
+      await askAgain(host, 6);
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBeDefined();
+      await useChatStore.getState().respondToApproval(
+        requestId,
+        {
+          behavior: 'allow',
+          scope: 'session',
+          target: { kind: 'tool', toolName: 'Bash' },
+        },
+        fenceFor(qMac('proj-1')),
+      );
+      expect(host.answers()).toHaveLength(3);
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBeDefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+      dock.unmount();
+    });
+
+    it('answers only under the fence of the press: nothing pressed before an unpair, a sign-out or One Window off goes out', async () => {
+      const host = answersHost();
+      const { requestId } = await openWithApproval(host);
+      const allow = { behavior: 'allow', scope: 'once' } as const;
+      const answer = (): Promise<void> =>
+        useChatStore
+          .getState()
+          .respondToApproval(requestId, allow, fenceFor(qMac('proj-1')));
+
+      // Another account signs in after the press.
+      const signedOut = answer();
+      announceCanopyCloudAccountChanged('identity');
+      await act(async () => {
+        await signedOut;
+      });
+      expect(host.answers()).toEqual([]);
+
+      // One Window is turned off while a live card's press waits on an
+      // account check, which then finds the same account.
+      const account = heldAccountReads();
+      guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+      await openWithApproval(host);
+      guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBeDefined();
+      account.hold();
+      announceUnexplained();
+      const switchedOff = answer();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(host.answers()).toEqual([]);
+      await setOneWindowSwitchForTest(false, host.fake.api);
+      account.answer('acct-1');
+      await act(async () => {
+        await switchedOff;
+      });
+      expect(host.answers()).toEqual([]);
+
+      // The computer is unpaired after the press.
+      await openWithApproval(host);
+      const unpaired = answer();
+      useRemoteControlStore.setState({
+        hydrated: true,
+        state: { ...pairedWithMac, hosts: [] },
+      });
+      await act(async () => {
+        await unpaired;
+      });
+      expect(host.answers()).toEqual([]);
+
+      // With no press, nothing goes out.
+      useRemoteControlStore.setState({ hydrated: true, state: pairedWithMac });
+      await openWithApproval(host);
+      await useChatStore.getState().respondToApproval(requestId, allow);
+      expect(host.answers()).toEqual([]);
+
+      // A press whose fence still holds answers.
+      await answer();
+      expect(host.answers()).toHaveLength(1);
+    });
+
+    it('keeps a card its computer refused while its pending list cannot be read, until a press finds it settled', async () => {
+      const host = answersHost({ respond: () => false });
+      const { requestId } = await openWithApproval(host);
+      let readable = false;
+      let listed = host.pending;
+      Object.defineProperty(host, 'pending', {
+        configurable: true,
+        get: (): ApprovalRequestEvent[] => {
+          if (!readable) throw new Error('pending list unreadable');
+          return listed;
+        },
+        set: (next: ApprovalRequestEvent[]) => {
+          listed = next;
+        },
+      });
+      const allow = { behavior: 'allow', scope: 'once' } as const;
+
+      await useChatStore
+        .getState()
+        .respondToApproval(requestId, allow, fenceFor(qMac('proj-1')));
+      expect(host.answers()).toHaveLength(1);
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBeDefined();
+
+      // The next press asks again; a readable list without it clears the card.
+      readable = true;
+      listed = [];
+      await useChatStore
+        .getState()
+        .respondToApproval(requestId, allow, fenceFor(qMac('proj-1')));
+      expect(host.answers()).toHaveLength(2);
+      expect(
+        useChatStore.getState().pendingApprovals[requestId],
+      ).toBeUndefined();
+    });
+
+    it('holds an answer during an account check: answers once for the same account, and drops it for another', async () => {
+      const host = answersHost();
+      const account = heldAccountReads();
+      await setOneWindowSwitchForTest(true, host.fake.api);
+      guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+      const { requestId } = await openWithApproval(host);
+      guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+      const allow = { behavior: 'allow', scope: 'once' } as const;
+
+      account.hold();
+      announceUnexplained();
+      expect(isPairedAccountUnconfirmed()).toBe(true);
+      const answered = useChatStore
+        .getState()
+        .respondToApproval(requestId, allow, fenceFor(qMac('proj-1')));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(host.answers()).toEqual([]);
+      account.answer('acct-1');
+      await act(async () => {
+        await answered;
+      });
+      expect(host.answers()).toHaveLength(1);
+
+      // Pressed during another check that finds another account: dropped.
+      await openWithApproval(host);
+      guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+      account.hold();
+      announceUnexplained();
+      const dropped = useChatStore
+        .getState()
+        .respondToApproval(requestId, allow, fenceFor(qMac('proj-1')));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      account.answer('acct-2');
+      await act(async () => {
+        await dropped;
+      });
+      expect(host.answers()).toHaveLength(1);
+    });
+
+    it('never answers that computer without a press: the automatic dismiss and the backend members stay refused', async () => {
+      const host = answersHost();
+      await openWithApproval(host);
+      const backend = pairedComputerChatBackend();
+      const target = {
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+        chatId: qMac('chat-1'),
+        requestId: qMac('req-1'),
+      };
+      const refused: unknown[] = [];
+      const calls: (() => Promise<unknown>)[] = [
+        () =>
+          backend.approvals.respond({
+            ...target,
+            decision: { behavior: 'allow', scope: 'once' },
+            policyRevision: 3,
+          }),
+        () => backend.approvals.dismiss(target),
+        () =>
+          backend.approvals.respondSecretInput({
+            ...target,
+            bindingId: 'bind-1',
+            secret: 's',
+          }),
+      ];
+      for (const call of calls) {
+        await call().catch((error: unknown) => {
+          refused.push(error);
+        });
+      }
+      expect(refused.map(isCapabilityUnavailable)).toEqual([true, true, true]);
+      // A request that arrives while its chat can't show it is dismissed
+      // here with no press: it never reaches that computer.
+      await setOneWindowSwitchForTest(false, host.fake.api);
+      useChatStore.getState().handleApprovalRequest({
+        ...makeWireApproval(qMac('req-2'), {
+          projectId: qMac('proj-1'),
+          worktreeId: qMac('wt-1'),
+          chatId: qMac('chat-1'),
+        }),
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(host.answers()).toEqual([]);
+    });
+
+    it.each([
+      [
+        'a secret approval',
+        {
+          secretInput: {
+            kind: 'secret-input',
+            bindingId: 'bind-1',
+            label: 'API key',
+          },
+        },
+      ],
+      [
+        'a browser file request',
+        {
+          title: 'Choose files',
+          details: {
+            kind: 'browser-file-request',
+            origin: 'https://forms.example.com',
+            multiple: false,
+          },
+        },
+      ],
+    ] as const)(
+      'keeps %s read-only, since its entry or picker opens only on that computer, and sends no Allow for it',
+      async (_label, overrides: Partial<ApprovalRequestEvent>) => {
+        const host = answersHost();
+        const { requestId } = await openWithApproval(host, overrides);
+        const dock = renderDock();
+        expect(dock.container.textContent).toContain(
+          'Answer on the paired computer.',
+        );
+        expect(
+          dock.container.querySelector('[data-testid="tool-approval-allow"]'),
+        ).toBeNull();
+        await useChatStore
+          .getState()
+          .respondToApproval(
+            requestId,
+            { behavior: 'allow', scope: 'once' },
+            fenceFor(qMac('proj-1')),
+          );
+        expect(host.answers()).toEqual([]);
+        expect(
+          useChatStore.getState().pendingApprovals[requestId],
+        ).toBeDefined();
+        dock.unmount();
+      },
+    );
+
+    it('takes the card down when that computer refuses the answer because the pairing was revoked', async () => {
+      const host = answersHost({ respond: () => false });
+      const { requestId } = await openWithApproval(host);
+      // The pairing is revoked there: it refuses and lists nothing.
+      host.pending = [];
+      await useChatStore
+        .getState()
+        .respondToApproval(
+          requestId,
+          { behavior: 'allow', scope: 'once' },
+          fenceFor(qMac('proj-1')),
+        );
+      expect(host.answers()).toHaveLength(1);
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBe(
+        undefined,
+      );
+    });
+
+    it("says an answer its computer didn't answer in time couldn't be confirmed, and reads the chat again", async () => {
+      const host = answersHost({
+        respond: () => Promise.reject(pairedCallTimedOut()),
+      });
+      const { requestId } = await openWithApproval(host);
+      const reads = (): number =>
+        host.fake.invokes.filter((call) => call.channel === 'chat:get-state')
+          .length;
+      const readsBefore = reads();
+      // It did settle there: that computer lists it no more.
+      host.pending = [];
+      await useChatStore
+        .getState()
+        .respondToApproval(
+          requestId,
+          { behavior: 'allow', scope: 'once' },
+          fenceFor(qMac('proj-1')),
+        );
+      await settle(
+        () => useChatStore.getState().chatStateNotices[key] !== undefined,
+      );
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'unconfirmed',
+        message: 'Your view has been refreshed.',
+      });
+      await settle(() => reads() > readsBefore);
+      // The read takes down the card it settled.
+      await settle(
+        () => useChatStore.getState().pendingApprovals[requestId] === undefined,
+      );
     });
   });
 });

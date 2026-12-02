@@ -1,7 +1,8 @@
 /**
  * Golden (CAN-8018): admission for the `shared-artifacts:*` IPC channels, the
  * desktop's client of the hosted shared artifact service. Every channel
- * serves only the main window, answers the gate's `capability_unavailable`
+ * serves only this computer's main and Orchestrator window pages, answers
+ * the gate's `capability_unavailable`
  * when the flag is off or nobody is signed in, refuses invalid input before
  * any hosted call, and is never tunneled for Remote Control. Results cross as
  * `{ ok, value } | { ok: false, kind, code? }`, never as server text.
@@ -64,14 +65,16 @@ jest.mock('../shared-artifacts/hosted-client', () => {
 });
 
 const mockForgotten: { accountId: string; artifactId: string }[] = [];
-const VISUAL_SOURCE_FOUND = {
-  type: 'chatVisual',
-  projectId: 'project-1',
-  worktreeId: 'worktree-1',
-  chatId: 'chat-1',
-  messageId: 'message-1',
-  toolUseId: 'tool-use-1',
+const FILE_SOURCE_FOUND = {
+  source: {
+    type: 'workspaceFile',
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    fileRootLocalId: 'repo',
+    relativePath: 'report.md',
+  },
 };
+let mockFoundSource: unknown = FILE_SOURCE_FOUND;
 const mockPublisherCalls: { method: string; input: unknown }[] = [];
 jest.mock('../shared-artifacts/publish', () => ({
   MAX_SHARED_ARTIFACT_UI_KEY_LENGTH: 256,
@@ -109,7 +112,7 @@ jest.mock('../shared-artifacts/publish', () => ({
     },
     findSource: (input: unknown): Promise<unknown> => {
       mockPublisherCalls.push({ method: 'findSource', input });
-      return Promise.resolve(VISUAL_SOURCE_FOUND);
+      return Promise.resolve(mockFoundSource);
     },
     forgetArtifact: (accountId: string, artifactId: string): Promise<void> => {
       mockForgotten.push({ accountId, artifactId });
@@ -138,6 +141,7 @@ jest.mock('../shared-artifacts/worker-sources', () => ({
 }));
 
 import { registerSharedArtifactsHandlers } from '../ipc/shared-artifacts';
+import { resolveTrustedRelaySurface } from '../canopy-runtime/renderer-relay/trusted-surface';
 import { getAgentShareRegistry } from '../shared-artifacts/agent-shares';
 
 const ARTIFACT_ID = '0b6f4a8e-3c1d-4e5f-9a7b-1c2d3e4f5a6b';
@@ -154,6 +158,59 @@ const VISUAL_SOURCE = {
 
 const MAIN = { sender: 'main' };
 const ADVISOR = { sender: 'app-advisor' };
+// A surface the relay resolver trusts but this module's list doesn't name.
+const POP_OUT = { sender: 'pop-out' };
+
+interface FakeFrame {
+  readonly url: string;
+  readonly detached: boolean;
+  isDestroyed: () => boolean;
+}
+interface FakeWebContents {
+  readonly id: number;
+  readonly mainFrame: FakeFrame;
+  getURL: () => string;
+  isDestroyed: () => boolean;
+}
+interface FakeWindow {
+  readonly window: {
+    isDestroyed: () => boolean;
+    readonly webContents: FakeWebContents;
+  };
+  readonly event: {
+    readonly sender: FakeWebContents;
+    readonly senderFrame: FakeFrame;
+  };
+  readonly childFrameEvent: {
+    readonly sender: FakeWebContents;
+    readonly senderFrame: FakeFrame;
+  };
+}
+
+/** A window whose sender and frames the real trusted-surface resolver reads. */
+function fakeWindow(id: number, url: string): FakeWindow {
+  const mainFrame = { url, detached: false, isDestroyed: (): boolean => false };
+  const webContents = {
+    id,
+    mainFrame,
+    getURL: (): string => url,
+    isDestroyed: (): boolean => false,
+  };
+  return {
+    window: { isDestroyed: (): boolean => false, webContents },
+    event: { sender: webContents, senderFrame: mainFrame },
+    childFrameEvent: {
+      sender: webContents,
+      senderFrame: { url, detached: false, isDestroyed: (): boolean => false },
+    },
+  };
+}
+const MAIN_PAGE = 'file:///app/renderer/index.html';
+const ADVISOR_PAGE = 'file:///app/renderer/app-advisor.html';
+const MAIN_WINDOW = fakeWindow(1, MAIN_PAGE);
+const ADVISOR_WINDOW = fakeWindow(2, ADVISOR_PAGE);
+// A Remote Control window shows the same page but isn't an app window.
+const REMOTE_WINDOW = fakeWindow(3, MAIN_PAGE);
 
 /** A valid input for each channel, keyed by its IPC_CHANNELS name. */
 const VALID_INPUTS = {
@@ -205,13 +262,30 @@ function handler(name: keyof typeof VALID_INPUTS): Handler {
 }
 
 beforeAll(() => {
-  // Senders stand in for Electron events: the main window, the App Advisor
-  // window, or anything the relay can't resolve.
+  // Senders stand in for Electron events: the main window, the Orchestrator
+  // window, a surface the resolver trusts but this module doesn't, or
+  // anything the relay can't resolve. Events that carry a frame go through
+  // the real trusted-surface resolver.
   registerSharedArtifactsHandlers((event) => {
     if (Object.is(event, MAIN))
       return { surface: 'main', caller: { kind: 'host' } } as never;
     if (Object.is(event, ADVISOR))
       return { surface: 'app-advisor', caller: { kind: 'host' } } as never;
+    if (Object.is(event, POP_OUT))
+      return { surface: 'pop-out', caller: { kind: 'host' } } as never;
+    if (typeof event === 'object' && event !== null && 'senderFrame' in event)
+      return resolveTrustedRelaySurface(
+        event,
+        [
+          { surface: 'main', window: MAIN_WINDOW.window, url: MAIN_PAGE },
+          {
+            surface: 'app-advisor',
+            window: ADVISOR_WINDOW.window,
+            url: ADVISOR_PAGE,
+          },
+        ] as never,
+        [],
+      );
     throw new Error('Unknown sender');
   });
 });
@@ -223,12 +297,13 @@ beforeEach(() => {
   mockForgotten.length = 0;
   mockPageTitleReads.length = 0;
   mockFoundArtifact = null;
+  mockFoundSource = FILE_SOURCE_FOUND;
   mockFindBySourceFailures = 0;
   mockDelivered.length = 0;
 });
 
 describe('shared-artifacts IPC admission', () => {
-  it('registers exactly the twelve channels, none tunneled for Remote Control', () => {
+  it('registers exactly the thirteen channels, none tunneled for Remote Control', () => {
     expect(
       [...mockHandlers.keys()].filter((channel) =>
         channel.startsWith('shared-artifacts:'),
@@ -267,18 +342,57 @@ describe('shared-artifacts IPC admission', () => {
       expect(IPC_REMOTE_DISPOSITIONS[name]).toBe('blocked');
   });
 
-  it('refuses every channel outside the main window before the gate', async () => {
-    for (const name of CHANNEL_NAMES) {
-      await expect(handler(name)(ADVISOR, VALID_INPUTS[name])).resolves.toEqual(
-        { ok: false, kind: 'permission_denied' },
-      );
-      await expect(
-        handler(name)({ sender: 'unknown' }, VALID_INPUTS[name]),
-      ).resolves.toEqual({ ok: false, kind: 'permission_denied' });
-    }
+  it('refuses every channel from a sender that is not an app window before the gate', async () => {
+    // Anything the resolver can't place, a surface it trusts that this
+    // module doesn't name, a child frame of the main window, and a Remote
+    // Control window showing the same page.
+    const refused = [
+      { sender: 'unknown' },
+      POP_OUT,
+      MAIN_WINDOW.childFrameEvent,
+      REMOTE_WINDOW.event,
+    ];
+    for (const name of CHANNEL_NAMES)
+      for (const event of refused)
+        await expect(handler(name)(event, VALID_INPUTS[name])).resolves.toEqual(
+          { ok: false, kind: 'permission_denied' },
+        );
     expect(mockHostedCalls).toEqual([]);
     expect(mockPublisherCalls).toEqual([]);
     expect(mockPageTitleReads).toEqual([]);
+  });
+
+  it('admits the main and Orchestrator window pages through the real resolver', async () => {
+    mockGateOpen = false;
+    for (const name of CHANNEL_NAMES)
+      for (const event of [MAIN_WINDOW.event, ADVISOR_WINDOW.event])
+        await expect(
+          handler(name)(event, VALID_INPUTS[name]),
+        ).resolves.not.toEqual({ ok: false, kind: 'permission_denied' });
+  });
+
+  it('admits the Orchestrator window exactly as the main window', async () => {
+    mockGateOpen = false;
+    for (const name of CHANNEL_NAMES) {
+      const fromMain = await handler(name)(MAIN, VALID_INPUTS[name]);
+      await expect(handler(name)(ADVISOR, VALID_INPUTS[name])).resolves.toEqual(
+        fromMain,
+      );
+      expect(fromMain).not.toEqual({ ok: false, kind: 'permission_denied' });
+    }
+    // Past the gate too: the reads answer the same for both windows.
+    mockGateOpen = true;
+    for (const name of [
+      'sharedArtifactsGet',
+      'sharedArtifactsList',
+      'sharedArtifactsFindSource',
+    ] as const) {
+      const fromMain = await handler(name)(MAIN, VALID_INPUTS[name]);
+      expect(fromMain).toMatchObject({ ok: true });
+      await expect(handler(name)(ADVISOR, VALID_INPUTS[name])).resolves.toEqual(
+        fromMain,
+      );
+    }
   });
 
   it('answers capability_unavailable when the gate is closed', async () => {
@@ -750,12 +864,23 @@ describe("finding an artifact's source (CAN-8227)", () => {
   it("answers the publisher's locator for a valid artifact id", async () => {
     await expect(
       handler('sharedArtifactsFindSource')(MAIN, ARTIFACT_ID),
-    ).resolves.toEqual({ ok: true, value: VISUAL_SOURCE_FOUND });
+    ).resolves.toEqual({ ok: true, value: FILE_SOURCE_FOUND });
     expect(mockPublisherCalls).toEqual([
       { method: 'findSource', input: ARTIFACT_ID },
     ]);
     expect(mockHostedCalls).toEqual([]);
   });
+
+  it.each(['chatVisual', 'notFound'])(
+    'answers why there is no source: %s (CAN-8323)',
+    async (reason) => {
+      mockFoundSource = { source: null, reason };
+      await expect(
+        handler('sharedArtifactsFindSource')(MAIN, ARTIFACT_ID),
+      ).resolves.toEqual({ ok: true, value: { source: null, reason } });
+      expect(mockHostedCalls).toEqual([]);
+    },
+  );
 });
 
 describe('site folders (CAN-8079)', () => {

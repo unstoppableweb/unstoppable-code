@@ -107,10 +107,38 @@ export function orgCreateFolderRefusalText(
       return 'This folder is already an organization project. Choose another folder.';
     case 'overlaps-project':
       return 'This folder overlaps a project you already have. Choose another folder.';
+    case 'app-data-folder':
+      return "This folder overlaps the app's data folder. Choose another folder.";
     case 'no-access':
     case 'ambiguous':
       return `${organizationName} already has a project for this repository. Ask an admin for access.`;
     case 'unreadable':
       return "Couldn't check this folder. Choose it again.";
+  }
+}
+
+/**
+ * What fixes a refused clone (CAN-8418): another download folder when the
+ * refusal is about where the checkout sits, the same check again when it
+ * could not be read, and nothing the member can do here when it is about
+ * the repository itself.
+ */
+export function orgCloneRefusalRemedy(
+  reason: OrgMemberFolderRefusalReason,
+): 'choose-folder' | 'check-again' | null {
+  switch (reason) {
+    case 'inside-repo':
+    case 'linked-worktree':
+    case 'already-org-project':
+    case 'overlaps-project':
+    case 'app-data-folder':
+      return 'choose-folder';
+    case 'unreadable':
+      return 'check-again';
+    case 'multi-repo':
+    case 'no-access':
+    case 'ambiguous':
+    case 'outside-organization':
+      return null;
   }
 }

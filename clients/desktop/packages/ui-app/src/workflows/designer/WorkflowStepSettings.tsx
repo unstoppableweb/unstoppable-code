@@ -327,7 +327,7 @@ export function WorkflowStepSettings({
       </FormField>
       <FormField
         label="Step ID"
-        description="Later steps read this step’s outputs by its ID. Changing it is refused while something reads it."
+        description="Later steps use this ID to read the step’s outputs. You can’t change it while another step uses it."
         error={
           idError === null ? undefined : (
             // It can quote another step's authored name: never recorded.
@@ -719,7 +719,7 @@ function ConditionField({
     return (
       <FormField
         label={label}
-        description="An expression the step must meet to run. A condition the rule builder can’t show stays as written."
+        description="The step runs only when this expression is true. If the rule builder can’t show it, it stays as written."
         error={errorNode}
       >
         {(control) => (

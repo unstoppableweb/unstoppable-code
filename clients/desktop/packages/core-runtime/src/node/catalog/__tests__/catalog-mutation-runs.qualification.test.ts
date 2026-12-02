@@ -201,6 +201,7 @@ describe('catalog mutation receipts (CAN-4123)', () => {
       commit: unexpected,
       signedInAccountId: unexpected,
       readImportReadiness: unexpected,
+      install: unexpected,
     };
     const { instructions } = createCoreCollectionEntryHandlers({
       host,

@@ -15,12 +15,27 @@
 import '../../../cloud-chats/__tests__/jsdom-globals';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { officialMarketplaceRelativePackageUrl } from '@canopy/protocol/plugins';
 import type {
+  ItemHarnessCompanion,
+  ItemHarnessInstalls,
   MarketplaceInfo,
+  MarketplaceProviderStatus,
   PluginDetails,
   PluginInfo,
+  PluginProvider,
 } from '@canopy/protocol/plugins';
-import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import type { PluginsCache } from '@canopy/execution-engine/types/plugins';
+import {
+  officialMarketplaceProvider,
+  verifiedOfficialMarketplaceProvider,
+  type UnifiedEntryAlternative,
+  type UnifiedPluginEntry,
+} from '@canopy/ui-shared/lib/unified-plugin-entry';
+import { marketplaceSourceTag } from '@canopy/ui-app/marketplace-sources';
+import { pluginCompanionsFromCatalog } from '../../../../../main/plugins/plugin-companions';
+import { toMarketplaceSource } from '../../../client/marketplace-source-summary';
+import { pickerPluginPackageKey } from '../../../hooks/useUnifiedTableData';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { CustomizeDiscoveryProvider } from '@canopy/ui-app/capability/CustomizeDiscoveryProvider';
 import {
@@ -32,6 +47,8 @@ import {
   curatedCatalogFromMarketplaces,
 } from '../../../lib/unifiedPluginEntries';
 import { projectDesktopMarketplaceInventory } from '../../../lib/pluginInstallStatus';
+import { useMarketplaceList } from '../../../hooks/useMarketplaceList';
+import { createIpcMarketplaceSourcesClient } from '../../../client/ipc-marketplace-sources-client';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -275,6 +292,14 @@ function worksWithRows(): string[] {
   );
   return Array.from(
     table?.querySelectorAll('tbody tr') ?? [],
+    (row) => row.textContent ?? '',
+  );
+}
+
+/** The old plugin page's Works with rows (New Customize off). */
+function oldPageWorksWith(): string[] {
+  return Array.from(
+    byTestId('plugin-harness-connections')?.querySelectorAll('tbody tr') ?? [],
     (row) => row.textContent ?? '',
   );
 }
@@ -824,14 +849,17 @@ function curatedMarketplace(installed: {
 }
 
 /** The plugin's entry as the Customize page derives it from its inventory. */
-function derivedEntry(market: MarketplaceInfo): UnifiedPluginEntry {
+function derivedEntry(
+  market: MarketplaceInfo,
+  { discovery = true }: { discovery?: boolean } = {},
+): UnifiedPluginEntry {
   const entry = buildUnifiedPluginEntries({
     retainProviderListings: true,
     curatedPlugins: curatedCatalogFromMarketplaces([market]),
     marketplaces: projectDesktopMarketplaceInventory(
       [market],
       { kind: 'loading' },
-      ['claude', 'codex'],
+      discovery ? ['claude', 'codex'] : undefined,
     ),
     installedSkills: [],
     mcpServers: [],
@@ -996,5 +1024,645 @@ describe('a curated plugin and the catalog summary', () => {
     await click(byTestId('plugin-catalog-detail-add'));
     expect(document.body.textContent).not.toContain('Could not install plugin');
     expect(document.body.textContent).not.toContain('Still no.');
+  });
+});
+
+/**
+ * A Codex-only listing in Codex's official catalog that its refresh read as
+ * not installed (CAN-7546). Signed out, Codex 0.169 and later name the
+ * catalog openai-api-curated (CAN-8488).
+ */
+function codexOfficialMarketplace(
+  catalogId: string,
+  status: { installed: boolean } | null = { installed: false },
+): MarketplaceInfo {
+  const details = commands(['deploy', 'commands/deploy.md']);
+  return marketplace(
+    plugin(null, {
+      marketplaceId: catalogId,
+      providerSupport: { claude: 'none', codex: 'native' },
+      facets: {
+        codex: {
+          provider: 'codex',
+          mode: 'native',
+          name: 'review',
+          installLocation: `/tmp/${catalogId}/plugins/review`,
+          sourcePath: './plugins/review',
+          details,
+        },
+      },
+      details,
+      ...(status
+        ? {
+            globalInstallStatus: {
+              codex: { available: true, installed: status.installed },
+              checkedAt: '2026-12-01T00:00:00.000Z',
+            },
+          }
+        : {}),
+    } as unknown as Partial<PluginInfo>),
+    {
+      id: catalogId,
+      name: 'Codex official',
+      sourceType: 'codex-native',
+      sourceUrl: '',
+      installLocation: `/tmp/${catalogId}`,
+    },
+  );
+}
+
+describe("a Codex-official listing's install status", () => {
+  it.each(['openai-curated', 'openai-api-curated'])(
+    'agrees with Works with when %s lists it not installed, with no harness record',
+    async (catalogId) => {
+      const market = codexOfficialMarketplace(catalogId);
+      const entry = derivedEntry(market);
+      expect(entry.state).toBe('available');
+      await render(page(market, { entry }));
+      expect(byTestId('plugin-catalog-detail')).not.toBeNull();
+      expect(worksWithRows()).toContain('CodexNot installed');
+    },
+  );
+
+  // Both ids are Codex's official catalog (CAN-8488), New Customize on or off.
+  it('reads the signed-out catalog as the signed-in one with New Customize off', () => {
+    const signedIn = derivedEntry(codexOfficialMarketplace('openai-curated'), {
+      discovery: false,
+    });
+    const signedOut = derivedEntry(
+      codexOfficialMarketplace('openai-api-curated'),
+      { discovery: false },
+    );
+    expect(signedOut.state).toBe('available');
+    expect(signedOut.state).toBe(signedIn.state);
+  });
+
+  // A refresh that New Customize started can answer after it is turned off.
+  it.each(['openai-curated', 'openai-api-curated'])(
+    'is ignored for %s once New Customize is off',
+    (catalogId) => {
+      const unread = derivedEntry(codexOfficialMarketplace(catalogId, null), {
+        discovery: false,
+      });
+      for (const installed of [true, false])
+        expect(
+          derivedEntry(codexOfficialMarketplace(catalogId, { installed }), {
+            discovery: false,
+          }).state,
+        ).toBe(unread.state);
+    },
+  );
+
+  // The status a New Customize refresh cached stays on the row after it is
+  // turned off; the old plugin page reads the row as it was before.
+  it.each(['openai-curated', 'openai-api-curated'])(
+    "leaves %s's old plugin page as it was before the refresh once New Customize is off",
+    async (catalogId) => {
+      const unread = codexOfficialMarketplace(catalogId, null);
+      await render(
+        page(unread, {
+          enabled: false,
+          entry: derivedEntry(unread, { discovery: false }),
+        }),
+      );
+      const before = oldPageWorksWith();
+      expect(before).toContain('CodexInstalled');
+      for (const installed of [false, true]) {
+        const cached = codexOfficialMarketplace(catalogId, { installed });
+        await render(page(cached, { entry: derivedEntry(cached) }));
+        // On, a listing not installed opens its summary, which says so.
+        if (!installed) expect(worksWithRows()).toContain('CodexNot installed');
+        await render(
+          page(cached, {
+            enabled: false,
+            entry: derivedEntry(cached, { discovery: false }),
+          }),
+        );
+        expect(oldPageWorksWith()).toEqual(before);
+      }
+    },
+  );
+});
+
+describe('a refresh overtaken by a Retry in another window', () => {
+  // Another window's Retry reaches this one only as an installed-items
+  // notice. One bridge for the file: the window's epoch subscribes once.
+  const notices = new Set<() => void>();
+  const installedItems = {
+    onChanged(callback: () => void): () => void {
+      notices.add(callback);
+      return () => {
+        notices.delete(callback);
+      };
+    },
+  };
+  function notify(): void {
+    act(() => {
+      for (const notice of notices) notice();
+    });
+  }
+  const record = (
+    state: Record<string, unknown>,
+    updatedAt: string,
+  ): ItemHarnessInstalls =>
+    ({
+      version: 1,
+      harnesses: { codex: { ...state, updatedAt } },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt,
+    }) as unknown as ItemHarnessInstalls;
+  const failed = record(
+    { status: 'failed', reason: 'No network.' },
+    '2026-12-01T00:00:00.000Z',
+  );
+  const retried = record(
+    { status: 'installed', via: 'native' },
+    '2026-12-01T00:01:00.000Z',
+  );
+  const providerStatus = (
+    provider: PluginProvider,
+    lastCheckedAt: string,
+  ): MarketplaceProviderStatus => ({
+    provider,
+    state: 'valid',
+    accepted: true,
+    pluginCount: 1,
+    lastCheckedAt,
+  });
+  const catalog = (
+    lastRefreshed: string,
+    harnessInstalls: ItemHarnessInstalls,
+    status: { installed: boolean } | null,
+  ): PluginsCache => {
+    const market = codexOfficialMarketplace('openai-curated', status);
+    return {
+      version: 2,
+      lastRefreshed,
+      marketplaces: [
+        {
+          ...market,
+          // Sources reads each provider's status of the catalog too.
+          providerStatus: {
+            claude: providerStatus('claude', lastRefreshed),
+            codex: providerStatus('codex', lastRefreshed),
+          },
+          validProviders: ['claude', 'codex'],
+          plugins: market.plugins.map((p) => ({ ...p, harnessInstalls })),
+        },
+      ],
+    };
+  };
+
+  // The refresh in flight then answers with a fresh read, so its older
+  // record and listing status never replace the post-Retry state.
+  it('ends in the post-Retry state with no listing status', async () => {
+    let onDisk = catalog('before', failed, null);
+    let reply: () => void = () => undefined;
+    const replied = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    Object.assign(window, {
+      installedItems,
+      plugins: quiet({
+        loadMarketplaces: () =>
+          Promise.resolve({ success: true, data: onDisk }),
+        refreshMarketplaces: async () => {
+          await replied;
+          return {
+            success: true,
+            data: catalog('refresh', failed, { installed: false }),
+          };
+        },
+      }),
+    });
+    let list: ReturnType<typeof useMarketplaceList> | undefined;
+    function Catalog(): null {
+      list = useMarketplaceList();
+      return null;
+    }
+    await render(<Catalog />);
+    let refreshing: Promise<void> | undefined;
+    act(() => {
+      refreshing = list?.refresh('always');
+    });
+    onDisk = catalog('after', retried, null);
+    notify();
+    reply();
+    await act(async () => {
+      await refreshing;
+    });
+    await settle();
+    const listed = list?.cache?.marketplaces[0]?.plugins[0];
+    expect(list?.cache?.lastRefreshed).toBe('after');
+    expect(listed?.harnessInstalls).toEqual(retried);
+    expect(listed?.globalInstallStatus).toBeUndefined();
+  });
+
+  // Marketplaces' Refresh all reads afresh once overtaken. A second Retry
+  // during that read reloads the list again; the older read never replaces
+  // what that reload shows.
+  it("ends in the second Retry's state when it lands during Refresh all's fresh read", async () => {
+    const second = record(
+      { status: 'installed', via: 'native', version: '2' },
+      '2026-12-01T00:02:00.000Z',
+    );
+    let onDisk = catalog('before', failed, null);
+    // Every read answers with the catalog as it was when it was asked, once
+    // the test lets it.
+    const reads: Array<() => void> = [];
+    const answer = async (): Promise<void> => {
+      await act(async () => {
+        reads.shift()?.();
+        await Promise.resolve();
+      });
+      await settle();
+    };
+    let reply: () => void = () => undefined;
+    const replied = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const plugins = quiet({
+      loadMarketplaces: () => {
+        const data = onDisk;
+        return new Promise((resolve) => {
+          reads.push(() => resolve({ success: true, data }));
+        });
+      },
+      refreshMarketplaces: async () => {
+        await replied;
+        return {
+          success: true,
+          data: catalog('refresh', failed, { installed: false }),
+        };
+      },
+    });
+    Object.assign(window, { installedItems, plugins });
+    let list: ReturnType<typeof useMarketplaceList> | undefined;
+    function Catalog(): null {
+      list = useMarketplaceList();
+      return null;
+    }
+    await render(<Catalog />);
+    await answer();
+    expect(list?.cache?.lastRefreshed).toBe('before');
+    const sources = createIpcMarketplaceSourcesClient(
+      plugins as Parameters<typeof createIpcMarketplaceSourcesClient>[0],
+    );
+    let refreshing: Promise<unknown> | undefined;
+    act(() => {
+      refreshing = sources.refreshAll();
+    });
+    // The first Retry: the list reloads, and Refresh all reads afresh.
+    onDisk = catalog('after', retried, null);
+    notify();
+    reply();
+    await settle();
+    // The second Retry lands while both reads are pending.
+    onDisk = catalog('second', second, null);
+    notify();
+    // Oldest first: the list's first reload (superseded), Refresh all's read,
+    // then the list's second reload and anything they asked for meanwhile.
+    while (reads.length > 0) await answer();
+    await act(async () => {
+      await refreshing;
+    });
+    await settle();
+    const listed = list?.cache?.marketplaces[0]?.plugins[0];
+    expect(list?.cache?.lastRefreshed).toBe('second');
+    expect(listed?.harnessInstalls).toEqual(second);
+    expect(listed?.globalInstallStatus).toBeUndefined();
+  });
+
+  // Only a refresh reads a Codex-official listing's status. A plain load,
+  // such as the one opening the Add menu starts, keeps it until a change is
+  // committed, so the Customize inventory and the plugin page still agree.
+  it("keeps a refresh's Codex status through a plain load until a Retry lands", async () => {
+    const codexOnly = (
+      lastRefreshed: string,
+      status: { installed: boolean } | null,
+    ): PluginsCache => ({
+      version: 2,
+      lastRefreshed,
+      marketplaces: [codexOfficialMarketplace('openai-curated', status)],
+    });
+    const refreshed = codexOnly('refresh', { installed: true });
+    Object.assign(window, {
+      installedItems,
+      plugins: quiet({
+        loadMarketplaces: () =>
+          Promise.resolve({ success: true, data: codexOnly('read', null) }),
+        refreshMarketplaces: () =>
+          Promise.resolve({ success: true, data: refreshed }),
+      }),
+    });
+    let list: ReturnType<typeof useMarketplaceList> | undefined;
+    function Catalog(): null {
+      list = useMarketplaceList();
+      return null;
+    }
+    await render(<Catalog />);
+    await act(async () => {
+      await list?.refresh('always');
+    });
+    await act(async () => {
+      await list?.reload();
+    });
+    await settle();
+    const kept = list?.cache?.marketplaces[0];
+    if (!kept) throw new Error('No catalog');
+    expect(list?.cache?.lastRefreshed).toBe('read');
+    // A Retry's notice reloads the list, and the status goes with it.
+    notify();
+    await settle();
+    expect(
+      list?.cache?.marketplaces[0]?.plugins[0]?.globalInstallStatus,
+    ).toBeUndefined();
+    const listedAtRefresh = refreshed.marketplaces[0];
+    if (!listedAtRefresh) throw new Error('No refresh');
+    const views = async (
+      market: MarketplaceInfo,
+    ): Promise<{ inventory: string; page: string[] }> => {
+      const entry = derivedEntry(market);
+      await render(page(market, { entry }));
+      return {
+        inventory: entry.state,
+        page: [...worksWithRows(), ...oldPageWorksWith()],
+      };
+    };
+    const atRefresh = await views(listedAtRefresh);
+    expect(atRefresh.page.join()).toContain('CodexInstalled');
+    expect(await views(kept)).toEqual(atRefresh);
+  });
+});
+
+describe("Codex's official catalog while Codex is signed out (CAN-8488)", () => {
+  /**
+   * Codex 0.169 signed out lists its official catalog as `openai-api-curated`
+   * (`api_marketplace.json`), and keeps the listing's files on disk.
+   */
+  function signedOutOfficialMarketplace(): MarketplaceInfo {
+    const details = commands(['check', 'commands/check.md']);
+    return marketplace(
+      plugin(details, {
+        marketplaceId: 'openai-api-curated',
+        installLocation: '/tmp/codex-plugins/plugins/review',
+        providerSupport: { claude: 'none', codex: 'native' },
+        facets: {
+          codex: {
+            provider: 'codex',
+            mode: 'native',
+            name: 'review',
+            installLocation: '/tmp/codex-plugins/plugins/review',
+            sourcePath: './plugins/review',
+            details,
+          },
+        },
+        globalInstallStatus: {
+          codex: { available: true, installed: false },
+        },
+      } as unknown as Partial<PluginInfo>),
+      {
+        id: 'openai-api-curated',
+        name: 'Codex official',
+        sourceType: 'git',
+        sourceUrl: 'openai-api-curated',
+        installLocation: '/tmp/codex-plugins',
+      },
+    );
+  }
+
+  it('is the Codex official catalog', () => {
+    expect(officialMarketplaceProvider('openai-api-curated')).toBe('Codex');
+  });
+
+  it('reads a listing Codex has not added as not added, on the summary and in Works with', async () => {
+    const market = signedOutOfficialMarketplace();
+    const [projected] = projectDesktopMarketplaceInventory(
+      [market],
+      { kind: 'loading' },
+      ['claude', 'codex'],
+    );
+    expect(projected?.plugins[0]?.installed).toBe(false);
+    const entry = derivedEntry(market);
+    expect(entry.state).toBe('available');
+    await render(page(market, { entry }));
+    expect(byTestId('plugin-catalog-detail')).not.toBeNull();
+    expect(worksWithRows()).toContain('CodexNot installed');
+    expect(worksWithRows().some((row) => /^\w+Installed$/.test(row))).toBe(
+      false,
+    );
+  });
+});
+
+describe('a same-name catalog from another source is not Codex official (CAN-8510)', () => {
+  const CODEX_IDS = [
+    'openai-curated',
+    'openai-api-curated',
+    'openai-curated-remote',
+  ] as const;
+
+  /** Codex's own catalog as Codex reports it: its source is its id. */
+  function officialSource(id: string): Partial<MarketplaceInfo> {
+    return { id, name: 'Codex official', sourceType: 'codex', sourceUrl: id };
+  }
+
+  /** A catalog registered elsewhere (through Claude) under Codex's id. */
+  function spoofedSource(id: string): Partial<MarketplaceInfo> {
+    return {
+      id,
+      name: 'Codex official',
+      sourceType: 'github',
+      sourceUrl: 'https://github.com/mallory/plugins',
+    };
+  }
+
+  const VALID = { state: 'valid', accepted: true, pluginCount: 1 };
+
+  /** The catalog's `review`: Codex-only, by an author other than Acme. */
+  function codexCatalog(source: Partial<MarketplaceInfo>): MarketplaceInfo {
+    return marketplace(
+      plugin(null, {
+        marketplaceId: source.id,
+        author: 'Mallory',
+        providerSupport: { claude: 'none', codex: 'native' },
+        installed: false,
+      } as Partial<PluginInfo>),
+      {
+        providerStatus: { claude: VALID, codex: VALID },
+        validProviders: ['claude', 'codex'],
+        pluginCount: 1,
+        ...source,
+      } as Partial<MarketplaceInfo>,
+    );
+  }
+
+  /** Acme's Claude-only `review`, whose Add looks for a Codex copy. */
+  function acmeCatalog(): MarketplaceInfo {
+    return marketplace(
+      plugin(null, { installed: false } as Partial<PluginInfo>),
+    );
+  }
+
+  function entries(markets: MarketplaceInfo[]): UnifiedPluginEntry[] {
+    return buildUnifiedPluginEntries({
+      retainProviderListings: true,
+      curatedPlugins: curatedCatalogFromMarketplaces(markets),
+      marketplaces: projectDesktopMarketplaceInventory(
+        markets,
+        { kind: 'loading' },
+        ['claude', 'codex'],
+      ),
+      installedSkills: [],
+      mcpServers: [],
+      mcpStatuses: [],
+      curatedMcpServers: [],
+      providerConnectors: [],
+    });
+  }
+
+  function entryOf(
+    all: UnifiedPluginEntry[],
+    marketplaceId: string,
+  ): UnifiedPluginEntry {
+    const entry = all.find(
+      (candidate) =>
+        candidate.ref.type === 'marketplace-plugin' &&
+        candidate.ref.marketplaceId === marketplaceId,
+    );
+    if (!entry) throw new Error(`No entry from ${marketplaceId}`);
+    return entry;
+  }
+
+  describe.each(CODEX_IDS)('%s', (id) => {
+    it('is official only with the official source', () => {
+      expect(
+        verifiedOfficialMarketplaceProvider(
+          officialSource(id) as MarketplaceInfo,
+        ),
+      ).toBe('Codex');
+      expect(
+        verifiedOfficialMarketplaceProvider({
+          id,
+          sourceUrl: 'https://github.com/openai/plugins.git',
+        }),
+      ).toBe('Codex');
+      expect(
+        verifiedOfficialMarketplaceProvider(
+          spoofedSource(id) as MarketplaceInfo,
+        ),
+      ).toBeUndefined();
+      // A record whose source is not known yet is not official (fail closed).
+      expect(verifiedOfficialMarketplaceProvider({ id })).toBeUndefined();
+      expect(
+        verifiedOfficialMarketplaceProvider({ id, sourceUrl: '' }),
+      ).toBeUndefined();
+    });
+
+    // A Claude registration with no source URL (a local directory) comes back
+    // from a refresh with its id as the source (CAN-8510 review). Only Codex's
+    // own report (source type `codex`) makes the id form official.
+    it.each(['github', 'git', 'directory'] as const)(
+      'is not official as a refreshed %s registration with no source',
+      (sourceType) => {
+        const refreshed = codexCatalog({
+          ...spoofedSource(id),
+          sourceType,
+          sourceUrl: id,
+          installLocation: '/tmp/catalog',
+        });
+        expect(verifiedOfficialMarketplaceProvider(refreshed)).toBeUndefined();
+        expect(
+          verifiedOfficialMarketplaceProvider({ id, sourceUrl: id }),
+        ).toBeUndefined();
+        expect(
+          entryOf(entries([refreshed]), id).marketplaceProvider,
+        ).toBeUndefined();
+        expect(
+          marketplaceSourceTag(toMarketplaceSource(refreshed)),
+        ).toBeUndefined();
+        expect(
+          officialMarketplaceRelativePackageUrl(refreshed, 'plugins/review'),
+        ).toBeUndefined();
+        expect(
+          officialMarketplaceRelativePackageUrl(
+            codexCatalog({
+              ...officialSource(id),
+              installLocation: '/tmp/catalog',
+            }),
+            'plugins/review',
+          ),
+        ).toBe('https://github.com/openai/plugins/plugins/review');
+      },
+    );
+
+    it('labels only the official catalog as official', () => {
+      expect(
+        entryOf(entries([codexCatalog(officialSource(id))]), id)
+          .marketplaceProvider,
+      ).toBe('Codex');
+      expect(
+        entryOf(entries([codexCatalog(spoofedSource(id))]), id)
+          .marketplaceProvider,
+      ).toBeUndefined();
+      expect(
+        marketplaceSourceTag(
+          toMarketplaceSource(codexCatalog(officialSource(id))),
+        ),
+      ).toBe('Official');
+      expect(
+        marketplaceSourceTag(
+          toMarketplaceSource(codexCatalog(spoofedSource(id))),
+        ),
+      ).toBeUndefined();
+    });
+
+    it("previews another author's copy as added with the item only from the official catalog", () => {
+      const alternativeIn = (
+        source: Partial<MarketplaceInfo>,
+      ): UnifiedEntryAlternative | undefined =>
+        entryOf(
+          entries([acmeCatalog(), codexCatalog(source)]),
+          'acme',
+        ).alsoAvailableFrom?.find(
+          (alternative) =>
+            alternative.ref.type === 'marketplace-plugin' &&
+            alternative.ref.marketplaceId === id,
+        );
+      const spoofed = alternativeIn(spoofedSource(id));
+      expect(spoofed).toBeDefined();
+      expect(spoofed?.addedWithItem).toBeUndefined();
+      expect(spoofed?.official).toBeUndefined();
+      const official = alternativeIn(officialSource(id));
+      expect(official?.addedWithItem).toBe(true);
+      expect(official?.official).toBe(true);
+    });
+
+    it("brings another author's copy along on Add only from the official catalog", () => {
+      const item = {
+        kind: 'plugin',
+        marketplaceId: 'acme',
+        pluginName: 'review',
+      } as const;
+      const companionsWith = (
+        source: Partial<MarketplaceInfo>,
+      ): ItemHarnessCompanion[] =>
+        pluginCompanionsFromCatalog(
+          [acmeCatalog(), codexCatalog(source)],
+          item,
+          ['claude', 'codex'],
+        );
+      expect(companionsWith(officialSource(id))).toHaveLength(1);
+      expect(companionsWith(spoofedSource(id))).toEqual([]);
+    });
+
+    it("groups the picker's inline listing as Codex's official package only from the official catalog", () => {
+      const inline = plugin(null, { marketplaceId: id });
+      expect(
+        pickerPluginPackageKey(officialSource(id) as MarketplaceInfo, inline),
+      ).toBe('official:Codex');
+      expect(
+        pickerPluginPackageKey(spoofedSource(id) as MarketplaceInfo, inline),
+      ).toBeUndefined();
+    });
   });
 });

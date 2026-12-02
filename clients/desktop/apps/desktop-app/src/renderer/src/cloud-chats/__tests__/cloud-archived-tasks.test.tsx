@@ -457,7 +457,9 @@ describe("a cloud project's archived tasks (CAN-6511)", () => {
   });
 
   describe('leaving the More page (CAN-6791)', () => {
-    it('Back closes it, and so does Escape', async () => {
+    // The More page has no Back button (2026-11-30): it is left from the
+    // sidebar, like every other page, or with Escape.
+    it('has no Back button, and Escape closes it', async () => {
       cloudCoworkStore.setState({
         listArchivedTasks: () => Promise.resolve([task('a')]),
       });
@@ -466,11 +468,7 @@ describe("a cloud project's archived tasks (CAN-6511)", () => {
         <CloudArchivedTasksPage projectId={PROJECT} onClose={onClose} />,
       );
 
-      await act(async () => {
-        byTestId('cloud-more-tasks-back')?.click();
-        await Promise.resolve();
-      });
-      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(byTestId('cloud-more-tasks-back')).toBeNull();
 
       await act(async () => {
         document.dispatchEvent(
@@ -478,7 +476,7 @@ describe("a cloud project's archived tasks (CAN-6511)", () => {
         );
         await Promise.resolve();
       });
-      expect(onClose).toHaveBeenCalledTimes(2);
+      expect(onClose).toHaveBeenCalledTimes(1);
     });
 
     it('Escape on a dialog open over it closes only the dialog', async () => {

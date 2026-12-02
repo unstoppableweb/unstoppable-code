@@ -1,0 +1,413 @@
+/**
+ * Bot settings' routes for a custom Bot (CAN-7405, BOTS-26): the person's own
+ * edit, delete and settings read and save from this computer's app window.
+ *
+ * - The sender must be the live main frame of one of this computer's app
+ *   windows; a Remote Control bridge, another frame or any other page is
+ *   refused before anything is read or written. Every channel is `blocked`
+ *   for Remote Control, and no agent action, tool or CLI command maps to
+ *   them. Agents propose Bot changes with `bots.propose`; only the person
+ *   edits or deletes.
+ * - Edits run `core.bots.update` and `core.bots.pins.set` as the person, at
+ *   the revision the dialog shows: an edit made elsewhere meanwhile is
+ *   refused, never overwritten.
+ * - Delete first stops everything the Bot is doing through `core.bots.archive`
+ *   (BOTS-56), and deletes only when all of it stopped. An archive that could
+ *   not stop everything leaves the Bot archived and not deleted.
+ * - The default Bot is never edited, deleted or read here: its name is fixed
+ *   (D3) and its settings keep their Orchestrator routes.
+ * - Bots off: nothing is read or written.
+ */
+import type { IpcMainInvokeEvent } from 'electron';
+import { z } from 'zod';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import type {
+  BotDeleteFailureReason,
+  BotDeleteResponse,
+  BotEditFailureReason,
+  BotEditResponse,
+  BotSettingsSaveResponse,
+  BotSettingsView,
+} from '@canopy/desktop-shared/lib/bot-proposals';
+import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
+import { normalizeArchiveRetentionDays } from '@canopy/protocol/archive-retention';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type {
+  AppAdvisorClaudeMdLoadResponse,
+  AppAdvisorClaudeMdSaveRequest,
+  AppAdvisorClaudeMdSaveResponse,
+  ChatTabPluginSelections,
+} from '@canopy/desktop-shared/types';
+import {
+  BOT_GRANTS,
+  BOT_PLACEMENT_MAX_PINS,
+  BotDescriptionSchema,
+  BotGlyphSchema,
+  BotIdSchema,
+  BotNameSchema,
+  type BotRecord,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import type { BotSettingsFile, BotSettingsPatch } from '../bots/bot-settings';
+import { BOT_CREATE_MAX_INSTRUCTIONS_LENGTH } from './bot-create';
+import { registerIpcHandler } from './register';
+
+/**
+ * The person at this computer, as for New Bot: the registry's validation,
+ * receipts and visibility apply unchanged. Archive needs its own grant.
+ */
+const PERSON_CALLER: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main-bot-settings',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [BOT_GRANTS.read, BOT_GRANTS.write, BOT_GRANTS.archiveWrite],
+};
+
+const customBotId = BotIdSchema.refine((id) => id !== APP_ADVISOR_BOT_ID);
+
+const idempotencyKey = z
+  .string()
+  .min(8)
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
+const editRequestSchema = z.strictObject({
+  botId: BotIdSchema,
+  expectedRevision: z.number().int().nonnegative(),
+  idempotencyKey,
+  name: BotNameSchema.optional(),
+  description: BotDescriptionSchema.nullable().optional(),
+  glyph: BotGlyphSchema.optional(),
+  pins: z
+    .array(z.string().min(1).max(512))
+    .max(BOT_PLACEMENT_MAX_PINS)
+    .optional(),
+});
+
+const deleteRequestSchema = z.strictObject({ botId: BotIdSchema });
+
+const loadRequestSchema = z.strictObject({ botId: customBotId });
+
+const retentionDays = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_ARCHIVE_RETENTION_DAYS)
+  .nullable()
+  .optional();
+
+const saveRequestSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('instructions'),
+    content: z.string().max(BOT_CREATE_MAX_INSTRUCTIONS_LENGTH),
+    revision: z.string().max(512),
+  }),
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('retention'),
+    archiveRetentionDays: retentionDays,
+    autoArchiveDays: retentionDays,
+  }),
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('plugins'),
+    pluginSelections: z.unknown(),
+  }),
+]);
+
+const EDIT_REASONS: readonly BotEditFailureReason[] = [
+  'unknown_bot',
+  'revision_conflict',
+  'name_conflict',
+  'invalid_input',
+  'unknown_project',
+  'default_bot_protected',
+  'experiment_off',
+];
+
+const DELETE_REASONS: readonly BotDeleteFailureReason[] = [
+  'unknown_bot',
+  'revision_conflict',
+  'default_bot_protected',
+  'archive_incomplete',
+  'archive_in_progress',
+  'experiment_off',
+];
+
+export interface BotSettingsHandlerDependencies {
+  /** True only for the live main frame of this computer's own app window. */
+  isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
+  isEnabled: () => boolean;
+  runtime: () => Pick<DesktopCanopyDispatcher, 'instruction'>;
+  readInstructions: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
+  saveInstructions: (
+    botId: BotId,
+    request: AppAdvisorClaudeMdSaveRequest,
+  ) => Promise<AppAdvisorClaudeMdSaveResponse>;
+  readSettings: (botId: BotId) => Promise<BotSettingsFile>;
+  updateSettings: (
+    botId: BotId,
+    patch: BotSettingsPatch,
+  ) => Promise<BotSettingsFile>;
+}
+
+/** A core refusal is definite; anything else may have written. */
+function refusal<Reason extends string>(
+  error: unknown,
+  known: readonly Reason[],
+): { reason: Reason | 'storage_failed' | 'offline'; message: string | null } {
+  if (!(error instanceof CanopyOperationError))
+    return { reason: 'offline', message: null };
+  if (error.payload.retry.kind === 'same_idempotency_key')
+    return { reason: 'offline', message: null };
+  const details: unknown = error.payload.details;
+  const reason =
+    typeof details === 'object' && details !== null && 'reason' in details
+      ? details.reason
+      : undefined;
+  const match = known.find((candidate) => candidate === reason);
+  return match === undefined
+    ? { reason: 'storage_failed', message: null }
+    : { reason: match, message: error.payload.message };
+}
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((value, index) => value === right[index])
+  );
+}
+
+export interface BotSettingsHandlers {
+  edit: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotEditResponse>;
+  remove: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotDeleteResponse>;
+  load: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotSettingsView>;
+  save: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotSettingsSaveResponse>;
+}
+
+export function createBotSettingsHandlers(
+  dependencies: BotSettingsHandlerDependencies,
+): BotSettingsHandlers {
+  const admit = (event: IpcMainInvokeEvent): void => {
+    if (!dependencies.isTrustedSender(event))
+      throw new Error(
+        'Bot settings change only in this computer’s app window.',
+      );
+  };
+  const requireEnabled = (): void => {
+    if (!dependencies.isEnabled())
+      throw new Error('Bots are turned off in Labs.');
+  };
+
+  const edit: BotSettingsHandlers['edit'] = async (event, request) => {
+    admit(event);
+    const parsed = editRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid Bot settings request.');
+    if (!dependencies.isEnabled())
+      return { ok: false, reason: 'experiment_off' };
+    const { botId, expectedRevision, pins, ...fields } = parsed.data;
+    if (botId === APP_ADVISOR_BOT_ID)
+      return { ok: false, reason: 'default_bot_protected' };
+    const runtime = dependencies.runtime();
+    const patch = {
+      ...(fields.name === undefined ? {} : { name: fields.name }),
+      ...(fields.description === undefined
+        ? {}
+        : { description: fields.description }),
+      ...(fields.glyph === undefined ? {} : { glyph: fields.glyph }),
+    };
+    let bot: BotRecord | null = null;
+    let revision = expectedRevision;
+    try {
+      if (Object.keys(patch).length > 0) {
+        const metadata = {
+          idempotencyKey: `bots.settings:${fields.idempotencyKey}:update`,
+        };
+        ({ bot } = await runtime.instruction(
+          'core.bots.update',
+          { botId, expectedRevision: revision, patch, _meta: metadata },
+          { caller: PERSON_CALLER, metadata },
+        ));
+        revision = bot.revision;
+      }
+      if (
+        pins !== undefined &&
+        (bot === null ||
+          !sameIds(
+            bot.pins.map((pin) => pin.projectId),
+            pins,
+          ))
+      ) {
+        const metadata = {
+          idempotencyKey: `bots.settings:${fields.idempotencyKey}:pins`,
+        };
+        ({ bot } = await runtime.instruction(
+          'core.bots.pins.set',
+          {
+            botId,
+            expectedRevision: revision,
+            projectIds: pins,
+            _meta: metadata,
+          },
+          { caller: PERSON_CALLER, metadata },
+        ));
+      }
+    } catch (error) {
+      return { ok: false, reason: refusal(error, EDIT_REASONS).reason };
+    }
+    if (bot === null) return { ok: false, reason: 'invalid_input' };
+    return { ok: true, bot };
+  };
+
+  const remove: BotSettingsHandlers['remove'] = async (event, request) => {
+    admit(event);
+    const parsed = deleteRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid Bot delete request.');
+    if (!dependencies.isEnabled())
+      return { ok: false, reason: 'experiment_off', message: null };
+    const { botId } = parsed.data;
+    if (botId === APP_ADVISOR_BOT_ID)
+      return { ok: false, reason: 'default_bot_protected', message: null };
+    const runtime = dependencies.runtime();
+    let archived: BotRecord;
+    try {
+      // Stops everything the Bot is doing; an archived Bot returns as is.
+      ({ bot: archived } = await runtime.instruction(
+        'core.bots.archive',
+        { botId },
+        { caller: PERSON_CALLER },
+      ));
+    } catch (error) {
+      return { ok: false, ...refusal(error, DELETE_REASONS) };
+    }
+    if (archived.archive?.state !== 'archived')
+      return { ok: false, reason: 'archive_incomplete', message: null };
+    try {
+      const metadata = {
+        idempotencyKey: `bots.delete:${botId}:${archived.revision}`,
+      };
+      const { bot } = await runtime.instruction(
+        'core.bots.delete',
+        { botId, expectedRevision: archived.revision, _meta: metadata },
+        { caller: PERSON_CALLER, metadata },
+      );
+      return { ok: true, bot };
+    } catch (error) {
+      return { ok: false, ...refusal(error, DELETE_REASONS) };
+    }
+  };
+
+  const load: BotSettingsHandlers['load'] = async (event, request) => {
+    admit(event);
+    const parsed = loadRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid Bot settings request.');
+    requireEnabled();
+    const botId: BotId = parsed.data.botId;
+    const [instructions, settings] = await Promise.all([
+      dependencies.readInstructions(botId),
+      dependencies.readSettings(botId),
+    ]);
+    return {
+      instructions: {
+        content: instructions.content,
+        revision: instructions.revision,
+      },
+      // A Bot without its own retention keeps archived chats for the
+      // default number of days; say so, so the settings don't open edited.
+      archiveRetentionDays: normalizeArchiveRetentionDays(
+        settings.archiveRetentionDays,
+      ),
+      autoArchiveDays: settings.autoArchiveDays,
+      pluginSelections: settings.definition.pluginSelections,
+    };
+  };
+
+  const save: BotSettingsHandlers['save'] = async (event, request) => {
+    admit(event);
+    const parsed = saveRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid Bot settings request.');
+    requireEnabled();
+    const next = parsed.data;
+    const botId: BotId = next.botId;
+    switch (next.kind) {
+      case 'instructions':
+        return {
+          kind: 'instructions',
+          revision: await dependencies.saveInstructions(botId, {
+            content: next.content,
+            revision: next.revision,
+          }),
+        };
+      case 'retention': {
+        const saved = await dependencies.updateSettings(botId, {
+          ...(next.archiveRetentionDays === undefined
+            ? {}
+            : { archiveRetentionDays: next.archiveRetentionDays }),
+          ...(next.autoArchiveDays === undefined
+            ? {}
+            : { autoArchiveDays: next.autoArchiveDays }),
+        });
+        return {
+          kind: 'retention',
+          archiveRetentionDays: normalizeArchiveRetentionDays(
+            saved.archiveRetentionDays,
+          ),
+          autoArchiveDays: saved.autoArchiveDays,
+        };
+      }
+      case 'plugins': {
+        const pluginSelections: ChatTabPluginSelections =
+          normalizePluginSelections(next.pluginSelections);
+        const saved = await dependencies.updateSettings(botId, {
+          pluginSelections,
+        });
+        return {
+          kind: 'plugins',
+          pluginSelections: saved.definition.pluginSelections,
+        };
+      }
+    }
+  };
+
+  return { edit, remove, load, save };
+}
+
+export function registerBotSettingsHandlers(
+  dependencies: BotSettingsHandlerDependencies,
+): void {
+  const handlers = createBotSettingsHandlers(dependencies);
+  registerIpcHandler<[unknown], BotEditResponse>(
+    IPC_CHANNELS.botsEdit,
+    (event, request) => handlers.edit(event, request),
+  );
+  registerIpcHandler<[unknown], BotDeleteResponse>(
+    IPC_CHANNELS.botsDelete,
+    (event, request) => handlers.remove(event, request),
+  );
+  registerIpcHandler<[unknown], BotSettingsView>(
+    IPC_CHANNELS.botsSettingsLoad,
+    (event, request) => handlers.load(event, request),
+  );
+  registerIpcHandler<[unknown], BotSettingsSaveResponse>(
+    IPC_CHANNELS.botsSettingsSave,
+    (event, request) => handlers.save(event, request),
+  );
+}

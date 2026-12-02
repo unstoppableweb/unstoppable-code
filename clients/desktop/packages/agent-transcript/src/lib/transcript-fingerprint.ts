@@ -74,6 +74,8 @@ export function blockFingerprint(block: PersistedChatBlock): string {
       return `hook_info:${block.triggerName}:${String(block.timestamp)}`;
     case 'automation_info':
       return `automation_info:${block.activityName ?? ''}:${String(block.timestamp)}`;
+    case 'voice_turn':
+      return `voice_turn:${block.speaker}:${block.sessionId}:${String(block.timestamp)}:${normalizeFingerprintText(block.text)}`;
     case 'rebase_resolution_info':
       return `rebase_resolution_info:${block.kind}:${block.repoName}:${block.branchName}`;
     case 'builtin_gh_chat_info':
@@ -111,6 +113,7 @@ export const LAYOUT_BLOCK_TYPES: ReadonlySet<string> = new Set<string>([
   'turn_timer',
   'hook_info',
   'automation_info',
+  'voice_turn',
   'claude_terminal_sync_warning',
   'account_proxy_switch',
   'claude_mods_skipped',

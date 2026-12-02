@@ -5,6 +5,7 @@ import {
   type DeferredToolsReloadAdditions,
   type McpHttpAuthPreference,
 } from '../types';
+import type { SelectionRefOwner } from '@canopy/protocol/plugins';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { withRequiredPipelineEditorSkill } from './pipeline-editor-tools';
 
@@ -86,7 +87,7 @@ export function mergeChatPluginSelections(
  * per-server routes. As in the chat plugins modal, a route stays until it
  * is changed in MCP settings, whether or not its server stays selected.
  */
-export function withSavedMcpHttpAuthPreferences(
+function withSavedMcpHttpAuthPreferences(
   next: ChatTabPluginSelections,
   saved: ChatTabPluginSelections | undefined,
 ): ChatTabPluginSelections {
@@ -96,6 +97,73 @@ export function withSavedMcpHttpAuthPreferences(
   )
     return next;
   return { ...next, mcpHttpAuthPreferences: saved.mcpHttpAuthPreferences };
+}
+
+/**
+ * `refs` with each one that names no owner replaced by every variant saved
+ * under its ids, so a personal and an organization connector with the same
+ * ids both stay. A ref that names its owner stays as named.
+ */
+function withSavedOwners<R extends { owner?: SelectionRefOwner }>(
+  refs: R[],
+  saved: readonly R[] | undefined,
+  key: (ref: R) => string,
+): R[] {
+  const variants = new Map<string, R[]>();
+  for (const ref of saved ?? [])
+    variants.set(key(ref), [...(variants.get(key(ref)) ?? []), ref]);
+  const seen = new Set<string>();
+  return refs
+    .flatMap((ref) =>
+      ref.owner === undefined ? (variants.get(key(ref)) ?? [ref]) : [ref],
+    )
+    .filter((ref) => {
+      const id = `${key(ref)}\u0000${JSON.stringify(ref.owner ?? null)}`;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+}
+
+/**
+ * A remote controller's selections, with what the hosted shape can't carry
+ * kept from `saved` (CAN-8379): the MCP auth routes, each still-selected
+ * ref's owner, and pending Try-it entries. As for the routes, a selection
+ * that names an owner or `unresolvedCapabilities` replaces them, one that
+ * leaves them out keeps the saved ones, and a ref it drops stays dropped.
+ */
+export function withSavedRemoteSelectionFields(
+  next: ChatTabPluginSelections,
+  saved: ChatTabPluginSelections | undefined,
+): ChatTabPluginSelections {
+  const merged = withSavedMcpHttpAuthPreferences(next, saved);
+  if (saved === undefined) return merged;
+  return {
+    ...merged,
+    skillRefs: withSavedOwners(
+      merged.skillRefs,
+      saved.skillRefs,
+      (ref) => `${ref.sourceId}\u0000${ref.skillName}`,
+    ),
+    pluginRefs: withSavedOwners(
+      merged.pluginRefs,
+      saved.pluginRefs,
+      (ref) => `${ref.marketplaceId}\u0000${ref.pluginName}`,
+    ),
+    ...(merged.mcpServerRefs === undefined
+      ? {}
+      : {
+          mcpServerRefs: withSavedOwners(
+            merged.mcpServerRefs,
+            saved.mcpServerRefs,
+            (ref) => `${ref.serverId}\u0000${ref.configId}`,
+          ),
+        }),
+    ...(merged.unresolvedCapabilities === undefined &&
+    saved.unresolvedCapabilities?.length
+      ? { unresolvedCapabilities: saved.unresolvedCapabilities }
+      : {}),
+  };
 }
 
 /**

@@ -1,4 +1,6 @@
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import type { ChatTabPluginSelections } from '../types';
 
 /**
  * The Bot proposal card's window route (CAN-8133). An agent proposes a Bot
@@ -83,4 +85,139 @@ export interface BotsEventsApi {
    * unsubscribe function.
    */
   onChanged(listener: () => void): () => void;
+}
+
+/**
+ * The person's New Bot dialog (CAN-7405, BOTS-26). `instructions` is sent
+ * only when the person changed the prefilled template.
+ */
+export interface BotCreateRequest {
+  idempotencyKey: string;
+  name: string;
+  description: string | null;
+  glyph?: BotGlyph;
+  pins: string[];
+  instructions?: string;
+}
+
+/** Why main refused or could not finish a New Bot create. */
+export type BotCreateFailureReason =
+  | 'name_conflict'
+  | 'invalid_input'
+  | 'unknown_project'
+  | 'experiment_off'
+  | 'storage_failed'
+  /** The outcome is unknown: replay the same request (same key). */
+  | 'offline';
+
+export type BotCreateResponse =
+  | {
+      ok: true;
+      bot: BotRecord;
+      /** False when the Bot exists but the edited instructions weren't saved. */
+      instructionsSaved: boolean;
+    }
+  | { ok: false; reason: BotCreateFailureReason };
+
+/**
+ * The person's Bot settings Save for a custom Bot (CAN-7405, BOTS-26): only
+ * the identity fields and pins that changed, at the revision the dialog
+ * shows. Never the default Bot, whose name is fixed (D3).
+ */
+export interface BotEditRequest {
+  botId: string;
+  expectedRevision: number;
+  idempotencyKey: string;
+  name?: string;
+  description?: string | null;
+  glyph?: BotGlyph;
+  pins?: string[];
+}
+
+export type BotEditFailureReason =
+  | 'unknown_bot'
+  | 'revision_conflict'
+  | 'name_conflict'
+  | 'invalid_input'
+  | 'unknown_project'
+  | 'default_bot_protected'
+  | 'experiment_off'
+  | 'storage_failed'
+  /** The outcome is unknown: the dialog re-reads the Bot before a retry. */
+  | 'offline';
+
+export type BotEditResponse =
+  | { ok: true; bot: BotRecord }
+  | { ok: false; reason: BotEditFailureReason };
+
+/** The person's Delete in Bot settings; never the default Bot. */
+export interface BotDeleteRequest {
+  botId: string;
+}
+
+export type BotDeleteFailureReason =
+  | 'unknown_bot'
+  | 'revision_conflict'
+  | 'default_bot_protected'
+  /** Some activity could not be stopped; the Bot is not deleted. */
+  | 'archive_incomplete'
+  | 'archive_in_progress'
+  | 'experiment_off'
+  | 'storage_failed'
+  | 'offline';
+
+export type BotDeleteResponse =
+  | { ok: true; bot: BotRecord }
+  | {
+      ok: false;
+      reason: BotDeleteFailureReason;
+      /** The registry's own sentence for an incomplete archive. */
+      message: string | null;
+    };
+
+/** A custom Bot's settings beside its home (BOTS-03), as Bot settings shows them. */
+export interface BotSettingsView {
+  instructions: { content: string; revision: string };
+  archiveRetentionDays: number | null;
+  autoArchiveDays: number | null;
+  pluginSelections: ChatTabPluginSelections;
+}
+
+/** One part of a custom Bot's settings, saved on its own. */
+export type BotSettingsSaveRequest =
+  | { botId: string; kind: 'instructions'; content: string; revision: string }
+  | {
+      botId: string;
+      kind: 'retention';
+      archiveRetentionDays?: number | null;
+      autoArchiveDays?: number | null;
+    }
+  | {
+      botId: string;
+      kind: 'plugins';
+      pluginSelections: ChatTabPluginSelections;
+    };
+
+export type BotSettingsSaveResponse =
+  | { kind: 'instructions'; revision: string }
+  | {
+      kind: 'retention';
+      archiveRetentionDays: number | null;
+      autoArchiveDays: number | null;
+    }
+  | { kind: 'plugins'; pluginSelections: ChatTabPluginSelections };
+
+export interface BotsApi extends BotsEventsApi {
+  /** Creates a Bot as this computer's person; never reachable remotely. */
+  create(request: BotCreateRequest): Promise<BotCreateResponse>;
+  /** Edits a custom Bot as this computer's person; never reachable remotely. */
+  edit(request: BotEditRequest): Promise<BotEditResponse>;
+  /** Stops a custom Bot's activity, then deletes it; never reachable remotely. */
+  delete(request: BotDeleteRequest): Promise<BotDeleteResponse>;
+  /** A custom Bot's instructions, retention and plugins. Rejects on failure. */
+  loadSettings(request: { botId: string }): Promise<BotSettingsView>;
+  /** Saves one part of a custom Bot's settings. Rejects on failure. */
+  saveSettings(
+    request: BotSettingsSaveRequest,
+  ): Promise<BotSettingsSaveResponse>;
 }

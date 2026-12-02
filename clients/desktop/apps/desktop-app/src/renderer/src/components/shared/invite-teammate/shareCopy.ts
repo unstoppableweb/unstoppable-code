@@ -44,6 +44,12 @@ export const PUBLISHING_LABEL = 'Publishing changes…';
 export const PUBLISHED_LABEL = 'Up to date';
 export const NOT_PUBLISHED_LABEL = 'Not published yet';
 export const PUBLISH_FAILED_LABEL = "Couldn't publish";
+/**
+ * Why Try again is off: a retry rewrites the saved scope, which the dialog
+ * hasn't been able to read. No fix is promised, since reopening may not help.
+ */
+export const PUBLISH_RETRY_BLOCKED_LABEL =
+  "Can't retry until your sharing settings load.";
 /** The reason used when an invite fails for no reason the server named. */
 export const FAILURE_LABEL = 'Try again.';
 export const INSUFFICIENT_ROLE_LABEL =
@@ -71,6 +77,17 @@ export const ADVANCED_LABEL = 'Advanced';
 export const SCOPE_SAVE_ERROR_LABEL =
   'Could not save the approved share scope.';
 /**
+ * A save whose outcome was lost (its deadline passed, its reply was lost or
+ * it was cancelled) may still land, even after the dialog reads the scope
+ * again, so the dialog shows the latest read and asks the owner to check it
+ * rather than claiming either outcome.
+ */
+export const SCOPE_SAVE_UNCONFIRMED_LABEL =
+  "Couldn't confirm the share scope saved in time. Check it before you invite.";
+/** The same, when the scope could not be read again either. */
+export const SCOPE_SAVE_UNREAD_LABEL =
+  "Couldn't confirm the share scope saved in time. Reopen sharing to check.";
+/**
  * Shown in place of the scope summary when the preview request failed.
  *
  * Informational, not destructive: inviting still works, and the share still
@@ -80,6 +97,9 @@ export const SCOPE_SAVE_ERROR_LABEL =
  */
 export const PREVIEW_UNAVAILABLE_LABEL =
   'Could not check what will be shared. Inviting still works.';
+/** The same state when the check ran past the relay's deadline. */
+export const PREVIEW_TIMED_OUT_LABEL =
+  "Couldn't check what will be shared in time. Inviting still works.";
 /** The preview blocker once the revision would exceed its item budget. */
 export function artifactBudgetExceededLabel(
   used: number,

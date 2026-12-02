@@ -10,6 +10,7 @@ import {
   HeaderActionButton,
   Notice,
   NoticeButton,
+  type ActionMenuItem,
 } from '@canopy/ui-shared/components';
 import { RefreshSpinner } from '@/components/shared/loading/spinners/RefreshSpinner';
 import { brandText } from '@/lib/brand';
@@ -48,6 +49,7 @@ import {
 } from '@canopy/app-state';
 import {
   FileViewer,
+  FileViewerMoreMenu,
   isRichDocumentRenderKind,
   resolveFileRenderKind,
   type FileEditorSlot,
@@ -152,11 +154,7 @@ import {
 import { Tooltip } from '@canopy/ui-shared';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 import { ShareAsArtifactButton } from '@canopy/ui-app/shared-artifacts';
-import { useShareHostAvailable } from '@/stores/shareRequestStore';
-import {
-  usePanelPlacement,
-  useTopRowShareHosted,
-} from '@canopy/ui-app/panel-contexts';
+import { useArtifactShareHostAvailable } from '@/stores/shareRequestStore';
 import {
   fileViewerSharesFile,
   requestFileViewerShare,
@@ -283,10 +281,7 @@ function DesktopSharedFileViewerImpl({
   // no editor, no comment authoring, no Show in Finder / Open in.
   const readOnly = useWorkspaceIsReadOnly();
   // Share as artifact needs this window's share dialog host (CAN-8018).
-  const shareHostAvailable = useShareHostAvailable();
-  const topRowShareHosted = useTopRowShareHosted(
-    usePanelPlacement()?.layoutKey ?? null,
-  );
+  const shareHostAvailable = useArtifactShareHostAvailable();
   // A cloud chat's sandbox files resolve through the web core, and the OS
   // can't reveal, open or render them (CAN-6175 R9).
   const localFiles = workspaceFileSourceFor(worktreeId).onThisComputer;
@@ -1382,8 +1377,9 @@ function DesktopSharedFileViewerImpl({
 
   // Every header action shares one quiet toolbar control so the row reads as
   // a single set: view controls first (diff, then the viewer's own source
-  // toggle), then ways to open the file elsewhere, then panel chrome. Only the
-  // diff toggle keeps visible text, because its counts are data.
+  // toggle), then Share, then ⋯ with the ways to open the file elsewhere,
+  // then panel chrome (CAN-8480). Only the diff toggle keeps visible text,
+  // because its counts are data.
   const existingDiffHeaderAction =
     diffTarget || viewMode === 'diff' || storedDiffContext ? (
       <HeaderActionButton
@@ -1427,53 +1423,48 @@ function DesktopSharedFileViewerImpl({
         )}
       </HeaderActionButton>
     ) : null;
-  const openInBrowserHeaderAction = rendersAsHtml ? (
-    <HeaderActionButton
-      iconOnly
-      tone="neutral"
-      stateStyle="toolbar"
-      aria-label="Open in browser"
-      tooltipLabel="Open this page in the browser"
-      onClick={(): void => {
+  // The file's "open elsewhere" rows, behind the header's ⋯ (CAN-8480).
+  // Labels match the file tree's context menu; a row that can't apply is
+  // left out.
+  const moreActions: ActionMenuItem[] = [];
+  if (rendersAsHtml) {
+    moreActions.push({
+      key: 'open-in-browser',
+      label: 'Open in browser',
+      icon: <GlobeIcon />,
+      testId: 'file-viewer-open-in-browser',
+      onSelect: (): void => {
         void openFileInBrowserPanel(projectId, worktreeId, filePath);
-      }}
-      data-testid="file-viewer-open-in-browser"
-    >
-      <GlobeIcon aria-hidden="true" />
-    </HeaderActionButton>
-  ) : null;
-  const localFileHeaderActions =
-    localFileRequest && (canRevealFile || canOpenExternalFile) ? (
-      <div
-        className="flex shrink-0 items-center gap-1"
-        data-testid="file-viewer-local-actions"
-      >
-        {canRevealFile && (
-          <HeaderActionButton
-            iconOnly
-            tone="neutral"
-            stateStyle="toolbar"
-            aria-label={pt(uiText.fileManager.openItem)}
-            onClick={openOriginalFile}
-            data-testid="file-viewer-open-original"
-          >
-            <FolderIcon aria-hidden="true" />
-          </HeaderActionButton>
-        )}
-        {canOpenExternalFile && (
-          <HeaderActionButton
-            iconOnly
-            tone="neutral"
-            stateStyle="toolbar"
-            aria-label="Open in default app"
-            onClick={openFileExternally}
-            data-testid="file-viewer-open-external"
-          >
-            <ExternalIcon aria-hidden="true" />
-          </HeaderActionButton>
-        )}
-      </div>
-    ) : null;
+      },
+    });
+  }
+  if (localFileRequest && canRevealFile) {
+    moreActions.push({
+      key: 'reveal',
+      label: pt(uiText.fileManager.openItem),
+      icon: <FolderIcon />,
+      testId: 'file-viewer-open-original',
+      onSelect: openOriginalFile,
+    });
+  }
+  if (localFileRequest && canOpenExternalFile) {
+    moreActions.push({
+      key: 'open-external',
+      label: 'Open with default application',
+      icon: <ExternalIcon />,
+      testId: 'file-viewer-open-external',
+      onSelect: openFileExternally,
+    });
+  }
+  if (cloudDeliverable !== null) {
+    moreActions.push({
+      key: 'download',
+      label: 'Download',
+      icon: <DownloadIcon />,
+      testId: 'file-viewer-cloud-download',
+      onSelect: downloadCloudFile,
+    });
+  }
   const localActionErrorNotice = visibleLocalActionError ? (
     <div className="min-w-0 max-w-66 px-1">
       <ErrorBanner
@@ -1484,26 +1475,11 @@ function DesktopSharedFileViewerImpl({
       />
     </div>
   ) : null;
-  const cloudDownloadHeaderAction =
-    cloudDeliverable !== null ? (
-      <HeaderActionButton
-        iconOnly
-        tone="neutral"
-        stateStyle="toolbar"
-        aria-label="Download"
-        onClick={downloadCloudFile}
-        data-testid="file-viewer-cloud-download"
-      >
-        <DownloadIcon aria-hidden="true" />
-      </HeaderActionButton>
-    ) : null;
-  // Share as artifact (CAN-8018). Where the app's top row hosts the Share
-  // for this panel's layout (CAN-8222), the header leaves it to the top row;
-  // a pop-out window, the App Advisor window and a top row whose Share tier
-  // is shed keep it here.
+  // Share as artifact (CAN-8018): a file on this computer as saved on disk,
+  // never a diff view or a read-only recipient's copy. The shared button
+  // hides itself for unsupported kinds and when the capability is off.
   const shareArtifactHeaderAction =
     request &&
-    !topRowShareHosted &&
     fileViewerSharesFile({
       onThisComputer: localFiles,
       readOnly,
@@ -1529,30 +1505,20 @@ function DesktopSharedFileViewerImpl({
           : {})}
       />
     ) : null;
-  const headerActions =
-    existingDiffHeaderAction || shareArtifactHeaderAction ? (
-      <>
-        {existingDiffHeaderAction}
-        {shareArtifactHeaderAction}
-      </>
-    ) : null;
-  // After the viewer's source toggle, ahead of the host's panel chrome.
-  const openElsewhereActions =
-    openInBrowserHeaderAction ||
+  const headerActions = existingDiffHeaderAction;
+  // Content headers end [Share] [⋯] before the host's panel chrome
+  // (CAN-8480). A failed open or download shows inline ahead of them, never
+  // in the menu. Undefined when nothing fills it, so the header row isn't
+  // forced open by an empty fragment.
+  const composedTrailingHeaderActions =
     localActionErrorNotice ||
-    localFileHeaderActions ||
-    cloudDownloadHeaderAction ? (
+    shareArtifactHeaderAction ||
+    moreActions.length > 0 ||
+    trailingHeaderActions != null ? (
       <>
         {localActionErrorNotice}
-        {openInBrowserHeaderAction}
-        {localFileHeaderActions}
-        {cloudDownloadHeaderAction}
-      </>
-    ) : null;
-  const composedTrailingHeaderActions =
-    openElsewhereActions || trailingHeaderActions != null ? (
-      <>
-        {openElsewhereActions}
+        {shareArtifactHeaderAction}
+        <FileViewerMoreMenu actions={moreActions} fileKey={localActionScope} />
         {trailingHeaderActions}
       </>
     ) : undefined;

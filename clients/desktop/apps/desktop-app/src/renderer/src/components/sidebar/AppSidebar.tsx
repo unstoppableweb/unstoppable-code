@@ -3974,7 +3974,7 @@ export function AppSidebar({
                                   data-testid="sidebar-dev-icon"
                                 />
                               </span>
-                              <span className="min-w-0 flex-1 truncate">
+                              <span className="min-w-0 flex-1 truncate-fade">
                                 {window.devInfo.branch ?? 'Development build'}
                               </span>
                               <Badge

@@ -10,9 +10,11 @@ import type {
 } from '@canopy/protocol/pipelines';
 import {
   ITEM_INSTALL_HARNESSES,
+  officialMarketplaceRepository,
   type HarnessCompatibility,
   type HarnessCompatibilityHarness,
   type HarnessInstallItemRef,
+  type MarketplaceInfo,
   type PluginStandInCandidate,
 } from '@canopy/protocol/plugins';
 import type { PipelineSourceBadgeKey } from './pipeline-source-badges';
@@ -239,6 +241,11 @@ export interface UnifiedEntryAlternative {
    * The desktop installs only such copies, so only they are offered.
    */
   readonly addedWithItem?: boolean;
+  /**
+   * Whether the copy is a provider's official listing, its catalog's source
+   * confirmed (`verifiedOfficialMarketplaceProvider`).
+   */
+  readonly official?: true;
 }
 
 /** Only first-party marketplace listings participate in cross-provider grouping. */
@@ -261,16 +268,51 @@ export function entryIsBuiltIn(
   );
 }
 
+/**
+ * Codex's official catalog as `plugin/list` names it: signed in, and signed
+ * out on Codex 0.169 and later (CAN-8488). A refresh reads a listing's install
+ * status from these catalogs, and New Customize reads it back from the same
+ * ones.
+ */
+export const CODEX_OFFICIAL_CATALOG_IDS: ReadonlySet<string> = new Set([
+  'openai-curated',
+  'openai-api-curated',
+]);
+
 export function officialMarketplaceProvider(
   marketplaceId: string,
 ): 'Claude' | 'Codex' | undefined {
   if (marketplaceId === 'claude-plugins-official') return 'Claude';
+  // Codex 0.169+ lists its official catalog as `openai-api-curated` while
+  // signed out (CAN-8488).
   if (
     marketplaceId === 'openai-curated' ||
+    marketplaceId === 'openai-api-curated' ||
     marketplaceId === 'openai-curated-remote'
   )
     return 'Codex';
   return undefined;
+}
+
+/**
+ * `officialMarketplaceProvider` for a marketplace record, where official status
+ * decides something (CAN-8488, CAN-8510). A Codex id counts only when the
+ * record's source confirms Codex's catalog (`officialMarketplaceRepository`),
+ * so a marketplace registered elsewhere (through Claude) under one of Codex's
+ * ids is an ordinary marketplace. A record with no known source fails closed.
+ * Claude's id still counts by id: Claude Code reserves it.
+ */
+export function verifiedOfficialMarketplaceProvider(
+  marketplace: Pick<MarketplaceInfo, 'id'> &
+    Partial<Pick<MarketplaceInfo, 'sourceUrl' | 'sourceType'>>,
+): 'Claude' | 'Codex' | undefined {
+  const provider = officialMarketplaceProvider(marketplace.id);
+  if (
+    provider === 'Codex' &&
+    officialMarketplaceRepository(marketplace) === undefined
+  )
+    return undefined;
+  return provider;
 }
 
 export function marketplacePackageGroup(

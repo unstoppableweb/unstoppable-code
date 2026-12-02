@@ -278,7 +278,7 @@ export const ACTIVITY_CARD_FIXTURES: readonly ActivityCardFixture[] = [
     id: 'attachments',
     title: 'Attachments',
     subtitle: '1 file',
-    actionLabel: 'Import attachments',
+    actionLabel: 'Add attachments',
     rows: ['design.png'],
   },
   {

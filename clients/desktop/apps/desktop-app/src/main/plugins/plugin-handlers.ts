@@ -6,6 +6,7 @@ import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channe
 import { PluginInstallRefreshTokenSchema } from '@canopy/protocol/remote-control';
 import { pluginCompanionsFromCatalog } from './plugin-companions';
 import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
+import { CODEX_OFFICIAL_CATALOG_IDS } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
   isCuratedPluginMarketplaceId,
@@ -14,6 +15,7 @@ import {
   type ListSharedPluginsRequest,
   type MarketplaceOperationProgress,
   type PluginProvider,
+  type PluginsCache,
   type SharedPluginCreateRequest,
   type SharedPluginDeleteRequest,
   type SharedPluginDetail,
@@ -81,6 +83,10 @@ import {
   uninstallItemCompanions,
 } from './harness-install-runtime';
 import * as service from './plugin-service';
+import {
+  isPluginCatalogObservationCurrent,
+  observePluginCatalog,
+} from './plugin-catalog-store';
 import {
   installPluginForPrincipal,
   storedPluginSourceUrl,
@@ -283,16 +289,95 @@ export async function installPluginForCaller(
 export async function refreshMarketplacesForCaller(
   providerUpdates: 'always' | 'if-stale' | undefined,
   progress?: MarketplaceProgress,
+  options?: Pick<
+    service.RefreshMarketplacesOptions,
+    'includeCodexOfficialStatus'
+  >,
 ): Promise<Awaited<ReturnType<typeof service.refreshMarketplaces>>> {
+  let publication: ReturnType<typeof observePluginCatalog> | undefined;
+  const observeProgress: MarketplaceProgress = (update) => {
+    if (update.operation === 'refresh' && update.status === 'complete')
+      publication = observePluginCatalog();
+    progress?.(update);
+  };
   const result = await refreshAfterSuccess('plugins:refreshMarketplaces', () =>
-    service.refreshMarketplaces(progress, {
-      providerUpdates: providerUpdates === 'always' ? 'always' : 'if-stale',
-    }),
+    service.refreshMarketplaces(
+      options?.includeCodexOfficialStatus ? observeProgress : progress,
+      {
+        providerUpdates: providerUpdates === 'always' ? 'always' : 'if-stale',
+        ...options,
+      },
+    ),
   );
   // A refresh the user asked for updates every marketplace (CAN-6817).
   if (result.success && providerUpdates === 'always')
     await resyncHarnessInstallsAfterUpdate({ plugins: {} });
-  return result;
+  if (!options?.includeCodexOfficialStatus) return result;
+
+  // Only a committed catalog change (a publication, an install, or a
+  // provider effect, whatever its outcome) overtakes this refresh; reads never
+  // do. An overtaken refresh answers with the catalog served now, which states
+  // no listing status, rather than its own older rows. The check follows the
+  // harness reads, so a change committed while they run overtakes it too.
+  const served = await withServedHarnessInstalls(result);
+  // The listing status belongs to New Customize; turned off meanwhile, the
+  // refresh states none. Read before the overtake check, which awaits nothing.
+  const statusShown = await isCustomizeDiscoveryEnabledInMain();
+  if (
+    served.success &&
+    publication &&
+    !isPluginCatalogObservationCurrent(publication)
+  )
+    return servedCurrentCatalog();
+  return statusShown ? served : withoutCodexListingStatus(served);
+}
+
+/** Codex-official rows carry a status only from the refresh's listing. */
+function withoutCodexListingStatus<T extends { data?: PluginsCache }>(
+  result: T,
+): T {
+  if (!result.data) return result;
+  return {
+    ...result,
+    data: {
+      ...result.data,
+      marketplaces: result.data.marketplaces.map((marketplace) =>
+        CODEX_OFFICIAL_CATALOG_IDS.has(marketplace.id)
+          ? {
+              ...marketplace,
+              plugins: marketplace.plugins.map((plugin) => {
+                const unread = { ...plugin };
+                delete unread.globalInstallStatus;
+                return unread;
+              }),
+            }
+          : marketplace,
+      ),
+    },
+  };
+}
+
+const SERVED_CATALOG_READ_ATTEMPTS = 3;
+
+/**
+ * The catalog served now, with its harness records. Held to the same rule as
+ * the refresh it replaces: a change committed before it is answered voids it.
+ */
+async function servedCurrentCatalog(): Promise<
+  Awaited<ReturnType<typeof service.loadMarketplacesForPresentation>>
+> {
+  for (let attempt = 0; attempt < SERVED_CATALOG_READ_ATTEMPTS; attempt += 1) {
+    const observation = observePluginCatalog();
+    const served = await withServedHarnessInstalls(
+      await service.loadMarketplacesForPresentation(undefined, true),
+    );
+    if (!served.success || isPluginCatalogObservationCurrent(observation))
+      return served;
+  }
+  return {
+    success: false,
+    error: 'Marketplaces changed while loading. Try again.',
+  };
 }
 
 /** A marketplace update, for the window and App Advisor alike. */
@@ -954,10 +1039,10 @@ export function registerPluginHandlers(): void {
   // TTL-respecting default.
   registerIpcHandler(
     PLUGINS_CHANNELS.REFRESH,
-    async (event, providerUpdates?: 'always' | 'if-stale') =>
-      withServedHarnessInstalls(
-        await refreshMarketplacesForCaller(providerUpdates, progressFor(event)),
-      ),
+    (event, providerUpdates?: 'always' | 'if-stale') =>
+      refreshMarketplacesForCaller(providerUpdates, progressFor(event), {
+        includeCodexOfficialStatus: true,
+      }),
   );
   registerIpcHandler(PLUGINS_CHANNELS.ADD, (event, repo: string) =>
     addMarketplaceForCaller(repo, progressFor(event)),

@@ -84,6 +84,10 @@ export async function assertInstalledResourceContext(
   localId: string,
   fetch: (id: string) => Promise<Detail>,
   context?: WorkspaceContext,
+  /** Throws to stop before the hosted read (CAN-4170 PR 4d). */
+  checkpoint?: () => void,
+  /** Aborts the public read, also before it is sent; `fetch` carries its own. */
+  signal?: AbortSignal,
 ): Promise<InstalledResourceBinding> {
   if (!resourceContextEnabled()) return 'local';
   const assertContext = (
@@ -114,8 +118,10 @@ export async function assertInstalledResourceContext(
   if (publicCollection) {
     const { getPublicCollectionShareSnapshot } =
       await import('../canopy-cloud/public-share-client');
+    checkpoint?.();
     const snapshot = await getPublicCollectionShareSnapshot(
       binding.receipt.remoteId,
+      signal,
     );
     detail = {
       id: snapshot.externalId,
@@ -124,6 +130,7 @@ export async function assertInstalledResourceContext(
       shareScope: 'private',
     };
   } else {
+    checkpoint?.();
     detail = await fetch(binding.receipt.remoteId);
   }
   await assertContext({

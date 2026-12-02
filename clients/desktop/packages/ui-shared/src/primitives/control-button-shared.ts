@@ -462,7 +462,7 @@ export const SHARED_CONTROL_RECIPES = {
   // The highlight runs edge to edge between the dividers, square except
   // where the row meets the group's own rounded corners.
   'settings-select-row':
-    'focus-ring -mx-4 -my-3 box-content flex min-h-10 min-w-0 flex-1 items-center justify-between gap-6 px-4 py-3 text-left transition-colors hover:bg-subtle focus-visible:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent group-first/settings-button-row:rounded-t-lg group-last/settings-button-row:rounded-b-lg',
+    'focus-ring -mx-4 -my-3 box-content flex min-h-10 min-w-0 flex-1 items-center justify-between gap-6 px-4 py-3 text-left transition-colors hover:bg-subtle focus-visible:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent in-[[class~="group/settings-button-row"]:first-child]:rounded-t-lg in-[[class~="group/settings-button-row"]:last-child]:rounded-b-lg',
   // A settings row that opens something and also carries an action of its
   // own (`SettingsButtonRow` with `action`). The button holds the label; its
   // `::before` stretches the press target and the highlight over the whole
@@ -470,7 +470,7 @@ export const SHARED_CONTROL_RECIPES = {
   // rounded corners. The highlight goes while the pointer is on the action,
   // which shows its own.
   'settings-action-row':
-    "focus-ring focus-ring-stretched flex min-h-10 min-w-0 flex-1 items-center text-left before:absolute before:inset-0 before:transition-colors before:content-[''] hover:before:bg-subtle focus-visible:before:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:before:bg-transparent group-first/settings-button-row:before:rounded-t-lg group-last/settings-button-row:before:rounded-b-lg",
+    "focus-ring focus-ring-stretched flex min-h-10 min-w-0 flex-1 items-center text-left before:absolute before:inset-0 before:transition-colors before:content-[''] hover:before:bg-subtle focus-visible:before:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:before:bg-transparent in-[[class~='group/settings-button-row']:first-child]:before:rounded-t-lg in-[[class~='group/settings-button-row']:last-child]:before:rounded-b-lg",
   'activity-action-card': ({ attached }: { attached: boolean }) =>
     `electron-no-drag focus-ring flex min-h-11 select-none w-full touch-manipulation items-center gap-3 bg-tertiary p-3 text-left fg-primary ${attached ? 'rounded-t-lg rounded-b-none' : 'rounded-lg shadow-sm'} transition-[transform,scale] duration-150 enabled:hover:bg-[var(--bg-activity-card-hover)] active:scale-99`,
   'table-filter-toggle': ({

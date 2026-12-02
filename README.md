@@ -223,10 +223,10 @@ here? Start with
 Each folder holds its latest exported source, which may be a development
 snapshot rather than a release. Snapshots are ordinary commits without a tag
 or GitHub release. Tags named `source-desktop/<version>`,
-`source-mobile/<version>`, and `source-web/<version>` identify releases. One
-`source-web` tag covers both server folders. The client folders and the server
-folders update independently and can represent different revisions. Mobile
-source may appear before its first release tag.
+`source-mobile/<version>`, and `source-web/<version>` identify releases. A
+`source-web` tag holds both server folders and the desktop source at the same
+revision. Between releases, the folders on `main` update independently and can represent
+different revisions. Mobile source may appear before its first release tag.
 
 A new server minor version adds features or settings, and a new major version
 needs manual upgrade steps. See [Upgrading](server/web/guide/upgrading.md)

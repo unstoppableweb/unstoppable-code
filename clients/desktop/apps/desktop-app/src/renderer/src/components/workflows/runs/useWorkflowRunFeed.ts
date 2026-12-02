@@ -7,6 +7,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ExecutionSummary } from '@canopy/execution-engine/types/pipeline';
 import type { WorkerPipelineExecutionView } from '@canopy/protocol/canopy-core';
+import { useBotIdentityDirectory } from '@canopy/ui-shared/components';
 import {
   isSameWorkspaceContext,
   parseWorkspaceContext,
@@ -203,6 +204,9 @@ export function useWorkflowRunFeed({
     });
   }, [activeWatchers, completedWatchers]);
 
+  // The window's Bot names, `null` while Bots is off (CAN-8596).
+  const botDirectory = useBotIdentityDirectory();
+
   const rows = useMemo(() => {
     const projectsById = new Map(
       projects.map((project) => [project.id, project]),
@@ -286,6 +290,7 @@ export function useWorkflowRunFeed({
           )?.branchName;
         },
         chat: chatTitle,
+        bot: (botId) => botDirectory?.get(botId)?.name,
         watcherDestination: (watcher) =>
           watcherDestinationDisplay(
             watcher.destination,
@@ -299,6 +304,7 @@ export function useWorkflowRunFeed({
     });
   }, [
     activities,
+    botDirectory,
     chatTitles,
     cloudRuns,
     error,

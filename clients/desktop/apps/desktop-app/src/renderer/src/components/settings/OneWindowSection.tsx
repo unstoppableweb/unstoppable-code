@@ -1,7 +1,12 @@
 import { type JSX, useId, useState } from 'react';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { ErrorBanner, ToggleSwitch } from '@canopy/ui-shared/components';
+import {
+  ErrorBanner,
+  SettingsMarkLabel,
+  ToggleSwitch,
+} from '@canopy/ui-shared/components';
+import { ComputerIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import {
   refreshOneWindowSwitch,
@@ -28,6 +33,7 @@ const DESCRIPTION =
  */
 export function OneWindowRow(): JSX.Element {
   const toggleId = useId();
+  const descriptionId = useId();
   const { enabled, loaded } = useOneWindowSwitch();
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
@@ -56,9 +62,15 @@ export function OneWindowRow(): JSX.Element {
 
   return (
     <SettingsRow
-      label={LABEL}
+      // The computer mark the sidebar's computer row shows.
+      label={
+        <SettingsMarkLabel
+          mark={<ComputerIcon size="md" className="shrink-0" />}
+          title={LABEL}
+          subtitle={<span id={descriptionId}>{DESCRIPTION}</span>}
+        />
+      }
       htmlFor={toggleId}
-      description={DESCRIPTION}
       dataTestId="settings-experiments-one-window"
       control={
         <ToggleSwitch
@@ -66,6 +78,7 @@ export function OneWindowRow(): JSX.Element {
           checked={enabled}
           disabled={!loaded || saving}
           label={LABEL}
+          describedBy={descriptionId}
           dataTestId="one-window-toggle"
           onChange={save}
         />

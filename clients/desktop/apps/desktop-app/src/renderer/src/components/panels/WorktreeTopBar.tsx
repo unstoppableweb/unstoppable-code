@@ -1,4 +1,4 @@
-import { memo, type JSX, type ReactNode } from 'react';
+import { memo, type JSX } from 'react';
 import {
   WorktreeTopBar as SharedWorktreeTopBar,
   type WorktreeTopBarPinnedAction,
@@ -8,7 +8,6 @@ import { PrStatusBar } from '@/components/github/PrStatusBar';
 import { WorktreeLaunchButton } from '@/components/activity/WorktreeLaunchButton';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { WorkspaceLayoutControls } from '@/components/panels/WorkspaceLayoutControls';
-import { TopBarArtifactShare } from '@/components/panels/TopBarArtifactShare';
 
 export interface WorktreeTopBarProps {
   projectId: string;
@@ -20,11 +19,6 @@ export interface WorktreeTopBarProps {
    * (the header gallery passes fixed samples). Omitted means none.
    */
   pinnedActions?: readonly WorktreeTopBarPinnedAction[];
-  /**
-   * Replaces the live top-row Share; the header gallery passes a fixed
-   * sample so its strip shows the Share tier.
-   */
-  shareAction?: ReactNode;
 }
 
 /**
@@ -39,8 +33,6 @@ export interface WorktreeTopBarProps {
  *   region;
  * - {@link WorktreeLaunchButton} (Launch/Stop scripts + the aggregated
  *   dev-server open control) in the launch cluster;
- * - {@link TopBarArtifactShare}, the one labeled Share for the focused file
- *   or browser tab (CAN-8222), between Open in and the pins and Launch;
  * - {@link SaveLayoutDefaultControl} as the trailing accessory;
  * - the pinned scripts it is given, before the launch cluster.
  *
@@ -55,17 +47,11 @@ export const WorktreeTopBar = memo(function WorktreeTopBar({
   viewMode,
   viewModeReady,
   pinnedActions,
-  shareAction,
 }: WorktreeTopBarProps): JSX.Element {
   return (
     <SharedWorktreeTopBar
       leadingAccessory={<CollapsedTitlebarToggle />}
       pinnedActions={pinnedActions}
-      shareAction={
-        shareAction ?? (
-          <TopBarArtifactShare projectId={projectId} worktreeId={worktreeId} />
-        )
-      }
       statusContent={
         <PrStatusBar
           projectId={projectId}

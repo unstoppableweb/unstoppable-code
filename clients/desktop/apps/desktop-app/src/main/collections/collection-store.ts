@@ -120,6 +120,12 @@ export interface CollectionSaveGuard {
   assertCurrent?: () => Promise<void>;
   /** Check the complete stored response before any persistence effects. */
   validatePrepared?: (collection: CollectionConfig) => void;
+  /** Runs once the config file is staged, before each rename (CAN-4170 PR 4d). */
+  beforeRename?: () => Promise<void>;
+  /** Throws to stop before each hosted read and the index read (CAN-4170 PR 4d). */
+  checkpoint?: () => void;
+  /** Aborts each hosted read, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal;
 }
 
 export class CollectionMutationError extends Error {
@@ -344,6 +350,8 @@ async function readLegacyBundleConfig(
 async function writeCollectionIndexFile(
   collections: CollectionIndexEntry[],
   complete = true,
+  /** Runs once the file is staged, before the rename (CAN-4170 PR 4d). */
+  beforeRename?: () => Promise<void>,
 ): Promise<void> {
   const filePath = getCollectionsIndexFilePath();
   await mkdir(dirname(filePath), { recursive: true });
@@ -361,6 +369,7 @@ async function writeCollectionIndexFile(
   await assertMutationContext();
   await writeFileAtomically(filePath, JSON.stringify(payload, null, 2), {
     durable: true,
+    ...(beforeRename ? { beforeInstall: beforeRename } : {}),
   });
   // The index is what the portal (and the cloud inventory sync) projects.
   notifyCollectionInventoryChanged();
@@ -370,6 +379,7 @@ async function writeCollectionConfigFile(
   collection: CollectionConfig,
   assertCurrent?: () => Promise<void>,
   onWriteStarted?: () => void,
+  beforeRename?: () => Promise<void>,
 ): Promise<CollectionConfigFile> {
   const filePath = getCollectionConfigFilePath(collection.id);
   await mkdir(dirname(filePath), { recursive: true });
@@ -379,6 +389,7 @@ async function writeCollectionConfigFile(
   onWriteStarted?.();
   await writeFileAtomically(filePath, JSON.stringify(payload, null, 2), {
     durable: true,
+    ...(beforeRename ? { beforeInstall: beforeRename } : {}),
   });
   return payload;
 }
@@ -766,11 +777,19 @@ async function authorizeCollectionSource(
   verifyHash = false,
   context?: WorkspaceContext,
   validateCurrent?: () => Promise<void>,
+  /** Throws to stop before the hosted read (CAN-4170 PR 4d). */
+  checkpoint?: () => void,
+  /** Aborts the hosted read, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<void> {
   if (source.fromPublicShare) {
     const { getPublicCollectionShareSnapshot } =
       await import('../canopy-cloud/public-share-client');
-    const snapshot = await getPublicCollectionShareSnapshot(source.remoteId);
+    checkpoint?.();
+    const snapshot = await getPublicCollectionShareSnapshot(
+      source.remoteId,
+      signal,
+    );
     if (
       verifyHash &&
       source.contentHash &&
@@ -794,7 +813,7 @@ async function authorizeCollectionSource(
   } else {
     const detail = context
       ? await getSharedCollectionForContext(source.remoteId, context)
-      : await getSharedCollection(source.remoteId);
+      : await getSharedCollection(source.remoteId, signal);
     if (
       verifyHash &&
       source.contentHash &&
@@ -856,13 +875,39 @@ export async function listCollectionSharedSourcesForBackfill(): Promise<
 
 export async function readCollectionConfig(
   id: string,
+  /** Throws to stop before each hosted read (CAN-4170 PR 4d). */
+  checkpoint?: () => void,
+  /** Aborts each hosted read, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<CollectionConfigFile | null> {
   if (!resourceContextEnabled()) return readCollectionConfigWithRecovery(id);
   const snapshot = await resourceContextSnapshot();
-  await assertInstalledResourceContext('collections', id, getSharedCollection);
+  await assertInstalledResourceContext(
+    'collections',
+    id,
+    (remoteId) => getSharedCollection(remoteId, signal),
+    undefined,
+    checkpoint,
+    signal,
+  );
   const file = await readCollectionConfigWithRecovery(id);
   if (file?.collection.sharedSource) {
-    await authorizeCollectionSource(id, file.collection.sharedSource);
+    checkpoint?.();
+    await authorizeCollectionSource(
+      id,
+      file.collection.sharedSource,
+      undefined,
+      undefined,
+      // Checked again just before the receipt it refreshes is written.
+      checkpoint
+        ? (): Promise<void> => {
+            checkpoint();
+            return Promise.resolve();
+          }
+        : undefined,
+      checkpoint,
+      signal,
+    );
   }
   await assertResourceContextSnapshot(snapshot);
   return file;
@@ -1088,24 +1133,34 @@ async function saveCollectionConfigUnlocked(
   mutationGuard?.validatePrepared?.(collection);
   onPrepared?.(collection);
   if (resourceContextEnabled()) {
+    mutationGuard?.checkpoint?.();
     const snapshot =
       context === undefined ? await resourceContextSnapshot() : undefined;
     const accountSnapshot =
       context === undefined ? undefined : await resourceAccountSnapshot();
     if (input.id)
-      if (context === undefined) await readCollectionConfig(input.id);
+      if (context === undefined)
+        await readCollectionConfig(
+          input.id,
+          mutationGuard?.checkpoint,
+          mutationGuard?.signal,
+        );
       else await readCollectionConfigForContext(input.id, context);
     else
       await assertInstalledResourceContext(
         'collections',
         id,
         context === undefined
-          ? getSharedCollection
+          ? (remoteId): ReturnType<typeof getSharedCollection> =>
+              getSharedCollection(remoteId, mutationGuard?.signal)
           : (remoteId): ReturnType<typeof getSharedCollectionForContext> =>
               getSharedCollectionForContext(remoteId, context),
         context,
+        mutationGuard?.checkpoint,
+        mutationGuard?.signal,
       );
     if (sharedSource) {
+      mutationGuard?.checkpoint?.();
       if (context !== undefined)
         await assertCollectionSourceContext(sharedSource, context);
       await authorizeCollectionSource(
@@ -1114,6 +1169,8 @@ async function saveCollectionConfigUnlocked(
         !existing,
         context,
         mutationGuard?.assertCurrent,
+        mutationGuard?.checkpoint,
+        mutationGuard?.signal,
       );
     }
     if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
@@ -1121,6 +1178,7 @@ async function saveCollectionConfigUnlocked(
       await assertResourceAccountSnapshot(accountSnapshot);
   }
 
+  mutationGuard?.checkpoint?.();
   const index = await readCollectionIndexUnfiltered();
   await mutationGuard?.assertCurrent?.();
   await assertMutationContext();
@@ -1141,10 +1199,12 @@ async function saveCollectionConfigUnlocked(
       () => {
         writeStarted = true;
       },
+      mutationGuard?.beforeRename,
     );
     await writeCollectionIndexFile(
       nextEntries,
       indexSchemaComplete(index) || index.collections.length === 0,
+      mutationGuard?.beforeRename,
     );
   } catch (error) {
     // A durable write can reject after rename (directory sync). Restore both

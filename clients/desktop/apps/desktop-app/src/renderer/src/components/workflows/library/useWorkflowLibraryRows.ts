@@ -68,16 +68,18 @@ const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
  * list change through the same `automations.list`. The last map stays up
  * while the read for a changed list is in flight; a read that fails leaves
  * that list's rows a dash rather than an earlier list's targets, and a
- * response for a list no longer shown is dropped.
+ * response for a list no longer shown is dropped. Not `enabled`, nothing
+ * is read.
  */
-function useWorkflowTargets(
+export function useWorkflowTargets(
   activities: readonly ScheduledActivity[],
+  enabled = true,
 ): ReadonlyMap<string, WorkflowTarget> {
   const [targets, setTargets] = useState(NO_WORKFLOW_TARGETS);
   useEffect(() => {
     const api =
       typeof window !== 'undefined' ? window.api?.automations : undefined;
-    if (api === undefined) return undefined;
+    if (api === undefined || !enabled) return undefined;
     let live = true;
     api.list({ includeWorkflowTargets: true }).then(
       (response) => {
@@ -97,8 +99,8 @@ function useWorkflowTargets(
     return (): void => {
       live = false;
     };
-  }, [activities]);
-  return targets;
+  }, [activities, enabled]);
+  return enabled ? targets : NO_WORKFLOW_TARGETS;
 }
 
 /**

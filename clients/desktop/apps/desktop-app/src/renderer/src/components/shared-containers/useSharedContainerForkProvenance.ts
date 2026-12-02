@@ -13,6 +13,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { SharedContainerForkProvenance } from '@canopy/desktop-shared/types';
+import { readSharedContainerForkProvenance } from '@/client/shared-container-client';
 import { isWebCoreScope } from '@/lib/chat-authority';
 
 export interface SharedContainerForkProvenanceState {
@@ -51,8 +52,7 @@ export function useSharedContainerForkProvenance(
       return;
     }
     let canceled = false;
-    void window.api.sharedContainers
-      .readForkProvenance({ projectId, worktreeId })
+    void readSharedContainerForkProvenance({ projectId, worktreeId })
       .then((record) => {
         if (canceled) return;
         setProvenance(record);

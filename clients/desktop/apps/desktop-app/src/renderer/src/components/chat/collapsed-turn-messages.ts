@@ -9,8 +9,9 @@ import type { DisplayMessage } from './types';
 /**
  * What a finished turn folded under its "Worked for" header still shows: its
  * final messages, and from the rest only what the person reads or acts on:
- * visuals, safety notices, questions waiting for an answer, and tool calls
- * `keepsOwnRow` keeps (a Bot proposal that waits for an answer, CAN-8163).
+ * visuals, safety notices, questions waiting for an answer, voice mode turns
+ * (CAN-8468), and tool calls `keepsOwnRow` keeps (a Bot proposal that waits
+ * for an answer, CAN-8163).
  */
 export function collapsedTurnMessages(
   assistantMessages: readonly DisplayMessage[],
@@ -19,10 +20,11 @@ export function collapsedTurnMessages(
   keepsOwnRow?: KeepsOwnRow,
 ): DisplayMessage[] {
   const keeps = (message: DisplayMessage): boolean =>
-    keepsOwnRow !== undefined &&
-    message.blocks.some(
-      (block) => block.type === 'tool_use' && keepsOwnRow(block),
-    );
+    isVoiceTurn(message) ||
+    (keepsOwnRow !== undefined &&
+      message.blocks.some(
+        (block) => block.type === 'tool_use' && keepsOwnRow(block),
+      ));
   // Keep the narrow final-message path when there are neither questions,
   // visuals, safety notices nor kept tool calls. The WeakMap predicate avoids
   // rescanning hidden blocks on updates.
@@ -36,7 +38,7 @@ export function collapsedTurnMessages(
   }
   const finalIds = new Set(retainedFinalMessages.map((message) => message.id));
   return assistantMessages.flatMap((message) => {
-    if (finalIds.has(message.id)) return [message];
+    if (finalIds.has(message.id) || isVoiceTurn(message)) return [message];
     if (displayMessageHasVisual(message)) {
       const visual = visualOnlyDisplayMessage(message);
       if (!displayMessageHasSafetyDenial(message)) return [visual];
@@ -68,4 +70,12 @@ export function collapsedTurnMessages(
         : { ...message, blocks },
     ];
   });
+}
+
+/**
+ * A voice mode turn rides a `system` row after the agent's reply: what the
+ * person said and the voice agent's answer are conversation, never work.
+ */
+function isVoiceTurn(message: DisplayMessage): boolean {
+  return message.blocks.some((block) => block.type === 'voice_turn');
 }

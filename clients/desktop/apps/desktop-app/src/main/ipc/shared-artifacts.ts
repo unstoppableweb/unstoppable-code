@@ -13,12 +13,13 @@ import {
 import { sharedArtifactSourceSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
 import { BRAND } from '@canopy/brand/current';
 import { marketplaceShareOrigin } from '@canopy/protocol/marketplace';
-import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
+import type { SharedArtifactSourceLookup } from '@canopy/protocol/shared-artifacts';
 import { z } from 'zod';
 import type {
   RendererRelayEvent,
   RendererRelaySurfaceResolution,
 } from '../canopy-runtime/renderer-relay/relay';
+import type { RendererRelaySurface } from '../canopy-runtime/renderer-relay/surface-allowlist';
 import {
   requireSharedArtifactAccount,
   type SharedArtifactAccount,
@@ -48,10 +49,26 @@ import { registerIpcHandler } from './register';
  *
  * Every channel validates its input with the protocol and locator schemas,
  * answers `capability_unavailable` unless `canopy-shared-artifacts` is on and
- * an account is signed in, and serves only the app's main window (Settings,
- * and so the organization list's takedown, renders there too). No channel is
- * tunneled for Remote Control.
+ * an account is signed in, and serves only this computer's main and
+ * Orchestrator windows (`SHARED_ARTIFACT_SURFACES`). No channel is tunneled
+ * for Remote Control.
  */
+
+/**
+ * Which window pages may call these channels. Every relay surface needs an
+ * entry, so a surface added to the resolver later doesn't compile until
+ * someone decides here whether it gets the desktop key and local file reads.
+ * Admitting the Orchestrator window page is safe because agent-authored HTML
+ * never runs as that page: chat visuals render in a sandboxed child frame
+ * (`AgentVisualFrame`) and browser pages in their own web contents, and the
+ * resolver refuses both.
+ */
+const SHARED_ARTIFACT_SURFACES: Readonly<
+  Record<RendererRelaySurface, boolean>
+> = {
+  main: true,
+  'app-advisor': true,
+};
 
 const key = z.string().min(1).max(MAX_SHARED_ARTIFACT_UI_KEY_LENGTH);
 const artifactId = z.uuid();
@@ -96,10 +113,14 @@ export function registerSharedArtifactsHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
 ): void {
   const publisher = createSharedArtifactPublisher();
-  const requireMainWindow = (event: RendererRelayEvent): void => {
+  // The resolver throws for any sender that isn't one of this computer's
+  // window pages (an iframe, a Remote Control window, anything unknown).
+  const requireAppWindow = (event: RendererRelayEvent): void => {
     let trusted = false;
     try {
-      trusted = resolveSurface(event).surface === 'main';
+      // `=== true`: a surface outside the type reads as undefined, refused.
+      trusted =
+        SHARED_ARTIFACT_SURFACES[resolveSurface(event).surface] === true;
     } catch {
       // An untrusted sender is refused below.
     }
@@ -110,7 +131,7 @@ export function registerSharedArtifactsHandlers(
     run: () => Promise<T>,
   ): Promise<SharedArtifactIpcResult<T>> => {
     try {
-      requireMainWindow(event);
+      requireAppWindow(event);
       return { ok: true, value: await run() };
     } catch (error) {
       return { ok: false, ...toSharedArtifactFailure(error) };
@@ -175,7 +196,7 @@ export function registerSharedArtifactsHandlers(
   );
   registerIpcHandler<
     [unknown],
-    SharedArtifactIpcResult<SharedArtifactSource | null>
+    SharedArtifactIpcResult<SharedArtifactSourceLookup>
   >(IPC_CHANNELS.sharedArtifactsFindSource, (event, id) =>
     answer(event, () => publisher.findSource(parse(artifactId, id))),
   );

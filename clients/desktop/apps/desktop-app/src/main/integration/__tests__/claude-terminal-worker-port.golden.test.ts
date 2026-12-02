@@ -462,10 +462,23 @@ const mockRecordTerminalPlanImplementation = jest.fn<
   Promise<boolean>,
   [unknown, string]
 >(() => Promise.resolve(false));
+const mockObserveTerminalPrompt = jest.fn<
+  Promise<void>,
+  [unknown, { promptId: string; remote: boolean; startsTurn: boolean }]
+>(() => Promise.resolve());
+const mockTurnHasRemoteInput = jest.fn<Promise<boolean>, [unknown]>(() =>
+  Promise.resolve(false),
+);
 
 jest.mock('../../services/chat-state-service', () => ({
   getChatStateService: jest.fn(() => ({
     recordTerminalPlanImplementation: mockRecordTerminalPlanImplementation,
+    get observeTerminalPrompt(): typeof mockObserveTerminalPrompt {
+      return mockObserveTerminalPrompt;
+    },
+    get turnHasRemoteInput(): typeof mockTurnHasRemoteInput {
+      return mockTurnHasRemoteInput;
+    },
     get ingestProviderEvent(): typeof mockIngestProviderEvent {
       return mockIngestProviderEvent;
     },
@@ -600,6 +613,16 @@ jest.mock('../../terminal/daemon-terminal-route', () => ({
 
 import { getBundledClaudeBinaryPath } from '../../pipelines/config-paths';
 import { DefaultClaudeTerminalSessionService } from '../../integration/claude-terminal-session-service';
+import {
+  forgetTerminalInput,
+  recordTerminalInput,
+  resetTerminalInputOriginForTests,
+  takeTerminalPromptOrigin,
+  trackedTerminalChatsForTests,
+} from '../../remote-control/host/terminal-input-origin';
+import { isRemoteTurn } from '../../remote-control/host/remote-turn';
+import { dispatchScopedBrowserAction } from '../../canopy-tools/worktree-actions';
+import { setBrowserService } from '../../browser/browser-service-registry';
 import { getRegisteredResumeHandler } from '../../deferred-tools/reload-coordinator';
 import {
   APP_ADVISOR_BOT_ID,
@@ -634,6 +657,8 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 const TARGET = { projectId: 'p', worktreeId: 'w', chatId: 'chat-1' };
 const LAUNCH = { ...TARGET, cols: 80, rows: 24 };
+/** A launch from this computer's own window (CAN-8491). */
+const LOCAL_LAUNCH = { initialPromptOrigin: 'local' } as const;
 
 async function flushTerminalEventTasks(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
@@ -687,7 +712,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
   });
 
   it('a terminal-mode launch creates its managed terminal through the routed worker.terminal port', async () => {
-    const response = await createService().launch(LAUNCH);
+    const response = await createService().launch(LAUNCH, LOCAL_LAUNCH);
 
     expect(mockEngine.creates).toHaveLength(1);
     const managedCommand = mockEngine.creates[0]?.managedCommand;
@@ -711,7 +736,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
 
   it("an interrupt ends the turn's tool calls on its route until the next turn starts (CAN-4169)", async () => {
     const service = createService();
-    const response = await service.launch(LAUNCH);
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
     const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
     await service.markHookState({
       sessionKey: response.sessionKey,
@@ -739,9 +764,427 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
     await service.shutdown();
   });
 
+  it("decides each submitted prompt's origin from who wrote its input, before the hook answers (CAN-8335)", async () => {
+    resetTerminalInputOriginForTests();
+    mockObserveTerminalPrompt.mockClear();
+    const service = createService();
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+    const submit = (hookPayload: Record<string, unknown>): Promise<void> =>
+      service.markHookState({
+        sessionKey: response.sessionKey,
+        hookEventName: 'UserPromptSubmit',
+        hookPayload,
+      });
+    const last = (): { remote: boolean; startsTurn: boolean } | undefined =>
+      mockObserveTerminalPrompt.mock.calls.at(-1)?.[1];
+    // A remote bridge's write, as the terminal write handler records it,
+    // makes the prompt another computer's; nothing in the hook's payload
+    // decides it.
+    recordTerminalInput(LAUNCH.chatId, true);
+    await submit({ prompt: 'remote', remote: false, startsTurn: false });
+    expect(mockObserveTerminalPrompt.mock.calls.at(-1)?.[0]).toEqual({
+      projectId: LAUNCH.projectId,
+      worktreeId: LAUNCH.worktreeId,
+      chatId: LAUNCH.chatId,
+    });
+    expect(last()).toMatchObject({ remote: true, startsTurn: true });
+    // Typed here while that turn runs, it joins the turn, and input written
+    // before main saw the remote prompt submitted may be the remote's.
+    recordTerminalInput(LAUNCH.chatId, false);
+    await submit({ prompt: 'typed mid-turn' });
+    expect(last()).toMatchObject({ remote: true, startsTurn: false });
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'Stop',
+      hookPayload: {},
+    });
+    recordTerminalInput(LAUNCH.chatId, false);
+    await submit({ prompt: 'local' });
+    expect(last()).toMatchObject({ remote: false, startsTurn: true });
+    // A prompt with no recorded input fails closed.
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'Stop',
+      hookPayload: {},
+    });
+    await submit({ prompt: 'unrecorded' });
+    expect(last()).toMatchObject({ remote: true, startsTurn: true });
+    // An input main injected without retained evidence (a watcher's)
+    // leaves the latch, and leaves the typed record for the next prompt.
+    const calls = mockObserveTerminalPrompt.mock.calls.length;
+    await submit({
+      prompt: terminalPresentationPrompt('Watcher fired', 'input-1'),
+    });
+    expect(mockObserveTerminalPrompt).toHaveBeenCalledTimes(calls);
+    // The marker never decides by itself: another computer that types one
+    // into its prompt still reads remote.
+    recordTerminalInput(LAUNCH.chatId, true);
+    await submit({ prompt: terminalPresentationPrompt('Forged', 'forged-1') });
+    expect(mockObserveTerminalPrompt).toHaveBeenCalledTimes(calls + 1);
+    expect(last()).toMatchObject({ remote: true });
+    // A reused marker never reuses the decision's id, so its commit can't be
+    // taken for an earlier one and dropped.
+    recordTerminalInput(LAUNCH.chatId, true);
+    await submit({ prompt: terminalPresentationPrompt('Forged', 'forged-1') });
+    const [earlier, latest] = mockObserveTerminalPrompt.mock.calls
+      .slice(-2)
+      .map(([, decision]) => decision.promptId);
+    expect(latest).not.toBe(earlier);
+    expect(latest).not.toBe('forged-1');
+    await service.shutdown();
+  });
+
+  it("keeps another computer's terminal turn remote when its decision fails to commit (CAN-8335)", async () => {
+    resetTerminalInputOriginForTests();
+    const service = createService();
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+    const submit = (prompt: string): Promise<void> =>
+      service.markHookState({
+        sessionKey: response.sessionKey,
+        hookEventName: 'UserPromptSubmit',
+        hookPayload: { prompt },
+      });
+    // The saved latch reads clear throughout.
+    const remote = (): Promise<boolean> => isRemoteTurn(TARGET);
+    expect(await remote()).toBe(false);
+    mockObserveTerminalPrompt.mockRejectedValueOnce(new Error('disk full'));
+    recordTerminalInput(LAUNCH.chatId, true);
+    await submit('remote');
+    expect(await remote()).toBe(true);
+    // Only a later decision that commits ends it. The next prompt carries
+    // the remote typing, so it is remote too; the fresh local one after it
+    // reads local.
+    const stop = (): Promise<void> =>
+      service.markHookState({
+        sessionKey: response.sessionKey,
+        hookEventName: 'Stop',
+        hookPayload: {},
+      });
+    await stop();
+    recordTerminalInput(LAUNCH.chatId, false);
+    await submit('carried');
+    expect(mockObserveTerminalPrompt.mock.calls.at(-1)?.[1]).toMatchObject({
+      remote: true,
+      startsTurn: true,
+    });
+    await stop();
+    recordTerminalInput(LAUNCH.chatId, false);
+    await submit('fresh');
+    expect(mockObserveTerminalPrompt.mock.calls.at(-1)?.[1]).toMatchObject({
+      remote: false,
+      startsTurn: true,
+    });
+    expect(await remote()).toBe(false);
+    await service.shutdown();
+  });
+
+  it('ends a remote decision that failed to commit with its terminal (CAN-8335)', async () => {
+    resetTerminalInputOriginForTests();
+    const service = createService();
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+    mockObserveTerminalPrompt.mockRejectedValueOnce(new Error('disk full'));
+    recordTerminalInput(LAUNCH.chatId, true);
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'remote' },
+    });
+    expect(await isRemoteTurn(TARGET)).toBe(true);
+    // The remote turn ended with its terminal; a later native turn decides
+    // by its own inputs.
+    await service.cleanup({ ...TARGET, reason: 'chat-closed' });
+    expect(await isRemoteTurn(TARGET)).toBe(false);
+    await service.shutdown();
+  });
+
+  it("refuses this computer's browser to a turn another computer typed into its terminal, and allows a local one (CAN-8335, CAN-8489)", async () => {
+    resetTerminalInputOriginForTests();
+    // The latch the repository's commit step keeps, as the one-window golden
+    // pins it: a remote decision sets it, a local one that starts a turn
+    // clears it.
+    let latched = false;
+    mockObserveTerminalPrompt.mockImplementation((_target, decision) => {
+      if (decision.remote) latched = true;
+      else if (decision.startsTurn) latched = false;
+      return Promise.resolve();
+    });
+    mockTurnHasRemoteInput.mockImplementation(() => Promise.resolve(latched));
+    try {
+      const service = createService();
+      const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+      const hook = (
+        hookEventName: 'UserPromptSubmit' | 'Stop',
+        prompt?: string,
+      ): Promise<void> =>
+        service.markHookState({
+          sessionKey: response.sessionKey,
+          hookEventName,
+          hookPayload: prompt === undefined ? {} : { prompt },
+        });
+      // An empty in-app browser: a local turn's browser.list succeeds.
+      setBrowserService({
+        loadWorktreeState: () => Promise.resolve(),
+        listWorktreeBrowsers: () => [],
+        resolveActiveBrowserId: () => null,
+      } as unknown as Parameters<typeof setBrowserService>[0]);
+      const browser = (): ReturnType<typeof dispatchScopedBrowserAction> =>
+        dispatchScopedBrowserAction(
+          { action: { type: 'browser.list' } },
+          // The gate reads only the chat this turn runs in.
+          { ...TARGET } as unknown as Parameters<
+            typeof dispatchScopedBrowserAction
+          >[1],
+        );
+      const refused = {
+        ok: false,
+        error: { code: 'surface_unavailable' },
+      };
+      // Another computer's write, then its prompt.
+      recordTerminalInput(LAUNCH.chatId, true);
+      await hook('UserPromptSubmit', 'remote');
+      expect(await browser()).toMatchObject(refused);
+      await hook('Stop');
+      // The carried prompt stays remote; a fresh local one is allowed.
+      recordTerminalInput(LAUNCH.chatId, false);
+      await hook('UserPromptSubmit', 'carried');
+      expect(await browser()).toMatchObject(refused);
+      await hook('Stop');
+      recordTerminalInput(LAUNCH.chatId, false);
+      await hook('UserPromptSubmit', 'local');
+      expect(await browser()).toMatchObject({
+        ok: true,
+        result: { browsers: [] },
+      });
+      await service.shutdown();
+    } finally {
+      setBrowserService(null);
+      mockObserveTerminalPrompt.mockImplementation(() => Promise.resolve());
+      mockTurnHasRemoteInput.mockImplementation(() => Promise.resolve(false));
+    }
+  });
+
+  it("takes a launch's initial prompt's origin from its launcher, recorded as the terminal starts (CAN-8491)", async () => {
+    const decisions = async (
+      origin: 'remote' | 'local' | 'main',
+    ): Promise<unknown[]> => {
+      resetTerminalInputOriginForTests();
+      mockObserveTerminalPrompt.mockClear();
+      const service = createService();
+      const response = await service.launch(
+        { ...LAUNCH, initialPrompt: 'hello' },
+        { initialPromptOrigin: origin },
+      );
+      const hook = (
+        hookEventName: 'UserPromptSubmit' | 'Stop',
+        prompt?: string,
+      ): Promise<void> =>
+        service.markHookState({
+          sessionKey: response.sessionKey,
+          hookEventName,
+          hookPayload: prompt === undefined ? {} : { prompt },
+        });
+      await hook('UserPromptSubmit', 'hello');
+      await hook('Stop');
+      // The launch's origin decides its own prompt only: this computer's
+      // next typed prompt reads local.
+      recordTerminalInput(LAUNCH.chatId, false);
+      await hook('UserPromptSubmit', 'typed');
+      await service.shutdown();
+      return mockObserveTerminalPrompt.mock.calls.map(([, decision]) => ({
+        remote: decision.remote,
+        startsTurn: decision.startsTurn,
+      }));
+    };
+    expect(await decisions('local')).toEqual([
+      { remote: false, startsTurn: true },
+      { remote: false, startsTurn: true },
+    ]);
+    expect(await decisions('remote')).toEqual([
+      { remote: true, startsTurn: true },
+      { remote: false, startsTurn: true },
+    ]);
+    // A hook's launch is main's own prompt: it decides nothing.
+    expect(await decisions('main')).toEqual([
+      { remote: false, startsTurn: true },
+    ]);
+  });
+
+  it("gives a retried launch's prompt the retry's own origin when the first launch never started (CAN-8491)", async () => {
+    resetTerminalInputOriginForTests();
+    mockObserveTerminalPrompt.mockClear();
+    const service = createService();
+    // Another computer's launch records its prompt, then never starts.
+    mockSelectDaemonManagedTerminalTarget.mockImplementationOnce(() =>
+      Promise.reject(new Error('no terminal target')),
+    );
+    await expect(
+      service.launch(
+        { ...LAUNCH, initialPrompt: 'hello' },
+        { initialPromptOrigin: 'remote' },
+      ),
+    ).rejects.toThrow('no terminal target');
+    // This computer retries; its replacement terminal submits the prompt.
+    const response = await service.launch(
+      { ...LAUNCH, initialPrompt: 'hello' },
+      { initialPromptOrigin: 'local' },
+    );
+    expect(response.initialPromptSubmitted).toBe(true);
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'hello' },
+    });
+    expect(mockObserveTerminalPrompt.mock.calls.at(-1)?.[1]).toMatchObject({
+      remote: false,
+      startsTurn: true,
+    });
+    await service.shutdown();
+  });
+
+  it("keeps a running terminal's failed remote decision remote when its input record is evicted and recreated meanwhile (CAN-8491)", async () => {
+    resetTerminalInputOriginForTests();
+    const service = createService();
+    // The chat's earlier terminal ended, so its state is not a first one.
+    await service.launch(LAUNCH, LOCAL_LAUNCH);
+    await service.cleanup({ ...TARGET, reason: 'chat-closed' });
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+    let reject: (error: Error) => void = () => undefined;
+    mockObserveTerminalPrompt.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, rejectCommit) => {
+          reject = rejectCommit;
+        }),
+    );
+    recordTerminalInput(LAUNCH.chatId, true);
+    const submitted = service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'remote' },
+    });
+    await flushTerminalEventTasks();
+    // Other chats' input evicts this chat's record; new typing recreates it.
+    for (let index = 0; index < 600; index += 1)
+      recordTerminalInput(`other-chat-${index}`, false);
+    recordTerminalInput(LAUNCH.chatId, false);
+    reject(new Error('disk full'));
+    await submitted;
+    expect(await isRemoteTurn(TARGET)).toBe(true);
+    await service.shutdown();
+  });
+
+  it("keeps a live chat's input record when many other chats' terminals end (CAN-8491)", () => {
+    resetTerminalInputOriginForTests();
+    recordTerminalInput('live-chat', false);
+    for (let index = 0; index < 600; index += 1)
+      forgetTerminalInput(`ended-chat-${index}`);
+    expect(takeTerminalPromptOrigin('live-chat', true)).toBe('local');
+  });
+
+  it('lets a launch origin decide exactly one prompt, then drops it (CAN-8491)', async () => {
+    const nextTypedPrompt = async (
+      launchFirst: (service: DefaultClaudeTerminalSessionService) => Promise<{
+        sessionKey: string;
+        firstPrompt?: string;
+      }>,
+    ): Promise<{ remote: boolean } | undefined> => {
+      resetTerminalInputOriginForTests();
+      mockObserveTerminalPrompt.mockClear();
+      const service = createService();
+      const { sessionKey, firstPrompt } = await launchFirst(service);
+      const hook = (
+        hookEventName: 'UserPromptSubmit' | 'Stop',
+        prompt?: string,
+      ): Promise<void> =>
+        service.markHookState({
+          sessionKey,
+          hookEventName,
+          hookPayload: prompt === undefined ? {} : { prompt },
+        });
+      if (firstPrompt !== undefined) {
+        await hook('UserPromptSubmit', firstPrompt);
+        await hook('Stop');
+      }
+      // Nothing recorded for this one: it fails closed.
+      await hook('UserPromptSubmit', 'typed');
+      await service.shutdown();
+      return mockObserveTerminalPrompt.mock.calls.at(-1)?.[1];
+    };
+    // A marked launch prompt only reads the typed record, but still uses up
+    // its launch's origin.
+    const marked = terminalPresentationPrompt('Watcher fired', 'input-1');
+    expect(
+      await nextTypedPrompt(async (service) => ({
+        ...(await service.launch(
+          { ...LAUNCH, initialPrompt: marked },
+          { initialPromptOrigin: 'local' },
+        )),
+        firstPrompt: marked,
+      })),
+    ).toMatchObject({ remote: true });
+    // A launch that never started sent no prompt, so its origin goes too,
+    // and holds no slot until the next launch cleans up after it.
+    resetTerminalInputOriginForTests();
+    const failed = createService();
+    mockSelectDaemonManagedTerminalTarget.mockImplementationOnce(() =>
+      Promise.reject(new Error('no terminal target')),
+    );
+    await failed
+      .launch(
+        { ...LAUNCH, initialPrompt: 'hello' },
+        { initialPromptOrigin: 'local' },
+      )
+      .catch(() => undefined);
+    expect(takeTerminalPromptOrigin(LAUNCH.chatId, false)).toBe('none');
+    await failed.shutdown();
+  });
+
+  it('keeps terminal input state for a bounded number of chats (CAN-8491)', () => {
+    resetTerminalInputOriginForTests();
+    for (let index = 0; index < 600; index += 1)
+      forgetTerminalInput(`ended-chat-${index}`);
+    expect(trackedTerminalChatsForTests()).toBeLessThanOrEqual(512);
+  });
+
+  it("ignores a decision's commit that settles after its terminal ended (CAN-8491)", async () => {
+    resetTerminalInputOriginForTests();
+    const service = createService();
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
+    let reject: (error: Error) => void = () => undefined;
+    mockObserveTerminalPrompt.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, rejectCommit) => {
+          reject = rejectCommit;
+        }),
+    );
+    recordTerminalInput(LAUNCH.chatId, true);
+    const submitted = service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'remote' },
+    });
+    await flushTerminalEventTasks();
+    // The terminal exits while the commit is in flight; it then fails.
+    mockEngine.emitEvent({
+      type: 'exit',
+      payload: {
+        projectId: 'p',
+        worktreeId: 'w',
+        terminalId: 'terminal-1',
+        kind: 'claude-code',
+        exitCode: 0,
+        signal: null,
+      },
+    });
+    await flushTerminalEventTasks();
+    reject(new Error('disk full'));
+    await submitted;
+    expect(await isRemoteTurn(TARGET)).toBe(false);
+    await service.shutdown();
+  });
+
   it('the next prompt ends the calls of a turn that finished normally (CAN-4169)', async () => {
     const service = createService();
-    const response = await service.launch(LAUNCH);
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
     const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
     const submit = (prompt: string): Promise<void> =>
       service.markHookState({
@@ -774,7 +1217,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
     const startTurn = async (
       service: DefaultClaudeTerminalSessionService,
     ): Promise<AbortSignal | undefined> => {
-      const response = await service.launch(LAUNCH);
+      const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
       const route =
         mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
       await service.markHookState({
@@ -812,7 +1255,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
 
   it('interruptTurn stops only the running turn it names (CAN-4169)', async () => {
     const service = createService();
-    const response = await service.launch(LAUNCH);
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
     const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
     await service.markHookState({
       sessionKey: response.sessionKey,
@@ -835,7 +1278,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
 
   it('interrupt writes Escape and cleanup kills through the port', async () => {
     const service = createService();
-    const response = await service.launch(LAUNCH);
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
     await service.markHookState({
       sessionKey: response.sessionKey,
       hookEventName: 'UserPromptSubmit',
@@ -863,7 +1306,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
     const service = createService();
     const eventSender = jest.fn<void, [string, unknown]>();
     service.setEventSender(eventSender);
-    const response = await service.launch(LAUNCH);
+    const response = await service.launch(LAUNCH, LOCAL_LAUNCH);
 
     mockEngine.emitEvent({
       type: 'exit',
@@ -897,7 +1340,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       .mockImplementation((id) => (id === 'terminal-1' ? 'x' : ''));
     const service = createService();
     try {
-      await service.launch(LAUNCH);
+      await service.launch(LAUNCH, LOCAL_LAUNCH);
     } finally {
       replayText.mockRestore();
     }
@@ -918,7 +1361,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       ReturnType<DefaultClaudeTerminalSessionService['launch']>
     >;
     try {
-      response = await createService().launch(LAUNCH);
+      response = await createService().launch(LAUNCH, LOCAL_LAUNCH);
     } finally {
       get.mockRestore();
     }
@@ -935,7 +1378,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       () => target.promise,
     );
     const service = createService();
-    const launching = service.launch(LAUNCH);
+    const launching = service.launch(LAUNCH, LOCAL_LAUNCH);
     const outcome = launching.then(
       () => 'resolved',
       (error: unknown) => (error instanceof Error ? error.message : 'rejected'),
@@ -961,7 +1404,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       () => target.promise,
     );
     const service = createService();
-    const launching = service.launch(LAUNCH);
+    const launching = service.launch(LAUNCH, LOCAL_LAUNCH);
     while (mockSelectDaemonManagedTerminalTarget.mock.calls.length === 0)
       await new Promise<void>((resolve) => setImmediate(resolve));
     const sessionKey =
@@ -985,7 +1428,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       () => target.promise,
     );
     const service = createService();
-    const launching = service.launch(LAUNCH);
+    const launching = service.launch(LAUNCH, LOCAL_LAUNCH);
     const outcome = launching.then(
       () => 'resolved',
       (error: unknown) => (error instanceof Error ? error.message : 'rejected'),
@@ -1015,7 +1458,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
   });
   it('a settings restart tears down only an idle live terminal', async () => {
     const idle = createService();
-    await idle.launch(LAUNCH);
+    await idle.launch(LAUNCH, LOCAL_LAUNCH);
     await idle.restartForSettingsChange(TARGET);
     expect(mockEngine.kills).toContainEqual([
       'terminal-1',
@@ -1024,7 +1467,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
 
     mockEngine.reset();
     const busy = createService();
-    const response = await busy.launch(LAUNCH);
+    const response = await busy.launch(LAUNCH, LOCAL_LAUNCH);
     await busy.markHookState({
       sessionKey: response.sessionKey,
       hookEventName: 'UserPromptSubmit',
@@ -1043,7 +1486,7 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
       async (_kind, launch) => {
         const service = createService();
         expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(false);
-        await service.launch(launch);
+        await service.launch(launch, LOCAL_LAUNCH);
         expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(true);
         await service.cleanup({ ...TARGET, reason: 'chat-closed' });
         expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(false);
@@ -1062,14 +1505,17 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
         },
       ],
     });
-    await createService().launch(LAUNCH);
+    await createService().launch(LAUNCH, LOCAL_LAUNCH);
 
     expect(mockBuildClaudeTerminalLaunchConfig).toHaveBeenCalledWith(
       expect.objectContaining({ thinkingLevel: 'low' }),
     );
   });
   it('a Remote Control launch stays in process across a deferred-tools reload (review fix)', async () => {
-    await createService().launch(LAUNCH, { fromRemoteBridge: true });
+    await createService().launch(LAUNCH, {
+      fromRemoteBridge: true,
+      initialPromptOrigin: 'remote',
+    });
     await getRegisteredResumeHandler(TARGET)?.({
       scope: TARGET,
       requestId: 'reload-1',
@@ -1169,9 +1615,12 @@ describe('Bot memory in Orchestrator terminal mode (CAN-7385)', () => {
           ? {}
           : { initialPrompt: options.initialPrompt }),
       },
-      options.fromLocalPersonWindow === undefined
-        ? {}
-        : { fromLocalPersonWindow: options.fromLocalPersonWindow },
+      {
+        initialPromptOrigin: 'local',
+        ...(options.fromLocalPersonWindow === undefined
+          ? {}
+          : { fromLocalPersonWindow: options.fromLocalPersonWindow }),
+      },
     );
     const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
     if (!route) throw new Error('No route registered');

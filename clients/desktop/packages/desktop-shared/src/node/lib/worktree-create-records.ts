@@ -18,6 +18,11 @@ import {
   normalizeWorktree,
 } from './worktree-cli-reads';
 
+type WorktreeListDecision<T> = { rows: WorktreeData[]; value: T };
+type DecideWorktreeList<T> = (
+  rows: WorktreeData[],
+) => WorktreeListDecision<T> | Promise<WorktreeListDecision<T>>;
+
 /** Read/decide/replace under one list lock; Git never holds it. */
 function repositoryFor(
   store: W5RecordImageStore,
@@ -71,7 +76,7 @@ export async function readCliWorktreeList(
 export function updateCliWorktreeList<T>(
   store: W5RecordImageStore,
   workspaceId: string,
-  decide: (rows: WorktreeData[]) => { rows: WorktreeData[]; value: T },
+  decide: DecideWorktreeList<T>,
 ): Promise<T> {
   return updateCliWorktreeListRepository(
     repositoryFor(store, workspaceId),
@@ -84,7 +89,7 @@ export function updateCliWorktreeList<T>(
 export function updateCliWorktreeListRepository<T>(
   worktreeListRepository: WorktreeListRepository<WorktreeData>,
   workspaceId: string,
-  decide: (rows: WorktreeData[]) => { rows: WorktreeData[]; value: T },
+  decide: DecideWorktreeList<T>,
 ): Promise<T> {
   return withStorageAdmission(
     [{ namespace: 'worktree_list', writer: 'desktop_cli' }],
@@ -100,7 +105,7 @@ export function updateCliWorktreeListRepository<T>(
             throw new WorktreeRegistryUnreadableError(
               previous.authority === 'unreadable' ? previous.error : undefined,
             );
-          const decided = decide(
+          const decided = await decide(
             previous.authority === 'ok' ? previous.worktrees : [],
           );
           await worktreeListRepository.replace(

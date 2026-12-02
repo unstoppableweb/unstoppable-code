@@ -306,6 +306,11 @@ export function getBotProposalsFilePath(): string {
   return join(getDataDir(), 'bot-proposals.json');
 }
 
+/** The project tasks each Bot monitors (BOTS-21). */
+export function getBotMonitorsFilePath(): string {
+  return join(getDataDir(), 'bot-monitors.json');
+}
+
 /** What each Bot chat's provider session started with (CAN-8236). */
 export function getBotChatMemorySessionsFilePath(): string {
   return join(getDataDir(), 'bot-chat-memory-sessions.json');

@@ -133,6 +133,10 @@ import {
   saveInstallUpdateEmailPreference,
 } from '../canopy-cloud/install-update-email-preference';
 import {
+  loadArtifactShareEmailPreference,
+  saveArtifactShareEmailPreference,
+} from '../canopy-cloud/artifact-share-email-preference';
+import {
   invalidateMobileActivationCache,
   probeMobileActivation,
 } from '../canopy-cloud/mobile-activation';
@@ -189,7 +193,10 @@ import {
   parseDigestPreferences,
 } from '@canopy/protocol/digests';
 import {
+  parseArtifactShareEmailPreference,
   parseInstallUpdateEmailPreference,
+  type ArtifactShareEmailPreference,
+  type ArtifactShareEmailPreferenceState,
   type InstallUpdateEmailPreference,
 } from '@canopy/protocol/account-notifications';
 import {
@@ -2798,6 +2805,31 @@ export function registerSettingsHandlers(runtime: {
         throw new Error('Invalid install update email preference.');
       }
       return saveInstallUpdateEmailPreference(parsed);
+    },
+  );
+
+  // A local-only build never reaches the cloud here: the cloud client reads
+  // it as "not configured" before any request, so the load answers
+  // unavailable and the save rejects, as the install-update handlers do.
+  registerIpcHandler(
+    IPC_CHANNELS.settingsLoadArtifactShareEmailPreference,
+    async (): Promise<ArtifactShareEmailPreferenceState> =>
+      loadArtifactShareEmailPreference(),
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.settingsSaveArtifactShareEmailPreference,
+    async (
+      _event,
+      preference: unknown,
+    ): Promise<ArtifactShareEmailPreference> => {
+      // Validate the renderer payload before an authenticated PATCH, and
+      // reject: a substituted default would overwrite the real choice.
+      const parsed = parseArtifactShareEmailPreference(preference);
+      if (!parsed) {
+        throw new Error('Invalid artifact share email preference.');
+      }
+      return saveArtifactShareEmailPreference(parsed);
     },
   );
 

@@ -93,8 +93,19 @@ import {
   removeCodexMarketplace,
   resolveCodexPluginInstallRoots,
   refreshCuratedCodexPlugins,
+  upgradeCodexMarketplace,
+  uninstallCodexPlugin,
+  installCodexPlugin,
 } from '../codex-marketplace-service';
 import { materializeCodexPluginsOffMain } from '../codex-plugin-materialization-runner';
+import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
+import {
+  refreshMarketplacesForCaller,
+  registerPluginHandlers,
+} from '../plugin-handlers';
+import { isCustomizeDiscoveryEnabledInMain } from '../../lib/customize-discovery-enabled';
+import type { PluginMarketplaceEntry } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginMarketplaceEntry';
+import type { PluginSummary } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginSummary';
 import type * as CodexAvailability from '../../codex/codex-executable-availability';
 import { readInstalledItemPolicy } from '../../installed-items/installed-item-policy';
 import {
@@ -126,6 +137,19 @@ import {
   type InstalledItemRecord,
   type InstalledItemStatusPort,
 } from '../../installed-items/installed-item-status-service';
+
+let mockLoadCacheOnly: (() => Promise<unknown>) | undefined;
+let mockLoad: (() => Promise<unknown>) | undefined;
+jest.mock('../../ipc/register', () => ({
+  registerIpcHandler: (
+    channel: string,
+    handler: () => Promise<unknown>,
+  ): void => {
+    if (channel === PLUGINS_CHANNELS.LOAD_CACHE_ONLY)
+      mockLoadCacheOnly = handler;
+    if (channel === PLUGINS_CHANNELS.LOAD) mockLoad = handler;
+  },
+}));
 
 const lookupMock = jest.fn<Promise<LookupAddress[]>, [string]>();
 const codexPluginListRequest = jest.fn<
@@ -182,8 +206,13 @@ jest.mock('../codex-marketplace-service', () => ({
   resolveCodexPluginInstallRoots: jest.fn(),
   upgradeCodexMarketplace: jest.fn(),
   installCodexPlugin: jest.fn(),
+  uninstallCodexPlugin: jest.fn(),
+  readCodexMarketplaceInstallMetadata: jest.fn(),
   listCodexPlugins: jest.fn(),
   refreshCuratedCodexPlugins: jest.fn(),
+}));
+jest.mock('../../lib/customize-discovery-enabled', () => ({
+  isCustomizeDiscoveryEnabledInMain: jest.fn(),
 }));
 // Pass-through by default; a test opts into the real executable pre-check.
 const mockCodexAvailability = { real: false };
@@ -775,6 +804,8 @@ beforeEach(() => {
   jest
     .mocked(readPreferencesFile)
     .mockResolvedValue({ ...DEFAULT_PREFERENCES });
+  // New Customize is off unless a test turns it on: off is develop's behavior.
+  jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(false);
 });
 /**
  * Removes a test's temporary tree. A file written into it as the tree is
@@ -3568,6 +3599,7 @@ test('native Codex marketplace display metadata is narrowed before publication',
       },
     ],
     unresolved: [],
+    marketplaceLoadErrors: [],
   });
   const result = await refreshMarketplaces();
   expect(result.error).toBeUndefined();
@@ -3794,13 +3826,36 @@ test('healthy reinstall publishes readable documents and retires only the prior 
 describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
   const head = 'a'.repeat(40);
   let marketplaceRoot: string;
+  /*
+   * Each isolated lifetime evaluates the plugin service's module graph afresh,
+   * about 0.65 s on a laptop. A test that simulates restarts needs one per
+   * lifetime it proves, and three of them went past Jest's 5 s default on a
+   * busy 6-worker CI runner (CAN-8484), so a test that starts more than one
+   * gets that 5 s default for each lifetime it starts.
+   */
+  const lifetimesInFlight = new Set<Promise<void>>();
+  /** Starts a fresh module lifetime that teardown waits for. */
+  function inIsolatedLifetime(lifetime: () => Promise<void>): Promise<void> {
+    const running = jest.isolateModulesAsync(lifetime);
+    lifetimesInFlight.add(running);
+    const finished = (): void => {
+      lifetimesInFlight.delete(running);
+    };
+    void running.then(finished, finished);
+    return running;
+  }
   beforeEach(() => {
     marketplaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-'));
   });
   afterEach(async () => {
+    // A body that outlived its timeout keeps running. Let its lifetimes, and
+    // any it starts next, finish while this test's data directory is still
+    // current, so they never write into the next test's.
+    while (lifetimesInFlight.size > 0)
+      await Promise.allSettled([...lifetimesInFlight]);
     await settleDetachedWork();
     removeTempTree(marketplaceRoot);
-  });
+  }, 15_000);
   function cloneFixture(installedName = 'p'): void {
     jest.mocked(getHeadCommitSha).mockResolvedValue(head);
     jest.mocked(cloneRepo).mockImplementation((_url, dir) => {
@@ -3860,9 +3915,11 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       .mocked(addCodexMarketplace)
       .mockResolvedValue({ accepted: false, error: 'not supported' });
     // Update scans Codex by the existing marketplace name even after a rejected add.
-    jest
-      .mocked(resolveCodexPluginInstallRoots)
-      .mockResolvedValue({ locations: [], unresolved: [] });
+    jest.mocked(resolveCodexPluginInstallRoots).mockResolvedValue({
+      locations: [],
+      unresolved: [],
+      marketplaceLoadErrors: [],
+    });
     jest
       .mocked(runClaudeCliProcessOffMain)
       .mockResolvedValue({ stdout: '', stderr: '' });
@@ -3946,6 +4003,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     jest.mocked(providers.resolveCodexPluginInstallRoots).mockResolvedValue({
       locations: [],
       unresolved: [],
+      marketplaceLoadErrors: [],
     });
     const cli = await import('../../agents/claude-process-host-runner');
     jest.mocked(cli.runClaudeCliProcessOffMain).mockResolvedValue({
@@ -4013,7 +4071,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     fs.mkdirSync(copy, { recursive: true });
     const retired = [{ cachePath: copy, retiredAt: '2000-01-01T00:00:00Z' }];
     write({ version: 1, entries: {}, retired }, indexPath);
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       const { readPluginCatalog: readSnapshot } =
         await import('@canopy/execution-engine/node/plugins/catalog-read-health');
       const snapshot = baseCatalog();
@@ -4026,10 +4084,10 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       expect(index().retired).toEqual(retired);
     });
     // A fresh lifetime without the observation must still reclaim it.
-    await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+    await inIsolatedLifetime(refreshedInIsolatedLifetime);
     expect(fs.existsSync(copy)).toBe(false);
     expect(index().retired).toEqual([]);
-  });
+  }, 10_000);
 
   test('a queued automatic repair yields to a same-entry restricted reinstall', async () => {
     const source = 'https://github.com/owner/p';
@@ -4507,7 +4565,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       // Accepted gap: the user-install record is in-process only, so a fresh
       // lifetime repairs as develop did instead of adopting. The repair still
       // never skips the plugin, and clones at the policy the slot records.
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         const git = await import('../../lib/git');
         jest.mocked(git.getHeadCommitSha).mockResolvedValue(head);
         jest.mocked(git.cloneRepo).mockImplementation((_url, dir) => {
@@ -4600,7 +4658,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     fs.rmSync(oldCopy, { recursive: true, force: true });
     await settleDetachedWork();
     lookupMock.mockClear();
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       const git = await import('../../lib/git');
       jest.mocked(git.getHeadCommitSha).mockResolvedValue(head);
       jest.mocked(git.cloneRepo).mockImplementation((_url, dir) => {
@@ -5149,7 +5207,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         },
         indexPath,
       );
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         await refreshedInIsolatedLifetime();
         const { readPluginCatalogHealth: read } =
           await import('../plugin-service');
@@ -5164,9 +5222,10 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         expect(fs.existsSync(copy)).toBe(true);
       });
       marketplaceFixture('owner/p');
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
       expect(fs.existsSync(copy)).toBe(false);
     },
+    10_000,
   );
 
   test('uninstall retires a catalog-only copy, then a fresh lifetime reclaims it after grace', async () => {
@@ -5184,7 +5243,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     expect(typeof retired?.[0].retiredAt).toBe('string');
     expect(catalog().marketplaces[0].plugins[0].cachePath).toBeUndefined();
     expect(fs.existsSync(copy)).toBe(true);
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
     });
     expect(fs.existsSync(copy)).toBe(true);
@@ -5194,7 +5253,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     try {
       await refreshed();
       expect(fs.existsSync(copy)).toBe(true);
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         await refreshedInIsolatedLifetime();
       });
       expect(fs.existsSync(copy)).toBe(false);
@@ -5202,7 +5261,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     } finally {
       clock.mockRestore();
     }
-  });
+  }, 10_000);
 
   test.each(['rejected', 'uncertain'])(
     'uninstall that only retires a copy still clears the catalog when the index write is %s',
@@ -5308,7 +5367,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       .spyOn(Date, 'now')
       .mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
     try {
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         await refreshedInIsolatedLifetime();
       });
       expect(fs.existsSync(bound)).toBe(false);
@@ -6005,7 +6064,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         .spyOn(Date, 'now')
         .mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
       try {
-        await jest.isolateModulesAsync(async () => {
+        await inIsolatedLifetime(async () => {
           await refreshedInIsolatedLifetime();
         });
       } finally {
@@ -6080,7 +6139,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         .spyOn(Date, 'now')
         .mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
       try {
-        await jest.isolateModulesAsync(async () => {
+        await inIsolatedLifetime(async () => {
           await refreshedInIsolatedLifetime();
         });
       } finally {
@@ -6986,7 +7045,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       .spyOn(Date, 'now')
       .mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
     try {
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
     } finally {
       clock.mockRestore();
     }
@@ -7461,12 +7520,13 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         },
         file,
       );
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
       expect(fs.existsSync(unused)).toBe(true);
       fs.writeFileSync(file, before);
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
       expect(fs.existsSync(unused)).toBe(false);
     },
+    10_000,
   );
 
   test.each([
@@ -7565,7 +7625,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         path.join(root, 'plugins', 'installed_plugins.json'),
       );
       // Observed references outlive a refresh; keep them out of later cases.
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
       expect(fs.existsSync(unused)).toBe(protects);
     },
   );
@@ -7576,9 +7636,11 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       // No external marketplace: its provider rechecks would advance the
       // generation and stale a memo warmed before them.
       write({ ...baseCatalog(), marketplaces: [] });
-      jest
-        .mocked(resolveCodexPluginInstallRoots)
-        .mockResolvedValue({ locations: [], unresolved: [] });
+      jest.mocked(resolveCodexPluginInstallRoots).mockResolvedValue({
+        locations: [],
+        unresolved: [],
+        marketplaceLoadErrors: [],
+      });
       jest
         .mocked(runClaudeCliProcessOffMain)
         .mockResolvedValue({ stdout: '', stderr: '' });
@@ -10106,7 +10168,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       expect(index().retired).not.toContainEqual(
         expect.objectContaining({ cachePath: copy }),
       );
-      await jest.isolateModulesAsync(refreshedInIsolatedLifetime);
+      await inIsolatedLifetime(refreshedInIsolatedLifetime);
       expect(index().entries[key]).toEqual(binding);
       expect(fs.readFileSync(path.join(copy, 'payload'), 'utf8')).toBe('keep');
       expect(fs.existsSync(unused)).toBe(false);
@@ -10354,7 +10416,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     marketplaceFixture('owner/p');
     await refreshed();
     expect(fs.existsSync(first)).toBe(true);
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
     });
     expect(fs.existsSync(first)).toBe(false);
@@ -10438,7 +10500,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       },
       indexPath,
     );
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       const { readPluginCatalogHealth: readSnapshot } =
         await import('../plugin-service');
       await refreshedInIsolatedLifetime();
@@ -10461,13 +10523,13 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       expect(fs.existsSync(unused)).toBe(true);
     });
     // Uncertainty disables deletion for the lifetime, not refresh. Restart can sweep again.
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
     });
     expect(fs.readFileSync(path.join(copy, 'payload'), 'utf8')).toBe('source');
     expect(fs.existsSync(unused)).toBe(false);
     expect(index().retired?.map((entry) => entry.cachePath)).toEqual([copy]);
-  });
+  }, 10_000);
   test.each(['file:///%ZZ'])(
     'an unmappable local source %s skips cleanup without blocking refresh or uninstall',
     async (sourceUrl) => {
@@ -10481,7 +10543,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       write(baseCatalog());
       write({ version: 1, entries, retired }, indexPath);
       // Unknown references disable cleanup only, not ordinary mutations.
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         const service = await import('../plugin-service');
         await service.sweepRetiredPluginCopies();
         expect(fs.existsSync(copy)).toBe(true);
@@ -10560,21 +10622,21 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     }
 
     retireCopy();
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await observeSource('encoded-separator');
     });
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
       expect(fs.existsSync(copy)).toBe(false);
       // Prove reclamation before uncertainty can mask the known-path control.
       retireCopy();
       await observeSource('unmappable');
     });
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
     });
     expect(fs.existsSync(copy)).toBe(false);
-  });
+  }, 15_000);
 
   test('a reader in another process protects the copy it observed until it exits (CAN-7843)', async () => {
     marketplaceFixture('owner/p');
@@ -10624,7 +10686,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       write(baseCatalog());
       const retired = [{ cachePath: copy, retiredAt: '2000-01-01T00:00:00Z' }];
       write({ version: 1, entries: {}, retired }, indexPath);
-      await jest.isolateModulesAsync(async () => {
+      await inIsolatedLifetime(async () => {
         await refreshedInIsolatedLifetime();
         expect(fs.readFileSync(path.join(copy, 'payload'), 'utf8')).toBe(
           'keep',
@@ -10820,10 +10882,10 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     }
 
     retireCopy();
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await observeHistory('outside');
     });
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
       expect(fs.existsSync(copy)).toBe(false);
       expect(fs.existsSync(active)).toBe(true);
@@ -10831,12 +10893,12 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
       retireCopy();
       await observeHistory('managed');
     });
-    await jest.isolateModulesAsync(async () => {
+    await inIsolatedLifetime(async () => {
       await refreshedInIsolatedLifetime();
     });
     expect(fs.existsSync(copy)).toBe(false);
     expect(fs.existsSync(active)).toBe(true);
-  });
+  }, 15_000);
 
   test.each(['invalid-utf8'])(
     'refresh cleanup respects references and skips %s preimages and unsafe candidates',
@@ -11060,9 +11122,11 @@ describe('admitted catalog publication and operation lifetimes (CAN-4481)', () =
       .mocked(addCodexMarketplace)
       .mockResolvedValue({ accepted: false, error: 'not supported' });
     jest.mocked(removeCodexMarketplace).mockResolvedValue({ accepted: true });
-    jest
-      .mocked(resolveCodexPluginInstallRoots)
-      .mockResolvedValue({ locations: [], unresolved: [] });
+    jest.mocked(resolveCodexPluginInstallRoots).mockResolvedValue({
+      locations: [],
+      unresolved: [],
+      marketplaceLoadErrors: [],
+    });
     jest
       .mocked(runClaudeCliProcessOffMain)
       .mockResolvedValue({ stdout: '', stderr: '' });
@@ -11977,5 +12041,1090 @@ describe('admitted catalog publication and operation lifetimes (CAN-4481)', () =
     expect(refreshInvocableInventoryAfterMutation).toHaveBeenCalledWith(
       'plugin-catalog:settled-change',
     );
+  });
+});
+
+describe('Codex-official install status is read only from the listing the row was built from (CAN-7546)', () => {
+  const OFFICIAL = 'openai-curated';
+  const PLUGIN = 'outlook-calendar';
+
+  function summary(
+    name: string,
+    over: Partial<PluginSummary> = {},
+  ): PluginSummary {
+    return {
+      id: `${name}@${OFFICIAL}`,
+      remotePluginId: null,
+      version: null,
+      localVersion: null,
+      name,
+      shareContext: null,
+      source: { type: 'remote' },
+      installed: false,
+      installedAt: null,
+      enabled: false,
+      installPolicy: 'AVAILABLE',
+      installPolicySource: null,
+      mustShowInstallationInterstitial: null,
+      authPolicy: 'ON_USE',
+      availability: 'AVAILABLE',
+      disabledReason: null,
+      eligiblePlanTypes: null,
+      interface: null,
+      keywords: [],
+      ...over,
+    };
+  }
+  function entry(
+    plugins: PluginSummary[],
+    over: Partial<PluginMarketplaceEntry> = {},
+  ): PluginMarketplaceEntry {
+    return {
+      name: OFFICIAL,
+      path: path.join(
+        root,
+        'official',
+        '.agents',
+        'plugins',
+        'marketplace.json',
+      ),
+      interface: null,
+      plugins,
+      ...over,
+    };
+  }
+  function list(
+    marketplaces: PluginMarketplaceEntry[],
+    marketplaceLoadErrors: { marketplacePath: string; message: string }[] = [],
+  ): Awaited<ReturnType<typeof listCodexPlugins>> {
+    return { marketplaces, marketplaceLoadErrors, featuredPluginIds: [] };
+  }
+  function seed(): void {
+    // A fresh provider stamp keeps the refresh from shelling out to providers.
+    const cache = healthy();
+    cache.lastProviderRefreshAt = new Date().toISOString();
+    write(cache);
+    jest.mocked(resolveCodexPluginInstallRoots).mockImplementation((name) =>
+      Promise.resolve({
+        locations: [
+          {
+            pluginName: PLUGIN,
+            marketplaceName: name,
+            installRoot: pluginPath,
+          },
+        ],
+        unresolved: [],
+        marketplaceLoadErrors: [],
+      }),
+    );
+  }
+  function officialRow(
+    result: Awaited<ReturnType<typeof refreshMarketplaces>>,
+  ): PluginsCache['marketplaces'][number]['plugins'][number] | undefined {
+    return result.data?.marketplaces
+      .find((row) => row.id === OFFICIAL)
+      ?.plugins.find((row) => row.name === PLUGIN);
+  }
+  async function refreshWith(
+    listing: Awaited<ReturnType<typeof listCodexPlugins>>,
+    flagOn = true,
+  ): ReturnType<typeof refreshMarketplaces> {
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(flagOn);
+    jest.mocked(listCodexPlugins).mockResolvedValue(listing);
+    return refreshMarketplacesForCaller(undefined, undefined, {
+      includeCodexOfficialStatus: true,
+    });
+  }
+  function officialRowFromDisk():
+    | PluginsCache['marketplaces'][number]['plugins'][number]
+    | undefined {
+    const current = readPluginCatalogHealth();
+    if (current.state !== 'valid') throw new Error('catalog did not decode');
+    return current.data.marketplaces
+      .find((row) => row.id === OFFICIAL)
+      ?.plugins.find((row) => row.name === PLUGIN);
+  }
+
+  beforeEach(seed);
+
+  test.each([
+    [
+      'installed and enabled',
+      { installed: true, enabled: true, localVersion: '1.2.0' },
+      { available: true, installed: true, enabled: true, version: '1.2.0' },
+    ],
+    [
+      'not installed',
+      { installed: false, enabled: false },
+      { available: true, installed: false, enabled: false },
+    ],
+  ])(
+    '%s is stated by the listing and returned, never saved',
+    async (_label, over, expected) => {
+      // A load error under another root does not hide the status.
+      const result = await refreshWith(
+        list(
+          [entry([summary(PLUGIN, over)])],
+          [
+            {
+              marketplacePath: path.join(root, 'elsewhere', 'marketplace.json'),
+              message: 'broken',
+            },
+          ],
+        ),
+      );
+      expect(result.error).toBeUndefined();
+      const status = officialRow(result)?.globalInstallStatus;
+      expect(status?.codex).toEqual(expected);
+      expect(status?.claude).toBeUndefined();
+      expect(status?.checkedAt).toBeTruthy();
+      expect(officialRowFromDisk()).toBeDefined();
+      expect(officialRowFromDisk()?.globalInstallStatus).toBeUndefined();
+    },
+  );
+
+  test('renderer refresh and its completion read use different projections of the same catalog', async () => {
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+    jest
+      .mocked(listCodexPlugins)
+      .mockResolvedValue(list([entry([installed()])]));
+    let completionRead: ReturnType<typeof loadMarketplaces> | undefined;
+    const refreshed = await refreshMarketplacesForCaller(
+      undefined,
+      (progress) => {
+        if (progress.operation === 'refresh' && progress.status === 'complete')
+          completionRead = loadMarketplaces();
+      },
+      { includeCodexOfficialStatus: true },
+    );
+    if (!completionRead) throw new Error('Refresh completion was not sent');
+    const completed = officialRow(await completionRead);
+    expect(completed).toBeDefined();
+    expect(completed?.globalInstallStatus).toBeUndefined();
+    expect(officialRow(refreshed)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+    expect(fs.readFileSync(catalogPath, 'utf8')).not.toContain(
+      'globalInstallStatus',
+    );
+    for (const read of [
+      loadMarketplaces,
+      loadMarketplacesCacheOnly,
+      loadMarketplacesForPresentation,
+    ]) {
+      const result = await read();
+      expect(officialRow(result)).toBeDefined();
+      expect(officialRow(result)?.globalInstallStatus).toBeUndefined();
+    }
+  });
+
+  test('a cache-only IPC read during refresh preserves the listing status', async () => {
+    registerPluginHandlers();
+    const load = mockLoadCacheOnly;
+    if (!load) throw new Error('Missing cache-only load handler');
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+    const listed = list([entry([installed()])]);
+    jest
+      .mocked(listCodexPlugins)
+      .mockResolvedValue(listed)
+      .mockImplementationOnce(async () => {
+        expect(await load()).toMatchObject({ success: true });
+        return listed;
+      });
+    const refreshed = await refreshMarketplacesForCaller(undefined, undefined, {
+      includeCodexOfficialStatus: true,
+    });
+    expect(officialRow(refreshed)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+  });
+
+  // Only a committed catalog change overtakes a refresh. A read, even an
+  // ordinary load another window sends, leaves its listing status standing.
+  test.each(['while the listing is read', 'after the refresh completed'])(
+    'a catalog read in another window %s keeps the listing status',
+    async (when) => {
+      registerPluginHandlers();
+      const load = mockLoad;
+      if (!load) throw new Error('Missing load handler');
+      jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+      const listed = list([entry([installed()])]);
+      jest.mocked(listCodexPlugins).mockResolvedValue(listed);
+      const runtime = await import('../harness-install-runtime');
+      const resync = jest.spyOn(runtime, 'resyncHarnessInstallsAfterUpdate');
+      if (when === 'while the listing is read')
+        jest.mocked(listCodexPlugins).mockImplementationOnce(async () => {
+          expect(await load()).toMatchObject({ success: true });
+          return listed;
+        });
+      else
+        resync.mockImplementationOnce(async () => {
+          expect(await load()).toMatchObject({ success: true });
+        });
+      try {
+        const refreshed = await refreshMarketplacesForCaller(
+          'always',
+          undefined,
+          { includeCodexOfficialStatus: true },
+        );
+        expect(
+          officialRow(refreshed)?.globalInstallStatus?.codex?.installed,
+        ).toBe(true);
+      } finally {
+        resync.mockRestore();
+      }
+    },
+  );
+
+  test('a catalog published after the refresh is what the refresh returns', async () => {
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+    jest
+      .mocked(listCodexPlugins)
+      .mockResolvedValue(list([entry([installed()])]));
+    const runtime = await import('../harness-install-runtime');
+    const resync = jest
+      .spyOn(runtime, 'resyncHarnessInstallsAfterUpdate')
+      .mockImplementationOnce(async () => {
+        const current = readPluginCatalogHealth();
+        if (current.state !== 'valid')
+          throw new Error('catalog did not decode');
+        const next = structuredClone(current.data);
+        next.marketplaces = next.marketplaces.filter(
+          ({ id }) => id === OFFICIAL,
+        );
+        await publishPluginCatalog(next);
+      });
+    try {
+      const refreshed = await refreshMarketplacesForCaller(
+        'always',
+        undefined,
+        { includeCodexOfficialStatus: true },
+      );
+      const served = readPluginCatalogHealth();
+      if (served.state !== 'valid') throw new Error('catalog did not decode');
+      expect(refreshed.success).toBe(true);
+      expect(refreshed.data?.marketplaces.map(({ id }) => id)).toEqual(
+        served.data.marketplaces.map(({ id }) => id),
+      );
+      expect(officialRow(refreshed)).toBeDefined();
+      expect(officialRow(refreshed)?.globalInstallStatus).toBeUndefined();
+    } finally {
+      resync.mockRestore();
+    }
+  });
+
+  test.each(['publication', 'provider effect'])(
+    'a %s while served harness installs are read overtakes the refresh',
+    async (change) => {
+      jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+      jest
+        .mocked(listCodexPlugins)
+        .mockResolvedValue(list([entry([installed()])]));
+      const { itemHarnessInstallStore } =
+        await import('../harness-install-runtime');
+      const read = itemHarnessInstallStore.read.bind(itemHarnessInstallStore);
+      let completed = false;
+      let changed = false;
+      const spy = jest
+        .spyOn(itemHarnessInstallStore, 'read')
+        .mockImplementation(async () => {
+          const records = await read();
+          if (completed && !changed) {
+            changed = true;
+            if (change === 'provider effect') notePluginCatalogEffects();
+            else {
+              const current = readPluginCatalogHealth();
+              if (current.state !== 'valid')
+                throw new Error('catalog did not decode');
+              const next = structuredClone(current.data);
+              next.marketplaces = next.marketplaces.filter(
+                ({ id }) => id === OFFICIAL,
+              );
+              await publishPluginCatalog(next);
+            }
+          }
+          return records;
+        });
+      try {
+        const refreshed = await refreshMarketplacesForCaller(
+          undefined,
+          (progress) => {
+            if (
+              progress.operation === 'refresh' &&
+              progress.status === 'complete'
+            )
+              completed = true;
+          },
+          { includeCodexOfficialStatus: true },
+        );
+        expect(changed).toBe(true);
+        const served = readPluginCatalogHealth();
+        if (served.state !== 'valid') throw new Error('catalog did not decode');
+        expect(refreshed.success).toBe(true);
+        expect(refreshed.data?.marketplaces.map(({ id }) => id)).toEqual(
+          served.data.marketplaces.map(({ id }) => id),
+        );
+        expect(officialRow(refreshed)).toBeDefined();
+        expect(officialRow(refreshed)?.globalInstallStatus).toBeUndefined();
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  // The overtaken refresh's own answer is a served catalog, so a change that
+  // commits while its harness records are read overtakes that answer too.
+  test('a publication while an overtaken refresh reads harness installs is not returned stale', async () => {
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+    jest
+      .mocked(listCodexPlugins)
+      .mockResolvedValue(list([entry([installed()])]));
+    const { itemHarnessInstallStore } =
+      await import('../harness-install-runtime');
+    const read = itemHarnessInstallStore.read.bind(itemHarnessInstallStore);
+    let completed = false;
+    let readsAfterCompletion = 0;
+    const spy = jest
+      .spyOn(itemHarnessInstallStore, 'read')
+      .mockImplementation(async () => {
+        const records = await read();
+        if (!completed) return records;
+        readsAfterCompletion += 1;
+        if (readsAfterCompletion === 1) notePluginCatalogEffects();
+        if (readsAfterCompletion === 2) {
+          const current = readPluginCatalogHealth();
+          if (current.state !== 'valid')
+            throw new Error('catalog did not decode');
+          const next = structuredClone(current.data);
+          next.marketplaces = next.marketplaces.filter(
+            ({ id }) => id === OFFICIAL,
+          );
+          await publishPluginCatalog(next);
+        }
+        return records;
+      });
+    try {
+      const refreshed = await refreshMarketplacesForCaller(
+        undefined,
+        (progress) => {
+          if (
+            progress.operation === 'refresh' &&
+            progress.status === 'complete'
+          )
+            completed = true;
+        },
+        { includeCodexOfficialStatus: true },
+      );
+      expect(readsAfterCompletion).toBeGreaterThanOrEqual(2);
+      const served = readPluginCatalogHealth();
+      if (served.state !== 'valid') throw new Error('catalog did not decode');
+      expect(served.data.marketplaces.map(({ id }) => id)).toEqual([OFFICIAL]);
+      expect(refreshed.success).toBe(true);
+      expect(refreshed.data?.marketplaces.map(({ id }) => id)).toEqual([
+        OFFICIAL,
+      ]);
+      expect(officialRow(refreshed)?.globalInstallStatus).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  // Codex 0.169 and later name the official catalog openai-api-curated when
+  // signed out (CAN-8488).
+  test('the signed-out official catalog states its listing status', async () => {
+    const SIGNED_OUT = 'openai-api-curated';
+    const result = await refreshWith(
+      list([
+        entry(
+          [summary(PLUGIN, { id: `${PLUGIN}@${SIGNED_OUT}`, installed: true })],
+          {
+            name: SIGNED_OUT,
+          },
+        ),
+      ]),
+    );
+    expect(result.error).toBeUndefined();
+    const row = result.data?.marketplaces
+      .find(({ id }) => id === SIGNED_OUT)
+      ?.plugins.find(({ name }) => name === PLUGIN);
+    expect(row).toBeDefined();
+    expect(row?.globalInstallStatus?.codex?.installed).toBe(true);
+  });
+
+  // The rescan's own plugin/installed read can fail to load a catalog that
+  // plugin/list read. That catalog's status is then unknown; its row stays.
+  test('a plugin/installed load error hides only the status of the catalog it is in, until it clears', async () => {
+    const SIGNED_OUT = 'openai-api-curated';
+    const signedOutRoot = path.join(root, 'signed-out');
+    const officialError = {
+      marketplacePath: path.join(
+        root,
+        'official',
+        '.agents',
+        'plugins',
+        'marketplace.json',
+      ),
+      message: 'failed to load',
+    };
+    const resolveWith = (
+      marketplaceLoadErrors: (typeof officialError)[],
+    ): void => {
+      jest.mocked(resolveCodexPluginInstallRoots).mockImplementation((name) =>
+        Promise.resolve({
+          locations: [
+            {
+              pluginName: PLUGIN,
+              marketplaceName: name,
+              installRoot: pluginPath,
+            },
+          ],
+          unresolved: [],
+          marketplaceLoadErrors,
+        }),
+      );
+    };
+    const listing = list([
+      entry([installed()]),
+      entry(
+        [summary(PLUGIN, { id: `${PLUGIN}@${SIGNED_OUT}`, installed: true })],
+        {
+          name: SIGNED_OUT,
+          path: path.join(
+            signedOutRoot,
+            '.agents',
+            'plugins',
+            'marketplace.json',
+          ),
+        },
+      ),
+    ]);
+    const signedOutRow = (
+      result: Awaited<ReturnType<typeof refreshMarketplaces>>,
+    ): PluginsCache['marketplaces'][number]['plugins'][number] | undefined =>
+      result.data?.marketplaces
+        .find(({ id }) => id === SIGNED_OUT)
+        ?.plugins.find(({ name }) => name === PLUGIN);
+
+    resolveWith([officialError]);
+    const failed = await refreshWith(listing);
+    expect(failed.error).toBeUndefined();
+    expect(officialRow(failed)).toBeDefined();
+    expect(officialRow(failed)?.globalInstallStatus).toBeUndefined();
+    expect(signedOutRow(failed)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+
+    resolveWith([]);
+    const retried = await refreshWith(listing);
+    expect(officialRow(retried)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+    expect(signedOutRow(retried)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+  });
+
+  // The status belongs to New Customize, so the flag is read again before the
+  // refresh answers.
+  test.each([
+    ['off while plugin/list is pending', [false], false],
+    ['off while harness installs are resynced', [true, false], false],
+    ['off and on again during the refresh', [false, true], true],
+  ] as const)(
+    'Labs flag turned %s',
+    async (_label, laterStates, statusShown) => {
+      const flag = { on: true };
+      jest
+        .mocked(isCustomizeDiscoveryEnabledInMain)
+        .mockImplementation(() => Promise.resolve(flag.on));
+      const listed = list([entry([installed()])]);
+      jest.mocked(listCodexPlugins).mockImplementation(() => {
+        flag.on = laterStates[0];
+        return Promise.resolve(listed);
+      });
+      const runtime = await import('../harness-install-runtime');
+      const resync = jest
+        .spyOn(runtime, 'resyncHarnessInstallsAfterUpdate')
+        .mockImplementationOnce(() => {
+          flag.on = laterStates[1] ?? flag.on;
+          return Promise.resolve();
+        });
+      try {
+        const refreshed = await refreshMarketplacesForCaller(
+          'always',
+          undefined,
+          { includeCodexOfficialStatus: true },
+        );
+        expect(refreshed.success).toBe(true);
+        expect(officialRow(refreshed)).toBeDefined();
+        if (statusShown)
+          expect(
+            officialRow(refreshed)?.globalInstallStatus?.codex?.installed,
+          ).toBe(true);
+        else
+          expect(officialRow(refreshed)?.globalInstallStatus).toBeUndefined();
+      } finally {
+        resync.mockRestore();
+      }
+    },
+  );
+
+  test('Disable invalidates a renderer refresh delayed during harness resync', async () => {
+    const { installedItemService } =
+      await import('../../installed-items/installed-item-service');
+    let stored: Awaited<ReturnType<typeof readPreferencesFile>> = {
+      ...DEFAULT_PREFERENCES,
+    };
+    jest.mocked(readPreferencesFile).mockImplementation(() => {
+      return Promise.resolve(stored);
+    });
+    jest.mocked(updatePreferencesFile).mockImplementation(async (update) => {
+      stored = { ...stored, ...(await update(stored)) };
+      return stored;
+    });
+    // No Claude install: the item service reads its (empty) Claude state.
+    fs.mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    write(
+      { version: 2, plugins: {} },
+      path.join(root, 'plugins', 'installed_plugins.json'),
+    );
+    write({}, path.join(root, 'settings.json'));
+    await refreshWith(
+      list([entry([summary(PLUGIN, { installed: true, enabled: true })])]),
+    );
+    const runtime = await import('../harness-install-runtime');
+    const waiting = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const resync = jest
+      .spyOn(runtime, 'resyncHarnessInstallsAfterUpdate')
+      .mockImplementationOnce(() => {
+        waiting.resolve();
+        return proceed.promise;
+      });
+    const refresh = refreshMarketplacesForCaller('always', undefined, {
+      includeCodexOfficialStatus: true,
+    });
+    await Promise.race([
+      waiting.promise,
+      refresh.then(() => {
+        throw new Error('Refresh did not reach harness resync');
+      }),
+    ]);
+    const target = {
+      kind: 'plugin',
+      marketplaceId: OFFICIAL,
+      pluginName: PLUGIN,
+    } as const;
+    jest.mocked(uninstallCodexPlugin).mockImplementation(() => {
+      jest
+        .mocked(listCodexPlugins)
+        .mockResolvedValue(list([entry([summary(PLUGIN)])]));
+      return Promise.resolve();
+    });
+    jest.mocked(installCodexPlugin).mockImplementation(() => {
+      jest
+        .mocked(listCodexPlugins)
+        .mockResolvedValue(
+          list([entry([summary(PLUGIN, { installed: true, enabled: true })])]),
+        );
+      return Promise.resolve({ authPolicy: 'ON_USE', appsNeedingAuth: [] });
+    });
+    try {
+      for (const status of ['disabled', 'active'] as const) {
+        const result = await installedItemService.setStatus({ target, status });
+        expect(result.errors).toEqual([]);
+        if (status === 'disabled') {
+          proceed.resolve();
+          const row = officialRow(await refresh);
+          expect(row).toBeDefined();
+          expect(row?.globalInstallStatus?.codex).toBeUndefined();
+        }
+        expect(officialRowFromDisk()).toBeDefined();
+        expect(officialRowFromDisk()?.globalInstallStatus).toBeUndefined();
+        expect(
+          officialRow(await loadMarketplacesCacheOnly())?.globalInstallStatus,
+        ).toBeUndefined();
+      }
+      expect(
+        jest.mocked(uninstallCodexPlugin).mock.calls.map(([id]) => id),
+      ).toEqual([`${PLUGIN}@${OFFICIAL}`]);
+      expect(installCodexPlugin).toHaveBeenCalledTimes(1);
+    } finally {
+      proceed.resolve();
+      resync.mockRestore();
+    }
+  });
+
+  test.each(['load', 'advisor'])(
+    'a cold %s read agrees with subsequent cached reads',
+    async (first) => {
+      write({ ...healthy(), lastRefreshed: '' });
+      jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+      jest
+        .mocked(listCodexPlugins)
+        .mockResolvedValue(list([entry([installed()])]));
+      const { mainAdvisorCatalogActionHost } =
+        await import('../../app-advisor/advisor-catalog-actions-host');
+      const advisor = mainAdvisorCatalogActionHost({
+        chatId: 'advisor-chat',
+        idempotencyKey: 'key',
+        getWindow: () => null,
+        requestUserAnswers: () => Promise.reject(new Error('not asked')),
+      });
+      if (first === 'advisor') {
+        const ids = await advisor.installedPluginEntryIds();
+        expect([...ids].filter((id) => id.includes(PLUGIN))).toEqual([]);
+      }
+      for (const read of [loadMarketplaces, loadMarketplacesCacheOnly]) {
+        const row = officialRow(await read());
+        expect(row).toBeDefined();
+        expect(row?.globalInstallStatus).toBeUndefined();
+      }
+      const ids = await advisor.installedPluginEntryIds();
+      expect([...ids].filter((id) => id.includes(PLUGIN))).toEqual([]);
+      const internalRefresh = await refreshMarketplacesForCaller(undefined);
+      expect(officialRow(internalRefresh)).toBeDefined();
+      expect(officialRow(internalRefresh)?.globalInstallStatus).toBeUndefined();
+    },
+  );
+
+  test('a status is never conflated by plugin name across catalogs', async () => {
+    const result = await refreshWith(
+      list([
+        entry([summary(PLUGIN, { installed: false })]),
+        entry([summary(PLUGIN, { installed: true })], {
+          name: 'other-catalog',
+          path: path.join(
+            root,
+            'other',
+            '.agents',
+            'plugins',
+            'marketplace.json',
+          ),
+        }),
+      ]),
+    );
+    expect(officialRow(result)?.globalInstallStatus?.codex?.installed).toBe(
+      false,
+    );
+    const other = result.data?.marketplaces.find(
+      (row) => row.id === 'other-catalog',
+    );
+    expect(other?.plugins.length).toBeGreaterThan(0);
+    for (const plugin of other?.plugins ?? [])
+      expect(plugin.globalInstallStatus).toBeUndefined();
+  });
+
+  const installed = (): PluginSummary => summary(PLUGIN, { installed: true });
+  const badInstalled = summary(PLUGIN);
+  Object.defineProperty(badInstalled, 'installed', { value: 'yes' });
+  test.each([
+    [
+      'two entries with the catalog name',
+      (): ReturnType<typeof list> =>
+        list([
+          entry([installed()]),
+          entry([installed()], {
+            path: path.join(
+              root,
+              'second',
+              '.agents',
+              'plugins',
+              'marketplace.json',
+            ),
+          }),
+        ]),
+    ],
+    [
+      'a load error inside the catalog root',
+      (): ReturnType<typeof list> =>
+        list(
+          [entry([installed()])],
+          [
+            {
+              marketplacePath: path.join(
+                root,
+                'official',
+                '.agents',
+                'plugins',
+                'api_marketplace.json',
+              ),
+              message: 'broken',
+            },
+          ],
+        ),
+    ],
+    [
+      'no path',
+      (): ReturnType<typeof list> =>
+        list([entry([installed()], { path: null })]),
+    ],
+    [
+      'two summaries named exactly the plugin',
+      (): ReturnType<typeof list> => list([entry([installed(), installed()])]),
+    ],
+    [
+      'a summary differing only by case',
+      (): ReturnType<typeof list> =>
+        list([entry([summary('Outlook-Calendar', { installed: true })])]),
+    ],
+    [
+      'an installed that is not a boolean',
+      (): ReturnType<typeof list> => list([entry([badInstalled])]),
+    ],
+  ])('%s leaves the row without a status', async (_label, build) => {
+    const result = await refreshWith(build());
+    // The row is still listed; only its status is unknown.
+    expect(officialRow(result)).toBeDefined();
+    expect(officialRow(result)?.globalInstallStatus).toBeUndefined();
+    expect(officialRowFromDisk()).toBeDefined();
+    expect(officialRowFromDisk()?.globalInstallStatus).toBeUndefined();
+  });
+
+  test('a catalog whose checkout has install metadata is not the official catalog', async () => {
+    fs.mkdirSync(path.join(root, 'official'), { recursive: true });
+    write(
+      { source: 'https://github.com/o/fork', source_type: 'git' },
+      path.join(root, 'official', '.codex-marketplace-install.json'),
+    );
+    const result = await refreshWith(list([entry([installed()])]));
+    expect(result.error).toBeUndefined();
+    expect(result.data).toBeDefined();
+    expect(officialRow(result)).toBeUndefined();
+    // The checkout's install metadata names the catalog by its source, so the
+    // listed plugin is present under that id and must be the row checked.
+    const fork = result.data?.marketplaces.find((row) => row.id === 'o/fork');
+    expect(fork).toBeDefined();
+    const forkPlugin = fork?.plugins.find((row) => row.name === PLUGIN);
+    expect(forkPlugin).toBeDefined();
+    expect(forkPlugin?.globalInstallStatus?.codex).toBeUndefined();
+    for (const marketplace of result.data?.marketplaces ?? [])
+      for (const plugin of marketplace.plugins)
+        expect(plugin.globalInstallStatus?.codex).toBeUndefined();
+  });
+
+  test('a failed list is unknown and a saved status is not reused or re-listed into', async () => {
+    const first = await refreshWith(list([entry([installed()])]));
+    expect(officialRow(first)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+    // The refresh's own listing fails; the scan then lists by itself and finds
+    // the plugin installed. That scan never answers, and the old status is gone.
+    jest
+      .mocked(listCodexPlugins)
+      .mockRejectedValueOnce(new Error('app-server down'))
+      .mockResolvedValue(list([entry([installed()])]));
+    const second = await refreshMarketplacesForCaller(undefined, undefined, {
+      includeCodexOfficialStatus: true,
+    });
+    expect(officialRow(second)).toBeDefined();
+    expect(officialRow(second)?.globalInstallStatus).toBeUndefined();
+    expect(officialRowFromDisk()?.globalInstallStatus).toBeUndefined();
+  });
+
+  test('an Update that re-lists never states a status', async () => {
+    const first = await refreshWith(list([entry([installed()])]));
+    expect(officialRow(first)?.globalInstallStatus?.codex?.installed).toBe(
+      true,
+    );
+    const updated = await updateMarketplace(OFFICIAL);
+    expect(updated.success).toBe(true);
+    expect(
+      updated.data?.plugins.find((row) => row.name === PLUGIN),
+    ).toBeDefined();
+    expect(
+      updated.data?.plugins.find((row) => row.name === PLUGIN)
+        ?.globalInstallStatus,
+    ).toBeUndefined();
+    expect(officialRowFromDisk()?.globalInstallStatus).toBeUndefined();
+  });
+
+  test('a row with a Claude facet gets no status', async () => {
+    fs.mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    const claudeRoot = path.join(root, 'claude-official');
+    fs.mkdirSync(path.join(claudeRoot, '.claude-plugin'), { recursive: true });
+    fs.mkdirSync(path.join(claudeRoot, PLUGIN));
+    write(
+      { name: OFFICIAL, plugins: [{ name: PLUGIN, source: `./${PLUGIN}` }] },
+      path.join(claudeRoot, '.claude-plugin', 'marketplace.json'),
+    );
+    write(
+      {
+        [OFFICIAL]: {
+          source: { source: 'github', repo: 'o/openai-curated' },
+          installLocation: claudeRoot,
+          lastUpdated: '',
+        },
+      },
+      path.join(root, 'plugins', 'known_marketplaces.json'),
+    );
+    const result = await refreshWith(list([entry([installed()])]));
+    const row = officialRow(result);
+    expect(row?.facets.claude).toBeDefined();
+    expect(row?.facets.codex).toBeDefined();
+    expect(row?.globalInstallStatus).toBeUndefined();
+  });
+
+  test('a refresh that upgraded Codex states no status from the listing it read before', async () => {
+    jest.spyOn(curatedSync, 'syncCuratedPlugins').mockResolvedValue({
+      status: 'skipped',
+      added: [],
+      changed: [],
+      removed: [],
+      errors: [],
+    });
+    jest.mocked(upgradeCodexMarketplace).mockResolvedValue({ accepted: true });
+    jest
+      .mocked(runClaudeCliProcessOffMain)
+      .mockResolvedValue({ stdout: '', stderr: '' });
+    fs.mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    write(
+      {
+        [OFFICIAL]: {
+          source: { source: 'github', repo: 'o/openai-curated' },
+          installLocation: path.join(root, 'missing-claude-checkout'),
+          lastUpdated: '',
+        },
+      },
+      path.join(root, 'plugins', 'known_marketplaces.json'),
+    );
+    jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(true);
+    jest
+      .mocked(listCodexPlugins)
+      .mockResolvedValue(list([entry([installed()])]));
+    const result = await refreshMarketplacesForCaller('always', undefined, {
+      includeCodexOfficialStatus: true,
+    });
+    expect(upgradeCodexMarketplace).toHaveBeenCalled();
+    expect(officialRow(result)).toBeDefined();
+    expect(officialRow(result)?.globalInstallStatus).toBeUndefined();
+  });
+
+  test('a discovered official listing merged into another catalog id cannot answer its status', async () => {
+    const cache = healthy();
+    cache.lastProviderRefreshAt = new Date().toISOString();
+    const persisted = cache.marketplaces[0];
+    if (!persisted) throw new Error('missing fixture');
+    persisted.id = 'saved-alias';
+    persisted.sourceType = 'codex';
+    persisted.sourceUrl = OFFICIAL;
+    persisted.providerStatus.codex.marketplaceName = OFFICIAL;
+    persisted.providerStatus.codex.accepted = true;
+    write(cache);
+    const result = await refreshWith(list([entry([installed()])]));
+    expect(result.success).toBe(true);
+    const alias = result.data?.marketplaces.find(
+      (row) => row.id === 'saved-alias',
+    );
+    expect(alias?.plugins.length).toBeGreaterThan(0);
+    expect(alias?.plugins[0]?.globalInstallStatus).toBeUndefined();
+  });
+
+  // Carried over from #10479: a read that cannot answer leaves the row
+  // unknown, even right after an answered refresh.
+  test.each([
+    [
+      'a list that could not load the official manifest',
+      (): void => {
+        jest.mocked(listCodexPlugins).mockResolvedValue(
+          list(
+            [entry([installed()])],
+            [
+              {
+                marketplacePath: entry([]).path ?? '',
+                message: 'unparsable',
+              },
+            ],
+          ),
+        );
+      },
+    ],
+    [
+      'a rescan that cannot say where the copies are',
+      (): void => {
+        jest
+          .mocked(resolveCodexPluginInstallRoots)
+          .mockRejectedValue(new Error('app-server unavailable'));
+      },
+    ],
+    [
+      'a rescan that leaves the plugin unresolved',
+      (): void => {
+        jest.mocked(resolveCodexPluginInstallRoots).mockResolvedValue({
+          locations: [],
+          unresolved: [
+            {
+              pluginName: PLUGIN,
+              sourceKind: 'local-incomplete',
+              reason: 'checkout is mid-clone',
+            },
+          ],
+          marketplaceLoadErrors: [],
+        });
+      },
+    ],
+  ])(
+    'after an answered refresh, %s leaves the status unknown',
+    async (_label, fail) => {
+      const first = await refreshWith(list([entry([installed()])]));
+      expect(officialRow(first)?.globalInstallStatus?.codex?.installed).toBe(
+        true,
+      );
+      fail();
+      const second = await refreshMarketplacesForCaller(undefined, undefined, {
+        includeCodexOfficialStatus: true,
+      });
+      expect(second.success).toBe(true);
+      expect(officialRow(second)?.globalInstallStatus?.codex).toBeUndefined();
+      expect(officialRowFromDisk()?.globalInstallStatus?.codex).toBeUndefined();
+      const cached = await loadMarketplacesCacheOnly();
+      expect(officialRow(cached)?.globalInstallStatus?.codex).toBeUndefined();
+    },
+  );
+
+  // A Codex status already in the saved catalog (written by another build).
+  function saveCodexStatusOnDisk(): void {
+    const current = readPluginCatalogHealth();
+    if (current.state !== 'valid') throw new Error('catalog did not decode');
+    const saved = structuredClone(current.data);
+    const row = saved.marketplaces
+      .find(({ id }) => id === OFFICIAL)
+      ?.plugins.find(({ name }) => name === PLUGIN);
+    if (!row) throw new Error('missing official row');
+    row.globalInstallStatus = {
+      codex: { available: true, installed: true, enabled: true },
+      checkedAt: '2026-11-01T00:00:00Z',
+    };
+    write(saved);
+  }
+
+  test('a failed list never fills the status from a saved catalog', async () => {
+    await refreshWith(list([entry([summary(PLUGIN, { installed: false })])]));
+    saveCodexStatusOnDisk();
+    jest
+      .mocked(listCodexPlugins)
+      .mockRejectedValueOnce(new Error('app-server down'))
+      .mockResolvedValue(list([entry([installed()])]));
+    const result = await refreshMarketplacesForCaller(undefined, undefined, {
+      includeCodexOfficialStatus: true,
+    });
+    expect(result.success).toBe(true);
+    expect(officialRow(result)).toBeDefined();
+    expect(officialRow(result)?.globalInstallStatus?.codex).toBeUndefined();
+  });
+
+  test('a listing spelled on another machine states no status and adds no network read', async () => {
+    const host = 'can7546-share.invalid';
+    const remote = (...parts: string[]): string =>
+      ['', '', host, 'share', ...parts].join('/');
+    const actualFs = jest.requireActual<typeof fs>('fs');
+    const spies = [
+      ...[fs, actualFs].flatMap((target) => [
+        jest.spyOn(target, 'existsSync'),
+        jest.spyOn(target, 'statSync'),
+        jest.spyOn(target, 'lstatSync'),
+        jest.spyOn(target.realpathSync, 'native'),
+        jest.spyOn(target, 'readFileSync'),
+        jest.spyOn(target, 'readdirSync'),
+        jest.spyOn(target, 'openSync'),
+      ]),
+      ...[fsPromises, actualFs.promises].flatMap((target) => [
+        jest.spyOn(target, 'stat'),
+        jest.spyOn(target, 'lstat'),
+        jest.spyOn(target, 'realpath'),
+        jest.spyOn(target, 'readFile'),
+        jest.spyOn(target, 'readdir'),
+        jest.spyOn(target, 'open'),
+      ]),
+    ];
+    const networkReads = (): string[] =>
+      spies.flatMap((spy) =>
+        spy.mock.calls
+          .map(([target]) =>
+            typeof target === 'string'
+              ? target
+              : target instanceof URL
+                ? target.href
+                : Buffer.isBuffer(target)
+                  ? target.toString('utf8')
+                  : '',
+          )
+          .filter((target) => target.includes(host)),
+      );
+    const listing = list(
+      [
+        entry([installed()], {
+          path: remote('.agents', 'plugins', 'marketplace.json'),
+        }),
+      ],
+      [
+        {
+          // Another share: no load error inside the listed catalog.
+          marketplacePath: ['', '', host, 'other', 'marketplace.json'].join(
+            '/',
+          ),
+          message: 'broken',
+        },
+      ],
+    );
+
+    // Develop's own catalog discovery, with New Customize off.
+    const off = await refreshWith(listing, false);
+    expect(off.error).toBeUndefined();
+    const developReads = networkReads().sort();
+    for (const spy of spies) spy.mockClear();
+
+    const on = await refreshWith(listing);
+    expect(on.error).toBeUndefined();
+    expect(officialRow(on)).toBeDefined();
+    expect(officialRow(on)?.globalInstallStatus).toBeUndefined();
+    // The status rule reads nothing on another machine beyond what develop reads.
+    expect(networkReads().sort()).toEqual(developReads);
+  });
+
+  describe('flag off', () => {
+    test('a refresh returns the rows develop returns', async () => {
+      const result = await refreshWith(list([entry([installed()])]), false);
+      const row = officialRow(result);
+      expect(row).toBeDefined();
+      expect(row).not.toHaveProperty('globalInstallStatus');
+      expect(officialRowFromDisk()).not.toHaveProperty('globalInstallStatus');
+    });
+
+    test('a Codex status saved by an earlier write is served as develop serves it, even when a load lands mid-refresh', async () => {
+      registerPluginHandlers();
+      const load = mockLoad;
+      if (!load) throw new Error('Missing load handler');
+      await refreshWith(list([entry([installed()])]));
+      jest.mocked(isCustomizeDiscoveryEnabledInMain).mockResolvedValue(false);
+
+      // Develop's refresh: the caller asks for no listing status.
+      saveCodexStatusOnDisk();
+      const develop = await refreshMarketplacesForCaller(undefined, undefined);
+      const expected = officialRow(develop)?.globalInstallStatus;
+
+      // The renderer refresh, with a window load landing while it runs.
+      saveCodexStatusOnDisk();
+      const listed = list([entry([installed()])]);
+      jest
+        .mocked(listCodexPlugins)
+        .mockResolvedValue(listed)
+        .mockImplementationOnce(async () => {
+          expect(await load()).toMatchObject({ success: true });
+          return listed;
+        });
+      const served = await refreshMarketplacesForCaller(undefined, undefined, {
+        includeCodexOfficialStatus: true,
+      });
+      expect(officialRow(served)).toBeDefined();
+      expect(officialRow(served)?.globalInstallStatus).toEqual(expected);
+      for (const read of [
+        loadMarketplacesCacheOnly,
+        loadMarketplacesForPresentation,
+      ])
+        expect(officialRow(await read())?.globalInstallStatus).toEqual(
+          officialRowFromDisk()?.globalInstallStatus,
+        );
+    });
   });
 });

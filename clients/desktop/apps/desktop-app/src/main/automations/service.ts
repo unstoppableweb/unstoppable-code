@@ -215,6 +215,10 @@ import {
   scheduleTriggerStop,
 } from '@canopy/desktop-shared/lib/schedule-run-event';
 import {
+  SCHEDULE_BOT_GROUP_MESSAGE,
+  scheduleBotGroupConflict,
+} from '@canopy/desktop-shared/lib/schedule-bot-group';
+import {
   SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE,
   SCHEDULE_TRIGGER_REQUIRED_MESSAGE,
   SCHEDULE_PROJECT_WORKFLOW_MESSAGE,
@@ -342,6 +346,7 @@ import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
   isBotProjectId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import {
   resolveAutomationApprovalMode,
@@ -1272,7 +1277,7 @@ function targetForActivity(
     case 'app_advisor_prompt':
       return action.workEntryId
         ? {
-            workspaceId: APP_ADVISOR_PROJECT_ID,
+            workspaceId: projectIdForBotId(action.botId ?? APP_ADVISOR_BOT_ID),
             worktreeId: action.workEntryId,
           }
         : undefined;
@@ -2221,6 +2226,32 @@ function namesInheritingAutomationAgent(
   return named !== undefined && isInheritingAgentModel(named);
 }
 
+/**
+ * The model and level an Orchestrator prompt that names no concrete model
+ * starts on, read as the run starts. With Labs › Bots on, the Default Bot
+ * model (BOTS-26), as any Bot chat that names none. Off, as before: the
+ * Orchestrator's model, and for an Agent on the default model the model a
+ * new Orchestrator chat starts on, which can differ from the stored one.
+ */
+async function appAdvisorAutomationStartSelection(
+  action: AutomationPromptAction,
+  preferences: PreferencesData,
+): Promise<{ model: ChatModel; thinkingLevel: ThinkingLevel }> {
+  if (isBotsExperimentEnabled())
+    return resolveBotChatStartSelection(preferences, APP_ADVISOR_PROJECT_ID);
+  return {
+    model: namesInheritingAutomationAgent(action)
+      ? (
+          await resolveBotChatStartSelection(
+            preferences,
+            APP_ADVISOR_PROJECT_ID,
+          )
+        ).model
+      : preferences.appAdvisorModel,
+    thinkingLevel: preferences.appAdvisorThinkingLevel,
+  };
+}
+
 function resolveAutomationPromptModelSettings(
   action: AutomationPromptAction,
   // Lazy on purpose: an automation configured with an explicit model never
@@ -2335,7 +2366,7 @@ function automationTarget(
   }
   if (action.type === 'app_advisor_prompt' && action.workEntryId) {
     return {
-      projectId: APP_ADVISOR_PROJECT_ID,
+      projectId: projectIdForBotId(action.botId ?? APP_ADVISOR_BOT_ID),
       worktreeId: action.workEntryId,
     };
   }
@@ -2442,6 +2473,11 @@ export interface BotScheduleTurnOffAttempt {
   /** Aborted when the attempt ends; a turn-off that runs after that changes nothing. */
   readonly signal: AbortSignal;
   readonly turnedOff: BotScheduleTurnOff[];
+}
+
+/** The run failure of a native Bot prompt that names a custom Bot (BOTS-15). */
+export function nativeCustomBotRunMessage(botId: string): string {
+  return `Bot \`${botId}\` can run this prompt only as a workflow, and this automation isn't one.`;
 }
 
 export class AutomationsService {
@@ -3474,6 +3510,16 @@ export class AutomationsService {
     const stop = scheduleTriggerStop(triggers, agentRule);
     if (stop !== undefined)
       throw new ScheduledWorkflowRefusal(scheduleTriggerStopMessage(stop));
+    // CAN-7401: a schedule is never created, edited or turned on to run a
+    // grouped Bot entry step in a custom Bot; its run would refuse it.
+    if (
+      !mode.running &&
+      scheduleBotGroupConflict(
+        pipeline,
+        new Map(Object.entries(action.inputs ?? {})),
+      ) !== undefined
+    )
+      throw new ScheduledWorkflowRefusal(SCHEDULE_BOT_GROUP_MESSAGE);
     if (event !== 'workflow') return;
     const source = action.pipelineSource;
     if (source === 'bundled') return;
@@ -4309,6 +4355,15 @@ export class AutomationsService {
               }
             }
             let action = normalizeAutomationAction(request.action);
+            // An Orchestrator or Bot chat has no usage resume yet (CAN-8413;
+            // CAN-8505 adds the scheduled one), and the trusted resume
+            // refuses these chats.
+            if (
+              action.type === 'worktree_session_prompt' &&
+              action.purpose === 'usage_limit_resume' &&
+              isBotProjectId(action.workspaceId)
+            )
+              return { ok: false, error: USAGE_RESUME_INELIGIBLE };
             const gated = isUsageResumeAction(action);
             if (isUsageResumeAction(action)) {
               if (trusted.agentScheduledSend)
@@ -7385,19 +7440,16 @@ export class AutomationsService {
         if (!this.surfaces) {
           throw new Error('Automations service is not configured.');
         }
+        // BOTS-15: the native send only reaches the default Bot. A custom
+        // Bot runs through its converted workflow; fail closed rather than
+        // posting into the Orchestrator.
+        if (action.botId !== undefined && action.botId !== APP_ADVISOR_BOT_ID) {
+          throw new Error(nativeCustomBotRunMessage(action.botId));
+        }
         const preferences = await readPreferencesFile();
-        // An Agent on the default model runs on the model a new App Advisor
-        // chat starts on, which can differ from the stored preference.
-        const appAdvisorModel = namesConcreteAutomationModel(action)
+        const startSelection = namesConcreteAutomationModel(action)
           ? undefined
-          : namesInheritingAutomationAgent(action)
-            ? (
-                await resolveBotChatStartSelection(
-                  preferences,
-                  APP_ADVISOR_PROJECT_ID,
-                )
-              ).model
-            : preferences.appAdvisorModel;
+          : await appAdvisorAutomationStartSelection(action, preferences);
         const { model, providerType, executionHarness, modelConfig } =
           resolveAutomationPromptModelSettings(
             action,
@@ -7405,19 +7457,13 @@ export class AutomationsService {
             // the action named its own model this is `undefined`, matching the
             // other two prompt cases, and the thinking level is recovered from
             // the named model's provider instead.
-            appAdvisorModel
+            startSelection
               ? {
-                  selection: {
-                    model: appAdvisorModel,
-                    thinkingLevel: preferences.appAdvisorThinkingLevel,
-                  },
+                  selection: startSelection,
                   requireModel: (): {
                     model: ChatModel;
                     thinkingLevel: ThinkingLevel;
-                  } => ({
-                    model: appAdvisorModel,
-                    thinkingLevel: preferences.appAdvisorThinkingLevel,
-                  }),
+                  } => startSelection,
                 }
               : undefined,
             preferences.defaultChatModelByProvider,

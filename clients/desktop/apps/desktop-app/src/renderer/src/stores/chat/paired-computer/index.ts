@@ -58,17 +58,23 @@ import {
 } from './connection-store';
 import {
   clearPairedComputerModelCatalog,
-  markPairedComputerModelCatalogFailed,
-  publishPairedComputerModelCatalog,
+  forgetPairedTaskCatalogs,
 } from './model-catalog';
 import {
   createPairedComputerChatBackendCore,
+  type PairedApprovalResponse,
   type PairedChatModelChange,
   type PairedChatModelSelectionMode,
+  type PairedChatModeChange,
+  type PairedChatPluginSelectionsChange,
   type PairedComputerChatBackendCore,
   type PairedReadStateOutcome,
   type PairedReadStateRequest,
 } from './paired-computer-chat-backend';
+import type {
+  RemoteControlChatTabPluginSelections,
+  RemoteControlPluginCatalog,
+} from '@canopy/protocol/remote-control/shell';
 
 let core: PairedComputerChatBackendCore | null = null;
 let lifecycleSubscribed = false;
@@ -433,6 +439,8 @@ function checkAccount(unexplained: boolean): void {
   if (unexplained) {
     advancePairedReadFence();
     recoveryPending = true;
+    // Its task catalogs are read again once the account is confirmed.
+    forgetPairedTaskCatalogs();
   }
   // With no account confirmed yet (at startup, or after a confirmed switch
   // dropped everything) there is nothing to compare a later read with, so
@@ -575,8 +583,6 @@ function getCore(): PairedComputerChatBackendCore {
       clearPairedComputerConnectionState(deviceId);
       clearDeviceApprovalDefaultsCache(deviceId);
     },
-    onModelCatalog: publishPairedComputerModelCatalog,
-    onModelCatalogFailed: markPairedComputerModelCatalogFailed,
     onModelCatalogCleared: clearPairedComputerModelCatalog,
     onDeviceReconnected: handleDeviceReconnectedInStore,
     onPendingApprovalsSnapshot: reconcileDevicePendingApprovals,
@@ -627,6 +633,17 @@ export function dispatchPairedReadState(
   return getCore().dispatch.acknowledgeReadState(fence, req);
 }
 
+/**
+ * Answers a paired computer's tool approval (CAN-8566), under the fence of
+ * the person's press. Resolves whether that computer settled it.
+ */
+export function dispatchPairedApprovalResponse(
+  fence: PairedFenceToken,
+  req: PairedApprovalResponse,
+): Promise<boolean> {
+  return getCore().dispatch.respondApproval(fence, req);
+}
+
 /** Stops a paired computer's turn, under the fence of the Stop press. */
 export function dispatchPairedStop(
   fence: PairedFenceToken,
@@ -652,6 +669,47 @@ export function setPairedComputerChatModelSelectionMode(
   req: PairedChatModelSelectionMode,
 ): Promise<ChatCommandResult> {
   return getCore().dispatch.setModelSelectionMode(fence, req);
+}
+
+/**
+ * Sets one thinking level or speed on a paired computer's chat (CAN-8142),
+ * under the fence of the person's pick.
+ */
+export function setPairedComputerChatMode(
+  fence: PairedFenceToken,
+  req: PairedChatModeChange,
+): Promise<ChatCommandResult> {
+  return getCore().dispatch.setMode(fence, req);
+}
+
+/**
+ * Saves a paired computer's chat plugin selections from that computer's
+ * catalog (CAN-8379), under the fence of the person's Save.
+ */
+export function setPairedComputerChatPluginSelections(
+  fence: PairedFenceToken,
+  req: PairedChatPluginSelectionsChange,
+): Promise<ChatCommandResult> {
+  return getCore().dispatch.setPluginSelections(fence, req);
+}
+
+/**
+ * A paired chat's plugin selections as that computer saved them (CAN-8379),
+ * for the plugin picker's draft only.
+ */
+export function readPairedComputerChatPluginSelections(target: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+}): Promise<RemoteControlChatTabPluginSelections> {
+  return getCore().readPluginSelections(target);
+}
+
+/** A paired computer's plugin catalog for one of its projects (CAN-8379). */
+export function readPairedComputerPluginCatalog(
+  projectId: string,
+): Promise<RemoteControlPluginCatalog> {
+  return getCore().readPluginCatalog(projectId);
 }
 
 /**
@@ -683,13 +741,6 @@ export function declarePairedComputerChatInterest(
     return Promise.resolve();
   }
   return getCore().setInterest(declaration);
-}
-
-/** Reads the paired computer's model registry once per hold (no options). */
-export function loadPairedComputerModels(projectId: string): Promise<void> {
-  const parsed = pairedComputerAddress(projectId);
-  if (parsed === null) return Promise.resolve();
-  return getCore().loadModelCatalog(parsed.deviceId);
 }
 
 /** Releases every paired-computer chat hold and clears cached state. */

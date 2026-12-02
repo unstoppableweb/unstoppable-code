@@ -17,6 +17,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   isBotPrimaryAlias,
+  isCurrentBotPrimary,
   resolveBotPrimaryAddress,
 } from '../bots/primary-chat';
 import {
@@ -192,11 +193,18 @@ async function requireBotWorkspaceForProjectId(
 }
 
 function assertBotLiveScope(
-  bot: { projectId: string; kind: string },
-  taskId?: string,
+  bot: { botId: string; projectId: string; kind: string },
+  address: { taskId?: string; chatId?: string },
 ): void {
+  const { taskId } = address;
   if (taskId === COWORK_HOME_WORKTREE_ID) {
-    if (bot.kind !== 'custom')
+    // A custom Bot's home, or only the Orchestrator's current Primary there
+    // (Bots on, BOTS-20 slice 3); never its home as a whole or another chat.
+    if (
+      bot.kind !== 'custom' &&
+      (address.chatId === undefined ||
+        !isCurrentBotPrimary(bot.botId, taskId, address.chatId))
+    )
       throw new ChatWatcherAccessError('runtime_unavailable');
     assertLiveScope(bot.projectId);
     return;
@@ -310,7 +318,7 @@ async function inspectResource(
   const { address } = target;
   if (target.kind === 'bot' && 'botId' in address) {
     const bot = requireBot(address.botId);
-    assertBotLiveScope(bot, address.taskId);
+    assertBotLiveScope(bot, address);
     if (sample.taskMembershipId !== undefined)
       assertLiveScope(bot.projectId, sample.taskMembershipId);
     await coherentRead(epoch, () => requireBotAccess(resourceCaller));
@@ -353,7 +361,7 @@ async function inspectResource(
     }
     if (sample.taskMembershipId !== undefined)
       assertLiveScope(bot.projectId, sample.taskMembershipId);
-    assertBotLiveScope(bot, address.taskId);
+    assertBotLiveScope(bot, address);
     return {
       target,
       sourceOwner: null,
@@ -555,7 +563,7 @@ export async function decideChatWatcherAccess(
         throw new PrimaryChangedDuringRead();
       if (finalSample.target.kind === 'bot') {
         const bot = requireBot(finalSample.target.address.botId);
-        assertBotLiveScope(bot, finalSample.target.address.taskId);
+        assertBotLiveScope(bot, finalSample.target.address);
       } else
         assertLiveScope(
           finalSample.target.address.projectId,

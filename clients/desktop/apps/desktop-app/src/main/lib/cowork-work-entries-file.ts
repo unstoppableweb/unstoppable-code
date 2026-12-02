@@ -13,6 +13,7 @@
  * helpers, so the import graph stays narrow. `cowork-work-entries.ts`
  * re-exports both functions, which remain the single implementation.
  */
+import { readTaskCreator } from '@canopy/desktop-shared/lib/task-creator';
 import { readFile } from 'node:fs/promises';
 import type {
   CoworkWorkEntriesFile,
@@ -181,6 +182,10 @@ export function parseWorkEntriesFile(raw: string): CoworkWorkEntriesFile {
       if (entry.hasUserChanges !== true) {
         delete normalized.hasUserChanges;
       }
+      // BOTS-21: a malformed creator is dropped, never projected.
+      const createdBy = readTaskCreator(entry.createdBy);
+      if (createdBy === undefined) delete normalized.createdBy;
+      else normalized.createdBy = createdBy;
       const status = normalizeWorkEntryStatus(entry.status);
       if (status === undefined) {
         // Drop the key entirely rather than setting it to `undefined`, so the

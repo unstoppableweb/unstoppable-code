@@ -26,8 +26,14 @@ import {
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { initOrgGatewayModelAliases } from '@canopy/execution-engine/lib/gateway-model-availability';
+import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catalog';
+import { isAntigravityModel } from '@canopy/execution-engine/lib/antigravity-models';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isCursorModel } from '@canopy/execution-engine/lib/cursor-models';
+import {
+  antigravityChildAdmission,
+  antigravityDelegateRawModel,
+} from '../antigravity/delegation-admission';
 
 type ParsedModelConfig = ReturnType<typeof parseModelPackageConfig>;
 
@@ -103,6 +109,23 @@ function authoritativeOpenCodeModels(): readonly AuthoritativeConfiguredModel[] 
   );
 }
 
+function authoritativeAntigravityModels(): readonly AuthoritativeConfiguredModel[] {
+  if (!antigravityChildAdmission().admitted) return [];
+  return getAntigravityModelEntries()
+    .filter((entry) => antigravityDelegateRawModel(entry.id))
+    .map((entry) =>
+      Object.freeze({
+        id: entry.id,
+        label: entry.label,
+        modelSource: 'antigravity-managed',
+        defaultHarness: 'antigravity',
+        enabled: true,
+        selectable: true,
+        supportedThinkingLevels: Object.freeze(entry.supportedThinkingLevels),
+      }),
+    );
+}
+
 /** Canonical IDs only. Historical lookup must not reinterpret current aliases. */
 export function getAuthoritativeConfiguredModel(
   modelId: string,
@@ -114,6 +137,10 @@ export function getAuthoritativeConfiguredModel(
     return authoritativeCopilotModels().find((entry) => entry.id === modelId);
   if (isCursorModel(modelId))
     return authoritativeCursorModels().find((entry) => entry.id === modelId);
+  if (isAntigravityModel(modelId))
+    return authoritativeAntigravityModels().find(
+      (entry) => entry.id === modelId,
+    );
   if (
     authoritativeCache?.config === cachedModelConfig &&
     authoritativeCache.catalog === cachedCatalog &&
@@ -201,6 +228,7 @@ export function listAuthoritativeConfiguredModels(): readonly AuthoritativeConfi
         ...authoritativeCursorModels(),
         ...authoritativeCopilotModels(),
         ...authoritativeOpenCodeModels(),
+        ...authoritativeAntigravityModels(),
       ]
     : [];
 }

@@ -63,10 +63,12 @@ ipcRenderer.on(
         const missing = CoworkFolderMissingSchema.safeParse(
           decoded?.coworkFolderMissing,
         );
+        const appErrorCode = safeErrorProperty(decoded?.appError, 'code');
         reply({
           id,
           ok: false,
           message: errorMessage(error),
+          ...(typeof appErrorCode === 'string' ? { appErrorCode } : {}),
           ...(missing.success ? { coworkFolderMissing: missing.data } : {}),
           ...(operationFailure ? { operationFailure } : {}),
         });

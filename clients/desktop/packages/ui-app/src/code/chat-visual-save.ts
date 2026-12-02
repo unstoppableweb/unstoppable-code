@@ -1,6 +1,7 @@
 import {
   buildAgentVisualExportDocument,
   downloadBlob,
+  type AgentVisualNetworkAccess,
   type AgentVisualTheme,
 } from '@canopy/ui-shared/lib';
 
@@ -22,17 +23,17 @@ export function saveChatVisualAsHtml({
   theme,
   title,
   ownerDocument,
-  remoteAssets,
+  network,
 }: {
   document: string;
   theme: AgentVisualTheme;
   title: string;
   ownerDocument?: Document;
-  /** Whether the saved visual may load CDN assets; see `agentVisualRemoteAssets`. */
-  remoteAssets: boolean;
+  /** What the saved visual may load; see `AgentVisualNetworkAccess`. */
+  network: AgentVisualNetworkAccess;
 }): void {
   const blob = new Blob(
-    [buildAgentVisualExportDocument(visual, theme, title, { remoteAssets })],
+    [buildAgentVisualExportDocument(visual, theme, title, { network })],
     {
       type: 'text/html;charset=utf-8',
     },

@@ -372,10 +372,13 @@ export function ApiKeysManager(): JSX.Element {
                 form={createFormId}
                 size="compact"
                 variant="primary"
-                disabled={submitting || !newName.trim()}
+                disabled={!newName.trim()}
+                loading={submitting}
+                loadingLabel="Creating…"
+                loadingSpinnerOnly
                 data-testid="account-api-keys-create-submit"
               >
-                {submitting ? 'Creating…' : 'Create key'}
+                Create key
               </Button>
             </>
           }
@@ -470,9 +473,11 @@ export function ApiKeyRow({
               size="compact"
               variant="destructive"
               onClick={() => onConfirmDelete(apiKey.id)}
-              disabled={deleting}
+              loading={deleting}
+              loadingLabel="Deleting…"
+              loadingSpinnerOnly
             >
-              {deleting ? 'Deleting…' : 'Delete'}
+              Delete
             </Button>
             <Button size="compact" onClick={onCancelDelete} disabled={deleting}>
               Cancel

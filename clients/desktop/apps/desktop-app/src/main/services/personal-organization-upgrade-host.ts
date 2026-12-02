@@ -185,6 +185,17 @@ export function getPersonalOrganizationUpgradeService(): PersonalOrganizationUpg
         throw new Error('account-changed');
       return after;
     },
+    async checkContext(organizationId) {
+      // The projected state lists no organizations while the rollout is off.
+      const context = getWorkspaceContextService();
+      await context.whenIdle();
+      if (
+        !context
+          .getState()
+          .organizations.some(({ id }) => id === organizationId)
+      )
+        throw new Error('Organization unavailable');
+    },
     async switchContext(organizationId) {
       await getWorkspaceContextService().whenIdle();
       await getWorkspaceContextService().setContext({
@@ -197,6 +208,14 @@ export function getPersonalOrganizationUpgradeService(): PersonalOrganizationUpg
     },
     invite: (organizationId, request, captured) =>
       inviteToOrganization(organizationId, request, captured.credentials),
+    // Fixed metadata only: thrown values can carry project names or paths.
+    onResumeFailure: () =>
+      getObservabilityService().recordAppDiagnostic({
+        version: 1,
+        timestamp: new Date().toISOString(),
+        kind: 'startup_background_task_failed',
+        reason: 'personal_organization_upgrade_recovery_entry',
+      }),
     onInvite: (result) =>
       recordInviteSendTelemetry({
         inviteType: 'organization',

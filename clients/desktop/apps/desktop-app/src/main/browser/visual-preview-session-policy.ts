@@ -1,5 +1,6 @@
 import { session, type Session } from 'electron';
 import { AGENT_VISUAL_CDN_HOSTS } from '@canopy/ui-shared/lib/agent-visual-html';
+import { VISUAL_IMAGE_SCHEME, VisualImageScheme } from './visual-image-scheme';
 import { VISUAL_PREVIEW_LIMITS } from './visual-preview-types';
 
 const ALLOWED_ORIGINS: ReadonlySet<string> = new Set(AGENT_VISUAL_CDN_HOSTS);
@@ -43,12 +44,21 @@ export interface VisualPreviewBlockedRequests {
 /** Sole, permanent request-policy owner of the non-persistent preview session. */
 export class VisualPreviewSessionPolicy {
   readonly native: Session;
+  /** Images handed to the render that scales them (CAN-8322). */
+  readonly images = new VisualImageScheme();
   private readonly runs = new Map<number, VisualPreviewBlockedRequests>();
 
   constructor(native: Session) {
     this.native = native;
+    // This session alone handles the scheme, and the request policy below
+    // admits an image's URLs only from the render it was opened for.
+    native.protocol.handle(VISUAL_IMAGE_SCHEME, (request) =>
+      this.images.handle(request),
+    );
     native.webRequest.onBeforeRequest((details, callback) => {
-      const cancel = !isAllowedVisualPreviewRequest(details.url);
+      const cancel =
+        !isAllowedVisualPreviewRequest(details.url) &&
+        !this.images.allows(details.url, details.webContentsId);
       if (cancel && details.webContentsId !== undefined) {
         const run = this.runs.get(details.webContentsId);
         if (run) {

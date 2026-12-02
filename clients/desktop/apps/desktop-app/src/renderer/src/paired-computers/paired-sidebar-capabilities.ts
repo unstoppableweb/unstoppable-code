@@ -14,13 +14,17 @@ import type { CanopyCapabilities } from '@canopy/app-core';
  */
 export function pairedSidebarRowCapabilities(
   base: CanopyCapabilities,
+  { organize = false }: { readonly organize?: boolean } = {},
 ): CanopyCapabilities {
   // One object per base, so a paired row's capabilities keep their identity
   // across renders and an unchanged row can be reused (CAN-8047).
-  const cached = pairedCapabilitiesByBase.get(base);
+  const cache = organize
+    ? organizingCapabilitiesByBase
+    : pairedCapabilitiesByBase;
+  const cached = cache.get(base);
   if (cached) return cached;
-  const derived = derivePairedSidebarRowCapabilities(base);
-  pairedCapabilitiesByBase.set(base, derived);
+  const derived = derivePairedSidebarRowCapabilities(base, organize);
+  cache.set(base, derived);
   return derived;
 }
 
@@ -28,9 +32,20 @@ const pairedCapabilitiesByBase = new WeakMap<
   CanopyCapabilities,
   CanopyCapabilities
 >();
+const organizingCapabilitiesByBase = new WeakMap<
+  CanopyCapabilities,
+  CanopyCapabilities
+>();
 
+/**
+ * A computer that serves the `organize` capability (CAN-8093) has its pins
+ * set from here: pinning is the one row capability it adds. Its groups and
+ * hidden tasks are edited through the sidebar's paired group commands and
+ * the host's paired row update, never this computer's stores.
+ */
 function derivePairedSidebarRowCapabilities(
   base: CanopyCapabilities,
+  organize: boolean,
 ): CanopyCapabilities {
   const {
     worktreeRetention: _retention,
@@ -55,7 +70,7 @@ function derivePairedSidebarRowCapabilities(
     workspaceArchiveRetention: false,
     itemGrouping: false,
     worktreeReordering: false,
-    worktreePinning: false,
+    worktreePinning: organize,
     worktreeRemoval: false,
     projectDeletionDiscard: false,
     worktreeDiscard: false,

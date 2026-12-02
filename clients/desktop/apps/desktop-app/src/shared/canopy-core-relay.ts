@@ -9,6 +9,12 @@ import {
 import type { WEB_CORE_AUTHORITY_ID } from '@canopy/protocol/authority-qualified-id';
 
 /**
+ * How long the relay waits on a request before it answers
+ * `deadline_exceeded`. The renderer may shorten it, never extend it.
+ */
+export const CANOPY_CORE_RELAY_DEADLINE_MS = 30_000;
+
+/**
  * Keyed instructions this host serves without a retained outcome (CAN-4733).
  * A same-key replay acts again, so the relay never directs one for these.
  */

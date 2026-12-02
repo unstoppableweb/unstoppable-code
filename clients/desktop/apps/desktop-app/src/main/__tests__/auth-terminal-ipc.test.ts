@@ -8,7 +8,10 @@ import { isMirrored } from '../remote-control/host/main-window-pushes';
 const mockSetEventSender = jest.fn<void, [AuthTerminalEventSender]>();
 const mockStart = jest.fn();
 // Creating the sign-in, after its session is named; throws to fail a start.
-const mockCreate = jest.fn();
+const mockCreate = jest.fn<
+  void,
+  [string, ((sessionId: string) => void) | undefined]
+>();
 const mockWrite = jest.fn();
 const mockResize = jest.fn();
 const mockStop = jest.fn();
@@ -55,6 +58,7 @@ jest.mock('../sign-in-runs/sign-in-runs', () => ({
     verifiedOpenCodeExecutable?: string;
     remote?: boolean;
     onSessionId?: (sessionId: string) => void;
+    onPasteCodeReady?: (sessionId: string) => void;
   }): Promise<{ sessionId: string }> =>
     Promise.resolve().then(() => {
       const sessionId: unknown = mockStart(
@@ -67,7 +71,7 @@ jest.mock('../sign-in-runs/sign-in-runs', () => ({
       );
       // The real start names the session before it creates the sign-in.
       request.onSessionId?.(String(sessionId));
-      mockCreate(String(sessionId));
+      mockCreate(String(sessionId), request.onPasteCodeReady);
       return { sessionId: String(sessionId) };
     }),
   writeSignInTerminal: (...args: unknown[]): unknown => mockWrite(...args),
@@ -871,7 +875,7 @@ describe('sign-in another computer started through Remote Control (CAN-6718)', (
 
   // CAN-6718 review: the bridge's deadline is a backstop after a sign-in's
   // own 600-second deadline, so Antigravity reports its own timeout first.
-  it('stops a remote sign-in only after the sign-in’s own deadline', async () => {
+  it('gives remote paste-code sign-in its full deadline after a slow CLI install', async () => {
     jest.useFakeTimers();
     try {
       registerAndGetSender();
@@ -882,6 +886,12 @@ describe('sign-in another computer started through Remote Control (CAN-6718)', (
         { sender: bridge },
         { provider: 'antigravity', cols: 80, rows: 24 },
       );
+      jest.advanceTimersByTime(15 * 60_000);
+      expect(mockStop).not.toHaveBeenCalled();
+      const created = mockCreate.mock.lastCall;
+      if (!created?.[1]) throw new Error('Missing paste-code callback');
+      const [sessionId, ready] = created;
+      ready(sessionId);
       jest.advanceTimersByTime(600_000);
       expect(mockStop).not.toHaveBeenCalled();
       jest.advanceTimersByTime(60_000);

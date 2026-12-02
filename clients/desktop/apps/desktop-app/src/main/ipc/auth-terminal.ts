@@ -98,6 +98,8 @@ async function refreshProviderAfterAuthTerminalExit(
  * so a sign-in that times out by itself reports its timeout, not a stop.
  */
 const REMOTE_SIGN_IN_DEADLINE_MS = 660_000;
+// Allow the 30-minute managed install and its verification before waiting for input.
+const REMOTE_ANTIGRAVITY_SETUP_DEADLINE_MS = 35 * 60_000;
 
 /**
  * The most one write may carry. A pasted code or a typed key is far below
@@ -117,14 +119,18 @@ export function registerAuthTerminalHandlers(
   // sign-in's output and exit, and only it may type into, resize or stop
   // it; another controller that learns the session id cannot.
   const remoteOwners = new Map<string, WebContents>();
-  const bindRemoteSignIn = (sender: WebContents, sessionId: string): void => {
+  const bindRemoteSignIn = (
+    sender: WebContents,
+    sessionId: string,
+    timeoutMs: number,
+  ): void => {
     remoteSessions.get(sessionId)?.();
     remoteOwners.set(sessionId, sender);
     const stop = (): void => {
       release();
       stopSignInTerminal(sessionId);
     };
-    const deadline = setTimeout(stop, REMOTE_SIGN_IN_DEADLINE_MS);
+    const deadline = setTimeout(stop, timeoutMs);
     const release = (): void => {
       clearTimeout(deadline);
       sender.removeListener('destroyed', stop);
@@ -286,7 +292,21 @@ export function registerAuthTerminalHandlers(
             remote,
             onSessionId: (sessionId: string): void => {
               bound.sessionId = sessionId;
-              bindRemoteSignIn(event.sender, sessionId);
+              bindRemoteSignIn(
+                event.sender,
+                sessionId,
+                provider === 'antigravity'
+                  ? REMOTE_ANTIGRAVITY_SETUP_DEADLINE_MS
+                  : REMOTE_SIGN_IN_DEADLINE_MS,
+              );
+            },
+            onPasteCodeReady: (sessionId: string): void => {
+              if (remoteSessions.has(sessionId))
+                bindRemoteSignIn(
+                  event.sender,
+                  sessionId,
+                  REMOTE_SIGN_IN_DEADLINE_MS,
+                );
             },
           }
         : {};

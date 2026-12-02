@@ -131,6 +131,23 @@ export function ensureLabsExperimentsSubscription(): void {
  * Saves the person's choice for one experiment through main. Ignored while a
  * save for the same experiment is in flight or before a ready snapshot.
  */
+/**
+ * Resolves once this renderer has main's first Labs snapshot (or knows it
+ * will get none). Until then every experiment reads as off, so a read made
+ * at a fresh renderer's start that must see the person's choices waits here.
+ */
+export function whenLabsExperimentsHydrated(): Promise<void> {
+  ensureLabsExperimentsSubscription();
+  if (useLabsExperimentsStore.getState().hydrated) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = useLabsExperimentsStore.subscribe((state) => {
+      if (!state.hydrated) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 export async function setLabsExperimentChoice(
   experimentId: string,
   enabled: boolean,

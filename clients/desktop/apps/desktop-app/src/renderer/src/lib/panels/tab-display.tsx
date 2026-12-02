@@ -90,7 +90,7 @@ import { ThinkingSpinner } from '@/components/shared/loading/spinners/ThinkingSp
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import { resolveChatTabProvider } from '@/lib/providerUi';
 import { BotGlyph, ModelProviderIcon } from '@canopy/ui-shared/components';
-import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
+import { useActivePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
 import { usePanelWorktreeSelection } from '@/lib/panels/panel-worktree-context';
 import {
   getActivitySectionIcon,
@@ -472,13 +472,13 @@ function ChatPanelTabLeadingContent({
   const awaitingToolApproval = useAwaitingToolApproval(tab);
   const awaitingQuestion = useAwaitingQuestion(chatTabId);
   const defaultWorktreeModel = useDefaultWorktreeModel();
-  // A custom Bot's Primary tab shows the Bot's glyph (BOTS-09,
-  // 02-product-and-ux.md › Bot workspace). Only the Bot renderer shows a
-  // custom Bot, so the main window never reads one here.
-  const customBot = useActiveCustomBot();
+  // A Bot's Primary tab shows the Bot's glyph (BOTS-09,
+  // 02-product-and-ux.md › Bot workspace), the Orchestrator's included while
+  // Bots is on (BOTS-20). Only a Bot page reads one here.
+  const primaryBot = useActivePrimaryPresentationBot();
   const primaryGlyph =
-    customBot !== null && tab !== undefined && tab.role === 'primary'
-      ? customBot.glyph
+    primaryBot !== null && tab !== undefined && tab.role === 'primary'
+      ? primaryBot.glyph
       : null;
   // A `fill` tab bar (early access) shows the states on the tab's right.
   // Read from the bar itself: a collapsed group's icon strip has no right

@@ -653,11 +653,13 @@ it('R9 recipient policy filters the seal before scrub discovers old lifetimes', 
   }
 });
 const stores: TerminalPersistenceStore[] = [];
+const storeOutboxes: TerminalRecordOutbox[] = [];
 function newStore(
   options: TerminalPersistenceStoreOptions,
 ): TerminalPersistenceStore {
   const s = new TerminalPersistenceStore(options);
   stores.push(s);
+  if (options.outbox) storeOutboxes.push(options.outbox);
   return s;
 }
 const store = (): TerminalPersistenceStore =>
@@ -5028,6 +5030,15 @@ afterEach(async () => {
       await s.drainAll();
     }
   } finally {
+    // A sealed store's drain returns at once, but an outbox write it already
+    // started (a fence cancellation's, say) still installs or unlinks its
+    // temporary file in the root. read() queues behind every earlier outbox
+    // operation, and after a seal it rejects without touching a file.
+    await Promise.all(
+      storeOutboxes
+        .splice(0)
+        .map((outbox) => outbox.read().catch(() => undefined)),
+    );
     authority.dispose();
     // Sealed offline outboxes retain their retry interval even after a drain.
     for (const result of intervals.mock.results) {

@@ -47,6 +47,7 @@ import type * as RegistryModule from '../registry-store';
 import type * as ChatStateModule from '../../services/chat-state-service';
 import type * as AdmissionModule from '../bot-effect-admission';
 import type * as WorkEntriesModule from '../../lib/cowork-work-entries';
+import type * as VisibilityModule from '../visibility';
 
 type Provisioning = typeof ProvisioningModule;
 type Registry = typeof RegistryModule;
@@ -67,12 +68,14 @@ const HOME = { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: 'home' };
 let root = '';
 let dataDir = '';
 let previousDataDir: string | undefined;
+/** Every main graph this test started, drained in `afterEach`. */
+let hosts: Host[] = [];
 
 /** A fresh main process over the same data directory. */
 function restart(): Host {
   jest.resetModules();
   resetResolvedCanopyDataDirForTests();
-  return {
+  const host: Host = {
     provisioning: jest.requireActual<Provisioning>('../primary-provisioning'),
     registry: jest.requireActual<Registry>('../registry-store'),
     chatState: jest.requireActual<ChatState>(
@@ -83,6 +86,8 @@ function restart(): Host {
       '../../lib/cowork-work-entries',
     ),
   };
+  hosts.push(host);
+  return host;
 }
 
 function ensure(host: Host): Promise<void> {
@@ -210,6 +215,11 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  // Stop each graph's chat state as main does at quit. Its repository keeps
+  // an hourly visual staging sweep timer, which would otherwise hold every
+  // restarted graph in this Jest worker's heap until the worker exits.
+  for (const host of hosts) await host.chatState.getChatStateService().drain();
+  hosts = [];
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   resetResolvedCanopyDataDirForTests();
@@ -358,6 +368,37 @@ describe("The Orchestrator's Primary chat (CAN-7420, BOTS-20 slice 1)", () => {
     expect(await homeTabs(host)).toEqual([
       { id: primaryChatId, role: 'primary' },
     ]);
+  });
+});
+
+describe("The Bot list shows the Orchestrator's Primary only with Bots on (CAN-7420, BOTS-20 slice 2)", () => {
+  it('lists the named Primary while Bots are on and none once they turn off, without unnaming it', async () => {
+    const host = restart();
+    gate.enabled = true;
+    await ensure(host);
+    const primaryChatId = (await defaultRecord(host))?.primaryChatId ?? '';
+    expect(primaryChatId).not.toBe('');
+    // The same main graph as `host`: the gate is read on every call.
+    const visibility =
+      jest.requireActual<typeof VisibilityModule>('../visibility');
+    const listed = async (): Promise<BotRecord | undefined> =>
+      (await visibility.readVisibleBots()).find(
+        (bot) => bot.botId === APP_ADVISOR_BOT_ID,
+      );
+
+    expect((await listed())?.primaryChatId).toBe(primaryChatId);
+
+    gate.enabled = false;
+    const before = await snapshotFiles();
+    // Bots off: the Orchestrator lists as it did before slice 1, so every
+    // reader (the Orchestrator page, Remote Control) shows no Primary.
+    expect((await listed())?.primaryChatId).toBeNull();
+    expect(changedPaths(before, await snapshotFiles())).toEqual([]);
+    // The registry keeps the name for when Bots turn on again.
+    expect((await defaultRecord(host))?.primaryChatId).toBe(primaryChatId);
+
+    gate.enabled = true;
+    expect((await listed())?.primaryChatId).toBe(primaryChatId);
   });
 });
 

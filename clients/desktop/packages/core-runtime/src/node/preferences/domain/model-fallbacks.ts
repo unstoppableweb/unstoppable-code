@@ -10,6 +10,7 @@ import type {
   TaskModelChoices,
 } from '@canopy/protocol/preferences';
 import type { DomainPreferencesData } from '../domain-preferences';
+import { readDefaultBotModel } from './default-bot-model';
 import { DEFAULT_PREFERENCES } from './defaults';
 import { TASK_MODEL_CHOICE_KEYS } from './task-model-choices';
 
@@ -136,6 +137,37 @@ function defaultModelFallbacks(
   return fallbacks;
 }
 
+/**
+ * The Default Bot model new Bot chats start on (BOTS-26), when the in-use
+ * view starts them on another. Until it is seeded that is the Orchestrator's
+ * model, listed only when a person chose it, as the Orchestrator row is. The
+ * shipped Orchestrator model is not a choice anyone made.
+ */
+function defaultBotModelFallback(
+  stored: DomainPreferencesData,
+  runtime: DomainPreferencesData,
+  facts: PreferencesModelFacts,
+  hydration: ModelSourceHydration,
+): ModelPreferenceFallback | null {
+  if (
+    stored.defaultBotModelByProvider === undefined &&
+    !isChosenFlatModel(stored, 'appAdvisorModel')
+  )
+    return null;
+  const storedModel = readDefaultBotModel(stored).model;
+  if (storedModel === DEFAULT_PREFERENCES.appAdvisorModel) return null;
+  const inUseModel = readDefaultBotModel(runtime).model;
+  if (inUseModel === storedModel) return null;
+  const slot = stored.defaultBotModelByProvider?.aiCredits ? 'aiCredits' : null;
+  return {
+    key: 'defaultBotModelByProvider',
+    row: 'defaultBot',
+    storedModel,
+    inUseModel,
+    status: statusOf(storedModel, slot, facts, hydration),
+  };
+}
+
 /** Whether the stored value of a flat key is the person's own choice. */
 function isChosenFlatModel(
   stored: DomainPreferencesData,
@@ -161,6 +193,8 @@ export function modelPreferenceFallbacks(
   hydration: ModelSourceHydration,
 ): ModelPreferenceFallback[] {
   const fallbacks = defaultModelFallbacks(stored, runtime, facts, hydration);
+  const defaultBot = defaultBotModelFallback(stored, runtime, facts, hydration);
+  if (defaultBot) fallbacks.push(defaultBot);
   for (const { key, row } of FLAT_MODEL_KEYS) {
     const storedModel = stored[key];
     if (storedModel === runtime[key] || !isChosenFlatModel(stored, key)) {

@@ -11,6 +11,7 @@ import {
   useId,
   useState,
   type ComponentProps,
+  type FormEvent,
   type JSX,
 } from 'react';
 import type { WorkspaceNoteItem } from '@canopy/desktop-shared/types';
@@ -112,68 +113,97 @@ function EditorModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const titleId = useId();
   const contentId = useId();
+  const formId = useId();
 
-  const handleSave = useCallback(async (): Promise<void> => {
-    if (!title.trim()) return;
-    setSaving(true);
-    setSaveError(null);
-    let saved = false;
-    try {
-      saved = await onSave({ title: title.trim(), content });
-    } catch {
-      saved = false;
-    }
-    if (saved) {
-      onClose();
-      return;
-    }
-    setSaveError(`Unable to save this ${noun}. Your draft is still open.`);
-    setSaving(false);
-  }, [title, content, noun, onSave, onClose]);
+  const dirty = title !== initialTitle || content !== initialContent;
 
+  const handleSave = useCallback(
+    async (event?: FormEvent): Promise<void> => {
+      event?.preventDefault();
+      if (!title.trim() || saving) return;
+      setSaving(true);
+      setSaveError(null);
+      let saved = false;
+      try {
+        saved = await onSave({ title: title.trim(), content });
+      } catch {
+        saved = false;
+      }
+      if (saved) {
+        onClose();
+        return;
+      }
+      setSaveError(`Couldn't save the ${noun}. Try again.`);
+      setSaving(false);
+    },
+    [title, content, noun, saving, onSave, onClose],
+  );
+
+  // A stray click outside or Escape must not throw away a draft; the close
+  // button and Cancel still discard it on purpose.
   return (
-    <DialogModal onClose={onClose} title={heading} maxWidth="md">
-      <Stack gap="item">
-        <FormField label="Title" id={titleId}>
-          <TextInput
-            id={titleId}
-            type="text"
-            value={title}
-            onChange={(e): void => setTitle(e.target.value)}
-            placeholder={`${heading} title`}
-            autoFocus
-          />
-        </FormField>
-        <FormField label="Content" id={contentId}>
-          <div className={`${POSTHOG_REPLAY_BLOCK_CLASS} w-full`}>
-            <TextArea
-              id={contentId}
-              value={content}
-              onChange={(e): void => setContent(e.target.value)}
-              placeholder={`Write your ${noun}... (supports Markdown)`}
-              rows={10}
-            />
-          </div>
-        </FormField>
-        <ErrorBanner
-          errorSource="editor-modal-save"
-          className=""
-          error={saveError}
-        />
-        <div className="flex justify-end gap-2">
-          <Button size="compact" onClick={onClose}>
+    <DialogModal
+      onClose={onClose}
+      title={heading}
+      maxWidth="md"
+      closeOnBackdrop={!dirty && !saving}
+      closeButtonDisabled={saving}
+      footer={
+        <>
+          <Button size="compact" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button
+            type="submit"
+            form={formId}
             variant="primary"
             size="compact"
-            onClick={(): void => void handleSave()}
-            disabled={!title.trim() || saving}
+            disabled={!title.trim()}
+            loading={saving}
+            loadingLabel="Saving…"
           >
-            {saving ? 'Saving…' : 'Save'}
+            Save
           </Button>
-        </div>
-      </Stack>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={(e): void => void handleSave(e)}>
+        <Stack gap="item">
+          <FormField label="Title" id={titleId}>
+            <TextInput
+              id={titleId}
+              type="text"
+              value={title}
+              onChange={(e): void => setTitle(e.target.value)}
+              // Edits typed during a save would close unsaved.
+              readOnly={saving}
+              autoFocus
+            />
+          </FormField>
+          <FormField label="Content" id={contentId}>
+            <div className={`${POSTHOG_REPLAY_BLOCK_CLASS} w-full`}>
+              <TextArea
+                id={contentId}
+                value={content}
+                onChange={(e): void => setContent(e.target.value)}
+                readOnly={saving}
+                onKeyDown={(e): void => {
+                  if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return;
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }}
+                placeholder="Write in Markdown…"
+                rows={10}
+              />
+            </div>
+          </FormField>
+          <ErrorBanner
+            errorSource="editor-modal-save"
+            className=""
+            error={saveError}
+          />
+        </Stack>
+      </form>
     </DialogModal>
   );
 }
@@ -200,13 +230,15 @@ function ViewerModal({
       title={item.title}
       subtitle={`Updated ${new Date(item.updatedAt).toLocaleDateString()}`}
       maxWidth="lg"
-      headerActions={
-        onEdit === undefined ? undefined : (
-          <Button variant="ghost" size="compact" onClick={onEdit}>
-            Edit
-          </Button>
-        )
-      }
+      {...(onEdit === undefined
+        ? {}
+        : {
+            footer: (
+              <Button size="compact" onClick={onEdit}>
+                Edit
+              </Button>
+            ),
+          })}
     >
       <div className="overflow-y-auto">
         <DocumentProse variant="workspace-item" replay="block">
@@ -373,6 +405,7 @@ export function WorkspaceMarkdownItemsSection({
   }, [projectId, worktreeId, kind, store]);
 
   const [creating, setCreating] = useState(false);
+  const [openFailed, setOpenFailed] = useState(false);
   const [viewing, setViewing] = useState<{
     item: WorkspaceNoteItem;
     content: string;
@@ -414,9 +447,9 @@ export function WorkspaceMarkdownItemsSection({
           kind === 'note'
             ? await state.readNote(projectId, item.id, worktreeId)
             : await state.readPrompt(projectId, item.id, worktreeId);
-        if (result !== null) {
-          setViewing({ item: result.meta, content: result.content });
-        }
+        setOpenFailed(result === null);
+        if (result === null) return;
+        setViewing({ item: result.meta, content: result.content });
       })();
     },
     [kind, projectId, store, worktreeId],
@@ -424,6 +457,7 @@ export function WorkspaceMarkdownItemsSection({
 
   const handleDelete = useCallback(
     async (itemId: string): Promise<void> => {
+      setOpenFailed(false);
       const state = store.getState();
       await (kind === 'note'
         ? state.deleteNote(projectId, itemId)
@@ -470,7 +504,10 @@ export function WorkspaceMarkdownItemsSection({
         readOnly ? undefined : (
           <HeaderActionButton
             iconOnly
-            onClick={(): void => setCreating(true)}
+            onClick={(): void => {
+              setOpenFailed(false);
+              setCreating(true);
+            }}
             aria-label={`Add ${noun}`}
             data-testid={`${testIdPrefix}-add`}
           >
@@ -479,6 +516,12 @@ export function WorkspaceMarkdownItemsSection({
         )
       }
     >
+      {/* The failure shows where the click happened, not in a toast. */}
+      <ErrorBanner
+        errorSource="workspace-item-open"
+        className=""
+        error={openFailed ? `Couldn't open the ${noun}. Try again.` : null}
+      />
       <div className="max-h-75 overflow-y-auto">
         {items.length === 0 ? (
           <EmptyStateRow title={`No ${noun}s yet`} />
@@ -502,7 +545,7 @@ export function WorkspaceMarkdownItemsSection({
 
       {creating && (
         <EditorModal
-          heading={`New ${title.replace(/s$/, '')}`}
+          heading={`New ${noun}`}
           noun={noun}
           initialTitle=""
           initialContent=""
@@ -530,7 +573,7 @@ export function WorkspaceMarkdownItemsSection({
 
       {editing !== null && (
         <EditorModal
-          heading={`Edit ${title.replace(/s$/, '')}`}
+          heading={`Edit ${noun}`}
           noun={noun}
           initialTitle={editing.item.title}
           initialContent={editing.content}

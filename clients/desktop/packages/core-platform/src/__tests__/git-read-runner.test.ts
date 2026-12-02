@@ -686,7 +686,14 @@ posix('git read runner (POSIX only: sh fixtures, process groups)', () => {
         const kills: Kill[] = [];
         const { file, pidfile } = script('yes & wait');
         const controller = new AbortController();
-        const options = { operations: { kill: recordingKill(kills, false) } };
+        // The root's exit must be seen inside the cleanup reserve, after the
+        // poll for the first kill, the abort and the test's own SIGKILL. A
+        // loaded host can take longer than the default 500 ms, which reports
+        // `cleanup_unconfirmed` as designed; the reserve only bounds the wait.
+        const options = {
+          operations: { kill: recordingKill(kills, false) },
+          ...(rootExits ? { timing: PATIENT } : {}),
+        };
         const req = request(pidfile, { signal: controller.signal });
         const work = settle(version(options, file, req));
         await until(() => kills.length > 0);

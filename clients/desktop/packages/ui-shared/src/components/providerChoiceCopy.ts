@@ -260,6 +260,24 @@ export const USAGE_LIMIT_RESUME_COPY = {
   noLongerPending: 'No resume is scheduled now.',
   scheduleFailed: "Couldn't schedule the resume.",
   resumeFailed: "Couldn't resume this chat. Switch provider to keep going.",
+  /** The chat is running another turn, so Resume sent nothing (CAN-8413). */
+  busy: 'This chat is busy. Resume again when it finishes.',
+  /**
+   * An Orchestrator or Bot chat's Resume before a known reset that is still
+   * ahead (CAN-8413): these chats have no usage resume yet, so Resume sent
+   * nothing and the person sends a message after the reset.
+   */
+  sendAfterReset: (timeLabel: string): string =>
+    `Your limit resets at ${timeLabel}. Send a message after that to continue.`,
+  /**
+   * The same chats' Resume when the app can't confirm the limit has reset
+   * (CAN-8413): usage couldn't be read or refreshed, the reset passed without
+   * a read showing usage clear, or no reset is known.
+   */
+  resetUnconfirmed:
+    "Couldn't confirm that your limit has reset. If it has, send a message to continue.",
+  /** The same chats' Resume once the account is clear (CAN-8413). */
+  resetPassed: 'Your limit has reset. Send a message to continue.',
   /** Usage for the interrupted account can't be read, so nothing waits. */
   unreadable: (providerName: string): string =>
     `Couldn't check ${providerName}'s usage, so this chat won't resume by itself. Switch provider to keep going.`,

@@ -16,6 +16,8 @@ import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-ses
 import { openCurrentWorktreePr } from '@/components/pr-picker/openCurrentPr';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { shownTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { getActivePanel } from '@/lib/newTabShortcut';
 import {
   isAltCodeShortcutEvent,
   isDictationShortcutEvent,
@@ -91,11 +93,17 @@ function blockedForShownTask(command: CommandId): boolean {
   return shownTaskBlocksCommand(command, useChatStore.getState());
 }
 
+/**
+ * The code task the window shows, on any computer (CAN-8568): a task on
+ * another computer is held in the paired chat selection, not
+ * `selectedWorktree`. Commands it can't serve are gated per shortcut by the
+ * CAN-7769 table.
+ */
 function getNormalSelectedWorktree(): {
   projectId: string;
   worktreeId: string;
 } | null {
-  const selection = useChatStore.getState().selectedWorktree;
+  const selection = activeChatSelection(useChatStore.getState());
   if (!selection || isCoworkChatTarget(selection.projectId)) {
     return null;
   }
@@ -112,7 +120,7 @@ function getVisibleGridSelection(): {
   projectId: string;
   worktreeId: string;
 } | null {
-  const selection = useChatStore.getState().selectedWorktree;
+  const selection = activeChatSelection(useChatStore.getState());
   if (!selection) {
     return null;
   }
@@ -183,7 +191,13 @@ function handleNewTabChord(target: EventTarget | null): void {
   }
 
   const normal = getNormalSelectedWorktree();
-  if (navigation.activePage === 'main' && normal) {
+  // A task on another computer creates its chats there (CAN-8567), so it
+  // gets the "new ..." palette below instead.
+  if (
+    navigation.activePage === 'main' &&
+    normal &&
+    !blockedForShownTask('new-chat-tab')
+  ) {
     runNewTabShortcut({
       projectId: normal.projectId,
       worktreeId: normal.worktreeId,
@@ -762,6 +776,15 @@ export function handleGlobalShortcutKeyDown(
       return;
     }
 
+    // A task on another computer closes its chats there: closing its last
+    // chat here would ask it for a replacement (CAN-8568).
+    if (
+      blockedForShownTask('close-chat-tab') &&
+      getActivePanel(
+        makeWorktreePanelKey(selection.projectId, selection.worktreeId),
+      )?.kind === 'chat'
+    )
+      return;
     runCloseTabShortcut({
       projectId: selection.projectId,
       worktreeId: selection.worktreeId,

@@ -43,7 +43,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { leaveW5RootPresenceSync } from '../../w5-root-presence';
-import { getWorkspaceItem, toWorkspaceCliRecord } from '../workspace-service';
+import {
+  getWorkspaceItem,
+  listWorkspaceItems,
+  toWorkspaceCliRecord,
+} from '../workspace-service';
+import { cliCaptureCoversWorkspaces } from '../workspace-cli-reads';
+import { runCliRecordRead } from '../cli-record-images';
+import { validateW5RecordCaptureResult } from '@canopy/core-runtime/node/w5/record-port/capture-result';
 import type {
   CoworkSidebarItem,
   MultiRepoSidebarItem,
@@ -1007,5 +1014,246 @@ describe('desktop-shared node project service', () => {
         stdio: 'ignore',
       }),
     ).toThrow();
+  });
+
+  describe('CLI reads over a daemon capture (CAN-8359)', () => {
+    const workspacesDir = (): string =>
+      path.join(process.env.CANOPY_DATA_DIR ?? '', 'workspaces');
+    const put = (relative: string, value: unknown): void => {
+      const file = path.join(workspacesDir(), relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(
+        file,
+        typeof value === 'string' ? value : JSON.stringify(value),
+      );
+    };
+    const entry = (
+      id: string,
+      type: string,
+      order: number,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      id,
+      name: `Project ${id}`,
+      type,
+      color: '#0284c7',
+      collapsed: false,
+      order,
+      ...extra,
+    });
+    type Outcome =
+      | { readonly ok: true; readonly value: unknown }
+      | { readonly ok: false; readonly error: string };
+    const settle = async (read: () => Promise<unknown>): Promise<Outcome> => {
+      try {
+        return { ok: true, value: await read() };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
+    /** Every CLI project read, as the list and get commands print it. */
+    const reads = async (ids: readonly string[]): Promise<unknown> => ({
+      list: await settle(async () =>
+        (await listWorkspaceItems()).map((item) => toWorkspaceCliRecord(item)),
+      ),
+      get: await Promise.all(
+        ids.map((id) =>
+          settle(async () => toWorkspaceCliRecord(await getWorkspaceItem(id))),
+        ),
+      ),
+    });
+    const capture = async (
+      workspaceId?: string,
+    ): Promise<ReturnType<typeof validateW5RecordCaptureResult>> =>
+      validateW5RecordCaptureResult(
+        await routed.transport.capture({
+          files: workspaceId
+            ? [
+                { kind: 'manifest', workspaceId },
+                { kind: 'worktrees', workspaceId },
+              ]
+            : [],
+          discoverWorkspaces: true,
+        }),
+      );
+    const expectSameAsDisk = async (ids: readonly string[]): Promise<void> => {
+      const disk = await reads(ids);
+      const images = await capture();
+      await expect(cliCaptureCoversWorkspaces(images)).resolves.toBe(true);
+      await expect(runCliRecordRead(images, () => reads(ids))).resolves.toEqual(
+        disk,
+      );
+      // A live scope reads disk, as outside any scope.
+      await expect(
+        runCliRecordRead(undefined, () => reads(ids)),
+      ).resolves.toEqual(disk);
+    };
+
+    it('matches disk for every project kind, the overlay, the folderPath alias, bad lists and order', async () => {
+      const source = path.join(tempDir, 'overlay-source');
+      fs.mkdirSync(source, { recursive: true });
+      fs.writeFileSync(
+        path.join(source, 'canopy.json'),
+        JSON.stringify({
+          version: 1,
+          repos: [
+            { id: 'repo-a', name: 'Repo A', url: 'https://example.invalid/a' },
+            { id: 'repo-b', name: 'Repo B', url: 'https://example.invalid/b' },
+          ],
+        }),
+      );
+      put('index.json', {
+        version: 1,
+        workspaces: [
+          entry('multi', 'multi-repo', 3, { pinned: true }),
+          entry('single', 'single-repo', 1, {
+            activitySectionOrder: ['nope', 'chats'],
+          }),
+          entry('cowork-alias', 'cowork', 2),
+          entry('cowork-home', 'cowork', 0),
+          entry('no-repo-path', 'single-repo', 4),
+          entry('bad-list', 'multi-repo', 5),
+        ],
+      });
+      put('single/workspace.json', {
+        version: 1,
+        type: 'single-repo',
+        repoPath: '/repo/single',
+        repos: [],
+      });
+      put('single/worktrees.json', {
+        version: 2,
+        worktrees: [
+          {
+            uuid: '11111111-1111-4111-8111-111111111111',
+            displayName: 'b-first',
+            branchName: 'b',
+            createdAt: '2026-01-02T00:00:00.000Z',
+          },
+          {
+            uuid: '22222222-2222-4222-8222-222222222222',
+            displayName: 'a-second',
+            branchName: 'a',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
+          { displayName: 'missing-branch', createdAt: 'x' },
+        ],
+      });
+      put('multi/workspace.json', {
+        version: 1,
+        type: 'multi-repo',
+        sourceRepoPath: source,
+        suppressedRepoIds: ['repo-b'],
+        repos: [
+          { id: 'repo-a', name: 'Repo A', repoPath: '/repo/a' },
+          { id: 'repo-b', name: 'Repo B', repoPath: '/repo/b' },
+          { id: 'local', name: 'Local', repoPath: '/repo/local' },
+          { id: 'broken' },
+        ],
+      });
+      put('cowork-alias/workspace.json', {
+        version: 1,
+        type: 'cowork',
+        folderPath: '/attached/folder',
+        alwaysShow: false,
+      });
+      put('no-repo-path/workspace.json', { version: 1, type: 'single-repo' });
+      put('bad-list/worktrees.json', { version: 2, worktrees: 'not a list' });
+      await expectSameAsDisk([
+        'multi',
+        'single',
+        'cowork-alias',
+        'cowork-home',
+        'no-repo-path',
+        'bad-list',
+        'missing',
+      ]);
+    });
+
+    it.each([
+      [
+        'a partial index',
+        {
+          version: 1,
+          workspaces: [
+            entry('kept', 'cowork', 0),
+            { id: 'no-color', name: 'x', type: 'cowork' },
+            'not a record',
+          ],
+        },
+      ],
+      ['a malformed index', '{"version":1,"workspaces":'],
+      ['an index without a list', { version: 1 }],
+      ['an absent index', undefined],
+    ])('matches disk for %s', async (_shape, index) => {
+      fs.mkdirSync(workspacesDir(), { recursive: true });
+      if (index !== undefined) put('index.json', index);
+      put('kept/workspace.json', '{ malformed');
+      await expectSameAsDisk(['kept', 'no-color']);
+    });
+
+    it('matches disk for unreadable records and an index that is not a file', async () => {
+      put('index.json', {
+        version: 1,
+        workspaces: [entry('locked', 'single-repo', 0)],
+      });
+      put('locked/workspace.json', {
+        version: 1,
+        type: 'single-repo',
+        repoPath: '/repo/locked',
+      });
+      put('locked/worktrees.json', { version: 2, worktrees: [] });
+      fs.chmodSync(path.join(workspacesDir(), 'locked', 'workspace.json'), 0);
+      try {
+        await expectSameAsDisk(['locked']);
+      } finally {
+        fs.chmodSync(
+          path.join(workspacesDir(), 'locked', 'workspace.json'),
+          0o600,
+        );
+      }
+      fs.rmSync(path.join(workspacesDir(), 'index.json'));
+      fs.mkdirSync(path.join(workspacesDir(), 'index.json'));
+      await expectSameAsDisk(['locked']);
+    });
+
+    it('reads no W5 file from disk inside a captured scope, and reports a project the capture cannot name', async () => {
+      put('index.json', {
+        version: 1,
+        workspaces: [
+          entry('named', 'cowork', 0),
+          entry('Not.Nameable', 'cowork', 1),
+        ],
+      });
+      const images = await capture();
+      await expect(cliCaptureCoversWorkspaces(images)).resolves.toBe(false);
+      put('index.json', {
+        version: 1,
+        workspaces: [entry('named', 'cowork', 0)],
+      });
+      const named = await capture();
+      await expect(cliCaptureCoversWorkspaces(named)).resolves.toBe(true);
+      // The command's own project is captured beside discovery, indexed or not.
+      await expect(
+        cliCaptureCoversWorkspaces(named, 'unindexed'),
+      ).resolves.toBe(false);
+      await expect(
+        cliCaptureCoversWorkspaces(await capture('unindexed'), 'unindexed'),
+      ).resolves.toBe(true);
+      // Edits after the capture stay unseen: the scope serves its images only.
+      put('index.json', { version: 1, workspaces: [] });
+      put('named/workspace.json', {
+        version: 1,
+        type: 'cowork',
+        externalPath: '/late',
+      });
+      const items = await runCliRecordRead(named, () => listWorkspaceItems());
+      expect(items).toEqual([
+        expect.objectContaining({ id: 'named', externalPath: undefined }),
+      ]);
+    });
   });
 });

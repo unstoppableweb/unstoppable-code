@@ -28,9 +28,10 @@
  *    overwritten by an older create).
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ChatStorageV2 } from '../../lib/chat-storage-v2';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
@@ -41,6 +42,8 @@ import {
   getProviderForModel,
   toOllamaModelId,
   type ChatCommandResult,
+  type ChatCoreMutation,
+  type PersistedHostQueuedMessage,
   type ModelDefaultsByProvider,
   type AgentProviderType,
   type ModelHarness,
@@ -67,6 +70,7 @@ import {
 import { applyModelRegistrySnapshot } from '@canopy/execution-engine/builtin-actions/_lib/model-registry';
 import { buildModelRegistrySnapshot } from '@canopy/execution-engine/node/pipelines/executor/model-registry-snapshot';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { IpcMainInvokeEvent } from 'electron';
 
 type RegisteredIpcHandler = (
@@ -179,6 +183,8 @@ const mockIsCoworkWorkspace = jest.fn<boolean, [string]>(
 jest.mock('../../lib/workspace-registry', () => ({
   isCoworkWorkspace: (projectId: string): boolean =>
     mockIsCoworkWorkspace(projectId),
+  isWorkEntryWorkspace: (projectId: string): boolean =>
+    isBotProjectId(projectId) || mockIsCoworkWorkspace(projectId),
   getWorkspaceType: (
     projectId: string,
   ): 'single-repo' | 'multi-repo' | 'cowork' | null =>
@@ -474,8 +480,20 @@ import {
   rememberResolvedDefaultLane,
   resolveLaneAwareDefaultSelection,
 } from '../../lib/default-model-lane-resolver';
-import { ChatStateService } from '../../services/chat-state-service';
+import {
+  ChatStateService,
+  resetChatStateServiceForTests,
+} from '../../services/chat-state-service';
+import { isRemoteTurn } from '../host/remote-turn';
+import { dispatchHostedChatCommandOnDesktop } from '../host/hosted-chat-desktop';
+import { noteChatDriver, resetChatDriversForTests } from '../host/chat-drivers';
+import { projectControllerHostOnly } from '../host/controller-host-only';
+import {
+  REMOTE_TURN_LATCH_KINDS,
+  withRemoteTurnLatch,
+} from '../../lib/remote-turn-input';
 import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
+import type { CanonicalChatState } from '../../services/chat-state-reducer';
 import { createPendingRequest } from '../../mcp/pending-requests';
 import type * as PendingRequests from '../../mcp/pending-requests';
 import { resetDesktopChatWaitsForTest } from '../../chat-waits/desktop-chat-waits';
@@ -3873,6 +3891,1928 @@ describe("one-window session's new chat (CAN-7907)", () => {
       commandId: 'cmd-local-unregistered-unchanged',
       outcome: 'applied',
       entityId: 'tab-local-unchanged',
+    });
+  });
+
+  // CAN-8335: a turn is another computer's by its own inputs. The mark rides
+  // the committed message, so a later send from this computer never unlocks
+  // a remote turn that is still running, and a restart keeps it.
+  describe("host-only actions by each turn's own inputs (CAN-8335)", () => {
+    const chat = { ...SCOPE, chatId: 'turn-chat' };
+    let sequence = 0;
+    const turn = (
+      turnId: string,
+      userMessageIds: string[] = [],
+    ): {
+      sequence: number;
+      turnId: string;
+      atMs: number;
+      userMessageIds: string[];
+    } => ({
+      sequence: (sequence += 1),
+      turnId,
+      atMs: 1_786_104_000_000 + sequence,
+      userMessageIds,
+    });
+    const send = (
+      senderId: number,
+      userMessageId: string,
+    ): Promise<ChatCommandResult> =>
+      chatCommandHandler(
+        makeEvent(senderId),
+        commandEnvelope(`send-${userMessageId}`, {
+          type: 'chat.send_message',
+          chatId: chat.chatId,
+          userMessageId,
+          text: 'Go',
+        }),
+      );
+    const remote = (): Promise<boolean> => isRemoteTurn(chat);
+    const message = async (
+      id: string,
+    ): Promise<{ remoteInput?: true } | undefined> =>
+      (await service().getState(SCOPE)).tabsFile.tabs
+        .find((tab) => tab.id === chat.chatId)
+        ?.messages.find((candidate) => candidate.id === id);
+
+    beforeEach(async () => {
+      sequence = 0;
+      resetChatStateServiceForTests(service());
+      await expect(
+        chatCommandHandler(
+          makeEvent(LOCAL_SENDER_ID),
+          commandEnvelope('create-turn-chat', {
+            type: 'chat.create_tab',
+            tabId: chat.chatId,
+            model: DEFAULT_CLAUDE_MODEL,
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    });
+
+    afterEach(() => {
+      resetChatStateServiceForTests();
+      resetChatDriversForTests();
+    });
+
+    it("refuses another computer's turn until a turn of this computer's own starts, through a later local send, a continuation and a restart", async () => {
+      expect(await remote()).toBe(false);
+      await expect(send(LOCAL_SENDER_ID, 'local-0')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('t0', ['local-0'])));
+      expect(await remote()).toBe(false);
+      expect(await message('local-0')).not.toHaveProperty('remoteInput');
+      await observeTurn(service(), turnEnded(chat, turn('t0', ['local-0'])));
+
+      // The one-window send commits marked, and its turn reads remote
+      // before and after its provider binds it.
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, 'remote-1'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await message('remote-1')).toMatchObject({ remoteInput: true });
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnStarted(chat, turn('t1', ['remote-1'])));
+      expect(await remote()).toBe(true);
+
+      // A send from this computer while it runs, and its steer into the
+      // running turn, never make the turn local.
+      await expect(send(LOCAL_SENDER_ID, 'local-1')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('t1', ['remote-1', 'local-1'])),
+      );
+      expect(await remote()).toBe(true);
+
+      // A restart keeps the mark: the running turn still reads remote.
+      await mountFromDisk();
+      resetChatStateServiceForTests(service());
+      expect(await message('remote-1')).toMatchObject({ remoteInput: true });
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('t1', ['remote-1', 'local-1'])),
+      );
+
+      // A turn of this computer's own is local, and so is its continuation.
+      await expect(send(LOCAL_SENDER_ID, 'local-2')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('t2', ['local-2'])));
+      expect(await remote()).toBe(false);
+      await observeTurn(service(), turnEnded(chat, turn('t2', ['local-2'])));
+      await observeTurn(service(), turnStarted(chat, turn('t3')));
+      expect(await remote()).toBe(false);
+      await observeTurn(service(), turnEnded(chat, turn('t3')));
+
+      // Another computer's input steered into this computer's turn makes it
+      // remote, and an autonomous turn after it stays remote.
+      await expect(send(LOCAL_SENDER_ID, 'local-4')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('t4', ['local-4'])));
+      expect(await remote()).toBe(false);
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, 'remote-4'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('t4', ['local-4', 'remote-4'])),
+      );
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('t4', ['local-4', 'remote-4'])),
+      );
+      await observeTurn(service(), turnStarted(chat, turn('t5')));
+      expect(await remote()).toBe(true);
+    });
+
+    it('rejects the mark from every untrusted ingress', async () => {
+      await expect(
+        chatCommandHandler(
+          makeEvent(LOCAL_SENDER_ID),
+          commandEnvelope('send-forged', {
+            type: 'chat.send_message',
+            chatId: chat.chatId,
+            userMessageId: 'forged',
+            text: 'Go',
+            remoteInput: true,
+          }),
+        ),
+      ).rejects.toThrow();
+      expect(await message('forged')).toBeUndefined();
+    });
+
+    // Writes the way main's writers make them, through the repository's
+    // commit step that keeps the latch.
+    const commit = async (
+      mutationId: string,
+      mutations: (current: CanonicalChatState) => ChatCoreMutation[],
+    ): Promise<void> => {
+      await repository().transactWith(SCOPE, mutations, {
+        source: 'provider',
+        mutationId,
+        chatIds: [chat.chatId],
+      });
+    };
+    const input = (
+      id: string,
+      fields: Partial<PersistedChatMessage> = {},
+    ): ChatCoreMutation => ({
+      type: 'message.upserted',
+      chatId: chat.chatId,
+      message: {
+        id,
+        role: 'user',
+        timestamp: 1,
+        blocks: [{ type: 'text', text: id }],
+        ...fields,
+      },
+    });
+    const queued = (
+      current: CanonicalChatState,
+      rows: Array<{ id: string; remoteInput?: true }>,
+    ): ChatCoreMutation => {
+      const runtime = current.runtimeByChatId[chat.chatId];
+      return {
+        type: 'runtime.patched',
+        chatId: chat.chatId,
+        runtime: {
+          ...(runtime ?? { status: 'idle', queuedMessageIds: [] }),
+          queuedMessageIds: rows.map(({ id }) => id),
+          queuedMessages: rows.map(({ id, remoteInput }) => ({
+            id,
+            origin: 'desktop',
+            enqueuedAtMs: 1,
+            request: {
+              ...SCOPE,
+              chatId: chat.chatId,
+              userMessageId: id,
+              text: id,
+              ...(remoteInput ? { remoteInput } : {}),
+            },
+          })),
+        },
+      };
+    };
+    const startRemoteTurn = async (turnId: string): Promise<void> => {
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, `${turnId}-remote`),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn(turnId, [`${turnId}-remote`])),
+      );
+      expect(await remote()).toBe(true);
+    };
+
+    it("keeps a remote steer's latch after its message leaves the transcript read, through a later watcher turn", async () => {
+      await expect(send(LOCAL_SENDER_ID, 'local-a')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('ta', ['local-a'])));
+      expect(await remote()).toBe(false);
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, 'remote-steer'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('ta', ['local-a', 'remote-steer'])),
+      );
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('ta', ['local-a', 'remote-steer'])),
+      );
+      // As when the steer scrolls out of the bounded transcript read.
+      await commit('drop-steer', () => [
+        {
+          type: 'message.removed',
+          chatId: chat.chatId,
+          messageId: 'remote-steer',
+        },
+      ]);
+      await commit('watcher-input', () => [
+        input('watcher-input', {
+          userMessageSource: 'watcher',
+          watcherFired: { kind: 'pipeline' },
+        }),
+      ]);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('tw', ['watcher-input'])),
+      );
+      expect(await remote()).toBe(true);
+    });
+
+    it("keeps the latch through a continuation, a hidden input and a resume, and clears it only for a turn of this computer's own", async () => {
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      for (const [id, fields] of [
+        ['hook', { userMessageSource: 'hook' }],
+        ['bare-watcher', { watcherFired: { kind: 'pipeline' } }],
+        [
+          'reload',
+          { userMessageSource: 'deferred_tools_reload', hidden: true },
+        ],
+        ['restart', { userMessageSource: 'immediate_turn_restart' }],
+        [
+          'resume',
+          { autoResume: { reason: 'app_shutdown', resendsUserMessage: false } },
+        ],
+      ] as const) {
+        await commit(`input-${id}`, () => [input(id, fields)]);
+        await observeTurn(service(), turnStarted(chat, turn(`t-${id}`, [id])));
+        expect(await remote()).toBe(true);
+        await observeTurn(service(), turnEnded(chat, turn(`t-${id}`, [id])));
+      }
+      // An autonomous wake has no input, and a writer can't clear the latch.
+      await observeTurn(service(), turnStarted(chat, turn('t-wake')));
+      await commit('clear-attempt', () => [
+        {
+          type: 'tab.metadata_patched',
+          tabId: chat.chatId,
+          patch: { remoteTurnLatch: null },
+        },
+      ]);
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnEnded(chat, turn('t-wake')));
+      // Another agent's send starts a turn of this computer's own.
+      await commit('agent-input', () => [
+        input('agent-input', { userMessageSource: 'agent' }),
+      ]);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('t-agent', ['agent-input'])),
+      );
+      expect(await remote()).toBe(false);
+    });
+
+    it("doesn't clear the latch for a local send that waits in the queue, until it starts its turn", async () => {
+      await startRemoteTurn('t1');
+      await commit('queue-local', (current) => [
+        queued(current, [{ id: 'queued-local' }]),
+      ]);
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      expect(await remote()).toBe(true);
+      await commit('dispatch-local', (current) => [
+        queued(current, []),
+        input('queued-local'),
+      ]);
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('t2', ['queued-local'])),
+      );
+      expect(await remote()).toBe(false);
+    });
+
+    it("sets the latch for another computer's edit of a queued message and for its App Advisor answer, also after a restart", async () => {
+      await expect(send(LOCAL_SENDER_ID, 'local-e')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('te', ['local-e'])));
+      await commit('queue-row', (current) => [
+        queued(current, [{ id: 'row-1' }]),
+      ]);
+      expect(await remote()).toBe(false);
+      await commit('remote-edit', (current) => [
+        queued(current, [{ id: 'row-1', remoteInput: true }]),
+      ]);
+      expect(await remote()).toBe(true);
+      await mountFromDisk();
+      resetChatStateServiceForTests(service());
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnEnded(chat, turn('te', ['local-e'])));
+      await expect(send(LOCAL_SENDER_ID, 'local-f')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tf', ['local-f'])));
+      expect(await remote()).toBe(false);
+      await service().recordRemoteAnswer(chat, 'advisor-question');
+      expect(await remote()).toBe(true);
+    });
+
+    it("keeps the latch when a reload or a reused prompt runs a turn again after another computer's answer", async () => {
+      await expect(send(LOCAL_SENDER_ID, 'local-r')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tr', ['local-r'])));
+      expect(await remote()).toBe(false);
+      await service().recordRemoteAnswer(chat, 'question-r');
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnEnded(chat, turn('tr', ['local-r'])));
+      // The host's restart to load tools runs the same prompt again.
+      await observeTurn(service(), {
+        ...turnStarted(chat, turn('tr-reload', ['local-r'])),
+        spawnedBy: { toolsLoaded: true },
+      });
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('tr-reload', ['local-r'])),
+      );
+      // So does any turn that reuses a prompt an earlier turn began with.
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('tr-again', ['local-r'])),
+      );
+      expect(await remote()).toBe(true);
+    });
+
+    it('decides a native Claude turn when its first input binds after it starts', async () => {
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      // A local prompt's turn starts unbound and binds in a later commit.
+      await expect(send(LOCAL_SENDER_ID, 'local-n')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tn')));
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnStarted(chat, turn('tn', ['local-n'])));
+      expect(await remote()).toBe(false);
+      await observeTurn(service(), turnEnded(chat, turn('tn', ['local-n'])));
+      // Another computer's prompt binds the same way and stays latched.
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, 'remote-n'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await observeTurn(service(), turnStarted(chat, turn('tm')));
+      await observeTurn(service(), turnStarted(chat, turn('tm', ['remote-n'])));
+      expect(await remote()).toBe(true);
+    });
+
+    it('clears the latch only for an input that started its turn, never for a steer or an unreadable steering block', async () => {
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      const steered = (
+        id: string,
+        steering: { startsTurn: boolean },
+      ): ChatCoreMutation =>
+        input(id, {
+          blocks: [{ type: 'text', text: id, steering }],
+        });
+      // A local steer is the first input an unbound turn binds.
+      await commit('steer-input', () => [
+        steered('local-steer', { startsTurn: false }),
+      ]);
+      await observeTurn(service(), turnStarted(chat, turn('ts')));
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('ts', ['local-steer'])),
+      );
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('ts', ['local-steer'])),
+      );
+      // A steering block that can't be read fails closed.
+      const malformed: PersistedChatMessage = {
+        id: 'local-malformed',
+        role: 'user',
+        timestamp: 1,
+        blocks: [],
+      };
+      Reflect.set(malformed, 'blocks', [
+        { type: 'text', text: 'x', steering: 'broken' },
+      ]);
+      await commit('malformed-input', () => [
+        { type: 'message.upserted', chatId: chat.chatId, message: malformed },
+      ]);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('tx', ['local-malformed'])),
+      );
+      expect(await remote()).toBe(true);
+      await observeTurn(
+        service(),
+        turnEnded(chat, turn('tx', ['local-malformed'])),
+      );
+      // A delivered input that says it starts its turn clears it.
+      await commit('root-input', () => [
+        steered('local-root', { startsTurn: true }),
+      ]);
+      await observeTurn(
+        service(),
+        turnStarted(chat, turn('to', ['local-root'])),
+      );
+      expect(await remote()).toBe(false);
+    });
+
+    it('keeps an archived chat remote, and never fails a write into a chat whose transcript the commit did not load', async () => {
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      // Unloaded: a commit that selects no chat transcript. An unmarked
+      // input and a local turn's bind both save; the bind can't read its
+      // input, so the latch stays (CAN-8423).
+      await commit('save-unloaded-local', () => [input('unloaded-local')]);
+      await repository().transactWith(
+        SCOPE,
+        (current) => [
+          input('unloaded-input'),
+          {
+            type: 'runtime.patched',
+            chatId: chat.chatId,
+            runtime: {
+              ...(current.runtimeByChatId[chat.chatId] ?? {
+                status: 'idle',
+                queuedMessageIds: [],
+              }),
+              turn: {
+                phase: 'foreground',
+                decisionPending: false,
+                catchingUp: false,
+                endedTurnIds: ['t1'],
+                background: { native: [], managed: { live: 0, queued: 0 } },
+                current: {
+                  id: 'tu',
+                  origin: 'user',
+                  userMessageId: 'unloaded-local',
+                  inputIds: ['unloaded-local'],
+                  startedAtMs: 1,
+                  pauses: [],
+                },
+              },
+            },
+          },
+        ],
+        { source: 'provider', mutationId: 'unloaded', chatIds: [] },
+      );
+      expect(await message('unloaded-input')).toBeDefined();
+      // The bind persisted, and its input exists but couldn't be read.
+      expect(
+        (await service().getState(SCOPE)).runtimeByChatId[chat.chatId]?.turn
+          ?.current?.id,
+      ).toBe('tu');
+      expect(await message('unloaded-local')).toBeDefined();
+      expect(await remote()).toBe(true);
+      // An auto-archived chat keeps its latch while its provider runs.
+      await commit('archive', (current) => {
+        const live = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === chat.chatId,
+        );
+        if (!live) throw new Error('no tab');
+        return [
+          { type: 'tab.removed', tabId: chat.chatId },
+          {
+            type: 'archive.upserted',
+            entry: {
+              archivedAt: '2026-11-30T00:00:00.000Z',
+              turnCount: 1,
+              tab: live,
+            },
+          },
+        ];
+      });
+      expect(await remote()).toBe(true);
+    });
+
+    // CAN-8423: a turn whose first input binds in a commit that can't read
+    // that input is decided at the first commit that reads it.
+    const bindMutation = (
+      current: CanonicalChatState,
+      turnId: string,
+      inputId: string,
+      fields: { origin?: 'user' | 'steer'; endedTurnIds?: string[] } = {},
+    ): ChatCoreMutation => ({
+      type: 'runtime.patched',
+      chatId: chat.chatId,
+      runtime: {
+        ...(current.runtimeByChatId[chat.chatId] ?? {
+          status: 'idle',
+          queuedMessageIds: [],
+        }),
+        turn: {
+          phase: 'foreground',
+          decisionPending: false,
+          catchingUp: false,
+          endedTurnIds: fields.endedTurnIds ?? ['t1'],
+          background: { native: [], managed: { live: 0, queued: 0 } },
+          current: {
+            id: turnId,
+            origin: fields.origin ?? 'user',
+            userMessageId: inputId,
+            inputIds: [inputId],
+            startedAtMs: 1,
+            pauses: [],
+          },
+        },
+      },
+    });
+    // A bind in a commit that selects no chat transcript.
+    const bindUnread = (
+      mutationId: string,
+      turnId: string,
+      inputId: string,
+      fields: { origin?: 'user' | 'steer'; endedTurnIds?: string[] } = {},
+    ): Promise<unknown> =>
+      repository().transactWith(
+        SCOPE,
+        (current) => [bindMutation(current, turnId, inputId, fields)],
+        { source: 'provider', mutationId, chatIds: [] },
+      );
+    const pendingBind = async (): Promise<unknown> =>
+      (await repository().getState(SCOPE, { chatIds: [] })).tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      )?.remoteTurnPendingBind;
+    // A commit that reads the chat's transcript and makes an unrelated write.
+    const readChat = (mutationId: string): Promise<void> =>
+      commit(mutationId, () => [
+        {
+          type: 'tab.metadata_patched',
+          tabId: chat.chatId,
+          patch: { title: `read ${mutationId}` },
+        },
+      ]);
+    const remoteTurnEnded = async (): Promise<void> => {
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+    };
+
+    it("clears the latch for a local turn whose bind couldn't read its input, at the first commit that reads it (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-u')]);
+      await bindUnread('bind-unread', 'tu', 'local-u');
+      expect(await remote()).toBe(true);
+      expect(await pendingBind()).toEqual({ turnId: 'tu', inputId: 'local-u' });
+      await readChat('read');
+      expect(await remote()).toBe(false);
+      expect(await pendingBind()).toBeUndefined();
+    });
+
+    it("leaves the latch set while a pending bind's input is never read (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-n')]);
+      await bindUnread('bind-unread', 'tn', 'local-n');
+      // Later commits that don't read the chat change nothing.
+      await repository().transactWith(SCOPE, () => [], {
+        source: 'provider',
+        mutationId: 'unread-again',
+        chatIds: [],
+      });
+      expect(await remote()).toBe(true);
+      expect(await pendingBind()).toEqual({ turnId: 'tn', inputId: 'local-n' });
+    });
+
+    it('drops a pending bind when the latch is set again before its input is read (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-r')]);
+      await bindUnread('bind-unread', 'tr', 'local-r');
+      // Another computer's input lands in between.
+      await commit('remote-between', () => [
+        input('remote-between', { remoteInput: true }),
+      ]);
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it('lets a newer bind replace a pending one (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-inputs', () => [
+        input('local-old'),
+        input('local-new'),
+      ]);
+      await bindUnread('bind-old', 'to', 'local-old');
+      // A newer turn binds a steer, readable here: it never clears, and the
+      // older pending bind goes with it.
+      await commit('bind-newer', (current) => [
+        bindMutation(current, 'tw', 'local-new', {
+          origin: 'steer',
+          endedTurnIds: ['t1', 'to'],
+        }),
+      ]);
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it("keeps the latch for a marked input whose bind couldn't read it (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-marked', () => [
+        input('marked-m', { remoteInput: true }),
+      ]);
+      await bindUnread('bind-unread', 'tm', 'marked-m');
+      await readChat('read');
+      expect(await remote()).toBe(true);
+      expect(await pendingBind()).toBeUndefined();
+    });
+
+    it('records no pending bind for a steer or a turn that runs earlier work again (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-s')]);
+      await bindUnread('bind-steer', 'ts', 'local-s', { origin: 'steer' });
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it('drops a pending bind on an archive and restore, and the latch stays (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-a')]);
+      await bindUnread('bind-unread', 'ta', 'local-a');
+      expect(await pendingBind()).toEqual({ turnId: 'ta', inputId: 'local-a' });
+      // A pending bind lives only on the stored tab: a copy never carries it.
+      await commit('archive', archiveLive);
+      await commit('restore', restore);
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it('decides a pending bind only once its input is found, and still drops one whose input never appears (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-w')]);
+      await bindUnread('bind-unread', 'tw', 'local-w');
+      const state = await repository().getState(SCOPE, {
+        chatIds: [chat.chatId],
+        fullTranscript: true,
+      });
+      // A loaded window that doesn't hold the input decides nothing.
+      const windowed: CanonicalChatState = {
+        ...state,
+        tabsFile: {
+          ...state.tabsFile,
+          tabs: state.tabsFile.tabs.map((candidate) =>
+            candidate.id === chat.chatId
+              ? {
+                  ...candidate,
+                  messages: candidate.messages.filter(
+                    ({ id }) => id !== 'local-w',
+                  ),
+                }
+              : candidate,
+          ),
+        },
+      };
+      const unrelated: ChatCoreMutation = {
+        type: 'tab.metadata_patched',
+        tabId: chat.chatId,
+        patch: { title: 'unrelated' },
+      };
+      expect(withRemoteTurnLatch(windowed, [unrelated])).toEqual([unrelated]);
+      // The drop rules still retire it: another computer's input sets the
+      // latch again.
+      const marked = input('remote-w', { remoteInput: true });
+      expect(withRemoteTurnLatch(windowed, [marked])).toContainEqual({
+        type: 'tab.metadata_patched',
+        tabId: chat.chatId,
+        patch: { remoteTurnPendingBind: null },
+      });
+    });
+
+    it('never turns a commit that writes nothing into one that writes (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-e')]);
+      await bindUnread('bind-unread', 'te', 'local-e');
+      // A refused command commits nothing, even with the input readable.
+      const readable = await repository().getState(SCOPE, {
+        chatIds: [chat.chatId],
+        fullTranscript: true,
+      });
+      // The input is readable here, so only the empty commit holds it back.
+      expect(withRemoteTurnLatch(readable, [])).toEqual([]);
+      expect(await pendingBind()).toEqual({ turnId: 'te', inputId: 'local-e' });
+    });
+
+    // CAN-8423 round 3: every path that writes or carries the latch or the
+    // pending bind follows one rule.
+    const archiveLive = (current: CanonicalChatState): ChatCoreMutation[] => {
+      const live = current.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!live) throw new Error('no tab');
+      return [
+        { type: 'tab.removed', tabId: chat.chatId },
+        {
+          type: 'archive.upserted',
+          entry: {
+            archivedAt: '2026-12-01T00:00:00.000Z',
+            turnCount: 1,
+            tab: live,
+          },
+        },
+      ];
+    };
+    const archived = (current: CanonicalChatState): PersistedChatTab => {
+      const entry = current.archivesFile.archived.find(
+        (candidate) => candidate.tab.id === chat.chatId,
+      );
+      if (!entry) throw new Error('no archived tab');
+      return entry.tab;
+    };
+    const restore = (current: CanonicalChatState): ChatCoreMutation[] => [
+      {
+        type: 'archive.removed',
+        archiveEntryId: chat.chatId,
+        chatId: chat.chatId,
+      },
+      { type: 'tab.created', tab: archived(current) },
+    ];
+    const readable = (): Promise<CanonicalChatState> =>
+      repository().getState(SCOPE, {
+        chatIds: [chat.chatId],
+        fullTranscript: true,
+      });
+    const remoteMessage = (id: string): PersistedChatMessage => ({
+      id,
+      role: 'user',
+      timestamp: 2,
+      blocks: [{ type: 'text', text: id }],
+      remoteInput: true,
+    });
+
+    it("drops a pending bind when an archived copy brings another computer's input (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-p')]);
+      await bindUnread('bind-unread', 'tp', 'local-p');
+      const state = await readable();
+      const live = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!live) throw new Error('no tab');
+      expect(live.remoteTurnPendingBind).toEqual({
+        turnId: 'tp',
+        inputId: 'local-p',
+      });
+      // The chat as an archive whose window lacked the input left it: the
+      // archived copy holds the latch and the undecided bind.
+      const asArchived = (copy: PersistedChatTab): CanonicalChatState => ({
+        ...state,
+        tabsFile: {
+          ...state.tabsFile,
+          tabs: state.tabsFile.tabs.filter(
+            (candidate) => candidate.id !== chat.chatId,
+          ),
+        },
+        archivesFile: {
+          ...state.archivesFile,
+          archived: [
+            ...state.archivesFile.archived.filter(
+              (entry) => entry.tab.id !== chat.chatId,
+            ),
+            { archivedAt: '2026-12-01T00:00:00.000Z', turnCount: 1, tab: copy },
+          ],
+        },
+      });
+      // A late pickup writes another computer's input into that copy.
+      const pickedUp = withRemoteTurnLatch(asArchived(live), [
+        {
+          type: 'archive.upserted',
+          entry: {
+            archivedAt: '2026-12-01T00:00:01.000Z',
+            turnCount: 2,
+            tab: {
+              ...live,
+              messages: [...live.messages, remoteMessage('remote-p')],
+            },
+          },
+        },
+      ]);
+      const pickup = pickedUp.find(
+        (mutation) => mutation.type === 'archive.upserted',
+      );
+      const copy =
+        pickup?.type === 'archive.upserted' ? pickup.entry.tab : undefined;
+      if (!copy) throw new Error('no archived copy');
+      expect(copy.remoteTurnPendingBind).toBeUndefined();
+      expect(typeof copy.remoteTurnLatch).toBe('string');
+      // Restored, then read with the local input found: the latch stays.
+      const restored = withRemoteTurnLatch(asArchived(copy), [
+        {
+          type: 'archive.removed',
+          archiveEntryId: chat.chatId,
+          chatId: chat.chatId,
+        },
+        { type: 'tab.created', tab: copy },
+      ]);
+      const creation = restored.find(
+        (mutation) => mutation.type === 'tab.created',
+      );
+      const tab = creation?.type === 'tab.created' ? creation.tab : undefined;
+      if (!tab) throw new Error('no restored tab');
+      expect(tab.remoteTurnPendingBind).toBeUndefined();
+      const read = withRemoteTurnLatch(
+        {
+          ...state,
+          tabsFile: {
+            ...state.tabsFile,
+            tabs: state.tabsFile.tabs.map((candidate) =>
+              candidate.id === chat.chatId ? tab : candidate,
+            ),
+          },
+        },
+        [
+          {
+            type: 'tab.metadata_patched',
+            tabId: chat.chatId,
+            patch: { title: 'read' },
+          },
+        ],
+      );
+      expect(
+        read.some(
+          (mutation) =>
+            mutation.type === 'tab.metadata_patched' &&
+            mutation.patch.remoteTurnLatch === null,
+        ),
+      ).toBe(false);
+    });
+
+    it('records no pending bind for a chat restored in the same commit as its bind (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-r')]);
+      await commit('archive', archiveLive);
+      // The restored chat's earlier inputs can't be checked at this bind, so
+      // it decides nothing and the latch stays.
+      await commit('restore-and-bind', (current) => [
+        ...restore(current),
+        bindMutation(current, 'tr', 'local-r'),
+      ]);
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it("records a pending bind when a loaded window doesn't hold the input, and clears once it's found (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-m')]);
+      const state = await readable();
+      const windowed: CanonicalChatState = {
+        ...state,
+        tabsFile: {
+          ...state.tabsFile,
+          tabs: state.tabsFile.tabs.map((candidate) =>
+            candidate.id === chat.chatId
+              ? {
+                  ...candidate,
+                  messages: candidate.messages.filter(
+                    ({ id }) => id !== 'local-m',
+                  ),
+                }
+              : candidate,
+          ),
+        },
+      };
+      const pendingPatch: ChatCoreMutation = {
+        type: 'tab.metadata_patched',
+        tabId: chat.chatId,
+        patch: { remoteTurnPendingBind: { turnId: 'tm', inputId: 'local-m' } },
+      };
+      const bound = withRemoteTurnLatch(windowed, [
+        bindMutation(windowed, 'tm', 'local-m'),
+      ]);
+      expect(bound).toContainEqual(pendingPatch);
+      expect(
+        bound.some(
+          (mutation) =>
+            mutation.type === 'tab.metadata_patched' &&
+            mutation.patch.remoteTurnLatch === null,
+        ),
+      ).toBe(false);
+      // Store the bind as that commit left it, then a commit finds the input.
+      await repository().transactWith(SCOPE, () => bound, {
+        source: 'provider',
+        mutationId: 'bind-windowed',
+        chatIds: [],
+      });
+      expect(await pendingBind()).toEqual({ turnId: 'tm', inputId: 'local-m' });
+      await readChat('read');
+      expect(await remote()).toBe(false);
+      expect(await pendingBind()).toBeUndefined();
+    });
+
+    it('drops a pending bind when a terminal prompt starts a newer turn (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-t')]);
+      await bindUnread('bind-unread', 'tt', 'local-t');
+      const unrelated: ChatCoreMutation = {
+        type: 'tab.metadata_patched',
+        tabId: chat.chatId,
+        patch: { title: 'terminal' },
+      };
+      // The state as an unread commit sees it: the input isn't loaded.
+      const state = await repository().getState(SCOPE, { chatIds: [] });
+      expect(
+        withRemoteTurnLatch(state, [unrelated], {
+          chatId: chat.chatId,
+          promptId: 'p1',
+          remote: false,
+          startsTurn: true,
+        }),
+      ).toContainEqual({
+        type: 'tab.metadata_patched',
+        tabId: chat.chatId,
+        patch: { remoteTurnPendingBind: null },
+      });
+    });
+
+    it('drops a pending bind from tabs a storage import brings in, keeping the latch (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-i')]);
+      await bindUnread('bind-unread', 'ti', 'local-i');
+      const state = await readable();
+      const live = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!live) throw new Error('no tab');
+      expect(live.remoteTurnPendingBind).toEqual({
+        turnId: 'ti',
+        inputId: 'local-i',
+      });
+      // A worktree archive restore, a standalone move and a temporary split
+      // all bring tabs in through this import.
+      const imported: CanonicalChatState[] = [];
+      const importScope = jest
+        .spyOn(repository(), 'importScope')
+        .mockImplementation((_scope, _source, metadata) => {
+          imported.push({ ...metadata, runtimeByChatId: {} });
+          return Promise.resolve();
+        });
+      try {
+        await service().importStorageScope(
+          SCOPE,
+          new ChatStorageV2(join(tmpdir(), 'can-8423-import'), 'source'),
+          state.tabsFile,
+          {
+            ...state.archivesFile,
+            archived: [
+              {
+                archivedAt: '2026-12-01T00:00:00.000Z',
+                turnCount: 1,
+                tab: { ...live, id: 'archived-copy' },
+              },
+            ],
+          },
+        );
+      } finally {
+        importScope.mockRestore();
+      }
+      const [result] = imported;
+      if (!result) throw new Error('nothing imported');
+      const tab = result.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!tab) throw new Error('no imported tab');
+      expect(tab.remoteTurnPendingBind).toBeUndefined();
+      expect(typeof tab.remoteTurnLatch).toBe('string');
+      expect(
+        result.archivesFile.archived[0]?.tab.remoteTurnPendingBind,
+      ).toBeUndefined();
+      // A readable write in the imported chat leaves the latch set.
+      const read = withRemoteTurnLatch(result, [
+        {
+          type: 'tab.metadata_patched',
+          tabId: chat.chatId,
+          patch: { title: 'read' },
+        },
+      ]);
+      expect(
+        read.some(
+          (mutation) =>
+            mutation.type === 'tab.metadata_patched' &&
+            mutation.patch.remoteTurnLatch === null,
+        ),
+      ).toBe(false);
+    });
+
+    it('drops a pending bind from chats copied or moved into another scope, keeping the latch (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-c')]);
+      await bindUnread('bind-unread', 'tc', 'local-c');
+      const state = await readable();
+      const live = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!live) throw new Error('no tab');
+      // A workspace split, a cowork migration, a branched-agent start, an ad
+      // hoc migration and a worktree fork all write through this copy.
+      const copied: CanonicalChatState[] = [];
+      const copyChats = jest
+        .spyOn(repository(), 'copyChats')
+        .mockImplementation((_source, _destination, metadata) => {
+          copied.push({ ...metadata, runtimeByChatId: {} });
+          return Promise.resolve();
+        });
+      try {
+        await service().copyStorageChats(
+          SCOPE,
+          { projectId: SCOPE.projectId, worktreeId: 'can-8423-destination' },
+          { version: 1, tabs: [live], activeTabId: live.id },
+          {
+            version: 1,
+            archived: [
+              {
+                archivedAt: '2026-12-01T00:00:00.000Z',
+                turnCount: 1,
+                tab: { ...live, id: 'archived-copy' },
+              },
+            ],
+          },
+        );
+      } finally {
+        copyChats.mockRestore();
+      }
+      const [result] = copied;
+      if (!result) throw new Error('nothing copied');
+      expect(result.tabsFile.tabs[0]?.remoteTurnPendingBind).toBeUndefined();
+      expect(typeof result.tabsFile.tabs[0]?.remoteTurnLatch).toBe('string');
+      expect(
+        result.archivesFile.archived[0]?.tab.remoteTurnPendingBind,
+      ).toBeUndefined();
+    });
+
+    it('drops a pending bind at a non-authoritative whole-scope save of a chat with past remote marks, as develop does (CAN-8423)', async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-s')]);
+      await bindUnread('bind-unread', 'ts', 'local-s');
+      // The save loads no transcripts, so it can't tell the chat's earlier
+      // remote mark from a new one: the bind goes and the latch stays.
+      // CAN-8538 decides these saves from the incoming rows.
+      const state = await readable();
+      await service().replaceCompatibilityTabs(SCOPE, state.tabsFile);
+      expect(await pendingBind()).toBeUndefined();
+      await readChat('read');
+      expect(await remote()).toBe(true);
+    });
+
+    it("keeps a pending bind on a same-id rewrite whose window lacks the input, and drops it on one that brings another computer's input (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-w2')]);
+      await bindUnread('bind-unread', 'tw2', 'local-w2');
+      const state = await readable();
+      const live = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === chat.chatId,
+      );
+      if (!live) throw new Error('no tab');
+      const windowedLive = {
+        ...live,
+        messages: live.messages.filter(({ id }) => id !== 'local-w2'),
+      };
+      const windowed: CanonicalChatState = {
+        ...state,
+        tabsFile: {
+          ...state.tabsFile,
+          tabs: state.tabsFile.tabs.map((candidate) =>
+            candidate.id === chat.chatId ? windowedLive : candidate,
+          ),
+        },
+      };
+      const rewritten = (
+        mutations: ChatCoreMutation[],
+      ): PersistedChatTab | undefined => {
+        const creation = mutations.find(
+          (mutation) => mutation.type === 'tab.created',
+        );
+        return creation?.type === 'tab.created' ? creation.tab : undefined;
+      };
+      // The writer's copy carries no bind; the stored one stays.
+      const { remoteTurnPendingBind: _written, ...writerCopy } = windowedLive;
+      void _written;
+      expect(
+        rewritten(
+          withRemoteTurnLatch(windowed, [
+            { type: 'tab.created', tab: writerCopy },
+          ]),
+        )?.remoteTurnPendingBind,
+      ).toEqual({ turnId: 'tw2', inputId: 'local-w2' });
+      // A rewrite that brings another computer's input drops it.
+      expect(
+        rewritten(
+          withRemoteTurnLatch(windowed, [
+            {
+              type: 'tab.created',
+              tab: {
+                ...writerCopy,
+                messages: [...writerCopy.messages, remoteMessage('remote-w2')],
+              },
+            },
+          ]),
+        )?.remoteTurnPendingBind,
+      ).toBeUndefined();
+    });
+
+    // Every path that builds a tab from another tab, an archive, an import
+    // or a transfer goes through stripPendingBind (CAN-8423). A new path
+    // belongs in this census.
+    it('routes every tab ingress through stripPendingBind (CAN-8423)', () => {
+      const root = join(__dirname, '..', '..');
+      const body = (file: string, start: string, end: string): string => {
+        const source = readFileSync(join(root, file), 'utf8');
+        const from = source.indexOf(start);
+        if (from < 0) throw new Error(`${file}: ${start} not found`);
+        const to = source.indexOf(end, from);
+        if (to < 0) throw new Error(`${file}: end of ${start} not found`);
+        return source.slice(from, to);
+      };
+      const ingress: Array<[string, string, string]> = [
+        ['lib/remote-turn-input.ts', 'const latchedCopy = (', '\n  };\n'],
+        ['lib/remote-turn-input.ts', 'const sourcedCopy = (', '\n  };\n'],
+        [
+          'lib/worktree-open-tabs-fork.ts',
+          'export function clonePersistedWorktreeTab(',
+          '\n}\n',
+        ],
+        [
+          'lib/worktree-open-tabs-fork.ts',
+          'async function forkOpenWorktreeTabsLocked(',
+          '\n}\n',
+        ],
+        [
+          'lib/adhoc-migrate-tabs.ts',
+          'export function cloneChatTabForMigration(',
+          '\n}\n',
+        ],
+        [
+          'lib/session-transfer.ts',
+          'export function sanitizeTabForExport(',
+          '\n}\n',
+        ],
+        [
+          'lib/session-transfer.ts',
+          'async function finalizeImportedSession(',
+          '\n}\n',
+        ],
+        [
+          'services/chat-state-service.ts',
+          'public async importStorageScope(',
+          '\n  }\n',
+        ],
+        [
+          'services/chat-state-service.ts',
+          'public async copyStorageChats(',
+          '\n  }\n',
+        ],
+      ];
+      const bypassing = ingress
+        .filter(([file, start, end]) => {
+          const text = body(file, start, end);
+          // The worktree fork clones twice: both copies go through it.
+          const expected =
+            start.includes('clonePersistedWorktreeTab') ||
+            start.includes('StorageScope') ||
+            start.includes('StorageChats')
+              ? 2
+              : 1;
+          return text.split('stripPendingBind(').length - 1 < expected;
+        })
+        .map(([file, start]) => `${file}: ${start}`);
+      expect(bypassing).toEqual([]);
+      // These bring tabs in only through importStorageScope or
+      // copyStorageChats, which the behavioural cases drive.
+      for (const [file, boundary] of [
+        ['ipc/standalone-chat.ts', 'importStorageScope('],
+        ['lib/archived-container-restore.ts', 'importStorageScope('],
+        ['lib/split-temporary-workspace-items.ts', 'copyStorageChats('],
+        ['lib/cowork-work-entry-migration.ts', 'copyStorageChats('],
+        ['canopy-tools/start-split-agent-runtime.ts', 'copyStorageChats('],
+      ])
+        expect(readFileSync(join(root, file), 'utf8')).toContain(boundary);
+    });
+
+    it("gives a fork no pending bind of its source's (CAN-8423)", async () => {
+      await remoteTurnEnded();
+      await commit('save-local', () => [input('local-f')]);
+      await bindUnread('bind-unread', 'tf', 'local-f');
+      const forkId = 'fork-of-pending';
+      await repository().transactWith(
+        SCOPE,
+        (current) => {
+          const source = current.tabsFile.tabs.find(
+            (candidate) => candidate.id === chat.chatId,
+          );
+          if (!source) throw new Error('no source tab');
+          return [
+            {
+              type: 'tab.created',
+              tab: { ...source, id: forkId },
+              transcriptSourceChatId: chat.chatId,
+            },
+          ];
+        },
+        {
+          source: 'provider',
+          mutationId: 'fork',
+          chatIds: [chat.chatId, forkId],
+        },
+      );
+      const fork = (
+        await repository().getState(SCOPE, { chatIds: [] })
+      ).tabsFile.tabs.find((candidate) => candidate.id === forkId);
+      expect(fork?.remoteTurnPendingBind).toBeUndefined();
+      expect(fork?.remoteTurnLatch).toBeDefined();
+    });
+
+    it("sets an archived chat's latch for a late remote pickup, so a restored chat stays remote", async () => {
+      await expect(send(LOCAL_SENDER_ID, 'local-z')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tz', ['local-z'])));
+      expect(await remote()).toBe(false);
+      const live = (current: CanonicalChatState): PersistedChatTab => {
+        const found = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === chat.chatId,
+        );
+        if (!found) throw new Error('no tab');
+        return found;
+      };
+      await commit('archive-z', (current) => [
+        { type: 'tab.removed', tabId: chat.chatId },
+        {
+          type: 'archive.upserted',
+          entry: { archivedAt: 'x', turnCount: 1, tab: live(current) },
+        },
+      ]);
+      expect(await remote()).toBe(false);
+      // Another computer's input is picked up into the archived copy.
+      await commit('late-pickup', (current) => {
+        const entry = current.archivesFile.archived.find(
+          (candidate) => candidate.tab.id === chat.chatId,
+        );
+        if (!entry) throw new Error('no archive');
+        return [
+          {
+            type: 'archive.upserted',
+            entry: {
+              ...entry,
+              tab: {
+                ...entry.tab,
+                messages: [
+                  ...entry.tab.messages,
+                  {
+                    id: 'late-remote',
+                    role: 'user',
+                    timestamp: 2,
+                    remoteInput: true,
+                    blocks: [{ type: 'text', text: 'late' }],
+                  },
+                ],
+              },
+            },
+          },
+        ];
+      });
+      expect(await remote()).toBe(true);
+      // Restored, the chat keeps it.
+      await commit('restore-z', (current) => {
+        const entry = current.archivesFile.archived.find(
+          (candidate) => candidate.tab.id === chat.chatId,
+        );
+        if (!entry) throw new Error('no archive');
+        return [
+          {
+            type: 'archive.removed',
+            archiveEntryId: chat.chatId,
+            chatId: chat.chatId,
+          },
+          { type: 'tab.created', tab: entry.tab },
+        ];
+      });
+      expect(await remote()).toBe(true);
+    });
+
+    // CAN-8335 PR B: a Claude terminal turn binds no input, so the terminal
+    // session decides each prompt it submits.
+    const terminalPrompt = (
+      promptId: string,
+      origin: { remote: boolean; startsTurn: boolean },
+    ): Promise<void> =>
+      service().observeTerminalPrompt(chat, { promptId, ...origin });
+
+    it("decides a Claude terminal prompt by who wrote it, and lets only this computer's prompt that started its turn clear the latch", async () => {
+      expect(await remote()).toBe(false);
+      await terminalPrompt('p1', { remote: true, startsTurn: true });
+      expect(await remote()).toBe(true);
+      // A prompt typed here into that running turn joins it: never a clear.
+      await terminalPrompt('p1-steer', { remote: false, startsTurn: false });
+      expect(await remote()).toBe(true);
+      await terminalPrompt('p2', { remote: false, startsTurn: true });
+      expect(await remote()).toBe(false);
+      // Another computer's prompt typed into this computer's turn makes it
+      // that computer's.
+      await terminalPrompt('p2-steer', { remote: true, startsTurn: false });
+      expect(await remote()).toBe(true);
+      // A marked write in the same commit as a local terminal prompt wins.
+      await repository().transactWith(
+        SCOPE,
+        () => [input('marked-with-prompt', { remoteInput: true })],
+        {
+          source: 'provider',
+          mutationId: 'marked-with-prompt',
+          chatIds: [chat.chatId],
+          terminalPrompt: {
+            chatId: chat.chatId,
+            promptId: 'p3',
+            remote: false,
+            startsTurn: true,
+          },
+        },
+      );
+      expect(await remote()).toBe(true);
+    });
+
+    it("reads every remote ingress A1 marks as remote with the chat's driver gone from the check, and a local turn local whoever drives the chat", async () => {
+      // The driver only routes renderer tools now: another computer driving
+      // the chat never makes this computer's own turn remote.
+      noteChatDriver(chat.chatId, 'controller-device');
+      await expect(send(LOCAL_SENDER_ID, 'local-d')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('td', ['local-d'])));
+      expect(await remote()).toBe(false);
+      await observeTurn(service(), turnEnded(chat, turn('td', ['local-d'])));
+      noteChatDriver(chat.chatId, null);
+      let round = 0;
+      const localTurn = async (): Promise<void> => {
+        round += 1;
+        const id = `local-round-${round}`;
+        await expect(send(LOCAL_SENDER_ID, id)).resolves.toMatchObject({
+          outcome: 'applied',
+        });
+        await observeTurn(service(), turnStarted(chat, turn(id, [id])));
+        expect(await remote()).toBe(false);
+        await observeTurn(service(), turnEnded(chat, turn(id, [id])));
+      };
+      // Each ingress A1 marks, with no driver noted for any of them. A
+      // remote bridge's chat:send-message and a hosted controller's command
+      // commit the same mark on the same request (chat-send-message-ipc
+      // qualification, hosted-chat-desktop), and a blocking question's
+      // remote answer is pinned below.
+      const ingresses: Record<string, () => Promise<unknown>> = {
+        "one-window session's send": () =>
+          send(ONE_WINDOW_SENDER_ID, 'ingress-send'),
+        "another computer's queue edit": async () => {
+          await commit('ingress-queue', (current) => [
+            queued(current, [{ id: 'ingress-row' }]),
+          ]);
+          await commit('ingress-edit', (current) => [
+            queued(current, [{ id: 'ingress-row', remoteInput: true }]),
+          ]);
+          await commit('ingress-drain', (current) => [queued(current, [])]);
+        },
+        "another computer's App Advisor answer": () =>
+          service().recordRemoteAnswer(chat, 'ingress-question'),
+        "another computer's terminal prompt": () =>
+          terminalPrompt('ingress-prompt', { remote: true, startsTurn: true }),
+      };
+      for (const [name, ingress] of Object.entries(ingresses)) {
+        await ingress();
+        expect({ name, remote: await remote() }).toEqual({
+          name,
+          remote: true,
+        });
+        await localTurn();
+      }
+    });
+
+    it("lets no controller input reach a terminal prompt's decision, through chat IPC or a hosted session", async () => {
+      await terminalPrompt('p-remote', { remote: true, startsTurn: true });
+      expect(await remote()).toBe(true);
+      const observe = jest.spyOn(service(), 'observeTerminalPrompt');
+      const transact = jest.spyOn(repository(), 'transactWith');
+      // What a controller might send to clear the latch.
+      const smuggled = {
+        terminalPrompt: {
+          chatId: chat.chatId,
+          promptId: 'p-remote',
+          remote: false,
+          startsTurn: true,
+        },
+        remoteTurnLatch: null,
+        startsTurn: true,
+        remote: false,
+      };
+      const send = (id: string): ReturnType<typeof commandEnvelope> => ({
+        ...commandEnvelope(`smuggle-${id}`, {
+          type: 'chat.send_message',
+          chatId: chat.chatId,
+          userMessageId: id,
+          text: 'Go',
+          ...smuggled,
+        }),
+        ...smuggled,
+      });
+      try {
+        for (const [sender, id] of [
+          [ONE_WINDOW_SENDER_ID, 'smuggle-paired'],
+          [LOCAL_SENDER_ID, 'smuggle-local'],
+        ] as const) {
+          await chatCommandHandler(makeEvent(sender), send(id)).catch(
+            () => undefined,
+          );
+        }
+        await dispatchHostedChatCommandOnDesktop(send('smuggle-hosted'), {
+          sender: { kind: 'device', deviceId: 'hosted-session' },
+          rootDeviceId: 'hosted-root',
+          sessionDeviceId: 'hosted-session',
+        } as unknown as Parameters<
+          typeof dispatchHostedChatCommandOnDesktop
+        >[1]).catch(() => undefined);
+        expect(observe).not.toHaveBeenCalled();
+        expect(
+          transact.mock.calls.filter(([, , options]) =>
+            Object.prototype.hasOwnProperty.call(options, 'terminalPrompt'),
+          ),
+        ).toEqual([]);
+        expect(await remote()).toBe(true);
+      } finally {
+        observe.mockRestore();
+        transact.mockRestore();
+      }
+    });
+
+    it('decides every terminal prompt in one place that consults who typed first, named by a host-generated id', () => {
+      const root = join(__dirname, '..', '..');
+      // The session passes only what it computed: the input-origin record or
+      // a main-retained input's own mark, and its own turn state.
+      const session = readFileSync(
+        join(root, 'integration/claude-terminal-session-service.ts'),
+        'utf8',
+      );
+      // Every prompt the terminal submits (typed, injected, retained or a
+      // reload continuation) goes through one decision, which consults who
+      // typed before it can return, so a marker never decides by itself.
+      expect(session.split('observeTerminalPromptOrigin(').length - 1).toBe(2);
+      const start = session.indexOf(
+        'private async observeTerminalPromptOrigin(',
+      );
+      const decision = session.slice(start, session.indexOf('\n  }\n', start));
+      const consults = decision.indexOf(
+        'takeTerminalPromptOrigin(record.chatId, typed)',
+      );
+      expect(consults).toBeGreaterThan(-1);
+      expect(consults).toBeLessThan(decision.indexOf('return'));
+      expect(decision).toContain('{ promptId, remote, startsTurn }');
+      // No id or dedupe key on the decision's path comes from the prompt's
+      // text or its presentation id: the session names each decision with
+      // a host-generated id, and its commit is keyed by that id alone.
+      expect(session).toMatch(
+        /observeTerminalPromptOrigin\(\s*record,\s*randomUUID\(\),/,
+      );
+      const stateService = readFileSync(
+        join(root, 'services/chat-state-service.ts'),
+        'utf8',
+      );
+      const observe = stateService.slice(
+        stateService.indexOf('public async observeTerminalPrompt('),
+      );
+      expect(observe.slice(0, observe.indexOf('\n  }\n'))).toContain(
+        'mutationId: `${target.chatId}:terminal-prompt:${prompt.promptId}`,',
+      );
+    });
+
+    it('reads the latch from metadata alone, so a transcript that fails to load never refuses a local turn', async () => {
+      const read = repository().getState.bind(repository());
+      const getState = jest
+        .spyOn(repository(), 'getState')
+        .mockImplementation((scope, selection) =>
+          (selection?.chatIds?.length ?? 1) > 0
+            ? Promise.reject(new Error('transcript failed to load'))
+            : read(scope, selection),
+        );
+      try {
+        expect(await remote()).toBe(false);
+      } finally {
+        getState.mockRestore();
+      }
+    });
+
+    // Census: every chat-state mutation kind is classified, and every kind
+    // that can write an input sets the latch when committed through the
+    // repository. A new kind fails to compile here until it is classified
+    // and committed.
+    it('sets the latch through a repository commit for every chat-state mutation kind that can write an input', async () => {
+      const blank = (id: string): PersistedChatTab => ({
+        id,
+        title: 'Chat',
+        createdAt: '2026-11-30T00:00:00.000Z',
+        messages: [],
+      });
+      const marked = (id: string): PersistedChatMessage => ({
+        id,
+        role: 'user',
+        timestamp: 1,
+        remoteInput: true,
+        blocks: [{ type: 'text', text: 'Go' }],
+      });
+      const row = (
+        id: string,
+        chatId: string,
+        remoteInput?: true,
+      ): PersistedHostQueuedMessage => ({
+        id,
+        origin: 'desktop',
+        enqueuedAtMs: 1,
+        request: {
+          ...SCOPE,
+          chatId,
+          userMessageId: id,
+          text: 'Go',
+          ...(remoteInput ? { remoteInput } : {}),
+        },
+      });
+      const write = async (
+        id: string,
+        mutations: (current: CanonicalChatState) => ChatCoreMutation[],
+      ): Promise<void> => {
+        await repository().transactWith(SCOPE, mutations, {
+          source: 'provider',
+          mutationId: `census-${id}-${String((sequence += 1))}`,
+          chatIds: [id],
+          // A transcript replacement writes the whole history.
+          fullTranscript: true,
+        });
+      };
+      const latchOf = async (id: string): Promise<string | undefined> => {
+        const state = await repository().getState(SCOPE, { chatIds: [] });
+        return (
+          state.tabsFile.tabs.find((candidate) => candidate.id === id)
+            ?.remoteTurnLatch ??
+          state.archivesFile.archived.find((entry) => entry.tab.id === id)?.tab
+            .remoteTurnLatch
+        );
+      };
+      const archive = (
+        current: CanonicalChatState,
+        id: string,
+        messages: PersistedChatMessage[] = [],
+      ): ChatCoreMutation[] => {
+        const live = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === id,
+        );
+        if (!live) throw new Error('no tab');
+        return [
+          { type: 'tab.removed', tabId: id },
+          {
+            type: 'archive.upserted',
+            entry: {
+              archivedAt: 'x',
+              turnCount: 1,
+              tab: { ...live, messages },
+            },
+          },
+        ];
+      };
+      // Each kind: an optional setup commit, then the kind's own commit.
+      const samples: Record<
+        ChatCoreMutation['type'],
+        {
+          setup?: (
+            id: string,
+            current: CanonicalChatState,
+          ) => ChatCoreMutation[];
+          commit: (
+            id: string,
+            current: CanonicalChatState,
+          ) => ChatCoreMutation[];
+        }
+      > = {
+        'tab.created': {
+          commit: (id) => [
+            {
+              type: 'tab.created',
+              tab: { ...blank(`${id}-copy`), messages: [marked('m')] },
+            },
+          ],
+        },
+        'tab.metadata_patched': {
+          commit: (id) => [
+            {
+              type: 'tab.metadata_patched',
+              tabId: id,
+              patch: { remoteTurnLatch: 'set' },
+            },
+          ],
+        },
+        'tab.removed': {
+          commit: (id) => [{ type: 'tab.removed', tabId: id }],
+        },
+        'tab.order_changed': {
+          commit: (_id, current) => [
+            {
+              type: 'tab.order_changed',
+              tabIds: current.tabsFile.tabs.map((candidate) => candidate.id),
+            },
+          ],
+        },
+        'tab.active_changed': {
+          commit: (id) => [{ type: 'tab.active_changed', activeTabId: id }],
+        },
+        'message.upserted': {
+          commit: (id) => [
+            {
+              type: 'message.upserted',
+              chatId: id,
+              message: marked(`${id}-m`),
+            },
+          ],
+        },
+        'message.removed': {
+          setup: (id) => [
+            {
+              type: 'message.upserted',
+              chatId: id,
+              message: { ...marked(`${id}-m`), remoteInput: undefined },
+            },
+          ],
+          commit: (id) => [
+            { type: 'message.removed', chatId: id, messageId: `${id}-m` },
+          ],
+        },
+        'messages.replaced': {
+          commit: (id) => [
+            {
+              type: 'messages.replaced',
+              chatId: id,
+              messages: [marked(`${id}-m`)],
+              removedMessageIds: [],
+            },
+          ],
+        },
+        'pending_question.upserted': {
+          commit: (id) => [
+            {
+              type: 'pending_question.upserted',
+              question: {
+                requestId: `${id}-q`,
+                chatId: id,
+                questions: [],
+                remoteAnswerTurnId: 'turn',
+              },
+            },
+          ],
+        },
+        'pending_question.removed': {
+          setup: (id) => [
+            {
+              type: 'pending_question.upserted',
+              question: { requestId: `${id}-q`, chatId: id, questions: [] },
+            },
+          ],
+          commit: (id) => [
+            {
+              type: 'pending_question.removed',
+              requestId: `${id}-q`,
+              chatId: id,
+            },
+          ],
+        },
+        'runtime.patched': {
+          setup: (id) => [
+            {
+              type: 'runtime.patched',
+              chatId: id,
+              runtime: {
+                status: 'queued',
+                queuedMessageIds: ['r'],
+                queuedMessages: [row('r', id)],
+              },
+            },
+          ],
+          commit: (id) => [
+            {
+              type: 'runtime.patched',
+              chatId: id,
+              runtime: {
+                status: 'queued',
+                queuedMessageIds: ['r'],
+                queuedMessages: [row('r', id, true)],
+              },
+            },
+          ],
+        },
+        'archive.upserted': {
+          commit: (id, current) => archive(current, id, [marked(`${id}-m`)]),
+        },
+        'archive.removed': {
+          setup: (id, current) => archive(current, id),
+          commit: (id) => [
+            { type: 'archive.removed', archiveEntryId: id, chatId: id },
+          ],
+        },
+        'archive.read_state_changed': {
+          setup: (id, current) => archive(current, id),
+          commit: (id) => [
+            {
+              type: 'archive.read_state_changed',
+              archiveEntryId: id,
+              chatId: id,
+              unread: false,
+            },
+          ],
+        },
+      };
+      expect(Object.keys(samples).sort()).toEqual(
+        Object.keys(REMOTE_TURN_LATCH_KINDS).sort(),
+      );
+      for (const [kind, sample] of Object.entries(samples)) {
+        const id = `census-${kind.replace(/[^a-z]/g, '-')}`;
+        await write(id, () => [{ type: 'tab.created', tab: blank(id) }]);
+        if (sample.setup) {
+          const setup = sample.setup;
+          await write(id, (current) => setup(id, current));
+        }
+        await write(id, (current) => sample.commit(id, current));
+        const target = kind === 'tab.created' ? `${id}-copy` : id;
+        const derives =
+          REMOTE_TURN_LATCH_KINDS[kind as ChatCoreMutation['type']] ===
+          'derives';
+        expect({
+          kind,
+          latched: (await latchOf(target)) !== undefined,
+        }).toEqual({ kind, latched: derives });
+      }
+    });
+
+    // Census on real state: whatever this computer writes for another
+    // computer's inputs, a controller's copy carries none of it.
+    it("leaves no host-only key in a controller's copy of real chat state", async () => {
+      await startRemoteTurn('t1');
+      await service().recordRemoteAnswer(chat, 'question-census');
+      const survivors: string[] = [];
+      const scan = (value: unknown, path: string): void => {
+        if (Array.isArray(value)) {
+          value.forEach((item, index) =>
+            scan(item, `${path}[${String(index)}]`),
+          );
+          return;
+        }
+        if (typeof value !== 'object' || value === null) return;
+        const record: Record<string, unknown> = Object.fromEntries(
+          Object.entries(value),
+        );
+        if (record.type === 'tool_use') return;
+        for (const [key, child] of Object.entries(record)) {
+          if (
+            key === 'remoteInput' ||
+            key === 'remoteTurnLatch' ||
+            key === 'remoteAnswerTurnId'
+          )
+            survivors.push(`${path}.${key}`);
+          scan(child, `${path}.${key}`);
+        }
+      };
+      const state = await service().getState(SCOPE);
+      scan(state, 'state');
+      expect(survivors.length).toBeGreaterThan(0);
+      survivors.length = 0;
+      scan(projectControllerHostOnly(state), 'state');
+      expect(survivors).toEqual([]);
+    });
+
+    it("gives a fork its source's current latch, and a copy of a source it can't read a latch", async () => {
+      const fork = async (
+        forkId: string,
+        sourceId: string,
+      ): Promise<boolean> => {
+        await commit(`fork-${forkId}`, (current) => {
+          const source = current.tabsFile.tabs.find(
+            (candidate) => candidate.id === chat.chatId,
+          );
+          if (!source) throw new Error('no source');
+          return [
+            {
+              type: 'tab.created',
+              tab: { ...source, id: forkId },
+              transcriptSourceChatId: sourceId,
+            },
+          ];
+        });
+        return isRemoteTurn({ ...chat, chatId: forkId });
+      };
+      // An old remote mark, then a local turn that cleared the latch.
+      await startRemoteTurn('t1');
+      await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
+      await expect(send(LOCAL_SENDER_ID, 'local-f')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tf', ['local-f'])));
+      expect(await remote()).toBe(false);
+      expect(await fork('fork-clear', chat.chatId)).toBe(false);
+      // A source another computer drives forks latched.
+      await expect(
+        send(ONE_WINDOW_SENDER_ID, 'remote-f'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await remote()).toBe(true);
+      expect(await fork('fork-latched', chat.chatId)).toBe(true);
+      // A source the commit can't read (the backend refuses a missing one)
+      // leaves the copy latched.
+      const [copied] = withRemoteTurnLatch(
+        {
+          tabsFile: { version: 1, tabs: [], activeTabId: '' },
+          archivesFile: { version: 1, archived: [] },
+          runtimeByChatId: {},
+        },
+        [
+          {
+            type: 'tab.created',
+            tab: {
+              id: 'fork-unread',
+              title: 'Fork',
+              createdAt: '2026-11-30T00:00:00.000Z',
+              messages: [],
+            },
+            transcriptSourceChatId: 'missing-source',
+          },
+        ],
+      );
+      expect(
+        copied?.type === 'tab.created' ? copied.tab.remoteTurnLatch : undefined,
+      ).toBeDefined();
+    });
+
+    it("makes a turn another computer's once it answers a question the turn waits on", async () => {
+      resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
+      await expect(send(LOCAL_SENDER_ID, 'local-q')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tq', ['local-q'])));
+      const ask = async (requestId: string): Promise<void> => {
+        await service().upsertPendingQuestion(SCOPE, {
+          requestId,
+          chatId: chat.chatId,
+          questions: [{ question: 'Pick', options: ['A', 'B'] }],
+        });
+        void createPendingRequest(requestId, 'session-1', {
+          scope: chat,
+        }).catch(() => undefined);
+      };
+      const answer = (senderId: number, requestId: string): Promise<unknown> =>
+        chatCommandHandler(
+          makeEvent(senderId),
+          commandEnvelope(`answer-${requestId}`, {
+            type: 'chat.answer_question',
+            chatId: chat.chatId,
+            questionId: requestId,
+            answers: [{ question: 'Pick', selectedOptions: ['A'] }],
+          }),
+        );
+      // This computer's own answer leaves its turn local.
+      await ask('local-question');
+      await expect(
+        answer(LOCAL_SENDER_ID, 'local-question'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await remote()).toBe(false);
+      // Another computer's answer resumes it as that computer's turn, also
+      // after a restart, and the next turn of this computer's own is local.
+      await ask('remote-question');
+      await expect(
+        answer(ONE_WINDOW_SENDER_ID, 'remote-question'),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await remote()).toBe(true);
+      await mountFromDisk();
+      resetChatStateServiceForTests(service());
+      expect(await remote()).toBe(true);
+      await observeTurn(service(), turnEnded(chat, turn('tq', ['local-q'])));
+      await expect(send(LOCAL_SENDER_ID, 'local-r')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await observeTurn(service(), turnStarted(chat, turn('tr', ['local-r'])));
+      expect(await remote()).toBe(false);
+      resetDesktopChatWaitsForTest();
     });
   });
 

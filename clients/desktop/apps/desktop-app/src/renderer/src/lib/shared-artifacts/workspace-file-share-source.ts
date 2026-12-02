@@ -65,6 +65,25 @@ function rootsFor(projectId: string, worktreeId: string): RootsEntry['roots'] {
 }
 
 /**
+ * Whether a file could have a source, answered at once: a shareable type
+ * (HTML, Markdown, an image or a PDF) in a worktree on this computer that
+ * isn't someone else's shared folder. Only the file roots are left to read,
+ * so a chat card reserves its share state's space for these files alone
+ * (CAN-8327).
+ */
+export function mayShareWorkspaceFile(
+  projectId: string,
+  worktreeId: string,
+  path: string,
+): boolean {
+  return (
+    projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
+    workspaceFileSourceFor(worktreeId).onThisComputer &&
+    canShareFileAsArtifact(path)
+  );
+}
+
+/**
  * The source for `absolutePath`, or null when it isn't a shareable file
  * (HTML, Markdown, an image or a PDF) inside this worktree's file roots on
  * this computer. Another person's shared folder is never this person's to
@@ -75,9 +94,7 @@ export async function workspaceFileShareSource(
   worktreeId: string,
   absolutePath: string,
 ): Promise<SharedArtifactSource | null> {
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return null;
-  if (!workspaceFileSourceFor(worktreeId).onThisComputer) return null;
-  if (!canShareFileAsArtifact(absolutePath)) return null;
+  if (!mayShareWorkspaceFile(projectId, worktreeId, absolutePath)) return null;
   const roots = await rootsFor(projectId, worktreeId);
   const match = innermostRootOf(absolutePath, roots);
   if (match === undefined || match.relativePath === '') return null;
@@ -109,9 +126,7 @@ export async function changedFileShareSource(
   worktreeId: string,
   file: ChangedFileLocation,
 ): Promise<SharedArtifactSource | null> {
-  if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return null;
-  if (!workspaceFileSourceFor(worktreeId).onThisComputer) return null;
-  if (!canShareFileAsArtifact(file.path)) return null;
+  if (!mayShareWorkspaceFile(projectId, worktreeId, file.path)) return null;
   const roots = await rootsFor(projectId, worktreeId);
   const rootId = file.repoId ?? projectId;
   const root = roots.find((candidate) => candidate.repoId === rootId);
@@ -121,25 +136,17 @@ export async function changedFileShareSource(
   return workspaceFileShareSource(projectId, worktreeId, absolutePath);
 }
 
-/**
- * A resolved source as state. While `active` is false nothing is resolved,
- * but a source resolved before is still returned, so a remounted surface
- * shows its state before it is near the viewport again.
- */
-function useResolvedShareSource(
-  key: string | null,
-  active: boolean,
-  resolve: () => Promise<SharedArtifactSource | null>,
-): SharedArtifactSource | null {
-  return useResolvedShareSourceState(key, active, resolve).source;
-}
-
 /** A resolved source, and whether it has settled (resolved or failed). */
 interface ResolvedShareSourceState {
   readonly source: SharedArtifactSource | null;
   readonly settled: boolean;
 }
 
+/**
+ * A resolved source as state. While `active` is false nothing is resolved,
+ * but a source resolved before is still returned, so a remounted surface
+ * shows its state before it is near the viewport again.
+ */
 function useResolvedShareSourceState(
   key: string | null,
   active: boolean,
@@ -199,8 +206,9 @@ export function useWorkspaceFileShareSource(
 
 /**
  * {@link useWorkspaceFileShareSource}, with whether the source has settled,
- * so a caller can tell "no source" from "not resolved yet" (the top row's
- * Share, CAN-8222). A disabled lookup is settled with no source.
+ * so a one-file card can tell "no source" from "not resolved yet" and keep
+ * its Share button's space only for the latter (CAN-8327). A disabled
+ * lookup is settled with no source.
  */
 export function useWorkspaceFileShareSourceState(
   projectId: string | undefined,
@@ -224,14 +232,15 @@ export function useWorkspaceFileShareSourceState(
 }
 
 /**
- * {@link changedFileShareSource} as state; null until it resolves. Resolves
- * only while `active` (a header near the viewport).
+ * {@link changedFileShareSource} as state, with whether it has settled; no
+ * source until it resolves. Resolves only while `active` (a header near the
+ * viewport).
  */
-export function useChangedFileShareSource(
+export function useChangedFileShareSourceState(
   scope: { readonly projectId: string; readonly worktreeId: string } | null,
   file: ChangedFileLocation,
   active = true,
-): SharedArtifactSource | null {
+): ResolvedShareSourceState {
   const key =
     scope === null
       ? null
@@ -242,7 +251,7 @@ export function useChangedFileShareSource(
           file.repoId ?? null,
           file.path,
         ]);
-  return useResolvedShareSource(key, active, () =>
+  return useResolvedShareSourceState(key, active, () =>
     scope === null
       ? Promise.resolve(null)
       : changedFileShareSource(scope.projectId, scope.worktreeId, file),

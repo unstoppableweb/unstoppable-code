@@ -83,11 +83,14 @@ export function AiGatewayConnectionSlot({
               type="button"
               variant="primary"
               size="compact"
-              disabled={busy || !key.trim()}
+              disabled={!key.trim()}
+              loading={busy}
+              loadingLabel="Saving…"
+              loadingSpinnerOnly
               data-testid="ai-gateway-change-key-save"
               onClick={() => void submit()}
             >
-              {busy ? 'Saving…' : 'Save'}
+              Save
             </Button>
           </>
         ) : (

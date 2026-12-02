@@ -10,11 +10,28 @@ import {
   Stack,
   TabBar,
 } from '@canopy/ui-shared/components';
+import { BOTS_COPY } from '../bots/bots-copy';
 
-type SettingsTab = 'defaults' | 'instructions' | 'advanced';
+export type OrchestratorSettingsTab = 'defaults' | 'instructions' | 'advanced';
+type SettingsTab = OrchestratorSettingsTab;
 
+/**
+ * The settings dialog of a Bot (BOTS-26): the Orchestrator's, generalized.
+ * The default Bot keeps its fixed title (D3); a custom Bot's settings name
+ * the Bot, show its identity on the first tab and add Delete under Advanced.
+ */
 export interface OrchestratorSettingsModalProps {
   readonly onClose: () => void;
+  /** The dialog title; the default Bot's fixed name when absent. */
+  readonly title?: string;
+  /** The tabs shown, in order; all three when absent. */
+  readonly sections?: readonly SettingsTab[];
+  /** The first tab's label; "Defaults" when absent. */
+  readonly defaultsLabel?: string;
+  /** An action above the instructions editor ("Insert orchestration guidance"). */
+  readonly instructionsAction?: ReactNode;
+  /** More under Advanced, after retention (a custom Bot's Delete). */
+  readonly advancedExtra?: ReactNode;
   readonly testIdPrefix: string;
   /** Host catalogs and preference controls, without any dialog chrome. */
   readonly defaults: ReactNode;
@@ -39,6 +56,11 @@ export interface OrchestratorSettingsModalProps {
   readonly onSave: () => void;
   readonly error?: ReactNode;
   readonly footerError?: ReactNode;
+  /**
+   * How many workflows run in this Bot (BOTS-15), from the host's
+   * workflows-by-Bot feed. Omitted while Bots are off; none shows no line.
+   */
+  readonly workflowCount?: number;
 }
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
@@ -52,6 +74,11 @@ const MAX_DAYS = 36_500;
 /** The Orchestrator dialog has one UX; adapters retain their save semantics. */
 export function OrchestratorSettingsModal({
   onClose,
+  title = ORCHESTRATOR_LABEL,
+  sections,
+  defaultsLabel,
+  instructionsAction,
+  advancedExtra,
   testIdPrefix: prefix,
   defaults,
   loading,
@@ -74,13 +101,35 @@ export function OrchestratorSettingsModal({
   onSave,
   error,
   footerError,
+  workflowCount = 0,
 }: OrchestratorSettingsModalProps): JSX.Element {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('defaults');
+  const tabs = TABS.filter(
+    (tab) => sections === undefined || sections.includes(tab.id),
+  ).map((tab) =>
+    tab.id === 'defaults' && defaultsLabel !== undefined
+      ? { ...tab, label: defaultsLabel }
+      : tab,
+  );
+  const [chosenTab, setActiveTab] = useState<SettingsTab>(
+    tabs[0]?.id ?? 'defaults',
+  );
+  const activeTab = tabs.some((tab) => tab.id === chosenTab)
+    ? chosenTab
+    : (tabs[0]?.id ?? 'defaults');
+  const workflows =
+    workflowCount > 0 ? (
+      <p
+        className="text-s fg-secondary"
+        data-testid={`${prefix}-settings-workflows`}
+      >
+        {BOTS_COPY.workflowCountInBot(workflowCount, ORCHESTRATOR_LABEL)}
+      </p>
+    ) : null;
   return (
     <DialogModal
       inset="flush"
       onClose={onClose}
-      title={ORCHESTRATOR_LABEL}
+      title={title}
       titleId={`${prefix}-settings-title`}
       maxWidth="2xl"
       minHeight="28rem"
@@ -88,21 +137,33 @@ export function OrchestratorSettingsModal({
       trapFocus
     >
       <TabBar
-        items={TABS.map((tab) => ({
+        items={tabs.map((tab) => ({
           ...tab,
           dataTestId: `${prefix}-settings-tab-${tab.id}`,
         }))}
         value={activeTab}
         onChange={(next): void => setActiveTab(next)}
-        label={`${ORCHESTRATOR_LABEL} settings sections`}
+        label={`${title} settings sections`}
         density="compact"
         inset="dialog"
       />
       <div
-        className={`flex-1 p-6 ${activeTab === 'instructions' ? 'flex min-h-0 flex-col' : 'overflow-y-auto'}`}
+        className={`flex-1 p-6 ${activeTab === 'instructions' ? 'flex min-h-0 flex-col gap-3' : 'overflow-y-auto'}`}
       >
         {loading}
-        {contentReady && activeTab === 'defaults' ? defaults : null}
+        {contentReady && activeTab === 'defaults' ? (
+          workflows === null ? (
+            defaults
+          ) : (
+            <Stack gap="section">
+              {workflows}
+              {defaults}
+            </Stack>
+          )
+        ) : null}
+        {contentReady && activeTab === 'instructions' && instructionsAction
+          ? instructionsAction
+          : null}
         {contentReady && activeTab === 'instructions'
           ? (instructionsError ?? (
               <OrchestratorInstructionsPanel
@@ -140,6 +201,7 @@ export function OrchestratorSettingsModal({
                   : undefined
               }
             />
+            {advancedExtra}
           </Stack>
         ) : null}
       </div>

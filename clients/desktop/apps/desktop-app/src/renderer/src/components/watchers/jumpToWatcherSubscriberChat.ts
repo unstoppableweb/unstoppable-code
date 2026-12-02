@@ -12,6 +12,7 @@
 
 import type { AppAdvisorWatcherSummary } from '@canopy/desktop-shared/types';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import { botChatDestination } from '@/components/automations/resolveAutomationRunDestination';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -36,9 +37,15 @@ export function jumpToWatcherSubscriberChat(
     // it (creating the BrowserWindow if needed) and selects the chat. Best-
     // effort fire-and-forget: failures are surfaced through the App Advisor
     // store's own diagnostics, not the watcher modal.
+    // A custom Bot's chat opens that Bot on it (CAN-8614).
+    const { botId } = botChatDestination(
+      destination.projectId,
+      destination.chatId,
+    );
     void window.api.appAdvisor.openWindow({
       focus: true,
       focusComposer: true,
+      ...(botId === undefined ? {} : { botId }),
       chatId: destination.chatId,
     });
     return { ok: true };

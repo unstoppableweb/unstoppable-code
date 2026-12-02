@@ -125,6 +125,7 @@ export function failedPerformanceScenario(name, durationMs, error) {
     status: 'error',
     durationMs,
     tasks: details.tasks ?? [],
+    ...(details.timings ? { timings: details.timings } : {}),
     ...(details.launch ? { launch: details.launch } : {}),
     ...(details.launchObservations
       ? { launchObservations: details.launchObservations }

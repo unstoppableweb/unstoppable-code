@@ -8,6 +8,7 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
+    "./node/labs-choices": "./src/node/labs-choices.ts",
     ".": "./src/index.ts",
     "./vault": "./src/vault/index.ts",
     "./vault/testing": "./src/vault/testing/index.ts",
@@ -16,6 +17,7 @@
     "./update": "./src/update/index.ts",
     "./feature-flag": "./src/feature-flag/index.ts",
     "./dictation": "./src/dictation/index.ts",
+    "./voice": "./src/voice/index.ts",
     "./platform/testing": "./src/platform/testing/index.ts",
     "./node": "./src/node/index.ts",
     "./node/trusted-node-environment": "./src/node/trusted-node-environment.ts",

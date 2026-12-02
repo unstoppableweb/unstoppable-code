@@ -43,7 +43,9 @@ export function ChatVisualDialog({
   onClose,
 }: ChatVisualDialogProps): JSX.Element {
   const [tab, setTab] = useState(initialTab);
-  const remoteAssets = allowsAgentVisualRemoteAssets(useCapabilities());
+  const network = allowsAgentVisualRemoteAssets(useCapabilities())
+    ? 'cdn'
+    : 'none';
   const ids = useId();
   const visualTabId = `${ids}-visual-tab`;
   const sourceTabId = `${ids}-source-tab`;
@@ -59,9 +61,9 @@ export function ChatVisualDialog({
         theme,
         title: owner.reference.title,
         ownerDocument,
-        remoteAssets,
+        network,
       }),
-    [document, theme, owner.reference.title, ownerDocument, remoteAssets],
+    [document, theme, owner.reference.title, ownerDocument, network],
   );
   // Share as artifact (CAN-8018), in the same states as the inline frame's
   // action. Sharing closes this dialog first, so the share dialog never
@@ -155,7 +157,7 @@ export function ChatVisualDialog({
                 onOpenLink={onOpenLink}
                 variant="expanded"
                 frameUrl={host.frameUrl}
-                remoteAssets={remoteAssets}
+                network={network}
                 testIds={CHAT_VISUAL_TEST_IDS}
               />
             ) : (

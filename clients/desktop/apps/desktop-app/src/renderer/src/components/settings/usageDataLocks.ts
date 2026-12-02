@@ -9,16 +9,18 @@ export type UsageDataLockMap = Record<
   string | null
 >;
 
-/** Badge copy while the stored account can't be read (main fails closed). */
-export const USAGE_DATA_UNREADABLE_LOCK =
-  'Turned off until your account can be checked';
+/**
+ * Badge copy while the stored account can't be read (main fails closed). A
+ * badge beside a row's title, so a few words (Daniil, 2026-11-30); it was
+ * "Turned off until your account can be checked".
+ */
+export const USAGE_DATA_UNREADABLE_LOCK = 'Off until account loads';
 
 /**
  * Badge copy while the stored preferences can't be read, so the member's own
  * choice is unknown (main fails closed until a save or restart).
  */
-export const USAGE_DATA_PREFERENCES_UNREADABLE_LOCK =
-  'Turned off until your settings can be read';
+export const USAGE_DATA_PREFERENCES_UNREADABLE_LOCK = 'Off until settings load';
 
 /**
  * Map main's usage-data policy to the inline lock badge on each Usage data

@@ -1,0 +1,140 @@
+// How the Bot renderer starts (BOTS-09, CAN-7405).
+//
+// Main's open requests reach this renderer as window commands, which run one
+// at a time in delivery order. Main holds the commands of a window that has
+// not started yet and sends them when the renderer reports ready, before it
+// answers that call. The Bot the window shows when no command selected one is
+// the default Bot, shown only after those held commands ran: the first new
+// Bot starts this renderer with its `select_bot`, and showing the default Bot
+// at start would create the Orchestrator's first entry and chat although the
+// person opened the new Bot.
+import type { BotsClient } from '@canopy/app-core';
+import type { AppAdvisorWindowCommand } from '@canopy/desktop-shared/types';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
+import { admitSelectedCustomBot } from '@/stores/chat/bot-write-admission';
+import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+
+type SelectBotCommand = Extract<
+  AppAdvisorWindowCommand,
+  { type: 'select_bot' }
+>;
+
+/**
+ * Selects the Bot main admitted. This window re-reads the registry first so
+ * its own write guard admits the Bot before the scope loads, and stays put
+ * when it does not (fail closed). A custom Bot opens on its Primary chat,
+ * also when it is already shown on a Task, unless the command names one of
+ * its chats or Tasks (CAN-8614). Resolves to whether the Bot shows.
+ */
+async function selectBot(
+  command: SelectBotCommand,
+  bots: Pick<BotsClient, 'list'> | undefined,
+): Promise<boolean> {
+  const projectId = projectIdForBotId(command.botId);
+  if (
+    projectId !== APP_ADVISOR_PROJECT_ID &&
+    !(await admitSelectedCustomBot(projectId, bots))
+  )
+    return false;
+  await useStandaloneChatStore
+    .getState()
+    .initializeScoped(projectId, { openPrimary: command.select === undefined });
+  // Opened from a pinned project row: the composer offers that project as a
+  // removable chip for the next message.
+  if (command.contextProject !== undefined) {
+    useBotComposerContextStore
+      .getState()
+      .set(projectId, command.contextProject);
+  }
+  return true;
+}
+
+/**
+ * Commands that act on the Bot this window shows: focusing its composer and
+ * opening settings, which name their Bot themselves (CAN-7405). Every other
+ * command names the default Bot's chats and entries.
+ */
+function keepsShownBot(command: AppAdvisorWindowCommand): boolean {
+  return command.type === 'focus_composer' || command.type === 'open_settings';
+}
+
+/**
+ * Shows the Bot a command runs on before it runs: the Bot already shown for
+ * a command that keeps it (the default Bot when none is shown yet), and the
+ * default Bot for every other command. `initializeScoped` is idempotent, so
+ * commands queued while the window starts still run once, in order.
+ */
+async function showCommandBot(command: AppAdvisorWindowCommand): Promise<void> {
+  const standalone = useStandaloneChatStore.getState();
+  await standalone.initializeScoped(
+    keepsShownBot(command)
+      ? (standalone.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID)
+      : APP_ADVISOR_PROJECT_ID,
+  );
+}
+
+/** Shows the default Bot unless a command already selected a Bot. */
+async function showDefaultBotIfUnselected(): Promise<void> {
+  const standalone = useStandaloneChatStore.getState();
+  if (standalone.scopedWorkspaceId !== null) return;
+  // A failed bootstrap leaves the loading gate up; the next command that
+  // names a Bot retries it.
+  await standalone.initializeScoped(APP_ADVISOR_PROJECT_ID);
+}
+
+/**
+ * Subscribes this renderer to main's window commands, reports it ready and
+ * shows the default Bot when nothing selected another. `handleCommand` runs
+ * every command other than `select_bot`, once the Bot it runs on shows, and
+ * the chat or Task a `select_bot` names, on that Bot.
+ * Returns the unsubscribe.
+ */
+export function startBotRendererCommands(
+  handleCommand: (command: AppAdvisorWindowCommand) => Promise<void>,
+  bots: Pick<BotsClient, 'list'> | undefined,
+): () => void {
+  let stopped = false;
+  let queue: Promise<void> = Promise.resolve();
+  // A failed command is recorded and does not stop the ones after it.
+  const enqueue = (task: () => Promise<void>): void => {
+    queue = queue.then(task).catch((error: unknown) => {
+      reportClientAppError(error);
+    });
+  };
+  const off = window.api.appAdvisor.onWindowCommand((command) => {
+    enqueue(async () => {
+      if (command.type === 'select_bot') {
+        // The Bot's own chat or Task opens through the same selection the
+        // default Bot's use, on the Bot just shown (CAN-8614).
+        if ((await selectBot(command, bots)) && command.select !== undefined)
+          await handleCommand(command.select);
+        return;
+      }
+      await showCommandBot(command);
+      await handleCommand(command);
+    });
+  });
+  void window.api.appAdvisor
+    .markWindowRendererReady()
+    .then((state) => {
+      useAppAdvisorStore.getState().syncWindowState(state);
+    })
+    .catch((error: unknown) => {
+      reportClientAppError(error);
+    })
+    .then(() => {
+      // Main sent its held commands before answering, so they are queued
+      // ahead of this.
+      if (!stopped) enqueue(showDefaultBotIfUnselected);
+    });
+  return (): void => {
+    stopped = true;
+    off();
+  };
+}

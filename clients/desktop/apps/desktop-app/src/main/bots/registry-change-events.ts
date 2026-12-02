@@ -1,9 +1,7 @@
-import type { BotRegistryCommitListener } from './registry-store';
-
 export interface BotRegistryChangeEventDependencies {
-  onCommitted: (listener: BotRegistryCommitListener) => () => void;
+  onCommitted: (listener: () => void) => () => void;
   isEnabled: () => boolean;
-  /** Tells every app window that the registry changed; carries no records. */
+  /** Tells every app window that Bot state changed; carries no records. */
   send: () => void;
 }
 
@@ -21,4 +19,23 @@ export function forwardBotRegistryChanges(
   return dependencies.onCommitted(() => {
     if (dependencies.isEnabled()) dependencies.send();
   });
+}
+
+const monitorListeners = new Set<() => void>();
+
+/**
+ * BOTS-21: main's monitor store wrote a start or stop, from an agent action,
+ * a task's end or the person's Stop monitoring. The windows read monitors
+ * again over the same `bots:changed` notice, so a mounted creator mark is
+ * current without polling.
+ */
+export function notifyBotMonitorsWritten(): void {
+  for (const listener of [...monitorListeners]) listener();
+}
+
+export function onBotMonitorsWritten(listener: () => void): () => void {
+  monitorListeners.add(listener);
+  return (): void => {
+    monitorListeners.delete(listener);
+  };
 }

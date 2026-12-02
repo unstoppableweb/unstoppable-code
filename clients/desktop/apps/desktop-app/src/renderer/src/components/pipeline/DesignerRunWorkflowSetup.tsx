@@ -405,7 +405,7 @@ function WhereItRuns({
             cwd.trim() !== '' &&
             form.path.trim() !== '' &&
             !(literalSet(cwd) && literalSet(form.path))
-              ? 'The run refuses this step if its cwd input and this path both fill in.'
+              ? 'The step fails if its cwd input and this path both have values when it runs.'
               : undefined
           }
         >
@@ -467,10 +467,10 @@ const RUN_WORKFLOW_BY_REFERENCE =
   'This workflow is set by reference, so its inputs are written as JSON.';
 
 const RUN_WORKFLOW_OWNERS =
-  'Which workflows this one may run depends on who owns each, which this window can’t check, so a workflow is set by reference and its inputs written as JSON.';
+  'This window can’t check which workflows this one may run, so the workflow is set by reference and its inputs are written as JSON.';
 
 const RUN_WORKFLOW_PACKAGED =
-  'This workflow runs with its installed package, which can name its own workflows, so a workflow is set by reference and its inputs written as JSON.';
+  'This workflow runs with its installed package, which can name its own workflows. The workflow is set by reference and its inputs are written as JSON.';
 
 export function DesignerRunWorkflowSetup({
   pipeline,

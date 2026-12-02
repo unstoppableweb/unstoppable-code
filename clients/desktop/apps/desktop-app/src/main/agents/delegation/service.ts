@@ -1658,6 +1658,7 @@ async function actorFor(
               harness !== 'codex' &&
               harness !== 'cursor' &&
               harness !== 'copilot' &&
+              harness !== 'antigravity' &&
               harness !== 'opencode') ||
             resolvedRuntime.providerType === 'ollama' ||
             !model?.enabled

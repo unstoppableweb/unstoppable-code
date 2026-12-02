@@ -147,9 +147,17 @@ export class AppAdvisorViewHost<
     this.options.onPlacementChange();
   };
 
+  /**
+   * The view's page, read once: once the page is closed, the view returns
+   * none, while this reference still reports itself destroyed.
+   */
+  private readonly contents: View['webContents'];
+
   constructor(
     private readonly options: AppAdvisorViewHostOptions<View, Window>,
-  ) {}
+  ) {
+    this.contents = options.view.webContents;
+  }
 
   get placement(): AppAdvisorViewPlacement {
     return this.placementValue;
@@ -281,7 +289,7 @@ export class AppAdvisorViewHost<
       this.placementValue === 'floating' || this.placementValue === 'docked';
     this.placementValue = 'hidden';
     if (wasInMainWindow) {
-      const contents = this.options.view.webContents;
+      const contents = this.contents;
       const hadFocus = !contents.isDestroyed() && contents.isFocused();
       this.options.view.setVisible(false);
       this.fit();
@@ -347,7 +355,7 @@ export class AppAdvisorViewHost<
     ) {
       return false;
     }
-    const contents = this.options.view.webContents;
+    const contents = this.contents;
     return (
       !contents.isDestroyed() && window.isFocused() && contents.isFocused()
     );
@@ -359,7 +367,7 @@ export class AppAdvisorViewHost<
   }
 
   focus(): void {
-    const contents = this.options.view.webContents;
+    const contents = this.contents;
     if (!contents.isDestroyed()) contents.focus();
   }
 

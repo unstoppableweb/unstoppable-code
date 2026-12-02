@@ -70,6 +70,7 @@ const portableBlock = z.discriminatedUnion('type', [
         'turn_timer',
         'hook_info',
         'automation_info',
+        'voice_turn',
         'claude_terminal_sync_warning',
         'account_proxy_switch',
         'claude_mods_skipped',

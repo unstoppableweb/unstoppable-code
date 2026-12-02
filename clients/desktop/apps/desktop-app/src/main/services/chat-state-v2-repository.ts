@@ -41,10 +41,16 @@ import type {
   ChatToolOutputResponse,
   ChatVisualReadResponse,
 } from '@canopy/desktop-shared/types';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
 import type {
   ChatStorageImportOptions,
   ChatStorageTransactionCheckpoint,
   TranscriptConsumeOptions,
+  V2Commit,
 } from './chat-state-v2-backend';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir, rm, stat } from 'node:fs/promises';
@@ -68,10 +74,6 @@ import type {
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
 import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  SHARED_CONTAINER_VIEWER_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
-import {
   type CodeReviewNamespaceEffect,
   ensureCodeReviewNamespaceQualification,
   noteCodeReviewNamespaceEffect,
@@ -80,7 +82,15 @@ import {
   type DeltaJournalDiagnostic,
   type ChatDeltaJournalWriterOptions,
 } from '../lib/chat-delta-journal/writer';
-import { getDataDir } from '../lib/paths';
+import { getDataDir, getWorktreeDir } from '../lib/paths';
+import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
+import { createDesktopLocalSandboxStore } from '../lib/desktop-local-sandbox-store';
+import { resolveLocalSandboxDisposition } from '@canopy/core-platform/local-sandbox/settings';
+import {
+  isCoworkWorkspace,
+  isWorkEntryWorkspace,
+} from '../lib/workspace-registry';
 import { getWorkspaceType } from '../lib/workspace-registry';
 import { isWorkspaceTargetRemovalPending } from '../lib/workspace-target-exclusion';
 import {
@@ -132,12 +142,17 @@ import {
   resolveChatTabsFilePath,
   resolveChatArchivesFilePath,
   resolveChatJournalFilePath,
+  resolveRegisteredChatWorktree,
 } from '../lib/resolve-worktree';
 import {
   fsyncDirectory,
   type ChatJournalDiagnostic,
 } from '../lib/chat-state-journal';
 import type { CanonicalChatState } from './chat-state-reducer';
+import {
+  type TerminalPromptLatch,
+  withRemoteTurnLatch,
+} from '../lib/remote-turn-input';
 import { markChatApprovalStateChanged } from '../approvals/rule-revisions';
 import {
   ChatStateV2Backend,
@@ -189,6 +204,12 @@ export type ChatStateTransactionOptions = V2MutationOptions & {
   trustedPrimaryRoleChange?: true;
   /** Only whole-scope deletion may remove protected Primary chats. */
   allowPrimaryScopeDeletion?: true;
+  /**
+   * Only the Claude terminal session, for a prompt it just submitted, decides
+   * the remote-turn latch this way (CAN-8335): it is the one way besides a
+   * turn's bind to clear it.
+   */
+  terminalPrompt?: TerminalPromptLatch;
   /**
    * Called synchronously once the transaction holds its place in the scope's
    * commit order (its turn of the scope lease is queued). A producer that
@@ -577,6 +598,62 @@ const APPROVAL_STATE_PATCH_KEYS = [
   'sessionApprovalRules',
   'selectedRepoId',
 ] as const;
+
+async function bindNewChatTabs(
+  scope: ChatScopeKey,
+  tabs: readonly Pick<PersistedChatTab, 'id' | 'kind'>[],
+  hasChat: (id: string) => boolean,
+): Promise<void> {
+  const created = new Set(
+    tabs
+      .filter((tab) => tab.kind !== 'file' && !hasChat(tab.id))
+      .map((tab) => tab.id),
+  );
+  if (!created.size) return;
+  if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return;
+  const kind =
+    scope.projectId === PIPELINE_EDITOR_PROJECT_ID
+      ? 'pipeline-assistant'
+      : isWorkEntryWorkspace(scope.projectId)
+        ? isCoworkWorkspace(scope.projectId)
+          ? 'cowork'
+          : 'orchestrator'
+        : 'worktree';
+  if (resolveLocalSandboxDisposition(true, kind) === 'unbound') return;
+  const dataRoot = getDataDir();
+  if (
+    resolveLocalSandboxDisposition(
+      await readDesktopLocalSandboxEnabled(dataRoot),
+      kind,
+    ) !== 'bound'
+  )
+    return;
+  const target = resolveRegisteredChatWorktree(
+    scope.projectId,
+    scope.worktreeId,
+  );
+  const { worktrees } = await readWorkspaceWorktreesDetailed(target.projectId, {
+    persistRemovalCleanup: false,
+  });
+  const worktree = worktrees.find((row) => row.uuid === target.worktreeId);
+  if (!worktree)
+    throw new LocalSandboxStateError(
+      'sandbox_worktree_required',
+      'The chat worktree is not registered.',
+    );
+  const store = createDesktopLocalSandboxStore(dataRoot);
+  for (const ownerId of created) {
+    await store.trusted.bindOwner(
+      {
+        ...target,
+        kind: 'chat',
+        ownerId,
+        worktreeCreatedAt: worktree.createdAt,
+      },
+      getWorktreeDir(target.projectId, target.worktreeId),
+    );
+  }
+}
 
 /** Marks each chat whose approval state these mutations change. */
 function noteApprovalStateChanges(
@@ -2511,12 +2588,15 @@ export class ChatStateV2Repository {
       onQueued,
       trustedPrimaryRoleChange,
       allowPrimaryScopeDeletion,
+      terminalPrompt,
       ...mutationOptions
     } = options;
     const entry = this.entry(scope);
     this.assertWritable(entry, options.allowDuringScopeDeletion);
-    const tracked: typeof build = (current, revision, context) => {
-      const admit = (built: ChatCoreMutation[]): ChatCoreMutation[] => {
+    const tracked: typeof build = async (current, revision, context) => {
+      const admit = async (
+        built: ChatCoreMutation[],
+      ): Promise<ChatCoreMutation[]> => {
         const mutations = preparePrimaryRoleMutations(
           current,
           built,
@@ -2615,8 +2695,19 @@ export class ChatStateV2Repository {
             }
           }
         }
+        await bindNewChatTabs(
+          scope,
+          mutations.flatMap((mutation) => {
+            if (mutation.type === 'tab.created') return [mutation.tab];
+            if (mutation.type === 'archive.upserted')
+              return [mutation.entry.tab];
+            return [];
+          }),
+          (id) => stateHasChat(current, id),
+        );
         noteApprovalStateChanges(scope, current, mutations);
-        return mutations;
+        // The remote-turn latch follows this commit's own writes (CAN-8335).
+        return withRemoteTurnLatch(current, mutations, terminalPrompt);
       };
       const built = build(current, revision, context);
       return Array.isArray(built) ? admit(built) : built.then(admit);
@@ -4026,6 +4117,30 @@ export class ChatStateV2Repository {
     });
   }
 
+  private async importWithSandboxBindings(
+    scope: ChatScopeKey,
+    backend: ChatStateV2Backend,
+    source: ChatStorageV2,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
+    options: ChatStorageImportOptions,
+  ): Promise<V2Commit> {
+    const indexes = await backend.load();
+    const existingIds = new Set([
+      ...indexes.live.tabs.map((tab) => tab.id),
+      ...indexes.archive.archived.map((entry) => entry.tab.id),
+    ]);
+    await bindNewChatTabs(
+      scope,
+      [
+        ...metadata.tabsFile.tabs,
+        ...metadata.archivesFile.archived.map((entry) => entry.tab),
+      ],
+      (id) => existingIds.has(id),
+    );
+    markImportedApprovalState(scope, metadata);
+    return backend.importScope(source, metadata, options);
+  }
+
   public async importScope(
     scope: ChatScopeKey,
     source: ChatStorageV2,
@@ -4057,7 +4172,13 @@ export class ChatStateV2Repository {
         if (protectedTab) throw new PrimaryChatProtectedError('delete');
       }
       markImportedApprovalState(scope, metadata);
-      const result = await entry.backend.importScope(source, metadata, options);
+      const result = await this.importWithSandboxBindings(
+        scope,
+        entry.backend,
+        source,
+        metadata,
+        options,
+      );
       if (result.applied) await this.requestArtifactMaintenance(entry);
       const imported = { ...result, ...scope };
       return {
@@ -4136,10 +4257,11 @@ export class ChatStateV2Repository {
         const journaled = destination.backend.isDeltaJournal();
         await source.backend.flush();
         const indexes = await source.backend.load();
-        const ids = [
+        const tabs = [
           ...metadata.tabsFile.tabs,
           ...metadata.archivesFile.archived.map((entry) => entry.tab),
-        ].map((tab) => tab.id);
+        ];
+        const ids = tabs.map((tab) => tab.id);
         const entries = [
           ...indexes.live.tabs,
           ...indexes.archive.archived.map((entry) => entry.tab),
@@ -4193,8 +4315,9 @@ export class ChatStateV2Repository {
               : JSON.stringify(legacyIdentity),
           )
           .digest('hex')}`;
-        markImportedApprovalState(destinationScope, metadata);
-        const result = await destination.backend.importScope(
+        const result = await this.importWithSandboxBindings(
+          destinationScope,
+          destination.backend,
           source.store,
           metadata,
           {
@@ -4319,6 +4442,8 @@ export class ChatStateV2Repository {
               'unacceptedTurnEnds',
               'turnEnds',
               'rootTurnInputIds',
+              'remoteTurnLatch',
+              'remoteTurnPendingBind',
               'reducedRootTerminalTurnIds',
               'interruptedTurns',
               'autoArchiveTurnId',

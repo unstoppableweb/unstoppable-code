@@ -1319,6 +1319,14 @@ describe('preference helper qualification (CAN-4471)', () => {
             DEFAULT_PREFERENCES.defaultWorktreeModelByProvider.claude.model,
           status: 'unavailable',
         },
+        // Unseeded, the Default Bot model is the Orchestrator's (CAN-7405).
+        {
+          key: 'defaultBotModelByProvider',
+          row: 'defaultBot',
+          storedModel: UNKNOWN,
+          inUseModel: DEFAULT_PREFERENCES.appAdvisorModel,
+          status: 'unavailable',
+        },
         {
           key: 'codeReviewModel',
           row: 'codeReview',
@@ -1334,6 +1342,27 @@ describe('preference helper qualification (CAN-4471)', () => {
           status: 'unavailable',
         },
       ]);
+    });
+
+    it('lists a saved Default Bot model the in-use view replaces, and not the Orchestrator model it no longer follows (CAN-7405)', () => {
+      const saved = {
+        taskModels: { ...AUTOMATIC, orchestrator: 'sonnet' },
+        defaultBotProvider: 'claude',
+        defaultBotModelByProvider: {
+          claude: { model: UNKNOWN, thinkingLevel: 'low' },
+          codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+          aiCredits: null,
+        },
+      };
+      expect(fallbacksOf(saved)).toEqual([
+        expect.objectContaining({
+          key: 'defaultBotModelByProvider',
+          row: 'defaultBot',
+          storedModel: UNKNOWN,
+          status: 'unavailable',
+        }),
+      ]);
+      expect(fallbacksOf(saved)[0]?.inUseModel).not.toBe(UNKNOWN);
     });
 
     it('lists an undiscovered Ollama default as nulled, and the provider switch beside it', () => {

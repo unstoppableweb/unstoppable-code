@@ -26,6 +26,7 @@ import {
   ChatIcon,
   ClaudeIcon,
   CommandIcon,
+  SpeakerIcon,
   CodeBracketsIcon,
   CodexIcon,
   InfoIcon,
@@ -36,13 +37,11 @@ import {
   GraphIcon,
   Link,
   MacbookIcon,
-  McpServerIcon,
   CognitionIcon,
   MicIcon,
   NoteIcon,
   OllamaIcon,
   PlanModeIcon,
-  PluginsIcon,
   PrivacyIcon,
   ResourceMonitorIcon,
   ShieldCheck,
@@ -65,13 +64,15 @@ import type {
   RailHostedIcon,
   RailHostedPage,
 } from './hosted/rail-hosted-pages';
-import { SearchField } from '@canopy/ui-shared/components';
+import { Divider, SearchField } from '@canopy/ui-shared/components';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { SETTINGS_SEARCH_ENTRIES, settingsSectionAlias } from './catalog';
 import { offeredSearchEntries } from './catalog/search-facts';
 import { useSettingsSearchFacts } from './catalog/use-search-facts';
 import { isShortcutEvent } from '@canopy/ui-app/find';
 import { formatShortcut } from '@/lib/keyboardShortcuts';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { localPlatform } from '@/lib/local-platform';
 
 export type SettingsSection = SharedSettingsSection;
@@ -115,14 +116,25 @@ export type HostedRailRowRenderer = (
   icon: RailHostedIcon,
 ) => ReactNode;
 
-/** Draws the rail's groups for your own account, given its hosted rows. */
 /** What the rail's search field holds, for the rows the host draws. */
 export interface HostedRailSearch {
   readonly query: string;
 }
 
+/** A row the host draws below the rail, for the rail's search to find. */
+export interface HostedSearchTab extends SettingsSearchTab {
+  readonly open: () => void;
+}
+
+/**
+ * Draws the rail's groups for your own account, given its hosted rows, the
+ * host's organization rows for a search to list, and the organization
+ * section to place right after You.
+ */
 export type PersonalRailRenderer = (
   hostedRow: HostedRailRowRenderer,
+  hostedSearchTabs?: readonly HostedSearchTab[],
+  organization?: ReactNode,
 ) => ReactNode;
 interface NavItem {
   key: SettingsSection;
@@ -180,6 +192,13 @@ const ALL_NAV_ITEMS: NavItem[] = [
     icon: <CommandIcon size="sm" />,
   },
   {
+    // Read aloud, its voices and Dictation (CAN-8467), while voice
+    // features are on.
+    key: 'voice',
+    label: 'Voice',
+    icon: <SpeakerIcon size="sm" />,
+  },
+  {
     key: 'display',
     label: 'Appearance',
     icon: <BrightnessAutoIcon size="sm" />,
@@ -188,11 +207,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
     key: 'notifications',
     label: 'Notifications',
     icon: <Bell2Icon size="sm" />,
-  },
-  {
-    key: 'mcp',
-    label: 'MCP servers',
-    icon: <McpServerIcon size="sm" />,
   },
   {
     key: 'approvals',
@@ -218,11 +232,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
     key: 'harnesses',
     label: 'Default harness',
     icon: <SyncIcon size="sm" />,
-  },
-  {
-    key: 'plugins',
-    label: 'Plugins',
-    icon: <PluginsIcon size="sm" />,
   },
   {
     key: 'app-advisor',
@@ -307,6 +316,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
       'remote-access',
       'display',
       'notifications',
+      'voice',
     ],
   },
   {
@@ -329,8 +339,6 @@ const NAV_GROUPS: readonly NavGroup[] = [
     label: 'Integrations',
     keys: [
       'git',
-      'plugins',
-      'mcp',
       'files',
       'browser',
       'terminal',
@@ -361,7 +369,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
 const HOSTED_APP_NAV_GROUP: NavGroup = {
   id: 'personal',
   label: 'App',
-  keys: ['display', 'privacy', 'remote-access'],
+  keys: ['display', 'voice', 'privacy', 'remote-access'],
 };
 
 const HOSTED_TRAILING_NAV_GROUPS: readonly NavGroup[] = [
@@ -387,8 +395,6 @@ const HOSTED_TRAILING_NAV_GROUPS: readonly NavGroup[] = [
     label: 'Tools',
     keys: [
       'git',
-      'plugins',
-      'mcp',
       'files',
       'browser',
       'terminal',
@@ -512,40 +518,57 @@ interface RailGroup {
 }
 
 /**
- * The rail (Settings redesign, 2026-11-23): twenty-one tabs in five groups, each
- * tab answering one question a person brings to Settings. Account pages and
- * local tabs share groups. Sections left out of the rail stay addressable
- * (deep links, App Advisor, the palette) and their rows live on the tab
- * `SETTINGS_SECTION_RAIL_TAB` names.
+ * The rail: your account's pages under You, then the organization the host
+ * draws, then this computer's settings in App, Agents and Tools (Settings
+ * IA, 2026-11-30). Sections left out of the rail stay
+ * addressable (deep links, App Advisor, the palette) and their rows live on
+ * the tab `SETTINGS_SECTION_RAIL_TAB` names.
  */
-const RAIL_GROUPS: readonly RailGroup[] = [
-  {
-    id: 'account',
-    label: 'Account',
-    entries: [
-      {
-        id: 'account',
-        kind: 'hosted',
-        page: 'account',
-        label: 'Account',
-        icon: User,
-      },
-      {
-        id: 'public-profile',
-        kind: 'hosted',
-        page: 'profile',
-        label: 'Public profile',
-        icon: Globe,
-      },
-      {
-        id: 'billing',
-        kind: 'hosted',
-        page: 'billing',
-        label: 'Billing',
-        icon: CreditCard,
-      },
-    ],
-  },
+const YOU_RAIL_GROUP: RailGroup = {
+  id: 'account',
+  label: 'You',
+  entries: [
+    {
+      id: 'account',
+      kind: 'hosted',
+      page: 'account',
+      label: 'Account',
+      icon: User,
+    },
+    {
+      id: 'public-profile',
+      kind: 'hosted',
+      page: 'profile',
+      label: 'Public profile',
+      icon: Globe,
+    },
+    {
+      id: 'notifications',
+      kind: 'hosted',
+      page: 'notifications',
+      label: 'Notifications',
+      icon: Bell2Icon,
+      fallback: 'notifications',
+    },
+    {
+      id: 'connections',
+      kind: 'hosted',
+      page: 'integrations',
+      label: 'Connections',
+      icon: Link,
+    },
+    {
+      id: 'billing',
+      kind: 'hosted',
+      page: 'billing',
+      label: 'Billing',
+      icon: CreditCard,
+    },
+  ],
+};
+
+/** This computer's settings, after the organization under a labelled rule. */
+const LOCAL_RAIL_GROUPS: readonly RailGroup[] = [
   {
     id: 'personal',
     label: 'App',
@@ -557,21 +580,24 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         label: 'Appearance',
       },
       {
-        id: 'notifications',
-        kind: 'hosted',
-        page: 'notifications',
-        label: 'Notifications',
-        icon: Bell2Icon,
-        fallback: 'notifications',
-      },
-      {
         id: 'shortcuts',
         kind: 'local',
         section: 'shortcuts',
         label: 'Shortcuts',
       },
+      { id: 'voice', kind: 'local', section: 'voice', label: 'Voice' },
       { id: 'privacy', kind: 'local', section: 'privacy' },
       { id: 'remote', kind: 'local', section: 'remote-access' },
+      {
+        id: 'advanced',
+        kind: 'local',
+        section: 'performance',
+        label: 'Advanced',
+      },
+      { id: 'labs', kind: 'local', section: 'experiments' },
+      // The `legal` section is the About page: the version, updates and the
+      // legal notices. The key stays for deep links.
+      { id: 'about', kind: 'local', section: 'legal' },
     ],
   },
   {
@@ -597,41 +623,26 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         section: 'instructions',
         label: 'Personalization',
       },
+      // "Local" tells it apart from the organization's Memory row.
+      { id: 'memory', kind: 'local', section: 'memory', label: 'Local memory' },
     ],
   },
   {
     id: 'integrations',
     label: 'Tools',
     entries: [
-      {
-        id: 'connections',
-        kind: 'hosted',
-        page: 'integrations',
-        label: 'Connections',
-        icon: Link,
-      },
       { id: 'git', kind: 'local', section: 'git' },
       { id: 'terminal', kind: 'local', section: 'terminal' },
       { id: 'files', kind: 'local', section: 'files' },
       { id: 'browser', kind: 'local', section: 'browser' },
+      { id: 'code-graph', kind: 'local', section: 'code-graph' },
     ],
   },
-  {
-    id: 'advanced',
-    label: 'Advanced',
-    entries: [
-      {
-        id: 'advanced',
-        kind: 'local',
-        section: 'performance',
-        label: 'Advanced',
-      },
-      { id: 'labs', kind: 'local', section: 'experiments' },
-      // The `legal` section is the About page: the version, updates and the
-      // legal notices. The key stays for deep links.
-      { id: 'about', kind: 'local', section: 'legal' },
-    ],
-  },
+];
+
+const RAIL_GROUPS: readonly RailGroup[] = [
+  YOU_RAIL_GROUP,
+  ...LOCAL_RAIL_GROUPS,
 ];
 
 /**
@@ -651,13 +662,11 @@ const SETTINGS_SECTION_RAIL_TAB: Partial<
   ollama: 'account',
   harnesses: 'account',
   'app-advisor': 'chat',
-  memory: 'instructions',
   plugins: 'performance',
   mcp: 'performance',
   environment: 'terminal',
   applications: 'files',
   'plan-detection': 'files',
-  'code-graph': 'files',
 };
 
 /** The rail tab selected while `section` shows. */
@@ -672,9 +681,12 @@ export function settingsRailTab(section: SettingsSection): SettingsSection {
 
 /** A rail tab as this window offers it: its row, and how to open it. */
 interface RailTab extends SettingsSearchTab {
-  readonly row: JSX.Element;
+  /** `null` for a row the host draws itself. */
+  readonly row: ReactNode;
   /** Opens the tab, bringing the control with this test id into view. */
   readonly open: (scrollTo: string | undefined) => void;
+  /** A hosted account page's row, not a local tab. */
+  readonly hosted?: boolean;
 }
 
 /**
@@ -701,6 +713,7 @@ function SettingsSearchRail({
     <SettingsSearchResults
       tabs={tabs}
       matches={searchSettings(tabs, entries, query)}
+      query={query}
       onOpenTab={(tab) => tabsById.get(tab.id)?.open(undefined)}
       onOpenSetting={(entry) =>
         tabsById.get(entry.tabId)?.open(entriesById.get(entry.id)?.scrollTo)
@@ -720,6 +733,8 @@ function isSettingsSearchShortcut(event: KeyboardEvent): boolean {
 export interface VisibleNavItemsOptions {
   /** Hosted account settings are available: use the hosted layout. */
   readonly hostedLayout?: boolean;
+  /** Voice features are on: the Voice tab shows (CAN-8467). */
+  readonly voiceEnabled?: boolean;
 }
 
 // Exported for platform-specific settings navigation tests.
@@ -741,6 +756,7 @@ export function getVisibleNavItems(
     // Offered whenever the flag is on, also while the proxy is turned off.
     if (item.key === 'account-proxy') return accountProxyAvailable;
     if (item.key === 'remote-access') return remoteAccessEnabled;
+    if (item.key === 'voice') return options.voiceEnabled === true;
     if (item.key === 'dictation') {
       return isVoiceDictationPlatform(platform);
     }
@@ -770,6 +786,9 @@ export function SettingsNav({
   localSelected = true,
 }: SettingsNavProps): JSX.Element {
   const accountProxyAvailable = useAccountProxyPageAvailable();
+  const voiceEnabled = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key),
+  );
   const hostedLayout = renderHostedRail !== undefined;
   // Its only platform gate is dictation, which runs on this computer.
   const navItems = getVisibleNavItems(
@@ -778,7 +797,7 @@ export function SettingsNav({
     codeGraphEnabled,
     accountProxyAvailable,
     remoteAccessEnabled,
-    { hostedLayout },
+    { hostedLayout, voiceEnabled },
   );
   const visibleNavItems = new Map(
     navItems.map((item) => [item.key, item] as const),
@@ -833,6 +852,7 @@ export function SettingsNav({
                 label: entry.label,
                 icon: <Icon size={16} />,
                 row: <Fragment key={`hosted-${entry.page}`}>{hosted}</Fragment>,
+                hosted: true,
                 open: (scrollTo) =>
                   useNavigationStore
                     .getState()
@@ -878,12 +898,24 @@ export function SettingsNav({
       }),
     );
 
-  const renderRail = (hostedRow: HostedRailRowRenderer | null): ReactNode => {
+  const renderRail = (
+    hostedRow: HostedRailRowRenderer | null,
+    hostedSearchTabs: readonly HostedSearchTab[] = [],
+    organization: ReactNode = null,
+  ): ReactNode => {
     const tabsByGroup = resolveTabs(hostedRow);
     if (searching) {
-      return <SettingsSearchRail tabs={tabsByGroup.flat()} query={query} />;
+      const hostedTabs = hostedSearchTabs.map(
+        (tab): RailTab => ({ ...tab, row: null, open: () => tab.open() }),
+      );
+      return (
+        <SettingsSearchRail
+          tabs={[...tabsByGroup.flat(), ...hostedTabs]}
+          query={query}
+        />
+      );
     }
-    return RAIL_GROUPS.map((group, index) => {
+    const [you, ...local] = RAIL_GROUPS.map((group, index) => {
       const tabs = tabsByGroup[index] ?? [];
       if (tabs.length === 0) return null;
       return (
@@ -896,11 +928,39 @@ export function SettingsNav({
         </SidebarPageNavGroup>
       );
     });
+    // You and the organization first; this computer's groups below a
+    // labelled rule, so they read as one block without a second heading level.
+    // Signed out, nothing above is hosted, so the rule would divide nothing.
+    const accountShown =
+      organization !== null ||
+      (tabsByGroup[0] ?? []).some((tab) => tab.hosted === true);
+    return (
+      <>
+        {you}
+        {organization}
+        {accountShown ? (
+          <div
+            className="flex items-center gap-2 px-2 pt-4"
+            data-testid="settings-nav-this-computer"
+          >
+            <span className="shrink-0 text-xs fg-tertiary">
+              Stored on this computer
+            </span>
+            <Divider className="flex-1" aria-hidden />
+          </div>
+        ) : null}
+        {local}
+      </>
+    );
   };
   const groups =
     renderHostedRail === undefined
       ? renderRail(null)
-      : renderHostedRail((hostedRow) => renderRail(hostedRow), { query });
+      : renderHostedRail(
+          (hostedRow, hostedSearchTabs, organization) =>
+            renderRail(hostedRow, hostedSearchTabs, organization),
+          { query },
+        );
   return (
     <SidebarPageNav
       ariaLabel="Settings"

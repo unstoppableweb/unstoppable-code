@@ -75,6 +75,11 @@ export interface PairedSidebarRows {
    * only on paired computers carries its groups in `workspaces` instead.
    */
   readonly itemGroups: ReadonlyMap<string, readonly SidebarItemGroup[]>;
+  /**
+   * Each paired group's project on its own computer, by qualified group id,
+   * so an edit to it names that computer's project (CAN-8093).
+   */
+  readonly groupRemoteWorkspaceIds: ReadonlyMap<string, string>;
 }
 
 export const NO_PAIRED_SIDEBAR_ROWS: PairedSidebarRows = {
@@ -83,6 +88,7 @@ export const NO_PAIRED_SIDEBAR_ROWS: PairedSidebarRows = {
   projects: new Map(),
   rowRemoteWorkspaceIds: new Map(),
   itemGroups: new Map(),
+  groupRemoteWorkspaceIds: new Map(),
 };
 
 export interface PairedSidebarRowsInput {
@@ -216,6 +222,7 @@ function buildRows(
   const projects = new Map<string, PairedSidebarProject>();
   const rowRemoteWorkspaceIds = new Map<string, string>();
   const itemGroups = new Map<string, readonly SidebarItemGroup[]>();
+  const groupRemoteWorkspaceIds = new Map<string, string>();
   const computerRank = new Map(
     Array.from(input.computers.keys())
       .sort()
@@ -272,18 +279,19 @@ function buildRows(
     projects.set(targetId, { deviceIds, onlyOnPairedComputers, notSent });
     // Each computer's own groups for its copy of the project, in computer
     // order, as its rows follow (CAN-8093).
-    const groups = paired.flatMap(({ member, deviceId }) =>
-      qualifiedItemGroups(
+    const groups = paired.flatMap(({ member, deviceId }) => {
+      const remoteWorkspaceId = localIdOf(member.projectId);
+      const qualifiedGroups = qualifiedItemGroups(
         deviceId,
-        workspacesByComputer.get(deviceId)?.get(localIdOf(member.projectId))
-          ?.itemGroups,
-        tasksByComputerWorkspace
-          .get(deviceId)
-          ?.get(localIdOf(member.projectId)),
+        workspacesByComputer.get(deviceId)?.get(remoteWorkspaceId)?.itemGroups,
+        tasksByComputerWorkspace.get(deviceId)?.get(remoteWorkspaceId),
         groupCache,
         seenGroups,
-      ),
-    );
+      );
+      for (const group of qualifiedGroups)
+        groupRemoteWorkspaceIds.set(group.id, remoteWorkspaceId);
+      return qualifiedGroups;
+    });
     if (onlyOnPairedComputers) {
       const source = workspacesByComputer
         .get(firstPaired.deviceId)
@@ -338,7 +346,14 @@ function buildRows(
   }
   for (const id of groupCache.keys())
     if (!seenGroups.has(id)) groupCache.delete(id);
-  return { workspaces, worktrees, projects, rowRemoteWorkspaceIds, itemGroups };
+  return {
+    workspaces,
+    worktrees,
+    projects,
+    rowRemoteWorkspaceIds,
+    itemGroups,
+    groupRemoteWorkspaceIds,
+  };
 }
 
 /** A qualified project id's id on its computer. */

@@ -31,6 +31,16 @@ export {
   type SettingsNavRow,
 } from './settings-nav-model';
 export {
+  settingsRailGroups,
+  settingsRailModel,
+  settingsRailTarget,
+  useSettingsRailTarget,
+  type SettingsRailGroups,
+  type SettingsRailModel,
+  type SettingsRailTarget,
+  type SettingsRailTargetInput,
+} from './settings-rail';
+export {
   organizationVisibleTabsFromBootstrap,
   settingsNavModelFromBootstrap,
 } from './settings-nav-bootstrap';

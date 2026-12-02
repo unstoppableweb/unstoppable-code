@@ -44,7 +44,7 @@ import {
  * nanosecond times on a coarse-timestamp filesystem is the residual risk.
  */
 
-/** Why one query read its W5 files live; each is temporary debt (CAN-8359). */
+/** Why one query read its W5 files live; each is temporary debt (CAN-3795). */
 export type W5DaemonReadLiveReason =
   /** A host OS without handle-confined capture reads. */
   | 'unsupported-platform'

@@ -23,6 +23,8 @@ import {
 } from '@canopy/desktop-shared/types';
 import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { useChatStore } from '@/stores/chatStore';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { invalidateApprovalDefaults } from '@/stores/chat/approval-defaults';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
@@ -978,6 +980,8 @@ export function ApprovalsTab(): JSX.Element {
     [organizations],
   );
   const orchestratorAccess = useOrchestratorAccess();
+  // With Bots on, the setting covers every Bot (BOTS-26) and says so.
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   // What the host last said its defaults are (a load, a broadcast, the reply
   // to a change made here), with a change being sent applied on top. Null
   // until the host has said: the control then draws no mode and takes no
@@ -1440,6 +1444,7 @@ export function ApprovalsTab(): JSX.Element {
           {orchestratorAccess.loaded ? (
             <AppAdvisorProjectAgentAccessControl
               layout="settings-rows"
+              subject={botsEnabled ? 'bots' : 'orchestrator'}
               value={orchestratorAccess.value}
               ownerOptions={ownerOptions}
               onChange={orchestratorAccess.onChange}

@@ -1,0 +1,110 @@
+import { z } from 'zod';
+
+/**
+ * Read aloud between a desktop window and main (CAN-8467). The window sends
+ * a reply's spoken sentences; main makes sure the voices are downloaded,
+ * starts the speech engine and hands the window a port the engine's audio
+ * arrives on. The window plays it and says when it finished. Main sees only
+ * text and control messages; the audio goes from the engine to the window.
+ *
+ * One session plays at a time across every window: a new start stops the
+ * one before it, which hears `stopped`.
+ */
+
+/** The most sentences one session reads. */
+export const READ_ALOUD_MAX_SENTENCES = 400;
+/** The longest sentence the engine takes at once, in characters. */
+export const READ_ALOUD_MAX_SENTENCE_LENGTH = 1_000;
+
+const SessionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
+
+export const ReadAloudRequestSchema = z.discriminatedUnion('op', [
+  z.strictObject({
+    op: z.literal('start'),
+    sessionId: SessionIdSchema,
+    sentences: z
+      .array(z.string().min(1).max(READ_ALOUD_MAX_SENTENCE_LENGTH))
+      .min(1)
+      .max(READ_ALOUD_MAX_SENTENCES),
+  }),
+  z.strictObject({ op: z.literal('stop'), sessionId: SessionIdSchema }),
+  /** The window played the session's last sentence. */
+  z.strictObject({ op: z.literal('played'), sessionId: SessionIdSchema }),
+]);
+export type ReadAloudRequest = z.output<typeof ReadAloudRequestSchema>;
+
+/**
+ * Why a session could not play. `disabled`: voice features are off.
+ * `download_failed`: the voices could not be downloaded or verified; the
+ * event's `message` says why. `engine_failed`: the speech engine did not
+ * start or stopped.
+ */
+export type ReadAloudFailure = 'disabled' | 'download_failed' | 'engine_failed';
+
+/**
+ * A session's state. `preparing`: the voices are downloading (`progress`
+ * in bytes) or being checked. `loading`: the engine is starting.
+ * `playing`: audio is on its way. `stopped`: the session ended, by itself,
+ * by a stop, or because another started. `failed`: it could not play.
+ */
+export type ReadAloudState =
+  | {
+      readonly state: 'preparing';
+      readonly progress: {
+        readonly receivedBytes: number;
+        readonly totalBytes: number;
+      } | null;
+    }
+  | { readonly state: 'loading' }
+  | { readonly state: 'playing' }
+  | { readonly state: 'stopped' }
+  | {
+      readonly state: 'failed';
+      readonly reason: ReadAloudFailure;
+      readonly message?: string;
+    };
+
+/** Main → window on `voice:read-aloud-event`. */
+export type ReadAloudEvent =
+  | ({ readonly type: 'state'; readonly sessionId: string } & ReadAloudState)
+  /** Carries the audio port as the message's only transferred port. */
+  | { readonly type: 'port'; readonly sessionId: string };
+
+/** The window message the preload forwards a session's audio port with. */
+export const READ_ALOUD_PORT_MESSAGE = 'canopy-read-aloud-port';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isProgress(value: unknown): boolean {
+  return (
+    value === null ||
+    (isRecord(value) &&
+      typeof value.receivedBytes === 'number' &&
+      typeof value.totalBytes === 'number')
+  );
+}
+
+export function isReadAloudEvent(value: unknown): value is ReadAloudEvent {
+  if (!isRecord(value) || typeof value.sessionId !== 'string') return false;
+  if (value.type === 'port') return true;
+  if (value.type !== 'state') return false;
+  switch (value.state) {
+    case 'preparing':
+      return isProgress(value.progress);
+    case 'loading':
+    case 'playing':
+    case 'stopped':
+      return true;
+    case 'failed':
+      return (
+        (value.reason === 'disabled' ||
+          value.reason === 'download_failed' ||
+          value.reason === 'engine_failed') &&
+        (value.message === undefined || typeof value.message === 'string')
+      );
+    default:
+      return false;
+  }
+}

@@ -1,5 +1,6 @@
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { chatClaudeConfigDir } from './chat-claude-config-dir';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import { randomUUID } from 'node:crypto';
 import {
   captureNewWorktreeKeys,
@@ -976,6 +977,7 @@ async function createRestoredWorktree(
   reuseExistingBranch: boolean;
 }> {
   if (manifest.version === 3) {
+    const stagedHere = !manifest.restoreStaging;
     const restoreStaging =
       manifest.restoreStaging ??
       ({
@@ -983,8 +985,7 @@ async function createRestoredWorktree(
         id: `recovery-${randomUUID()}`,
         createdAt: new Date().toISOString(),
       } as const);
-    if (!manifest.restoreStaging) {
-      manifest.restoreStaging = restoreStaging;
+    if (stagedHere) {
       attempt?.beforeEffects();
       await commitArchivedContainer({ ...manifest, restoreStaging });
     }
@@ -1095,6 +1096,10 @@ async function createRestoredWorktree(
             recursive: true,
             force: true,
           });
+      }
+      if (attempt && error instanceof LocalSandboxStateError) {
+        if (stagedHere) await commitArchivedContainer(manifest);
+        throw attempt.confirmEffectsAbsent(error);
       }
       throw error;
     }

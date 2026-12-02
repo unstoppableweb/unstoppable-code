@@ -15,9 +15,16 @@ import { SettingsRow } from './SettingsLayout';
  */
 export function SpeechModelRow({
   onInstalledChange,
+  feature = 'Dictation',
 }: {
   /** Called when the model becomes installed or stops being installed. */
   readonly onInstalledChange?: () => void;
+  /**
+   * The feature the row says needs the model: Linux dictation, or the voice
+   * mode prototype on the Voice tab where dictation uses the system's speech
+   * assets (CAN-8467).
+   */
+  readonly feature?: 'Dictation' | 'Voice mode';
 }): JSX.Element | null {
   // Polls only once the first read says this host manages a model.
   const [managed, setManaged] = useState(false);
@@ -72,7 +79,7 @@ export function SpeechModelRow({
     case 'installed':
       description = (
         <span className="font-medium fg-success">
-          Downloaded. Dictation works offline.
+          Downloaded. {feature} works offline.
         </span>
       );
       control = removeButton;
@@ -136,7 +143,7 @@ export function SpeechModelRow({
     case 'notInstalled':
     default:
       description = status.sourceConfigured ? (
-        <span>Not downloaded. Dictation needs it to run.</span>
+        <span>Not downloaded. {feature} needs it to run.</span>
       ) : (
         <StatusLabel>
           This build has no download location for the speech model.

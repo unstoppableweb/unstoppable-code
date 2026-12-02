@@ -116,6 +116,14 @@ const ORCHESTRATOR_ENTRY: RemoteOperationBranch = {
   invoke: [C.workEntriesList, C.chatGetState],
 };
 /**
+ * The same lookup reaching a Bot's Primary scope, the Orchestrator's included
+ * (BOTS-20): only on a host that announces Bots and lists that Primary.
+ */
+const BOT_PRIMARY_ENTRY: RemoteOperationBranch = {
+  when: "a chat in a Bot's Primary scope on a host that announces Bots: the visible Bots, then that scope",
+  invoke: [C.botsList, C.chatGetState],
+};
+/**
  * The Orchestrator's question surface: the computer delivers ask-user
  * questions to the controller's App Advisor surface, which the client
  * declares ready before listening; answers go back on the same surface.
@@ -207,7 +215,7 @@ export const REMOTE_QUERY_CHANNELS = {
     branches: [
       { when: 'each Orchestrator Work Entry', invoke: [C.chatGetState] },
       {
-        when: 'a custom Bot on a host that announces Bots: the visible Bots, then its Primary scope',
+        when: 'a Bot on a host that announces Bots, the Orchestrator included: the visible Bots, then its Primary scope',
         invoke: [C.botsList, C.chatGetState],
       },
     ],
@@ -219,6 +227,10 @@ export const REMOTE_QUERY_CHANNELS = {
   'account.installUpdateEmails.get': {
     requires: ['installUpdateEmails'],
     invoke: [C.settingsLoadInstallUpdateEmailPreference],
+  },
+  'account.artifactShareEmails.get': {
+    requires: ['artifactShareEmails'],
+    invoke: [C.settingsLoadArtifactShareEmailPreference],
   },
   'orgProjects.catalog': {
     branches: [
@@ -621,6 +633,10 @@ export const REMOTE_COMMAND_CHANNELS = {
     requires: ['installUpdateEmails'],
     invoke: [C.settingsSaveInstallUpdateEmailPreference],
   },
+  'account.artifactShareEmails.set': {
+    requires: ['artifactShareEmails'],
+    invoke: [C.settingsSaveArtifactShareEmailPreference],
+  },
   'orgProjects.setPreference': { invoke: [C.orgProjectsSetPreference] },
   'orgProjects.setupStart': { invoke: [C.orgProjectsSetupStart] },
   'orgProjects.setupCancel': { invoke: [C.orgProjectsSetupCancel] },
@@ -831,6 +847,7 @@ export const REMOTE_COMMAND_CHANNELS = {
     invoke: [C.chatSendMessage],
     branches: [
       ORCHESTRATOR_ENTRY,
+      BOT_PRIMARY_ENTRY,
       {
         when: 'no Work Entry named or found: one is created',
         invoke: [C.workEntriesCreate],
@@ -842,6 +859,7 @@ export const REMOTE_COMMAND_CHANNELS = {
   'appAdvisor.cancel': {
     requires: ['appAdvisorChats'],
     invoke: [C.workEntriesList, C.chatGetState, C.chatCancel],
+    branches: [BOT_PRIMARY_ENTRY],
   },
   'appAdvisor.setModel': {
     requires: ['appAdvisorChats'],
@@ -852,6 +870,7 @@ export const REMOTE_COMMAND_CHANNELS = {
       C.chatCommand,
     ],
     branches: [
+      BOT_PRIMARY_ENTRY,
       {
         when: 'a bare inheriting Agent needs its destination provider',
         invoke: [C.desktopSessionSnapshot],

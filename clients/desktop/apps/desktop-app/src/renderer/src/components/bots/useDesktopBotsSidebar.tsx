@@ -2,33 +2,39 @@
  * The shared Bots section in the desktop sidebar (BOTS-08). While the `bots`
  * Labs experiment is on and the registry has loaded, the section replaces
  * the Orchestrator nav row (decision D1): the default Bot is its first row
- * unless the person pins another above it, and the Orchestrator's chats list
- * under that row. Its rows carry the person's placement menus (Pin to top,
+ * unless the person pins another above it, and each Bot's chats list under
+ * its row (the Orchestrator's, and a custom Bot's Tasks, CAN-8614). Its rows carry the person's placement menus (Pin to top,
  * Pin to project, Hide from sidebar), written through the registry; the
  * header's ••• lists hidden Bots. Hide from sidebar hides the row only: the
- * Bot keeps running. Archive (BOTS-56) opens the Bots list to confirm it. Off, the sidebar is exactly
- * as before.
+ * Bot keeps running. Archive (BOTS-56) opens the Bots list to confirm it.
+ * The header's **+** opens New Bot (BOTS-26) over the current page and opens
+ * the Bot once created. Off, the sidebar is exactly as before.
  */
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   deriveBotsSection,
   useBotsSidebarActions,
+  useNewBotDialog,
   useSharedBotsSnapshot,
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
 import type { BotsSnapshot, BotsWriteFailureReason } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   BotsSidebarSection,
+  NewBotDialog,
   type BotOpenOrigin,
   type BotRowStatus,
   type BotsMenuProject,
 } from '@canopy/ui-app/bots';
 import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
-import { AppAdvisorSidebarEntries } from '@/components/app-advisor/AppAdvisorSidebarEntries';
+import {
+  AppAdvisorSidebarEntries,
+  BotSidebarEntries,
+} from '@/components/app-advisor/AppAdvisorSidebarEntries';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -207,35 +213,63 @@ export function useDesktopBotsSidebar(
     },
     [onOpenAppAdvisor, orchestratorPageEnabled],
   );
+  const newBot = useNewBotDialog(
+    client?.capabilities.bots === true ? client.bots : undefined,
+    snapshot,
+    { onCreated: (bot) => onOpenBot(bot.botId) },
+  );
+  const { open: openNewBot } = newBot;
+  const onNewBot = useCallback((): void => openNewBot(), [openNewBot]);
   const onCollapsedChange = useCallback((next: boolean): void => {
     useSidebarStore.getState().setOrchestratorCollapsed(next);
   }, []);
+  // Every Bot's row lists its chats on the one child-row path: the
+  // Orchestrator's, already loaded for the sidebar, and a custom Bot's from
+  // its own workspace (CAN-8614).
   const renderBotChildren = useCallback(
-    (botId: string): ReactNode =>
-      botId === APP_ADVISOR_BOT_ID && showChats ? (
-        <AppAdvisorSidebarEntries
-          entries={appAdvisorEntries}
-          docked={appAdvisorDocked}
+    (botId: string): ReactNode => {
+      if (botId === APP_ADVISOR_BOT_ID)
+        return showChats ? (
+          <AppAdvisorSidebarEntries
+            entries={appAdvisorEntries}
+            docked={appAdvisorDocked}
+          />
+        ) : null;
+      return orchestratorPageEnabled && isBotId(botId) ? (
+        <BotSidebarEntries
+          botId={botId}
+          docked={appAdvisorDocked && shownCustomBotId === botId}
         />
-      ) : null,
-    [appAdvisorDocked, appAdvisorEntries, showChats],
+      ) : null;
+    },
+    [
+      appAdvisorDocked,
+      appAdvisorEntries,
+      orchestratorPageEnabled,
+      shownCustomBotId,
+      showChats,
+    ],
   );
 
   const section = visible ? (
-    <BotsSidebarSection
-      snapshot={snapshot}
-      collapsed={collapsed}
-      onCollapsedChange={onCollapsedChange}
-      selectedBotId={selectedPinnedProjectId === null ? selectedBotId : null}
-      onOpenBot={onOpenBot}
-      onOpenBotsList={onOpenBotsList}
-      statusFor={statusFor}
-      renderBotChildren={renderBotChildren}
-      actions={actions}
-      projects={projects}
-      writeFailure={writeFailure}
-      onDismissWriteFailure={dismissWriteFailure}
-    />
+    <>
+      <BotsSidebarSection
+        snapshot={snapshot}
+        collapsed={collapsed}
+        onCollapsedChange={onCollapsedChange}
+        selectedBotId={selectedPinnedProjectId === null ? selectedBotId : null}
+        onOpenBot={onOpenBot}
+        onOpenBotsList={onOpenBotsList}
+        statusFor={statusFor}
+        renderBotChildren={renderBotChildren}
+        actions={actions}
+        projects={projects}
+        writeFailure={writeFailure}
+        onDismissWriteFailure={dismissWriteFailure}
+        {...(newBot.available ? { onNewBot } : {})}
+      />
+      <NewBotDialog dialog={newBot} projects={projects} />
+    </>
   ) : null;
   return {
     visible,

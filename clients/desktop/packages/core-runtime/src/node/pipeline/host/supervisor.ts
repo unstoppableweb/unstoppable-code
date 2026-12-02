@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   isWorkerPipelineLocalOwnerAction,
+  isPipelineSandboxErrorCode,
   isWorkerPipelineOwnerAction,
   pipelineModelCatalogIdentity,
   WORKER_PIPELINE_LIST_LIMIT_MAX,
@@ -50,6 +51,7 @@ import {
   pipelineModelStepsUnsupportedError,
   pipelineOwnerUnavailableError,
   pipelinePortableLaunchRefusedError,
+  pipelineSandboxAdmissionError,
   pipelineStartFailedError,
   type PipelineControlRequest,
   type PipelineExecutionListPage,
@@ -1222,6 +1224,8 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
       if (error instanceof HostRequestFailure) {
         if (error.code === 'model_steps')
           throw pipelineModelStepsUnsupportedError();
+        if (isPipelineSandboxErrorCode(error.code))
+          throw pipelineSandboxAdmissionError(error.code);
         if (error.code === 'host_steps') throw pipelineLaunchRefusedError();
         if (error.reason === 'exited') throw pipelineHostLostError();
         if (error.reason === 'timeout') {
@@ -1396,6 +1400,8 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     } catch (error) {
       if (error instanceof HostRequestFailure) {
         if (error.code === 'not_found') throw pipelineExecutionNotFoundError();
+        if (isPipelineSandboxErrorCode(error.code))
+          throw pipelineSandboxAdmissionError(error.code);
         if (error.reason === 'exited') throw pipelineHostLostError();
         if (error.reason === 'timeout') {
           // A host that stops answering is faulted; its exit runs the loss path.

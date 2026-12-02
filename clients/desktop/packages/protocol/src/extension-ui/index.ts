@@ -963,8 +963,9 @@ export const CLAUDE_MOD_COMPOSER_TEXT_LIMIT = 1_000_000;
 export type ClaudeModComposerFillMode = 'replace' | 'append' | 'insert';
 
 /**
- * A Mod's ask of a chat's composer (site group M3), which the desktop window
- * showing the chat answers.
+ * A Mod's ask of a chat's composer (site group M3), which the composer the
+ * person last used for the chat answers: a desktop window's, or a paired web
+ * Portal's.
  */
 export type ClaudeModComposerRequest =
   | { readonly kind: 'read' }
@@ -981,7 +982,7 @@ export type ClaudeModComposerRequest =
   | { readonly kind: 'copy'; readonly plugin: string; readonly text: string }
   | { readonly kind: 'selection' };
 
-/** A desktop window's answer to a {@link ClaudeModComposerRequest}. */
+/** A composer's answer to a {@link ClaudeModComposerRequest}. */
 export type ClaudeModComposerAnswer =
   | { readonly kind: 'read'; readonly text: string; readonly cursor: number }
   | { readonly kind: 'fill'; readonly filled: boolean }
@@ -1050,10 +1051,17 @@ export type ClaudeModSurfaceUpdate =
       readonly requestId: string;
       readonly request: ClaudeModComposerRequest;
       /**
-       * When the asker stops waiting, in ms since the epoch (one machine's
-       * clock): a window that gets the request later leaves it unanswered.
+       * When the asker stops waiting, in ms since the epoch of the receiving
+       * client's clock: a composer that gets the request later leaves it
+       * unanswered.
        */
       readonly expiresAt: number;
+      /**
+       * The composer store the request is for, as its `composer-use` named
+       * it; absent for the desktop's own windows, of which only the one
+       * showing the chat answers.
+       */
+      readonly answererId?: string;
     }
   | {
       /**
@@ -1137,6 +1145,19 @@ export type ClaudeModSurfaceCommand =
       readonly kind: 'composer-answer';
       readonly requestId: string;
       readonly answer: ClaudeModComposerAnswer;
+    }
+  | {
+      /**
+       * The person started using the chat's composer in this client (typed
+       * after a pause, or clicked into it), or, with `inUse: false`, the
+       * client stopped showing it. The chat's next composer requests go to
+       * the client that used it last. A web Portal that sends it announces
+       * that it answers composer requests.
+       */
+      readonly kind: 'composer-use';
+      readonly inUse: boolean;
+      /** The client's composer store, which only answers requests named for it. */
+      readonly answererId: string;
     };
 
 const SITE_ROWS = 1_000_000;
@@ -1329,6 +1350,12 @@ export function parseClaudeModSurfaceCommand(
         ? null
         : { kind: 'composer-answer', requestId, answer };
     }
+    case 'composer-use': {
+      const answererId = name(value.answererId);
+      return answererId === undefined || typeof value.inUse !== 'boolean'
+        ? null
+        : { kind: 'composer-use', inUse: value.inUse, answererId };
+    }
     default:
       return null;
   }
@@ -1423,9 +1450,7 @@ export function parseClaudeModComposerRequest(
 export type ClaudeModSurfaceRelayedUpdate =
   | Exclude<
       ClaudeModSurfaceUpdate,
-      | { readonly kind: 'tree' }
-      | { readonly kind: 'composer-request' }
-      | { readonly kind: 'composer-withdraw' }
+      { readonly kind: 'tree' } | { readonly kind: 'composer-request' }
     >
   | {
       readonly kind: 'tree';
@@ -1433,7 +1458,23 @@ export type ClaudeModSurfaceRelayedUpdate =
       readonly instanceId: string;
       /** The CLI's own tree, or `null` while the site draws nothing. */
       readonly tree: unknown;
+    }
+  | {
+      /**
+       * A Mod's ask of the composer of the client the person used last. The
+       * two machines' clocks may differ, so it carries how long the
+       * receiving client may still act on it from when it arrives, which
+       * the receiver turns into its own `expiresAt`.
+       */
+      readonly kind: 'composer-request';
+      readonly requestId: string;
+      readonly request: ClaudeModComposerRequest;
+      readonly expiresInMs: number;
+      readonly answererId: string;
     };
+
+/** The longest a relayed composer request may be acted on after it arrives. */
+export const CLAUDE_MOD_RELAYED_COMPOSER_MS = 5000;
 
 /** A relayed surface update, addressed to the chat whose session sent it. */
 export interface ClaudeModSurfaceRelayEvent {
@@ -1533,6 +1574,62 @@ function parseRelayedUpdate(value: unknown): ClaudeModSurfaceUpdate | null {
         ? { kind: 'composer-activity', action, plugin }
         : null;
     }
+    case 'composer-request': {
+      const requestId = name(value.requestId);
+      const answererId = name(value.answererId);
+      const request = relayedComposerRequest(value.request);
+      const expiresInMs = cells(value.expiresInMs, {
+        min: 0,
+        max: CLAUDE_MOD_RELAYED_COMPOSER_MS,
+      });
+      return requestId === undefined ||
+        answererId === undefined ||
+        request === null ||
+        expiresInMs === null
+        ? null
+        : {
+            kind: 'composer-request',
+            requestId,
+            request,
+            // On this client's clock, from when it arrived.
+            expiresAt: Date.now() + expiresInMs,
+            answererId,
+          };
+    }
+    case 'composer-withdraw': {
+      const requestId = name(value.requestId);
+      return requestId === undefined
+        ? null
+        : { kind: 'composer-withdraw', requestId };
+    }
+    default:
+      return null;
+  }
+}
+
+/** A relayed {@link ClaudeModComposerRequest}, bounded as the CLI's are. */
+function relayedComposerRequest(
+  value: unknown,
+): ClaudeModComposerRequest | null {
+  if (!isRecord(value)) return null;
+  switch (value.kind) {
+    case 'read':
+      return parseClaudeModComposerRequest({ subtype: 'ui_prompt_read' });
+    case 'selection':
+      return parseClaudeModComposerRequest({ subtype: 'ui_read_selection' });
+    case 'copy':
+      return parseClaudeModComposerRequest({
+        subtype: 'ui_copy',
+        plugin: value.plugin,
+        text: value.text,
+      });
+    case 'fill':
+      return parseClaudeModComposerRequest({
+        subtype: 'ui_prompt_fill',
+        text: value.text,
+        mode: value.mode,
+        cursor: value.cursor,
+      });
     default:
       return null;
   }

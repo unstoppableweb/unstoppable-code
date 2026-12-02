@@ -18,7 +18,14 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   type ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
 import { brandText } from '@/lib/brand';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -31,6 +38,8 @@ import { openPipelineExecutionPanel } from '@/lib/panels/open-pipeline-execution
 export type AutomationRunDestination =
   | {
       kind: 'app-advisor-chat';
+      /** A custom Bot whose chat this is; absent for the default Bot. */
+      botId?: BotId;
       chatId: string;
       delegationId?: string;
       userMessageId?: string;
@@ -110,9 +119,14 @@ export function resolveAutomationRunDestination(
   }
 
   if (result.appAdvisorChatId) {
+    // A custom Bot's run names that Bot's workspace (CAN-8614).
     return {
-      kind: 'app-advisor-chat',
-      chatId: result.appAdvisorChatId,
+      ...botChatDestination(
+        result.projectId !== undefined && isBotProjectId(result.projectId)
+          ? result.projectId
+          : APP_ADVISOR_PROJECT_ID,
+        result.appAdvisorChatId,
+      ),
       ...(result.userMessageId ? { userMessageId: result.userMessageId } : {}),
     };
   }
@@ -135,8 +149,7 @@ export function resolveAutomationRunDestination(
     const worktreeId = result.worktreeId ?? run.target?.worktreeId;
     if (projectId !== undefined && isBotProjectId(projectId)) {
       return {
-        kind: 'app-advisor-chat',
-        chatId: result.chatId,
+        ...botChatDestination(projectId, result.chatId),
         ...(result.userMessageId
           ? { userMessageId: result.userMessageId }
           : {}),
@@ -166,6 +179,22 @@ export function resolveAutomationRunDestination(
   }
 
   return { kind: 'none', reason: noneReasonForRun(run) };
+}
+
+/**
+ * The destination of a chat in a Bot's workspace: the default Bot's, or a
+ * custom Bot's, which opens that Bot on the chat (CAN-8614).
+ */
+export function botChatDestination(
+  projectId: string,
+  chatId: string,
+): Extract<AutomationRunDestination, { kind: 'app-advisor-chat' }> {
+  const botId = botIdForProjectId(projectId);
+  return {
+    kind: 'app-advisor-chat',
+    ...(botId === null || botId === APP_ADVISOR_BOT_ID ? {} : { botId }),
+    chatId,
+  };
 }
 
 const CHAT_UNAVAILABLE_REASON = 'That chat is no longer available.';
@@ -315,20 +344,25 @@ export async function resolveAvailableAutomationRunDestination(
         attempt += 1
       ) {
         try {
-          const resolved = await window.api.workEntries.resolveChat({
-            projectId: APP_ADVISOR_PROJECT_ID,
-            chatId: destination.chatId,
-          });
+          // A custom Bot's Primary chats are found in its Primary scope.
+          const resolved = await resolveChatOwner(
+            projectIdForBotId(destination.botId ?? APP_ADVISOR_BOT_ID),
+            destination.chatId,
+          );
           if (
             resolved.entryId !== null ||
             resolved.archivedInEntryId !== null
           ) {
             return destination;
           }
-          const legacy = await window.api.chat.loadArchives({
-            projectId: APP_ADVISOR_PROJECT_ID,
-            worktreeId: APP_ADVISOR_WORKTREE_ID,
-          });
+          // Pre-entry archives exist only for the default Bot.
+          const legacy =
+            destination.botId === undefined
+              ? await window.api.chat.loadArchives({
+                  projectId: APP_ADVISOR_PROJECT_ID,
+                  worktreeId: APP_ADVISOR_WORKTREE_ID,
+                })
+              : [];
           if (legacy.some((chat) => chat.chatId === destination.chatId)) {
             return destination;
           }
@@ -458,6 +492,7 @@ async function openAppAdvisorChat(
     // A renderer store value cannot cross the window boundary, so the turn id
     // rides along on the IPC payload and the popout re-raises it locally.
     await appAdvisor.openWindow({
+      ...(destination.botId === undefined ? {} : { botId: destination.botId }),
       chatId: destination.chatId,
       focus: true,
       ...(destination.delegationId !== undefined
@@ -517,8 +552,7 @@ export async function openChatTurnDestination(link: {
 }): Promise<OpenAutomationRunDestinationResult> {
   if (isBotProjectId(link.projectId)) {
     return await openAppAdvisorChat({
-      kind: 'app-advisor-chat',
-      chatId: link.chatId,
+      ...botChatDestination(link.projectId, link.chatId),
       userMessageId: link.userMessageId,
     });
   }

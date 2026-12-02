@@ -1,6 +1,6 @@
 'use client';
 
-import { Badge, type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
+import { Tooltip } from '@canopy/ui-shared/components';
 import { SettingsChartLoading } from '../../pages/loading-skeletons';
 import {
   lazy,
@@ -173,14 +173,12 @@ interface TeamStatisticsSectionProps {
   personal?: boolean;
 }
 
-const PIPELINE_TYPE_BADGE: Record<
-  PipelineUsageType,
-  { label: string; tone: BadgeTone }
-> = {
-  bundled: { label: 'Bundled', tone: 'info' },
-  shared: { label: 'Shared', tone: 'success' },
-  project: { label: 'Project', tone: 'warning' },
-  private: { label: 'Private', tone: 'neutral' },
+/** A workflow's kind: routine metadata, so plain text, not a marker. */
+const PIPELINE_TYPE_LABEL: Record<PipelineUsageType, string> = {
+  bundled: 'Bundled',
+  shared: 'Shared',
+  project: 'Project',
+  private: 'Private',
 };
 
 type MetricTab =
@@ -781,7 +779,7 @@ function TabContent({
                       {usage.billedCost.unpricedAccountCount === 1
                         ? ''
                         : 's'}{' '}
-                      on unpriced plans — set prices in Settings.
+                      on unpriced plans. Set prices in Settings.
                     </p>
                   ) : null}
                 </>
@@ -790,7 +788,7 @@ function TabContent({
             {usage.autoRoutingSavings ? (
               <Panel
                 title="Model routing"
-                subtitle="What model routing saved by picking a model for each message. Counted separately from subscription savings."
+                subtitle="Saved by picking a model for each message, apart from subscription savings."
                 testId="auto-routing-panel"
               >
                 <div className="flex flex-col gap-4">
@@ -909,13 +907,10 @@ function TabContent({
               {
                 key: 'type',
                 header: 'Type',
-                render: (row) => {
-                  const { label, tone } =
-                    PIPELINE_TYPE_BADGE[
-                      classifyPipelineType(row.clientPipelineId)
-                    ];
-                  return <Badge tone={tone}>{label}</Badge>;
-                },
+                render: (row) =>
+                  PIPELINE_TYPE_LABEL[
+                    classifyPipelineType(row.clientPipelineId)
+                  ],
               },
               {
                 key: 'runs',
@@ -1248,9 +1243,18 @@ function peopleColumns(
       tooltip: IMPACT_TOOLTIP,
       sortValue: (row) => row.impactScore,
       render: (row) => (
-        <span className="font-semibold fg-primary" title={IMPACT_TOOLTIP}>
-          {formatImpactScore(row.impactScore)}
-        </span>
+        <Tooltip
+          replayBlock
+          label={IMPACT_TOOLTIP}
+          clamp
+          disabled={!IMPACT_TOOLTIP}
+          className="min-w-0 max-w-full"
+          allowShrink
+        >
+          <span tabIndex={0} className="font-semibold fg-primary">
+            {formatImpactScore(row.impactScore)}
+          </span>
+        </Tooltip>
       ),
     },
     // --- Activity ---

@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { relocateSandboxEnvironmentRoots } from '@canopy/core-platform/local-sandbox/store';
 import { observeStoragePathSync } from '@canopy/core-platform/storage-path-observation';
 import {
   internalRootFilesystemHost,
@@ -1199,6 +1200,11 @@ export function createInternalRootRelocationRepairs(options: {
       } else await durableJson(path, plan.transition, host);
     },
     repairMetadata: async (context, plan, images) => {
+      await relocateSandboxEnvironmentRoots(
+        context.identity.source,
+        context.identity.destination,
+        context.workingRoot,
+      );
       await relocateInternalRootPipelineRecords(
         context.identity,
         context.workingRoot,
@@ -1315,6 +1321,12 @@ export function createInternalRootRelocationRepairs(options: {
           context.workingRoot,
           host,
           { verifyOnly: true },
+        );
+        await relocateSandboxEnvironmentRoots(
+          context.identity.source,
+          context.identity.destination,
+          context.workingRoot,
+          true,
         );
       }
       const root = context.workingRoot;

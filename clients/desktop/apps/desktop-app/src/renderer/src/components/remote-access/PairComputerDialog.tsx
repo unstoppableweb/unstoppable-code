@@ -13,7 +13,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { DialogModal } from '@/components/shared/DialogModal';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
-import { ALLOW_INCOMING_LABEL, describeError } from './remote-access-copy';
+import { describeError } from './remote-access-copy';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
 
 /** Main keeps discovery alive for about five minutes per request. */
@@ -165,7 +165,9 @@ export function PairComputerDialog({
           kind: 'choose',
           computers: state.discoverable,
           searching: !discovered,
-          emptyHint: `On the other computer, open Settings → ${REMOTE_CONTROL_LABEL} and turn on ${ALLOW_INCOMING_LABEL}. Both computers must be signed in to the same account.`,
+          // Short (Daniil, 2026-11-30): where to turn it on and the one
+          // condition, without the full name of the switch.
+          emptyHint: `On the other computer, turn on ${REMOTE_CONTROL_LABEL} in Settings. Use the same account on both.`,
           relayUnavailable: state.relayStatus === 'unavailable',
           disabled: busy,
           onChoose: pair,
@@ -187,7 +189,9 @@ export function PairComputerDialog({
             </Notice>
           ),
         };
-    actions = [cancel];
+    // Nothing to cancel yet: the dialog's × closes it, so no footer button
+    // repeats it under the list or its empty state.
+    actions = [];
   }
 
   return (

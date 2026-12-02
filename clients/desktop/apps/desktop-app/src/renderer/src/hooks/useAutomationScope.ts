@@ -69,6 +69,19 @@ interface AutomationScopeInputs {
   personalOrganizationId: string | null;
 }
 
+/** The projects of `projects` in the selected context; all without one. */
+function filterProjectsInContext(
+  projects: SidebarItem[],
+  context: WorkspaceContext | undefined,
+  linked: ReadonlySet<string>,
+): SidebarItem[] {
+  return context === undefined
+    ? projects
+    : projects.filter((project) =>
+        isWorkspaceInContext(project, context, linked),
+      );
+}
+
 function buildAutomationScope({
   context,
   projects,
@@ -103,12 +116,7 @@ function buildAutomationScope({
       workspaceContextLabel(workspaceOwnerContext(workspace), organizations),
     memberOfWorkspace: (workspace) =>
       isAccountInWorkspaceContext(workspace, organizations),
-    projectsInContext:
-      context === undefined
-        ? projects
-        : projects.filter((project) =>
-            isWorkspaceInContext(project, context, linked),
-          ),
+    projectsInContext: filterProjectsInContext(projects, context, linked),
   };
 }
 
@@ -133,5 +141,23 @@ export function useAutomationScope(): AutomationScope {
         personalOrganizationId,
       }),
     [context, projects, linkedIds, organizations, personalOrganizationId],
+  );
+}
+
+/**
+ * The projects of `projects` in the sidebar's Personal/organization context,
+ * as `useAutomationScope().projectsInContext` picks them from the sidebar
+ * list, for a window that read its own project list.
+ */
+export function useProjectsInSidebarContext(
+  projects: SidebarItem[],
+): SidebarItem[] {
+  const context = useSidebarScopingContext();
+  const linkedIds = useLinkedPersonalWorkspacesStore((state) =>
+    linkedPersonalWorkspaceIdsForContext(state, context),
+  );
+  return useMemo(
+    () => filterProjectsInContext(projects, context, new Set(linkedIds)),
+    [projects, context, linkedIds],
   );
 }

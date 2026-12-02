@@ -13,6 +13,7 @@ import { lazyLoadErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useHostedSettingsAccount } from './desktop-settings-host-context';
 import { DeviceAiGatewayPage } from './DeviceAiGatewayPage';
+import { AiGatewayEditorFrame } from '@canopy/ui-app/settings/ai-gateway/AiGatewayEditor';
 
 const AI_GATEWAY_ROUTE: AccountSettingsRoute = {
   scope: 'account',
@@ -75,7 +76,10 @@ export function AiGatewayDialog({
       onClose={onClose}
       dataTestId="settings-ai-gateway-dialog"
     >
-      <AiGatewayDialogBody onClose={onClose} />
+      {/* The dialog is the setup's surface: no settings box inside it. */}
+      <AiGatewayEditorFrame framed={false}>
+        <AiGatewayDialogBody onClose={onClose} />
+      </AiGatewayEditorFrame>
     </DialogModal>
   );
 }

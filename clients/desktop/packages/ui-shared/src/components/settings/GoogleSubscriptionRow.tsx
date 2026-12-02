@@ -1,8 +1,10 @@
 import type { JSX, ReactNode } from 'react';
 import { ModelProviderIcon } from '../../icons/ModelProviderIcon';
-import { Button } from '../../primitives/Button';
+import { LogoutIcon } from '../../icons/AppIcons';
 import { Tooltip } from '../../primitives/Tooltip';
+import { DetailMoreMenu } from '../DetailMoreMenu';
 import { ProviderRowLabel, ProviderStatusDot } from '../ProviderRowLabel';
+import { ProviderRowAction } from './ProviderRowAction';
 import { SettingsMarkLabel } from './SettingsMarkLabel';
 import { SettingsRowsRow } from './SettingsRows';
 
@@ -85,9 +87,7 @@ export function GoogleSubscriptionRow({
     account
   );
   const accountButton = (
-    <Button
-      variant="secondary"
-      size="compact"
+    <ProviderRowAction
       disabled={busy || (disconnected && !onReconnect)}
       onClick={
         disconnected
@@ -106,7 +106,7 @@ export function GoogleSubscriptionRow({
             : checkConnection
               ? 'Check connection'
               : 'Connect account'}
-    </Button>
+    </ProviderRowAction>
   );
   return (
     <SettingsRowsRow
@@ -146,15 +146,24 @@ export function GoogleSubscriptionRow({
             accountButton
           )}
           {connected && !disconnected && onDisconnect ? (
-            // This withdraws app access only, never the shared native login.
-            <Button
-              variant="secondary"
-              size="compact"
-              disabled={busy}
-              onClick={onDisconnect}
-            >
-              Disconnect Antigravity
-            </Button>
+            <DetailMoreMenu
+              name="Antigravity"
+              variant="ghost"
+              placement="bottom-right"
+              triggerTestId="antigravity-more"
+              menuTestId="antigravity-menu"
+              items={[
+                {
+                  id: 'disconnect',
+                  label: 'Disconnect',
+                  icon: <LogoutIcon size={16} aria-hidden />,
+                  testId: 'antigravity-disconnect',
+                  onSelect: onDisconnect,
+                  disabled: busy,
+                  destructive: true,
+                },
+              ]}
+            />
           ) : null}
         </div>
       }

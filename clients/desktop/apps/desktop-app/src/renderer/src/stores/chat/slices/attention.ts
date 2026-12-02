@@ -1,7 +1,10 @@
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useNavigationStore } from '../../navigationStore';
 import { isMainContentCoveredByAppAdvisorDock } from '../../appAdvisorDockCover';
-import { getCurrentChatPanelVisible } from '@/lib/worktree-layout-prefs';
+import {
+  getCurrentChatPanelVisible,
+  isWorktreeChatPage,
+} from '@/lib/worktree-layout-prefs';
 import { isWorktreeSurfaceCovered } from '@/lib/worktreeSurfaceCover';
 import { layoutFocusedChatIds } from '@/lib/chat-interest/layout-focused-chats';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
@@ -27,8 +30,12 @@ import {
 } from './revisioned';
 import { CHAT_READ_STATE_FAILED_TITLE } from '../revisioned-copy';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { dispatchPairedReadState } from '../paired-computer';
+import {
+  dispatchPairedReadState,
+  pairedComputerChatBackend,
+} from '../paired-computer';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import type { PairedFenceToken } from '../paired-computer/account-generation';
 import type { PairedReadStateCommandType } from '../paired-computer/translate';
 import type { ChatTab } from '../types';
 
@@ -97,47 +104,42 @@ function isWholeRevision(value: unknown): value is number {
 }
 
 /**
- * Acknowledges the paired computer's chat this window shows (CAN-7866),
- * naming the marker and committed transcript revisions it shows, so that
- * computer clears nothing raised or written since. Only a transcript shown
- * as committed is acknowledged. The same pair goes once: it is kept while
- * out, and after an answer, applied or stale (a stale one's raise arrives
- * as a push with a new pair). One dropped, refused or failed is forgotten,
- * so the next view sends it again. The one path a paired acknowledgement
- * takes.
+ * Sends one acknowledgement pair under `fence`. The same pair goes once with
+ * the same commands, so a landed view's read alone doesn't stand in for a
+ * later dismissal: it is kept while out, and after an answer, applied or
+ * stale (a stale one's raise arrives as a push with a new pair). One
+ * dropped, refused or failed is forgotten, so the next read sends it again.
  */
-function acknowledgeOnPairedComputer(
+function sendPairedAcknowledgement(
   store: ChatStoreAccess,
   scope: { readonly projectId: string; readonly worktreeId: string },
-  tab: ChatTab,
+  chatId: string,
   types: readonly PairedReadStateCommandType[],
+  fence: PairedFenceToken,
+  attentionVersion: number,
+  transcriptRevision: number,
 ): void {
-  if (!showsCommittedTranscript(tab)) return;
-  const attentionVersion = tab.markerRevision ?? 0;
-  const transcriptRevision = tab.transcript?.transcriptRevision ?? 0;
   // Both come from the other computer: anything else acknowledges nothing.
   if (
     !isWholeRevision(attentionVersion) ||
     !isWholeRevision(transcriptRevision)
   )
     return;
-  const pair = `${attentionVersion}:${transcriptRevision}`;
+  const pair = `${attentionVersion}:${transcriptRevision}:${types.join(',')}`;
   const key = worktreeKey(scope);
   const held = store
     .get()
-    .worktreeChats[key]?.tabs.find((entry) => entry.id === tab.id);
+    .worktreeChats[key]?.tabs.find((entry) => entry.id === chatId);
   if (held === undefined || held.pairedReadAcknowledged === pair) return;
-  const fence = mintFenceTokenFor(scope.projectId);
-  if (fence === undefined) return;
-  recordPairedAcknowledgement(store, key, tab.id, pair);
+  recordPairedAcknowledgement(store, key, chatId, pair);
   const forget = (): void =>
-    recordPairedAcknowledgement(store, key, tab.id, undefined, pair);
+    recordPairedAcknowledgement(store, key, chatId, undefined, pair);
   void Promise.all(
     types.map((type) =>
       dispatchPairedReadState(fence, {
         projectId: scope.projectId,
         worktreeId: scope.worktreeId,
-        chatId: tab.id,
+        chatId,
         type,
         attentionVersion,
         transcriptRevision,
@@ -160,6 +162,63 @@ function acknowledgeOnPairedComputer(
 }
 
 /**
+ * Acknowledges a paired computer's chat there (CAN-7866), naming the marker
+ * and transcript revisions this window saw, so that computer clears nothing
+ * raised or written since. The one path every paired read takes (CAN-8362).
+ * A view is `implicit`: it names only a transcript shown as committed. The
+ * person's own Mark as read or card dismissal is `explicit`: on a chat not
+ * loaded here it names that computer's transcript head, read first, since
+ * its read-state command must carry a revision.
+ */
+function acknowledgePairedChatRead(
+  store: ChatStoreAccess,
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  types: readonly PairedReadStateCommandType[],
+  mode: 'implicit' | 'explicit',
+): void {
+  const tab = store
+    .get()
+    .worktreeChats[
+      worktreeKey(scope)
+    ]?.tabs.find((entry) => entry.id === chatId);
+  if (tab === undefined) return;
+  const committed = showsCommittedTranscript(tab);
+  if (!committed && mode === 'implicit') return;
+  const fence = mintFenceTokenFor(scope.projectId);
+  if (fence === undefined) return;
+  const attentionVersion = tab.markerRevision ?? 0;
+  if (committed) {
+    sendPairedAcknowledgement(
+      store,
+      scope,
+      chatId,
+      types,
+      fence,
+      attentionVersion,
+      tab.transcript?.transcriptRevision ?? 0,
+    );
+    return;
+  }
+  void pairedComputerChatBackend()
+    .chat.getTranscriptPage({ ...scope, chatId, view: 'turns' })
+    .then(
+      (page) =>
+        sendPairedAcknowledgement(
+          store,
+          scope,
+          chatId,
+          types,
+          fence,
+          attentionVersion,
+          page.transcriptRevision,
+        ),
+      (error: unknown) =>
+        reportClientAppError(error, { source: 'chat_attention.paired_read' }),
+    );
+}
+
+/**
  * The task on screen, a paired computer's included (CAN-8042), while its
  * chat panel is in view: no archive or shared-container page covers it.
  */
@@ -170,7 +229,7 @@ function shownChatSelection(
   const navigation = useNavigationStore.getState();
   if (
     !selected ||
-    navigation.activePage !== 'main' ||
+    !isWorktreeChatPage(navigation.activePage) ||
     navigation.settingsOpen ||
     !getCurrentChatPanelVisible() ||
     isMainContentCoveredByAppAdvisorDock() ||
@@ -354,11 +413,12 @@ export const createAttentionSlice: StateCreator<
     if (!layout || !layoutFocusedChatIds(layout.viewModel).includes(tab.id))
       return;
     noteShownPairedChat(`${key}/${tab.id}`);
-    acknowledgeOnPairedComputer(
+    acknowledgePairedChatRead(
       { get, set },
       selected,
-      tab,
+      tab.id,
       acknowledgementsFor(key, tab.id),
+      'implicit',
     );
   },
 
@@ -386,11 +446,15 @@ export const createAttentionSlice: StateCreator<
         unreadWorktreeKeys: nextUnread,
       };
     });
-    // A paired chat's card clears here only (CAN-8362).
-    if (
-      !isPairedComputerId(projectId) &&
-      isScopeRevisionedLive(get(), projectId, worktreeId)
-    ) {
+    if (isPairedComputerId(projectId)) {
+      acknowledgePairedChatRead(
+        { get, set },
+        { projectId, worktreeId },
+        tabId,
+        READ_AND_ATTENTION,
+        'explicit',
+      );
+    } else if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
       void Promise.all([
         get().dispatchChatCommand(
           { projectId, worktreeId },
@@ -475,10 +539,17 @@ export const createAttentionSlice: StateCreator<
           : {}),
       };
     });
-    // A paired chat's own mark clears here only (CAN-8362).
-    if (
+    if (isPairedComputerId(projectId)) {
+      for (const chatId of acknowledgedChatIds)
+        acknowledgePairedChatRead(
+          { get, set },
+          { projectId, worktreeId },
+          chatId,
+          READ_AND_ATTENTION,
+          options?.manual === true ? 'explicit' : 'implicit',
+        );
+    } else if (
       acknowledgedChatIds.length > 0 &&
-      !isPairedComputerId(projectId) &&
       isScopeRevisionedLive(get(), projectId, worktreeId)
     ) {
       const scope = { projectId, worktreeId };

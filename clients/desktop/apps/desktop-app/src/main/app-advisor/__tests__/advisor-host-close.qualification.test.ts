@@ -53,11 +53,25 @@ class WindowStub extends EventEmitter {
 class ViewStub {
   setBounds = jest.fn();
   setVisible = jest.fn();
-  webContents = {
+  readonly page = {
     isDestroyed: jest.fn(() => false),
     isFocused: jest.fn(() => true),
     focus: jest.fn(),
   };
+  readonly webContents = this.page;
+
+  closePage(): void {
+    // Like Electron's `WebContentsView`, whose type says otherwise, the view
+    // no longer returns its page once the page has been closed.
+    Reflect.set(this, 'webContents', undefined);
+    this.page.isDestroyed.mockReturnValue(true);
+    this.page.isFocused.mockImplementation(() => {
+      throw new TypeError('Object has been destroyed');
+    });
+    this.page.focus.mockImplementation(() => {
+      throw new TypeError('Object has been destroyed');
+    });
+  }
 }
 
 interface Fixture {
@@ -188,7 +202,7 @@ describe.each(['floating', 'full'] as const)('%s placement', (placement) => {
     expect(f.host.isFocused()).toBe(false);
     window.visible = true;
     window.focused = true;
-    f.view.webContents.isFocused.mockReturnValue(false);
+    f.view.page.isFocused.mockReturnValue(false);
     expect(f.host.isFocused()).toBe(false);
   });
 
@@ -208,6 +222,21 @@ describe.each(['floating', 'full'] as const)('%s placement', (placement) => {
       expect(f.host[query]()).toBe(false);
     },
   );
+
+  test('reads no page after the page is closed', async () => {
+    const f = fixture();
+    await place(f, placement);
+    const window = placement === 'floating' ? f.main : f.shell;
+    expect(f.host.isFocused()).toBe(true);
+    f.view.closePage();
+
+    expect(f.host.isFocused()).toBe(false);
+    expect(() => f.host.focus()).not.toThrow();
+    expect(f.view.page.focus).not.toHaveBeenCalled();
+    expect(() => f.host.hide()).not.toThrow();
+    expect(f.host.isFocused()).toBe(false);
+    expect(window.webContents.focus).not.toHaveBeenCalled();
+  });
 
   test('main closure detaches a floating host before broadcasting and preserves a full host', async () => {
     const f = fixture();

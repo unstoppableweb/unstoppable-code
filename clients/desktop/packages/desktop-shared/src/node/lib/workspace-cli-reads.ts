@@ -1,6 +1,6 @@
 import { isActivitySectionId } from '../../constants/activity';
 import type { W5FileStore } from '@canopy/core-runtime/node/w5/file-store';
-import { readFile } from 'node:fs/promises';
+import type { W5CaptureResult } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import * as path from 'node:path';
 import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
@@ -18,6 +18,11 @@ import type {
   WorktreeData,
 } from '../../types';
 import { hasManifestRepos, readCanopyJson } from './canopy-json';
+import {
+  memoizeCliWorkspaceListing,
+  readCliRecordFile,
+  runCliRecordRead,
+} from './cli-record-images';
 import { settleAll } from './detached-work';
 
 // CLI reads of the workspace index, manifests and worktree lists. Writers
@@ -27,7 +32,7 @@ async function readWorkspaceRecord(
   filePath: string,
   store?: W5FileStore,
 ): Promise<string> {
-  if (!store) return readFile(filePath, 'utf8');
+  if (!store) return readCliRecordFile(filePath);
   const read = await store.read(filePath);
   if (read.state === 'present') return read.raw;
   if (read.state === 'absent')
@@ -151,6 +156,28 @@ export async function loadWorkspaceIndex(
 
 export async function readWorkspaceIndex(): Promise<WorkspaceIndexEntry[]> {
   return (await loadWorkspaceIndex())?.entries ?? [];
+}
+
+/**
+ * Whether `capture` holds both files of `workspaceId` and of every project
+ * its index names, as this module reads that index. Discovery skips an id
+ * outside the capture grammar, so such a command reads live, as Electron
+ * main's read view does.
+ */
+export async function cliCaptureCoversWorkspaces(
+  capture: W5CaptureResult,
+  workspaceId?: string,
+): Promise<boolean> {
+  const ids = await runCliRecordRead(capture, readWorkspaceIndex);
+  const captured = (kind: 'manifest' | 'worktrees', id: string): boolean =>
+    capture.files.some(
+      (file) =>
+        file.kind === kind && 'workspaceId' in file && file.workspaceId === id,
+    );
+  return [
+    ...ids.map((entry) => entry.id),
+    ...(workspaceId ? [workspaceId] : []),
+  ].every((id) => captured('manifest', id) && captured('worktrees', id));
 }
 
 function normalizeRepo(value: unknown): WorkspaceRepoData | null {
@@ -420,14 +447,16 @@ async function applySourceManifestToWorkspace(
   return { ...item, repos };
 }
 
-export async function listWorkspaceItems(): Promise<SidebarItem[]> {
-  const entries = await readWorkspaceIndex();
-  const items = await settleAll(
-    entries.map((entry) => buildSidebarItem(entry)),
-  );
-  return items
-    .filter((item): item is SidebarItem => item !== null)
-    .sort((left, right) => left.order - right.order);
+export function listWorkspaceItems(): Promise<SidebarItem[]> {
+  return memoizeCliWorkspaceListing(async () => {
+    const entries = await readWorkspaceIndex();
+    const items = await settleAll(
+      entries.map((entry) => buildSidebarItem(entry)),
+    );
+    return items
+      .filter((item): item is SidebarItem => item !== null)
+      .sort((left, right) => left.order - right.order);
+  });
 }
 
 export async function getWorkspaceItem(

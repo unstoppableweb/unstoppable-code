@@ -1027,7 +1027,7 @@ describe('poster capture per kind (CAN-8231)', () => {
       ...(posterHtml === undefined ? {} : { posterHtml }),
     };
   }
-  /** A PNG header declaring `width` by `height`; capture reads only the header. */
+  /** A PNG header declaring `width` by `height`. */
   function pngHeader(width: number, height: number): Buffer {
     const bytes = Buffer.alloc(33);
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
@@ -1037,38 +1037,27 @@ describe('poster capture per kind (CAN-8231)', () => {
     bytes.writeUInt32BE(height, 20);
     return bytes;
   }
-  /** A JPEG with an APP0 segment before its SOF0 frame. */
-  function jpegHeader(width: number, height: number): Buffer {
-    const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46]);
-    const sof = Buffer.alloc(19);
-    sof.writeUInt16BE(0xffc0, 0);
-    sof.writeUInt16BE(17, 2);
-    sof.writeUInt8(8, 4);
-    sof.writeUInt16BE(height, 5);
-    sof.writeUInt16BE(width, 7);
-    return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, sof]);
-  }
   function capture(
     overrides: Partial<SharedArtifactPosterDeps> = {},
     deadlineMs?: number,
   ): {
     readonly run: ReturnType<typeof createSharedArtifactPosterCapture>;
     readonly screens: Parameters<SharedArtifactPosterDeps['firstScreen']>[0][];
-    readonly rasters: Buffer[];
+    readonly images: Parameters<SharedArtifactPosterDeps['scaledImage']>[0][];
     readonly pdfs: string[];
   } {
     const screens: Parameters<SharedArtifactPosterDeps['firstScreen']>[0][] =
       [];
-    const rasters: Buffer[] = [];
+    const images: Parameters<SharedArtifactPosterDeps['scaledImage']>[0][] = [];
     const pdfs: string[] = [];
     const deps: SharedArtifactPosterDeps = {
       firstScreen: (request) => {
         screens.push(request);
         return Promise.resolve({ png: PNG });
       },
-      encodeRaster: (bytes) => {
-        rasters.push(bytes);
-        return Promise.resolve(PNG);
+      scaledImage: (request) => {
+        images.push(request);
+        return Promise.resolve({ png: PNG });
       },
       pdfThumbnail: (path) => {
         pdfs.push(path);
@@ -1080,7 +1069,7 @@ describe('poster capture per kind (CAN-8231)', () => {
     return {
       run: createSharedArtifactPosterCapture(deps, deadlineMs),
       screens,
-      rasters,
+      images,
       pdfs,
     };
   }
@@ -1142,26 +1131,38 @@ describe('poster capture per kind (CAN-8231)', () => {
     );
   });
 
-  test('PNG and JPEG up to 2560 px scale in main; larger ones, GIF, WebP and SVG render in the frame; a PDF uses a private temporary copy', async () => {
+  test('every image, of any type and size, is scaled by the render from its bytes within the still sizes; a PDF uses a private temporary copy (CAN-8322)', async () => {
     const c = capture();
-    const smallPng = pngHeader(1200, 800);
-    const smallJpeg = jpegHeader(2560, 1440);
-    await c.run(prepared('image', 'image/png', smallPng));
-    await c.run(prepared('image', 'image/jpeg', smallJpeg));
-    expect(c.rasters).toEqual([smallPng, smallJpeg]);
-    // A huge or unreadable raster is never decoded on main's thread.
-    for (const bytes of [
-      pngHeader(16_000, 16_000),
-      jpegHeader(4000, 300),
-      Buffer.from('not an image header'),
-    ])
-      await c.run(prepared('image', 'image/png', bytes));
-    expect(c.rasters).toHaveLength(2);
-    expect(c.screens).toHaveLength(3);
-    await c.run(prepared('image', 'image/svg+xml', Buffer.from('<svg/>')));
-    expect(c.screens[3]?.html).toContain(
-      `src="data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}"`,
+    const images = [
+      prepared('image', 'image/png', pngHeader(1200, 800)),
+      prepared('image', 'image/png', pngHeader(16_000, 16_000)),
+      prepared('image', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff])),
+      prepared('image', 'image/gif', Buffer.from('GIF89a')),
+      prepared('image', 'image/webp', Buffer.from('RIFF....WEBP')),
+      prepared('image', 'image/svg+xml', Buffer.from('<svg/>')),
+      prepared('image', 'image/png', Buffer.from('not an image header')),
+    ];
+    for (const image of images)
+      await expect(c.run(image)).resolves.toMatchObject({ bytes: PNG });
+    // Nothing builds a document or data URL from an image's bytes.
+    expect(c.screens).toEqual([]);
+    expect(c.images).toEqual(
+      images.map((image) => ({
+        image: { mediaType: image.mediaType, bytes: image.bytes },
+        sizes: [
+          { width: 640, height: 640 },
+          { width: 480, height: 480 },
+          { width: 320, height: 320 },
+        ],
+        maxBytes: 512 * 1024,
+        deadlineMs: 5_000,
+      })),
     );
+    // A type an image artifact can't have is no poster.
+    await expect(
+      c.run(prepared('image', 'image/bmp', Buffer.from('BM'))),
+    ).resolves.toBeNull();
+    expect(c.images).toHaveLength(images.length);
     await c.run(prepared('pdf', 'application/pdf', Buffer.from('%PDF-1.7')));
     expect(c.pdfs).toHaveLength(1);
     expect(existsSync(c.pdfs[0] ?? '')).toBe(false);
@@ -1176,7 +1177,7 @@ describe('poster capture per kind (CAN-8231)', () => {
           return new Promise<never>(() => undefined);
         },
         firstScreen: () => new Promise<never>(() => undefined),
-        encodeRaster: () => new Promise<never>(() => undefined),
+        scaledImage: () => new Promise<never>(() => undefined),
       },
       50,
     );
@@ -1216,6 +1217,14 @@ describe('poster capture per kind (CAN-8231)', () => {
           Promise.resolve({ png: new Uint8Array(512 * 1024 + 1) }),
       }).run(html),
     ).resolves.toBeNull();
+    const image = prepared('image', 'image/png', Buffer.from('png'));
+    for (const scaledImage of [
+      (): Promise<never> => Promise.reject(new Error('renderer gone')),
+      (): Promise<{ png: null }> => Promise.resolve({ png: null }),
+      (): Promise<{ png: Uint8Array }> =>
+        Promise.resolve({ png: new Uint8Array(512 * 1024 + 1) }),
+    ])
+      await expect(capture({ scaledImage }).run(image)).resolves.toBeNull();
     const pdf = capture({
       pdfThumbnail: () => Promise.reject(new Error('unsupported')),
     });
@@ -1411,14 +1420,17 @@ describe("finding an artifact's source (CAN-8227)", () => {
     );
     const { publisher } = harness({ resolve: resolveSharedArtifactSource });
     await expect(publisher.findSource(ARTIFACT_ID)).resolves.toEqual({
-      type: 'workspaceFile',
-      ...OTHER_SCOPE,
-      repoId: 'repo',
-      relativePath: 'report.md',
+      source: {
+        type: 'workspaceFile',
+        ...OTHER_SCOPE,
+        repoId: 'repo',
+        relativePath: 'report.md',
+      },
     });
+    // No entry at all: it was shared from another computer (CAN-8323).
     await expect(
       publisher.findSource('99999999-9999-4999-8999-999999999999'),
-    ).resolves.toBeNull();
+    ).resolves.toEqual({ source: null, reason: 'notFound' });
   });
 
   test('an entry whose locator no longer keys it, or of another kind, is no source', async () => {
@@ -1433,7 +1445,10 @@ describe("finding an artifact's source (CAN-8227)", () => {
       },
     );
     const { publisher } = harness({ resolve: resolveSharedArtifactSource });
-    await expect(publisher.findSource(ARTIFACT_ID)).resolves.toBeNull();
+    await expect(publisher.findSource(ARTIFACT_ID)).resolves.toEqual({
+      source: null,
+      reason: 'notFound',
+    });
   });
 
   test('a newest entry that no longer keys its source falls back to an older one that does', async () => {
@@ -1455,10 +1470,12 @@ describe("finding an artifact's source (CAN-8227)", () => {
     );
     const { publisher } = harness({ resolve: resolveSharedArtifactSource });
     await expect(publisher.findSource(ARTIFACT_ID)).resolves.toEqual({
-      type: 'workspaceFile',
-      ...OTHER_SCOPE,
-      repoId: 'repo',
-      relativePath: 'report.md',
+      source: {
+        type: 'workspaceFile',
+        ...OTHER_SCOPE,
+        repoId: 'repo',
+        relativePath: 'report.md',
+      },
     });
   });
 
@@ -1478,8 +1495,12 @@ describe("finding an artifact's source (CAN-8227)", () => {
       1_000,
     );
     const { publisher } = harness({ resolve: resolveSharedArtifactSource });
-    // A visual never changes, so it has nothing new to publish.
-    await expect(publisher.findSource(TEAM_ID)).resolves.toBeNull();
+    // A visual never changes, so it has nothing new to publish, and the
+    // answer says so (CAN-8323).
+    await expect(publisher.findSource(TEAM_ID)).resolves.toEqual({
+      source: null,
+      reason: 'chatVisual',
+    });
     // A newer visual entry falls through to an older file that still keys it.
     await writeSharedArtifactSourceEntry(
       OTHER_SCOPE,
@@ -1496,10 +1517,36 @@ describe("finding an artifact's source (CAN-8227)", () => {
       3_000,
     );
     await expect(publisher.findSource(ARTIFACT_ID)).resolves.toEqual({
-      type: 'workspaceFile',
-      ...OTHER_SCOPE,
-      repoId: 'repo',
-      relativePath: 'report.md',
+      source: {
+        type: 'workspaceFile',
+        ...OTHER_SCOPE,
+        repoId: 'repo',
+        relativePath: 'report.md',
+      },
+    });
+  });
+
+  test('a chat visual over a file that no longer keys its entry is not found, not a chat visual (CAN-8323)', async () => {
+    // The file was shared first and has since changed kind; a later share
+    // came from a visual.
+    await writeSharedArtifactSourceEntry(
+      OTHER_SCOPE,
+      'account-1',
+      fileKey('page.html'),
+      { artifactId: ARTIFACT_ID, kind: 'markdown' },
+      1_000,
+    );
+    await writeSharedArtifactSourceEntry(
+      SCOPE,
+      'account-1',
+      JSON.stringify(['chatVisual', 'chat-1', 'message-1', 'tool-1']),
+      { artifactId: ARTIFACT_ID, kind: 'html' },
+      2_000,
+    );
+    const { publisher } = harness({ resolve: resolveSharedArtifactSource });
+    await expect(publisher.findSource(ARTIFACT_ID)).resolves.toEqual({
+      source: null,
+      reason: 'notFound',
     });
   });
 

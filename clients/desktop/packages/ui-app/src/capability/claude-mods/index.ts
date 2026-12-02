@@ -28,6 +28,7 @@ export {
   type DeferredClaudeModsSkippedPartProps,
 } from './DeferredClaudeModsSkippedPart';
 export * from './claudeModsCopy';
+export { readChatSelection } from './claudeModChatSelection';
 export {
   useClaudeMods,
   type UseClaudeModsResult,

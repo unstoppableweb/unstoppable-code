@@ -92,10 +92,13 @@ export function GraphRetrievalPanel({
         <Button
           type="submit"
           size="compact"
-          disabled={loading || query.trim().length === 0}
+          disabled={query.trim().length === 0}
+          loading={loading}
+          loadingLabel="Previewing…"
+          loadingSpinnerOnly
           className="self-center"
         >
-          {loading ? 'Previewing…' : 'Highlight'}
+          Highlight
         </Button>
       </form>
       <p className="pt-2 text-xs fg-secondary">

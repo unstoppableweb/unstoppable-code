@@ -5,7 +5,30 @@
  */
 export const SCENARIO_FRAME_DELAY_CEILING_MS = 1_000;
 
-/** Frame-delay liveness budgets of the scenarios that measured above the default. */
+/**
+ * No scenario's long-task liveness budget may exceed this. The bound is fixed
+ * and tighter than the frame-delay ceiling, so no scenario can turn the
+ * long-task check off: a renderer task above it is unresponsive in every
+ * scenario.
+ */
+export const SCENARIO_LONG_TASK_CEILING_MS = 250;
+
+/**
+ * The checks a scenario may relax, each with its hard ceiling. A scenario
+ * budget is the worst measured baseline sample plus 50% headroom, rounded up.
+ * These are liveness gates, not performance budgets.
+ */
+const SCENARIO_BUDGET_CEILINGS_MS = Object.freeze({
+  rendererFrameDelayMaxMs: SCENARIO_FRAME_DELAY_CEILING_MS,
+  rendererLongTaskMaxMs: SCENARIO_LONG_TASK_CEILING_MS,
+});
+
+const SCENARIO_BUDGET_LABELS = Object.freeze({
+  rendererFrameDelayMaxMs: 'frame-delay',
+  rendererLongTaskMaxMs: 'long-task',
+});
+
+/** Liveness budgets of the scenarios that measured above the default. */
 export const SCENARIO_RESPONSIVENESS_THRESHOLDS = Object.freeze({
   // Measured on the hosted macOS runner in two matched E2E-build pairs, 28
   // samples (runs 43580874538 and 43582613105). Every sample's worst frame
@@ -17,7 +40,8 @@ export const SCENARIO_RESPONSIVENESS_THRESHOLDS = Object.freeze({
 
 /**
  * The liveness thresholds for one scenario's samples: the profile's defaults,
- * with the scenario's own frame-delay budget on E2E builds when it has one.
+ * with the scenario's own frame-delay and long-task budgets on E2E builds when
+ * it has them.
  */
 export function scenarioResponsivenessThresholds(
   name,
@@ -27,20 +51,33 @@ export function scenarioResponsivenessThresholds(
   const scenario = overrides[name];
   if (releaseLike || !scenario) return defaults;
   const keys = Object.keys(scenario);
-  if (keys.length !== 1 || keys[0] !== 'rendererFrameDelayMaxMs')
+  if (
+    keys.length === 0 ||
+    keys.some((key) => !Object.hasOwn(SCENARIO_BUDGET_CEILINGS_MS, key))
+  )
     throw new Error(
-      `${name}: a scenario may set only the frame-delay liveness budget`,
+      `${name}: a scenario may set only the frame-delay and long-task liveness budgets`,
     );
-  const budgetMs = scenario.rendererFrameDelayMaxMs;
-  if (!Number.isFinite(budgetMs) || budgetMs < defaults.rendererFrameDelayMaxMs)
-    throw new Error(
-      `${name}: frame-delay budget ${budgetMs} ms is below the default`,
-    );
-  if (budgetMs > SCENARIO_FRAME_DELAY_CEILING_MS)
-    throw new Error(
-      `${name}: frame-delay budget ${budgetMs} ms is past the ${SCENARIO_FRAME_DELAY_CEILING_MS} ms ceiling`,
-    );
-  return Object.freeze({ ...defaults, rendererFrameDelayMaxMs: budgetMs });
+  const budgets = {};
+  for (const key of keys) {
+    const label = SCENARIO_BUDGET_LABELS[key];
+    const ceilingMs = SCENARIO_BUDGET_CEILINGS_MS[key];
+    const budgetMs = scenario[key];
+    if (!Number.isFinite(budgetMs))
+      throw new Error(
+        `${name}: ${label} budget ${budgetMs} is not a finite number`,
+      );
+    if (budgetMs < defaults[key])
+      throw new Error(
+        `${name}: ${label} budget ${budgetMs} ms is below the default`,
+      );
+    if (budgetMs > ceilingMs)
+      throw new Error(
+        `${name}: ${label} budget ${budgetMs} ms is past the ${ceilingMs} ms ceiling`,
+      );
+    budgets[key] = budgetMs;
+  }
+  return Object.freeze({ ...defaults, ...budgets });
 }
 
 function violation(metric, value, budgetMs, description, toleranceMs = 0) {

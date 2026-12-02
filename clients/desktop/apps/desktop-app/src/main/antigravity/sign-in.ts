@@ -13,6 +13,10 @@ import {
   type AntigravityRuntime,
 } from './runtime';
 import { invalidateAntigravityModels } from './models';
+import { prepareAntigravitySignInRuntime } from './connection';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { getMainWindow } from '../lib/main-window-focus';
+import { sendToWindow } from '../lib/window-send';
 
 /**
  * How the person signs in:
@@ -84,6 +88,7 @@ export class AntigravitySignIn {
     sessionId: string,
     emitter: SignInTerminalEmitter,
     mode: AntigravitySignInMode = 'browser',
+    onPasteCodeReady?: (sessionId: string) => void,
   ) {
     assertSignInWorkerContext('AntigravitySignIn');
     assertAntigravityHarnessEnabled();
@@ -97,7 +102,22 @@ export class AntigravitySignIn {
       let exitCode: number | null = 1;
       let signal: string | null = null;
       try {
-        if (mode === 'paste-code') await this.pasteCodeSignIn();
+        await prepareAntigravitySignInRuntime(
+          sessionId,
+          this.abort.signal,
+          () => this.output('Installing the Antigravity CLI…\r\n'),
+          (status) => {
+            // Settings on the host never receives a remote terminal's exit.
+            if (status.phase === 'installed' && status.managed)
+              sendToWindow(
+                getMainWindow(),
+                IPC_CHANNELS.antigravityRuntimeProgress,
+                status,
+              );
+          },
+        );
+        this.abort.signal.throwIfAborted();
+        if (mode === 'paste-code') await this.pasteCodeSignIn(onPasteCodeReady);
         else await this.browserSignIn();
         this.abort.signal.throwIfAborted();
         invalidateAntigravityModels();
@@ -144,6 +164,7 @@ export class AntigravitySignIn {
       cwd,
       owner: { kind: 'discovery', id: this.sessionId },
       requestTimeoutMs: 600_000,
+      signal: this.abort.signal,
       onUpdate: (): void => undefined,
     });
     this.abort.signal.throwIfAborted();
@@ -153,7 +174,9 @@ export class AntigravitySignIn {
     );
   }
 
-  private async pasteCodeSignIn(): Promise<void> {
+  private async pasteCodeSignIn(
+    onPasteCodeReady?: (sessionId: string) => void,
+  ): Promise<void> {
     this.output(
       'Open the Google link below on the computer you are using and sign in with your personal Google account. Then paste the code Google shows here and press Enter.\r\n\r\n',
     );
@@ -187,6 +210,7 @@ export class AntigravitySignIn {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let code: number | null;
     try {
+      onPasteCodeReady?.(this.sessionId);
       ({ code } = await Promise.race([
         new Promise<{ code: number | null }>((resolve, reject) => {
           login.once('error', reject);

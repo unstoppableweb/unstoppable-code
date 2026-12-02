@@ -1,3 +1,4 @@
+import { Globe } from '@canopy/ui-shared/icons/AppIcons';
 import { BrowserProfileDataSettings } from './BrowserProfileDataSettings';
 import {
   useCallback,
@@ -518,14 +519,21 @@ export function BrowserProfilesSettings({
                 // plus of Add profile, and every name starts on the same
                 // edge. A named profile shows the color the person gave
                 // it. A task profile has no color of its own, and a dot
-                // beside it reads as a status, so its column stays empty.
+                // beside it reads as a status, so it shows a quiet globe
+                // instead of an empty column (Daniil, 2026-11-30).
                 <SettingsMarkLabel
                   mark={
                     profile.kind === 'named' ? (
                       <BrowserProfileDot
                         {...(profile.color ? { color: profile.color } : {})}
                       />
-                    ) : null
+                    ) : (
+                      <Globe
+                        size={16}
+                        aria-hidden
+                        className="shrink-0 fg-tertiary"
+                      />
+                    )
                   }
                   title={
                     <span className="block truncate">

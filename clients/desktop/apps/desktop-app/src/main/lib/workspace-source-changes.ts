@@ -73,6 +73,7 @@ export type WorkspaceSourceChangesRequest = W5CompositionOptions & {
 export interface SourceChangesTransition<Result> {
   commit: W5CommitOptions;
   beforeEffects?: () => void;
+  confirmEffectsAbsent?: (error: Error) => Error;
   complete: (result: Result) => Promise<Result>;
 }
 
@@ -175,6 +176,7 @@ export async function applySourceChanges(
       return applySourceChangesAdmitted(request, {
         commit,
         beforeEffects: attempt?.beforeEffects,
+        confirmEffectsAbsent: attempt?.confirmEffectsAbsent,
         complete,
       });
     },

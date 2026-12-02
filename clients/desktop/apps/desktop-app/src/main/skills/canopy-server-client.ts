@@ -130,6 +130,7 @@ function sharedSkillQuery(request: ListSharedSkillsRequest): URLSearchParams {
 async function readSharedSkill(
   skillId: string,
   credentialContext?: CanopyCloudCredentialContext,
+  signal?: AbortSignal,
 ): Promise<SharedSkillDetail> {
   return withPackageVersionNegotiation((version) =>
     requestCanopyCloudJson<SharedSkillDetail>(
@@ -137,6 +138,7 @@ async function readSharedSkill(
       {
         headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) },
         ...(credentialContext ? { credentialContext } : {}),
+        ...(signal ? { signal } : {}),
       },
     ),
   );
@@ -145,11 +147,13 @@ async function readSharedSkill(
 export async function getSharedSkill(
   skillId: string,
   credentialContext?: CanopyCloudCredentialContext,
+  /** Aborts the read, also before it is sent (CAN-4170 PR 4d). */
+  signal?: AbortSignal,
 ): Promise<SharedSkillDetail> {
   const snapshot = skillResourceContextEnabled()
     ? await skillContextSnapshot()
     : undefined;
-  const detail = await readSharedSkill(skillId, credentialContext);
+  const detail = await readSharedSkill(skillId, credentialContext, signal);
   if (snapshot !== undefined) {
     await assertSkillContext({ owner: detail.owner });
     await assertSkillContextSnapshot(snapshot);

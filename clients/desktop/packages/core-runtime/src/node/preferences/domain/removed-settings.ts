@@ -23,8 +23,11 @@ import { preferencesNormalizationEnvironment } from './normalization-environment
  *   instructions, the three generators' plugin pickers, the rebase
  *   resolution model, and the global script timeout (scripts set their own).
  * - Settings › Advanced: Retry transient errors (chats and workflows), the
- *   memory guard's thresholds and idle-timeout bypass, the Code Graph
- *   generation timeout.
+ *   Code Graph generation timeout. (The memory guard's thresholds and
+ *   idle-timeout bypass were here until 2026-11-30: resetting them dropped
+ *   people's raised limits to 2 and 4 GiB, which blocked new work with
+ *   nothing running, so they are settings again and keep their saved
+ *   values.)
  * - Settings › Models: the Orchestrator's workflow thinking level.
  *
  * Two kinds of saved value are kept, because resetting them would send a
@@ -67,12 +70,6 @@ export function resetRemovedDomainSettings(
       DEFAULT_PREFERENCES.autoRetryTransientErrorsChats,
     autoRetryTransientErrorsPipelines:
       DEFAULT_PREFERENCES.autoRetryTransientErrorsPipelines,
-    bypassCodexAppServerIdleTimeoutUnderCriticalPressure:
-      DEFAULT_PREFERENCES.bypassCodexAppServerIdleTimeoutUnderCriticalPressure,
-    memoryPressureWarningThresholdBytes:
-      DEFAULT_PREFERENCES.memoryPressureWarningThresholdBytes,
-    memoryPressureCriticalThresholdBytes:
-      DEFAULT_PREFERENCES.memoryPressureCriticalThresholdBytes,
     codeGraph: withDefaultCodeGraphTimeout(prefs),
     pipelineAdvisorThinkingLevel:
       DEFAULT_PREFERENCES.pipelineAdvisorThinkingLevel,

@@ -7,6 +7,7 @@ import {
   type W5CommitOptions,
 } from './w5-commit-log-file-store';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
+import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import {
   decodeW5CompositionOutcome,
   admitW5Composition,
@@ -1690,15 +1691,23 @@ async function handleExistingTemporaryCombine(params: {
     if (ledgerMovesRecorded) {
       for (const move of ledgerMoves) discardLedgerIntentOfWorktreeMove(move);
     }
-    await restorePipelineSnapshots(pipelineSnapshots).catch(() => {});
-    await restorePipelineSnapshots(targetPipelineSnapshots).catch(() => {});
+    const attempt = params.attempt;
+    const bindingRefusal = attempt && error instanceof LocalSandboxStateError;
+    const cleanupErrors: unknown[] = [];
+    const recordCleanupError = (failure: unknown): void => {
+      if (bindingRefusal) cleanupErrors.push(failure);
+    };
+    await restorePipelineSnapshots(pipelineSnapshots).catch(recordCleanupError);
+    await restorePipelineSnapshots(targetPipelineSnapshots).catch(
+      recordCleanupError,
+    );
     if (destinationUndo) {
-      await undoJoinedWorktree(destinationUndo).catch(() => undefined);
+      await undoJoinedWorktree(destinationUndo).catch(recordCleanupError);
     }
     const rollbackErrors: unknown[] = [];
     const rollbackDestination = async (): Promise<void> => {
       for (const linkPath of createdSymlinks) {
-        await rm(linkPath, { force: true }).catch(() => {});
+        await rm(linkPath, { force: true }).catch(recordCleanupError);
       }
       await restoreConsumedRoot(sourceRootRestore, rollbackErrors);
       await restoreConsumedRoot(targetRootRestore, rollbackErrors);
@@ -1738,7 +1747,10 @@ async function handleExistingTemporaryCombine(params: {
         createdTemporaryWorkspace: destination.createdTemporaryWorkspace,
         destinationWorkspaceId: destination.workspace.id,
         destinationRoot,
+        onCleanupError: recordCleanupError,
       });
+      if (bindingRefusal && cleanupErrors.length === 0)
+        throw attempt.confirmEffectsAbsent(error);
       throw error instanceof Error ? error : new Error(String(error));
     }
     throw buildRollbackFailureError(

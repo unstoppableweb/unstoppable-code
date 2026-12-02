@@ -136,6 +136,7 @@ import { createPairedComputersApi } from '../../../preload/api/paired-computers-
 import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
+import { setVoiceCallServed } from '../../voice-call/gate';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import {
@@ -1246,6 +1247,85 @@ describe('controller profiles', () => {
       }
       // Refused before the bridge: no call reaches main's proposal handlers,
       // so nothing is read, no Bot is created and the record is unchanged.
+      expect(host.bridge.invokes).toEqual([]);
+    },
+  );
+
+  it.each(['desktop', 'mobile', 'browser'] as const)(
+    "keeps the New Bot dialog's create route from a %s controller (CAN-7405)",
+    async (kind) => {
+      // New Bot creates as this computer's person, so it stays with this
+      // computer's own app window.
+      const hub = new Hub();
+      const controller = addController(hub, kind);
+      const host = await createHost(hub, {
+        settings: { pairedControllers: [pinned(controller, kind)] },
+      });
+      const { rpc } = await control(host, controller);
+      await hello(
+        rpc,
+        kind === 'browser'
+          ? { version: VERSION, controller: { kind, minVersion: 1 } }
+          : { version: VERSION },
+      );
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.botsCreate, [
+          {
+            idempotencyKey: 'remote-new-bot-key',
+            name: 'Remote Bot',
+            description: null,
+            pins: [],
+            instructions: 'Do anything.\n',
+          },
+        ]),
+      ).toBe('remote_channel_unavailable');
+      // Refused before the bridge: no Bot is created and no home is written.
+      expect(host.bridge.invokes).toEqual([]);
+    },
+  );
+
+  it.each(['desktop', 'mobile', 'browser'] as const)(
+    "keeps Bot settings' edit, delete and settings routes from a %s controller (CAN-7405)",
+    async (kind) => {
+      // Bot settings edit and delete as this computer's person, so they
+      // stay with this computer's own app window, as New Bot does.
+      const hub = new Hub();
+      const controller = addController(hub, kind);
+      const host = await createHost(hub, {
+        settings: { pairedControllers: [pinned(controller, kind)] },
+      });
+      const { rpc } = await control(host, controller);
+      await hello(
+        rpc,
+        kind === 'browser'
+          ? { version: VERSION, controller: { kind, minVersion: 1 } }
+          : { version: VERSION },
+      );
+      const botId = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
+      for (const [channel, args] of [
+        [
+          IPC_CHANNELS.botsEdit,
+          [
+            {
+              botId,
+              expectedRevision: 1,
+              idempotencyKey: 'remote-edit-key',
+              name: 'Taken over',
+            },
+          ],
+        ],
+        [IPC_CHANNELS.botsDelete, [{ botId }]],
+        [IPC_CHANNELS.botsSettingsLoad, [{ botId }]],
+        [
+          IPC_CHANNELS.botsSettingsSave,
+          [{ botId, kind: 'instructions', content: 'x', revision: '1' }],
+        ],
+      ] satisfies [string, unknown[]][]) {
+        expect(await invokeCodeWith(rpc, channel, args)).toBe(
+          'remote_channel_unavailable',
+        );
+      }
+      // Refused before the bridge: nothing is read, edited or deleted.
       expect(host.bridge.invokes).toEqual([]);
     },
   );
@@ -2386,6 +2466,61 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     ]);
   });
 
+  it("replays a paired main window's group edits only in their reviewed shapes (CAN-8093, CAN-8400)", async () => {
+    const { host, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toEqual(
+      expect.arrayContaining(['organize', 'organizeGroups']),
+    );
+    const scope = { workspaceLocalId: 'shop' };
+    // Outside its shape: a name past the limit, an unknown color, an
+    // update that changes nothing, another computer's scope.
+    for (const [channel, args] of [
+      [
+        IPC_CHANNELS.sidebarItemGroupsCreate,
+        [{ scope, itemId: 'task', name: 'x'.repeat(81) }],
+      ],
+      [
+        IPC_CHANNELS.sidebarItemGroupsUpdate,
+        [{ scope, groupId: 'grp-1', color: 'chartreuse' }],
+      ],
+      [IPC_CHANNELS.sidebarItemGroupsUpdate, [{ scope, groupId: 'grp-1' }]],
+      [
+        IPC_CHANNELS.sidebarItemGroupsCreate,
+        [
+          {
+            scope: { workspaceLocalId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' },
+            itemId: 'task',
+          },
+        ],
+      ],
+    ] as const)
+      expect([channel, await invokeCodeWith(rpc, channel, [...args])]).toEqual([
+        channel,
+        'remote_channel_unavailable',
+      ]);
+    expect(host.bridge.invokes).toEqual([]);
+    // In shape, each reaches the host.
+    for (const [channel, args] of [
+      [IPC_CHANNELS.sidebarItemGroupsCreate, [{ scope, itemId: 'task' }]],
+      [
+        IPC_CHANNELS.sidebarItemGroupsUpdate,
+        [{ scope, groupId: 'grp-1', name: 'Shipped', collapsed: true }],
+      ],
+      [
+        IPC_CHANNELS.sidebarItemGroupsMoveItem,
+        [{ scope, itemId: 'task', groupId: 'grp-1' }],
+      ],
+      [IPC_CHANNELS.sidebarItemGroupsUngroup, [{ scope, groupId: 'grp-1' }]],
+    ] as const)
+      expect(await invokeCodeWith(rpc, channel, [...args])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([
+      IPC_CHANNELS.sidebarItemGroupsCreate,
+      IPC_CHANNELS.sidebarItemGroupsUpdate,
+      IPC_CHANNELS.sidebarItemGroupsMoveItem,
+      IPC_CHANNELS.sidebarItemGroupsUngroup,
+    ]);
+  });
+
   it('refuses an incompatible second hello on an admitted session, which keeps serving its list', async () => {
     const { host, rpc } = await oneWindowSession({});
     for (const params of [
@@ -2540,6 +2675,13 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.answerApprovals,
       ...ONE_WINDOW_CAPABILITY_CHANNELS.answerQuestions,
       ...ONE_WINDOW_CAPABILITY_CHANNELS.settings,
+      // A paired sidebar's groups and pins (CAN-8093), and creating and
+      // editing its groups (CAN-8400).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.organize,
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.organizeGroups,
+      // Read only, but only where a host announces it: a paired chat's
+      // plugin catalog (CAN-8379).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.pluginCatalog,
     ];
     expect(readOnly).toEqual(
       new Set(
@@ -2556,6 +2698,9 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       IPC_CHANNELS.planModeToggle,
       IPC_CHANNELS.thinkingLevelToggle,
       IPC_CHANNELS.chatCodexFastModeToggle,
+      IPC_CHANNELS.sidebarItemGroupsUpdate,
+      IPC_CHANNELS.worktreeSetPinned,
+      IPC_CHANNELS.worktreeSetHidden,
     ])
       expect(readOnly?.has(channel)).toBe(false);
     expect(readOnly?.has(IPC_CHANNELS.chatGetState)).toBe(true);
@@ -3490,6 +3635,11 @@ describe('browser controller channels', () => {
       requestId: 'r1',
       answer: { kind: 'read', text: 'draft', cursor: 5 },
     });
+    const use = command({
+      kind: 'composer-use',
+      inUse: true,
+      answererId: 'tab-1',
+    });
     const modsOff: ClaudeModsUpdate = {
       action: 'set-mods-disabled',
       modsDisabled: true,
@@ -3535,10 +3685,12 @@ describe('browser controller channels', () => {
         'remote_channel_unavailable',
       );
     }
-    // No controller answers a Mod's composer request, and a command whose
-    // kind cannot be read is refused before the handler.
+    // No controller answers a Mod's composer request or reports using a
+    // chat's composer, and a command whose kind cannot be read is refused
+    // before the handler.
     const refused: unknown[][] = [
       answer,
+      use,
       [],
       [{ ...chat }],
       [{ ...chat, command: {} }],
@@ -3742,6 +3894,94 @@ describe('browser controller channels', () => {
     });
     expect(await invokeCode(fromDesktop.rpc, channel)).toBe('ok');
     expect(host.bridge.invokes).toEqual([channel, ...archiveChannels, channel]);
+  });
+
+  it('announces voice calls and serves their channels to phones only (CAN-8312)', async () => {
+    // A phone is the call's microphone and speaker; no other controller kind
+    // may signal a call or hear its events, and a host that does not serve
+    // calls announces nothing, so the phone offers none.
+    const channels = [
+      IPC_CHANNELS.voiceCallSignal,
+      IPC_CHANNELS.voiceCallEvent,
+    ];
+    for (const channel of channels) {
+      expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
+      expect(MOBILE_CONTROLLER_CHANNELS).toContain(channel);
+      expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
+      expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+      expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(channel);
+    }
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const mobileHello = {
+      version: VERSION,
+      controller: {
+        kind: 'mobile' as const,
+        minVersion: REMOTE_PROTOCOL_VERSION,
+      },
+    };
+    try {
+      setVoiceCallServed(() => false);
+      const quiet = await control(host, phone);
+      expect((await hello(quiet.rpc, mobileHello)).features).not.toHaveProperty(
+        'voiceCall',
+      );
+      setVoiceCallServed(() => true);
+      const fromPhone = await control(host, phone);
+      expect((await hello(fromPhone.rpc, mobileHello)).features).toMatchObject({
+        voiceCall: true,
+      });
+      expect(
+        await invokeCode(fromPhone.rpc, IPC_CHANNELS.voiceCallSignal),
+      ).toBe('ok');
+      const fromBrowser = await control(host, browser);
+      expect(
+        (
+          await hello(fromBrowser.rpc, {
+            version: VERSION,
+            controller: {
+              kind: 'browser',
+              minVersion: REMOTE_PROTOCOL_VERSION,
+            },
+          })
+        ).features,
+      ).not.toHaveProperty('voiceCall');
+      const fromDesktop = await control(host, desktop);
+      expect((await hello(fromDesktop.rpc)).features).not.toHaveProperty(
+        'voiceCall',
+      );
+      for (const rpc of [fromBrowser.rpc, fromDesktop.rpc])
+        expect(await invokeCode(rpc, IPC_CHANNELS.voiceCallSignal)).toBe(
+          'remote_channel_unavailable',
+        );
+      // Desktop voice mode uses the host's own microphone and speakers and is
+      // never tunneled, not even to a phone.
+      for (const channel of [
+        IPC_CHANNELS.voiceCallLocal,
+        IPC_CHANNELS.voiceCallLocalEvent,
+        IPC_CHANNELS.voiceCallLocalMedia,
+        IPC_CHANNELS.voiceCallLocalMediaEvent,
+      ])
+        expect(getRemoteChannelDisposition(channel)).toBe('local');
+      for (const rpc of [fromPhone.rpc, fromDesktop.rpc])
+        expect(await invokeCode(rpc, IPC_CHANNELS.voiceCallLocal)).toBe(
+          'remote_channel_unavailable',
+        );
+      expect(host.bridge.invokes).toEqual([IPC_CHANNELS.voiceCallSignal]);
+    } finally {
+      setVoiceCallServed(() => false);
+    }
   });
 
   it('serves the archive recovery list, Resolve, Finish and Set aside to browsers and desktops only (CAN-7439, CAN-7444)', async () => {

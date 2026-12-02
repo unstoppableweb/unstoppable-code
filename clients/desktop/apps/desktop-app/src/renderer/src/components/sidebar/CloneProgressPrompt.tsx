@@ -45,7 +45,7 @@ export function CloneProgressPrompt(): JSX.Element | null {
           <CheckIcon size={16} aria-hidden="true" />
         )}
       </SidebarFooterBannerIcon>
-      <span className="min-w-0 flex-1 truncate">{summary.label}</span>
+      <span className="min-w-0 flex-1 truncate-fade">{summary.label}</span>
       {showPercent && (
         <span
           data-testid="clone-progress-percent"

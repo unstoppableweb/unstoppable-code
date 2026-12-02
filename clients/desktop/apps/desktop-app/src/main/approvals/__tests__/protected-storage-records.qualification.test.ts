@@ -138,3 +138,51 @@ describe('agent protected paths cover every row’s records and backups (CAN-798
     }
   });
 });
+
+const ledgerWrites: Write[] = [
+  {
+    name: 'the live operation ledger’s folder',
+    path: () => under('operations'),
+  },
+  {
+    name: 'the live operation ledger',
+    path: () => under('operations', 'operation-ledger.sqlite'),
+  },
+  {
+    name: 'the live operation ledger’s write-ahead log',
+    path: () => under('operations', 'operation-ledger.sqlite-wal'),
+  },
+  {
+    name: 'the live operation ledger’s shared-memory file',
+    path: () => under('operations', 'operation-ledger.sqlite-shm'),
+  },
+  {
+    name: 'the live operation ledger’s rollback journal',
+    path: () => under('operations', 'operation-ledger.sqlite-journal'),
+  },
+  {
+    name: 'a restore’s staging copy beside the live operation ledger',
+    path: () => under('operations', `.restore-${randomUUID()}.sqlite`),
+  },
+  {
+    name: 'the live operation ledger through a link',
+    path: () => under('ledger-link', 'operation-ledger.sqlite'),
+    resolvedPath: () =>
+      join(realpathSync(under('ledger-link')), 'operation-ledger.sqlite'),
+  },
+];
+
+describe('agent protected paths cover the live operation ledger and its side files', () => {
+  beforeAll(() => {
+    mkdirSync(under('operations'), { recursive: true });
+    symlinkSync(under('operations'), under('ledger-link'));
+  });
+
+  it.each(ledgerWrites)(
+    'Auto asks before writing $name, and Full Access allows it',
+    (write) => {
+      expect(outcome(write, 'auto')).toBe('prompt');
+      expect(outcome(write, 'full-access')).toBe('allow');
+    },
+  );
+});

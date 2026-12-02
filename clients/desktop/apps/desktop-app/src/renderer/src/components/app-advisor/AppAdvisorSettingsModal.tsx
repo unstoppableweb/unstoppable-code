@@ -1,4 +1,5 @@
 /** Host adapter for the shared Orchestrator settings dialog. */
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   ErrorState,
@@ -12,6 +13,9 @@ import {
   useOrchestratorSettingsDraft,
 } from '@canopy/app-state';
 import { OrchestratorSettingsModal } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
+import { InsertOrchestrationGuidance } from '@canopy/ui-app/orchestrator/InsertOrchestrationGuidance';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type {
   ChatTabPluginSelections,
   PreferencesData,
@@ -23,10 +27,20 @@ import { appAdvisorSaveFailure } from './appAdvisorSaveFailure';
 import {
   ORCHESTRATOR_PLUGINS_LABEL,
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
+  orchestratorStartModelRowCopy,
 } from '@canopy/ui-shared/lib';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { ModelThinkingPreferenceRow } from '@/components/settings/ModelThinkingPreferenceRow';
+import { useBotWorkflowCounts } from '@/hooks/useBotWorkflowCounts';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { saveAppAdvisorPreferencePatch } from '@/lib/appAdvisorPreferenceSave';
+import type { ProviderModelSelection } from '@canopy/protocol/preferences';
+import { holdsStoredPreferences } from '@/components/settings/stored-preference-reads';
+import {
+  defaultBotModelPatch,
+  readDefaultBotModel,
+} from '@/components/settings/default-bot-model-selection';
+import { useDefaultBotModelNotice } from '@/components/settings/default-bot-model-notice';
 import { createOrchestratorSettingsDraftClient } from '@/client/orchestrator-settings-client';
 import {
   modelReplacedNoticeFacts,
@@ -56,11 +70,20 @@ export function AppAdvisorSettingsModal({
   // Each Try again reads once more; the failure stays shown while it runs.
   const [prefsAttempt, setPrefsAttempt] = useState(0);
   const [prefsRetrying, setPrefsRetrying] = useState(false);
-  const modelReplaced = taskRowModelFallback(
+  const modelSelectRef = useRef<HTMLButtonElement>(null);
+  // With Bots on, the default Bot keeps its name (D3) and its instructions
+  // offer the orchestration guidance new Bots start with (BOTS-26).
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  // With Labs › Bots on, the model row is the Default Bot model (BOTS-26):
+  // it replaced the Orchestrator's own model for every Bot chat. Off, the
+  // row is the Orchestrator's model as before.
+  const defaultBotModel = botsEnabled;
+  const orchestratorReplaced = taskRowModelFallback(
     useModelFallbacks(),
     'orchestrator',
   );
-  const modelSelectRef = useRef<HTMLButtonElement>(null);
+  // BOTS-15: these settings are the default Bot's. No count with Bots off.
+  const workflowCount = useBotWorkflowCounts()?.get(APP_ADVISOR_BOT_ID);
   useEffect(() => {
     let cancelled = false;
     void window.api
@@ -87,18 +110,53 @@ export function AppAdvisorSettingsModal({
       void refreshModelFallbacks();
     });
   }
+  // The Default Bot map is built from the stored preferences, read again
+  // just before, so another window's change is not undone. A model the
+  // catalog cannot place writes nothing.
+  function saveDefaultBotModel(
+    choose: (stored: ProviderModelSelection) => ProviderModelSelection | null,
+  ): void {
+    void window.api
+      .loadPreferences({ view: 'persisted' })
+      .then((stored) => {
+        if (!holdsStoredPreferences(stored)) return;
+        const selection = choose(readDefaultBotModel(stored));
+        const patch = selection && defaultBotModelPatch(stored, selection);
+        if (patch) savePreferences(patch);
+      })
+      .catch((error: unknown) => {
+        // The row keeps showing what is stored.
+        reportClientAppError(error);
+      });
+  }
+  const startModel =
+    prefs && defaultBotModel
+      ? readDefaultBotModel(prefs)
+      : prefs
+        ? {
+            model: prefs.appAdvisorModel,
+            thinkingLevel: prefs.appAdvisorThinkingLevel,
+          }
+        : null;
+  const defaultBotReplaced = useDefaultBotModelNotice(
+    defaultBotModel ? startModel?.model : undefined,
+  );
+  const modelReplaced = defaultBotModel
+    ? defaultBotReplaced
+    : orchestratorReplaced;
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
       testIdPrefix="app-advisor"
       formLayout="stack"
+      {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={
-        prefs ? (
+        prefs && startModel ? (
           <Stack gap="section">
             {modelReplaced ? (
               <ModelReplacedNotice
                 {...modelReplacedNoticeFacts(modelReplaced)}
-                scope="orchestrator"
+                scope={defaultBotModel ? 'defaultBot' : 'orchestrator'}
                 onChooseModel={(): void => {
                   modelSelectRef.current?.focus();
                   modelSelectRef.current?.click();
@@ -108,21 +166,30 @@ export function AppAdvisorSettingsModal({
             ) : null}
             <ModelThinkingPreferenceRow
               modelSelectRef={modelSelectRef}
-              title="Default model"
-              description={`Model and thinking level used for new ${ORCHESTRATOR_LABEL} chats.`}
-              model={prefs.appAdvisorModel}
-              thinkingLevel={prefs.appAdvisorThinkingLevel}
+              {...orchestratorStartModelRowCopy(defaultBotModel)}
+              model={startModel.model}
+              thinkingLevel={startModel.thinkingLevel}
               defaultThinkingLevel="high"
               includeOllama={true}
               includeCursor
               onModelChange={(model, thinkingLevel) =>
-                savePreferences({
-                  appAdvisorModel: model,
-                  appAdvisorThinkingLevel: thinkingLevel,
-                })
+                defaultBotModel
+                  ? saveDefaultBotModel(() => ({ model, thinkingLevel }))
+                  : savePreferences({
+                      appAdvisorModel: model,
+                      appAdvisorThinkingLevel: thinkingLevel,
+                    })
               }
               onThinkingChange={(thinkingLevel) =>
-                savePreferences({ appAdvisorThinkingLevel: thinkingLevel })
+                defaultBotModel
+                  ? // The level was chosen for the model shown: once another
+                    // window changed the model, nothing is saved.
+                    saveDefaultBotModel((stored) =>
+                      stored.model === startModel.model
+                        ? { ...stored, thinkingLevel }
+                        : null,
+                    )
+                  : savePreferences({ appAdvisorThinkingLevel: thinkingLevel })
               }
             />
             <SettingsPluginPicker
@@ -152,6 +219,16 @@ export function AppAdvisorSettingsModal({
             Loading preferences...
           </div>
         )
+      }
+      instructionsAction={
+        botsEnabled ? (
+          <InsertOrchestrationGuidance
+            value={draft.instructions}
+            onChange={draft.setInstructions}
+            disabled={draft.instructionsLoading}
+            testId="app-advisor-insert-guidance"
+          />
+        ) : undefined
       }
       instructions={draft.instructions}
       onInstructionsChange={draft.setInstructions}

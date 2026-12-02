@@ -13,7 +13,9 @@
  *   to the owning chat (existing side group holding files/browsers, else a
  *   right split of that chat's group). Background agent requests never fall
  *   back to a group that holds chat tabs, which would show the page in every
- *   chat; the active group is the last resort only when nothing else can
+ *   chat: a known chat's page reuses its side group or opens in a new split
+ *   right of it, and only a page of no chat takes any group without chats;
+ *   the active group is the last resort only when nothing else can
  *   hold it. A `'content-panel'`
  *   request (a script's dev-server `Open`) instead lands where a pipeline run
  *   opened from the Activity list does: the most recently used chat group,
@@ -472,9 +474,20 @@ function activateTarget(
   const placeAwayFromChats = (): PanelInstanceLocation | null => {
     const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
     if (layout === undefined) return null;
-    const chatFreeGroupId =
-      pickReusableChatSiblingGroupId(layout, chatHere?.groupId ?? '') ??
-      pickChatFreeGroupId(layout);
+    const siblingGroupId = pickReusableChatSiblingGroupId(
+      layout,
+      chatHere?.groupId ?? '',
+    );
+    if (siblingGroupId !== null) return placeIn(worktreeKey, siblingGroupId);
+    // A page of a known chat opens to the right of that chat, as it always
+    // has in the advanced layout, never in whichever group without chats
+    // was used last: that was the bottom panel beside the terminal (Slack,
+    // 2026-11-30). The split doesn't take focus or end a maximize.
+    if (chatHere !== null) {
+      const besideChat = placeInSplitRightOf(worktreeKey, chatHere.groupId);
+      if (besideChat !== null) return besideChat;
+    }
+    const chatFreeGroupId = pickChatFreeGroupId(layout);
     if (chatFreeGroupId !== null) return placeIn(worktreeKey, chatFreeGroupId);
     // A background split doesn't take focus or end a maximize, so it is
     // still the place for background work when only chat groups exist.

@@ -12,6 +12,7 @@ import type {
   AccountOrganizationSettingsApi,
   CanopyApi,
   FileTreeRoot,
+  VoiceCallApi,
 } from '@canopy/desktop-shared/types';
 import { getRemoteControlChatToolFamily } from '@canopy/desktop-shared/lib/remote-control-tool-family';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
@@ -23,6 +24,7 @@ import type {
 import type {
   CreditsHandoffClient,
   MarketplaceSourcesClient,
+  VoiceFeaturesClient,
 } from '@canopy/app-core/client';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type {
@@ -72,6 +74,8 @@ import {
 } from '@/lib/web-core-served-operations';
 import { recordTerminalOutputApplied } from '@/lib/renderer-diagnostics/recorder';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { createDesktopVoiceFeatures } from '@/lib/voice/desktop-voice-features';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { createDesktopBotsClient } from '@/lib/bots/desktop-bots-client';
@@ -172,6 +176,7 @@ const LOCAL_ONLY_DESKTOP_CAPABILITY_OVERRIDES = {
   organizationInvites: false,
   personalProjectConversion: false,
   installUpdateEmails: false,
+  artifactShareEmails: false,
   marketplaceOwnedAutomationShares: false,
   marketplaceOwnedShares: false,
   marketplaceSharedCollectionEdit: false,
@@ -254,6 +259,9 @@ function createNormalDesktopCapabilities(
     terminalHistoryRefresh: true,
     fileSystemAccess: 'read-write',
     voice: isVoiceDictationPlatform(platform),
+    // Read aloud, voice mode and the Voice tab (CAN-8467, CAN-8468);
+    // `client.voiceFeatures` follows the voice flag while the app runs.
+    voiceFeatures: true,
     settingsScope: 'full',
     pipelines: 'execute',
     routing: 'in-memory',
@@ -267,6 +275,9 @@ function createNormalDesktopCapabilities(
     // chat scope answers them from `webCoreScopeCapabilities` instead.
     chatApprovalMode: true,
     chatApprovalRespond: true,
+    chatQuestionAnswer: true,
+    chatQuestionDismiss: true,
+    chatSecretAnswers: true,
     chatModelChange: true,
     chatTabCreation: true,
     chatThinkingLevel: true,
@@ -329,6 +340,10 @@ function createNormalDesktopCapabilities(
     // Install update emails (CAN-2334) go through the settings IPC pair,
     // which rejects without a signed-in non-guest account.
     installUpdateEmails: true,
+    // Artifact share emails (CAN-8390) go through their own settings IPC
+    // pair; the load answers unavailable without a signed-in non-guest
+    // account or with shared artifacts off, so the row hides itself.
+    artifactShareEmails: true,
     // Subagent viewer: Stop, the isolated worktree summary and changes,
     // messaging a managed delegate, and interrupting a native subagent all
     // run through the local managed-delegation and native-subagent IPC.
@@ -719,6 +734,17 @@ export function createDesktopCanopyClient(
       ? {}
       : { sharedArtifacts: createDesktopSharedArtifactsClient() }),
     workflowsPanel: createLazyWorkflowsPanelClient(),
+    ...(capabilities.voiceFeatures === true &&
+    typeof window !== 'undefined' &&
+    window.api?.voice?.readAloud !== undefined &&
+    window.api.voiceCall !== undefined
+      ? {
+          voiceFeatures: createDesktopVoiceFeaturesClient(
+            window.api.voiceCall,
+            resolveDesktopPlatform(),
+          ),
+        }
+      : {}),
     // Registry reads (BOTS-10, BOTS-08). Writes stay refused until the
     // placement operations land.
     bots: createDesktopBotsClient(),
@@ -779,6 +805,7 @@ export function createDesktopCanopyClient(
   } satisfies Pick<
     CanopyClient,
     | 'workflowsPanel'
+    | 'voiceFeatures'
     | 'bots'
     | 'creditsHandoff'
     | 'orchestratorSettingsDraft'
@@ -826,6 +853,32 @@ function pairedScopeCapabilities(
       pairedComputerHasCapability(connection, projectId, capability),
     ),
   );
+}
+
+/**
+ * Read aloud, voice mode and the voices over `window.api.voice` and
+ * `window.api.voiceCall`, gated by the voice flag.
+ */
+function createDesktopVoiceFeaturesClient(
+  voiceCall: VoiceCallApi,
+  platform: NodeJS.Platform,
+): VoiceFeaturesClient {
+  const enabled = (): boolean =>
+    useFeatureFlagsStore
+      .getState()
+      .isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key);
+  return createDesktopVoiceFeatures({
+    api: window.api.voice,
+    voiceCall,
+    // Linux's recognition model serves its dictation helper, which voice
+    // mode's speech engine can't read yet.
+    voiceModeAvailable: platform !== 'linux',
+    enabled,
+    subscribeEnabled: (listener) => useFeatureFlagsStore.subscribe(listener),
+    loadPreferences: () => window.api.loadPreferences(),
+    savePreferences: (patch) => window.api.savePreferences(patch),
+    newSessionId: () => crypto.randomUUID(),
+  });
 }
 
 /** Singleton desktop client injected into the renderer `CanopyClientProvider`. */

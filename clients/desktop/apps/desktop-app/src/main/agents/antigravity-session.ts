@@ -96,6 +96,7 @@ import {
 } from '../antigravity/runtime';
 import { authorizeAntigravityToolCall } from '../antigravity/tool-approval';
 import { additionalDirectoriesParam } from '@canopy/desktop-shared/node/acp/capabilities';
+import { AcpClientError } from '@canopy/desktop-shared/node/acp/errors';
 import { antigravityAdditionalDirectories } from '../antigravity/workspace-directories';
 import { isAntigravityConnectionEnabled } from '../antigravity/connection';
 import { getAttentionTracker } from '../services/attention-tracker';
@@ -1060,42 +1061,49 @@ export class AntigravityProvider implements AgentProvider {
           model,
           thinkingLevel: thinking,
         })
-          .catch((error: unknown) => ({
-            type: 'result',
-            is_error: !abort.signal.aborted,
-            result: abort.signal.aborted
-              ? 'Turn cancelled'
-              : error instanceof Error
-                ? error.message
-                : 'Google chat failed.',
-            ...(abort.signal.aborted ? { subtype: 'cancelled' } : {}),
-            ...(!abort.signal.aborted &&
-            error instanceof AntigravityResumeFailure
-              ? {
-                  canopy_session_recovery: {
-                    kind: 'resume-failed',
-                    provider: 'antigravity',
-                    sessionId: error.sessionId,
-                  } satisfies SessionResumeFailure,
-                }
-              : {}),
-          }))
+          .catch((error: unknown): Record<string, unknown> => {
+            if (abort.signal.aborted)
+              return {
+                type: 'result',
+                is_error: false,
+                subtype: 'cancelled',
+                result: 'Turn cancelled',
+              };
+            const resumeFailure =
+              error instanceof AntigravityResumeFailure ? error : undefined;
+            const acpError = resumeFailure?.resumeError ?? error;
+            const providerError =
+              acpError instanceof AcpClientError && acpError.code === 'provider'
+                ? acpError
+                : undefined;
+            if (providerError)
+              logMainProcessWarn('[antigravity-session] ACP request failed', {
+                method: providerError.method,
+                rpcCode: providerError.rpcCode,
+              });
+            return {
+              type: 'result',
+              is_error: true,
+              result:
+                error instanceof Error ? error.message : 'Google chat failed.',
+              ...(providerError?.providerDetails
+                ? {
+                    canopy_provider_error_details:
+                      providerError.providerDetails,
+                  }
+                : {}),
+              ...(resumeFailure
+                ? {
+                    canopy_session_recovery: {
+                      kind: 'resume-failed',
+                      provider: 'antigravity',
+                      sessionId: resumeFailure.sessionId,
+                    } satisfies SessionResumeFailure,
+                  }
+                : {}),
+            };
+          })
           .then(async (value: Record<string, unknown>): Promise<void> => {
-            const result =
-              updateFailure.message === undefined
-                ? abort.signal.aborted
-                  ? {
-                      ...value,
-                      is_error: false,
-                      subtype: 'cancelled',
-                      result: 'Turn cancelled',
-                    }
-                  : value
-                : {
-                    type: 'result',
-                    is_error: true,
-                    result: updateFailure.message,
-                  };
             try {
               await buffer.flush();
               await drainChatSessionEvents(
@@ -1103,17 +1111,32 @@ export class AntigravityProvider implements AgentProvider {
                 opts.worktreeId,
                 opts.chatId,
               );
+              const result =
+                updateFailure.message !== undefined
+                  ? {
+                      type: 'result',
+                      is_error: true,
+                      result: updateFailure.message,
+                    }
+                  : abort.signal.aborted
+                    ? {
+                        type: 'result',
+                        is_error: false,
+                        subtype: 'cancelled',
+                        result: 'Turn cancelled',
+                        ...(value.usage === undefined
+                          ? {}
+                          : { usage: value.usage }),
+                      }
+                    : value;
               lifecycle.turnEnded({
                 ...binding,
                 endedAtMs: Date.now(),
-                outcome:
-                  updateFailure.message !== undefined
-                    ? 'failed'
-                    : abort.signal.aborted || result.subtype === 'cancelled'
-                      ? 'cancelled'
-                      : result.is_error
-                        ? 'failed'
-                        : 'completed',
+                outcome: result.is_error
+                  ? 'failed'
+                  : result.subtype === 'cancelled'
+                    ? 'cancelled'
+                    : 'completed',
                 source: 'result',
                 ...(sessionId ? { providerSessionId: sessionId } : {}),
               });
@@ -1127,10 +1150,21 @@ export class AntigravityProvider implements AgentProvider {
                   ? {
                       type: 'error',
                       error: result.result,
+                      ...(result.canopy_provider_error_details ||
+                      result.canopy_session_recovery
+                        ? { message_id: randomUUID() }
+                        : {}),
                       ...(result.canopy_session_recovery
                         ? {
                             canopy_session_recovery:
                               result.canopy_session_recovery,
+                          }
+                        : {}),
+                      ...(typeof result.canopy_provider_error_details ===
+                      'string'
+                        ? {
+                            canopy_provider_error_details:
+                              result.canopy_provider_error_details,
                           }
                         : {}),
                     }

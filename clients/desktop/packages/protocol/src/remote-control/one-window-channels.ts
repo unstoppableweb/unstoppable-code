@@ -1,10 +1,16 @@
 import { isCodexSpeed } from '../automations';
 import { isThinkingLevel } from '../thinking';
+import { isAuthorityQualifiedId } from '../authority-qualified-id';
 import {
   isHostedAnswers,
   isHostedId,
   isHostedPluginSelections,
 } from './hosted-channels';
+import {
+  isSidebarItemGroupColor,
+  isSidebarItemGroupId,
+  SIDEBAR_ITEM_GROUP_NAME_LIMIT,
+} from '../sidebar/sidebar-item-groups';
 import {
   DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
   DESKTOP_ONE_WINDOW_MODE,
@@ -47,7 +53,8 @@ import {
  *
  * The `sidebar`, `chats`, `composer` and `approvals` capabilities are
  * read-only: what the desktop chat backend (`stores/chat/backend.ts`) and the
- * sidebar read and follow (CAN-7758). The `createChat`, `send`,
+ * sidebar read and follow (CAN-7758). So is `pluginCatalog`, whose read names
+ * only its project (CAN-8379). The `createChat`, `send`,
  * `answerApprovals`, `answerQuestions`, `settings`, `readState` and `modes`
  * capabilities change things, and every call in them
  * carries only the fields of its allowlist
@@ -181,6 +188,49 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * terminal launch state is designed (CAN-8360).
    */
   modes: ['chat:command'],
+  /**
+   * The sidebar's groups and pins on that computer (CAN-8093): the main
+   * window shows them as that computer has them, and edits made there go
+   * to it. Each call carries only the fields of its reviewed shape
+   * (`oneWindowOrganizeAllowed`), checked here before replay: a project
+   * scope only, never the App Advisor's; that computer's group ids; names
+   * within the group name limit; its colors. Positions are refused, so a
+   * move appends and a group's order stays that computer's: the main window
+   * edits from menus, never by drag. Creating and editing a group are
+   * `organizeGroups`, below.
+   */
+  organize: [
+    // Ungroup deletes the group and keeps its tasks.
+    'sidebar-item-groups:ungroup',
+    // Into a group, or out of one with a null group.
+    'sidebar-item-groups:move-item',
+    // A task's pin and hidden flag.
+    'worktree:set-pinned',
+    'worktree:set-hidden',
+  ],
+  /**
+   * Creating and editing that computer's groups (CAN-8400): its own
+   * capability, since a host built with only `organize` (#11333) refuses
+   * both. A controller offers New group, Edit group and a collapse written
+   * to that computer only where its host announces this; elsewhere a
+   * paired group collapses in this window only. Held to the same reviewed
+   * shapes (`oneWindowOrganizeAllowed`): names within the group name limit,
+   * bounded before they are split; its colors; booleans for the flags.
+   */
+  organizeGroups: [
+    // Create; and rename, recolor, collapse, the label and keep-when-empty.
+    'sidebar-item-groups:create',
+    'sidebar-item-groups:update',
+  ],
+  /**
+   * That computer's plugin, skill, collection and MCP catalog for a paired
+   * chat's Plugins picker (CAN-8379), read only, for one project id. The
+   * host strips marketplace source URLs, provenance and plugin MCP URLs from
+   * it for every remote controller. Saving the chat's choice is a settings
+   * patch under `settings`; its own capability keeps hosts that announce
+   * `settings` without this read closed.
+   */
+  pluginCatalog: ['plugin-catalog:list'],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
 export type OneWindowCapability = keyof typeof ONE_WINDOW_CAPABILITY_CHANNELS;
@@ -217,7 +267,12 @@ export function oneWindowChannelAllowed(channel: string): boolean {
 }
 
 const ONE_WINDOW_MODEL_REGISTRY_CHANNEL = 'model-registry:get';
+const ONE_WINDOW_PLUGIN_CATALOG_CHANNEL = 'plugin-catalog:list';
 const ONE_WINDOW_CHAT_COMMAND_CHANNEL = 'chat:command';
+
+const ONE_WINDOW_PLUGIN_CATALOG_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+]);
 
 /** The read-only capabilities' channels: they carry no field allowlist. */
 const ONE_WINDOW_READ_CHANNELS: ReadonlySet<string> = new Set<string>([
@@ -225,6 +280,7 @@ const ONE_WINDOW_READ_CHANNELS: ReadonlySet<string> = new Set<string>([
   ...ONE_WINDOW_CAPABILITY_CHANNELS.chats,
   ...ONE_WINDOW_CAPABILITY_CHANNELS.composer,
   ...ONE_WINDOW_CAPABILITY_CHANNELS.approvals,
+  ...ONE_WINDOW_CAPABILITY_CHANNELS.pluginCatalog,
 ]);
 
 const ONE_WINDOW_APPROVAL_RESPOND_CHANNEL = 'approval:respond';
@@ -656,6 +712,158 @@ function oneWindowChatCommandAllowed(
   );
 }
 
+/**
+ * An id as that computer knows it. A qualified id names another authority
+ * (CAN-7757): a computer is only ever sent its own ids.
+ */
+function isOwnId(value: unknown): boolean {
+  return (
+    isHostedId(value) &&
+    typeof value === 'string' &&
+    !isAuthorityQualifiedId(value)
+  );
+}
+
+/** A project's scope; the App Advisor's scope is never a one-window target. */
+function isProjectScope(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    onlyFields(value, new Set(['workspaceLocalId'])) &&
+    isOwnId(value.workspaceLocalId)
+  );
+}
+
+/**
+ * A group name as the host stores it: at most the limit in code points, as
+ * `normalizeSidebarItemGroupName` counts, with no control characters. An
+ * update may send `''`, which the host turns back into the default name.
+ */
+function isGroupName(value: unknown, { blank = false } = {}): boolean {
+  // A code point is at most two UTF-16 units: a longer string is refused
+  // before it is split, however long a controller sends it.
+  if (
+    typeof value !== 'string' ||
+    value.length > SIDEBAR_ITEM_GROUP_NAME_LIMIT * 2
+  )
+    return false;
+  const characters = [...value];
+  return (
+    (value.trim().length > 0 || (blank && value === '')) &&
+    characters.length <= SIDEBAR_ITEM_GROUP_NAME_LIMIT &&
+    !characters.some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    })
+  );
+}
+
+const isGroupRename = (value: unknown): boolean =>
+  isGroupName(value, { blank: true });
+
+function isOptional(
+  value: unknown,
+  check: (value: unknown) => boolean,
+): boolean {
+  return value === undefined || check(value);
+}
+
+const isBoolean = (value: unknown): boolean => typeof value === 'boolean';
+
+/**
+ * The `organize` channels, each held to its own typed shape rather than
+ * the ID-only `ONE_WINDOW_REQUEST_FIELDS` (CAN-8093).
+ */
+export const ONE_WINDOW_ORGANIZE_CHANNELS: ReadonlySet<string> = new Set([
+  ...ONE_WINDOW_CAPABILITY_CHANNELS.organize,
+  ...ONE_WINDOW_CAPABILITY_CHANNELS.organizeGroups,
+]);
+
+const ONE_WINDOW_ORGANIZE_GROUPS_CHANNELS: ReadonlySet<string> = new Set(
+  ONE_WINDOW_CAPABILITY_CHANNELS.organizeGroups,
+);
+
+/** The capability a host announces to serve one organize channel. */
+function organizeCapabilityFor(channel: string): OneWindowCapability {
+  return ONE_WINDOW_ORGANIZE_GROUPS_CHANNELS.has(channel)
+    ? 'organizeGroups'
+    : 'organize';
+}
+
+/**
+ * One `organize` call with only its reviewed fields and values (CAN-8093).
+ * The host's own handler still validates every value.
+ */
+function oneWindowOrganizeAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  const request = args[0];
+  if (args.length !== 1 || !isRecord(request)) return false;
+  const has = (fields: readonly string[]): boolean =>
+    onlyFields(request, new Set(fields));
+  switch (channel) {
+    case 'sidebar-item-groups:create':
+      return (
+        has(['scope', 'itemId', 'name', 'color', 'labelHidden']) &&
+        isProjectScope(request.scope) &&
+        isOwnId(request.itemId) &&
+        isOptional(request.name, isGroupName) &&
+        isOptional(request.color, isSidebarItemGroupColor) &&
+        isOptional(request.labelHidden, isBoolean)
+      );
+    case 'sidebar-item-groups:update': {
+      const patch = [
+        'name',
+        'color',
+        'collapsed',
+        'labelHidden',
+        'keepWhenEmpty',
+      ] as const;
+      return (
+        has(['scope', 'groupId', ...patch]) &&
+        isProjectScope(request.scope) &&
+        isSidebarItemGroupId(request.groupId) &&
+        patch.some((field) => request[field] !== undefined) &&
+        isOptional(request.name, isGroupRename) &&
+        isOptional(request.color, isSidebarItemGroupColor) &&
+        isOptional(request.collapsed, isBoolean) &&
+        isOptional(request.labelHidden, isBoolean) &&
+        isOptional(request.keepWhenEmpty, isBoolean)
+      );
+    }
+    case 'sidebar-item-groups:ungroup':
+      return (
+        has(['scope', 'groupId']) &&
+        isProjectScope(request.scope) &&
+        isSidebarItemGroupId(request.groupId)
+      );
+    case 'sidebar-item-groups:move-item':
+      return (
+        has(['scope', 'itemId', 'groupId']) &&
+        'groupId' in request &&
+        isProjectScope(request.scope) &&
+        isOwnId(request.itemId) &&
+        (request.groupId === null || isSidebarItemGroupId(request.groupId))
+      );
+    case 'worktree:set-pinned':
+      return (
+        has(['projectId', 'worktreeId', 'pinned']) &&
+        isOwnId(request.projectId) &&
+        isOwnId(request.worktreeId) &&
+        isBoolean(request.pinned)
+      );
+    case 'worktree:set-hidden':
+      return (
+        has(['projectId', 'worktreeId', 'hidden']) &&
+        isOwnId(request.projectId) &&
+        isOwnId(request.worktreeId) &&
+        isBoolean(request.hidden)
+      );
+    default:
+      return false;
+  }
+}
+
 /** The model catalog, read without the options that start discovery. */
 function oneWindowModelRegistryReadAllowed(args: readonly unknown[]): boolean {
   if (args.length === 0) return true;
@@ -683,9 +891,28 @@ export function oneWindowInvocationAllowed(
   if (!oneWindowChannelAllowed(channel)) return false;
   if (channel === ONE_WINDOW_MODEL_REGISTRY_CHANNEL)
     return oneWindowModelRegistryReadAllowed(args);
+  // The plugin catalog names its project and nothing else (CAN-8379).
+  if (channel === ONE_WINDOW_PLUGIN_CATALOG_CHANNEL) {
+    const request = args[0];
+    return (
+      args.length === 1 &&
+      isRecord(request) &&
+      onlyFields(request, ONE_WINDOW_PLUGIN_CATALOG_FIELDS) &&
+      isHostedId(request.projectId)
+    );
+  }
   if (ONE_WINDOW_READ_CHANNELS.has(channel)) return true;
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
     return oneWindowChatCommandAllowed(args, capabilities);
+  if (ONE_WINDOW_ORGANIZE_CHANNELS.has(channel))
+    // Only for a session whose host announced the channel's capability:
+    // `organize` (CAN-8093), or `organizeGroups` to create or edit a group
+    // (CAN-8400).
+    return (
+      (capabilities === undefined ||
+        capabilities.has(organizeCapabilityFor(channel))) &&
+      oneWindowOrganizeAllowed(channel, args)
+    );
   const fields = ONE_WINDOW_REQUEST_FIELDS.get(channel);
   const requiredCapability = ONE_WINDOW_REQUEST_CAPABILITY[channel];
   if (

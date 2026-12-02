@@ -26,6 +26,7 @@ import {
   preferencesBackupPathPattern,
 } from '../lib/preferences-file-paths';
 import { getMigrationsFilePath, preferencesReadPaths } from '../lib/paths';
+import { operationLedgerProtectedEntries } from '../lib/operation-ledger-protected-paths';
 import {
   createMigrationsLastGoodPath,
   migrationsDamagedPathPattern,
@@ -202,6 +203,7 @@ export async function protectedApprovalFileWritePaths(
       { folder: dirname(ownerRecords), glob: ['*', '*'] },
       { folder: dirname(backups), glob: ['*'] },
       { folder: dirname(backups), glob: ['*', '*'] },
+      ...operationLedgerProtectedEntries(),
       { folder: dirname(backups), glob: ['*', '*', '*'] },
       { folder: dirname(backups), glob: ['*', '*', '*', '*'] },
       { folder: dirname(backups), glob: ['*', '*', '*', '*', '*'] },

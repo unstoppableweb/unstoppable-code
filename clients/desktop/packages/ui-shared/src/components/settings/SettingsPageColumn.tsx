@@ -23,13 +23,18 @@ import { NoticeShapeProvider } from '../../primitives/Notice';
  *
  * Pages that hold reading text (account forms, digests, invoices) keep their
  * own narrower measure inside the column, left-aligned under the header.
+ *
+ * Every line of settings text wraps `pretty` (no lone last word), set once
+ * here: `text-wrap` inherits, so each description, caption and notice in the
+ * page takes it, and a label kept to one line (`truncate`) still sets its
+ * own `nowrap` (Daniil, 2026-11-30).
  */
 export const TEAM_PAGE_COLUMN_CLASS =
-  'mx-auto flex w-full max-w-176 min-h-full flex-1 flex-col gap-6 px-4 pb-16 pt-8 sm:px-8';
+  'mx-auto flex w-full max-w-176 min-h-full flex-1 flex-col gap-6 px-4 pb-16 pt-8 text-pretty sm:px-8';
 
 /** The wide column, for feeds, charts and wide tables. */
 const WIDE_PAGE_COLUMN_CLASS =
-  'mx-auto flex w-full max-w-5xl min-h-full flex-1 flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8';
+  'mx-auto flex w-full max-w-5xl min-h-full flex-1 flex-col gap-6 px-4 py-8 text-pretty sm:px-6 lg:px-8';
 
 export type SettingsPageColumnWidth = 'settings' | 'wide';
 

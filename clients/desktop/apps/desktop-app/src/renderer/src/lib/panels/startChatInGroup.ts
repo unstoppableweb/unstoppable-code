@@ -1,11 +1,9 @@
 import { useChatStore } from '@/stores/chatStore';
 import {
   getAuxPanelLayoutOwnerKey,
-  restrictedChatGroupId,
   usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
 import { chatTabToPanelSeed } from './chat-panel-binding';
-import { revealPanel } from './panel-reveal';
 
 /**
  * Places the chat produced by a standalone `startNewChat()` run into the
@@ -18,12 +16,10 @@ import { revealPanel } from './panel-reveal';
  * chat tab's panel to `groupId`: adding it there when it has no panel yet
  * (same synchronous-add-beats-the-bridge trick as `addChatPanelToGroup`), or
  * moving the existing panel (the reused empty tab) into the clicked group.
- * A chat restricted to the chat group (early access) goes there instead, and
- * one already there is revealed, so the chat the user started always shows.
  */
 export function placeActiveStandaloneChatInGroup(
   worktreeKey: string,
-  requestedGroupId: string,
+  groupId: string,
 ): void {
   const chats = useChatStore.getState().worktreeChats[worktreeKey];
   const activeTab = chats?.tabs.find(
@@ -34,16 +30,11 @@ export function placeActiveStandaloneChatInGroup(
   }
   const seed = chatTabToPanelSeed(activeTab);
   const layoutStore = usePanelLayoutStore.getState();
-  const chatGroupId = restrictedChatGroupId(layoutStore.layouts[worktreeKey]);
-  const groupId = chatGroupId ?? requestedGroupId;
   const group = layoutStore.layouts[worktreeKey]?.groups[groupId];
   if (group === undefined) {
     return;
   }
   if (group.tabs.some((tab) => tab.panelId === seed.panelId)) {
-    if (chatGroupId !== null) {
-      revealPanel({ layoutKey: worktreeKey, groupId, panelId: seed.panelId });
-    }
     return;
   }
   const added = layoutStore.addTab(worktreeKey, groupId, seed.kind, {

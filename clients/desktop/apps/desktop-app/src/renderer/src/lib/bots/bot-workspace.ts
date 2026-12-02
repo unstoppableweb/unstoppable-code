@@ -4,17 +4,27 @@
  * transcript and Silent turns). Pure, so both the Bot renderer and the main
  * window read them the same way.
  */
+import type { BotsSnapshot } from '@canopy/app-core';
+import { findActiveCustomBot } from '@canopy/app-state/bots';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import type {
   TurnGroup,
   TurnGroupOrMessage,
 } from '@canopy/desktop-shared/lib/turn-utils';
 import {
   APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  findSilentRuns,
+  isSilentBackgroundReply,
+  type BotSilentRun,
+  type BotSilentTurn,
+} from '@canopy/ui-shared/lib/bot-silent-runs';
 
 /** The custom Bot a project names; `null` for the default Bot or a project. */
 export function customBotIdForProject(projectId: string): BotId | null {
@@ -23,18 +33,18 @@ export function customBotIdForProject(projectId: string): BotId | null {
 }
 
 /**
- * Whether a person can start a new chat tab in a scope. A custom Bot's
- * Primary scope holds only its Primary chat, and main refuses any other new
- * tab there (`assertBotChatScope`, CAN-7400 F2), so its tab strip offers no
- * New Chat. Its Tasks, the default Bot and every other project admit one.
+ * Whether a person can start a new chat tab in a scope. A Bot's Primary
+ * scope, the Orchestrator's included (BOTS-20 slice 2), holds only its
+ * Primary chat, and main refuses any other new tab there
+ * (`assertBotChatScope`, CAN-7400 F2), so its tab strip offers no New Chat.
+ * Every Bot's Tasks and every other project admit one.
  */
 export function botScopeAdmitsNewChats(
   projectId: string,
   worktreeId: string,
 ): boolean {
   return !(
-    worktreeId === BOT_PRIMARY_SCOPE_ID &&
-    customBotIdForProject(projectId) !== null
+    worktreeId === BOT_PRIMARY_SCOPE_ID && botIdForProjectId(projectId) !== null
   );
 }
 
@@ -57,6 +67,31 @@ export function isCustomBotPrimaryChat(
 }
 
 /**
+ * The Bot whose Primary presentation a project's chats show: the Bot glyph
+ * on its Primary tab and beside the Primary's replies, the chat-style
+ * transcript and the silent-turn fold (BOTS-09, 07-primary-chat.md). An
+ * active custom Bot, or the Orchestrator while main lists its Primary chat,
+ * which it does only with Bots on (BOTS-20). `null` for any other project.
+ */
+export function findPrimaryPresentationBot(
+  snapshot: BotsSnapshot,
+  projectId: string | null,
+): BotRecord | null {
+  if (projectId === null) return null;
+  if (projectId !== APP_ADVISOR_PROJECT_ID)
+    return findActiveCustomBot(snapshot, customBotIdForProject(projectId));
+  if (snapshot.status !== 'ready') return null;
+  return (
+    snapshot.bots.find(
+      (bot) =>
+        bot.botId === APP_ADVISOR_BOT_ID &&
+        bot.kind === 'default' &&
+        bot.primaryChatId !== null,
+    ) ?? null
+  );
+}
+
+/**
  * The custom Bot the Bot renderer reported it shows (the window UI state's
  * `botId`), or `null` while it shows the default Bot or reported nothing
  * usable.
@@ -72,12 +107,14 @@ export function readShownCustomBotId(slice: unknown): BotId | null {
     : null;
 }
 
-/** A run of consecutive silent background turns, folded into one line. */
-export interface BotSilentRun {
-  /** The first turn's user message ID; the fold line renders there. */
-  readonly headId: string;
-  /** Every turn in the run, oldest first, by user message ID. */
-  readonly memberIds: readonly string[];
+export type { BotSilentRun };
+
+function silentTurn(group: TurnGroup): BotSilentTurn {
+  return {
+    id: group.userMessage.id,
+    complete: group.isComplete,
+    replies: group.assistantMessages,
+  };
 }
 
 /**
@@ -85,42 +122,19 @@ export interface BotSilentRun {
  * reply to a person's own message shows in full with its "No reply" note.
  */
 export function isSilentBackgroundTurn(group: TurnGroup): boolean {
-  return (
-    group.isComplete &&
-    group.assistantMessages.some(
-      (message) =>
-        message.role === 'assistant' &&
-        message.silent === true &&
-        message.silentInput !== 'person',
-    )
-  );
+  return isSilentBackgroundReply(silentTurn(group));
 }
 
 /**
  * The silent runs among transcript items, keyed by each member turn's user
  * message ID (every member of one run maps to the same object). Any other
- * item, a standalone message included, ends a run.
+ * item, a standalone message included, ends a run. The rules are shared
+ * with the web's transcript (CAN-8412).
  */
 export function findBotSilentRuns(
   items: readonly TurnGroupOrMessage[],
 ): ReadonlyMap<string, BotSilentRun> {
-  const runs = new Map<string, BotSilentRun>();
-  let members: string[] = [];
-  const close = (): void => {
-    const headId = members[0];
-    if (headId !== undefined) {
-      const run: BotSilentRun = { headId, memberIds: members };
-      for (const id of members) runs.set(id, run);
-    }
-    members = [];
-  };
-  for (const item of items) {
-    if (item.kind === 'turn-group' && isSilentBackgroundTurn(item)) {
-      members.push(item.userMessage.id);
-    } else {
-      close();
-    }
-  }
-  close();
-  return runs;
+  return findSilentRuns(items, (item) =>
+    item.kind === 'turn-group' ? silentTurn(item) : null,
+  );
 }

@@ -63,6 +63,7 @@ import {
   REMOTE_PROTOCOL_VERSION,
 } from '../remote-protocol';
 import { RpcPeer, RpcRemoteError } from '../transport/rpc-peer';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
 import type { SecureSession } from '../transport/session-manager';
 import { flushRelay, InMemoryRelayHub } from './in-memory-relay';
 import { createTestDevice, openControlSession } from './session-pair';
@@ -1496,5 +1497,93 @@ describe('updating an older host from the controller (slice 3)', () => {
     await waitUntil(() => fixture?.connection.ended === true, 'ended');
     expect(fixture.connection.update).toBeNull();
     expect(fixture.connection.error).toContain('Update Studio to connect.');
+  });
+});
+
+describe("a paired window's call deadlines (CAN-8536)", () => {
+  let fixture: ControllerFixture | null = null;
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await fixture?.close();
+    fixture = null;
+  });
+
+  const scope = { projectId: 'proj-1', worktreeId: 'wt-1' };
+  const envelope = (command: Record<string, unknown>): unknown => ({
+    schemaVersion: 1,
+    commandId: 'command-1',
+    ...scope,
+    command,
+  });
+
+  it('waits 30 s for a write, 60 s for any other call, and keeps no deadline on a send', async () => {
+    fixture = await controllerFixture();
+    const { connections, deviceId } = fixture.holdWindowless();
+    await waitUntil(
+      () => connections.connectionState(deviceId)?.status === 'connected',
+      'connected',
+    );
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    const deadlineOf = async (
+      channel: string,
+      args: unknown[],
+    ): Promise<number | null | undefined> => {
+      request.mockClear();
+      await connections.invoke(deviceId, channel, args);
+      const sent = request.mock.calls.find(
+        ([method]) => method === REMOTE_METHODS.invoke,
+      );
+      if (sent === undefined) throw new Error(`${channel} never went out`);
+      return sent[2]?.timeoutMs;
+    };
+
+    expect(
+      await deadlineOf('chat:command', [
+        envelope({
+          type: 'chat.mark_read',
+          chatId: 'chat-1',
+          attentionVersion: 1,
+          transcriptRevision: 1,
+        }),
+      ]),
+    ).toBe(30_000);
+    expect(
+      await deadlineOf('chat:cancel', [
+        { ...scope, chatId: 'chat-1', expectedUserMessageId: 'user-1' },
+      ]),
+    ).toBe(30_000);
+    // Not on the write list: the default, never none.
+    expect(await deadlineOf('chat:get-state', [scope])).toBe(60_000);
+    // A send waits as long as it takes, until a timed-out send can wait to
+    // be confirmed rather than invite a second one (CAN-8536 part 2).
+    expect(
+      await deadlineOf('chat:command', [
+        envelope({
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'user-2',
+          text: 'hello',
+        }),
+      ]),
+    ).toBeNull();
+  });
+
+  it("names a paired call its computer didn't answer in time, and only a paired call", () => {
+    const timedOut = new RpcRemoteError(
+      'The other computer took too long to answer.',
+      'timeout',
+    );
+    const codeOf = (channel: string): unknown =>
+      (
+        JSON.parse(toIpcRejection(channel, timedOut).message) as {
+          appError?: { code?: string };
+        }
+      ).appError?.code;
+    expect(codeOf(IPC_CHANNELS.remoteControlComputerInvoke)).toBe(
+      'external.remote_request_timed_out',
+    );
+    expect(codeOf(IPC_CHANNELS.chatGetState)).not.toBe(
+      'external.remote_request_timed_out',
+    );
   });
 });

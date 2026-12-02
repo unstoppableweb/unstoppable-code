@@ -43,7 +43,7 @@ import { usesNativeWindowFrame } from '@canopy/desktop-shared/platform-capabilit
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { formatFileReferencePath } from '@/lib/file-reference-paths';
 import { useBusyChatCanCloseTab } from '@/lib/panels/busy-chat-panels';
-import { chatReadStateServices } from '@/lib/panels/chat-read-state';
+import { useChatReadStateServices } from '@/lib/panels/chat-read-state';
 import {
   closePanelGroup,
   closePanelTab,
@@ -569,16 +569,7 @@ export function AuxPanelWindow({
   const scopeCapabilities = useScopeCapabilities({
     projectId: ownerSelection?.projectId ?? '',
   });
-  const chatReadState = useMemo(
-    () =>
-      ownerSelection && scopeCapabilities.chatReadState !== false
-        ? chatReadStateServices(
-            ownerSelection.projectId,
-            ownerSelection.worktreeId,
-          )
-        : undefined,
-    [ownerSelection, scopeCapabilities.chatReadState],
-  );
+  const chatReadState = useChatReadStateServices(ownerSelection);
   const chatTabRename = useChatTabRename();
   const openChatTabRename = chatTabRename.open;
   const handleRenameChat = useCallback(

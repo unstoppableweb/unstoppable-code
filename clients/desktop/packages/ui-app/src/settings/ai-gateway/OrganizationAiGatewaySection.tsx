@@ -13,7 +13,9 @@ import { getOrganizationConfig } from '../organization/team-api';
 import { AiGatewayEditor } from './AiGatewayEditor';
 import {
   organizationGatewayEditorConfig,
+  personalGatewayEditorConfig,
   useOrganizationAiGatewayAdapter,
+  usePersonalAiGatewayAdapter,
   type AiGatewayEditorConfig,
 } from './ai-gateway-adapter';
 import { AI_GATEWAY_ERROR_SCOPE } from './ai-gateway-copy';
@@ -21,7 +23,9 @@ import { AI_GATEWAY_ERROR_SCOPE } from './ai-gateway-copy';
 /**
  * Settings → AI gateway for an organization's owners and admins: the gateway
  * the organization offers its members. Whether members must use only it is
- * a member policy, so that switch stays in Policies.
+ * a member policy, so that switch stays in Policies. Personal's gateway is
+ * its owner's account gateway, so it reads and saves through the account
+ * operations, which refuse a save once Personal changes.
  */
 export function OrganizationAiGatewaySection({
   detail,
@@ -30,22 +34,37 @@ export function OrganizationAiGatewaySection({
 }): JSX.Element {
   const client = useSettingsClient();
   const loadFailure = useSettingsLoadFailure(AI_GATEWAY_ERROR_SCOPE);
-  const adapter = useOrganizationAiGatewayAdapter(
+  const personal = detail.isPersonal === true;
+  const organizationAdapter = useOrganizationAiGatewayAdapter(
     client,
     detail.id,
     detail.name,
   );
-  const [config, setConfig] = useState<AiGatewayEditorConfig | null>(null);
+  const personalAdapter = usePersonalAiGatewayAdapter(client, detail.id);
+  const adapter = personal ? personalAdapter : organizationAdapter;
+  // `undefined` while loading; Personal reads `null` before a gateway exists.
+  const [config, setConfig] = useState<
+    AiGatewayEditorConfig | null | undefined
+  >(undefined);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setConfig(null);
-    void getOrganizationConfig(client, detail.id).then(
+    setConfig(undefined);
+    const read = personal
+      ? client
+          .read('account.settings.ai-gateway.read', {})
+          .then(({ gateway, useInCloudChats }) =>
+            personalGatewayEditorConfig(gateway, useInCloudChats),
+          )
+      : getOrganizationConfig(client, detail.id).then(
+          organizationGatewayEditorConfig,
+        );
+    void read.then(
       (loaded) => {
         if (cancelled) return;
-        setConfig(organizationGatewayEditorConfig(loaded));
+        setConfig(loaded);
         // The latest read wins: a failure kept from an earlier one (a desktop
         // Settings page reads again each time it is shown) ends with it.
         setError(null);
@@ -57,7 +76,7 @@ export function OrganizationAiGatewaySection({
     return (): void => {
       cancelled = true;
     };
-  }, [client, detail.id, loadFailure, attempt]);
+  }, [client, detail.id, personal, loadFailure, attempt]);
 
   if (error)
     return (
@@ -71,7 +90,7 @@ export function OrganizationAiGatewaySection({
         }}
       />
     );
-  if (config === null)
+  if (config === undefined)
     return (
       <DelayedLoadingPlaceholder>
         <Skeleton

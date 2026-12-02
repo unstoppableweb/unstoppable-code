@@ -40,8 +40,10 @@ import { withArchivedWorkspaceOperationLock } from './archived-containers';
 import { readWorkspaceWorktreesDetailed } from './workspace-persistence';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
+  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
+  type BotId,
 } from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -188,6 +190,15 @@ export interface AutoArchiveDependencies {
   readAppAdvisorSettings: () => ReturnType<
     typeof readAppAdvisorWorkspaceSettings
   >;
+  /**
+   * A custom Bot's own chat retention (BOTS-26), which Bot settings saves in
+   * its `settings.json`; it decides for that Bot's workspace. Null when the
+   * settings can't be read, so nothing of that Bot is auto-archived.
+   */
+  readCustomBotRetention?: (botId: BotId) => Promise<{
+    archiveRetentionDays: number | null;
+    autoArchiveDays: number | null;
+  } | null>;
   listWatchers: () => Promise<AppAdvisorWatcherSummary[]>;
   listAutomations: () => ReturnType<
     ReturnType<typeof getAutomationsService>['list']
@@ -198,6 +209,35 @@ export interface AutoArchiveDependencies {
   isRuntimeBusy: (candidate: AutoArchiveCandidate) => Promise<boolean>;
   touch: (workspaceId: string, targetId: string, now: number) => Promise<void>;
   onResult: (result: AutoArchiveResult) => void;
+}
+
+/**
+ * The retention that decides for a workspace: a custom Bot's own settings for
+ * its workspace (BOTS-26), the workspace's fields otherwise.
+ */
+async function workspaceRetention(
+  item: {
+    id: string;
+    archiveRetentionDays?: number | null;
+    autoArchiveDays?: number | null;
+  },
+  deps: Pick<AutoArchiveDependencies, 'readCustomBotRetention'>,
+): Promise<{
+  archiveRetentionDays: number | null | undefined;
+  autoArchiveDays: number | null | undefined;
+}> {
+  const botId = botIdForProjectId(item.id);
+  if (
+    botId === null ||
+    botId === APP_ADVISOR_BOT_ID ||
+    deps.readCustomBotRetention === undefined
+  )
+    return {
+      archiveRetentionDays: item.archiveRetentionDays,
+      autoArchiveDays: item.autoArchiveDays,
+    };
+  const retention = await deps.readCustomBotRetention(botId);
+  return retention ?? { archiveRetentionDays: null, autoArchiveDays: null };
 }
 
 function targetKey(workspaceId: string, targetId: string): string {
@@ -223,16 +263,18 @@ export async function collectAutoArchiveCandidates(
     | 'readWorkEntries'
     | 'readAppAdvisorSettings'
     | 'readAttention'
+    | 'readCustomBotRetention'
   >,
 ): Promise<AutoArchiveCandidate[]> {
   const candidates: AutoArchiveCandidate[] = [];
   const items = await deps.listSidebarItems();
   for (const item of items) {
     if (item.type === 'cowork') {
+      const retention = await workspaceRetention(item, deps);
       const inactivityDays = resolveAutoArchiveDays(
         'cowork',
-        item.archiveRetentionDays,
-        item.autoArchiveDays,
+        retention.archiveRetentionDays,
+        retention.autoArchiveDays,
       );
       if (inactivityDays === null) continue;
       const entries = await deps.readWorkEntries(item.id);
@@ -350,7 +392,7 @@ export async function resolveCurrentAutoArchivePolicy(
   evaluatedAt: number,
   deps: Pick<
     AutoArchiveDependencies,
-    'listSidebarItems' | 'readAppAdvisorSettings'
+    'listSidebarItems' | 'readAppAdvisorSettings' | 'readCustomBotRetention'
   >,
 ): Promise<CurrentAutoArchivePolicy> {
   let inactivityDays: number | null = null;
@@ -368,10 +410,12 @@ export async function resolveCurrentAutoArchivePolicy(
         entry.id === candidate.workspaceId && entry.type === candidate.surface,
     );
     if (item) {
+      const retention =
+        item.type === 'cowork' ? await workspaceRetention(item, deps) : item;
       inactivityDays = resolveAutoArchiveDays(
         item.type,
-        item.archiveRetentionDays,
-        item.autoArchiveDays,
+        retention.archiveRetentionDays,
+        retention.autoArchiveDays,
       );
       if (item.type === 'single-repo' || item.type === 'multi-repo') {
         deleteBranch = item.autoArchiveDeleteBranch === true;
@@ -1125,6 +1169,19 @@ const defaultDependencies: AutoArchiveDependencies = {
   readWorkEntries: readWorkEntriesFile,
   listWorkEntryChatSummaries,
   readAppAdvisorSettings: readAppAdvisorWorkspaceSettings,
+  readCustomBotRetention: async (botId) => {
+    try {
+      const { readBotSettings } = await import('../bots/bot-settings');
+      const settings = await readBotSettings(botId);
+      return {
+        archiveRetentionDays: settings.archiveRetentionDays,
+        autoArchiveDays: settings.autoArchiveDays,
+      };
+    } catch (error) {
+      logMainProcessWarn('Could not read a Bot’s chat retention', error);
+      return null;
+    }
+  },
   listWatchers: () =>
     getAppAdvisorWatcherService().list(undefined, 'autoArchive'),
   listAutomations: () => getAutomationsService().list(),

@@ -74,6 +74,15 @@ export const SLACK_ADD_FIRST_LINK_LABEL = 'Add it to Slack first.';
  */
 export const SLACK_CONNECTED_ANNOUNCEMENT = 'Slack is connected.';
 
+/**
+ * A linked row's title when Slack hasn't reported the workspace's name
+ * (CAN-8455). Never the workspace's ID: people don't know it.
+ */
+export const SLACK_UNNAMED_WORKSPACE_LABEL = 'Slack workspace';
+
+/** The Disconnect dialog's "Your mentions in …" for an unnamed workspace. */
+export const SLACK_UNNAMED_WORKSPACE_PHRASE = 'this Slack workspace';
+
 /** Where an active link's mentions go, under its workspace name. */
 export function slackActiveLinkText(computerName: string | null): string {
   const where = computerName === null ? 'this computer' : computerName;

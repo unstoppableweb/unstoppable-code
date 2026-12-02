@@ -1,4 +1,8 @@
 import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
+import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
+import { peekCopilotRuntimeAvailability } from '../copilot/runtime-availability';
+import { peekCursorRuntimeAvailability } from '../cursor/runtime-availability';
+import { isDeepStrictEqual } from 'node:util';
 import {
   peekAntigravityDiscovery,
   peekAntigravitySignIn,
@@ -350,9 +354,22 @@ export function getCachedModelRegistrySnapshot(): ModelRegistrySnapshot {
   return cachedSnapshot;
 }
 
+let lastStaleKey: unknown;
+
 export function broadcastModelRegistryUpdated(): void {
-  if (!broadcastHandler) {
-    return;
+  const snapshot = buildModelRegistrySnapshot();
+  // The session snapshot carries this catalog and the runtimes' availability,
+  // and controllers only reread it on a stale push (CAN-8417). Sign-in dialogs
+  // probe the registry every 2 s, so stale it only when either changed.
+  const staleKey = {
+    snapshot,
+    cursor: peekCursorRuntimeAvailability(),
+    copilot: peekCopilotRuntimeAvailability(),
+    opencode: peekOpenCodeRuntimeAvailability(),
+  };
+  if (!isDeepStrictEqual(staleKey, lastStaleKey)) {
+    lastStaleKey = staleKey;
+    requestDesktopSessionSnapshotInvalidation('model-registry.updated');
   }
-  broadcastHandler(buildModelRegistrySnapshot());
+  broadcastHandler?.(snapshot);
 }

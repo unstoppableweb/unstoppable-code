@@ -2,9 +2,8 @@
 
 import type { JSX } from 'react';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import { BotGlyph, Button, EmptyState } from '@canopy/ui-shared/components';
-import { OrchestratorOverlay } from '../orchestrator/OrchestratorOverlay';
-import { OrchestratorTopBar } from '../orchestrator/OrchestratorTopBar';
+import { Button, EmptyState } from '@canopy/ui-shared/components';
+import { BotWorkspaceFrame } from './BotWorkspaceFrame';
 import { BOTS_COPY } from './bots-copy';
 
 export interface BotWorkspaceUnavailableProps {
@@ -15,6 +14,8 @@ export interface BotWorkspaceUnavailableProps {
   readonly onClose: () => void;
   /** Opens the Bots list focused on this Bot. */
   readonly onOpenBotsList: () => void;
+  /** Opens the Bot's settings (BOTS-26); omitted, the top bar has none. */
+  readonly onOpenSettings?: () => void;
   readonly testIdPrefix: string;
 }
 
@@ -29,24 +30,16 @@ export function BotWorkspaceUnavailable({
   mobile = false,
   onClose,
   onOpenBotsList,
+  onOpenSettings,
   testIdPrefix,
 }: BotWorkspaceUnavailableProps): JSX.Element {
   return (
-    <OrchestratorOverlay
-      extent="overlay"
-      testId={`${testIdPrefix}-overlay`}
-      titlebar={
-        <OrchestratorTopBar
-          presentation="content"
-          testIdPrefix={testIdPrefix}
-          mobile={mobile}
-          onClose={onClose}
-          identity={{
-            name: bot.name,
-            glyph: <BotGlyph value={bot.glyph} size="xs" />,
-          }}
-        />
-      }
+    <BotWorkspaceFrame
+      bot={bot}
+      mobile={mobile}
+      onClose={onClose}
+      onOpenSettings={onOpenSettings}
+      testIdPrefix={testIdPrefix}
     >
       <EmptyState
         testId={`${testIdPrefix}-unavailable`}
@@ -63,6 +56,6 @@ export function BotWorkspaceUnavailable({
           </Button>
         }
       />
-    </OrchestratorOverlay>
+    </BotWorkspaceFrame>
   );
 }

@@ -25,6 +25,7 @@ import type { OrgModelGateway } from '@/hooks/useOrgModelGateway';
 import {
   antigravitySignInState,
   readAntigravityRuntimeStatus,
+  recordAntigravityInstall,
   useAntigravityRuntimeStatus,
   useAntigravityHostSupport,
 } from '@/lib/antigravity-settings';
@@ -298,7 +299,20 @@ export function useProviderConnections({
       void readAntigravityRuntimeStatus(harness?.antigravity);
     };
     read();
-    return subscribePreferencesUpdated(read);
+    const offPreferences = subscribePreferencesUpdated(read);
+    const offProgress = harness?.antigravity.onProgress((status) => {
+      if (status.phase === 'installed' && status.managed)
+        recordAntigravityInstall(status);
+    });
+    // Sign-in can install the managed CLI even if authentication later fails.
+    const offExit = window.api.authTerminal.onExit(({ provider }) => {
+      if (provider === 'antigravity') read();
+    });
+    return (): void => {
+      offPreferences();
+      offProgress?.();
+      offExit();
+    };
   }, [antigravityHostSupported, harness]);
 
   // Claude's and Codex's rows follow their sign-in status as it is. The page

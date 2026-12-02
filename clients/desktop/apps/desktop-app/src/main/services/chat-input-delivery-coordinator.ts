@@ -5,6 +5,13 @@ import type {
   WatcherDeliveryIngressCheck,
 } from '@canopy/desktop-shared/lib/chat-watcher-contracts';
 import {
+  assertChatPairingAuthorized,
+  CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+  ChatSendAuthorizationRevokedError,
+  handOffWithPairingCheck,
+  type ChatPairingCheck,
+} from './chat-dispatch-authorization';
+import {
   revalidateAgentSenderRequest,
   revalidateAgentSteeringActor,
   isAgentSenderContextError,
@@ -154,6 +161,49 @@ const PROCESS_STARTED_AT = Date.now();
  * An attempt whose row already reflects a settlement. A later pickup or
  * acknowledgement resolves the ledger but is not its first settlement.
  */
+/**
+ * The pairing checks a remote steer carries (CAN-7947): the controller that
+ * steers now, and the remote sender that queued the row. Either one
+ * unpaired stops the steer before the provider takes it.
+ */
+export interface SteerPairing {
+  readonly actor?: ChatPairingCheck;
+  readonly row?: ChatPairingCheck;
+}
+
+/**
+ * Every place a refused steer goes back to the queue (CAN-7947). Each one
+ * names itself and the row's sender check, so a new one can't drop the
+ * check, and the steer path census lists it.
+ */
+export const STEER_RESTORE_SITES = [
+  'watcher-held',
+  'steering-actor',
+  'approval-mismatch',
+  'pairing-revoked',
+  'not-steerable',
+  'provider-refusal',
+  'late-settlement',
+] as const;
+
+export type SteerRestoreSite = (typeof STEER_RESTORE_SITES)[number];
+
+interface SteerRestore {
+  readonly site: SteerRestoreSite;
+  /** The remote sender's check; `undefined` for this computer's own row. */
+  readonly rowCanCommit: ChatPairingCheck | undefined;
+  readonly lateSettlement?: boolean;
+}
+
+function steerPairingCheck(
+  pairing: SteerPairing | undefined,
+): ChatPairingCheck | undefined {
+  const actor = pairing?.actor;
+  const row = pairing?.row;
+  if (actor && row) return (): boolean => actor() && row();
+  return actor ?? row;
+}
+
 function attemptHasSettlementEvidence(attempt: InputAttempt): boolean {
   return (
     attempt.pickedUpAt !== undefined ||
@@ -266,6 +316,9 @@ function materializePickedUpMessage(
       ? { watcherFired: row.payload.watcherFired }
       : {}),
     ...(row.payload.agentSent ? { agentSent: row.payload.agentSent } : {}),
+    ...(payload.remoteInput === true || row.payload.remoteInput === true
+      ? { remoteInput: true }
+      : {}),
     blocks: [
       ...(payload.fileReferences?.length
         ? [
@@ -396,11 +449,25 @@ function hasCommittedStartingPickupProof(
   return true;
 }
 
+function withoutContinuation(row: InputRow): InputRow {
+  const { ordinaryContinuation: _continuation, ...rest } = row;
+  void _continuation;
+  return rest;
+}
+
 export class ChatInputDeliveryCoordinator {
   private readonly handoffsByAttempt = new Map<string, string[]>();
   private readonly suspended = new Map<string, number>();
   private readonly activeActions = new Set<string>();
   private readonly queueRestorations = new Map<string, Promise<void>>();
+  /** Rows a refused steer is handing back to the queue right now (CAN-8550). */
+  private readonly steerRestorations = new Set<string>();
+  /**
+   * A remote Queue's pairing check, held until its row goes back, so every
+   * path that restores it (the action, a withdrawal observation, a later
+   * acknowledgment) re-checks the sender (CAN-8457).
+   */
+  private readonly queueIntentChecks = new Map<string, ChatPairingCheck>();
   private readonly historyResolutionRuns = new Map<
     string,
     { rerun: boolean }
@@ -516,10 +583,13 @@ export class ChatInputDeliveryCoordinator {
     target: Target,
     row: InputRow,
     epoch: number,
+    /** The acting remote controller's pairing check (CAN-8457). */
+    canCommit?: ChatPairingCheck,
   ): Promise<void> {
     const queueIntent = row.queueIntent;
     if (!queueIntent) return;
     const restorationKey = `${this.key(target)}:${row.id}:${queueIntent.commandId}`;
+    const check = canCommit ?? this.queueIntentChecks.get(restorationKey);
     const existing = this.queueRestorations.get(restorationKey);
     if (existing) {
       await existing;
@@ -544,17 +614,35 @@ export class ChatInputDeliveryCoordinator {
       // static reverse import would create an initialization cycle. The
       // packaged Electron main build exercises this local import path.
       const { getChatQueueService } = await import('./chat-queue-service');
-      await getChatQueueService().restoreWithdrawnInput(
-        currentRow.payload,
-        currentRow.id,
-        {
-          commandId: queueIntent.commandId,
-          outcome: 'applied',
-          entityId: currentRow.id,
-        },
-        epoch,
-        currentRow.origin,
-      );
+      const queue = getChatQueueService();
+      const restored = {
+        commandId: queueIntent.commandId,
+        outcome: 'applied' as const,
+        entityId: currentRow.id,
+      };
+      const { payload, id, origin } = currentRow;
+      // Its sender's check did not survive a restart, or now refuses it: it
+      // stays here as not sent, for Resend or Delete on this computer.
+      if (!check && (queueIntent.remote ?? payload.remoteInput === true)) {
+        await this.settleRevokedQueueIntent(target, id, queueIntent.commandId);
+        return;
+      }
+      try {
+        await (check
+          ? queue.restoreWithdrawnInput(
+              payload,
+              id,
+              restored,
+              epoch,
+              origin,
+              undefined,
+              { canCommit: check },
+            )
+          : queue.restoreWithdrawnInput(payload, id, restored, epoch, origin));
+      } catch (error) {
+        if (!(error instanceof ChatSendAuthorizationRevokedError)) throw error;
+        await this.settleRevokedQueueIntent(target, id, queueIntent.commandId);
+      }
     })();
     this.queueRestorations.set(restorationKey, restoration);
     try {
@@ -563,7 +651,82 @@ export class ChatInputDeliveryCoordinator {
       if (this.queueRestorations.get(restorationKey) === restoration) {
         this.queueRestorations.delete(restorationKey);
       }
+      await this.releaseQueueCheckIfSettled(
+        target,
+        row.id,
+        queueIntent.commandId,
+      );
     }
+  }
+
+  /**
+   * The only release of a remote Queue's stored check: once its intent is
+   * gone from the row (committed, cleared or settled), never before, so a
+   * retry after a busy queue still re-checks the sender (CAN-8457).
+   */
+  private async releaseQueueCheckIfSettled(
+    target: Target,
+    rowId: string,
+    commandId: string,
+  ): Promise<void> {
+    const key = `${this.key(target)}:${rowId}:${commandId}`;
+    if (!this.queueIntentChecks.has(key)) return;
+    const ledger = (await this.tab(target)).inputDelivery;
+    const row = isInputLedger(ledger)
+      ? ledger.rows.find((candidate) => candidate.id === rowId)
+      : undefined;
+    if (row?.queueIntent?.commandId !== commandId)
+      this.queueIntentChecks.delete(key);
+  }
+
+  /** True while this process holds the sender check for a remote Queue intent. */
+  hasQueueCheck(target: Target, rowId: string, commandId: string): boolean {
+    return this.queueIntentChecks.has(
+      `${this.key(target)}:${rowId}:${commandId}`,
+    );
+  }
+
+  /** True while this process holds that check and it still passes. */
+  holdsLiveQueueCheck(
+    target: Target,
+    rowId: string,
+    commandId: string,
+  ): boolean {
+    return (
+      this.queueIntentChecks.get(
+        `${this.key(target)}:${rowId}:${commandId}`,
+      )?.() === true
+    );
+  }
+
+  /**
+   * A remote Queue intent with no live check (a restart) or one its check
+   * refuses: the intent goes and the row stays here as not sent, for Resend
+   * or Delete on this computer (CAN-8457).
+   */
+  async settleRevokedQueueIntent(
+    target: Target,
+    rowId: string,
+    commandId: string,
+  ): Promise<void> {
+    await this.update(target, (ledger) => ({
+      ...ledger,
+      rows: ledger.rows.map((candidate) =>
+        candidate.id === rowId && candidate.queueIntent?.commandId === commandId
+          ? {
+              ...candidate,
+              revision: candidate.revision + 1,
+              state:
+                candidate.state === 'cancelling'
+                  ? 'cancelled'
+                  : candidate.state,
+              queueIntent: undefined,
+              reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+            }
+          : candidate,
+      ),
+    }));
+    await this.releaseQueueCheckIfSettled(target, rowId, commandId);
   }
 
   /** Starts best-effort history reconciliation without adding latency to state reads. */
@@ -1313,6 +1476,7 @@ export class ChatInputDeliveryCoordinator {
     claimed: () => void,
     origin: 'desktop' | 'portal' = 'desktop',
     ordinaryFallback: 'restore' | 'requeue' = 'restore',
+    pairing?: SteerPairing,
   ): Promise<boolean> {
     return this.steerQueuedInternal(
       request,
@@ -1323,6 +1487,8 @@ export class ChatInputDeliveryCoordinator {
       ordinaryFallback,
       () => true,
       false,
+      undefined,
+      pairing,
     );
   }
 
@@ -1336,7 +1502,10 @@ export class ChatInputDeliveryCoordinator {
     canSteerNow: () => boolean,
     checkLiveEligibility: boolean,
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
+    pairing?: SteerPairing,
   ): Promise<boolean> {
+    const canCommit = steerPairingCheck(pairing);
+    assertChatPairingAuthorized(canCommit);
     const handoffsAtSend = browserHandoffs.captureOrigin({
       projectId: request.projectId,
       worktreeId: request.worktreeId,
@@ -1565,6 +1734,8 @@ export class ChatInputDeliveryCoordinator {
           commandResult: receipt,
           chatIds: [request.chatId],
           beforePublish: () => {
+            // Unpaired before the claim: the queue keeps the row (CAN-7947).
+            assertChatPairingAuthorized(canCommit);
             if (checkLiveEligibility && !canSteerNow())
               throw new SteeringEligibilityLostError();
             if (deliveryOwner && !deliveryOwner.isActive())
@@ -1614,6 +1785,7 @@ export class ChatInputDeliveryCoordinator {
         receipt.agentSteeringActor,
         handoffsAtSend,
         onWatcherHeld,
+        pairing,
       );
     } catch (error) {
       deliveryOwner?.retire();
@@ -1636,7 +1808,9 @@ export class ChatInputDeliveryCoordinator {
     steeringActor?: Receipt['agentSteeringActor'],
     capturedHandoffs?: string[],
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
+    pairing?: SteerPairing,
   ): Promise<boolean> {
+    const canCommit = steerPairingCheck(pairing);
     const presentationOrigin = {
       projectId: target.projectId,
       worktreeId: target.worktreeId,
@@ -1697,6 +1871,7 @@ export class ChatInputDeliveryCoordinator {
             heldReason,
             ordinaryFallback,
             undefined,
+            { site: 'watcher-held', rowCanCommit: pairing?.row },
           );
           if (!restored)
             await this.markNeverSent(
@@ -1744,6 +1919,7 @@ export class ChatInputDeliveryCoordinator {
             'agent_send:not_found',
             ordinaryFallback,
             undefined,
+            { site: 'steering-actor', rowCanCommit: pairing?.row },
           );
           if (!restored)
             await this.markNeverSent(
@@ -1841,6 +2017,7 @@ export class ChatInputDeliveryCoordinator {
           reason,
           ordinaryFallback,
           notSteerable,
+          { site: 'approval-mismatch', rowCanCommit: pairing?.row },
         );
         if (restored) {
           deliveryOwner?.release();
@@ -1853,7 +2030,45 @@ export class ChatInputDeliveryCoordinator {
       await markNeverSentAndRelease(reason, notSteerable);
       return false;
     }
+    // Unpaired after the claim, at the final check or at the handoff: the
+    // input goes back to the queue under its own sender's check, or is never
+    // sent once that sender is unpaired too (CAN-7947).
+    const settleRevokedSteer = async (): Promise<false> => {
+      const refusal = chatInputRefusal('handoff-interrupted');
+      try {
+        const restored = await this.restoreRejectedAsOrdinary(
+          target,
+          rowId,
+          attemptId,
+          epoch,
+          CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+          ordinaryFallback,
+          refusal,
+          { site: 'pairing-revoked', rowCanCommit: pairing?.row },
+        );
+        if (restored) {
+          deliveryOwner?.release();
+          return false;
+        }
+      } catch (error) {
+        deliveryOwner?.retire();
+        throw new RefusedSteerSettlementError(error);
+      }
+      await markNeverSentAndRelease(
+        CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        refusal,
+      );
+      return false;
+    };
+    if (canCommit && !canCommit()) return settleRevokedSteer();
+    // A remote steer that Claude buffers is checked again when the SDK takes
+    // it; without a turn to fence it falls back to the queue (CAN-7947).
+    const handoff =
+      canCommit && attempt.rootUserMessageId !== undefined
+        ? { expectedTurnId: attempt.rootUserMessageId, canHandoff: canCommit }
+        : undefined;
     const steerable =
+      (!canCommit || handoff !== undefined) &&
       caps.steer &&
       attempt.generation === caps.generation &&
       attempt.provider === caps.provider &&
@@ -1877,6 +2092,7 @@ export class ChatInputDeliveryCoordinator {
           reason,
           ordinaryFallback,
           refusal,
+          { site: 'not-steerable', rowCanCommit: pairing?.row },
         );
         if (restored) {
           deliveryOwner?.release();
@@ -1902,14 +2118,17 @@ export class ChatInputDeliveryCoordinator {
       ...(attempt.payloadSnapshot ?? row.payload),
       origin: row.origin,
     });
+    const submit = session.submitSteeringInput.bind(session);
     try {
-      result = await session.submitSteeringInput(
-        text,
-        attemptId,
-        rowId,
-        attempt.target,
+      result = await handOffWithPairingCheck(canCommit, () =>
+        submit(text, attemptId, rowId, attempt.target, handoff),
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ChatSendAuthorizationRevokedError) {
+        // Refused before the provider saw it, so it was never sent.
+        releaseTurnBindingSlot(target, rowId);
+        return settleRevokedSteer();
+      }
       // The error is not kept: its message can quote the submitted input.
       deliveryOwner?.retire();
       await this.observe(target, {
@@ -1937,6 +2156,7 @@ export class ChatInputDeliveryCoordinator {
             result.reason,
             ordinaryFallback,
             result.refusal,
+            { site: 'provider-refusal', rowCanCommit: pairing?.row },
           );
           if (restored) {
             deliveryOwner?.release();
@@ -1997,6 +2217,7 @@ export class ChatInputDeliveryCoordinator {
               ordinaryFallback,
               resolution.admission,
               deliveryOwner,
+              pairing?.row,
             );
           })
           .catch(() => {
@@ -2077,6 +2298,8 @@ export class ChatInputDeliveryCoordinator {
     ordinaryFallback: 'restore' | 'requeue',
     result: ChatInputAdmission,
     deliveryOwner?: DelegationDeliveryOwnership,
+    /** A remote row's sender check, re-attached if the row goes back (CAN-7947). */
+    rowCanCommit?: ChatPairingCheck,
   ): Promise<void> {
     if (result.attemptId !== attemptId) return;
 
@@ -2092,7 +2315,11 @@ export class ChatInputDeliveryCoordinator {
             result.reason,
             ordinaryFallback,
             result.refusal,
-            true,
+            {
+              site: 'late-settlement',
+              rowCanCommit,
+              lateSettlement: true,
+            },
           );
           if (restored) {
             deliveryOwner?.release();
@@ -2185,8 +2412,92 @@ export class ChatInputDeliveryCoordinator {
     reason: string,
     ordinaryFallback: 'restore' | 'requeue',
     refusal: ChatInputRefusal | undefined,
-    lateSettlement = false,
+    restore: SteerRestore,
   ): Promise<boolean> {
+    const restoringKey = `${this.key(target)}:${rowId}`;
+    this.steerRestorations.add(restoringKey);
+    try {
+      return await this.restoreRejectedAsOrdinaryOnce(
+        target,
+        rowId,
+        attemptId,
+        epoch,
+        reason,
+        ordinaryFallback,
+        refusal,
+        restore,
+      );
+    } finally {
+      // On 'requeue' the queue restores the row itself, after this returns:
+      // it releases the marker once that restore settles. A late settlement
+      // restores it here instead, so it releases here too (CAN-8550).
+      if (ordinaryFallback === 'restore' || restore.lateSettlement === true)
+        this.releaseSteerRestoration(target, rowId);
+    }
+  }
+
+  /**
+   * The only release of a refused steer's restore marker: by this method on
+   * 'restore', and by the queue once its own restore of a 'requeue' row
+   * settles, on every path (CAN-8550).
+   */
+  releaseSteerRestoration(target: Target, rowId: string): void {
+    this.steerRestorations.delete(`${this.key(target)}:${rowId}`);
+  }
+
+  /**
+   * True while a refused steer is handing this row back, so recovery leaves
+   * its continuation to that restore (CAN-8550).
+   */
+  isRestoringSteer(target: Target, rowId: string): boolean {
+    return this.steerRestorations.has(`${this.key(target)}:${rowId}`);
+  }
+
+  /**
+   * A remote row recovery found with a continuation goes back only under its
+   * sender's live check, which recovery doesn't have. It stays here as not
+   * sent, for Resend or Delete on this computer (CAN-8550).
+   */
+  async settleUncheckedContinuation(
+    target: Target,
+    rowId: string,
+    continuation: { attemptId: string; epoch: number },
+  ): Promise<void> {
+    await this.update(target, (ledger) => ({
+      ...ledger,
+      rows: ledger.rows.map((candidate) => {
+        if (
+          candidate.id !== rowId ||
+          candidate.state !== 'cancelled' ||
+          candidate.ordinaryContinuation?.attemptId !==
+            continuation.attemptId ||
+          candidate.ordinaryContinuation.epoch !== continuation.epoch ||
+          // Stale since recovery read it (a Stop moved the epoch): leave it.
+          validOrdinaryContinuation(ledger, candidate) === undefined
+        )
+          return candidate;
+        const { ordinaryContinuation: _settled, ...rest } = candidate;
+        void _settled;
+        return {
+          ...rest,
+          revision: candidate.revision + 1,
+          reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+        };
+      }),
+    }));
+  }
+
+  private async restoreRejectedAsOrdinaryOnce(
+    target: Target,
+    rowId: string,
+    attemptId: string,
+    epoch: number,
+    reason: string,
+    ordinaryFallback: 'restore' | 'requeue',
+    refusal: ChatInputRefusal | undefined,
+    { rowCanCommit, lateSettlement = false }: SteerRestore,
+  ): Promise<boolean> {
+    if (rowCanCommit && !rowCanCommit()) return false;
     const fallback: { row?: InputRow } = {};
     await this.update(target, (ledger, tab) => {
       fallback.row = undefined;
@@ -2280,20 +2591,41 @@ export class ChatInputDeliveryCoordinator {
         epoch,
         cancelled.origin,
         undefined,
-        continuation
-          ? {
-              ordinaryOnly: true,
-              ...(lateSettlement ? { waitForQueue: true } : {}),
-              continuation,
-            }
-          : lateSettlement
-            ? { waitForQueue: true }
-            : undefined,
+        // Every steer restore runs after its claim released the queue, so it
+        // waits out a queue operation in progress instead of losing the row.
+        {
+          ...(continuation ? { ordinaryOnly: true, continuation } : {}),
+          waitForQueue: true,
+          ...(rowCanCommit ? { canCommit: rowCanCommit } : {}),
+        },
       );
     } catch (error) {
       this.recordRowOutcome(target, cancelled, attemptId, 'rejected-final', {
         refusal,
       });
+      // Its sender was unpaired while the restore waited: never sent, and
+      // the row says so instead of the fallback it didn't get. Only this
+      // restore's own cancellation is relabeled, never a newer attempt's.
+      if (error instanceof ChatSendAuthorizationRevokedError) {
+        await this.update(target, (ledger) => ({
+          ...ledger,
+          rows: ledger.rows.map((candidate) =>
+            ledger.epoch === epoch &&
+            candidate.id === rowId &&
+            candidate.state === 'cancelled' &&
+            candidate.currentAttemptId === cancelled.currentAttemptId &&
+            candidate.revision === cancelled.revision
+              ? // Its continuation goes too, so recovery never requeues it.
+                {
+                  ...withoutContinuation(candidate),
+                  revision: candidate.revision + 1,
+                  reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+                }
+              : candidate,
+          ),
+        }));
+        return false;
+      }
       throw error;
     }
     this.recordRowOutcome(target, cancelled, attemptId, 'rejected-requeued', {
@@ -2893,10 +3225,27 @@ export class ChatInputDeliveryCoordinator {
     }
   }
 
-  async action(envelope: ChatCommandEnvelope): Promise<ChatCommandResult> {
+  async action(
+    envelope: ChatCommandEnvelope,
+    /** The acting remote controller's pairing check (CAN-8457). */
+    canCommit?: ChatPairingCheck,
+    /** Set by a remote controller: the input it re-queues or resends is #11341's remote input. */
+    remoteInput?: boolean,
+  ): Promise<ChatCommandResult> {
     const command = envelope.command;
     if (command.type !== 'chat.input_delivery_action')
       throw new Error('Invalid delivery action');
+    // A remote controller's action writes, re-steers or re-queues the input
+    // only while its pairing holds: checked here, at every ledger commit,
+    // at the steering handoff, and on any row it puts back (CAN-8457).
+    assertChatPairingAuthorized(canCommit);
+    const pairingAtCommit = canCommit
+      ? (): void => assertChatPairingAuthorized(canCommit)
+      : undefined;
+    const markRemote = (
+      request: ChatSendMessageRequest,
+    ): ChatSendMessageRequest =>
+      remoteInput === true ? { ...request, remoteInput: true } : request;
     const target = {
       projectId: envelope.projectId,
       worktreeId: envelope.worktreeId,
@@ -2909,6 +3258,8 @@ export class ChatInputDeliveryCoordinator {
         'external.state_changed',
       );
     this.activeActions.add(actionKey);
+    // A Queue retried under a new command also settles the earlier one's check.
+    let priorQueueCommandId: string | undefined;
     try {
       const tab = await this.tab(target);
       const ledger = tab.inputDelivery;
@@ -2937,6 +3288,7 @@ export class ChatInputDeliveryCoordinator {
           'external.state_changed',
         );
       const epoch = ledger.epoch;
+      priorQueueCommandId = row.queueIntent?.commandId;
       let actionRevision = row.revision;
       if (
         row.payload.projectId !== target.projectId ||
@@ -3001,6 +3353,7 @@ export class ChatInputDeliveryCoordinator {
                   reopenedQuestionId,
                 )
             : [],
+          pairingAtCommit,
         );
       };
       if (
@@ -3046,17 +3399,28 @@ export class ChatInputDeliveryCoordinator {
             new Error('This session cannot safely withdraw the message'),
             'external.state_changed',
           );
+        const claimedPending = row.state === 'pending';
+        const pendingPayload = row.payload;
         if (row.state === 'pending') {
-          const commitBeforeWithdrawal = command.action !== 'queue';
+          // Edit commits its receipt with the checked switch to editing, so
+          // a refused edit never replays as applied (CAN-8457).
+          const commitBeforeWithdrawal = command.action === 'cancel';
+          if (command.action === 'queue' && canCommit)
+            this.queueIntentChecks.set(
+              `${this.key(target)}:${command.rowId}:${envelope.commandId}`,
+              canCommit,
+            );
           await replace(
             (r) => ({
               ...r,
               state: 'cancelling',
               ...(command.action === 'queue'
                 ? {
+                    payload: markRemote(r.payload),
                     queueIntent: {
                       commandId: envelope.commandId,
                       epoch,
+                      remote: canCommit !== undefined,
                     },
                   }
                 : {}),
@@ -3064,6 +3428,32 @@ export class ChatInputDeliveryCoordinator {
             commitBeforeWithdrawal ? receipt : undefined,
           );
           receiptCommitted = commitBeforeWithdrawal;
+        }
+        if (command.action !== 'cancel') {
+          try {
+            assertChatPairingAuthorized(canCommit);
+          } catch (error) {
+            // Unpaired after the claim: nothing is withdrawn, and the input
+            // stays pending as it was (CAN-8457).
+            if (claimedPending)
+              await this.update(target, (current) => ({
+                ...current,
+                rows: current.rows.map((candidate) =>
+                  candidate.id === command.rowId &&
+                  candidate.state === 'cancelling' &&
+                  candidate.currentAttemptId === attempt.id
+                    ? {
+                        ...candidate,
+                        revision: candidate.revision + 1,
+                        state: 'pending',
+                        payload: pendingPayload,
+                        queueIntent: undefined,
+                      }
+                    : candidate,
+                ),
+              }));
+            throw error;
+          }
         }
         const outcome = await session.withdrawSteeringInput(attempt.id);
         if (outcome.kind !== 'withdrawn') {
@@ -3079,22 +3469,32 @@ export class ChatInputDeliveryCoordinator {
               (candidate) => candidate.id === command.rowId,
             );
             if (observed) actionRevision = observed.revision;
-            await this.update(
-              target,
-              (current) => ({
-                ...current,
-                rows: current.rows.map((candidate) =>
-                  candidate.id === command.rowId
-                    ? {
-                        ...candidate,
-                        revision: candidate.revision + 1,
-                        queueIntent: undefined,
-                      }
-                    : candidate,
-                ),
-              }),
-              receipt,
-            );
+            const dropIntent = (current: InputLedger): InputLedger => ({
+              ...current,
+              rows: current.rows.map((candidate) =>
+                candidate.id === command.rowId
+                  ? {
+                      ...candidate,
+                      revision: candidate.revision + 1,
+                      queueIntent: undefined,
+                    }
+                  : candidate,
+              ),
+            });
+            try {
+              await this.update(
+                target,
+                dropIntent,
+                receipt,
+                [],
+                pairingAtCommit,
+              );
+            } catch (error) {
+              // Unpaired meanwhile: the intent still goes, so no later
+              // acknowledgment re-queues the row (CAN-8457).
+              await this.update(target, dropIntent);
+              throw error;
+            }
           }
           return {
             commandId: envelope.commandId,
@@ -3121,6 +3521,7 @@ export class ChatInputDeliveryCoordinator {
               target,
               observedRow,
               observedRow.queueIntent.epoch ?? observedLedger?.epoch ?? epoch,
+              canCommit,
             );
           }
         }
@@ -3139,13 +3540,18 @@ export class ChatInputDeliveryCoordinator {
             new Error('Withdrawal was superseded by provider pickup'),
             'external.state_changed',
           );
-        if (command.action === 'edit')
-          await replace((r) => ({
-            ...r,
-            state: 'editing',
-            draft: r.text,
-            editResubmits: true,
-          }));
+        if (command.action === 'edit') {
+          await replace(
+            (r) => ({
+              ...r,
+              state: 'editing',
+              draft: r.text,
+              editResubmits: true,
+            }),
+            receiptCommitted ? undefined : receipt,
+          );
+          receiptCommitted = true;
+        }
       } else if (command.action === 'edit' && row.state === 'cancelled') {
         await replace(
           (r) => ({
@@ -3209,7 +3615,7 @@ export class ChatInputDeliveryCoordinator {
       }
       if (command.action === 'queue' && !receiptCommitted) {
         const queued = requestWithText(row.payload, row.draft ?? row.text);
-        const queuedRequest = queued.request;
+        const queuedRequest = markRemote(queued.request);
         await this.prepare(queuedRequest, session);
         // Host queue insertion is handled through its canonical persistence hook.
         // Keep the reverse queue import lazy to avoid the coordinator/queue
@@ -3222,6 +3628,7 @@ export class ChatInputDeliveryCoordinator {
           epoch,
           row.origin,
           queued.reopenedQuestionId,
+          ...(canCommit ? ([{ canCommit }] as const) : []),
         );
       } else if (
         command.action === 'resend' ||
@@ -3242,7 +3649,7 @@ export class ChatInputDeliveryCoordinator {
             ? row.text
             : (command.text ?? row.draft ?? row.text),
         );
-        const request = resent.request;
+        const request = markRemote(resent.request);
         const workOwner = await resolveAiCreditsScopeOwner({
           kind: 'work',
           projectId: target.projectId,
@@ -3306,8 +3713,10 @@ export class ChatInputDeliveryCoordinator {
             row.origin,
             resent.reopenedQuestionId,
             command.action === 'resend' && row.state === 'uncertain'
-              ? { allowUncertain: true }
-              : undefined,
+              ? { allowUncertain: true, ...(canCommit ? { canCommit } : {}) }
+              : canCommit
+                ? { canCommit }
+                : undefined,
           );
         } else {
           const caps = session.getSteeringCapabilities();
@@ -3349,6 +3758,16 @@ export class ChatInputDeliveryCoordinator {
             epoch,
             text,
             steeringRead,
+            'restore',
+            () => true,
+            false,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            // The controller resending is also this input's sender: a
+            // refused handoff goes back only under its check (CAN-8457).
+            canCommit ? { actor: canCommit, row: canCommit } : undefined,
           );
         }
       }
@@ -3360,6 +3779,17 @@ export class ChatInputDeliveryCoordinator {
       };
     } finally {
       this.activeActions.delete(actionKey);
+      if (command.action === 'queue')
+        for (const commandId of new Set([
+          envelope.commandId,
+          priorQueueCommandId,
+        ]))
+          if (commandId !== undefined)
+            await this.releaseQueueCheckIfSettled(
+              target,
+              command.rowId,
+              commandId,
+            ).catch(() => undefined);
     }
   }
 }

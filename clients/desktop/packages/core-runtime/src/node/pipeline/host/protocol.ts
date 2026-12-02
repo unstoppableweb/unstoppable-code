@@ -1,5 +1,7 @@
 import {
+  PIPELINE_SANDBOX_WORKER_ERROR_CODES,
   WorkerPipelineExecutionSchema,
+  type PipelineSandboxErrorCode,
   type WorkerPipelineCancelMode,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionResumeParams,
@@ -194,6 +196,7 @@ export type PipelineHostErrorCode =
   | 'not_found'
   | 'model_steps'
   | 'start_failed'
+  | PipelineSandboxErrorCode
   | 'drain_timed_out'
   | 'cancel_failed'
   | 'checkpoint_failed'
@@ -303,10 +306,11 @@ function isOptionalCount(value: unknown, minimum: number): boolean {
   );
 }
 
-const HOST_ERROR_CODES: ReadonlySet<string> = new Set<PipelineHostErrorCode>([
+const HOST_ERROR_CODES: ReadonlySet<string> = new Set([
   'not_found',
   'model_steps',
   'start_failed',
+  ...Object.keys(PIPELINE_SANDBOX_WORKER_ERROR_CODES),
   'drain_timed_out',
   'cancel_failed',
   'checkpoint_failed',

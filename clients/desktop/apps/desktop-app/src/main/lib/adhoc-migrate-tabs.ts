@@ -1,3 +1,4 @@
+import { stripPendingBind } from './remote-turn-pending-bind';
 import { randomUUID } from 'node:crypto';
 import {
   captureWorktreeKeys,
@@ -186,7 +187,7 @@ function migratedModelSettings(
  * attention lifecycle, keeps Claude session continuity (forked on next send),
  * and leaves the Codex thread to an explicit fork.
  */
-function cloneChatTabForMigration(
+export function cloneChatTabForMigration(
   source: PersistedChatTab,
   id: string,
   createdAt: string,
@@ -244,6 +245,11 @@ function cloneChatTabForMigration(
       worktreeId: request.sourceWorktreeId,
       tabId: source.id,
     },
+    // A chat another computer drives stays its until a turn of this
+    // computer's own starts in the copy (CAN-8335).
+    ...(source.remoteTurnLatch !== undefined
+      ? { remoteTurnLatch: source.remoteTurnLatch }
+      : {}),
     ...(source.pluginSelections
       ? { pluginSelections: structuredClone(source.pluginSelections) }
       : {}),
@@ -292,7 +298,8 @@ function cloneChatTabForMigration(
     ),
   };
   if (providerType === 'opencode') prepareOpenCodeVisibleFork(cloned);
-  return cloned;
+  // Fields are listed one by one, but a pending bind never travels (CAN-8423).
+  return stripPendingBind(cloned);
 }
 
 /**

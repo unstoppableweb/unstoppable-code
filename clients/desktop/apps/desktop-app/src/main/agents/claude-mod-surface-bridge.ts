@@ -9,6 +9,7 @@ import {
   validateExtensionUiTree,
   type ClaudeModComposerAnswer,
   type ClaudeModComposerRequest,
+  type ClaudeModSurfaceRelayedUpdate,
   type ClaudeModPaneRoster,
   type ClaudeModSurfaceCommand,
   type ClaudeModSurfaceCommandArgs,
@@ -47,6 +48,27 @@ export interface ClaudeModUiHost {
 /** Installs (or, with `undefined`, removes) the session query's UI host. */
 export type ClaudeModSetUiHost = (host: ClaudeModUiHost | undefined) => void;
 
+/**
+ * Another client a person can use a chat's composer in (the paired web
+ * Portal), as the host adapter its commands arrive through describes it.
+ * The desktop's own windows are not one: they are the fallback.
+ */
+export interface ClaudeModComposerClient {
+  /** The same for one connection; an answer counts only from the client asked. */
+  readonly id: string;
+  /**
+   * Sends one composer request or withdrawal to the client at once; false
+   * when it can no longer be reached.
+   */
+  readonly send: (
+    chat: ClaudeModSurfaceChat,
+    push: Extract<
+      ClaudeModSurfaceRelayedUpdate,
+      { kind: 'composer-request' | 'composer-withdraw' }
+    >,
+  ) => boolean;
+}
+
 /** The requests this client answers, as `ui_attach.answers` names them. */
 const COMPOSER_ANSWERS = [
   'ui_copy',
@@ -56,6 +78,18 @@ const COMPOSER_ANSWERS = [
 ] as const;
 /** A window's answer must reach the CLI inside its 5 s. */
 const COMPOSER_ANSWER_MS = 3000;
+/**
+ * How long a request waits on another client the person used last before
+ * the desktop's windows are asked instead (decision D-M3).
+ */
+const CLIENT_FALLBACK_MS = 2000;
+/** After a fallback, the windows' answer must still beat the CLI's 5 s. */
+const FALLBACK_ANSWER_MS = 2500;
+/**
+ * How long another client may act on a request after it arrives: the
+ * answer still has to travel back before the fallback fires.
+ */
+const CLIENT_DEADLINE_MS = 1000;
 /**
  * A window drops a request it gets after this long, so a fill the bridge
  * has already answered as refused never lands.
@@ -84,6 +118,63 @@ function chatKey(chat: ClaudeModSurfaceChat): string {
   return [chat.projectId, chat.worktreeId, chat.chatId].join(SITE_SEPARATOR);
 }
 
+/** Another client's composer, as its `composer-use` named it. */
+interface ComposerUser {
+  readonly client: ClaudeModComposerClient;
+  readonly answererId: string;
+}
+
+/**
+ * Each chat's composer the person used last in another client, kept apart
+ * from the chat's bridge: the place outlives a session that ends, and a use
+ * reported between sessions still counts. A chat missing here was last used
+ * on the desktop, or never.
+ */
+const composerUsers = new Map<string, ComposerUser>();
+/** How many chats' places are kept, the most recently used kept. */
+const COMPOSER_USERS_KEPT = 256;
+
+/** Both Mod flags are on: the surface's and admission's. */
+function claudeModFlagsOn(): boolean {
+  const flags = getFeatureFlagService();
+  return (
+    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key) &&
+    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key)
+  );
+}
+
+/**
+ * Where a chat's next composer requests go: the client the person used the
+ * composer in last, or (`client` omitted) the desktop's windows. A client
+ * that stops showing the composer gives its place back to the desktop's.
+ * A use reported while a Mod flag is off counts for nothing.
+ */
+function useComposer(
+  chat: ClaudeModSurfaceChat,
+  inUse: boolean,
+  answererId: string,
+  client: ClaudeModComposerClient | undefined,
+): void {
+  if (!claudeModFlagsOn()) return;
+  const key = chatKey(chat);
+  const current = composerUsers.get(key);
+  if (inUse) {
+    composerUsers.delete(key);
+    if (client === undefined) return;
+    composerUsers.set(key, { client, answererId });
+    for (const old of composerUsers.keys()) {
+      if (composerUsers.size <= COMPOSER_USERS_KEPT) break;
+      composerUsers.delete(old);
+    }
+  } else if (
+    client !== undefined &&
+    current?.client.id === client.id &&
+    current.answererId === answererId
+  ) {
+    composerUsers.delete(key);
+  }
+}
+
 /** The live bridge of a chat's Claude session, for the person's commands. */
 export function claudeModSurfaceBridgeFor(
   chat: ClaudeModSurfaceChat,
@@ -98,12 +189,23 @@ export function claudeModSurfaceBridgeFor(
  */
 export async function runClaudeModSurfaceCommand(
   args: ClaudeModSurfaceCommandArgs,
+  /** The client it came from; omitted for the desktop's own windows. */
+  client?: ClaudeModComposerClient,
 ): Promise<void> {
   const { command, ...chat } = args;
   validateId(chat.projectId, 'project id');
   validateId(chat.worktreeId, 'worktree id');
   validateId(chat.chatId, 'chat id');
-  await claudeModSurfaceBridgeFor(chat)?.command(command);
+  // Counts with or without a live session: the chat's next one asks there.
+  if (command.kind === 'composer-use') {
+    useComposer(chat, command.inUse, command.answererId, client);
+    return;
+  }
+  const bridge = claudeModSurfaceBridgeFor(chat);
+  // A desktop window's command comes from no other client.
+  await (client === undefined
+    ? bridge?.command(command)
+    : bridge?.command(command, client));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,11 +253,13 @@ export class ClaudeModSurfaceBridge {
     string,
     { readonly columns: number; readonly rows: number }
   >();
-  /** Composer requests a window has yet to answer, by request id. */
+  /** Composer requests not answered yet, by request id. */
   private readonly asks = new Map<
     string,
     {
       readonly kind: ClaudeModComposerRequest['kind'];
+      /** The client asked now; `null` for the desktop's windows. */
+      readonly askedId: () => string | null;
       readonly finish: (answer: ClaudeModComposerAnswer | null) => void;
     }
   >();
@@ -226,11 +330,28 @@ export class ClaudeModSurfaceBridge {
     else if (this.early.length < EARLY_PUSH_LIMIT) this.early.push(push);
   }
 
-  /** What the person did on the chat's surface; ignored outside M2. */
-  async command(command: ClaudeModSurfaceCommand): Promise<void> {
+  /**
+   * What the person did on the chat's surface, in the desktop's windows or
+   * in `client`; ignored outside M2.
+   */
+  async command(
+    command: ClaudeModSurfaceCommand,
+    client?: ClaudeModComposerClient,
+  ): Promise<void> {
     if (command.kind === 'composer-answer') {
       const ask = this.asks.get(command.requestId);
-      if (ask?.kind === command.answer.kind) ask.finish(command.answer);
+      // Only from where the request is now: a late answer from a client
+      // the bridge has fallen back from is dropped.
+      if (
+        ask?.kind === command.answer.kind &&
+        ask.askedId() === (client?.id ?? null)
+      ) {
+        ask.finish(command.answer);
+      }
+      return;
+    }
+    if (command.kind === 'composer-use') {
+      useComposer(this.chat, command.inUse, command.answererId, client);
       return;
     }
     if (command.kind === 'pane-resize') {
@@ -390,10 +511,12 @@ export class ClaudeModSurfaceBridge {
     this.initialized = false;
   }
 
-  /** The session ended: stop drawing and forget the chat's bridge. */
   /**
-   * Asks the window showing the chat to answer a Mod's composer request;
-   * `null` when no window answers in time, or the surface ends meanwhile.
+   * Asks the composer the person used last to answer a Mod's composer
+   * request: another client's first when it was used last, then, if it
+   * has not answered in 2 s, the desktop window showing the chat. A fill or
+   * a copy always goes to the desktop window at once. `null` when nothing
+   * answers in time, or the surface ends meanwhile.
    */
   private askComposer(
     request: ClaudeModComposerRequest,
@@ -401,27 +524,71 @@ export class ClaudeModSurfaceBridge {
   ): Promise<ClaudeModComposerAnswer | null> {
     if (!this.surface || signal.aborted) return Promise.resolve(null);
     const requestId = randomUUID();
+    const key = chatKey(this.chat);
+    // Owner decision (canopy#56): the Portal keeps every surface event in
+    // plaintext, so a Mod's fill or copy text never goes to another client.
+    const user =
+      request.kind === 'fill' || request.kind === 'copy'
+        ? null
+        : (composerUsers.get(key) ?? null);
     return new Promise((resolve) => {
+      /** The client asked now; `null` once the desktop's windows are. */
+      let asked: ClaudeModComposerClient | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const withdraw = (): void => {
+        if (asked === null) {
+          this.send({ kind: 'composer-withdraw', requestId });
+        } else {
+          asked.send(this.chat, { kind: 'composer-withdraw', requestId });
+        }
+      };
       const finish = (answer: ClaudeModComposerAnswer | null): void => {
         clearTimeout(timer);
         signal.removeEventListener('abort', abandon);
         this.asks.delete(requestId);
-        // Given up: a window that has not acted on it yet must not.
-        if (answer === null) {
-          this.send({ kind: 'composer-withdraw', requestId });
-        }
+        // Given up: a composer that has not acted on it yet must not.
+        if (answer === null) withdraw();
         resolve(answer);
       };
       const abandon = (): void => finish(null);
-      const timer = setTimeout(abandon, COMPOSER_ANSWER_MS);
+      const askWindows = (answerMs: number): void => {
+        clearTimeout(timer);
+        asked = null;
+        timer = setTimeout(abandon, answerMs);
+        this.send({
+          kind: 'composer-request',
+          requestId,
+          request,
+          expiresAt: Date.now() + COMPOSER_DEADLINE_MS,
+        });
+      };
       signal.addEventListener('abort', abandon, { once: true });
-      this.asks.set(requestId, { kind: request.kind, finish });
-      this.send({
-        kind: 'composer-request',
-        requestId,
-        request,
-        expiresAt: Date.now() + COMPOSER_DEADLINE_MS,
+      this.asks.set(requestId, {
+        kind: request.kind,
+        askedId: () => asked?.id ?? null,
+        finish,
       });
+      const reached =
+        user !== null &&
+        user.client.send(this.chat, {
+          kind: 'composer-request',
+          requestId,
+          request,
+          expiresInMs: CLIENT_DEADLINE_MS,
+          answererId: user.answererId,
+        });
+      if (user === null || !reached) {
+        askWindows(COMPOSER_ANSWER_MS);
+        return;
+      }
+      asked = user.client;
+      timer = setTimeout(() => {
+        // Gone quiet: the client loses its place until it is used again,
+        // so the next request does not wait on it too.
+        withdraw();
+        if (composerUsers.get(key) === user) composerUsers.delete(key);
+        askWindows(FALLBACK_ANSWER_MS);
+      }, CLIENT_FALLBACK_MS);
     });
   }
 
@@ -483,6 +650,7 @@ export class ClaudeModSurfaceBridge {
     },
   };
 
+  /** The session ended: stop drawing and forget the chat's bridge. */
   close(): void {
     if (bridges.get(chatKey(this.chat)) === this) {
       bridges.delete(chatKey(this.chat));

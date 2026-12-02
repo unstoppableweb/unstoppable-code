@@ -968,9 +968,9 @@ export const ACTIVITY_GALLERY_SECTIONS: readonly ActivityGallerySection[] = [
       {
         id: 'empty',
         label: 'Action only',
-        note: 'The whole card imports an attachment.',
+        note: 'The whole card adds attachments.',
         presentation: 'action-only',
-        title: 'Import attachment',
+        title: 'Add attachments',
         action: 'import',
         actionTargetStateId: 'uploading',
       },

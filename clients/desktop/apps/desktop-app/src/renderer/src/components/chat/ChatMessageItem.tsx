@@ -94,7 +94,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       ),
     });
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // A custom Bot's Primary chat puts its glyph beside each reply (BOTS-09).
+  // A Bot's Primary chat puts its glyph beside each reply (BOTS-09).
   const botReplyGlyph = useBotReplyGlyph();
   const wake = message.blocks[0];
   if (message.role === 'system' && wake?.type === 'wake_boundary') {

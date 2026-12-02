@@ -17,6 +17,11 @@ export interface SettingsSearchFacts {
   readonly digests: boolean;
   /** This host can turn emails about installed items on and off. */
   readonly installUpdateEmails: boolean;
+  /**
+   * This host can turn artifact share emails on and off and shared artifacts
+   * are on. Approximate: the row also needs its server read to answer.
+   */
+  readonly artifactShareEmails: boolean;
   /** Organization projects are on (the personal projects row). */
   readonly orgProjects: boolean;
   /** The Feed is on (the "Agents add to the Feed" row). */
@@ -32,6 +37,8 @@ export interface SettingsSearchFacts {
   readonly macOS: boolean;
   /** Dictation runs on this computer. */
   readonly dictation: boolean;
+  /** Voice features are on: the Voice tab, which then holds Dictation. */
+  readonly voice: boolean;
   /** The operating system lets the app open at sign-in. */
   readonly launchAtLogin: boolean;
   /** A tip or the plan hint was retired, so there are tips to show again. */

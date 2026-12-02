@@ -82,11 +82,11 @@ export function isBotPrimaryAlias(chatId: string | undefined): boolean {
 
 /**
  * The Bot's current Primary from the loaded registry snapshot, or `null` when
- * the Bot has none: the default Bot (its Primary exists once Bots are on,
- * BOTS-20 slice 1, but it is addressed only from slice 2), an unknown or deleted
- * Bot, a custom Bot not yet repaired, or any custom Bot while the Bots
- * experiment is off. Synchronous: callers on an async path await
- * `ensureBotRegistryLoaded()` first.
+ * the Bot has none: an unknown or deleted Bot, a Bot whose Primary is not
+ * named yet (a custom Bot not yet repaired, the Orchestrator before its
+ * startup provisioning), or any Bot, the Orchestrator included, while the
+ * Bots experiment is off (BOTS-20 slice 3). Synchronous: callers on an async
+ * path await `ensureBotRegistryLoaded()` first.
  */
 export function readBotPrimary(botId: string): BotPrimary | null {
   if (!isBotId(botId) || !isBotsExperimentEnabled()) return null;
@@ -95,7 +95,6 @@ export function readBotPrimary(botId: string): BotPrimary | null {
     .find((candidate) => candidate.botId === botId);
   if (
     record === undefined ||
-    record.kind !== 'custom' ||
     record.deletedAt !== null ||
     record.primaryChatId === null
   )
@@ -248,9 +247,10 @@ export function isTombstonedBotPrimaryScope(
 /**
  * The one rule for a bot address's `taskId: 'home'` (owner decision on
  * canopy#22, 2026-11-17): `home` is a reserved task ID that names the Bot's
- * Primary scope, checked before Tasks. It is accepted only for a custom Bot
- * that has a Primary (gated); `bots.list_tasks` never lists it; every other
- * unknown task ID stays `not_found`. Change the rule here only.
+ * Primary scope, checked before Tasks. It is accepted only for a Bot that has
+ * a Primary (gated; the Orchestrator's too since BOTS-20 slice 3);
+ * `bots.list_tasks` never lists it; every other unknown task ID stays
+ * `not_found`. Change the rule here only.
  */
 export function isBotPrimaryScopeTask(botId: string, taskId: string): boolean {
   return taskId === BOT_PRIMARY_SCOPE_ID && readBotPrimary(botId) !== null;

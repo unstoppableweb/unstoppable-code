@@ -3,6 +3,7 @@ import {
   CUSTOMIZE_DISCOVERY_EXPERIMENT,
   STEER_BY_DEFAULT_EXPERIMENT,
   EARLY_ACCESS_EXPERIMENT_ID,
+  LOCAL_SANDBOX_EXPERIMENT_ID,
   ORCHESTRATOR_PAGE_EXPERIMENT_ID,
   BOTS_EXPERIMENT_ID,
   isLabsExperimentId,
@@ -45,6 +46,16 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key,
     requiresEarlyAccess: false,
   },
+  {
+    id: LOCAL_SANDBOX_EXPERIMENT_ID,
+    name: 'Local sandbox',
+    description:
+      'Save your Local sandbox preference. This setting does not restrict local agents yet.',
+    pages: [],
+    sidebarKeys: [],
+    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsLocalSandbox.key,
+    requiresEarlyAccess: false,
+  },
 
   {
     id: 'sidebar',
@@ -57,16 +68,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     requiresEarlyAccess: false,
   },
 
-  {
-    id: 'activity-card',
-    name: 'Chat activity card',
-    description:
-      'Show Activity beside the chat and keep new chats in the main chat group.',
-    pages: [],
-    sidebarKeys: [],
-    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsActivityCard.key,
-    requiresEarlyAccess: false,
-  },
   {
     // Desktop only, so not in WEB_LABS_EXPERIMENTS. Portal follows the
     // account's choice (WEB_FOLLOWED_LABS_EXPERIMENTS) as the Bots
@@ -328,6 +329,7 @@ export const labsExperimentsSnapshotSchema = z
         });
       const resolved = snapshot.ready
         ? resolveLabsExperiment({
+            experimentId: entry.id,
             availability: entry.availability,
             choice: entry.choice,
             earlyAccessEnabled: snapshot.earlyAccessEnabled,

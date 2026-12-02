@@ -109,6 +109,11 @@ import { ScheduleMessageModal } from '@/components/chat/ScheduleMessageModal';
 import { AttachmentPillCarousel } from '@/components/chat/AttachmentPillCarousel';
 import { VoiceInputButton } from '@/components/shared/VoiceInputButton';
 import { VoiceDictationErrorModal } from '@/components/shared/VoiceDictationErrorModal';
+import {
+  ComposerVoiceModeButton,
+  ComposerVoiceModeRow,
+  useComposerVoiceMode,
+} from '@canopy/ui-app/voice';
 import { ComposerPlusMenu } from '@/components/shared/ComposerPlusMenu';
 import { LinearTicketPickerModal } from '@/components/shared/linear/LinearTicketPickerModal';
 import { isHomeCloudTarget } from './homeScope';
@@ -809,8 +814,11 @@ export function HomeComposerControls({
     branchTarget,
   );
 
+  // Cloud targets take their own path above the gate; files for this
+  // computer need no account.
   const filesGuestGate = useDesktopFilesGuestGate(
     `${workspaceId}/${branchTargetKey}`,
+    { requireAccount: false },
   );
   async function handleImportAttachments(): Promise<void> {
     if (cloudTarget) {
@@ -957,6 +965,22 @@ export function HomeComposerControls({
   // Dictation owns the box's bottom row while it runs (see VoiceRecordingRow).
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
+  // Voice mode on Home (CAN-8468): there is no chat yet, so the first
+  // finished turn is sent as Home sends typed text, and voice mode carries
+  // on in the chat it opens. Not for a cloud task, whose chat isn't on this
+  // computer.
+  const voiceMode = useComposerVoiceMode(null, !cloudTarget);
+  const voiceModeActive = voiceMode?.active === true && !voiceRecording;
+  const voiceModeClient = voiceMode?.voice.voiceMode;
+  useEffect(() => {
+    if (!voiceModeClient) return undefined;
+    return voiceModeClient.onHomeTurn((text) => {
+      voiceTarget.commitFinal(text);
+      onEditorExternallyChanged();
+      voiceModeClient.continueInNextChat();
+      onSend();
+    });
+  }, [voiceModeClient, voiceTarget, onEditorExternallyChanged, onSend]);
   useEffect(() => {
     if (!voiceRecording) return undefined;
     onVoiceRecordingChange?.(true);
@@ -1124,7 +1148,9 @@ export function HomeComposerControls({
 
       {/* Dictation replaces the whole toolbar, as in the chat composer, so
           the recording row spans the box and its waveform fills the gap. */}
-      {voiceRecording ? (
+      {voiceModeActive && voiceMode !== null ? (
+        <ComposerVoiceModeRow voiceMode={voiceMode} />
+      ) : voiceRecording ? (
         <VoiceRecordingRow
           readLevel={voice.readLevel}
           listeningSince={voice.listeningSince}
@@ -1372,6 +1398,12 @@ export function HomeComposerControls({
                 preparing={speechModelPrompt.preparing}
               />
             )}
+            {voiceMode !== null ? (
+              <ComposerVoiceModeButton
+                voiceMode={voiceMode}
+                disabled={disabled}
+              />
+            ) : null}
             <ComposerSendButton
               kind="send"
               onSend={onSend}

@@ -5,6 +5,10 @@ import {
   ApprovalFileChangePreview,
   Button,
   ChatCopyAction,
+  ChatReadAloudAction,
+  ChatVoiceTurn,
+  VoiceModeButton,
+  VoiceModeComposerRow,
   ComposerIconButton,
   MessageEditBadge,
   MessageEditCancelSave,
@@ -216,6 +220,162 @@ export function ChatCopyActionSheet(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Long text (copies all of it)">
           <ChatCopyAction text={numbered('A long reply line', 400)} />
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+/** A live specimen: the button cycles idle → playing → idle when pressed. */
+function ReadAloudToggleSpecimen(): JSX.Element {
+  const [playing, setPlaying] = useState(false);
+  return (
+    <ChatReadAloudAction
+      state={playing ? { phase: 'playing' } : { phase: 'idle' }}
+      onToggle={() => setPlaying((current) => !current)}
+    />
+  );
+}
+
+export function ChatReadAloudActionSheet(): JSX.Element {
+  const noop = (): void => undefined;
+  return (
+    <SpecimenPanel title="Read aloud action">
+      <SpecimenGrid min={260}>
+        <SpecimenCell label="Idle (press to toggle playing)">
+          <ReadAloudToggleSpecimen />
+        </SpecimenCell>
+        <SpecimenCell label="Getting ready, before the first progress">
+          <ChatReadAloudAction
+            state={{ phase: 'preparing', percent: null }}
+            onToggle={noop}
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Downloading the voices, 40%">
+          <ChatReadAloudAction
+            state={{ phase: 'preparing', percent: 40 }}
+            onToggle={noop}
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Starting the engine">
+          <ChatReadAloudAction state={{ phase: 'loading' }} onToggle={noop} />
+        </SpecimenCell>
+        <SpecimenCell label="Playing (the button stops it)">
+          <ChatReadAloudAction state={{ phase: 'playing' }} onToggle={noop} />
+        </SpecimenCell>
+        <SpecimenCell label="Failed, long reason">
+          <ChatReadAloudAction
+            state={{
+              phase: 'failed',
+              message:
+                "Couldn't get the voice ready. This local-only build blocks download.moonshine.ai. Add it to allowedHosts in local-only.json, then try again.",
+            }}
+            onToggle={noop}
+          />
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+/** A live specimen: the button turns voice mode on and off when pressed. */
+function VoiceModeToggleSpecimen(): JSX.Element {
+  const [active, setActive] = useState(false);
+  return (
+    <VoiceModeButton
+      active={active}
+      onToggle={() => setActive((current) => !current)}
+    />
+  );
+}
+
+export function VoiceModeControlsSheet(): JSX.Element {
+  const noop = (): void => undefined;
+  const level = (): number => 0.5;
+  const row = (
+    phase: Parameters<typeof VoiceModeComposerRow>[0]['phase'],
+    liveText = '',
+    percent: number | null = null,
+  ): JSX.Element => (
+    <VoiceModeComposerRow
+      phase={phase}
+      percent={percent}
+      liveText={liveText}
+      readLevel={level}
+      onInterrupt={noop}
+      onMutedChange={noop}
+      onStop={noop}
+    />
+  );
+  return (
+    <SpecimenPanel title="Voice mode">
+      <SpecimenGrid min={260}>
+        <SpecimenCell label="Button, off (press to toggle)">
+          <VoiceModeToggleSpecimen />
+        </SpecimenCell>
+        <SpecimenCell label="Button, on">
+          <VoiceModeButton active onToggle={noop} />
+        </SpecimenCell>
+        <SpecimenCell label="Button, ended early (tip says why)">
+          <VoiceModeButton
+            active={false}
+            failure="Microphone access is off for this app. Turn it on in System Settings, then try again."
+            onToggle={noop}
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Button, disabled">
+          <VoiceModeButton active={false} disabled onToggle={noop} />
+        </SpecimenCell>
+      </SpecimenGrid>
+      <SpecimenGrid min={520}>
+        <SpecimenCell label="Row, getting ready">
+          {row('preparing')}
+        </SpecimenCell>
+        <SpecimenCell label="Row, downloading 40%">
+          {row('preparing', '', 40)}
+        </SpecimenCell>
+        <SpecimenCell label="Row, starting">{row('starting')}</SpecimenCell>
+        <SpecimenCell label="Row, listening">{row('listening')}</SpecimenCell>
+        <SpecimenCell label="Row, live words">
+          {row('listening', "Wow, that's really, really amazing.")}
+        </SpecimenCell>
+        <SpecimenCell label="Row, long live words">
+          {row(
+            'listening',
+            'Can you look at the settings page and add a dark mode toggle next to the theme picker, then make sure it remembers the choice after a restart?',
+          )}
+        </SpecimenCell>
+        <SpecimenCell label="Row, thinking">{row('thinking')}</SpecimenCell>
+        <SpecimenCell label="Row, speaking (Stop talking)">
+          {row('speaking')}
+        </SpecimenCell>
+        <SpecimenCell label="Row, muted">{row('muted')}</SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+export function ChatVoiceTurnSheet(): JSX.Element {
+  return (
+    <SpecimenPanel title="Voice turn">
+      <SpecimenGrid min={420}>
+        <SpecimenCell label="The person's turn">
+          <ChatVoiceTurn
+            speaker="user"
+            text="Hey, I just wanted to try out this voice mode."
+          />
+        </SpecimenCell>
+        <SpecimenCell label="The voice agent's reply">
+          <ChatVoiceTurn
+            speaker="agent"
+            text="Hello, lovely to hear from you! Voice mode's all set. What would you like to try first?"
+          />
+        </SpecimenCell>
+        <SpecimenCell label="A handoff, long text">
+          <ChatVoiceTurn
+            speaker="agent"
+            text="On it. I've handed that to the chat's agent. It's adding a dark mode toggle to the settings page and will make sure the choice is remembered after a restart, and I'll tell you when it's done."
+          />
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

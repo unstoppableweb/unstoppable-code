@@ -977,6 +977,32 @@ export function runAgentActionConformance<H>(
   }
 
   t.describe('experiments preference contract', () => {
+    t.it('reads the Local sandbox choice without a write', async () => {
+      const current = await session();
+      const action = {
+        type: 'experiments.get_choice',
+        experimentId: 'local-sandbox',
+      };
+      const read = await current.dispatch(action);
+      if (!current.supports(action.type)) {
+        checkErrorCode(read, ['unsupported_action'], 'desktop-only choice');
+        return;
+      }
+      check(at(read.json, 'ok') === true, 'experiment read succeeds');
+      checkEqual(
+        at(read.json, 'result', 'experimentId'),
+        action.experimentId,
+        'read identifies the experiment',
+      );
+      checkEqual(at(read.json, 'result', 'storedChoice'), null, 'unset choice');
+      checkEqual(
+        at(read.json, 'result', 'effectiveEnabled'),
+        false,
+        'effective choice',
+      );
+      const rejected = await current.dispatch({ ...action, enabled: true });
+      check(rejected.result.isError === true, 'read refuses a write payload');
+    });
     t.it(
       'validates the portable payload, preserves historical receipts, and refuses unsupported hosts',
       async () => {

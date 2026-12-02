@@ -1111,6 +1111,8 @@ async function startPreparedHookChatWithScopeLease(
             {
               getWindow: prepared.getWindow,
               executionContext: prepared.executionContext,
+              // A hook's prompt is main's own: it decides no turn's origin.
+              initialPromptOrigin: 'main',
             },
           );
           await recordClaim(claims.recordAccepted(claimId, claimIds));

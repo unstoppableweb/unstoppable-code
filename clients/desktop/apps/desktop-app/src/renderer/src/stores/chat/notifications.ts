@@ -1,8 +1,17 @@
 // Unread-chat toasts, OS notifications, and delayed Claude unread
 // notification scheduling. Owns the delayed-notification timer registry.
-import { CHAT_LABEL, ORCHESTRATOR_LABEL, chatTabLabel } from '@canopy/protocol';
+import {
+  CHAT_LABEL,
+  ORCHESTRATOR_LABEL,
+  UNNAMED_BOT_LABEL,
+  chatTabLabel,
+} from '@canopy/protocol';
 import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { botChatName } from './bot-chat-names';
 import {
   getUnreadChatFallbackMessage,
   getUnreadChatLabel,
@@ -357,6 +366,14 @@ export function tabsStillNeedAttention(tabs: ChatTab[]): boolean {
   );
 }
 
+/**
+ * "a Bot" reads "A Bot" where it starts a title or a sentence. A Bot's own
+ * name is user-authored and shows as written.
+ */
+function sentenceStart(name: string): string {
+  return name === UNNAMED_BOT_LABEL ? 'A Bot' : name;
+}
+
 export function getUnreadChatToastContext(
   options: UnreadChatToastOptions,
   {
@@ -383,16 +400,18 @@ export function getUnreadChatToastContext(
   // then the raw title callers pass.
   const chatTitle = tab ? chatTabLabel(tab) : options.chatTitle;
   if (isBotProjectId(options.projectId)) {
+    // A custom Bot's chat names that Bot, not the Orchestrator (CAN-8615).
+    const botName = botChatName(options.projectId);
     const chatLabel = getUnreadChatLabel(chatTitle);
     const message = options.agentResponsePreview
-      ? `${ORCHESTRATOR_LABEL}${chatLabel}: ${options.agentResponsePreview}`
+      ? `${sentenceStart(botName)}${chatLabel}: ${options.agentResponsePreview}`
       : getUnreadChatFallbackMessage({
           reason: options.reason,
           chatLabel,
-          worktreeName: ORCHESTRATOR_LABEL,
-          isAppAdvisor: true,
+          worktreeName: botName,
+          isAppAdvisor: options.projectId === APP_ADVISOR_PROJECT_ID,
         });
-    return { project: undefined, worktreeName: ORCHESTRATOR_LABEL, message };
+    return { project: undefined, worktreeName: botName, message };
   }
 
   if (options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
@@ -810,8 +829,16 @@ export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
   };
   if (isBotProjectId(target.projectId)) {
     // No projectId: githubStore titles the OS notification "Orchestrator" only
-    // for chat toasts without one.
-    return { meta: { workspaceName: ORCHESTRATOR_LABEL }, onClick };
+    // for chat toasts without one. A custom Bot's toast is titled with its
+    // own name (CAN-8615).
+    const botName = botChatName(target.projectId);
+    return {
+      meta:
+        target.projectId === APP_ADVISOR_PROJECT_ID
+          ? { workspaceName: ORCHESTRATOR_LABEL }
+          : { workspaceName: botName, title: sentenceStart(botName) },
+      onClick,
+    };
   }
   // Plan-explore and code-review chats live under synthetic scopes, so point
   // the toast's worktree target at the real worktree. This makes the toast
@@ -903,7 +930,9 @@ function deliverChatActivityNotification(
   const raised = raisedUnderCurrentAccount(options);
 
   maybeFireOsNotification({
-    title: isBotToast ? ORCHESTRATOR_LABEL : CHAT_LABEL,
+    title: isBotToast
+      ? sentenceStart(botChatName(options.projectId))
+      : CHAT_LABEL,
     body,
     category: 'Chat',
     ...(isBotToast

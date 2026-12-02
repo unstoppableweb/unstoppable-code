@@ -4,6 +4,7 @@ import {
   type DesktopInstrumentationConfig,
 } from './config';
 import { redactText, redactUrl } from './privacy';
+import { redactUrlQueries } from './privacy';
 import { normalizePostHogEmailDomain } from './posthog-account';
 import { POSTHOG_CLICK_EVENTS } from './client/posthog-autocapture-options';
 import { POSTHOG_HEATMAP_DATA_PROPERTY } from './client/posthog-heatmaps';
@@ -186,6 +187,7 @@ function sanitizeValue(
       // markers are stable on a second pass. No provider-specific patterns.
       return redactUrl(redactText(redactUrl(maskedValue)));
     }
+    if (key === 'url') return redactText(redactUrlQueries(maskedValue));
     return redactText(maskedValue);
   }
   if (value === null || typeof value === 'number' || typeof value === 'boolean')
@@ -432,6 +434,10 @@ function sanitizeExceptionEntry(
     if (typeof entry.type === 'string') result.type = redactText(entry.type);
     if (typeof entry.value === 'string')
       result.value = truncateExceptionText(redactText(entry.value));
+    if (typeof entry.value === 'string')
+      result.value = truncateExceptionText(
+        redactText(redactUrlQueries(entry.value)),
+      );
   }
   if (isRecord(entry.mechanism)) {
     const mechanism: Record<string, unknown> = {};
@@ -497,6 +503,10 @@ function sanitizePostHogExceptionProperties(
       ? '[redacted]'
       : truncateExceptionText(redactText(message));
   }
+  if (typeof message === 'string' && !textReplaced)
+    exceptionProperties.$exception_message = truncateExceptionText(
+      redactText(redactUrlQueries(message)),
+    );
   const level = properties.$exception_level;
   if (typeof level === 'string') exceptionProperties.$exception_level = level;
   const fingerprint = properties.$exception_fingerprint;

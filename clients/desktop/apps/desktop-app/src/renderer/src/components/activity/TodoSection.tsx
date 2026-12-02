@@ -64,11 +64,20 @@ export function useTodoHeaderChrome(scope?: {
   };
 }
 
-export function TodoSection(): JSX.Element {
-  const headerChrome = useTodoHeaderChrome();
+/**
+ * The section's own task: the panel's binding, which names a task on
+ * another computer too (CAN-7777), never only the selected task.
+ */
+export function TodoSection({
+  projectId,
+  worktreeId,
+}: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): JSX.Element {
+  const headerChrome = useTodoHeaderChrome({ projectId, worktreeId });
   const title = useEarlyAccessTitle('Agent Tasks');
-  const sel = useChatStore((s) => s.selectedWorktree);
-  const selectedKey = sel ? `${sel.projectId}/${sel.worktreeId}` : null;
+  const selectedKey = `${projectId}/${worktreeId}`;
   const currentTodos = useActiveChatTabRenderState(
     selectedKey,
     ({ tab }) => tab?.currentTodos,

@@ -155,16 +155,12 @@ export interface OrganizationSettingsSubtabAccess {
   /** The viewer meets the organization's statistics role threshold. */
   readonly canViewUsageStats: boolean;
   /**
-   * The GitHub App is connected, or `null` when the caller does not know.
-   * While the organization is lapsed, Integrations stays only to disconnect:
-   * it shows when connected or unknown, so a connection is never stranded.
-   */
-  readonly githubConnected: boolean | null;
-  /**
    * The viewer manages members' outside agents here (the host supplies the
    * card, the viewer is an OWNER, the organization is not Personal).
    */
   readonly externalAgentsPolicy: boolean;
+  /** The viewer's Personal organization, whose only page is AI gateway. */
+  readonly personal: boolean;
 }
 
 /**
@@ -175,11 +171,12 @@ export interface OrganizationSettingsSubtabAccess {
  * one rule; the server stays the enforcement boundary.
  *
  * - Billing is reachable while lapsed: it is the one page that undoes a lapse.
- * - Integrations stays while lapsed only to disconnect an existing connection,
- *   since connecting is refused.
+ * - Integrations (the GitHub App and the organization's shared connections,
+ *   merged with Connectors in CAN-8437) shows to owners and admins only: they
+ *   manage what the organization holds; members use it through projects. It
+ *   stays while lapsed, as Connectors did, so nothing is stranded.
  * - Policies stays while lapsed only for the outside-agents card.
- * - Connectors shows to owners and admins only (CAN-6245): they manage the
- *   connections the organization holds; members use them through projects.
+ * - Personal gets only AI gateway, its owner's account gateway.
  * - Project defaults shows to every member: owners and admins change them,
  *   members read them (CAN-6237). It stays while lapsed, since the defaults
  *   keep loading and an admin must still be able to turn one off.
@@ -187,6 +184,9 @@ export interface OrganizationSettingsSubtabAccess {
 export function visibleOrganizationSettingsSubtabs(
   access: OrganizationSettingsSubtabAccess,
 ): OrganizationSettingsSubtab[] {
+  // Personal's other pages run team operations that refuse it.
+  if (access.personal)
+    return canAccessAiGatewaySettings(access) ? ['ai-gateway'] : [];
   const canEdit = canEditOrg(access.viewerRole);
   const healthy = !access.lapsed;
   const visible: OrganizationSettingsSubtab[] = [];
@@ -197,9 +197,7 @@ export function visibleOrganizationSettingsSubtabs(
   )
     visible.push('policies');
   visible.push('project-defaults');
-  if (canEdit) visible.push('connectors');
-  if (canEdit && (healthy || access.githubConnected !== false))
-    visible.push('integrations');
+  if (canEdit) visible.push('integrations');
   if (
     (healthy && canEditUsageStatsConfig(access.viewerRole)) ||
     access.canViewUsageStats

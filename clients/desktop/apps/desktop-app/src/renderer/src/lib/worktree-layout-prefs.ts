@@ -12,6 +12,11 @@ export function setCurrentChatPanelVisible(visible: boolean): void {
   chatPanelVisibilityListeners.forEach((listener) => listener());
 }
 
+/** The pages showing the selected task's chat panel: Code and Kanban. */
+export function isWorktreeChatPage(page: string): boolean {
+  return page === 'main' || page === 'kanban';
+}
+
 export function getCurrentChatPanelVisible(): boolean {
   return currentChatPanelVisible;
 }

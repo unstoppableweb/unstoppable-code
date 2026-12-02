@@ -1,223 +1,365 @@
 import { create } from 'zustand';
 import type {
+  AgentExecutionHarness,
   ModelCatalog,
   ModelCatalogOption,
   ModelCatalogProvider,
 } from '@canopy/protocol/models';
-import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
+import {
+  getEffectiveSupportedThinkingLevelsForModel,
+  type AgentProviderType,
+} from '@canopy/desktop-shared/types';
+import {
+  readRemoteControlProviderSetupStatuses,
+  type RemoteControlChatProviderAvailability,
+} from '@canopy/protocol/remote-control/shell';
+import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 
+/** A paired task's catalog, or that its last read failed (CAN-8352). */
+export type PairedTaskCatalog = ModelCatalog | 'failed';
+
 export interface PairedComputerModelCatalogState {
-  readonly byDevice: Readonly<
-    Record<string, ReadonlyMap<string, ModelCatalogOption>>
+  /**
+   * Each paired computer's projected catalog per task (`pairedTaskCatalogKey`),
+   * from its own targeted session snapshot (CAN-8352): its rows resolve
+   * harnesses and Agents as that computer runs them.
+   */
+  readonly catalogsByDevice: Readonly<
+    Record<string, Readonly<Record<string, PairedTaskCatalog>>>
   >;
-  readonly aliasesByDevice: Readonly<
-    Record<string, Readonly<Record<string, string>>>
+  /**
+   * Which providers each paired computer can run now, as it reports them
+   * (CAN-8351). Absent until read, and for a computer too old to say: its
+   * managed-runtime rows then stay disabled.
+   */
+  readonly availabilityByDevice: Readonly<
+    Record<string, RemoteControlChatProviderAvailability>
   >;
-  readonly failed: Readonly<Record<string, true>>;
 }
 
 export const usePairedComputerModelCatalogStore =
   create<PairedComputerModelCatalogState>(() => ({
-    byDevice: {},
-    aliasesByDevice: {},
-    failed: {},
+    catalogsByDevice: {},
+    availabilityByDevice: {},
   }));
 
-interface SnapshotModelRow {
-  readonly id: string;
-  readonly label?: string;
-  readonly description?: string;
-  readonly available?: boolean;
-  readonly deprecated?: boolean;
-  readonly supportsImages?: boolean;
-  readonly contextWindow?: number;
-  readonly vendor?: string;
-}
+// Only the managed runtimes. The paired catalog's Claude, Codex and Ollama
+// rows carry no funding, so the picker would close them on a native
+// sign-out that AI Credits or workspace credentials still run past.
+const AVAILABILITY_PROVIDERS = [
+  'cursor',
+  'copilot',
+  'antigravity',
+  'opencode',
+] as const;
 
-function projectRow(
-  row: SnapshotModelRow,
-  provider: ModelCatalogProvider,
-  extra?: Partial<ModelCatalogOption>,
-): ModelCatalogOption {
-  const label =
-    typeof row.label === 'string' && row.label.trim().length > 0
-      ? row.label
-      : row.id;
-  return {
-    id: row.id,
-    label,
-    kind: 'model',
-    provider,
-    available: row.available !== false,
-    ...(typeof row.description === 'string' && row.description.length > 0
-      ? { description: row.description }
-      : {}),
-    ...(row.deprecated === true ? { deprecated: true } : {}),
-    ...(typeof row.supportsImages === 'boolean'
-      ? { supportsImages: row.supportsImages }
-      : {}),
-    ...(typeof row.contextWindow === 'number'
-      ? { contextWindow: row.contextWindow }
-      : {}),
-    ...(typeof row.vendor === 'string' && row.vendor.length > 0
-      ? { vendor: row.vendor }
-      : {}),
-    ...extra,
-  };
+/**
+ * A paired computer's managed-runtime availability, as it sent it in its
+ * session snapshot (CAN-8351): only those providers with boolean values, and
+ * known setup states. Anything else reads as not reported.
+ */
+export function readPairedProviderAvailability(
+  value: unknown,
+): RemoteControlChatProviderAvailability | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return undefined;
+  const availability: RemoteControlChatProviderAvailability = {};
+  for (const provider of AVAILABILITY_PROVIDERS) {
+    const ready: unknown = Reflect.get(value, provider);
+    if (typeof ready === 'boolean') availability[provider] = ready;
+  }
+  const setup = readRemoteControlProviderSetupStatuses(
+    Reflect.get(value, 'setup'),
+  );
+  if (setup !== undefined) availability.setup = setup;
+  return availability;
 }
 
 /**
- * Projects a paired computer's `model-registry:get` snapshot onto `ModelCatalog`
- * using only the snapshot's own entries, never this computer's global registry.
+ * Records a paired computer's provider availability, or forgets it when the
+ * read failed or the computer didn't report it, so its managed-runtime rows
+ * stay disabled (CAN-8351).
  */
-export function projectPairedModelRegistrySnapshot(
-  snapshot: ModelRegistrySnapshot,
-): Map<string, ModelCatalogOption> {
-  const options = new Map<string, ModelCatalogOption>();
-  const add = (option: ModelCatalogOption): void => {
-    if (!options.has(option.id)) options.set(option.id, option);
-  };
-
-  for (const row of snapshot.claude ?? []) {
-    add(projectRow(row, 'claude', { harness: 'claude', source: 'claude' }));
-  }
-  for (const row of snapshot.codex ?? []) {
-    add(projectRow(row, 'codex', { harness: 'codex', source: 'codex' }));
-  }
-  for (const row of snapshot.ollama ?? []) {
-    add(projectRow(row, 'ollama', { harness: 'claude', source: 'ollama' }));
-  }
-  for (const row of snapshot.cursor ?? []) {
-    add(projectRow(row, 'cursor', { harness: 'cursor', source: 'cursor' }));
-  }
-  for (const row of snapshot.antigravity ?? []) {
-    add(
-      projectRow(row, 'antigravity', {
-        harness: 'antigravity',
-        source: 'antigravity',
-      }),
-    );
-  }
-  for (const row of snapshot.copilot ?? []) {
-    add(projectRow(row, 'copilot', { harness: 'copilot', source: 'copilot' }));
-  }
-  for (const row of snapshot.opencode ?? []) {
-    add(
-      projectRow(row, 'opencode', { harness: 'opencode', source: 'opencode' }),
-    );
-  }
-  for (const row of snapshot.aiGatewayModels ?? []) {
-    const provider: ModelCatalogProvider =
-      row.recommendedHarness === 'codex' ? 'codex' : 'claude';
-    add(
-      projectRow(row, provider, {
-        harness: row.recommendedHarness,
-        source: 'ai-gateway',
-      }),
-    );
-  }
-  for (const agent of snapshot.agents ?? []) {
-    add(
-      projectRow(
-        {
-          id: agent.id,
-          label: agent.name,
-          available: agent.available,
-        },
-        'claude',
-        { kind: 'agent' },
-      ),
-    );
-  }
-
-  return options;
-}
-
-export function publishPairedComputerModelCatalog(
+export function publishPairedComputerProviderAvailability(
   deviceId: string,
-  snapshot: ModelRegistrySnapshot,
+  availability: RemoteControlChatProviderAvailability | undefined,
 ): void {
-  const models = projectPairedModelRegistrySnapshot(snapshot);
-  const aliases: Record<string, string> = {};
-  if (
-    typeof snapshot.aliases === 'object' &&
-    snapshot.aliases !== null &&
-    !Array.isArray(snapshot.aliases)
-  ) {
-    for (const [alias, target] of Object.entries(snapshot.aliases)) {
-      if (typeof target === 'string') {
-        aliases[alias] = target;
-      }
-    }
-  }
   usePairedComputerModelCatalogStore.setState((current) => {
-    const failed = { ...current.failed };
-    delete failed[deviceId];
-    return {
-      byDevice: { ...current.byDevice, [deviceId]: models },
-      aliasesByDevice: { ...current.aliasesByDevice, [deviceId]: aliases },
-      failed,
-    };
+    const availabilityByDevice = { ...current.availabilityByDevice };
+    if (availability === undefined) delete availabilityByDevice[deviceId];
+    else availabilityByDevice[deviceId] = availability;
+    return { availabilityByDevice };
   });
 }
 
-export function markPairedComputerModelCatalogFailed(deviceId: string): void {
+/** The provider availability a paired computer reported for its chats. */
+export function pairedComputerProviderAvailability(
+  state: PairedComputerModelCatalogState,
+  projectId: string,
+): RemoteControlChatProviderAvailability | undefined {
+  const parsed = pairedComputerAddress(projectId);
+  return parsed === null
+    ? undefined
+    : state.availabilityByDevice[parsed.deviceId];
+}
+
+export function pairedTaskCatalogKey(
+  workspaceLocalId: string,
+  worktreeLocalId: string,
+): string {
+  return `${workspaceLocalId}\u0000${worktreeLocalId}`;
+}
+
+/**
+ * Records a paired task's catalog as its computer sent it, or, with
+ * undefined, that the read failed or sent none this window can read
+ * (CAN-8352). Another task's catalog stays.
+ */
+export function publishPairedTaskCatalog(
+  deviceId: string,
+  task: { readonly workspaceLocalId: string; readonly worktreeLocalId: string },
+  catalog: ModelCatalog | undefined,
+): void {
+  const key = pairedTaskCatalogKey(task.workspaceLocalId, task.worktreeLocalId);
   usePairedComputerModelCatalogStore.setState((current) => ({
-    failed: { ...current.failed, [deviceId]: true },
+    catalogsByDevice: {
+      ...current.catalogsByDevice,
+      [deviceId]: {
+        ...current.catalogsByDevice[deviceId],
+        [key]: catalog ?? 'failed',
+      },
+    },
   }));
 }
 
-export function clearPairedComputerModelCatalog(deviceId?: string): void {
+/** Forgets every task catalog of a computer, or of all of them. */
+export function forgetPairedTaskCatalogs(deviceId?: string): void {
   usePairedComputerModelCatalogStore.setState((current) => {
-    if (deviceId === undefined) {
-      return Object.keys(current.byDevice).length === 0 &&
-        Object.keys(current.failed).length === 0
+    if (deviceId === undefined)
+      return Object.keys(current.catalogsByDevice).length === 0
         ? current
-        : { byDevice: {}, aliasesByDevice: {}, failed: {} };
-    }
-    const byDevice = { ...current.byDevice };
-    const aliasesByDevice = { ...current.aliasesByDevice };
-    const failed = { ...current.failed };
-    delete byDevice[deviceId];
-    delete aliasesByDevice[deviceId];
-    delete failed[deviceId];
-    return { byDevice, aliasesByDevice, failed };
+        : { catalogsByDevice: {} };
+    if (!(deviceId in current.catalogsByDevice)) return current;
+    const catalogsByDevice = { ...current.catalogsByDevice };
+    delete catalogsByDevice[deviceId];
+    return { catalogsByDevice };
   });
 }
 
-function resolveOption(
-  state: PairedComputerModelCatalogState,
-  deviceId: string,
-  modelId: string | undefined,
-): ModelCatalogOption | undefined {
-  if (modelId === undefined) return undefined;
-  const models = state.byDevice[deviceId];
-  if (models === undefined) return undefined;
-  const direct = models.get(modelId);
-  if (direct !== undefined) return direct;
-  const canonical = state.aliasesByDevice[deviceId]?.[modelId];
-  return canonical !== undefined ? models.get(canonical) : undefined;
+export function clearPairedComputerModelCatalog(deviceId?: string): void {
+  forgetPairedTaskCatalogs(deviceId);
+  usePairedComputerModelCatalogStore.setState((current) => {
+    if (deviceId === undefined)
+      return Object.keys(current.availabilityByDevice).length === 0
+        ? current
+        : { availabilityByDevice: {} };
+    if (!(deviceId in current.availabilityByDevice)) return current;
+    const availabilityByDevice = { ...current.availabilityByDevice };
+    delete availabilityByDevice[deviceId];
+    return { availabilityByDevice };
+  });
 }
 
-export function pairedComputerModelList(
+/**
+ * The catalog of the paired task a chat is in (CAN-8352): undefined until
+ * its computer's read answers, 'failed' when it failed.
+ */
+export function pairedTaskCatalog(
   state: PairedComputerModelCatalogState,
   projectId: string,
-): ModelCatalog | undefined {
-  const parsed = pairedComputerAddress(projectId);
-  if (parsed === null) return undefined;
-  const models = state.byDevice[parsed.deviceId];
-  return models === undefined ? undefined : Array.from(models.values());
+  worktreeId: string | undefined,
+): PairedTaskCatalog | undefined {
+  const project = pairedComputerAddress(projectId);
+  const worktree =
+    worktreeId === undefined ? null : pairedComputerAddress(worktreeId);
+  if (project === null || worktree?.deviceId !== project.deviceId)
+    return undefined;
+  return state.catalogsByDevice[project.deviceId]?.[
+    pairedTaskCatalogKey(project.localId, worktree.localId)
+  ];
+}
+
+/** A paired catalog's row for a model, by its id or one of its aliases. */
+function resolveOption(
+  models: ModelCatalog | undefined,
+  modelId: string | undefined,
+): ModelCatalogOption | undefined {
+  if (models === undefined || modelId === undefined) return undefined;
+  return (
+    models.find((option) => option.id === modelId) ??
+    models.find(
+      (option) =>
+        option.canonicalModelId === modelId ||
+        option.aliases?.includes(modelId) === true,
+    )
+  );
+}
+
+/**
+ * The route a paired pick runs on, for the switch dialog and its
+ * confirmation (CAN-8352): the harness the picker resolved, else the row's
+ * own, and that harness's provider there, never the row's label. Undefined
+ * parts when that computer's catalog doesn't say.
+ */
+export function pairedPickedRoute(
+  models: ModelCatalog | undefined,
+  modelId: string,
+  picked: AgentExecutionHarness | undefined,
+): {
+  readonly provider: Exclude<ModelCatalogProvider, 'unknown'> | undefined;
+  readonly harness: AgentExecutionHarness | undefined;
+} {
+  const option = models?.find((row) => row.id === modelId);
+  const harness = picked ?? option?.harness;
+  const provider =
+    harness === undefined
+      ? option?.provider
+      : (option?.harnessChoices?.find((choice) => choice.harness === harness)
+          ?.provider ??
+        (harness === option?.harness ? option.provider : harness));
+  return { provider: provider === 'unknown' ? undefined : provider, harness };
+}
+
+/**
+ * What a paired chat's picker says while its task's catalog isn't there
+ * (CAN-8352): that it waits for it, or that it failed, with a retry. Never
+ * an empty list.
+ */
+export function pairedCatalogNotice(
+  task: PairedTaskCatalog | undefined,
+  retry: () => void,
+):
+  | {
+      readonly title: string;
+      readonly action?: {
+        readonly label: string;
+        readonly onClick: () => void;
+      };
+    }
+  | undefined {
+  const action = { label: 'Try again', onClick: retry };
+  if (Array.isArray(task))
+    return task.length > 0
+      ? undefined
+      : { title: 'The paired computer offers no models for this task', action };
+  return task === 'failed'
+    ? {
+        title: "Couldn't load the paired computer's models",
+        action,
+      }
+    : { title: "Waiting for the paired computer's models" };
 }
 
 export function pairedComputerModelLabel(
-  state: PairedComputerModelCatalogState,
-  projectId: string,
+  models: ModelCatalog | undefined,
   modelId: string | undefined,
 ): string | undefined {
-  const parsed = pairedComputerAddress(projectId);
-  if (parsed === null || modelId === undefined) return undefined;
-  return resolveOption(state, parsed.deviceId, modelId)?.label ?? modelId;
+  if (modelId === undefined) return undefined;
+  return resolveOption(models, modelId)?.label ?? modelId;
+}
+
+/**
+ * The thinking levels a paired computer lists for its chat's model
+ * (CAN-8142), or undefined when it lists none and the harness's default
+ * levels apply.
+ */
+export function pairedComputerThinkingLevels(
+  models: ModelCatalog | undefined,
+  modelId: string | undefined,
+  harness?: unknown,
+): readonly ThinkingLevel[] | undefined {
+  const option = resolveOption(models, modelId);
+  // The route the chat runs on lists its own levels (CAN-8352).
+  const choice = option?.harnessChoices?.find(
+    (entry) => entry.harness === harness,
+  );
+  if (choice) return choice.supportedThinkingLevels;
+  // Another route's levels never stand in: the harness's defaults apply.
+  return harness === undefined ||
+    option?.harness === undefined ||
+    option.harness === harness
+    ? option?.supportedThinkingLevels
+    : undefined;
+}
+
+const KNOWN_HARNESSES: ReadonlySet<string> = new Set<AgentProviderType>([
+  'claude',
+  'codex',
+  'ollama',
+  'cursor',
+  'opencode',
+  'copilot',
+  'antigravity',
+]);
+
+function isKnownHarness(value: unknown): value is AgentProviderType {
+  return typeof value === 'string' && KNOWN_HARNESSES.has(value);
+}
+
+/**
+ * The harness that runs a paired chat (CAN-8142), off its computer's tab:
+ * the captured harness, then the execution harness, then the provider.
+ * The first one the tab names decides; one this window doesn't know gives
+ * undefined, never another field's value. None named runs Claude.
+ */
+export function pairedChatHarness(tab: {
+  readonly capturedHarness?: unknown;
+  readonly executionHarness?: unknown;
+  readonly providerType?: unknown;
+}): AgentProviderType | undefined {
+  const named =
+    tab.capturedHarness ?? tab.executionHarness ?? tab.providerType ?? 'claude';
+  return isKnownHarness(named) ? named : undefined;
+}
+
+/**
+ * OpenCode for an OpenCode chat, which the paired computer keeps on
+ * OpenCode whatever is picked (CAN-8352). Other chats switch providers
+ * through the dialog, so they get no lock.
+ */
+export function pairedPickerLockedHarness(tab: {
+  readonly capturedHarness?: unknown;
+  readonly executionHarness?: unknown;
+  readonly providerType?: unknown;
+}): AgentExecutionHarness | undefined {
+  return pairedChatHarness(tab) === 'opencode' ? 'opencode' : undefined;
+}
+
+/**
+ * The thinking levels a paired chat offers (CAN-8142): the ones its computer
+ * lists for the model, or, when it lists none, the defaults of the harness
+ * that runs the chat. Never this computer's catalog, which may know the
+ * model differently, and none for a harness this window doesn't know.
+ */
+export function pairedComputerOfferedThinkingLevels(
+  listed: readonly ThinkingLevel[] | undefined,
+  harness: unknown,
+): readonly ThinkingLevel[] {
+  if (listed !== undefined) return listed;
+  return isKnownHarness(harness)
+    ? getEffectiveSupportedThinkingLevelsForModel(undefined, false, harness)
+    : [];
+}
+
+/**
+ * The thinking levels a paired chat offers (CAN-8142), the only source of
+ * them: what its computer lists for the chat's model, else the defaults of
+ * the harness that runs the chat, else none.
+ */
+export function pairedChatThinkingLevels(
+  models: ModelCatalog | undefined,
+  tab: {
+    readonly model?: string;
+    readonly capturedHarness?: unknown;
+    readonly executionHarness?: unknown;
+    readonly providerType?: unknown;
+  },
+): readonly ThinkingLevel[] {
+  return pairedComputerOfferedThinkingLevels(
+    pairedComputerThinkingLevels(models, tab.model, pairedChatHarness(tab)),
+    pairedChatHarness(tab),
+  );
 }
 
 /**

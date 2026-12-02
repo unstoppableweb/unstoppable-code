@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   collectionEntryId,
@@ -26,6 +26,7 @@ import type { InstalledSkillInfo } from '@canopy/desktop-shared/types/skills';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type * as PluginService from '../plugins/plugin-service';
 import type * as SkillService from '../skills/skill-service';
+import type * as SkillInstallContext from '../skills/skill-install-context';
 import type * as AccountCatalog from '../mcp/account-catalog';
 import type * as CloudAccountStore from '../lib/canopy-cloud-account-store';
 import type * as ServerClient from '../collections/canopy-server-client';
@@ -37,7 +38,9 @@ import {
   type PipelinePackageAnalysisSummary,
   type PipelinePackageEnvironmentRequirement,
   type PipelinePackageInvocationDismissal,
+  type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
+import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import type * as PackageService from '../pipelines/pipeline-package-service';
 import {
   listPipelinePackageDismissals,
@@ -59,11 +62,14 @@ const mockContext: {
   refusedOrganization: string | null;
   epoch: number;
   accountEpoch: number;
+  /** Runs on each account read with contexts on; a case cancels during it. */
+  onAccountRead: (() => void) | null;
 } = {
   enabled: false,
   refusedOrganization: null,
   epoch: 0,
   accountEpoch: 0,
+  onAccountRead: null,
 };
 jest.mock('../lib/resource-context', () => {
   const decide = (resource: { owner?: unknown }): Promise<void> => {
@@ -105,15 +111,17 @@ jest.mock('../lib/canopy-cloud-account-store', () => {
     // cold, and every capability write the cloud client makes for it.
     getCanopyCloudCredentials: (
       ...args: Parameters<typeof actual.getCanopyCloudCredentials>
-    ): ReturnType<typeof actual.getCanopyCloudCredentials> =>
-      mockColdAccount.on
+    ): ReturnType<typeof actual.getCanopyCloudCredentials> => {
+      mockColdAccount.onCredentials?.();
+      return mockColdAccount.on
         ? Promise.resolve({
             baseUrl: 'https://cloud.golden.test',
             apiKey: 'golden-cold-key',
             capabilities: [],
             memorySearchOrganizationExternalIds: [],
           })
-        : actual.getCanopyCloudCredentials(...args),
+        : actual.getCanopyCloudCredentials(...args);
+    },
     mergeCanopyCloudAccountCapabilities: (
       ...args: Parameters<typeof actual.mergeCanopyCloudAccountCapabilities>
     ): ReturnType<typeof actual.mergeCanopyCloudAccountCapabilities> => {
@@ -124,13 +132,15 @@ jest.mock('../lib/canopy-cloud-account-store', () => {
     },
     readCanopyCloudAccountWithStatus: (
       ...args: Parameters<typeof actual.readCanopyCloudAccountWithStatus>
-    ): Promise<unknown> =>
-      mockContext.enabled
-        ? Promise.resolve({
-            status: 'ok',
-            entry: { account: { id: 'account-1' } },
-          })
-        : actual.readCanopyCloudAccountWithStatus(...args),
+    ): Promise<unknown> => {
+      if (!mockContext.enabled)
+        return actual.readCanopyCloudAccountWithStatus(...args);
+      mockContext.onAccountRead?.();
+      return Promise.resolve({
+        status: 'ok',
+        entry: { account: { id: 'account-1' } },
+      });
+    },
     // CAN-4170 PR 4c: the signed-in account an analysis is made under, read
     // locally; a case switches it.
     loadCanopyCloudAccount: (): ReturnType<
@@ -156,9 +166,15 @@ jest.mock('../lib/canopy-cloud-account-store', () => {
     },
   };
 });
-const mockColdAccount: { on: boolean; writes: string[][] } = {
+const mockColdAccount: {
+  on: boolean;
+  writes: string[][];
+  /** Runs as the cloud client reads its credentials; a case cancels then. */
+  onCredentials: (() => void) | null;
+} = {
   on: false,
   writes: [],
+  onCredentials: null,
 };
 const mockSignedIn: {
   accountId: string | null;
@@ -176,10 +192,79 @@ const mockShares: {
 } = { scoped: new Map(), public: new Map() };
 /** When set, the next hosted read waits for it before answering. */
 const mockHostedReadHold: { next: Promise<void> | null } = { next: null };
+// CAN-4170 PR 4d: the packages a case serves, by share, and a hook as each
+// blob is fetched.
+const mockPackages: {
+  served: Map<
+    string,
+    {
+      download: { digest: string; manifest: PipelinePackageManifestV1 };
+      blobs: Map<string, Uint8Array>;
+    }
+  >;
+  onBlob: (() => void) | null;
+  onPackage: (() => void) | null;
+  /** When set, the next package read waits for it before answering. */
+  hold: Promise<void> | null;
+  /** The signal each package and blob read received, in order. */
+  signals: Array<AbortSignal | undefined>;
+} = {
+  served: new Map(),
+  onBlob: null,
+  onPackage: null,
+  hold: null,
+  signals: [],
+};
+const mockPackageRead =
+  (prefix: string) =>
+  (
+    remoteId: string,
+    expectedPackageDigest: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
+    mockHostedReads.push(`${prefix}:${remoteId}`);
+    mockPackages.signals.push(signal);
+    mockPackages.onPackage?.();
+    const hold = mockPackages.hold ?? Promise.resolve();
+    mockPackages.hold = null;
+    const served = mockPackages.served.get(remoteId);
+    // As the service does: only the package the caller pinned.
+    return hold.then(() =>
+      !served
+        ? Promise.reject(new Error('no package expected'))
+        : served.download.digest === expectedPackageDigest
+          ? served.download
+          : Promise.reject(new Error('Package digest mismatch')),
+    );
+  };
+const mockBlobRead =
+  (prefix: string) =>
+  (
+    remoteId: string,
+    expectedPackageDigest: string,
+    sha256: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> => {
+    mockHostedReads.push(`${prefix}:${remoteId}`);
+    mockPackages.signals.push(signal);
+    mockPackages.onBlob?.();
+    const served = mockPackages.served.get(remoteId);
+    const bytes =
+      served?.download.digest === expectedPackageDigest
+        ? served.blobs.get(sha256)
+        : undefined;
+    return bytes
+      ? Promise.resolve(bytes)
+      : Promise.reject(new Error('Unknown blob'));
+  };
 jest.mock('../collections/canopy-server-client', () => ({
   ...jest.requireActual<typeof ServerClient>(
     '../collections/canopy-server-client',
   ),
+  getCollectionPackage: mockPackageRead('package'),
+  getPublicCollectionPackage: mockPackageRead('public-package'),
+  getCollectionPackageBlob: mockBlobRead('blob'),
+  getPublicCollectionPackageBlob: mockBlobRead('public-blob'),
   getSharedCollection: async (
     remoteId: string,
     signal?: AbortSignal,
@@ -426,12 +511,16 @@ jest.mock('../pipelines/pipeline-package-service', () => ({
     return mockCommitter.respond(stillInTime ?? ((): void => undefined));
   },
 }));
-// Installs and uninstalls are not synced to the hosted service from here.
+// Installs and uninstalls are not synced to the hosted service from here; the
+// local collection ids a save recorded as shared installs are kept.
+const mockSharedInstalls: string[] = [];
 jest.mock('../canopy-cloud/shared-item-subscriptions', () => ({
   ...jest.requireActual<typeof SharedItemSubscriptions>(
     '../canopy-cloud/shared-item-subscriptions',
   ),
-  recordSharedItemInstall: (): void => undefined,
+  recordSharedItemInstall: (install: { localId: string }): void => {
+    mockSharedInstalls.push(install.localId);
+  },
   recordSharedItemUninstall: (): void => undefined,
 }));
 
@@ -447,14 +536,124 @@ const mockReadFault: {
   bytesRead: false,
   nextText: null,
 };
+// CAN-4170 PR 4d: a folder another writer takes just before the install
+// reserves it, a collection config whose removal fails, a hook on the next
+// collection config read, and every collection config removed.
+const mockFsFault: {
+  takeFolder: string | null;
+  failConfigUnlink: boolean;
+  onConfigRead: (() => void) | null;
+  configUnlinks: string[];
+  /** Runs once the next temporary file staged for `name` is opened. */
+  onStaged: { name: string; run: () => void } | null;
+  /** Runs once the folder `path` is next opened (a durable write's flush). */
+  onDirOpen: { path: string; run: () => void } | null;
+  /** Every folder made, in order. */
+  mkdirs: string[];
+  /** A path whose removal fails (EACCES) until cleared. */
+  failRm: string | null;
+  /** The next read of the file named waits for `until` first. */
+  holdRead: { name: string; until: () => Promise<void> } | null;
+} = {
+  takeFolder: null,
+  failConfigUnlink: false,
+  onConfigRead: null,
+  configUnlinks: [],
+  onStaged: null,
+  onDirOpen: null,
+  mkdirs: [],
+  failRm: null,
+  holdRead: null,
+};
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
   return {
     __esModule: true,
     ...actual,
+    mkdir: async (
+      ...args: Parameters<typeof actual.mkdir>
+    ): Promise<string | undefined> => {
+      const [path, options] = args;
+      mockFsFault.mkdirs.push(String(path));
+      if (
+        mockFsFault.takeFolder !== null &&
+        String(path) === mockFsFault.takeFolder &&
+        typeof options === 'object' &&
+        options?.recursive === false
+      ) {
+        mockFsFault.takeFolder = null;
+        await actual.mkdir(path, { recursive: true });
+        await actual.writeFile(`${String(path)}/theirs`, 'x');
+      }
+      return actual.mkdir(...args);
+    },
+    open: (
+      ...args: Parameters<typeof actual.open>
+    ): ReturnType<typeof actual.open> => {
+      const staged = mockFsFault.onStaged;
+      const path = String(args[0]);
+      const dirHook = mockFsFault.onDirOpen;
+      if (dirHook !== null && path === dirHook.path) {
+        mockFsFault.onDirOpen = null;
+        dirHook.run();
+      }
+      if (
+        staged !== null &&
+        path.endsWith('.tmp') &&
+        basename(path).startsWith(`.${staged.name}.`)
+      ) {
+        mockFsFault.onStaged = null;
+        staged.run();
+      }
+      return actual.open(...args);
+    },
+    rm: (
+      ...args: Parameters<typeof actual.rm>
+    ): ReturnType<typeof actual.rm> =>
+      String(args[0]) === mockFsFault.failRm
+        ? Promise.reject(
+            Object.assign(new Error('EACCES: permission denied, rm'), {
+              code: 'EACCES',
+            }),
+          )
+        : actual.rm(...args),
+    unlink: (
+      ...args: Parameters<typeof actual.unlink>
+    ): ReturnType<typeof actual.unlink> => {
+      if (/collection-[^/]*\.json$/.test(String(args[0])))
+        mockFsFault.configUnlinks.push(String(args[0]));
+      if (
+        mockFsFault.failConfigUnlink &&
+        /collection-[^/]*\.json$/.test(String(args[0]))
+      )
+        return Promise.reject(
+          Object.assign(new Error('EACCES: permission denied, unlink'), {
+            code: 'EACCES',
+          }),
+        );
+      return actual.unlink(...args);
+    },
     readFile: (
       ...args: Parameters<typeof actual.readFile>
     ): ReturnType<typeof actual.readFile> => {
+      if (
+        mockFsFault.onConfigRead &&
+        typeof args[0] === 'string' &&
+        /collection-[^/]*\.json$/.test(args[0])
+      ) {
+        const hook = mockFsFault.onConfigRead;
+        mockFsFault.onConfigRead = null;
+        hook();
+      }
+      const hold = mockFsFault.holdRead;
+      if (
+        hold &&
+        typeof args[0] === 'string' &&
+        basename(args[0]) === hold.name
+      ) {
+        mockFsFault.holdRead = null;
+        return hold.until().then(() => actual.readFile(...args));
+      }
       if (args[0] === mockReadFault.nextText && args[1] !== undefined) {
         mockReadFault.nextText = null;
         return Promise.reject(
@@ -484,13 +683,65 @@ const SKILL: InstalledSkillInfo = {
   updatedAt: '2026-11-01T00:00:00.000Z',
   updateAvailable: false,
 };
-jest.mock('../skills/skill-service', () => ({
-  ...jest.requireActual<typeof SkillService>('../skills/skill-service'),
-  loadSkills: (): { success: true; data: InstalledSkillInfo[] } => ({
-    success: true,
-    data: [SKILL],
-  }),
-}));
+/**
+ * When set, the context check of `custom:app/<name>` throws this error. Each
+ * check's id is recorded, and `onCheck` runs as it starts. `pass` keeps every
+ * skill, as a context that allows it does: with resource contexts on, the
+ * real skill policy here has no context set up and refuses them all.
+ */
+const mockSkillContext: {
+  name: string | null;
+  error: Error | null;
+  checked: string[];
+  onCheck: ((localId: string) => void) | null;
+  pass: boolean;
+} = {
+  name: null,
+  error: null,
+  checked: [],
+  onCheck: null,
+  pass: false,
+};
+jest.mock('../skills/skill-install-context', () => {
+  const actual = jest.requireActual<typeof SkillInstallContext>(
+    '../skills/skill-install-context',
+  );
+  return {
+    ...actual,
+    assertStoredSkillContext: (
+      ...args: Parameters<typeof actual.assertStoredSkillContext>
+    ): ReturnType<typeof actual.assertStoredSkillContext> => {
+      mockSkillContext.checked.push(args[0]);
+      mockSkillContext.onCheck?.(args[0]);
+      if (mockSkillContext.pass) return Promise.resolve();
+      return mockSkillContext.error &&
+        args[0] === `custom:app/${mockSkillContext.name}`
+        ? Promise.reject(mockSkillContext.error)
+        : actual.assertStoredSkillContext(...args);
+    },
+  };
+});
+/** When set, the list also carries the custom skills on disk, as an install leaves them. */
+// `removed` drops the base skill, as a user removing it mid-install does.
+const mockSkillList = { withCustom: false, removed: false };
+jest.mock('../skills/skill-service', () => {
+  const actual = jest.requireActual<typeof SkillService>(
+    '../skills/skill-service',
+  );
+  return {
+    ...actual,
+    loadSkills: (): { success: true; data: InstalledSkillInfo[] } => ({
+      success: true,
+      data: [
+        ...(mockSkillList.removed ? [] : [SKILL]),
+        ...(mockSkillList.withCustom
+          ? (actual.loadSkills().data ?? [])
+          : []
+        ).filter((skill) => skill.sourceId === 'custom:app'),
+      ],
+    }),
+  };
+});
 const pluginsCache = (): unknown => ({
   success: true,
   data: {
@@ -810,6 +1061,7 @@ async function withResourceContext(work: () => Promise<void>): Promise<void> {
   } finally {
     mockContext.enabled = false;
     mockContext.refusedOrganization = null;
+    mockContext.onAccountRead = null;
   }
 }
 
@@ -2971,32 +3223,6 @@ describe('core.catalog.entry.import mode analyze (CAN-4170 PR 4a)', () => {
       mockAnalyzer.inputs.map((input) => input.dismissedInvocations),
     ).toEqual([[]]);
   });
-
-  it('still refuses install on every collection', async () => {
-    const idempotencyKey = `collection-import-${(keyCount += 1)}`;
-    expect(
-      await refusal(
-        dispatcher.instruction(
-          'core.catalog.entry.import',
-          {
-            kind: 'collection',
-            mode: 'install',
-            remoteId: 'remote-1',
-            fromPublicShare: false,
-            expectedContentHash: SHARE_HASH,
-            package: { version: 1, digest: `pp:v1:${'A'.repeat(43)}` },
-            target: { create: { name: 'Kit', description: '' } },
-            _meta: { idempotencyKey },
-          },
-          {
-            caller: caller(['core.catalog.write']),
-            metadata: { idempotencyKey },
-          },
-        ),
-      ),
-    ).toMatchObject({ kind: 'capability_unavailable' });
-    expect(mockAnalyzer.inputs).toEqual([]);
-  });
 });
 
 // CAN-4170 PR 4c: core.catalog.entry.import mode commit.
@@ -4555,5 +4781,2488 @@ describe('core.catalog.entry.get read importReadiness (CAN-4170 PR 4b-1)', () =>
       scoped: { kind: 'internal' },
       public: { kind: 'internal' },
     });
+  });
+});
+
+// CAN-4170 PR 4d: core.catalog.entry.import mode install.
+// A share id as the service mints them.
+const REMOTE_INSTALL = '4d4d4d4d-0000-4000-8000-0000000000f1';
+const ID_INSTALL_TARGET = '4d4d4d4d-0000-4000-8000-000000000041';
+const ID_INSTALL_MCP_TARGET = '4d4d4d4d-0000-4000-8000-000000000042';
+const ID_INSTALL_LATE_TARGET = '4d4d4d4d-0000-4000-8000-000000000043';
+const ID_INSTALL_RESTORE_TARGET = '4d4d4d4d-0000-4000-8000-000000000044';
+const ID_INSTALL_LEDGER_TARGET = '4d4d4d4d-0000-4000-8000-000000000045';
+const ID_INSTALL_INDEX_TARGET = '4d4d4d4d-0000-4000-8000-000000000046';
+const ID_INSTALL_SHARE_TARGET = '4d4d4d4d-0000-4000-8000-000000000047';
+const ID_INSTALL_RECHECK_TARGET = '4d4d4d4d-0000-4000-8000-000000000048';
+const ID_INSTALL_RM_TARGET = '4d4d4d4d-0000-4000-8000-000000000049';
+const ID_INSTALL_REUSE_TARGET = '4d4d4d4d-0000-4000-8000-00000000004a';
+const ID_INSTALL_WRITER_TARGET = '4d4d4d4d-0000-4000-8000-00000000004b';
+const ID_INSTALL_RACE_TARGET = '4d4d4d4d-0000-4000-8000-00000000004c';
+const ID_INSTALL_SAVE_READ_TARGET = '4d4d4d4d-0000-4000-8000-00000000004d';
+const ID_INSTALL_SCOPED_LOOKUP_TARGET = '4d4d4d4d-0000-4000-8000-00000000004e';
+const ID_INSTALL_PUBLIC_LOOKUP_TARGET = '4d4d4d4d-0000-4000-8000-00000000004f';
+const ID_INSTALL_SAVE_READ_PUBLIC_TARGET =
+  '4d4d4d4d-0000-4000-8000-000000000050';
+// Local (not shared) targets: with contexts on, a new collection's first write
+// authorizes its share, which the served fixture's owner fails.
+const ID_INSTALL_PREFETCH_TARGET = '4d4d4d4d-0000-4000-8000-000000000051';
+const ID_INSTALL_OTHER_ACCOUNT_TARGET = '4d4d4d4d-0000-4000-8000-000000000052';
+const ID_INSTALL_INDEX_CANCEL_TARGET = '4d4d4d4d-0000-4000-8000-000000000053';
+const ID_INSTALL_MCP_OWNER_TARGET = '4d4d4d4d-0000-4000-8000-000000000054';
+const ID_INSTALL_TARGET_READ_TARGET = '4d4d4d4d-0000-4000-8000-000000000055';
+const ID_INSTALL_REMOVED_MEMBER_TARGET = '4d4d4d4d-0000-4000-8000-000000000056';
+const ID_INSTALL_CONTEXT_SWITCH_TARGET = '4d4d4d4d-0000-4000-8000-000000000057';
+const ID_INSTALL_CORE_READ_TARGET = '4d4d4d4d-0000-4000-8000-000000000058';
+const ID_INSTALL_CONFLICT_READ_TARGET = '4d4d4d4d-0000-4000-8000-000000000059';
+
+/** The install receipt of the local collection `id`, as stored. */
+async function receiptOf(id: string): Promise<unknown> {
+  const { createResourceInstallReceiptsStore } =
+    await import('../lib/resource-install-receipts');
+  return createResourceInstallReceiptsStore('account-1').findLocal(
+    'collections',
+    id,
+  );
+}
+
+/**
+ * Cancels during the nth read of the `remote-outside` share that carries the
+ * caller's signal: among core's own reads of the target (before the install's
+ * live share read), the install's (after it, before the package), or those
+ * after the package read, where `atPackage` runs first. Unsigned reads, such
+ * as core's inventory read, don't count. The install waits on that read
+ * while `localId`'s receipt is read, so `receiptAtCancel` settles with every
+ * write made before the cancel and none after.
+ */
+function cancelOnTargetShareRead(
+  phase: 'core' | 'install' | 'afterPackage',
+  nth: number,
+  aborting: AbortController,
+  localId: string,
+  atPackage: () => void = (): void => undefined,
+): {
+  count: () => number;
+  receiptAtCancel: () => Promise<unknown>;
+  restore: () => void;
+} {
+  const live = mockShares.scoped.get(REMOTE_INSTALL);
+  if (live === undefined) throw new Error('No share served');
+  let liveRead = false;
+  let packageRead = false;
+  let signalled = 0;
+  let atCancel: Promise<unknown> = Promise.resolve(null);
+  mockPackages.onPackage = (): void => {
+    packageRead = true;
+    atPackage();
+  };
+  mockShares.scoped.set(REMOTE_INSTALL, (signal) => {
+    if (signal !== undefined) liveRead = true;
+    return live(signal);
+  });
+  const counts = (): boolean =>
+    phase === 'afterPackage'
+      ? packageRead
+      : !packageRead && liveRead === (phase === 'install');
+  mockShares.scoped.set('remote-outside', async (signal) => {
+    if (signal !== undefined && counts()) {
+      signalled += 1;
+      if (signalled === nth) {
+        mockHostedReads.length = 0;
+        aborting.abort();
+        atCancel = receiptOf(localId);
+        await atCancel;
+      }
+    }
+    return {
+      id: 'remote-outside',
+      owner: {
+        type: 'organization',
+        id: 'dededede-0000-4000-8000-00000000000e',
+        name: null,
+      },
+      shareScope: 'organization',
+      contentHash: 'a'.repeat(64),
+    };
+  });
+  return {
+    count: () => signalled,
+    receiptAtCancel: () => atCancel,
+    restore: () => {
+      mockShares.scoped.set(REMOTE_INSTALL, live);
+      mockShares.scoped.delete('remote-outside');
+    },
+  };
+}
+
+/**
+ * Writes the local MCP server `OFF_SERVER`, matched by the name 'Golden Off',
+ * with one config. Answers a function that removes it.
+ */
+async function seedGoldenOffServer(enabled: boolean): Promise<() => void> {
+  const paths = await import('../lib/paths');
+  const indexPath = paths.getMcpServersIndexFilePath();
+  const serverPath = paths.getMcpServerFilePath(OFF_SERVER);
+  mkdirSync(dirname(indexPath), { recursive: true });
+  mkdirSync(dirname(serverPath), { recursive: true });
+  // The server's own file, so the status probe reads its stored config.
+  writeFileSync(
+    serverPath,
+    JSON.stringify({
+      version: 1,
+      server: {
+        definition: {
+          id: OFF_SERVER,
+          name: 'Golden Off',
+          description: '',
+          type: 'http',
+          url: 'https://mcp.golden.test/mcp',
+          createdAt: STAMP,
+          updatedAt: STAMP,
+        },
+        configs: [
+          {
+            id: OFF_CONFIG,
+            name: 'Default',
+            description: '',
+            enabled,
+            envVars: {},
+            extraArgs: [],
+            extraHeaders: {},
+            createdAt: STAMP,
+            updatedAt: STAMP,
+          },
+        ],
+      },
+    }),
+  );
+  // The status probe matches the server by name.
+  writeFileSync(
+    indexPath,
+    JSON.stringify({
+      version: 1,
+      servers: [
+        {
+          id: OFF_SERVER,
+          name: 'Golden Off',
+          description: '',
+          type: 'http',
+          configs: [{ id: OFF_CONFIG, name: 'Default', enabled }],
+          updatedAt: STAMP,
+        },
+      ],
+    }),
+  );
+  return (): void => {
+    rmSync(indexPath, { force: true });
+    rmSync(serverPath, { force: true });
+  };
+}
+
+/**
+ * Seeds an installed shared collection `id` from `remoteId`, scoped or
+ * public, as the signed-in account; its final save reads that share. Answers
+ * the share the hosted read returns.
+ */
+async function seedInstalledShareTarget(
+  kind: 'scoped' | 'public',
+  id: string,
+  remoteId: string,
+): Promise<unknown> {
+  const members = { skills: [], plugins: [], mcpServers: [] };
+  if (kind === 'scoped') {
+    await recordInstall(
+      id,
+      remoteId,
+      { kind: 'organization', organizationId: ORG_OUTSIDE },
+      members,
+    );
+    return {
+      id: remoteId,
+      owner: { type: 'organization', id: ORG_OUTSIDE, name: null },
+      shareScope: 'organization',
+      contentHash: SHARE_HASH,
+    };
+  }
+  seedConfig(id, 'Outside', {
+    ...members,
+    sharedSource: {
+      remoteId,
+      fetchedAt: STAMP,
+      fromPublicShare: true,
+      contentHash: SHARE_HASH,
+    },
+  });
+  const { createResourceInstallReceiptsStore } =
+    await import('../lib/resource-install-receipts');
+  await createResourceInstallReceiptsStore('account-1').record({
+    family: 'collections',
+    remoteId,
+    sourceKind: 'public-share',
+    localResourceIds: [id],
+    shareScope: 'private',
+    ownerContext: { kind: 'personal' },
+    hash: SHARE_HASH,
+    authorizedAt: STAMP,
+  });
+  const share = {
+    externalId: remoteId,
+    contentHash: SHARE_HASH,
+    package: null,
+  };
+  mockShares.public.set(
+    remoteId,
+    (): Promise<unknown> => Promise.resolve(share),
+  );
+  return share;
+}
+// An MCP server and config that aren't installed here.
+const GONE_SERVER = '4d4d4d4d-0000-4000-8000-0000000000e1';
+const GONE_CONFIG = '4d4d4d4d-0000-4000-8000-0000000000e2';
+// An MCP server matched by name whose only config is disabled.
+const OFF_SERVER = '4d4d4d4d-0000-4000-8000-0000000000e3';
+const OFF_CONFIG = '4d4d4d4d-0000-4000-8000-0000000000e4';
+
+/** An answer's or read's `entry.unresolvedMembers`. */
+function unresolvedOf(value: unknown): unknown {
+  return typeof value === 'object' &&
+    value !== null &&
+    'entry' in value &&
+    typeof value.entry === 'object' &&
+    value.entry !== null &&
+    'unresolvedMembers' in value.entry
+    ? value.entry.unresolvedMembers
+    : undefined;
+}
+
+/** A package of standalone skills bound to its subject, and its blobs. */
+function installPackageOf(
+  rootNames: readonly string[],
+  over: Partial<PipelinePackageManifestV1> = {},
+): {
+  download: { digest: string; manifest: PipelinePackageManifestV1 };
+  blobs: Map<string, Uint8Array>;
+} {
+  const blobs = new Map<string, Uint8Array>();
+  const resources = rootNames.map(
+    (rootName): PipelinePackageManifestV1['resources'][number] => {
+      const bytes = new TextEncoder().encode(
+        `---\nname: ${rootName}\ndescription: packaged\n---\nPackaged\n`,
+      );
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      blobs.set(sha256, bytes);
+      return {
+        id: `skill-${rootName}`,
+        kind: 'standalone_skill',
+        displayName: rootName,
+        sourceLabel: 'Custom',
+        sourceVisibility: 'private',
+        invocationKeys: [rootName],
+        dependencyResourceIds: [],
+        trees: [
+          {
+            provider: 'claude',
+            runtimeKind: 'standalone_skill',
+            rootName,
+            entries: [
+              {
+                path: 'SKILL.md',
+                sha256,
+                size: bytes.byteLength,
+                mode: 'read',
+              },
+            ],
+          },
+        ],
+      };
+    },
+  );
+  const manifest: PipelinePackageManifestV1 = {
+    version: 1,
+    pipelineContentHash: 'c'.repeat(64),
+    resources,
+    bindings: [
+      {
+        target: 'subject',
+        resourceIds: resources.map((resource) => resource.id),
+      },
+    ],
+    environmentRequirements: [],
+    totalFiles: resources.length,
+    totalBytes: resources.reduce(
+      (total, resource) => total + (resource.trees[0]?.entries[0]?.size ?? 0),
+      0,
+    ),
+    ...over,
+  };
+  return {
+    download: { digest: computePipelinePackageDigestSync(manifest), manifest },
+    blobs,
+  };
+}
+
+/** Serves `served` under the install share; the live share answers `share`. */
+function serveInstall(
+  served: ReturnType<typeof installPackageOf>,
+  share: { contentHash?: string; digest?: string } = {},
+): void {
+  mockPackages.served.set(REMOTE_INSTALL, served);
+  const live = (): Promise<unknown> =>
+    Promise.resolve({
+      id: REMOTE_INSTALL,
+      contentHash:
+        share.contentHash ?? served.download.manifest.pipelineContentHash,
+      package: {
+        version: 1,
+        digest: share.digest ?? served.download.digest,
+      },
+    });
+  mockShares.scoped.set(REMOTE_INSTALL, live);
+  mockShares.public.set(REMOTE_INSTALL, live);
+}
+
+function install(
+  served: ReturnType<typeof installPackageOf>,
+  target:
+    | { create: { name: string; description: string } }
+    | { entryId: string; expectedRevision: string },
+  options: {
+    key?: string;
+    signal?: AbortSignal;
+    fromPublicShare?: boolean;
+    expectedContentHash?: string;
+  } = {},
+): Promise<unknown> {
+  const idempotencyKey = options.key ?? `collection-install-${(keyCount += 1)}`;
+  return dispatcher.instruction(
+    'core.catalog.entry.import',
+    {
+      kind: 'collection',
+      mode: 'install',
+      remoteId: REMOTE_INSTALL,
+      fromPublicShare: options.fromPublicShare ?? false,
+      expectedContentHash:
+        options.expectedContentHash ??
+        served.download.manifest.pipelineContentHash,
+      package: { version: 1, digest: served.download.digest },
+      target,
+      _meta: { idempotencyKey },
+    },
+    {
+      caller: caller(['core.catalog.write']),
+      metadata: { idempotencyKey },
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+  );
+}
+
+/** The names of the stored collections. */
+function collectionNames(): string[] {
+  return readdirSync(collectionsDir())
+    .filter((file) => /^collection-.*\.json$/.test(file))
+    .flatMap((file): string[] => {
+      try {
+        const parsed: unknown = JSON.parse(
+          readFileSync(join(collectionsDir(), file), 'utf8'),
+        );
+        return typeof parsed === 'object' &&
+          parsed !== null &&
+          'collection' in parsed &&
+          typeof parsed.collection === 'object' &&
+          parsed.collection !== null &&
+          'name' in parsed.collection &&
+          typeof parsed.collection.name === 'string'
+          ? [parsed.collection.name]
+          : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+async function skillFolderPath(name: string): Promise<string> {
+  const { getSourceDir, CUSTOM_SOURCE_ID } = await import('../skills/paths');
+  return join(getSourceDir(CUSTOM_SOURCE_ID), name);
+}
+
+async function skillFolderExists(name: string): Promise<boolean> {
+  const { getSourceDir, CUSTOM_SOURCE_ID } = await import('../skills/paths');
+  return existsSync(join(getSourceDir(CUSTOM_SOURCE_ID), name));
+}
+
+describe('core.catalog.entry.import mode install (CAN-4170 PR 4d)', () => {
+  beforeAll(() => {
+    seedConfig(ID_INSTALL_TARGET, 'InstallTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+  });
+  beforeEach(async () => {
+    mockHostedReads.length = 0;
+    mockPackages.onBlob = null;
+    mockPackages.onPackage = null;
+    mockPackages.hold = null;
+    mockPackages.signals.length = 0;
+    mockSharedInstalls.length = 0;
+    mockFsFault.onConfigRead = null;
+    mockFsFault.configUnlinks.length = 0;
+    mockFsFault.onStaged = null;
+    mockFsFault.onDirOpen = null;
+    mockFsFault.mkdirs.length = 0;
+    mockFsFault.failRm = null;
+    mockFsFault.holdRead = null;
+    mockSkillContext.name = null;
+    mockSkillContext.error = null;
+    mockSkillContext.checked.length = 0;
+    mockSkillContext.onCheck = null;
+    mockSkillContext.pass = false;
+    // The skill list lists the skills installs wrote, as the app does: an
+    // install answers its own skills as the read after it finds them.
+    mockSkillList.withCustom = true;
+    // No case finds an earlier case's cached package.
+    const { getPipelinePackagesDir } = await import('../lib/paths');
+    rmSync(getPipelinePackagesDir(), { recursive: true, force: true });
+  });
+  afterAll(() => {
+    mockSkillList.withCustom = false;
+    mockPackages.served.clear();
+    mockShares.scoped.delete(REMOTE_INSTALL);
+    mockShares.public.delete(REMOTE_INSTALL);
+  });
+
+  it('installs a shared package into a new collection, reading the live share first, and replays its answer', async () => {
+    const served = installPackageOf(['install-helper']);
+    serveInstall(served);
+    const key = `collection-install-new-${(keyCount += 1)}`;
+    const answer = await install(
+      served,
+      { create: { name: 'Team kit', description: 'From a share' } },
+      { key },
+    );
+    expect(answer).toMatchObject({
+      kind: 'collection',
+      mode: 'install',
+      entry: {
+        kind: 'collection',
+        name: 'Team kit',
+        description: 'From a share',
+        members: {
+          skills: [{ sourceId: 'custom:app', skillName: 'install-helper' }],
+          plugins: [],
+          mcpServers: [],
+        },
+        unresolvedMembers: [],
+        sharedSource: {
+          remoteId: REMOTE_INSTALL,
+          contentHash: served.download.manifest.pipelineContentHash,
+          fromPublicShare: false,
+        },
+      },
+      installedSkills: [{ localName: 'install-helper' }],
+      unmetRequirements: [],
+      uninstalledResourceLabels: [],
+      keptLocalFiles: [],
+    });
+    expect(mockHostedReads).toEqual([
+      `shared:${REMOTE_INSTALL}`,
+      `package:${REMOTE_INSTALL}`,
+      `blob:${REMOTE_INSTALL}`,
+      // Read again just before the final save.
+      `shared:${REMOTE_INSTALL}`,
+    ]);
+    // The package and blob reads get the caller's signal, so a cancel
+    // stops them, also before they are sent.
+    expect(mockPackages.signals).toHaveLength(2);
+    for (const signal of mockPackages.signals)
+      expect(signal).toBeInstanceOf(AbortSignal);
+    expect(await skillFolderExists('install-helper')).toBe(true);
+    expect(collectionNames()).toContain('Team kit');
+    // A replay answers the recorded install without another read or write.
+    mockHostedReads.length = 0;
+    expect(
+      await install(
+        served,
+        { create: { name: 'Team kit', description: 'From a share' } },
+        { key },
+      ),
+    ).toEqual(answer);
+    expect(mockHostedReads).toEqual([]);
+    expect(
+      collectionNames().filter((name) => name === 'Team kit'),
+    ).toHaveLength(1);
+  });
+
+  it('installs a public share from its public snapshot and package', async () => {
+    const served = installPackageOf(['install-public']);
+    serveInstall(served);
+    expect(
+      await install(
+        served,
+        { create: { name: 'Public kit', description: '' } },
+        { fromPublicShare: true },
+      ),
+    ).toMatchObject({
+      mode: 'install',
+      entry: { sharedSource: { fromPublicShare: true } },
+    });
+    expect(mockHostedReads).toEqual([
+      `public:${REMOTE_INSTALL}`,
+      `public-package:${REMOTE_INSTALL}`,
+      `public-blob:${REMOTE_INSTALL}`,
+      `public:${REMOTE_INSTALL}`,
+    ]);
+    expect(mockPackages.signals).toHaveLength(2);
+    for (const signal of mockPackages.signals)
+      expect(signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('installs into an existing collection at its revision, and refuses a stale one before any read', async () => {
+    const served = installPackageOf(['install-existing']);
+    serveInstall(served);
+    // A stale request never builds the installed catalog either.
+    const service = await import('../services/plugin-catalog-service');
+    const catalog = jest.spyOn(service, 'buildCachedPluginCatalog');
+    try {
+      expect(
+        await refusal(
+          install(served, {
+            entryId: collectionEntryId(ID_INSTALL_TARGET),
+            expectedRevision: 'rev-stale',
+          }),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.catalog.revisionConflict',
+        details: { currentRevision: 'rev-InstallTarget' },
+      });
+      expect(catalog).not.toHaveBeenCalled();
+    } finally {
+      catalog.mockRestore();
+    }
+    expect(mockHostedReads).toEqual([]);
+    const answer = await install(served, {
+      entryId: collectionEntryId(ID_INSTALL_TARGET),
+      expectedRevision: 'rev-InstallTarget',
+    });
+    expect(answer).toMatchObject({
+      mode: 'install',
+      entry: {
+        entryId: collectionEntryId(ID_INSTALL_TARGET),
+        members: {
+          skills: [{ sourceId: 'custom:app', skillName: 'install-existing' }],
+        },
+      },
+    });
+    expect(storedCollection(ID_INSTALL_TARGET).revision).not.toBe(
+      'rev-InstallTarget',
+    );
+  });
+
+  it('refuses a share that moved since its readiness read, before reading its package', async () => {
+    const served = installPackageOf(['install-moved']);
+    for (const share of [
+      { contentHash: 'd'.repeat(64) },
+      { digest: `pp:v1:${'D'.repeat(43)}` },
+    ]) {
+      serveInstall(served, share);
+      mockHostedReads.length = 0;
+      expect(
+        await refusal(
+          install(served, { create: { name: 'Moved kit', description: '' } }),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.catalog.remoteVersionConflict',
+        details: undefined,
+      });
+      expect(mockHostedReads).toEqual([`shared:${REMOTE_INSTALL}`]);
+    }
+    expect(collectionNames()).not.toContain('Moved kit');
+    expect(await skillFolderExists('install-moved')).toBe(false);
+  });
+
+  it('installs a share whose canonical document hash differs from its package content hash', async () => {
+    // The cloud hashes the canonical stored document; the package was bound
+    // to the bytes submitted at share time.
+    const served = installPackageOf(['install-canonical'], {
+      pipelineContentHash: 'e'.repeat(64),
+    });
+    serveInstall(served, { contentHash: 'c'.repeat(64) });
+    expect(
+      await install(
+        served,
+        { create: { name: 'Canonical kit', description: '' } },
+        { expectedContentHash: 'c'.repeat(64) },
+      ),
+    ).toMatchObject({
+      mode: 'install',
+      entry: {
+        name: 'Canonical kit',
+        sharedSource: { contentHash: 'c'.repeat(64) },
+      },
+      installedSkills: [{ localName: 'install-canonical' }],
+    });
+  });
+
+  it('answers the non-MCP requirements this host does not meet', async () => {
+    const missing: PipelinePackageEnvironmentRequirement = {
+      id: 'command:canopy-missing-cli-4d',
+      kind: 'command',
+      displayName: 'canopy-missing-cli-4d',
+      required: true,
+      setupHint: 'Install canopy-missing-cli-4d.',
+      affectedSteps: [],
+    };
+    const served = installPackageOf(['install-needs-cli'], {
+      environmentRequirements: [missing],
+    });
+    serveInstall(served);
+    expect(
+      await install(served, {
+        create: { name: 'Needs cli kit', description: '' },
+      }),
+    ).toMatchObject({
+      mode: 'install',
+      installedSkills: [{ localName: 'install-needs-cli' }],
+      // The contract's shape: without the package's affected steps.
+      unmetRequirements: [
+        {
+          id: missing.id,
+          kind: missing.kind,
+          displayName: missing.displayName,
+          required: missing.required,
+          setupHint: missing.setupHint,
+        },
+      ],
+    });
+  });
+
+  it('answers a share the cloud no longer has as remoteNotFound, writing nothing', async () => {
+    const { CanopyCloudClientError } = await import('../canopy-cloud/client');
+    mockShares.scoped.set(
+      REMOTE_INSTALL,
+      (): Promise<unknown> =>
+        Promise.reject(
+          new CanopyCloudClientError('http-error', 'Not found', 404),
+        ),
+    );
+    const served = installPackageOf(['install-gone']);
+    expect(
+      await refusal(
+        install(served, { create: { name: 'Gone kit', description: '' } }),
+      ),
+    ).toEqual({
+      kind: 'not_found',
+      code: 'core.catalog.remoteNotFound',
+      details: undefined,
+    });
+    expect(collectionNames()).not.toContain('Gone kit');
+  });
+
+  it('rolls back an install cancelled while its package downloads', async () => {
+    const served = installPackageOf(['install-cancelled']);
+    serveInstall(served);
+    const aborting = new AbortController();
+    mockPackages.onBlob = (): void => {
+      aborting.abort();
+    };
+    expect(
+      await refusal(
+        install(
+          served,
+          { create: { name: 'Cancelled kit', description: '' } },
+          { signal: aborting.signal },
+        ),
+      ),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The caller is answered at once; the install rolls back behind it.
+    const until = Date.now() + 5000;
+    while (collectionNames().includes('Cancelled kit') && Date.now() < until)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(collectionNames()).not.toContain('Cancelled kit');
+    expect(await skillFolderExists('install-cancelled')).toBe(false);
+  });
+
+  it('refuses an over-cap unmet requirement the answer cannot carry before the final save, leaving no collection, skill folder or ledger row', async () => {
+    // An unmet requirement whose setup hint the install answer can't carry.
+    const served = installPackageOf(['install-unrecordable'], {
+      environmentRequirements: [
+        {
+          // Publishable (no MCP), and missing on every host.
+          id: 'command:canopy-missing-cli-4d',
+          kind: 'command',
+          displayName: 'canopy-missing-cli-4d',
+          required: true,
+          setupHint: 'x'.repeat(5000),
+          affectedSteps: [],
+        },
+      ],
+    });
+    serveInstall(served);
+    expect(
+      await refusal(
+        install(served, {
+          create: { name: 'Unrecordable kit', description: '' },
+        }),
+      ),
+    ).toEqual({
+      kind: 'resource_exhausted',
+      code: undefined,
+      details: undefined,
+    });
+    expect(collectionNames()).not.toContain('Unrecordable kit');
+    expect(await skillFolderExists('install-unrecordable')).toBe(false);
+    // Nor an install-ledger row for its package.
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it('answers unavailable, keeping nothing, when the serialized checks run out of time', async () => {
+    const served = installPackageOf(['install-timeout']);
+    serveInstall(served);
+    // The real installer; its check budget's own timer fires at once.
+    const { MATERIALIZATION_CHECK_BUDGET_MS } =
+      await import('../skills/skill-package-install');
+    const realSetTimeout = globalThis.setTimeout;
+    const budget = jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback: () => void, ms?: number) => {
+        if (ms !== MATERIALIZATION_CHECK_BUDGET_MS)
+          return realSetTimeout(callback, ms);
+        callback();
+        return realSetTimeout(() => undefined, 0);
+      });
+    try {
+      expect(
+        await refusal(
+          install(served, { create: { name: 'Timeout kit', description: '' } }),
+        ),
+      ).toEqual({ kind: 'unavailable', code: undefined, details: undefined });
+    } finally {
+      budget.mockRestore();
+    }
+    expect(collectionNames()).not.toContain('Timeout kit');
+    expect(await skillFolderExists('install-timeout')).toBe(false);
+    // No install-ledger row is left either.
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it('answers conflict, keeping nothing of its own, when another skill change takes a folder name first', async () => {
+    const served = installPackageOf(['install-taken']);
+    serveInstall(served);
+    const { getSourceDir, CUSTOM_SOURCE_ID } = await import('../skills/paths');
+    const folder = join(getSourceDir(CUSTOM_SOURCE_ID), 'install-taken');
+    mockFsFault.takeFolder = folder;
+    try {
+      expect(
+        await refusal(
+          install(served, { create: { name: 'Taken kit', description: '' } }),
+        ),
+      ).toEqual({ kind: 'conflict', code: undefined, details: undefined });
+    } finally {
+      mockFsFault.takeFolder = null;
+    }
+    expect(collectionNames()).not.toContain('Taken kit');
+    // The other writer's folder is left as it was, never written into.
+    expect(readdirSync(folder)).toEqual(['theirs']);
+  });
+
+  it('answers installRollbackIncomplete when a failed install cannot remove its new collection', async () => {
+    // The final save is refused (an unmet requirement the answer can't
+    // carry), and the new collection's config then can't be removed.
+    const served = installPackageOf(['install-leftover'], {
+      environmentRequirements: [
+        {
+          // Publishable (no MCP), and missing on every host.
+          id: 'command:canopy-missing-cli-4d',
+          kind: 'command',
+          displayName: 'canopy-missing-cli-4d',
+          required: true,
+          setupHint: 'x'.repeat(5000),
+          affectedSteps: [],
+        },
+      ],
+    });
+    serveInstall(served);
+    mockFsFault.failConfigUnlink = true;
+    try {
+      expect(
+        await refusal(
+          install(served, {
+            create: { name: 'Leftover kit', description: '' },
+          }),
+        ),
+      ).toEqual({
+        kind: 'internal',
+        code: 'core.catalog.installRollbackIncomplete',
+        details: undefined,
+      });
+    } finally {
+      mockFsFault.failConfigUnlink = false;
+    }
+    // The collection the rollback couldn't remove is left; its skill folder
+    // is removed.
+    expect(collectionNames()).toContain('Leftover kit');
+    expect(await skillFolderExists('install-leftover')).toBe(false);
+  });
+
+  it('answers remoteVersionConflict, writing nothing, when the share changes while its package downloads', async () => {
+    const { CanopyCloudClientError } = await import('../canopy-cloud/client');
+    const served = installPackageOf(['install-changed']);
+    serveInstall(served);
+    mockPackages.onBlob = (): void => {
+      throw new CanopyCloudClientError(
+        'http-error',
+        'The share changed.',
+        409,
+        'pipeline_share_changed',
+      );
+    };
+    expect(
+      await refusal(
+        install(served, { create: { name: 'Changed kit', description: '' } }),
+      ),
+    ).toEqual({
+      kind: 'conflict',
+      code: 'core.catalog.remoteVersionConflict',
+      details: undefined,
+    });
+    expect(collectionNames()).not.toContain('Changed kit');
+    expect(await skillFolderExists('install-changed')).toBe(false);
+  });
+
+  it('refuses a blob whose bytes do not match the package as packageInvalid, writing nothing', async () => {
+    const served = installPackageOf(['install-corrupt']);
+    // The cloud serves other bytes under the blob's sha256.
+    for (const sha256 of served.blobs.keys())
+      served.blobs.set(sha256, new TextEncoder().encode('tampered'));
+    serveInstall(served);
+    expect(
+      await refusal(
+        install(served, { create: { name: 'Corrupt kit', description: '' } }),
+      ),
+    ).toEqual({
+      kind: 'failed_precondition',
+      code: 'core.catalog.packageInvalid',
+      details: undefined,
+    });
+    expect(collectionNames()).not.toContain('Corrupt kit');
+    expect(await skillFolderExists('install-corrupt')).toBe(false);
+    // The package cache drops the staging directory the bad blob landed in.
+    const { getPipelinePackagesDir } = await import('../lib/paths');
+    expect(
+      readdirSync(join(getPipelinePackagesDir(), 'packages')).filter((name) =>
+        name.startsWith('.staging-'),
+      ),
+    ).toEqual([]);
+  });
+
+  it('refuses a blob of the right size whose sha256 does not match as packageInvalid', async () => {
+    const served = installPackageOf(['install-flipped']);
+    // One byte flipped: the size check passes, the sha256 check doesn't.
+    for (const [sha256, bytes] of served.blobs) {
+      const flipped = Uint8Array.from(bytes);
+      flipped[0] = (flipped[0] ?? 0) ^ 1;
+      served.blobs.set(sha256, flipped);
+    }
+    serveInstall(served);
+    expect(
+      await refusal(
+        install(served, { create: { name: 'Flipped kit', description: '' } }),
+      ),
+    ).toEqual({
+      kind: 'failed_precondition',
+      code: 'core.catalog.packageInvalid',
+      details: undefined,
+    });
+    expect(collectionNames()).not.toContain('Flipped kit');
+    expect(await skillFolderExists('install-flipped')).toBe(false);
+  });
+
+  it('writes nothing for an install cancelled while its package downloads, before any requirement probe', async () => {
+    // No requirements, so no probe runs between the download and the save.
+    const served = installPackageOf(['install-early-cancel']);
+    serveInstall(served);
+    const key = `collection-install-early-cancel-${(keyCount += 1)}`;
+    const aborting = new AbortController();
+    let release = (): void => undefined;
+    // The download stays pending until the cancel has been answered.
+    mockPackages.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockPackages.onPackage = (): void => {
+      aborting.abort();
+    };
+    const create = { create: { name: 'Early cancel kit', description: '' } };
+    expect(
+      await refusal(install(served, create, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    release();
+    // The same key joins the running install and settles with it.
+    await refusal(install(served, create, { key }));
+    // No collection was saved, so none was recorded or removed.
+    expect(mockSharedInstalls).toEqual([]);
+    expect(mockFsFault.configUnlinks).toEqual([]);
+    expect(collectionNames()).not.toContain('Early cancel kit');
+    expect(await skillFolderExists('install-early-cancel')).toBe(false);
+  });
+
+  it('answers remoteVersionConflict when the share changes as its new collection is authorized', async () => {
+    const served = installPackageOf(['install-create-moved']);
+    serveInstall(served);
+    // The live read sees the share as read; the store's authorization of the
+    // new collection, the next read, sees it changed.
+    const live = mockShares.scoped.get(REMOTE_INSTALL);
+    let reads = 0;
+    mockShares.scoped.set(REMOTE_INSTALL, async (signal) => {
+      reads += 1;
+      const share: unknown = await live?.(signal);
+      return reads === 1 || typeof share !== 'object' || share === null
+        ? share
+        : { ...share, contentHash: 'f'.repeat(64) };
+    });
+    mockContext.enabled = true;
+    try {
+      expect(
+        await refusal(
+          install(served, {
+            create: { name: 'Create moved kit', description: '' },
+          }),
+        ),
+      ).toEqual({
+        kind: 'conflict',
+        code: 'core.catalog.remoteVersionConflict',
+        details: undefined,
+      });
+    } finally {
+      mockContext.enabled = false;
+    }
+    expect(reads).toBe(2);
+    expect(collectionNames()).not.toContain('Create moved kit');
+    expect(await skillFolderExists('install-create-moved')).toBe(false);
+  });
+
+  it("keeps an existing target collection's MCP members, unresolved as get answers them", async () => {
+    // A member whose server isn't installed here.
+    seedConfig(ID_INSTALL_MCP_TARGET, 'InstallMcpTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [
+        { serverId: GONE_SERVER, configId: GONE_CONFIG, owner: ORG_OWNER },
+      ],
+    });
+    const before = storedCollection(ID_INSTALL_MCP_TARGET).mcpServers;
+    const read = unresolvedOf(await get(ID_INSTALL_MCP_TARGET));
+    expect(JSON.stringify(read)).toContain(GONE_SERVER);
+    const served = installPackageOf(['install-mcp-target']);
+    serveInstall(served);
+    const answer = await install(served, {
+      entryId: collectionEntryId(ID_INSTALL_MCP_TARGET),
+      expectedRevision: 'rev-InstallMcpTarget',
+    });
+    expect(answer).toMatchObject({
+      mode: 'install',
+      entry: {
+        members: {
+          skills: [{ sourceId: 'custom:app', skillName: 'install-mcp-target' }],
+          mcpServers: [{ serverId: GONE_SERVER, configId: GONE_CONFIG }],
+        },
+      },
+    });
+    // Kept, and still unresolved: the install matched no server for it.
+    expect(storedCollection(ID_INSTALL_MCP_TARGET).mcpServers).toEqual(before);
+    expect(unresolvedOf(answer)).toEqual(read);
+  });
+
+  it('commits nothing when the cancel lands while the final save stages its file', async () => {
+    seedConfig(ID_INSTALL_LATE_TARGET, 'InstallLateTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_LATE_TARGET);
+    const served = installPackageOf(['install-late-write']);
+    serveInstall(served);
+    const key = `collection-install-late-write-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_LATE_TARGET),
+      expectedRevision: 'rev-InstallLateTarget',
+    };
+    const aborting = new AbortController();
+    // The cancel lands after every earlier check, as the final save's file
+    // is staged.
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_LATE_TARGET)),
+      run: (): void => {
+        aborting.abort();
+      },
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The same key joins the running install and settles with it.
+    await install(served, target, { key }).catch(() => undefined);
+    expect(storedCollection(ID_INSTALL_LATE_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-late-write')).toBe(false);
+  });
+
+  it('records installRollbackIncomplete, not a cancel, when the store cannot restore an existing target', async () => {
+    seedConfig(ID_INSTALL_RESTORE_TARGET, 'InstallRestoreTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_RESTORE_TARGET);
+    const served = installPackageOf(['install-restore-fails']);
+    serveInstall(served);
+    const key = `collection-install-restore-fails-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_RESTORE_TARGET),
+      expectedRevision: 'rev-InstallRestoreTarget',
+    };
+    const aborting = new AbortController();
+    const eio = (): Error =>
+      Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' });
+    const config = basename(configPath(ID_INSTALL_RESTORE_TARGET));
+    // The final save's config lands, the collection index write after it fails
+    // as the caller cancels, and the store's restore of the config fails too.
+    mockFsFault.onStaged = {
+      name: config,
+      run: (): void => {
+        mockFsFault.onStaged = {
+          name: 'index.json',
+          run: (): void => {
+            aborting.abort();
+            mockFsFault.onStaged = {
+              name: config,
+              run: (): void => {
+                throw eio();
+              },
+            };
+            throw eio();
+          },
+        };
+      },
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The same key joins the running install and settles with its receipt.
+    expect(await refusal(install(served, target, { key }))).toEqual({
+      kind: 'internal',
+      code: 'core.catalog.installRollbackIncomplete',
+      details: undefined,
+    });
+    // What it left: the config still names the skill the rollback removed.
+    expect(storedCollection(ID_INSTALL_RESTORE_TARGET).revision).not.toBe(
+      before.revision,
+    );
+    expect(await skillFolderExists('install-restore-fails')).toBe(false);
+  });
+
+  it("records installRollbackIncomplete when a cancelled install's restore can't be confirmed from the collection index", async () => {
+    seedConfig(ID_INSTALL_INDEX_TARGET, 'InstallIndexTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_INDEX_TARGET);
+    const served = installPackageOf(['install-index-restore']);
+    serveInstall(served);
+    const key = `collection-install-index-restore-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_INDEX_TARGET),
+      expectedRevision: 'rev-InstallIndexTarget',
+    };
+    const aborting = new AbortController();
+    const eio = (): Error =>
+      Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+    // The final save's index rename lands, but its folder flush fails as the
+    // caller cancels. The store restores the config; its restore of the index
+    // fails. This file's listing can't be read (the #10260 fixture), so the
+    // rollback can't confirm the index and reports itself incomplete.
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_INDEX_TARGET)),
+      run: (): void => {
+        mockFsFault.onStaged = {
+          name: 'index.json',
+          run: (): void => {
+            mockFsFault.onDirOpen = {
+              path: collectionsDir(),
+              run: (): void => {
+                aborting.abort();
+                mockFsFault.onStaged = {
+                  name: 'index.json',
+                  run: (): void => {
+                    throw eio();
+                  },
+                };
+                throw eio();
+              },
+            };
+          },
+        };
+      },
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    expect(await refusal(install(served, target, { key }))).toEqual({
+      kind: 'internal',
+      code: 'core.catalog.installRollbackIncomplete',
+      details: undefined,
+    });
+    // The config is back; the index restore met its fault.
+    expect(storedCollection(ID_INSTALL_INDEX_TARGET).revision).toBe(
+      before.revision,
+    );
+    expect(mockFsFault.onStaged).toBeNull();
+    expect(await skillFolderExists('install-index-restore')).toBe(false);
+  });
+
+  it('answers remoteVersionConflict when the share changes after its package is read, before the final save', async () => {
+    seedConfig(ID_INSTALL_SHARE_TARGET, 'InstallShareTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_SHARE_TARGET);
+    const served = installPackageOf(['install-share-late']);
+    serveInstall(served);
+    // An edit detaches the package once it's read. No hosted read sees that,
+    // as with a cached package. The recheck reads it before any skill folder
+    // is made.
+    let folderAtRecheck: boolean | null = null;
+    mockPackages.onBlob = (): void => {
+      mockShares.scoped.set(REMOTE_INSTALL, async (): Promise<unknown> => {
+        folderAtRecheck = await skillFolderExists('install-share-late');
+        return {
+          id: REMOTE_INSTALL,
+          contentHash: 'c'.repeat(64),
+          package: null,
+        };
+      });
+    };
+    expect(
+      await refusal(
+        install(served, {
+          entryId: collectionEntryId(ID_INSTALL_SHARE_TARGET),
+          expectedRevision: 'rev-InstallShareTarget',
+        }),
+      ),
+    ).toEqual({
+      kind: 'conflict',
+      code: 'core.catalog.remoteVersionConflict',
+      details: undefined,
+    });
+    expect(folderAtRecheck).toBe(false);
+    expect(storedCollection(ID_INSTALL_SHARE_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-share-late')).toBe(false);
+  });
+
+  it('answers cancelled, making no skill folder, when the cancel lands while the share is read again', async () => {
+    seedConfig(ID_INSTALL_RECHECK_TARGET, 'InstallRecheckTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_RECHECK_TARGET);
+    const served = installPackageOf(['install-recheck-cancel']);
+    serveInstall(served);
+    const key = `collection-install-recheck-cancel-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_RECHECK_TARGET),
+      expectedRevision: 'rev-InstallRecheckTarget',
+    };
+    const aborting = new AbortController();
+    // The share is unchanged; the caller cancels while it is read again.
+    mockPackages.onBlob = (): void => {
+      const share = mockShares.scoped.get(REMOTE_INSTALL);
+      if (share === undefined) throw new Error('No share served');
+      mockShares.scoped.set(REMOTE_INSTALL, (): Promise<unknown> => {
+        aborting.abort();
+        return share();
+      });
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    expect(await refusal(install(served, target, { key }))).toMatchObject({
+      kind: 'cancelled',
+    });
+    expect(storedCollection(ID_INSTALL_RECHECK_TARGET)).toEqual(before);
+    // Never made, not made and removed.
+    const folder = await skillFolderPath('install-recheck-cancel');
+    expect(mockFsFault.mkdirs).not.toContain(folder);
+    expect(await skillFolderExists('install-recheck-cancel')).toBe(false);
+  });
+
+  it('records installRollbackIncomplete when a cancelled install cannot remove the skill folder it made', async () => {
+    seedConfig(ID_INSTALL_RM_TARGET, 'InstallRmTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_RM_TARGET);
+    const served = installPackageOf(['install-rm-fails']);
+    serveInstall(served);
+    const key = `collection-install-rm-fails-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_RM_TARGET),
+      expectedRevision: 'rev-InstallRmTarget',
+    };
+    const aborting = new AbortController();
+    const folder = await skillFolderPath('install-rm-fails');
+    // The cancel lands as the final save stages its file; the rollback can't
+    // remove the folder the install made.
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_RM_TARGET)),
+      run: (): void => {
+        aborting.abort();
+      },
+    };
+    mockFsFault.failRm = folder;
+    try {
+      expect(
+        await refusal(
+          install(served, target, { key, signal: aborting.signal }),
+        ),
+      ).toMatchObject({ kind: 'cancelled' });
+      expect(await refusal(install(served, target, { key }))).toEqual({
+        kind: 'internal',
+        code: 'core.catalog.installRollbackIncomplete',
+        details: undefined,
+      });
+    } finally {
+      mockFsFault.failRm = null;
+    }
+    expect(storedCollection(ID_INSTALL_RM_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-rm-fails')).toBe(true);
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  it('records installRollbackIncomplete when a cancelled install cannot remove a file it wrote into a reused skill folder', async () => {
+    seedConfig(ID_INSTALL_REUSE_TARGET, 'InstallReuseTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_REUSE_TARGET);
+    const base = installPackageOf(['install-reuse']);
+    const resource = base.download.manifest.resources[0];
+    const tree = resource?.trees[0];
+    if (!resource || !tree) throw new Error('No packaged skill');
+    // The package adds notes.md to a skill the recipient already has.
+    const notes = new TextEncoder().encode('notes\n');
+    const notesSha = createHash('sha256').update(notes).digest('hex');
+    const manifest: PipelinePackageManifestV1 = {
+      ...base.download.manifest,
+      resources: [
+        {
+          ...resource,
+          trees: [
+            {
+              ...tree,
+              entries: [
+                ...tree.entries,
+                {
+                  path: 'notes.md',
+                  sha256: notesSha,
+                  size: notes.byteLength,
+                  mode: 'read',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      totalFiles: 2,
+      totalBytes: base.download.manifest.totalBytes + notes.byteLength,
+    };
+    base.blobs.set(notesSha, notes);
+    const served = {
+      download: {
+        digest: computePipelinePackageDigestSync(manifest),
+        manifest,
+      },
+      blobs: base.blobs,
+    };
+    serveInstall(served);
+    const folder = await skillFolderPath('install-reuse');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(
+      join(folder, 'SKILL.md'),
+      '---\nname: install-reuse\ndescription: packaged\n---\nPackaged\n',
+    );
+    const key = `collection-install-reuse-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_REUSE_TARGET),
+      expectedRevision: 'rev-InstallReuseTarget',
+    };
+    const aborting = new AbortController();
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_REUSE_TARGET)),
+      run: (): void => {
+        aborting.abort();
+      },
+    };
+    mockFsFault.failRm = join(folder, 'notes.md');
+    try {
+      expect(
+        await refusal(
+          install(served, target, { key, signal: aborting.signal }),
+        ),
+      ).toMatchObject({ kind: 'cancelled' });
+      expect(await refusal(install(served, target, { key }))).toEqual({
+        kind: 'internal',
+        code: 'core.catalog.installRollbackIncomplete',
+        details: undefined,
+      });
+    } finally {
+      mockFsFault.failRm = null;
+    }
+    expect(storedCollection(ID_INSTALL_REUSE_TARGET)).toEqual(before);
+    // The recipient's folder and SKILL.md stay; the written file is left.
+    expect(existsSync(join(folder, 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(folder, 'notes.md'))).toBe(true);
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  it('confirms its rollback before the skill lock frees, so a writer queued behind it keeps its own folder', async () => {
+    seedConfig(ID_INSTALL_WRITER_TARGET, 'InstallWriterTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_WRITER_TARGET);
+    const { runSkillMutation } = await import('../skills/skill-mutations');
+    const served = installPackageOf(['install-other-writer']);
+    serveInstall(served);
+    const key = `collection-install-other-writer-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_WRITER_TARGET),
+      expectedRevision: 'rev-InstallWriterTarget',
+    };
+    const aborting = new AbortController();
+    const folder = await skillFolderPath('install-other-writer');
+    const theirs = '---\nname: install-other-writer\n---\nTheirs\n';
+    // The cancel lands as the final save stages its file. Another skill
+    // change, queued behind the install, makes the same folder as soon as
+    // the lock frees.
+    let writer: Promise<void> = Promise.resolve();
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_WRITER_TARGET)),
+      run: (): void => {
+        aborting.abort();
+        writer = runSkillMutation((): Promise<void> => {
+          mkdirSync(folder, { recursive: true });
+          writeFileSync(join(folder, 'SKILL.md'), theirs);
+          return Promise.resolve();
+        });
+      },
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The same key joins the running install and settles with it: its own
+    // folder was gone before the other writer ran.
+    expect(await refusal(install(served, target, { key }))).toMatchObject({
+      kind: 'cancelled',
+    });
+    await writer;
+    expect(storedCollection(ID_INSTALL_WRITER_TARGET)).toEqual(before);
+    expect(readFileSync(join(folder, 'SKILL.md'), 'utf8')).toBe(theirs);
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  it("answers a same-key duplicate with the first install's answer when that install commits during the duplicate's target read", async () => {
+    seedConfig(ID_INSTALL_RACE_TARGET, 'InstallRaceTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const served = installPackageOf(['install-race']);
+    serveInstall(served);
+    const key = `collection-install-race-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_RACE_TARGET),
+      expectedRevision: 'rev-InstallRaceTarget',
+    };
+    // The duplicate finds the key unclaimed. Its target read then waits
+    // while the first install, started under the same key, commits.
+    let first: Promise<unknown> = Promise.resolve();
+    mockFsFault.holdRead = {
+      name: basename(configPath(ID_INSTALL_RACE_TARGET)),
+      until: async (): Promise<void> => {
+        first = install(served, target, { key });
+        await first.catch(() => undefined);
+      },
+    };
+    const duplicate = await install(served, target, { key });
+    const answer = await first;
+    expect(answer).toMatchObject({
+      mode: 'install',
+      installedSkills: [{ localName: 'install-race' }],
+    });
+    expect(duplicate).toEqual(answer);
+  });
+
+  it('refuses a package skill the skill list would not read as packageInvalid, keeping no collection, skill folder or ledger row', async () => {
+    // A skill tree with supporting files but no root SKILL.md: the package
+    // contract accepts it, but the skill list skips the folder.
+    const notes = new TextEncoder().encode('Notes only.\n');
+    const sha256 = createHash('sha256').update(notes).digest('hex');
+    const served = installPackageOf([], {
+      resources: [
+        {
+          id: 'skill-install-no-skill-md',
+          kind: 'standalone_skill',
+          displayName: 'install-no-skill-md',
+          sourceLabel: 'Custom',
+          sourceVisibility: 'private',
+          invocationKeys: ['install-no-skill-md'],
+          dependencyResourceIds: [],
+          trees: [
+            {
+              provider: 'claude',
+              runtimeKind: 'standalone_skill',
+              rootName: 'install-no-skill-md',
+              entries: [
+                {
+                  path: 'notes.md',
+                  sha256,
+                  size: notes.byteLength,
+                  mode: 'read',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      bindings: [
+        { target: 'subject', resourceIds: ['skill-install-no-skill-md'] },
+      ],
+      totalFiles: 1,
+      totalBytes: notes.byteLength,
+    });
+    served.blobs.set(sha256, notes);
+    serveInstall(served);
+    const outcome: unknown = await install(served, {
+      create: { name: 'No skill file kit', description: '' },
+    }).catch((error: unknown) => error);
+    // Not an answer that counts the skill resolved.
+    expect(unresolvedOf(outcome)).toBeUndefined();
+    expect(
+      outcome instanceof CanopyOperationError ? outcome.payload : outcome,
+    ).toMatchObject({
+      kind: 'failed_precondition',
+      code: 'core.catalog.packageInvalid',
+    });
+    expect(collectionNames()).not.toContain('No skill file kit');
+    expect(await skillFolderExists('install-no-skill-md')).toBe(false);
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it('refuses a package skill that matches an existing folder only through the disk, or answers it as entry.get reads it', async () => {
+    // Only case: the package contract keeps root names ASCII
+    // (IDENTIFIER_PATTERN), so no Unicode form of one can reach here.
+    const stored = 'Install-Case';
+    const planned = 'install-case';
+    const { getSourceDir, CUSTOM_SOURCE_ID } = await import('../skills/paths');
+    const source = getSourceDir(CUSTOM_SOURCE_ID);
+    // An existing folder holding the package's own SKILL.md, under a name
+    // the package's differs from only in case.
+    const skillMd = `---\nname: ${planned}\ndescription: packaged\n---\nPackaged\n`;
+    mkdirSync(join(source, stored), { recursive: true });
+    writeFileSync(join(source, stored, 'SKILL.md'), skillMd);
+    // Whether this disk finds the folder under the package's name too.
+    const merges = existsSync(join(source, planned));
+    const served = installPackageOf([planned]);
+    serveInstall(served);
+    const name = `Merged name kit ${planned}`;
+    try {
+      const outcome: unknown = await install(served, {
+        create: { name, description: '' },
+      }).catch((error: unknown) => error);
+      if (merges) {
+        // Reusing it would save a name the skill list doesn't use.
+        expect(unresolvedOf(outcome)).toBeUndefined();
+        expect(
+          outcome instanceof CanopyOperationError ? outcome.payload : outcome,
+        ).toMatchObject({
+          kind: 'failed_precondition',
+          code: 'core.catalog.packageInvalid',
+        });
+        expect(readFileSync(join(source, stored, 'SKILL.md'), 'utf8')).toBe(
+          skillMd,
+        );
+        expect(collectionNames()).not.toContain(name);
+        const { getPipelinePackageInstallStorePath } =
+          await import('../lib/paths');
+        const ledger = getPipelinePackageInstallStorePath();
+        expect(
+          existsSync(ledger) &&
+            readFileSync(ledger, 'utf8').includes(served.download.digest),
+        ).toBe(false);
+      } else {
+        // A disk that keeps both names gives the package its own folder.
+        const entryId =
+          typeof outcome === 'object' &&
+          outcome !== null &&
+          'entry' in outcome &&
+          typeof outcome.entry === 'object' &&
+          outcome.entry !== null &&
+          'entryId' in outcome.entry &&
+          typeof outcome.entry.entryId === 'string'
+            ? outcome.entry.entryId
+            : null;
+        if (entryId === null) throw new Error('No installed entry');
+        mockSkillList.withCustom = true;
+        const read = await dispatcher.query(
+          'core.catalog.entry.get',
+          { kind: 'collection', read: 'entry', entryId },
+          { caller: caller(['core.catalog.read']) },
+        );
+        expect(unresolvedOf(read)).toEqual(unresolvedOf(outcome));
+      }
+    } finally {
+      mockSkillList.withCustom = false;
+      rmSync(join(source, stored), { recursive: true, force: true });
+      if (!merges)
+        rmSync(join(source, planned), { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [
+      'a context denial as packageInvalid',
+      (): Error => new Error('Skill unavailable (access-removed)'),
+      { kind: 'failed_precondition', code: 'core.catalog.packageInvalid' },
+    ],
+    [
+      'a cloud outage as remoteUnavailable',
+      (Cloud: typeof CloudClient.CanopyCloudClientError): Error =>
+        new Cloud('network-error', 'The cloud is unreachable'),
+      { code: 'core.catalog.remoteUnavailable' },
+    ],
+  ])(
+    "refuses a package skill the active context hides from entry.get's catalog: %s, keeping no collection, skill folder or ledger row",
+    async (_case, error, refusal) => {
+      // entry.get's catalog keeps a skill only when this context check passes.
+      mockSkillContext.name = 'install-hidden';
+      const { CanopyCloudClientError } = await import('../canopy-cloud/client');
+      mockSkillContext.error = error(CanopyCloudClientError);
+      const served = installPackageOf(['install-hidden']);
+      serveInstall(served);
+      const name = `Hidden kit ${refusal.code}`;
+      const outcome: unknown = await install(served, {
+        create: { name, description: '' },
+      }).catch((caught: unknown) => caught);
+      // Not an answer that counts the skill resolved.
+      expect(unresolvedOf(outcome)).toBeUndefined();
+      expect(
+        outcome instanceof CanopyOperationError ? outcome.payload : outcome,
+      ).toMatchObject(refusal);
+      expect(collectionNames()).not.toContain(name);
+      expect(await skillFolderExists('install-hidden')).toBe(false);
+      const { getPipelinePackageInstallStorePath } =
+        await import('../lib/paths');
+      const ledger = getPipelinePackageInstallStorePath();
+      expect(
+        existsSync(ledger) &&
+          readFileSync(ledger, 'utf8').includes(served.download.digest),
+      ).toBe(false);
+    },
+  );
+
+  it("sends no request once a cancel lands in the cloud client's own credentials read for a package skill's context check, keeping nothing", async () => {
+    // A package skill whose install receipt is this account's: the real
+    // context check reads its share through the skills client.
+    const { createResourceInstallReceiptsStore } =
+      await import('../lib/resource-install-receipts');
+    await createResourceInstallReceiptsStore('account-1').record({
+      family: 'skills',
+      remoteId: 'remote-prefetch-skill',
+      localResourceIds: ['custom:app/install-prefetch'],
+      shareScope: 'private',
+      ownerContext: { kind: 'personal' },
+      hash: SHARE_HASH,
+      authorizedAt: STAMP,
+    });
+    seedConfig(ID_INSTALL_PREFETCH_TARGET, 'Outside', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_PREFETCH_TARGET);
+    const served = installPackageOf(['install-prefetch']);
+    serveInstall(served);
+    const aborting = new AbortController();
+    // fetch rejects an aborted signal before it sends anything; count only
+    // the requests that would reach the network.
+    const sent: string[] = [];
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input, init) => {
+        if (init?.signal?.aborted)
+          return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        sent.push(String(input instanceof Request ? input.url : input));
+        return Promise.reject(new TypeError('fetch failed'));
+      });
+    // The cancel lands while the client resolves its credentials, after the
+    // check's own cancel test and before the request.
+    mockSkillContext.onCheck = (): void => {
+      mockColdAccount.on = true;
+      mockColdAccount.onCredentials = (): void => {
+        aborting.abort();
+      };
+    };
+    try {
+      await withResourceContext(async () => {
+        expect(
+          await refusal(
+            install(
+              served,
+              {
+                entryId: collectionEntryId(ID_INSTALL_PREFETCH_TARGET),
+                expectedRevision: 'rev-Outside',
+              },
+              { signal: aborting.signal },
+            ),
+          ),
+        ).toMatchObject({ kind: 'cancelled' });
+        // The caller is answered at once; the install rolls back behind it.
+        const until = Date.now() + 10000;
+        while (
+          (await skillFolderExists('install-prefetch')) &&
+          Date.now() < until
+        )
+          await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      mockColdAccount.on = false;
+      mockColdAccount.onCredentials = null;
+    }
+    expect(mockSkillContext.checked).toEqual(['custom:app/install-prefetch']);
+    expect(sent).toEqual([]);
+    expect(storedCollection(ID_INSTALL_PREFETCH_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-prefetch')).toBe(false);
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it("refuses, through the real context check, a package skill whose install receipt is another account's, keeping no collection, skill folder or ledger row", async () => {
+    // No stub: the real check finds the receipt and refuses it before any
+    // policy or hosted read. Evidence for R14; it passes before and after R15.
+    const { createResourceInstallReceiptsStore } =
+      await import('../lib/resource-install-receipts');
+    await createResourceInstallReceiptsStore('account-other').record({
+      family: 'skills',
+      remoteId: 'remote-other-skill',
+      localResourceIds: ['custom:app/install-other-account'],
+      shareScope: 'private',
+      ownerContext: { kind: 'personal' },
+      hash: SHARE_HASH,
+      authorizedAt: STAMP,
+    });
+    seedConfig(ID_INSTALL_OTHER_ACCOUNT_TARGET, 'Outside', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_OTHER_ACCOUNT_TARGET);
+    const served = installPackageOf(['install-other-account']);
+    serveInstall(served);
+    let outcome: unknown;
+    await withResourceContext(async () => {
+      outcome = await install(served, {
+        entryId: collectionEntryId(ID_INSTALL_OTHER_ACCOUNT_TARGET),
+        expectedRevision: 'rev-Outside',
+      }).catch((caught: unknown) => caught);
+    });
+    expect(mockSkillContext.checked).toEqual([
+      'custom:app/install-other-account',
+    ]);
+    expect(
+      outcome instanceof CanopyOperationError ? outcome.payload : outcome,
+    ).toMatchObject({
+      kind: 'failed_precondition',
+      code: 'core.catalog.packageInvalid',
+    });
+    expect(storedCollection(ID_INSTALL_OTHER_ACCOUNT_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-other-account')).toBe(false);
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it("starts no further skill's context check once a cancel lands during one, keeping no collection, skill folder or ledger row", async () => {
+    const served = installPackageOf(['install-check-a', 'install-check-b']);
+    serveInstall(served);
+    const aborting = new AbortController();
+    mockSkillContext.onCheck = (): void => {
+      aborting.abort();
+    };
+    expect(
+      await refusal(
+        install(
+          served,
+          { create: { name: 'Checked kit', description: '' } },
+          { signal: aborting.signal },
+        ),
+      ),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The caller is answered at once; the install rolls back behind it.
+    const until = Date.now() + 5000;
+    while (
+      (collectionNames().includes('Checked kit') ||
+        (await skillFolderExists('install-check-a'))) &&
+      Date.now() < until
+    )
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    // The install picks which skill it checks first; no second check starts.
+    expect(mockSkillContext.checked).toHaveLength(1);
+    expect([
+      'custom:app/install-check-a',
+      'custom:app/install-check-b',
+    ]).toContain(mockSkillContext.checked[0]);
+    expect(collectionNames()).not.toContain('Checked kit');
+    expect(await skillFolderExists('install-check-a')).toBe(false);
+    expect(await skillFolderExists('install-check-b')).toBe(false);
+    const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
+    const ledger = getPipelinePackageInstallStorePath();
+    expect(
+      existsSync(ledger) &&
+        readFileSync(ledger, 'utf8').includes(served.download.digest),
+    ).toBe(false);
+  });
+
+  it.each([
+    ['scoped', ID_INSTALL_SCOPED_LOOKUP_TARGET, 'remote-outside'],
+    ['public', ID_INSTALL_PUBLIC_LOOKUP_TARGET, 'remote-public-lookup'],
+  ] as const)(
+    "starts no hosted read once a cancel lands during the final save's account and receipt lookup for a %s installed target, keeping nothing",
+    async (kind, id, remoteId) => {
+      // An installed shared target, whose final save looks up its receipt
+      // locally before it reads the share.
+      await seedInstalledShareTarget(kind, id, remoteId);
+      const before = storedCollection(id);
+      const served = installPackageOf([`install-lookup-${kind}`]);
+      serveInstall(served);
+      const aborting = new AbortController();
+      mockSkillContext.pass = true;
+      // Once the skill checks run, the final save's first account read
+      // cancels: the receipt check's local lookup, before its hosted read.
+      mockSkillContext.onCheck = (): void => {
+        mockHostedReads.length = 0;
+        mockContext.onAccountRead = (): void => {
+          aborting.abort();
+        };
+      };
+      try {
+        await withResourceContext(async () => {
+          expect(
+            await refusal(
+              install(
+                served,
+                {
+                  entryId: collectionEntryId(id),
+                  expectedRevision: 'rev-Outside',
+                },
+                { signal: aborting.signal },
+              ),
+            ),
+          ).toMatchObject({ kind: 'cancelled' });
+          // The caller is answered at once; the install rolls back behind it.
+          const until = Date.now() + 5000;
+          while (
+            (await skillFolderExists(`install-lookup-${kind}`)) &&
+            Date.now() < until
+          )
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+      } finally {
+        mockShares.public.delete(remoteId);
+      }
+      expect(mockHostedReads).toEqual([]);
+      expect(storedCollection(id)).toEqual(before);
+      expect(await skillFolderExists(`install-lookup-${kind}`)).toBe(false);
+      const { getPipelinePackageInstallStorePath } =
+        await import('../lib/paths');
+      const ledger = getPipelinePackageInstallStorePath();
+      expect(
+        existsSync(ledger) &&
+          readFileSync(ledger, 'utf8').includes(served.download.digest),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    ['the check before its source authorization', 1],
+    ["its source authorization's receipt write", 2],
+  ] as const)(
+    "starts no hosted read once a cancel lands during the install's own read of an installed shared target, caught by %s",
+    async (_, nth) => {
+      await seedInstalledShareTarget(
+        'scoped',
+        ID_INSTALL_TARGET_READ_TARGET,
+        'remote-outside',
+      );
+      const before = storedCollection(ID_INSTALL_TARGET_READ_TARGET);
+      const served = installPackageOf(['install-target-read']);
+      serveInstall(served);
+      const aborting = new AbortController();
+      const key = `collection-install-target-read-${(keyCount += 1)}`;
+      const target = {
+        entryId: collectionEntryId(ID_INSTALL_TARGET_READ_TARGET),
+        expectedRevision: 'rev-Outside',
+      };
+      const cancel = cancelOnTargetShareRead(
+        'install',
+        nth,
+        aborting,
+        ID_INSTALL_TARGET_READ_TARGET,
+      );
+      mockSkillContext.pass = true;
+      try {
+        await withResourceContext(async () => {
+          expect(
+            await refusal(
+              install(served, target, { key, signal: aborting.signal }),
+            ),
+          ).toMatchObject({ kind: 'cancelled' });
+          // The same key joins the running install and settles with it.
+          await refusal(install(served, target, { key }));
+        });
+      } finally {
+        cancel.restore();
+      }
+      expect(cancel.count()).toBe(nth);
+      expect(mockHostedReads).toEqual([]);
+      expect(storedCollection(ID_INSTALL_TARGET_READ_TARGET)).toEqual(before);
+      // Core's own reads before the cancel refresh it; nothing after does.
+      expect(await receiptOf(ID_INSTALL_TARGET_READ_TARGET)).toEqual(
+        await cancel.receiptAtCancel(),
+      );
+      expect(await skillFolderExists('install-target-read')).toBe(false);
+    },
+  );
+
+  it.each([
+    ['the check before its source authorization', 1],
+    ["its source authorization's receipt write", 2],
+  ] as const)(
+    "starts no hosted read and refreshes no receipt once a cancel lands during core's own read of an installed shared target before admission, caught by %s",
+    async (_, nth) => {
+      await seedInstalledShareTarget(
+        'scoped',
+        ID_INSTALL_CORE_READ_TARGET,
+        'remote-outside',
+      );
+      const before = storedCollection(ID_INSTALL_CORE_READ_TARGET);
+      const receipt = await receiptOf(ID_INSTALL_CORE_READ_TARGET);
+      const served = installPackageOf(['install-core-read']);
+      serveInstall(served);
+      const aborting = new AbortController();
+      const cancel = cancelOnTargetShareRead(
+        'core',
+        nth,
+        aborting,
+        ID_INSTALL_CORE_READ_TARGET,
+      );
+      mockSkillContext.pass = true;
+      try {
+        await withResourceContext(async () => {
+          expect(
+            await refusal(
+              install(
+                served,
+                {
+                  entryId: collectionEntryId(ID_INSTALL_CORE_READ_TARGET),
+                  expectedRevision: 'rev-Outside',
+                },
+                { signal: aborting.signal },
+              ),
+            ),
+          ).toMatchObject({ kind: 'cancelled' });
+          // Nothing was admitted, so the same key would start a new install.
+          // The read the caller left waits on the receipt snapshot; let it
+          // settle after that instead.
+          await cancel.receiptAtCancel();
+          await settled();
+        });
+      } finally {
+        cancel.restore();
+      }
+      expect(cancel.count()).toBe(nth);
+      expect(mockHostedReads).toEqual([]);
+      expect(storedCollection(ID_INSTALL_CORE_READ_TARGET)).toEqual(before);
+      expect(await cancel.receiptAtCancel()).toEqual(receipt);
+      expect(await receiptOf(ID_INSTALL_CORE_READ_TARGET)).toEqual(receipt);
+      expect(await skillFolderExists('install-core-read')).toBe(false);
+    },
+  );
+
+  it("starts no hosted read and refreshes no receipt once a cancel lands during the host's re-read of an installed shared target that moved during the install", async () => {
+    await seedInstalledShareTarget(
+      'scoped',
+      ID_INSTALL_CONFLICT_READ_TARGET,
+      'remote-outside',
+    );
+    const served = installPackageOf(['install-conflict-read']);
+    serveInstall(served);
+    const aborting = new AbortController();
+    const key = `collection-install-conflict-read-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_CONFLICT_READ_TARGET),
+      expectedRevision: 'rev-Outside',
+    };
+    // Another writer moves the target while the package downloads, so the
+    // final save conflicts at its local revision check, before any read of
+    // the target's share. The host then reads the target again: the first
+    // signalled read of its share after the package, where the cancel lands.
+    const file = configPath(ID_INSTALL_CONFLICT_READ_TARGET);
+    const move = (): void => {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        !('collection' in parsed) ||
+        typeof parsed.collection !== 'object' ||
+        parsed.collection === null
+      )
+        throw new Error('No stored collection');
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...parsed,
+          collection: { ...parsed.collection, revision: 'rev-Moved' },
+        }),
+      );
+    };
+    const cancel = cancelOnTargetShareRead(
+      'afterPackage',
+      1,
+      aborting,
+      ID_INSTALL_CONFLICT_READ_TARGET,
+      move,
+    );
+    mockSkillContext.pass = true;
+    try {
+      await withResourceContext(async () => {
+        expect(
+          await refusal(
+            install(served, target, { key, signal: aborting.signal }),
+          ),
+        ).toMatchObject({ kind: 'cancelled' });
+        // The same key joins the running install and settles with it.
+        await refusal(install(served, target, { key }));
+      });
+    } finally {
+      cancel.restore();
+    }
+    expect(cancel.count()).toBe(1);
+    expect(mockHostedReads).toEqual([]);
+    expect(storedCollection(ID_INSTALL_CONFLICT_READ_TARGET).revision).toBe(
+      'rev-Moved',
+    );
+    expect(await receiptOf(ID_INSTALL_CONFLICT_READ_TARGET)).toEqual(
+      await cancel.receiptAtCancel(),
+    );
+    expect(await skillFolderExists('install-conflict-read')).toBe(false);
+  });
+
+  it.each([
+    ['scoped', ID_INSTALL_SAVE_READ_TARGET, 'remote-outside', 'shared'],
+    [
+      'public',
+      ID_INSTALL_SAVE_READ_PUBLIC_TARGET,
+      'remote-public-save',
+      'public',
+    ],
+  ] as const)(
+    "starts no further hosted read once a cancel lands during the final save's first read of a %s installed target's share, which gets the caller's signal, keeping nothing",
+    async (kind, id, remoteId, prefix) => {
+      // An installed shared target: its final save reads the share up to
+      // three times, back to back.
+      const share = await seedInstalledShareTarget(kind, id, remoteId);
+      const shares = kind === 'scoped' ? mockShares.scoped : mockShares.public;
+      const before = storedCollection(id);
+      const served = installPackageOf([`install-save-read-${kind}`]);
+      serveInstall(served);
+      const aborting = new AbortController();
+      let received: AbortSignal | undefined;
+      mockSkillContext.pass = true;
+      // Once the skill checks run, the next read of the target's share cancels.
+      mockSkillContext.onCheck = (): void => {
+        mockHostedReads.length = 0;
+        shares.set(remoteId, (signal?: AbortSignal): Promise<unknown> => {
+          received = signal;
+          aborting.abort();
+          return Promise.resolve(share);
+        });
+      };
+      try {
+        await withResourceContext(async () => {
+          expect(
+            await refusal(
+              install(
+                served,
+                {
+                  entryId: collectionEntryId(id),
+                  expectedRevision: 'rev-Outside',
+                },
+                { signal: aborting.signal },
+              ),
+            ),
+          ).toMatchObject({ kind: 'cancelled' });
+          // The caller is answered at once; the install rolls back behind it.
+          const until = Date.now() + 5000;
+          while (
+            (await skillFolderExists(`install-save-read-${kind}`)) &&
+            Date.now() < until
+          )
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+      } finally {
+        shares.delete(remoteId);
+      }
+      expect(mockHostedReads).toEqual([`${prefix}:${remoteId}`]);
+      // The read got the caller's signal, so the client sends nothing once
+      // it is aborted.
+      expect(received?.aborted).toBe(true);
+      expect(storedCollection(id)).toEqual(before);
+      expect(await skillFolderExists(`install-save-read-${kind}`)).toBe(false);
+      const { getPipelinePackageInstallStorePath } =
+        await import('../lib/paths');
+      const ledger = getPipelinePackageInstallStorePath();
+      expect(
+        existsSync(ledger) &&
+          readFileSync(ledger, 'utf8').includes(served.download.digest),
+      ).toBe(false);
+    },
+  );
+
+  it('installs a package whose answer fits only once its own skills resolve, and replays it', async () => {
+    // Unresolved, these skills would push the answer past the ledger's bound;
+    // the answer success records resolves them.
+    const names = Array.from(
+      { length: 75 },
+      (_, i) => `install-size-${String(i).padStart(2, '0')}-${'s'.repeat(80)}`,
+    );
+    const served = installPackageOf(names);
+    serveInstall(served);
+    const key = `collection-install-size-${(keyCount += 1)}`;
+    const answer = await install(
+      served,
+      { create: { name: 'Size kit', description: '' } },
+      { key },
+    );
+    expect(answer).toHaveProperty('installedSkills.length', names.length);
+    expect(
+      await install(
+        served,
+        { create: { name: 'Size kit', description: '' } },
+        { key },
+      ),
+    ).toEqual(answer);
+  });
+
+  it('answers a matched MCP server with no enabled config as unresolved, exactly as a read then does', async () => {
+    // Its only config is off, so the enabled inventory doesn't list it.
+    const removeServer = await seedGoldenOffServer(false);
+    try {
+      const served = installPackageOf(['install-mcp-off'], {
+        environmentRequirements: [
+          mcpRequirement('mcp:golden-off', 'Golden Off'),
+        ],
+      });
+      serveInstall(served);
+      const answer = await install(served, {
+        create: { name: 'Off kit', description: '' },
+      });
+      const off = {
+        kind: 'mcp_server',
+        serverId: OFF_SERVER,
+        configId: OFF_CONFIG,
+      };
+      expect(answer).toMatchObject({
+        mode: 'install',
+        entry: {
+          members: {
+            mcpServers: [{ serverId: OFF_SERVER, configId: OFF_CONFIG }],
+          },
+          unresolvedMembers: [off],
+        },
+        unmetRequirements: [],
+      });
+      const entryId =
+        typeof answer === 'object' &&
+        answer !== null &&
+        'entry' in answer &&
+        typeof answer.entry === 'object' &&
+        answer.entry !== null &&
+        'entryId' in answer.entry &&
+        typeof answer.entry.entryId === 'string'
+          ? answer.entry.entryId
+          : null;
+      if (entryId === null) throw new Error('No installed entry');
+      // The read lists the skill the install wrote, as the app would.
+      mockSkillList.withCustom = true;
+      const read = await dispatcher.query(
+        'core.catalog.entry.get',
+        { kind: 'collection', read: 'entry', entryId },
+        { caller: caller(['core.catalog.read']) },
+      );
+      expect(unresolvedOf(read)).toEqual(unresolvedOf(answer));
+    } finally {
+      mockSkillList.withCustom = false;
+      removeServer();
+    }
+  });
+
+  it("keeps a matched local MCP ref beside an existing target's organization ref with the same server and config", async () => {
+    // Live shares can't carry MCP requirements (the hosted service refuses to
+    // link one to a collection), but a package that did must keep both: an
+    // organization's ref and a local one resolve through different
+    // connections.
+    seedConfig(ID_INSTALL_MCP_OWNER_TARGET, 'InstallMcpOwnerTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [
+        { serverId: OFF_SERVER, configId: OFF_CONFIG, owner: ORG_OWNER },
+      ],
+    });
+    const removeServer = await seedGoldenOffServer(true);
+    try {
+      const served = installPackageOf(['install-mcp-owner'], {
+        environmentRequirements: [
+          mcpRequirement('mcp:golden-off', 'Golden Off'),
+        ],
+      });
+      serveInstall(served);
+      await install(served, {
+        entryId: collectionEntryId(ID_INSTALL_MCP_OWNER_TARGET),
+        expectedRevision: 'rev-InstallMcpOwnerTarget',
+      });
+      expect(storedCollection(ID_INSTALL_MCP_OWNER_TARGET).mcpServers).toEqual([
+        { serverId: OFF_SERVER, configId: OFF_CONFIG, owner: ORG_OWNER },
+        { serverId: OFF_SERVER, configId: OFF_CONFIG },
+      ]);
+    } finally {
+      removeServer();
+    }
+  });
+
+  it('answers a member skill removed while the package downloads as unresolved, exactly as a read then does', async () => {
+    seedConfig(ID_INSTALL_REMOVED_MEMBER_TARGET, 'InstallRemovedMember');
+    const served = installPackageOf(['install-removed-member']);
+    serveInstall(served);
+    mockPackages.onPackage = (): void => {
+      mockSkillList.removed = true;
+    };
+    try {
+      const answer = await install(served, {
+        entryId: collectionEntryId(ID_INSTALL_REMOVED_MEMBER_TARGET),
+        expectedRevision: 'rev-InstallRemovedMember',
+      });
+      expect(unresolvedOf(answer)).toContainEqual({
+        kind: 'skill',
+        sourceId: 'user',
+        skillName: 'deploy',
+      });
+      // The read lists the skill the install wrote, as the app would.
+      mockSkillList.withCustom = true;
+      const read = await dispatcher.query(
+        'core.catalog.entry.get',
+        {
+          kind: 'collection',
+          read: 'entry',
+          entryId: collectionEntryId(ID_INSTALL_REMOVED_MEMBER_TARGET),
+        },
+        { caller: caller(['core.catalog.read']) },
+      );
+      expect(unresolvedOf(read)).toEqual(unresolvedOf(answer));
+    } finally {
+      mockSkillList.removed = false;
+      mockSkillList.withCustom = false;
+    }
+  });
+
+  it('answers its own skill as unresolved, exactly as a read then does, when the context current after the install hides it, though its own check passed', async () => {
+    seedConfig(ID_INSTALL_CONTEXT_SWITCH_TARGET, 'InstallContextSwitch');
+    const served = installPackageOf(['install-context-switch']);
+    serveInstall(served);
+    // The skill's own check passes, as a context that keeps it would. The
+    // context current afterwards has no skill context set up, so its catalog
+    // hides every custom skill. The harness can't set up a context that keeps
+    // the skill, so no switch between the two is exercised.
+    mockSkillContext.pass = true;
+    await withResourceContext(async () => {
+      const answer = await install(served, {
+        entryId: collectionEntryId(ID_INSTALL_CONTEXT_SWITCH_TARGET),
+        expectedRevision: 'rev-InstallContextSwitch',
+      });
+      expect(unresolvedOf(answer)).toContainEqual({
+        kind: 'skill',
+        sourceId: 'custom:app',
+        skillName: 'install-context-switch',
+      });
+      const read = await dispatcher.query(
+        'core.catalog.entry.get',
+        {
+          kind: 'collection',
+          read: 'entry',
+          entryId: collectionEntryId(ID_INSTALL_CONTEXT_SWITCH_TARGET),
+        },
+        { caller: caller(['core.catalog.read']) },
+      );
+      expect(unresolvedOf(read)).toEqual(unresolvedOf(answer));
+    });
+  });
+
+  it('starts no MCP status probe once a cancel lands during the package read', async () => {
+    const served = installPackageOf(['install-mcp-cancel'], {
+      environmentRequirements: [mcpRequirement('mcp:golden-off', 'Golden Off')],
+    });
+    serveInstall(served);
+    const aborting = new AbortController();
+    // Readiness probes ran before; the package read is the install's own.
+    mockPackages.onPackage = (): void => {
+      mockMcpProbes.length = 0;
+      aborting.abort();
+    };
+    expect(
+      await refusal(
+        install(
+          served,
+          { create: { name: 'Mcp cancel kit', description: '' } },
+          { signal: aborting.signal },
+        ),
+      ),
+    ).toMatchObject({ kind: 'cancelled' });
+    const until = Date.now() + 5000;
+    while (collectionNames().includes('Mcp cancel kit') && Date.now() < until)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mockMcpProbes).toEqual([]);
+    expect(collectionNames()).not.toContain('Mcp cancel kit');
+  });
+
+  it('rolls back the final save when the cancel lands while its collection index is staged, after the config rename', async () => {
+    seedConfig(ID_INSTALL_INDEX_CANCEL_TARGET, 'InstallIndexCancelTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_INDEX_CANCEL_TARGET);
+    const served = installPackageOf(['install-index-cancel']);
+    serveInstall(served);
+    const key = `collection-install-index-cancel-${(keyCount += 1)}`;
+    const target = {
+      entryId: collectionEntryId(ID_INSTALL_INDEX_CANCEL_TARGET),
+      expectedRevision: 'rev-InstallIndexCancelTarget',
+    };
+    const { getCollectionsIndexFilePath } = await import('../lib/paths');
+    const aborting = new AbortController();
+    // The config is staged and renamed; the cancel lands as the index after
+    // it is staged.
+    mockFsFault.onStaged = {
+      name: basename(configPath(ID_INSTALL_INDEX_CANCEL_TARGET)),
+      run: (): void => {
+        mockFsFault.onStaged = {
+          name: basename(getCollectionsIndexFilePath()),
+          run: (): void => {
+            aborting.abort();
+          },
+        };
+      },
+    };
+    expect(
+      await refusal(install(served, target, { key, signal: aborting.signal })),
+    ).toMatchObject({ kind: 'cancelled' });
+    // The same key joins the running install and settles with it.
+    await install(served, target, { key }).catch(() => undefined);
+    expect(storedCollection(ID_INSTALL_INDEX_CANCEL_TARGET)).toEqual(before);
+    expect(await skillFolderExists('install-index-cancel')).toBe(false);
+  });
+
+  it('restores an existing target, under a new revision, when the install ledger cannot record it', async () => {
+    seedConfig(ID_INSTALL_LEDGER_TARGET, 'InstallLedgerTarget', {
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+    });
+    const before = storedCollection(ID_INSTALL_LEDGER_TARGET);
+    const served = installPackageOf(['install-ledger-fails']);
+    serveInstall(served);
+    // The final save commits; the ledger row after it fails.
+    mockFsFault.onStaged = {
+      name: 'pipeline-package-installs.json',
+      run: (): void => {
+        throw Object.assign(new Error('EIO: i/o error, open'), {
+          code: 'EIO',
+        });
+      },
+    };
+    expect(
+      await refusal(
+        install(served, {
+          entryId: collectionEntryId(ID_INSTALL_LEDGER_TARGET),
+          expectedRevision: 'rev-InstallLedgerTarget',
+        }),
+      ),
+    ).toMatchObject({ kind: 'internal' });
+    // The compensating save is a commit of its own: the content is back, and
+    // the revision is new, never a reused one.
+    const after = storedCollection(ID_INSTALL_LEDGER_TARGET);
+    expect(after).toEqual({
+      ...before,
+      revision: after.revision,
+      updatedAt: after.updatedAt,
+    });
+    expect(after.revision).not.toBe(before.revision);
+    expect(await skillFolderExists('install-ledger-fails')).toBe(false);
+  });
+
+  it('answers remoteVersionConflict when an edit drops the share package before it downloads, and remoteNotFound when the share is gone', async () => {
+    const { CanopyCloudClientError } = await import('../canopy-cloud/client');
+    for (const [shareAfter, expected] of [
+      [
+        // The share stays readable without its package.
+        (): Promise<unknown> =>
+          Promise.resolve({
+            id: REMOTE_INSTALL,
+            contentHash: 'c'.repeat(64),
+            package: null,
+          }),
+        {
+          kind: 'conflict',
+          code: 'core.catalog.remoteVersionConflict',
+          details: undefined,
+        },
+      ],
+      [
+        (): Promise<unknown> =>
+          Promise.reject(
+            new CanopyCloudClientError('http-error', 'Not found', 404),
+          ),
+        {
+          kind: 'not_found',
+          code: 'core.catalog.remoteNotFound',
+          details: undefined,
+        },
+      ],
+    ] as const) {
+      const served = installPackageOf(['install-dropped']);
+      serveInstall(served);
+      mockPackages.onPackage = (): void => {
+        mockShares.scoped.set(REMOTE_INSTALL, shareAfter);
+        throw new CanopyCloudClientError(
+          'http-error',
+          'Collection package not found',
+          404,
+        );
+      };
+      expect(
+        await refusal(
+          install(served, { create: { name: 'Dropped kit', description: '' } }),
+        ),
+      ).toEqual(expected);
+      expect(collectionNames()).not.toContain('Dropped kit');
+      expect(await skillFolderExists('install-dropped')).toBe(false);
+    }
+  });
+
+  it('does not save an install cancelled while its final save waits for the store', async () => {
+    const served = installPackageOf(['install-late-cancel']);
+    serveInstall(served);
+    const aborting = new AbortController();
+    // Once the package is read, the cancel lands on the final save's own
+    // read of the collection, under the store lock.
+    mockPackages.onBlob = (): void => {
+      mockFsFault.onConfigRead = (): void => {
+        aborting.abort();
+      };
+    };
+    expect(
+      await refusal(
+        install(
+          served,
+          { create: { name: 'Late cancel kit', description: '' } },
+          { signal: aborting.signal },
+        ),
+      ),
+    ).toMatchObject({ kind: 'cancelled' });
+    const until = Date.now() + 3000;
+    while (collectionNames().includes('Late cancel kit') && Date.now() < until)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(collectionNames()).not.toContain('Late cancel kit');
+    expect(await skillFolderExists('install-late-cancel')).toBe(false);
+  });
+
+  it('records installRollbackIncomplete, not a cancel, when a cancelled install cannot roll back', async () => {
+    const served = installPackageOf(['install-cancel-leftover']);
+    serveInstall(served);
+    const key = `collection-install-cancel-leftover-${(keyCount += 1)}`;
+    const aborting = new AbortController();
+    mockPackages.onBlob = (): void => {
+      aborting.abort();
+    };
+    mockFsFault.failConfigUnlink = true;
+    try {
+      expect(
+        await refusal(
+          install(
+            served,
+            { create: { name: 'Cancel leftover kit', description: '' } },
+            { key, signal: aborting.signal },
+          ),
+        ),
+      ).toMatchObject({ kind: 'cancelled' });
+      // The rollback runs behind the answer. The same key joins the running
+      // install until it settles, while the unlink still fails, and its
+      // receipt says the cleanup failed.
+      expect(
+        await refusal(
+          install(
+            served,
+            { create: { name: 'Cancel leftover kit', description: '' } },
+            { key },
+          ),
+        ),
+      ).toEqual({
+        kind: 'internal',
+        code: 'core.catalog.installRollbackIncomplete',
+        details: undefined,
+      });
+    } finally {
+      mockFsFault.failConfigUnlink = false;
+    }
+    // Its skill folder goes; the collection it can't remove stays.
+    expect(collectionNames()).toContain('Cancel leftover kit');
+    expect(await skillFolderExists('install-cancel-leftover')).toBe(false);
   });
 });

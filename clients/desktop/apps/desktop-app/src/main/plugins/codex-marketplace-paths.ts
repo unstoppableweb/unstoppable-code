@@ -27,3 +27,15 @@ export function codexMarketplaceRootFromPath(
 
   return manifestDir;
 }
+
+/**
+ * Whether a path is spelled on another machine (`//host/…`, `\\host\…`,
+ * `\\?\UNC\host\…`, or a device path other than one to a drive letter such
+ * as `\\?\C:\…`). It reads only the spelling, on every platform, so nothing
+ * is handed to the system to resolve.
+ */
+export function isNetworkPathSpelling(target: string): boolean {
+  return (
+    /^[\\/]{2}/.test(target) && !/^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(target)
+  );
+}

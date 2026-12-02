@@ -13,7 +13,10 @@ import type {
 import { w5RecordReadPaths } from './paths';
 import { IdentifierValidationError, validateId } from './validation';
 import { WorkspaceIndexUnreadableError } from './workspace-index-repository';
-import { WorkspaceConfigUnreadableError } from './workspace-persistence';
+import {
+  WorkspaceConfigUnreadableError,
+  type WorktreeSandboxAdmission,
+} from './workspace-persistence';
 import { WorktreeRegistryUnreadableError } from './worktree-list-repository';
 import {
   WORKSPACE_INDEX_STORAGE,
@@ -120,6 +123,7 @@ export interface JoinedWorktreeRecord extends CompositionRequest {
   worktreeId: string;
   displayName: string;
   sourceWorktree: WorktreeData;
+  sandboxAdmission?: WorktreeSandboxAdmission;
   consumedWorktrees?: readonly WorktreeData[];
   repoIdRewrites: Record<string, string>;
   compatibilitySymlinks: NonNullable<WorktreeData['compatibilitySymlinks']>;
@@ -161,6 +165,7 @@ export async function recordJoinedWorktree(
         joinedTrackedBranches: request.joinedTrackedBranches,
       },
       EXISTING_LIST,
+      request.sandboxAdmission,
     ),
   );
   const committed = rows.find((row) => isSameIncarnation(row, identity));
@@ -415,6 +420,7 @@ export interface CompositionDestinationCleanup {
 /** The existing failed-create cleanup, with a targeted index removal (F8). */
 export async function cleanupCompositionDestination(
   request: CompositionDestinationCleanup,
+  onCleanupError: (error: unknown) => void = () => undefined,
 ): Promise<void> {
   admit(request.workspaceId, request.source, [
     ...COMBINE_SOURCES,
@@ -423,7 +429,7 @@ export async function cleanupCompositionDestination(
   // As before, a refused index cleanup does not prevent the directory cleanup.
   await applyWorkspaceIndexRemoval(request.workspaceId, {
     kind: 'composition.destination.cleanup',
-  }).catch(() => undefined);
+  }).catch(onCleanupError);
   const removeDestinationRecords = async (): Promise<void> => {
     await outsideW5CommitScope(() =>
       getWorktreeItemStore().purge({
@@ -455,7 +461,7 @@ export async function cleanupCompositionDestination(
         }),
         removeDestinationRecords,
       ),
-  ).catch(() => undefined);
+  ).catch(onCleanupError);
 }
 
 export interface TemporaryCompositionPromotion {

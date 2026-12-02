@@ -21,6 +21,10 @@
     "./w5-root-presence": "./src/w5-root-presence.ts",
     "./w5-process-file-lock": "./src/w5-process-file-lock.ts",
     "./w5-confined-read": "./src/w5-confined-read.ts",
+    "./local-sandbox/settings": "./src/local-sandbox/settings.ts",
+    "./local-sandbox/credential-locations": "./src/local-sandbox/credential-locations.ts",
+    "./local-sandbox/labs-choice": "./src/local-sandbox/labs-choice.ts",
+    "./local-sandbox/store": "./src/local-sandbox/store.ts",
     "./codex-mcp-launcher": "./src/codex-mcp-launcher/index.ts",
     "./execution-host/*": "./src/execution-host/*.ts",
     "./w5-maintenance-exclusion": "./src/w5-maintenance-exclusion.ts"

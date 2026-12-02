@@ -96,6 +96,7 @@ import {
   requireBotWorkspace,
 } from '../project-discovery/bots/registry';
 import { isBotsExperimentEnabled } from '../bots/gate';
+import { readDefaultBotModel } from '@canopy/core-runtime/node/preferences/domain';
 import { WatcherRegistrationRollbackError } from './watcher-registration-errors';
 
 /**
@@ -4137,8 +4138,12 @@ async function watcherAuthorizationResources(
     // surface default; the renderer can use that model for the follow-up turn.
     const { readPreferencesFile } = await import('../lib/preferences-store');
     const preferences = await readPreferencesFile();
+    // With Labs › Bots on, a model-less Bot chat's turn runs on the Default
+    // Bot model (BOTS-26), so that is the model authorized here.
     if (isBotProjectId(watcher.destination.projectId))
-      destinationModel = preferences.appAdvisorModel;
+      destinationModel = isBotsExperimentEnabled()
+        ? readDefaultBotModel(preferences).model
+        : preferences.appAdvisorModel;
     else if (
       watcher.destination.projectId === STANDALONE_CHAT_PROJECT_ID ||
       isCoworkWorkspace(watcher.destination.projectId)
@@ -4402,9 +4407,12 @@ async function resolveBotDestinationWorktreeId(
       return null;
     throw error;
   }
+  // A custom Bot's home chat, or the Orchestrator's current Primary while
+  // Bots are on (BOTS-20 slice 3).
   if (
-    bot.kind === 'custom' &&
-    destination.worktreeId === BOT_PRIMARY_SCOPE_ID
+    destination.worktreeId === BOT_PRIMARY_SCOPE_ID &&
+    (bot.kind === 'custom' ||
+      isCurrentBotPrimary(botId, BOT_PRIMARY_SCOPE_ID, destination.chatId))
   ) {
     const persisted = await findPersistedChatTab(
       destination.projectId,
@@ -5345,7 +5353,7 @@ const FINAL_MESSAGE_RETRY_DELAY_MS = 700;
  * report nothing rather than the previous turn's reply. Terminal events are
  * not filtered by status, so a failure completion reaches this path too.
  */
-function extractLastAssistantMessageText(tab: {
+export function extractLastAssistantMessageText(tab: {
   messages: readonly PersistedChatMessage[];
 }): string | null {
   for (let index = tab.messages.length - 1; index >= 0; index -= 1) {
@@ -8420,6 +8428,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event: CanonicalChatTerminalEvent,
     admission?: BotEffectAdmission,
   ): Promise<void> {
+    // BOTS-21: Bot monitors see the same turn ends; they never block these.
+    void import('../bots/monitors-host')
+      .then(({ noteBotMonitorChatTerminal }) =>
+        noteBotMonitorChatTerminal(event),
+      )
+      .catch(() => undefined);
     void (await this.dispatchCanonicalTerminal(event, { admission }));
   }
 
@@ -10430,6 +10444,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const holder = currentLocalFenceHolder();
     // Every caller has already purged this worktree's diagnostics.
     const diagnostics = recordForPurgedWorktree();
+    // BOTS-21: every caller reaches this after the task is gone for good, so
+    // its Bot monitors end even if a step below fails.
+    void import('../bots/monitors-host')
+      .then(({ noteBotMonitorScopeEnded }) =>
+        noteBotMonitorScopeEnded(projectId, worktreeId),
+      )
+      .catch((error: unknown) => {
+        logMainProcessWarn('Bot monitor task end unavailable.', error);
+      });
     try {
       await this.commitLocalScopeCancellationMutation(
         projectId,
@@ -10495,6 +10518,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   async commitLocalWorkspaceCancellation(projectId: string): Promise<void> {
+    // BOTS-21: the project and its tasks are already gone, so their Bot
+    // monitors end even if a step below fails. A Cowork project's tasks never
+    // reach the per-task commit in commitLocalScopeCancellation.
+    void import('../bots/monitors-host')
+      .then(({ noteBotMonitorProjectEnded }) =>
+        noteBotMonitorProjectEnded(projectId),
+      )
+      .catch((error: unknown) => {
+        logMainProcessWarn('Bot monitor project end unavailable.', error);
+      });
     await this.enqueueMutation(
       async () => {
         const file = await this.readFile();

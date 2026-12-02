@@ -78,10 +78,11 @@ export function ArchiveDisconnectDialog({
       message={
         <p>
           <span className={REPLAY_MASK_CLASS}>{offer.projectName}</span> was the
-          only active project using <MaskedNameList names={offer.connections} />
-          . Disconnect {several ? 'them' : 'it'} so the organization stops
-          holding {several ? 'their' : 'its'} sign-in? You can reconnect from
-          the Connectors page.
+          only active project using{' '}
+          <MaskedNameList names={offer.connections} noun="connection" />.
+          Disconnect {several ? 'them' : 'it'} so the organization stops holding{' '}
+          {several ? 'their' : 'its'} sign-in? You can reconnect from the
+          Connectors page.
         </p>
       }
       confirmLabel="Disconnect"

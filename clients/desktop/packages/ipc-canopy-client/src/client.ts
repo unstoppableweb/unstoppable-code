@@ -65,6 +65,12 @@ import type {
   ClaudeModSurfacePushEvent,
   ClaudeModSurfaceUpdate,
 } from '@canopy/protocol/extension-ui';
+import {
+  parseArtifactShareEmailPreference,
+  parseArtifactShareEmailPreferenceState,
+  type ArtifactShareEmailPreference,
+  type ArtifactShareEmailPreferenceState,
+} from '@canopy/protocol/account-notifications';
 import type { FeedbackReportClient } from '@canopy/protocol/feedback-report';
 import {
   isOrgRepositoryOwnerLookup,
@@ -305,6 +311,15 @@ const SURFACE_UPDATE_KINDS: Readonly<
   'composer-withdraw': true,
   'composer-activity': true,
 };
+
+const isArtifactShareEmailPreferenceStateReply =
+  reply<ArtifactShareEmailPreferenceState>(
+    (value) => parseArtifactShareEmailPreferenceState(value) !== null,
+  );
+
+const isArtifactShareEmailPreferenceReply = reply<ArtifactShareEmailPreference>(
+  (value) => parseArtifactShareEmailPreference(value) !== null,
+);
 
 /**
  * A Mod surface update from a desktop's main process, which validated its
@@ -1308,6 +1323,13 @@ class PortableIpcCanopyClient implements CanopyClient {
         channels.invoke(
           C.settingsLoadInstallUpdateEmailPreference,
           anyReply<QueryMap['account.installUpdateEmails.get']['result']>(),
+        ),
+      // Resolves `{ available: false }` when the setting does not exist for
+      // the account; rejects on any other failure or a malformed reply.
+      'account.artifactShareEmails.get': () =>
+        channels.invoke(
+          C.settingsLoadArtifactShareEmailPreference,
+          isArtifactShareEmailPreferenceStateReply,
         ),
       'onboardingTips.get': () =>
         this.loadNarrowPreference(
@@ -2518,6 +2540,12 @@ class PortableIpcCanopyClient implements CanopyClient {
         channels.invoke(
           C.settingsSaveInstallUpdateEmailPreference,
           anyReply<CommandMap['account.installUpdateEmails.set']['result']>(),
+          { enabled: args.enabled },
+        ),
+      'account.artifactShareEmails.set': (args) =>
+        channels.invoke(
+          C.settingsSaveArtifactShareEmailPreference,
+          isArtifactShareEmailPreferenceReply,
           { enabled: args.enabled },
         ),
       // The host applies the update to the latest stored record inside its

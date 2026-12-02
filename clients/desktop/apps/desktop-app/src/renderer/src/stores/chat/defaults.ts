@@ -82,6 +82,46 @@ import {
 } from '../billingLaneRuntime';
 import type { ChatState } from './state';
 import { isPipelineEditorChatTarget } from './surface';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  isLabsExperimentEnabled,
+  useLabsExperimentsStore,
+} from '../labsExperimentsStore';
+import { readDefaultBotModel } from '@/components/settings/default-bot-model-selection';
+
+/**
+ * The configured model and thinking level a new chat in a Bot home (the
+ * default Bot or a custom Bot) starts from, before lane repair: the Default
+ * Bot model while the `bots` Labs experiment is on (BOTS-26), otherwise the
+ * Orchestrator's model. Every renderer path that seeds a new Bot chat reads
+ * this, and main's `resolveBotChatStartSelection` answers the same for a
+ * request that names no model. Bots read fresh from the Labs snapshot.
+ */
+export function configuredBotStartSelection(
+  defaults: Pick<
+    NonNullable<ChatState['modelDefaults']>,
+    | 'appAdvisorModel'
+    | 'appAdvisorThinkingLevel'
+    | 'defaultBotProvider'
+    | 'defaultBotModelByProvider'
+  > | null,
+): { model: ChatModel; thinkingLevel: ThinkingLevel } {
+  const orchestrator = {
+    model: defaults?.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL,
+    thinkingLevel: defaults?.appAdvisorThinkingLevel ?? 'high',
+  };
+  const botsEnabled = isLabsExperimentEnabled(
+    useLabsExperimentsStore.getState().snapshot,
+    BOTS_EXPERIMENT_ID,
+  );
+  if (!botsEnabled || !defaults) return orchestrator;
+  return readDefaultBotModel({
+    defaultBotProvider: defaults.defaultBotProvider,
+    defaultBotModelByProvider: defaults.defaultBotModelByProvider,
+    appAdvisorModel: orchestrator.model,
+    appAdvisorThinkingLevel: orchestrator.thinkingLevel,
+  });
+}
 
 function antigravityDefaultAvailable(): boolean {
   return (
@@ -749,6 +789,99 @@ export function resolveLaneForTarget(
   });
 }
 
+/** How a new Bot chat in a Bot home is seeded: see {@link resolveTabDefaults}. */
+interface BotTabStart {
+  /** The configured model: the Default Bot model, or the Orchestrator's. */
+  readonly configured: ChatModel;
+  /** A Personal gateway's route for the configured model, when one carries it. */
+  readonly gatewayRoute: ChatModel | undefined;
+  readonly selected: SelectableDefaultResult;
+}
+
+function resolveBotTabStart(
+  projectId: string,
+  modelDefaults: NonNullable<ChatState['modelDefaults']>,
+): BotTabStart {
+  const advisorLane = resolveLaneForTarget(projectId, modelDefaults);
+  const advisorResolved =
+    advisorLane?.outcome === 'resolved' ? advisorLane : undefined;
+  const advisorResolvedLane = advisorResolved?.lane;
+  const start = configuredBotStartSelection(modelDefaults);
+  const configured = start.model;
+  // Migrate the untouched shipped seed onto the resolved lane's selection
+  // when it cannot be dispatched there. Two independent reasons:
+  //
+  //  - Lane runnability: `DEFAULT_APP_ADVISOR_MODEL` is a Codex model, so a
+  //    Claude-only user would otherwise be handed a model they cannot run.
+  //  - Guest eligibility (CAN-3637): on AI Credits a guest may run only the
+  //    guest allowlist. The seed has a gateway route, so runnability alone
+  //    kept it and a fresh guest's first Advisor turn was refused. The
+  //    lane resolver already filtered its selection through the same policy.
+  //
+  // Native lanes run on the user's own subscription and keep the seed. An
+  // explicitly configured value that differs from the shipped constant is
+  // kept as-is; equality with the constant is the "untouched" signal.
+  //
+  // On the user's own AI gateway standing in for credits, a hosted route
+  // bills credits the account doesn't have, so the seed is undispatchable
+  // there too. Any configured model, seed or not, first moves to the
+  // gateway's route for the same model: same model, a route that can pay.
+  const personalGateway = advisorResolved?.personalGateway;
+  const seedUndispatchable = (lane: BillingLane): boolean =>
+    !isModelRunnableOnLane(lane, configured) ||
+    (lane === 'ai-credits' &&
+      (personalGateway !== undefined ||
+        (getRendererGuestPrincipal() &&
+          !isGuestAllowedCreditsModel(configured))));
+  // Only gateway models the next send would accept (policy, runnable).
+  const gatewayRoute = personalGateway
+    ? personalGatewayEquivalentModel(configured, {
+        models: personalGateway.models.filter(sendableGatewayModelFilter()),
+      })
+    : undefined;
+  const model =
+    gatewayRoute ??
+    (advisorResolved &&
+    advisorResolvedLane &&
+    configured === DEFAULT_APP_ADVISOR_MODEL &&
+    seedUndispatchable(advisorResolvedLane)
+      ? advisorResolved.selection.model
+      : configured);
+  const selected = selectableDefault(
+    model,
+    start.thinkingLevel,
+    advisorResolvedLane,
+    // `chatProvider`, not `worktreeProvider`: `isCoworkChatTarget` is true for
+    // `APP_ADVISOR_PROJECT_ID`, so `resolveLaneForTarget` above derived this
+    // same `ollamaPinned` from the CHAT provider. Reading the worktree one
+    // here made the two halves disagree whenever the user's chat and worktree
+    // defaults name different providers.
+    ollamaLaneAccess(modelDefaults.chatProvider === 'ollama', advisorLane),
+  );
+  return { configured, gatewayRoute, selected };
+}
+
+/**
+ * The model new Bot chats start on in place of the configured one, from the
+ * same seed {@link resolveTabDefaults} stamps on them: the resolved lane's
+ * model for the untouched shipped Orchestrator model that lane cannot run,
+ * or the first sendable model for a policy-blocked one (CAN-8597). Null
+ * while they start on the configured model, or on a Personal gateway's
+ * route for it, which is the same model.
+ */
+export function botStartStandIn(
+  projectId: string,
+  modelDefaults: ChatState['modelDefaults'],
+): { readonly configured: ChatModel; readonly startModel: ChatModel } | null {
+  if (!modelDefaults) return null;
+  const { configured, gatewayRoute, selected } = resolveBotTabStart(
+    projectId,
+    modelDefaults,
+  );
+  if (gatewayRoute !== undefined || selected.model === configured) return null;
+  return { configured, startModel: selected.model };
+}
+
 export function resolveTabDefaults(
   projectId: string,
   modelDefaults: ChatState['modelDefaults'],
@@ -763,62 +896,7 @@ export function resolveTabDefaults(
   // same defaults quick prompts, automations, and watchers consume), not the
   // generic cowork chat defaults its cowork classification would select.
   if (isBotProjectId(projectId)) {
-    const advisorLane = resolveLaneForTarget(projectId, modelDefaults);
-    const advisorResolved =
-      advisorLane?.outcome === 'resolved' ? advisorLane : undefined;
-    const advisorResolvedLane = advisorResolved?.lane;
-    const configured =
-      modelDefaults.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL;
-    // Migrate the untouched shipped seed onto the resolved lane's selection
-    // when it cannot be dispatched there. Two independent reasons:
-    //
-    //  - Lane runnability: `DEFAULT_APP_ADVISOR_MODEL` is a Codex model, so a
-    //    Claude-only user would otherwise be handed a model they cannot run.
-    //  - Guest eligibility (CAN-3637): on AI Credits a guest may run only the
-    //    guest allowlist. The seed has a gateway route, so runnability alone
-    //    kept it and a fresh guest's first Advisor turn was refused. The
-    //    lane resolver already filtered its selection through the same policy.
-    //
-    // Native lanes run on the user's own subscription and keep the seed. An
-    // explicitly configured value that differs from the shipped constant is
-    // kept as-is; equality with the constant is the "untouched" signal.
-    //
-    // On the user's own AI gateway standing in for credits, a hosted route
-    // bills credits the account doesn't have, so the seed is undispatchable
-    // there too. Any configured model, seed or not, first moves to the
-    // gateway's route for the same model: same model, a route that can pay.
-    const personalGateway = advisorResolved?.personalGateway;
-    const seedUndispatchable = (lane: BillingLane): boolean =>
-      !isModelRunnableOnLane(lane, configured) ||
-      (lane === 'ai-credits' &&
-        (personalGateway !== undefined ||
-          (getRendererGuestPrincipal() &&
-            !isGuestAllowedCreditsModel(configured))));
-    // Only gateway models the next send would accept (policy, runnable).
-    const model =
-      (personalGateway
-        ? personalGatewayEquivalentModel(configured, {
-            models: personalGateway.models.filter(sendableGatewayModelFilter()),
-          })
-        : undefined) ??
-      (advisorResolved &&
-      advisorResolvedLane &&
-      configured === DEFAULT_APP_ADVISOR_MODEL &&
-      seedUndispatchable(advisorResolvedLane)
-        ? advisorResolved.selection.model
-        : configured);
-    const thinkingLevel = modelDefaults.appAdvisorThinkingLevel ?? 'high';
-    const selected = selectableDefault(
-      model,
-      thinkingLevel,
-      advisorResolvedLane,
-      // `chatProvider`, not `worktreeProvider`: `isCoworkChatTarget` is true for
-      // `APP_ADVISOR_PROJECT_ID`, so `resolveLaneForTarget` above derived this
-      // same `ollamaPinned` from the CHAT provider. Reading the worktree one
-      // here made the two halves disagree whenever the user's chat and worktree
-      // defaults name different providers.
-      ollamaLaneAccess(modelDefaults.chatProvider === 'ollama', advisorLane),
-    );
+    const { selected } = resolveBotTabStart(projectId, modelDefaults);
     const provider = getProviderForModel(selected.model) ?? 'codex';
     return {
       model: selected.model,

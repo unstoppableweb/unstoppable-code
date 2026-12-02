@@ -233,9 +233,11 @@ export function ActiveSessionsSection(): JSX.Element | null {
                       size="compact"
                       variant="destructive"
                       onClick={() => void end(session.id)}
-                      disabled={ending}
+                      loading={ending}
+                      loadingLabel="Terminating…"
+                      loadingSpinnerOnly
                     >
-                      {ending ? 'Terminating…' : 'Terminate'}
+                      Terminate
                     </Button>
                     <Button
                       size="compact"

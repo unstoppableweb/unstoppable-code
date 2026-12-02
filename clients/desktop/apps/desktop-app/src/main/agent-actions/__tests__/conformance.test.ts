@@ -1019,6 +1019,8 @@ function makeDesktopHost(world: ConformanceWorld): {
       brand: world.brand,
       ports: {
         experiments: {
+          getChoice: () =>
+            Promise.resolve({ storedChoice: null, effectiveEnabled: false }),
           setEnabled: (request): Promise<AgentExperimentWriteResult> => {
             if (request.experimentId !== 'early-access')
               return Promise.reject(

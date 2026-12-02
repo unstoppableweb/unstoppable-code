@@ -1,9 +1,13 @@
-import type {
-  AppAdvisorBotContextProject,
-  AppAdvisorWindowOpenRequest,
+import {
+  APP_ADVISOR_WORKTREE_ID,
+  type AppAdvisorBotContextProject,
+  type AppAdvisorWindowLayout,
+  type AppAdvisorWindowOpenRequest,
 } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
@@ -12,19 +16,18 @@ import {
 import { validateId } from '../lib/validation';
 
 /**
- * Fields of a Bot window open request that name the default Bot's chats,
- * entries or pages. A custom Bot request carrying any of them is refused, so
- * a selection never lands in the wrong Bot.
+ * Fields of a Bot window open request that name only the default Bot's
+ * archives, new chats or prompts. A custom Bot request carrying any of them
+ * is refused, so a selection never lands in the wrong Bot. `openSettings` is
+ * not one: it opens the settings of the Bot the request names (CAN-7405).
+ * Neither are `chatId` and `workEntryId` (with `delegationId` and
+ * `userMessageId`): they name a chat or Task in the workspace of the Bot the
+ * request names, the default Bot's when it names none (CAN-8614).
  */
 const DEFAULT_BOT_REQUEST_FIELDS = [
-  'chatId',
-  'delegationId',
-  'userMessageId',
-  'workEntryId',
   'archivedContainer',
   'archivedOverview',
   'newWorkEntry',
-  'openSettings',
   'quickPrompt',
 ] as const satisfies readonly (keyof AppAdvisorWindowOpenRequest)[];
 
@@ -37,6 +40,16 @@ export interface BotWindowTargetDeps {
   readonly readSavedProjectName: (projectId: string) => Promise<string | null>;
 }
 
+/**
+ * The workspace whose chats and Tasks an open request's `chatId` and
+ * `workEntryId` name: the custom Bot's own, or the default Bot's (CAN-8614).
+ */
+export function botWindowSelectionProjectId(
+  target: BotWindowTarget | null,
+): string {
+  return projectIdForBotId(target?.botId ?? APP_ADVISOR_BOT_ID);
+}
+
 /** The Bot a request shows, and its composer project chip when it has one. */
 export interface BotWindowTarget {
   readonly botId: BotId;
@@ -47,9 +60,11 @@ export interface BotWindowTarget {
  * The Bot an open request asks the one Bot renderer to show (BOTS-09), or
  * `null` when it names none. Throws for a malformed Bot ID, for a custom Bot
  * that is not available (fail closed), for a custom Bot beside a field that
- * names the default Bot, and for a context project without a custom Bot or
+ * names only the default Bot, and for a context project without a custom Bot or
  * that names a Bot. A context project that is not saved is dropped: the Bot
- * still opens, without the chip.
+ * still opens, without the chip. A request that opens settings names the
+ * Bot whose settings open, so it takes no context project and needs no
+ * Primary chat.
  */
 export async function admitBotWindowTarget(
   request: AppAdvisorWindowOpenRequest | undefined,
@@ -72,8 +87,18 @@ export async function admitBotWindowTarget(
   if (
     DEFAULT_BOT_REQUEST_FIELDS.some((field) => request?.[field] !== undefined)
   )
-    throw new Error('A custom Bot opens on its Primary chat only.');
+    throw new Error('A custom Bot opens only its own chats.');
+  const opensSettings = request?.openSettings === true;
+  // Settings keep the Bot the window shows, so they cannot also open one of
+  // this Bot's chats or Tasks.
+  if (
+    opensSettings &&
+    (request?.chatId !== undefined || request?.workEntryId !== undefined)
+  )
+    throw new Error('Settings open without a chat.');
   if (contextProjectId !== undefined) {
+    if (opensSettings)
+      throw new Error('A context project opens a Bot chat, not its settings.');
     if (typeof contextProjectId !== 'string')
       throw new Error('Invalid contextProjectId.');
     validateId(contextProjectId, 'contextProjectId');
@@ -81,10 +106,107 @@ export async function admitBotWindowTarget(
       throw new Error('A context project must be a project, not a Bot.');
   }
   await deps.assertBotAvailable(projectIdForBotId(botId));
+  if (opensSettings) return { botId };
   await deps.ensurePrimary(botId);
   if (contextProjectId === undefined) return { botId };
   const name = await deps.readSavedProjectName(contextProjectId);
   return name === null
     ? { botId }
     : { botId, contextProject: { projectId: contextProjectId, name } };
+}
+
+/** The Task (Work Entry) whose live tabs or archive hold a chat. */
+export interface BotWindowChatOwner {
+  readonly entryId: string | null;
+  readonly archivedInEntryId: string | null;
+}
+
+export interface BotWindowChatDeps {
+  readonly resolveWorkEntryForChat: (
+    projectId: string,
+    chatId: string,
+  ) => Promise<BotWindowChatOwner>;
+  /** The chats one scope's live tabs hold, file tabs left out. */
+  readonly readLiveChatIds: (
+    projectId: string,
+    scopeId: string,
+  ) => Promise<readonly string[]>;
+  /** The chats one scope's archive holds. */
+  readonly readArchivedChatIds: (
+    projectId: string,
+    scopeId: string,
+  ) => Promise<readonly string[]>;
+}
+
+/**
+ * Finds the chat an open request names in `projectId`, the workspace of the
+ * Bot it names (see {@link botWindowSelectionProjectId}). Resolves to whether
+ * the chat is archived, which only the full window shows. Throws for a chat
+ * that is not that Bot's, so a window never opens another Bot's chat.
+ */
+export async function resolveBotWindowChat(
+  projectId: string,
+  chatId: string,
+  deps: BotWindowChatDeps,
+): Promise<{ readonly archived: boolean }> {
+  const owner = await deps.resolveWorkEntryForChat(projectId, chatId);
+  if (owner.entryId !== null) return { archived: false };
+  if (owner.archivedInEntryId !== null) return { archived: true };
+  if (projectId !== APP_ADVISOR_PROJECT_ID) {
+    // A custom Bot's Primary scope is never a Task: it holds the Bot's
+    // current Primary and the earlier Primary sessions a handoff left there,
+    // and its archive the chats closed there (CAN-8614).
+    if (
+      (await deps.readLiveChatIds(projectId, BOT_PRIMARY_SCOPE_ID)).includes(
+        chatId,
+      )
+    )
+      return { archived: false };
+    if (
+      (
+        await deps.readArchivedChatIds(projectId, BOT_PRIMARY_SCOPE_ID)
+      ).includes(chatId)
+    )
+      return { archived: true };
+    throw new Error(`Unknown Bot chat ${chatId}.`);
+  }
+  // Pre-entry archives exist only for the default Bot.
+  const legacy = await deps.readArchivedChatIds(
+    APP_ADVISOR_PROJECT_ID,
+    APP_ADVISOR_WORKTREE_ID,
+  );
+  if (legacy.includes(chatId)) return { archived: true };
+  throw new Error(`Unknown App Advisor chat ${chatId}.`);
+}
+
+/**
+ * The layout an open request leaves the one Bot renderer in, from the layout
+ * it asks for (`requested`, after the archive rule of
+ * `appAdvisorRequestedLayout`). Only a request that names a custom Bot
+ * changes (CAN-8614); the Orchestrator's requests keep what they ask for.
+ * The floating panel lists only the Orchestrator's chats, so a custom Bot
+ * never opens there: a request that asks for it, or that asks for no layout
+ * while the renderer is hidden or floating, opens the docked page instead
+ * (main falls back to the full window without a main window). A request that
+ * opens one of the Bot's chats or Tasks while the separate (full) window
+ * shows keeps that window, so the chat opens where the Bot already is.
+ * `shown`: the layout showing now, `null` when hidden.
+ */
+export function botWindowLayout(
+  requested: AppAdvisorWindowLayout | undefined,
+  {
+    customBot,
+    selectsChat,
+    shown,
+  }: {
+    readonly customBot: boolean;
+    readonly selectsChat: boolean;
+    readonly shown: AppAdvisorWindowLayout | null;
+  },
+): AppAdvisorWindowLayout | undefined {
+  if (!customBot) return requested;
+  if (selectsChat && shown === 'full') return 'full';
+  if (requested === 'floating') return 'docked';
+  if (requested !== undefined) return requested;
+  return shown === null || shown === 'floating' ? 'docked' : undefined;
 }

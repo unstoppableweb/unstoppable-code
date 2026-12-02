@@ -1,3 +1,4 @@
+import { nativeBrowserPartitionsDir } from '@canopy/core-platform/local-sandbox/credential-locations';
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 import type { BrowserProfileCleanupJob } from '@canopy/desktop-shared/node/browser-profiles/repository';
 import { clearRetiredBrowserSession } from './native-maintenance';
@@ -93,8 +94,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
         'Invalid native browser partition locator.',
       );
     return resolve(
-      this.sessionRoot,
-      'Partitions',
+      nativeBrowserPartitionsDir(this.sessionRoot),
       partition.slice('persist:'.length).toLowerCase(),
     );
   }

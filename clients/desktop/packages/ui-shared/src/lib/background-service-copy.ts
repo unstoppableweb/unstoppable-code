@@ -124,6 +124,26 @@ const RECOVERY_TARGET_CATEGORIES = [
   'commit',
 ] as const;
 
+/** The degraded handoff's closed launch facts, one line each, in a fixed order. */
+function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
+  if (!launch) return [];
+  const facts: ReadonlyArray<readonly [string, string | number | undefined]> = [
+    ['Startup handoff stage', launch.stage],
+    ['Startup error kind', launch.errorKind],
+    ['Startup refusal', launch.refusal],
+    ['Startup operation', launch.operation],
+    ['Startup privacy cause', launch.privacy],
+    ['Startup port error kind', launch.portKind],
+    ['Startup errno', launch.errno],
+    ['Startup exit code', launch.exitCode],
+    ['Startup signal', launch.signal],
+    ['Startup native stage', launch.nativeStage],
+  ];
+  return facts.flatMap(([label, value]) =>
+    value === undefined ? [] : [`${label}: ${value}`],
+  );
+}
+
 /**
  * Copy diagnostics (CAN-7061): a bounded summary built from status the host
  * already holds, so it works while the service is down. Codes and counts
@@ -137,16 +157,19 @@ export function backgroundServiceDiagnostics(input: {
 }): string {
   const { status, recovery } = input;
   const lines = [
-    'Background service diagnostics (format 1)',
+    'Background service diagnostics (format 2)',
     `Viewed from: ${input.place}`,
     `Service state: ${status?.state ?? 'unknown'}`,
   ];
   if (status) {
     lines.push(
       `Reason: ${status.reason ?? 'none'}`,
+      // CAN-8317: a restart hold shows `start_failed` for a timeout too.
+      ...(status.firstReason ? [`First reason: ${status.firstReason}`] : []),
       `Try again: ${status.retry}`,
       `Restart required: ${status.recovery === 'restart_app' ? 'yes' : 'no'}`,
       ...(status.handoff ? [`Startup handoff failure: ${status.handoff}`] : []),
+      ...launchLines(status.launch),
       ...(status.backupWarning
         ? [`Startup backup warning: ${status.backupWarning}`]
         : []),

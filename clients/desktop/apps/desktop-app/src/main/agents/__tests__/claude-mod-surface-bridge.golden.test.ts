@@ -1,4 +1,6 @@
+import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { DEVICE_KINDS } from '@canopy/protocol/device-relay';
 import {
   validateExtensionUiTree,
   type ClaudeModSurfacePushEvent,
@@ -7,13 +9,27 @@ import { registerClaudeModsHandlers } from '../../ipc/claude-mods';
 import { registerIpcHandler } from '../../ipc/register';
 import { sendToAllWindows } from '../../lib/window-send';
 import {
+  controllerMayInvoke,
+  controllerPushWithheld,
+} from '../../remote-control/host/controller-profile';
+import {
   ClaudeModSurfaceBridge,
+  runClaudeModSurfaceCommand,
+  type ClaudeModComposerClient,
   type ClaudeModUiHost,
 } from '../claude-mod-surface-bridge';
 
 let mockSurfaceFlag = true;
+let mockAdmissionFlag = true;
+// Key-aware: the admission flag has its own switch; every other key reads
+// the surface flag's.
 jest.mock('../../feature-flags', () => ({
-  getFeatureFlagService: (): unknown => ({ isEnabled: () => mockSurfaceFlag }),
+  getFeatureFlagService: (): unknown => ({
+    isEnabled: (key: string) =>
+      key === 'canopy-desktop-claude-mod-admission'
+        ? mockAdmissionFlag
+        : mockSurfaceFlag,
+  }),
 }));
 jest.mock('../../lib/window-send', () => ({ sendToAllWindows: jest.fn() }));
 jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
@@ -48,6 +64,7 @@ const TOAST = {
 beforeEach(() => {
   sent.mockClear();
   mockSurfaceFlag = true;
+  mockAdmissionFlag = true;
 });
 
 it('sends an attached chat its Mod pushes on the surface channel', () => {
@@ -1218,5 +1235,388 @@ describe('composer answers (M3)', () => {
       cursor: 0,
     });
     expect(asked()).toHaveLength(1);
+  });
+
+  describe('a paired web composer the person used last (decision D-M3)', () => {
+    // The place outlives a chat's sessions: give it back to the desktop.
+    afterEach(() =>
+      runClaudeModSurfaceCommand({
+        ...CHAT,
+        command: { kind: 'composer-use', inUse: true, answererId: 'reset' },
+      }),
+    );
+    /** A Portal session, as its adapter passes it with each command. */
+    const portal = (
+      id = 'portal:1',
+    ): {
+      client: ClaudeModComposerClient;
+      pushes: unknown[];
+      reachable: { value: boolean };
+    } => {
+      const pushes: unknown[] = [];
+      const reachable = { value: true };
+      return {
+        client: {
+          id,
+          send: (chat, push): boolean => {
+            if (!reachable.value) return false;
+            pushes.push({ ...chat, push });
+            return true;
+          },
+        },
+        pushes,
+        reachable,
+      };
+    };
+    const use = (
+      bridge: ClaudeModSurfaceBridge,
+      client: ClaudeModComposerClient | undefined,
+      inUse = true,
+      answererId = 'tab-1',
+    ): Promise<void> =>
+      bridge.command({ kind: 'composer-use', inUse, answererId }, client);
+    const portalRequest = (
+      pushes: unknown[],
+      index: number,
+    ): { requestId: string; expiresInMs: number; answererId: string } => {
+      const requests = pushes.flatMap((event) => {
+        const push = (event as { push: Record<string, unknown> }).push;
+        return push.kind === 'composer-request' ? [push] : [];
+      });
+      const push = requests[index];
+      if (push === undefined) throw new Error(`No Portal request ${index}`);
+      return {
+        requestId: String(push.requestId),
+        expiresInMs: Number(push.expiresInMs),
+        answererId: String(push.answererId),
+      };
+    };
+
+    it("sends a fill and a copy only to the desktop windows, and a read or selection only to the web composer used last, taking only that client's answer", async () => {
+      const { bridge, host } = await attached();
+      const web = portal();
+      await use(bridge, web.client);
+      sent.mockClear();
+      const fill = host().promptFill(
+        { text: 'hello', mode: 'append', answers_press: 'nope' },
+        { signal },
+      );
+      const copy = host().copy(
+        { plugin: 'ping-mod', text: 'copied text' },
+        { signal },
+      );
+      // Owner decision (canopy#56): no fill or copy text goes to another
+      // client. The windows are asked at once, as when the desktop was used
+      // last.
+      expect(asked()).toEqual([
+        {
+          requestId: ANY_ID,
+          request: { kind: 'fill', text: 'hello', mode: 'append' },
+        },
+        {
+          requestId: ANY_ID,
+          request: { kind: 'copy', plugin: 'ping-mod', text: 'copied text' },
+        },
+      ]);
+      expect(web.pushes).toEqual([]);
+      // The web's answer to a request it never got is dropped.
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: askedId(0),
+          answer: { kind: 'fill', filled: true },
+        },
+        web.client,
+      );
+      expect(activity()).toEqual([]);
+      await answer(bridge, askedId(0), { kind: 'fill', filled: true });
+      await answer(bridge, askedId(1), { kind: 'copy', copied: true });
+      await expect(fill).resolves.toEqual({ filled: true });
+      await expect(copy).resolves.toEqual({ copied: true });
+      // The log lines go to the desktop's windows; the other client gets
+      // nothing (no remote controller gets the surface channel: see the pin
+      // row below).
+      expect(activity()).toEqual([
+        { kind: 'composer-activity', action: 'fill', plugin: null },
+        { kind: 'composer-activity', action: 'copy', plugin: 'ping-mod' },
+      ]);
+      expect(web.pushes).toEqual([]);
+
+      // The web composer keeps its place for a read and a selection.
+      const read = host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(2);
+      const request = portalRequest(web.pushes, 0);
+      expect(request.answererId).toBe('tab-1');
+      expect(request.expiresInMs).toBeGreaterThan(0);
+      expect(request.expiresInMs).toBeLessThanOrEqual(2000);
+      expect(web.pushes[0]).toMatchObject({
+        ...CHAT,
+        push: { kind: 'composer-request', request: { kind: 'read' } },
+      });
+      // Neither a desktop window nor another Portal session answers it.
+      await answer(bridge, request.requestId, {
+        kind: 'read',
+        text: 'window draft',
+        cursor: 0,
+      });
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: request.requestId,
+          answer: { kind: 'read', text: 'other tab', cursor: 0 },
+        },
+        portal('portal:2').client,
+      );
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: request.requestId,
+          answer: { kind: 'read', text: 'web draft', cursor: 2 },
+        },
+        web.client,
+      );
+      await expect(read).resolves.toEqual({ text: 'web draft', cursor: 2 });
+      const selected = host().readSelection({}, { signal });
+      expect(asked()).toHaveLength(2);
+      expect(web.pushes[1]).toMatchObject({
+        ...CHAT,
+        push: { kind: 'composer-request', request: { kind: 'selection' } },
+      });
+      // Only the asked web composer's selection counts, as for the read.
+      const selectionRequest = portalRequest(web.pushes, 1);
+      await answer(bridge, selectionRequest.requestId, {
+        kind: 'selection',
+        text: 'window selection',
+      });
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: selectionRequest.requestId,
+          answer: { kind: 'selection', text: 'other tab selection' },
+        },
+        portal('portal:2').client,
+      );
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: selectionRequest.requestId,
+          answer: { kind: 'selection', text: 'web selection' },
+        },
+        web.client,
+      );
+      await expect(selected).resolves.toEqual({ text: 'web selection' });
+    });
+
+    it('falls back to the desktop windows after 2 s and drops the late web answer', async () => {
+      const { bridge, host } = await attached();
+      const web = portal();
+      await use(bridge, web.client);
+      sent.mockClear();
+      const read = host().promptRead({}, { signal });
+      const webRequest = portalRequest(web.pushes, 0);
+      jest.advanceTimersByTime(1999);
+      expect(asked()).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(web.pushes).toContainEqual({
+        ...CHAT,
+        push: { kind: 'composer-withdraw', requestId: webRequest.requestId },
+      });
+      expect(asked()).toHaveLength(1);
+      // The web answer that arrives after the fallback is dropped.
+      await bridge.command(
+        {
+          kind: 'composer-answer',
+          requestId: webRequest.requestId,
+          answer: { kind: 'read', text: 'late', cursor: 0 },
+        },
+        web.client,
+      );
+      expect(activity()).toEqual([]);
+      await answer(bridge, askedId(0), { kind: 'read', text: 'x', cursor: 1 });
+      await expect(read).resolves.toEqual({ text: 'x', cursor: 1 });
+      expect(activity()).toHaveLength(1);
+      // A web composer that went quiet loses its place until used again.
+      sent.mockClear();
+      void host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(1);
+      expect(web.pushes).toHaveLength(2);
+    });
+
+    it('answers the CLI empty when nothing answers inside its 5 s', async () => {
+      const { bridge, host } = await attached();
+      const web = portal();
+      await use(bridge, web.client);
+      sent.mockClear();
+      const read = host().promptRead({}, { signal });
+      jest.advanceTimersByTime(2000);
+      expect(asked()).toHaveLength(1);
+      jest.advanceTimersByTime(2499);
+      const withdrawn = (): boolean =>
+        sent.mock.calls.some(
+          ([, event]) =>
+            (event as { push?: { kind?: string } }).push?.kind ===
+            'composer-withdraw',
+        );
+      expect(withdrawn()).toBe(false);
+      jest.advanceTimersByTime(1);
+      await expect(read).resolves.toEqual({ text: '', cursor: 0 });
+      expect(withdrawn()).toBe(true);
+    });
+
+    it('asks the desktop when the desktop or nobody was used last, or the web cannot be reached', async () => {
+      const { bridge, host } = await attached();
+      const web = portal();
+      void host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(1);
+      await use(bridge, web.client);
+      await use(bridge, undefined);
+      void host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(2);
+      await use(bridge, web.client);
+      web.reachable.value = false;
+      void host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(3);
+      expect(web.pushes).toEqual([]);
+    });
+
+    it('gives the place back when the web stops showing the composer, but only for its own tab', async () => {
+      const { bridge, host } = await attached();
+      const web = portal();
+      await use(bridge, web.client, true, 'tab-1');
+      await use(bridge, web.client, false, 'tab-2');
+      void host().promptRead({}, { signal });
+      expect(asked()).toEqual([]);
+      expect(web.pushes).toHaveLength(1);
+      await use(bridge, web.client, false, 'tab-1');
+      void host().promptRead({}, { signal });
+      expect(asked()).toHaveLength(1);
+    });
+
+    it("keeps the web composer for the chat's next session after this one ends", async () => {
+      const { bridge } = await attached();
+      const web = portal();
+      await use(bridge, web.client);
+      bridge.close();
+      const next = await attached();
+      void next.host().promptRead({}, { signal });
+      expect(asked()).toEqual([]);
+      expect(web.pushes).toHaveLength(1);
+    });
+
+    it('counts a use reported while the chat has no session', async () => {
+      const { bridge } = await attached();
+      bridge.close();
+      const web = portal();
+      await runClaudeModSurfaceCommand(
+        {
+          ...CHAT,
+          command: { kind: 'composer-use', inUse: true, answererId: 'tab-1' },
+        },
+        web.client,
+      );
+      const next = await attached();
+      void next.host().promptRead({}, { signal });
+      expect(asked()).toEqual([]);
+      expect(portalRequest(web.pushes, 0).answererId).toBe('tab-1');
+    });
+
+    it('ignores a composer use reported while a Mod flag is off', async () => {
+      const { bridge, host } = await attached();
+      // One Mod flag off, the other on: what the other client gets from the
+      // next read.
+      const reportWhileOff = async (
+        off: 'surface' | 'admission',
+      ): Promise<unknown[]> => {
+        const web = portal(`portal:${off}`);
+        sent.mockClear();
+        if (off === 'surface') mockSurfaceFlag = false;
+        else mockAdmissionFlag = false;
+        try {
+          // Both ways a use arrives: the command for any chat, and the live
+          // bridge's own.
+          await runClaudeModSurfaceCommand(
+            {
+              ...CHAT,
+              command: {
+                kind: 'composer-use',
+                inUse: true,
+                answererId: 'tab-1',
+              },
+            },
+            web.client,
+          );
+          await use(bridge, web.client);
+        } finally {
+          mockSurfaceFlag = true;
+          mockAdmissionFlag = true;
+        }
+        void host().promptRead({}, { signal });
+        return web.pushes;
+      };
+      expect(await reportWhileOff('surface')).toEqual([]);
+      expect(asked()).toHaveLength(1);
+      expect(await reportWhileOff('admission')).toEqual([]);
+      expect(asked()).toHaveLength(1);
+    });
+  });
+
+  it("keeps a Mod's composer requests, withdrawals, answers and use reports on this computer", () => {
+    // Both Mod surface channels reach browser controllers, but a draft, an
+    // edit result or a Mod's text built from the draft must never reach a
+    // remote client: the computer withholds composer requests and
+    // withdrawals from every controller and refuses composer answers and use
+    // reports. A composer-activity push, a log line, still reaches them.
+    for (const channel of [
+      IPC_CHANNELS.claudeModSurfacePush,
+      IPC_CHANNELS.claudeModSurfaceCommand,
+    ]) {
+      expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
+    }
+    const command = (value: unknown): unknown[] => [
+      { ...CHAT, command: value },
+    ];
+    const push = (value: unknown): unknown[] => [{ ...CHAT, push: value }];
+    const answerCommand = command({
+      kind: 'composer-answer',
+      requestId: 'r1',
+      answer: { kind: 'read', text: 'draft', cursor: 5 },
+    });
+    const useReport = command({
+      kind: 'composer-use',
+      inUse: true,
+      answererId: 'tab-1',
+    });
+    for (const kind of DEVICE_KINDS) {
+      expect(
+        controllerMayInvoke(
+          kind,
+          IPC_CHANNELS.claudeModSurfaceCommand,
+          answerCommand,
+          getRemoteChannelDisposition,
+        ),
+      ).toBe(false);
+      expect(
+        controllerMayInvoke(
+          kind,
+          IPC_CHANNELS.claudeModSurfaceCommand,
+          useReport,
+          getRemoteChannelDisposition,
+        ),
+      ).toBe(false);
+    }
+    const withheld = (value: unknown): boolean =>
+      controllerPushWithheld(IPC_CHANNELS.claudeModSurfacePush, push(value));
+    expect(
+      withheld({
+        kind: 'composer-request',
+        requestId: 'r1',
+        request: { kind: 'read' },
+        expiresAt: 1,
+      }),
+    ).toBe(true);
+    expect(withheld({ kind: 'composer-withdraw', requestId: 'r1' })).toBe(true);
+    expect(
+      withheld({ kind: 'composer-activity', action: 'read', plugin: null }),
+    ).toBe(false);
   });
 });

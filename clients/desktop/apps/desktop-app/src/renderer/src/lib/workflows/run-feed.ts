@@ -1,4 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type {
   AppAdvisorWatcherSummary,
   AutomationAction,
@@ -54,6 +55,11 @@ export interface RunFeedNames {
     worktreeId: string,
     chatId: string,
   ) => string | undefined;
+  /**
+   * A custom Bot's display name (CAN-8596), from the window's Bot directory.
+   * `undefined` while Bots is off or the Bot is deleted.
+   */
+  readonly bot: (botId: string) => string | undefined;
   /** Where a watcher reports, such as `canopy · Inbox chat`. */
   readonly watcherDestination: (
     watcher: AppAdvisorWatcherSummary,
@@ -205,7 +211,9 @@ function automationRunWhere(
   }
   switch (action.type) {
     case 'app_advisor_prompt':
-      return ORCHESTRATOR_LABEL;
+      return isCustomBot(action.botId)
+        ? names.bot(action.botId)
+        : ORCHESTRATOR_LABEL;
     case 'standalone_prompt':
       return joinWhere(names.project(action.chatProjectId), 'new chat');
     case 'worktree_prompt':
@@ -236,6 +244,23 @@ interface ActionPhrases {
   readonly failed: string;
 }
 
+/** An Ask action's Bot other than the default Bot (BOTS-15). */
+function isCustomBot(botId: string | undefined): botId is string {
+  return botId !== undefined && botId !== APP_ADVISOR_BOT_ID;
+}
+
+/**
+ * Asking a Bot. A custom Bot the window cannot name (Bots off, or the Bot
+ * deleted) is "a Bot", never the Orchestrator.
+ */
+function askPhrases(target: string): ActionPhrases {
+  return {
+    running: `Asking ${target}`,
+    done: `Asked ${target}`,
+    failed: `Could not ask ${target}`,
+  };
+}
+
 /** The recorded result is all that is known once the automation is deleted. */
 function deletedAutomationPhrases(run: ScheduledActivityRun): ActionPhrases {
   if (run.result?.pipelineExecutionId) {
@@ -245,13 +270,7 @@ function deletedAutomationPhrases(run: ScheduledActivityRun): ActionPhrases {
       failed: 'The workflow failed',
     };
   }
-  if (run.result?.appAdvisorChatId) {
-    return {
-      running: `Asking ${ORCHESTRATOR_LABEL}`,
-      done: `Asked ${ORCHESTRATOR_LABEL}`,
-      failed: `Could not ask ${ORCHESTRATOR_LABEL}`,
-    };
-  }
+  if (run.result?.appAdvisorChatId) return askPhrases(ORCHESTRATOR_LABEL);
   return {
     running: 'Running',
     done: 'Ran an automation that was deleted',
@@ -265,11 +284,11 @@ function automationActionPhrases(
 ): ActionPhrases {
   switch (action.type) {
     case 'app_advisor_prompt':
-      return {
-        running: `Asking ${ORCHESTRATOR_LABEL}`,
-        done: `Asked ${ORCHESTRATOR_LABEL}`,
-        failed: `Could not ask ${ORCHESTRATOR_LABEL}`,
-      };
+      return askPhrases(
+        isCustomBot(action.botId)
+          ? (names.bot(action.botId) ?? 'a Bot')
+          : ORCHESTRATOR_LABEL,
+      );
     case 'standalone_prompt':
     case 'worktree_prompt': {
       const project = names.project(

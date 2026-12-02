@@ -1,7 +1,13 @@
 import {
+  applySkillInstallOriginCopy,
   assertStoredSkillContext,
-  copySkillInstallOrigin,
+  isSkillOriginPlan,
+  planSkillInstallOriginCopy,
   recordSharedSkillInstall,
+  skillOriginBinding,
+  skillOriginSnapshot,
+  type SkillOriginPlan,
+  undoSkillInstallOriginCopy,
   getSharedSkillInstallIds,
   hasSkillInstallReceipt,
 } from './skill-install-context';
@@ -64,7 +70,7 @@ import {
 import { damagedCopyPath } from '@canopy/execution-engine/node/lib/damaged-copies';
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { isErrnoException } from '../lib/type-guards';
+import { isErrnoException, isRecord } from '../lib/type-guards';
 import { normalizeGitHubRepoRef } from '@canopy/execution-engine/plugin-refs';
 import {
   getCustomSkillNameValidationError,
@@ -119,6 +125,12 @@ import {
 type SkillUpdateProgressReporter = (progress: SkillUpdateProgress) => void;
 
 const SKILL_SHARE_LINKS_FILE = '.share-links.json';
+/**
+ * Remotes a share delete removed while a swap's intent couldn't be read, so
+ * no recovery restores their links. Emptied by a recovery that settles every
+ * swap; until then it grows by one remote per such delete.
+ */
+const DELETED_SHARE_REMOTES_FILE = '.deleted-share-remotes.json';
 
 function getSkillShareLinksPath(): string {
   return path.join(getSkillsRootDir(), SKILL_SHARE_LINKS_FILE);
@@ -131,6 +143,56 @@ interface SkillShareLinksRead {
    * unknown; they are what a write first copies aside.
    */
   damagedBytes?: Buffer;
+}
+
+const getDeletedShareRemotesPath = (): string =>
+  path.join(getSkillsRootDir(), DELETED_SHARE_REMOTES_FILE);
+
+/**
+ * The listed remotes; an empty set when there is no list, and null when it
+ * can't be read or parsed (not a regular file, a link, or not a list of ids).
+ * Opened without following a link or blocking on a special file.
+ */
+async function readDeletedRemotes(): Promise<Set<string> | null> {
+  const file = await fsp
+    .open(
+      getDeletedShareRemotesPath(),
+      fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0),
+    )
+    .catch((error: unknown) =>
+      hasFileSystemErrorCode(error, 'ENOENT') ? undefined : null,
+    );
+  if (file === undefined) return new Set();
+  if (file === null) return null;
+  try {
+    if (!(await file.stat()).isFile()) return null;
+    const value: unknown = JSON.parse(await file.readFile('utf8'));
+    return Array.isArray(value) &&
+      value.every((id): id is string => typeof id === 'string')
+      ? new Set(value)
+      : null;
+  } catch {
+    return null;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * Lists a deleted remote, durably and owner-only, under the skill lock. A
+ * list that can't be read is left as found: recovery already restores no
+ * link while it stands.
+ */
+async function recordDeletedRemote(remoteId: string): Promise<void> {
+  const listed = await readDeletedRemotes();
+  if (listed === null || listed.has(remoteId)) return;
+  await writeFileAtomically(
+    getDeletedShareRemotesPath(),
+    JSON.stringify([...listed, remoteId]),
+    { durable: true, mode: 0o600 },
+  );
 }
 
 /** A missing store has no links; a file that can't be read at all throws. */
@@ -305,7 +367,15 @@ export function writeSkillRemoteMetadata(
 export function clearSkillRemoteMetadataByRemoteId(
   remoteId: string,
 ): Promise<number> {
-  return runSkillMutation(() => {
+  return runSkillMutation(async () => {
+    // An interrupted rename may hold this share's link only in its intent.
+    // Take it out first, or list the remote (an intent can't be read, or
+    // moved this link), so no recovery, this one or one after an exit here,
+    // restores the link.
+    if (!(await forgetRemoteInIntents(remoteId)))
+      await recordDeletedRemote(remoteId);
+    // Then settle the rename, so the delete sees where its link is now.
+    await recoverInterruptedCustomSaves();
     const links = readSkillShareLinks();
     let count = 0;
     for (const [localId, remote] of Object.entries(links)) {
@@ -314,34 +384,73 @@ export function clearSkillRemoteMetadataByRemoteId(
       count += 1;
     }
     if (count > 0) writeSkillShareLinks(links);
-    return Promise.resolve(count);
+    return count;
   });
+}
+
+/** A rename's link move: the link, and what the new name held before. */
+interface SkillLinkMove {
+  remote: ShareRemoteMetadata;
+  previousDestination: ShareRemoteMetadata | null;
+}
+
+/**
+ * What a rename's commit finds as planned, or refuses: both names' links and
+ * the old name's receipt binding, compared by value, absent ones included.
+ * App writers wait for the skill lock the save holds (CAN-8020), so only an
+ * outside edit changes them.
+ */
+interface SkillRenamePlan {
+  links: Record<string, ShareRemoteMetadata | null>;
+  origin: string;
 }
 
 function moveSkillRemoteMetadata(
   sourceLocalId: string,
   destinationLocalId: string,
-): (() => void) | undefined {
+  remote: ShareRemoteMetadata,
+): void {
   const links = readSkillShareLinks();
-  const remote = links[sourceLocalId];
-  if (!remote) return undefined;
-  const previousDestination = links[destinationLocalId];
   links[destinationLocalId] = remote;
   delete links[sourceLocalId];
   writeSkillShareLinks(links);
-  return (): void => {
-    const { links: rollbackLinks, damagedBytes } = readSkillShareLinksFile();
-    // A link cleared meanwhile (its cloud copy deleted) stays cleared.
-    if (rollbackLinks[destinationLocalId]?.remoteId !== remote.remoteId) return;
-    // A share update written to the source meanwhile is newer: keep it.
-    rollbackLinks[sourceLocalId] ??= remote;
-    if (previousDestination) {
-      rollbackLinks[destinationLocalId] = previousDestination;
-    } else {
-      delete rollbackLinks[destinationLocalId];
-    }
-    writeSkillShareLinks(rollbackLinks, damagedBytes);
-  };
+}
+
+/**
+ * Safe to repeat: a link no longer at the new name is left alone. With
+ * `restoreSource` false the link only leaves the new name.
+ */
+function undoSkillRemoteMove(
+  sourceLocalId: string,
+  destinationLocalId: string,
+  { remote, previousDestination }: SkillLinkMove,
+  restoreSource = true,
+  restoreDestination = true,
+  deleted: (remoteId: string) => boolean = () => false,
+): void {
+  const { links, damagedBytes } = readSkillShareLinksFile();
+  const current = links[destinationLocalId];
+  // A link cleared meanwhile stays cleared. Where a share delete cleared it,
+  // the new name's earlier link still goes back.
+  if (
+    current?.remoteId !== remote.remoteId &&
+    !(current === undefined && deleted(remote.remoteId))
+  )
+    return;
+  // A share update written to the source meanwhile is newer: keep it. One
+  // the new name got since (keep-in-step's hash) goes back with the link.
+  if (restoreSource && current && !deleted(current.remoteId))
+    links[sourceLocalId] ??= current;
+  if (
+    previousDestination &&
+    restoreDestination &&
+    !deleted(previousDestination.remoteId)
+  ) {
+    links[destinationLocalId] = previousDestination;
+  } else {
+    delete links[destinationLocalId];
+  }
+  writeSkillShareLinks(links, damagedBytes);
 }
 
 /**
@@ -1471,12 +1580,211 @@ async function isSafeRecoveryPath(target: string): Promise<boolean> {
   return true;
 }
 
-/** A real folder's identity; a symlink or anything else has none. */
+/**
+ * A real folder's identity; a symlink or anything else has none. The birth
+ * time tells a folder made later apart, as Linux reuses a freed inode at
+ * once. A file system that reports none (0) compares by device and inode:
+ * failing closed there would refuse every rename and restore.
+ */
 async function folderIdentity(target: string): Promise<string | null> {
   const stats = await fsp
     .lstat(target, { bigint: true })
     .catch(ifMissing(null));
-  return stats?.isDirectory() ? `${stats.dev}:${stats.ino}` : null;
+  return stats?.isDirectory()
+    ? `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`
+    : null;
+}
+
+/**
+ * Whether a `.claimed` record names this folder. A record an earlier build
+ * wrote holds only dev:ino and matches by those, for the one upgrade window.
+ */
+function claimMatches(recorded: string, current: string | null): boolean {
+  return (
+    recorded === current ||
+    (recorded.split(':').length === 2 &&
+      current?.startsWith(`${recorded}:`) === true)
+  );
+}
+
+/**
+ * Written durably into a rename's swap before the old copy moves aside: the
+ * link and receipt the rename moves, so recovery can put them right.
+ */
+const SWAP_ORIGIN = '.origin';
+
+interface SkillOriginIntent {
+  version: 1;
+  from: string;
+  to: string;
+  /** The new copy's folder identity, which its stage keeps through the move. */
+  stage: string;
+  link: SkillLinkMove | null;
+  receipt: SkillOriginPlan | null;
+}
+
+function isSkillOriginIntent(value: unknown): value is SkillOriginIntent {
+  if (!isRecord(value)) return false;
+  const { link, receipt } = value;
+  return (
+    value.version === 1 &&
+    typeof value.from === 'string' &&
+    isSafeSegment(value.from) &&
+    typeof value.to === 'string' &&
+    isSafeSegment(value.to) &&
+    typeof value.stage === 'string' &&
+    (link === null ||
+      (isRecord(link) &&
+        parseShareRemoteMetadata(link.remote) !== undefined &&
+        (link.previousDestination === null ||
+          parseShareRemoteMetadata(link.previousDestination) !== undefined))) &&
+    (receipt === null || isSkillOriginPlan(receipt))
+  );
+}
+
+/** None for an edit or an earlier build's swap; a damaged one throws. */
+async function readOriginIntent(
+  swapDir: string,
+): Promise<SkillOriginIntent | null> {
+  const file = path.join(swapDir, SWAP_ORIGIN);
+  const stats = await fsp.lstat(file).catch(ifMissing(null));
+  // A folder is an earlier build's old copy of a skill named `.origin`.
+  if (stats === null || stats.isDirectory()) return null;
+  if (!stats.isFile()) throw new Error('Unreadable custom skill save intent');
+  const intent: unknown = JSON.parse(await fsp.readFile(file, 'utf8'));
+  if (!isSkillOriginIntent(intent))
+    throw new Error('Unreadable custom skill save intent');
+  return intent;
+}
+
+/**
+ * Takes a deleted share's remote out of every pending intent, so no recovery
+ * can put its link back. False when the remote must be listed instead: a
+ * swap or its intent can't be read, or an intent moved its link, whose plan
+ * still puts the new name's earlier link back.
+ */
+async function forgetRemoteInIntents(remoteId: string): Promise<boolean> {
+  const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
+  let forgotten = true;
+  const names = await fsp.readdir(sourceDir).catch((error: unknown) => {
+    if (!hasFileSystemErrorCode(error, 'ENOENT')) forgotten = false;
+    return [];
+  });
+  for (const name of names) {
+    if (!isGenerated(name, CUSTOM_SWAP_PREFIX)) continue;
+    const swapDir = path.join(sourceDir, name);
+    try {
+      // Recovery never reconciles a swap it skips, nor a committed one.
+      if (!(await isSafeRecoveryPath(swapDir))) continue;
+      const committed = await fsp
+        .lstat(path.join(swapDir, SWAP_COMMITTED))
+        .then(() => true, ifMissing(false));
+      const intent = committed ? null : await readOriginIntent(swapDir);
+      const link = intent?.link;
+      if (!intent || !link) continue;
+      if (link.remote.remoteId === remoteId) forgotten = false;
+      else if (link.previousDestination?.remoteId === remoteId)
+        await writeOriginIntent(swapDir, {
+          ...intent,
+          link: { ...link, previousDestination: null },
+        });
+    } catch {
+      forgotten = false;
+    }
+  }
+  return forgotten;
+}
+
+/**
+ * Puts a rename's link and receipt right for where its new copy is. The
+ * rollback and recovery share it, and it is safe to repeat. Only the folder
+ * the save staged is the new copy: another writer's at the name is not.
+ */
+async function reconcileOrigin(
+  intent: SkillOriginIntent,
+  swapDir: string,
+  // The old name holds another writer's folder: the link never goes back there.
+  keptAside = false,
+): Promise<void> {
+  const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
+  const to = path.join(sourceDir, intent.to);
+  if ((await folderIdentity(to)) === intent.stage) {
+    // An exit left the new copy live beside the old: never an organization
+    // copy without its receipt. Its own live alias isn't recorded again, so
+    // an older hash never goes back over a later update's.
+    const binding =
+      intent.receipt && (await skillOriginBinding(intent.receipt));
+    if (binding !== 'foreign') {
+      if (intent.receipt && binding === 'unbound')
+        await applySkillInstallOriginCopy(intent.receipt);
+      return;
+    }
+    // Another origin holds the name, so the first commit would have refused:
+    // this save's own copy goes aside for a person, and the rename is undone.
+    await fsp.rename(
+      to,
+      path.join(sourceDir, `${CUSTOM_KEPT_PREFIX}${randomUUID()}`),
+    );
+    await syncDirectory(sourceDir);
+  }
+  // The link goes back only to the folder the restore put at the old name:
+  // another skill may hold that name since.
+  const claim = keptAside
+    ? null
+    : await fsp
+        .readFile(path.join(swapDir, SWAP_CLAIMED), 'utf8')
+        .catch(ifMissing(null));
+  const restoreSource =
+    claim !== null &&
+    claimMatches(
+      claim,
+      await folderIdentity(path.join(sourceDir, intent.from)),
+    );
+  // Only an empty name proves the alias is this rename's alone: an install
+  // that took the name since may have bound it, and dropping that binding
+  // would read its copy as personal.
+  const empty = await fsp.lstat(to).then(() => false, ifMissing(true));
+  // A list that can't be read restores no link at all: it fails closed.
+  const deleted = await readDeletedRemotes();
+  try {
+    if (empty && intent.receipt)
+      await undoSkillInstallOriginCopy(intent.receipt);
+  } finally {
+    // The link is undone even when the receipt undo fails.
+    if (intent.link) {
+      // Another writer's folder never gets the name's earlier link:
+      // keep-in-step would upload it to that cloud copy (CAN-8028). Checked
+      // again last, with no await before the write: an install that takes no
+      // skill lock may have filled the name during the awaits (CAN-7921).
+      const stillEmpty =
+        empty && (await fsp.lstat(to).then(() => false, ifMissing(true)));
+      undoSkillRemoteMove(
+        `${CUSTOM_SOURCE_ID}/${intent.from}`,
+        `${CUSTOM_SOURCE_ID}/${intent.to}`,
+        intent.link,
+        restoreSource,
+        stillEmpty,
+        (remoteId) => deleted === null || deleted.has(remoteId),
+      );
+    }
+  }
+}
+
+/**
+ * A kept-aside swap's old name holds another writer's folder, or none: the
+ * link the rename left there goes, or keep-in-step would upload that folder
+ * to this cloud copy.
+ */
+function dropKeptAsideLink(intent: SkillOriginIntent): void {
+  if (!intent.link) return;
+  const from = `${CUSTOM_SOURCE_ID}/${intent.from}`;
+  const { links, damagedBytes } = readSkillShareLinksFile();
+  if (links[from]?.remoteId !== intent.link.remote.remoteId) return;
+  delete links[from];
+  writeSkillShareLinks(links, damagedBytes);
+  logMainProcessWarn(
+    "[skills] A share link was removed: an interrupted rename's old name now holds another skill",
+  );
 }
 
 /**
@@ -1518,7 +1826,7 @@ async function restoreIntoClaim(
   if (recorded !== null) {
     // A resume only into the folder recorded: a vanished claim, or another
     // folder at the name, keeps the copy aside.
-    if (recorded !== (await folderIdentity(to))) return false;
+    if (!claimMatches(recorded, await folderIdentity(to))) return false;
   } else {
     try {
       await fsp.mkdir(to);
@@ -1595,6 +1903,7 @@ async function recoverInterruptedCustomSaves(): Promise<{
     const entryPath = path.join(sourceDir, name);
     let pending: string[] = [];
     let listed = false;
+    let origin: SkillOriginIntent | null = null;
     try {
       const leftover =
         isGenerated(name, CUSTOM_STAGE_PREFIX) ||
@@ -1620,8 +1929,16 @@ async function recoverInterruptedCustomSaves(): Promise<{
         .filter((item) => !item.isFile() && item.name !== SWAP_COMMITTED)
         .map((item) => item.name);
       const [moved] = copies;
-      if (moved && !inside.some((item) => item.name === SWAP_COMMITTED)) {
-        pending = copies;
+      const committed = inside.some((item) => item.name === SWAP_COMMITTED);
+      if (moved && !committed) pending = copies;
+      // Read before anything moves: one that can't be read keeps the swap.
+      if (!committed)
+        origin = await readOriginIntent(entryPath).catch((error: unknown) => {
+          // Its names are unknown, so every save waits.
+          unidentified = true;
+          throw error;
+        });
+      if (moved && !committed) {
         // The rule a package install applies, not a new custom name's: an
         // installed skill may be named `Build_Helper`.
         const restored =
@@ -1633,6 +1950,15 @@ async function recoverInterruptedCustomSaves(): Promise<{
             path.join(sourceDir, moved),
           ));
         if (!restored) {
+          // Settled first: a failure keeps the swap for the next run, but
+          // never a link the exit left at the old name.
+          if (origin) {
+            try {
+              await reconcileOrigin(origin, entryPath, true);
+            } finally {
+              dropKeptAsideLink(origin);
+            }
+          }
           await fsp.rename(
             entryPath,
             path.join(sourceDir, `${CUSTOM_KEPT_PREFIX}${swapId(name)}`),
@@ -1643,16 +1969,21 @@ async function recoverInterruptedCustomSaves(): Promise<{
           continue;
         }
       }
+      if (origin) await reconcileOrigin(origin, entryPath);
       await discardSwap(entryPath);
     } catch (error) {
       // Lowercased: macOS and Windows volumes resolve a case variant as it.
-      for (const copy of pending) unresolved.add(copy.toLowerCase());
+      for (const copy of [...pending, origin?.from, origin?.to])
+        if (copy) unresolved.add(copy.toLowerCase());
       if (isGenerated(name, CUSTOM_SWAP_PREFIX) && !listed) unidentified = true;
       logMainProcessWarn(
         `[skills] An interrupted custom skill save could not be recovered (${name.startsWith(CUSTOM_SWAP_PREFIX) ? swapId(name) : 'staging'}, ${isErrnoException(error) ? (error.code ?? 'unknown') : 'unknown'})`,
       );
     }
   }
+  // Every swap settled: no recovery is left to restore a listed link.
+  if (unresolved.size === 0 && !unidentified)
+    await fsp.rm(getDeletedShareRemotesPath(), { force: true }).catch(() => {});
   return { unresolved, unidentified };
 }
 
@@ -1673,46 +2004,98 @@ function queueCustomSaveRecovery(): void {
  * marker is written undoes every step; once it is written the save stands,
  * since the new copy is already flushed in place.
  */
+function writeOriginIntent(
+  swapDir: string,
+  origin: SkillOriginIntent,
+): Promise<void> {
+  return writeFileAtomically(
+    path.join(swapDir, SWAP_ORIGIN),
+    JSON.stringify(origin),
+    // Receipt data: owner-only, as the receipt store writes it.
+    { durable: true, mode: 0o600 },
+  );
+}
+
 async function commitCustomSkillStage(
   stagingDir: string,
   targetDir: string,
   sourceSkillDir: string | null,
   swapDir: string,
-  persistOrigin?: () => Promise<(() => Promise<void>) | undefined>,
+  origin?: SkillOriginIntent,
+  planned?: SkillRenamePlan,
 ): Promise<void> {
   // The old copy keeps its name inside the swap, beside the markers; in any
   // case, as macOS and Windows volumes resolve a variant as the marker.
-  if (
-    [targetDir, sourceSkillDir].some(
-      (dir) =>
-        dir !== null &&
-        [SWAP_COMMITTED, SWAP_CLAIMED].includes(
-          path.basename(dir).toLowerCase(),
-        ),
-    )
-  )
-    throw new Error('Invalid skill name.');
+  const reserved = (dir: string | null): dir is string =>
+    dir !== null &&
+    [SWAP_COMMITTED, SWAP_CLAIMED, SWAP_ORIGIN].includes(
+      path.basename(dir).toLowerCase(),
+    );
+  if (reserved(sourceSkillDir))
+    throw new Error(
+      `Couldn't save this skill because ${path.basename(sourceSkillDir)} is a reserved name. Save its content as a new skill with another name.`,
+    );
+  if (reserved(targetDir))
+    throw new Error(
+      'Choose another name. .committed, .claimed and .origin are reserved.',
+    );
   const sourceDir = path.dirname(targetDir);
   const asideDir = sourceSkillDir
     ? path.join(swapDir, path.basename(sourceSkillDir))
     : null;
   let originalMoved = false;
   let stagedMoved = false;
-  let undoOrigin: (() => Promise<void>) | undefined;
+  let originMoved = false;
+  let originWritten = false;
   await syncTreeDurably(stagingDir);
   try {
     if (sourceSkillDir && asideDir) {
       await fsp.mkdir(swapDir);
       await syncDirectory(sourceDir);
+      // Before the rename moves anything: every exit from here leaves it.
+      if (origin) {
+        await writeOriginIntent(swapDir, origin);
+        originWritten = true;
+      }
       await fsp.rename(sourceSkillDir, asideDir);
       originalMoved = true;
     }
     await fsp.rename(stagingDir, targetDir);
     stagedMoved = true;
     await syncDirectory(sourceDir);
-    undoOrigin = await persistOrigin?.();
+    if (origin) {
+      const from = `${CUSTOM_SOURCE_ID}/${origin.from}`;
+      const to = `${CUSTOM_SOURCE_ID}/${origin.to}`;
+      // Refused before anything is undone: the rollback leaves an outside
+      // edit as found. The links are read last, with no await before the move.
+      if (planned && (await skillOriginSnapshot(from)) !== planned.origin)
+        throw new Error(
+          "Couldn't rename the skill because its install record changed. Try again.",
+        );
+      const links = readSkillShareLinks();
+      if (
+        planned &&
+        Object.entries(planned.links).some(
+          ([id, link]) =>
+            JSON.stringify(links[id] ?? null) !== JSON.stringify(link),
+        )
+      )
+        throw new Error(
+          "Couldn't rename the skill because its share link changed. Try again.",
+        );
+      originMoved = true;
+      if (origin.link) moveSkillRemoteMetadata(from, to, origin.link.remote);
+      if (origin.receipt) await applySkillInstallOriginCopy(origin.receipt);
+    }
     if (originalMoved) await fsp.mkdir(path.join(swapDir, SWAP_COMMITTED));
   } catch (error) {
+    // The link never moved: recovery mustn't undo it, which would take an
+    // outside link with its remote id off the new name. If this write fails,
+    // recovery undoes as before.
+    if (originWritten && !originMoved && origin?.link)
+      await writeOriginIntent(swapDir, { ...origin, link: null }).catch(
+        () => {},
+      );
     try {
       // This save's own copy goes, a new skill's included, so a retry isn't
       // refused as a duplicate. It leaves the live path in one rename, so an
@@ -1747,7 +2130,7 @@ async function commitCustomSkillStage(
           .rm(failedCopy, { recursive: true, force: true })
           .catch(() => {});
       // Only now: an organization copy is never left without its receipt.
-      await undoOrigin?.();
+      if (origin && originMoved) await reconcileOrigin(origin, swapDir);
     } catch (rollbackError) {
       // The uncommitted swap stays for recovery to put the original back.
       const originalMessage =
@@ -1945,54 +2328,45 @@ async function saveCustomSkillUnlocked(
       content,
       normalizedFiles,
     );
-    const persistOrigin = isRename
-      ? async (): Promise<(() => Promise<void>) | undefined> => {
-          const sourceLocalId = `${CUSTOM_SOURCE_ID}/${originalName}`;
-          const destinationLocalId = `${CUSTOM_SOURCE_ID}/${skillName}`;
-          const rollbackRemote = moveSkillRemoteMetadata(
-            sourceLocalId,
-            destinationLocalId,
-          );
-          let rollbackReceipt: (() => Promise<void>) | undefined;
-          try {
-            if (skillResourceContextEnabled()) {
-              rollbackReceipt = await copySkillInstallOrigin(
-                sourceLocalId,
-                destinationLocalId,
-              );
-            }
-          } catch (error) {
-            try {
-              rollbackRemote?.();
-            } catch (rollbackError) {
-              const originalMessage =
-                error instanceof Error ? error.message : String(error);
-              const rollbackMessage =
-                rollbackError instanceof Error
-                  ? rollbackError.message
-                  : String(rollbackError);
-              throw new Error(
-                `${originalMessage} (restoring the skill share link also failed: ${rollbackMessage})`,
-              );
-            }
-            throw error;
-          }
-          return async (): Promise<void> => {
-            // The link is undone even when the receipt undo fails.
-            try {
-              await rollbackReceipt?.();
-            } finally {
-              rollbackRemote?.();
-            }
-          };
-        }
-      : undefined;
+    let origin: SkillOriginIntent | undefined;
+    let planned: SkillRenamePlan | undefined;
+    if (isRename) {
+      // Planned before the swap: the receipt's context check may read the
+      // cloud, and nothing has moved yet.
+      const from = `${CUSTOM_SOURCE_ID}/${originalName}`;
+      const to = `${CUSTOM_SOURCE_ID}/${skillName}`;
+      // Read before the plan: a change after it is one the commit refuses.
+      const binding = await skillOriginSnapshot(from);
+      const receipt = skillResourceContextEnabled()
+        ? ((await planSkillInstallOriginCopy(from, to)) ?? null)
+        : null;
+      const links = readSkillShareLinks();
+      const remote = links[from] ?? null;
+      const link = remote
+        ? { remote, previousDestination: links[to] ?? null }
+        : null;
+      planned = {
+        links: { [from]: remote, [to]: links[to] ?? null },
+        origin: binding,
+      };
+      const stage = await folderIdentity(stagingDir);
+      if (!stage) throw new Error('Invalid skill stage.');
+      origin = {
+        version: 1,
+        from: originalName,
+        to: skillName,
+        stage,
+        link,
+        receipt,
+      };
+    }
     await commitCustomSkillStage(
       stagingDir,
       targetDir,
       sourceSkillDir,
       swapDir,
-      persistOrigin,
+      origin,
+      planned,
     );
     stagingDir = null;
     // Committed: a share that read the old name now links the new one.

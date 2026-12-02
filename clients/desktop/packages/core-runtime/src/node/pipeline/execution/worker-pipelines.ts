@@ -5,6 +5,8 @@ import {
   type RedeemedExecutionSecrets,
 } from '../../execution-secrets';
 import {
+  PIPELINE_SANDBOX_WORKER_ERROR_CODES,
+  type PipelineSandboxErrorCode,
   WORKER_PIPELINE_NOTIFICATION_BODY_MAX_LENGTH,
   WORKER_PIPELINE_NOTIFICATION_TITLE_MAX_LENGTH,
   WORKER_PIPELINE_OUTPUT_ITEM_MAX_LENGTH,
@@ -469,6 +471,28 @@ export function pipelineDrainTimedOutError(
     },
     cause,
   );
+}
+
+const PIPELINE_SANDBOX_GUIDANCE: Record<PipelineSandboxErrorCode, string> = {
+  invalid_sandbox_state:
+    'Local sandbox settings are invalid. Review them in the desktop app before trying again.',
+  sandbox_state_unavailable:
+    'Local sandbox settings are unavailable. Check that the desktop app data is accessible before trying again.',
+  unsafe_sandbox_path:
+    'Local sandbox storage or a requested path is unsafe. Review local sandbox settings before trying again.',
+  sandbox_worktree_required:
+    'Choose a worktree to run this workflow with Local sandbox.',
+};
+
+export function pipelineSandboxAdmissionError(
+  code: PipelineSandboxErrorCode,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: PIPELINE_SANDBOX_WORKER_ERROR_CODES[code],
+    message: PIPELINE_SANDBOX_GUIDANCE[code],
+    retry: { kind: 'never' },
+  });
 }
 
 /** A start the executor refused; its message stays in host diagnostics. */

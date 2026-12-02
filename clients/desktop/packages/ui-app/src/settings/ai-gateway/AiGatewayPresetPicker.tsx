@@ -1,7 +1,12 @@
 'use client';
 
 import type { JSX } from 'react';
-import { Button, ModelProviderIcon } from '@canopy/ui-shared/components';
+import {
+  ModelProviderIcon,
+  SettingsButtonRow,
+  SettingsMarkLabel,
+  SettingsRowsGroup,
+} from '@canopy/ui-shared/components';
 import { Network } from '@canopy/ui-shared/icons/AppIcons';
 import {
   AI_GATEWAY_PRESETS,
@@ -9,6 +14,10 @@ import {
 } from '@canopy/protocol/model-gateway/presets';
 
 export interface AiGatewayPresetPickerProps {
+  /**
+   * `page` sits inside the editor's settings box, so the rows take over the
+   * box's vertical inset. `dialog` sits on the dialog's own surface.
+   */
   readonly layout: 'page' | 'dialog';
   /** One click opens that provider's key step. */
   readonly onChoose: (preset: AiGatewayPreset) => void;
@@ -32,8 +41,9 @@ export function AiGatewayPresetMark({
 }
 
 /**
- * A tile per well-known gateway, then the custom URL form as the quieter
- * way in for any other gateway.
+ * A row per well-known gateway, then a row for the custom URL form, the way
+ * in for any other gateway. Each row opens that gateway's setup. The marks
+ * share the settings mark column: 16px, monochrome in the row's ink.
  */
 export function AiGatewayPresetPicker({
   layout,
@@ -41,48 +51,47 @@ export function AiGatewayPresetPicker({
   onCustom,
 }: AiGatewayPresetPickerProps): JSX.Element {
   return (
-    <div className="flex flex-col gap-2" data-testid="ai-gateway-preset-picker">
-      <ul
-        role="list"
-        className={
-          layout === 'dialog'
-            ? 'grid grid-cols-2 gap-2'
-            : // Four across truncates names in the settings column.
-              'grid gap-2 sm:grid-cols-2'
-        }
-      >
+    <div
+      data-testid="ai-gateway-preset-picker"
+      // In the editor's box the rows set the box's vertical rhythm, as its
+      // own rows do. Either way the list is plain rows, never a box of its
+      // own inside the box or the dialog (docs/design/forms.md).
+      data-settings-card-rows={layout === 'page' ? '' : undefined}
+    >
+      <SettingsRowsGroup surface="plain">
         {AI_GATEWAY_PRESETS.map((preset) => (
-          <li key={preset.id} role="listitem" className="flex">
-            <Button
-              type="button"
-              variant="secondary"
-              size="lg"
-              leadingIcon
-              className="w-full"
-              data-testid={`ai-gateway-preset-${preset.id}`}
-              onClick={() => onChoose(preset)}
-            >
-              <span className="flex min-w-0 flex-1 items-center gap-2">
-                <AiGatewayPresetMark preset={preset} />
-                <span className="min-w-0 truncate">{preset.name}</span>
-              </span>
-            </Button>
-          </li>
+          <SettingsButtonRow
+            key={preset.id}
+            trailing="open"
+            data-testid={`ai-gateway-preset-${preset.id}`}
+            onClick={() => onChoose(preset)}
+            label={
+              <SettingsMarkLabel
+                mark={
+                  <ModelProviderIcon
+                    provider={preset.id}
+                    size="md"
+                    aria-hidden="true"
+                    className="shrink-0 fg-primary"
+                  />
+                }
+                title={preset.name}
+              />
+            }
+          />
         ))}
-      </ul>
-      <div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="compact"
-          leadingIcon
+        <SettingsButtonRow
+          trailing="open"
           data-testid="ai-gateway-custom-url"
           onClick={onCustom}
-        >
-          <Network size="sm" aria-hidden />
-          Use a custom gateway URL
-        </Button>
-      </div>
+          label={
+            <SettingsMarkLabel
+              mark={<Network size="md" className="shrink-0 fg-primary" />}
+              title="Custom gateway URL"
+            />
+          }
+        />
+      </SettingsRowsGroup>
     </div>
   );
 }

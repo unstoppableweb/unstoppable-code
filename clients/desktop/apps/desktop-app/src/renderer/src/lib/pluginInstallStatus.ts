@@ -2,6 +2,7 @@ import { installedItemKey } from '@canopy/protocol/installed-items';
 import {
   parseHarnessCompatibility,
   type MarketplaceInfo,
+  type PluginInfo,
 } from '@canopy/protocol/plugins';
 import {
   pluginInfoHarnessRows,
@@ -10,7 +11,10 @@ import {
 import type { UnifiedMarketplaceInput } from '@canopy/ui-app/capability';
 import type { InstalledItemSnapshotState } from '@canopy/ui-shared/lib';
 import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
-import { officialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import {
+  CODEX_OFFICIAL_CATALOG_IDS,
+  officialMarketplaceProvider,
+} from '@canopy/ui-shared/lib/unified-plugin-entry';
 
 export {
   pluginNeedsInstall,
@@ -41,28 +45,37 @@ export function projectDesktopMarketplaceInventory(
   }
   return marketplaces.map((marketplace) => ({
     ...marketplace,
-    plugins: marketplace.plugins.map((plugin) => ({
-      ...project(marketplace, plugin),
-      ...(harnesses
-        ? {
-            harnessRows: pluginInfoHarnessRows(
-              plugin,
-              harnesses,
-              true,
-              // A listing with cached content isn't installed for a harness:
-              // only an install status or a recorded install says so.
-              false,
-              pluginNeedsInstall(plugin),
-              parseHarnessCompatibility(plugin.harnessCompatibility),
-            ),
-          }
-        : {}),
-    })),
+    plugins: marketplace.plugins.map((listed) => {
+      const plugin = withoutStaleListingStatus(
+        marketplace,
+        listed,
+        harnesses !== undefined,
+      );
+      return {
+        ...project(marketplace, plugin),
+        ...(harnesses
+          ? {
+              harnessRows: pluginInfoHarnessRows(
+                plugin,
+                harnesses,
+                true,
+                // A listing with cached content isn't installed for a harness:
+                // only an install status or a recorded install says so.
+                false,
+                pluginNeedsInstall(plugin),
+                parseHarnessCompatibility(plugin.harnessCompatibility),
+              ),
+            }
+          : {}),
+      };
+    }),
   }));
   function project(
     marketplace: MarketplaceInfo,
     plugin: MarketplaceInfo['plugins'][number],
   ): UnifiedMarketplaceInput['plugins'][number] {
+    // Every catalog a refresh reads a Codex status from is Codex official,
+    // the signed-out one included (CAN-8488).
     const provider = officialMarketplaceProvider(marketplace.id);
     if (!provider) return { ...plugin, installed: !pluginNeedsInstall(plugin) };
     const harness = provider === 'Claude' ? 'claude' : 'codex';
@@ -88,4 +101,26 @@ export function projectDesktopMarketplaceInventory(
       Boolean(plugin.externalSource?.url?.trim());
     return { ...plugin, installed, browseInstallAvailable };
   }
+}
+
+/**
+ * A Codex-official row's install status comes only from a New Customize
+ * refresh, which can answer after New Customize is turned off, and the cached
+ * row keeps it. Off, every reader of a row (the inventory, the plugin page)
+ * reads it as it was before that refresh.
+ */
+export function withoutStaleListingStatus(
+  marketplace: Pick<MarketplaceInfo, 'id'>,
+  plugin: PluginInfo,
+  customizeOn: boolean,
+): PluginInfo {
+  if (
+    customizeOn ||
+    !plugin.globalInstallStatus ||
+    !CODEX_OFFICIAL_CATALOG_IDS.has(marketplace.id)
+  )
+    return plugin;
+  const unread = { ...plugin };
+  delete unread.globalInstallStatus;
+  return unread;
 }

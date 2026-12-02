@@ -11,6 +11,7 @@ import {
   updateWorkspaceConfig,
   updateWorkspaceWorktrees,
   WorkspaceConfigUnreadableError,
+  type WorktreeSandboxAdmission,
 } from './workspace-persistence';
 import {
   applySourceChangeBindingsTo,
@@ -71,6 +72,7 @@ export async function applyWorktreeListUpdate(
   workspaceId: string,
   decision: CompositionJoinRecordDecision,
   preconditions: WorktreeListPreconditions,
+  sandboxAdmission?: WorktreeSandboxAdmission,
 ): Promise<CompositionJoinRecordOutcome>;
 export async function applyWorktreeListUpdate(
   workspaceId: string,
@@ -86,11 +88,13 @@ export async function applyWorktreeListUpdate(
   workspaceId: string,
   decision: WorktreeListUpdateDecision,
   preconditions: WorktreeListPreconditions,
+  sandboxAdmission?: WorktreeSandboxAdmission,
 ): Promise<WorktreeListUpdateOutcome>;
 export async function applyWorktreeListUpdate(
   workspaceId: string,
   decision: WorktreeListUpdateDecision | PipelineResultsSeenDecision,
   preconditions: WorktreeListPreconditions,
+  sandboxAdmission?: WorktreeSandboxAdmission,
 ): Promise<
   | CompositionJoinRecordOutcome
   | CompositionSourceRecordOutcome
@@ -142,7 +146,7 @@ export async function applyWorktreeListUpdate(
           if (pass.recorded) recorded = pass.recorded;
           return pass.worktrees;
         },
-        preconditions,
+        { ...preconditions, sandboxAdmission },
       );
       return { worktrees, recorded };
     }
@@ -188,7 +192,7 @@ export async function applyWorktreeListUpdate(
         worktrees: await updateWorkspaceWorktrees(
           workspaceId,
           (rows) => applySourceChangeTargetRecordTo(rows, decision),
-          preconditions,
+          { ...preconditions, sandboxAdmission },
         ),
       };
     case 'composition.temporary.create':

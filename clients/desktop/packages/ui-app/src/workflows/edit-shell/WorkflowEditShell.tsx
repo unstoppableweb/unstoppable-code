@@ -13,11 +13,13 @@ import {
   Button,
   ConfirmDialog,
   DetailActionBar,
+  DetailMoreItemsContributionProvider,
   LoadingSpinner,
   PageHeader,
   ShareActionButton,
   TabBar,
   Tooltip,
+  useDetailMoreItemContributions,
   type ButtonVariant,
 } from '@canopy/ui-shared/components';
 import {
@@ -108,6 +110,8 @@ export interface WorkflowEditShellProps {
    * as an `Assistant` action in the bar when the host has one.
    */
   readonly assistant?: WorkflowEditAssistant;
+  /** Host-provided controls beside the workflow's own actions. */
+  readonly secondaryActions?: ReactNode;
   /** Between the header and the tabs (a failed save, a review-needed state). */
   readonly notices?: ReactNode;
   readonly onSave?: () => void;
@@ -267,6 +271,7 @@ export function WorkflowEditShell({
   renderSection,
   targetKey,
   assistant,
+  secondaryActions,
   notices,
   onSave,
   onRun,
@@ -287,6 +292,7 @@ export function WorkflowEditShell({
   const panelId = `${baseId}-panel`;
   const rootRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const contributedMore = useDetailMoreItemContributions();
   const visited = useVisitedSections(targetKey, section);
   const [confirmingDelete, setConfirmingDelete] =
     useState<DeleteConfirmation | null>(null);
@@ -441,8 +447,13 @@ export function WorkflowEditShell({
     });
   }
   const menu =
-    menuItems.length > 0 ? (
-      <WorkflowEditMoreMenu name={name} items={menuItems} size="compact" />
+    menuItems.length > 0 || contributedMore.items.length > 0 ? (
+      <WorkflowEditMoreMenu
+        name={name}
+        items={menuItems}
+        contributedItems={contributedMore.items}
+        size="compact"
+      />
     ) : null;
   const run = actionButton(
     'run',
@@ -482,12 +493,10 @@ export function WorkflowEditShell({
       Assistant
     </Button>
   ) : null;
-  // The menu leads the secondaries: it holds Delete, which DESIGN.md puts
-  // first.
   const secondary =
-    menu || assistantToggle || run ? (
+    secondaryActions || assistantToggle || run ? (
       <>
-        {menu}
+        {secondaryActions}
         {assistantToggle}
         {run}
       </>
@@ -501,12 +510,17 @@ export function WorkflowEditShell({
       ? null
       : WORKFLOW_EDIT_SAVE_STATE_LABELS[plan.saveState];
   const actionBar = (
-    <DetailActionBar
-      dataTestId="workflow-edit-actions"
-      secondary={secondary}
-      share={share ?? undefined}
-      primary={primary ?? undefined}
-    />
+    <DetailMoreItemsContributionProvider
+      contribute={contributedMore.contribute}
+    >
+      <DetailActionBar
+        dataTestId="workflow-edit-actions"
+        more={menu}
+        secondary={secondary}
+        share={share ?? undefined}
+        primary={primary ?? undefined}
+      />
+    </DetailMoreItemsContributionProvider>
   );
 
   return (

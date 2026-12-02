@@ -52,6 +52,7 @@ import {
   useCompactQueue,
   useComposerNoticeSlot,
   type UnsavedMessageEdit,
+  ChatEmptyState,
 } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
@@ -96,7 +97,7 @@ function ChatTranscriptPlaceholder({
       className="flex h-full items-center justify-center p-6 text-center text-s fg-secondary"
       data-testid="chat-transcript-empty"
     >
-      {emptyState ?? <span>Send a message to start working</span>}
+      {emptyState ?? <ChatEmptyState />}
     </div>
   );
 }
@@ -206,6 +207,8 @@ export interface ChatPanelProps {
   readonly firstSendStartingEnabled?: boolean;
   /** The chat's worktree setup, for the first turn's starting status. */
   readonly worktreeSetup?: ChatTranscriptProps['worktreeSetup'];
+  /** A custom Bot's chat: fold its silent background turns (BOTS-09). */
+  readonly foldSilentRuns?: ChatTranscriptProps['foldSilentRuns'];
   /** Host-owned action rendered beside the latest transcript turn. */
   readonly renderLatestTurnAction?: ChatTranscriptProps['renderLatestTurnAction'];
   /**
@@ -259,6 +262,8 @@ export interface ChatPanelProps {
 export interface ChatComposerHostControls {
   readonly queuedPanel?: ReactNode;
   readonly queuedCount?: number;
+  /** A queued row waits for background work before it sends. */
+  readonly queuedWaitingForBackgroundWork?: boolean;
   /**
    * Optimistic-echo-wrapped send transport; absent for a read-only host.
    * `options` carries per-send extras (e.g. serialized `@`-mention file
@@ -326,6 +331,7 @@ export function ChatPanel({
   forkContext,
   firstSendStartingEnabled = true,
   worktreeSetup,
+  foldSilentRuns,
   renderLatestTurnAction,
   liveRunKeys,
   renderTranscript,
@@ -1205,6 +1211,7 @@ export function ChatPanel({
                     footerStatus={footerStatus}
                     firstSendStartingEnabled={firstSendStartingEnabled}
                     worktreeSetup={worktreeSetup}
+                    foldSilentRuns={foldSilentRuns}
                     deliveringMessages={deliveringMessages}
                     queuedPromptCount={queuedPromptCount}
                     queuedPromptIds={queuedPromptIds}
@@ -1248,6 +1255,9 @@ export function ChatPanel({
                       ? compactQueueList
                       : undefined,
                   queuedCount: compactRows.length,
+                  queuedWaitingForBackgroundWork: compactRows.some(
+                    (message) => message.waitingReason === 'background_work',
+                  ),
                   onSend: handleSend,
                   onStop,
                   isStreaming: status === 'streaming',

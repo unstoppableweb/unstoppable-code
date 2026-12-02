@@ -28,7 +28,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { validateId } from '../lib/validation';
 import { isRecord } from '../lib/type-guards';
-import { isBotPrimaryScopeTask } from '../bots/primary-chat';
+import { isCurrentBotPrimary } from '../bots/primary-chat';
 
 export type AgentSenderContextErrorCode =
   | 'not_found'
@@ -373,7 +373,8 @@ async function resolveBotSender(
   const { listWorkEntryIds, resolveWorkEntryForChat } =
     await import('../lib/cowork-work-entries');
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  const botHome = isBotPrimaryScopeTask(botId, source.worktreeId);
+  // Home holds only the Bot's current Primary (BOTS-20 slice 3).
+  const botHome = isCurrentBotPrimary(botId, source.worktreeId, source.chatId);
   if (!botHome) {
     const entryIds = await listWorkEntryIds(source.projectId);
     if (!entryIds.includes(source.worktreeId)) {
@@ -1136,8 +1137,11 @@ async function revalidateTarget(
     }
   };
   assertLiveBot();
+  // Home takes a send only for the Bot's current Primary (BOTS-20 slice 3).
   const botHome =
-    botId !== null && isBotPrimaryScopeTask(botId, request.worktreeId);
+    botId !== null &&
+    request.chatId !== undefined &&
+    isCurrentBotPrimary(botId, request.worktreeId, request.chatId);
   if (!botHome) {
     const entryIds = await listWorkEntryIds(request.projectId);
     if (!entryIds.includes(request.worktreeId)) {
@@ -1149,8 +1153,6 @@ async function revalidateTarget(
   }
   if (request.chatId === undefined) {
     assertLiveBot();
-    if (botHome)
-      throw refused('not_found', 'The target chat is not available.');
     return;
   }
   validateSafeId(request.chatId, 'target chatId');

@@ -57,34 +57,59 @@ function chatPort(): ChatStateCommandPort {
   return port;
 }
 
-const orchestratorReadOptions: CanopyQueryOptions = {
-  caller: {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'hosted-slack-orchestrator',
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    interfaceKind: 'desktop',
-    grants: ['core.chat.read'],
-  },
-};
+/**
+ * Orchestrator chat reads as this computer's person, with chat read only.
+ * `clientInstanceId` names the reader (Slack sessions, voice calls).
+ */
+export function createOrchestratorChatReads(
+  clientInstanceId: string,
+): HostedOrchestratorChatReads {
+  const options: CanopyQueryOptions = {
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId,
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.chat.read'],
+    },
+  };
+  return {
+    getState: async ({ projectId, worktreeId }) => {
+      const { legacyResult } =
+        await getActiveDesktopRuntime().queryChatStateForLegacyIpc(
+          { scope: { workspaceId: projectId, worktreeId } },
+          options,
+        );
+      return legacyResult;
+    },
+    transcriptPage: async ({
+      projectId,
+      worktreeId,
+      chatId,
+      before,
+      view,
+      turnId,
+      transcriptRevision,
+    }) => {
+      const { legacyResult } =
+        await getActiveDesktopRuntime().queryChatTranscriptPageForLegacyIpc(
+          {
+            scope: { workspaceId: projectId, worktreeId, chatId },
+            before,
+            view,
+            turnId,
+            transcriptRevision,
+          },
+          options,
+        );
+      return legacyResult;
+    },
+  };
+}
 
-const orchestratorChatReads: HostedOrchestratorChatReads = {
-  getState: async ({ projectId, worktreeId }) => {
-    const { legacyResult } =
-      await getActiveDesktopRuntime().queryChatStateForLegacyIpc(
-        { scope: { workspaceId: projectId, worktreeId } },
-        orchestratorReadOptions,
-      );
-    return legacyResult;
-  },
-  transcriptPage: async ({ projectId, worktreeId, chatId, before }) => {
-    const { legacyResult } =
-      await getActiveDesktopRuntime().queryChatTranscriptPageForLegacyIpc(
-        { scope: { workspaceId: projectId, worktreeId, chatId }, before },
-        orchestratorReadOptions,
-      );
-    return legacyResult;
-  },
-};
+const orchestratorChatReads = createOrchestratorChatReads(
+  'hosted-slack-orchestrator',
+);
 
 /** A hosted session acts under its hosted root, with chat write only. */
 function hostedCaller(
@@ -105,22 +130,26 @@ function dispatch(
   options?: ChatCommandExecutionOptions,
 ): Promise<ChatCommandResult> {
   const canCommit = attribution.canCommit;
-  const executionOptions =
-    canCommit === undefined
-      ? options
+  // Every send or answer a hosted session makes is its device's input
+  // (CAN-8335).
+  const executionOptions: ChatCommandExecutionOptions = {
+    ...options,
+    remoteInput: true,
+    ...(canCommit === undefined
+      ? {}
       : {
-          ...options,
           canCommitSend: canCommit,
           canCommitCreate: canCommit,
           canCommitSettings: canCommit,
-        };
+        }),
+  };
   return dispatchTrustedChatCommand(request, {
     ...createChatCommandDispatchOptions(
       chatPort(),
       getActiveDesktopRuntime(),
       hostedCaller(attribution),
     ),
-    ...(executionOptions === undefined ? {} : { executionOptions }),
+    executionOptions,
   });
 }
 

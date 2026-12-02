@@ -33,7 +33,11 @@ import {
 import { emptyPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { canonicalizeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { validateConfiguredPromptReferences } from '@canopy/protocol/configured-prompt-references';
 import {
@@ -48,12 +52,16 @@ import {
   type AutomationChatRunMode,
 } from '@canopy/desktop-shared/lib/automations';
 import type { PipelineModelAlias } from '@canopy/execution-engine/types/pipeline';
+import type { deriveWorkflowTargetBots } from '@canopy/app-state/bots';
 import { getWorktreeBranchDisplayName } from '@/lib/worktreeDisplayName';
 import {
   buildWorktreeSessionPromptAction,
   type WorktreeSessionTarget,
 } from '@/components/automations/worktreeSessionPrompt';
-import { AUTOMATION_CHAT_TARGET_INCOMPLETE_ERROR } from '@/components/automations/AutomationChatTargetPicker';
+import {
+  AUTOMATION_CHAT_TARGET_INCOMPLETE_ERROR,
+  type AutomationChatTargetStatus,
+} from '@/components/automations/AutomationChatTargetPicker';
 import type { AutomationDraftSeed } from '@/lib/workflows/edit-target';
 import {
   PIPELINE_TARGET_GLOBAL_PROJECT_PIPELINE_ERROR,
@@ -120,6 +128,12 @@ export interface FormState {
    * and `app_advisor_prompt`). Authored like `existingWorktreeId`.
    */
   workEntryId: string;
+  /**
+   * The Bot an `app_advisor_prompt` runs in (BOTS-15): '' or the default
+   * Bot's ID for the default Bot, otherwise a custom Bot's ID. A custom Bot
+   * starts a new task each run and joins no sidebar group.
+   */
+  botId: string;
   /**
    * '' = no group; otherwise the sidebar group label new containers join.
    * Only serialized in new_chat mode for the three prompt action types.
@@ -264,6 +278,7 @@ export function emptyFormState(): FormState {
     baseWorktreeId: '',
     existingWorktreeId: '',
     workEntryId: '',
+    botId: '',
     sidebarGroupName: '',
     baseBranch: '',
     model: undefined,
@@ -363,6 +378,10 @@ export function activityToFormState(activity: ScheduledActivity): FormState {
         activity.action.type === 'standalone_prompt') &&
       activity.action.workEntryId
         ? activity.action.workEntryId
+        : '',
+    botId:
+      activity.action.type === 'app_advisor_prompt'
+        ? (activity.action.botId ?? '')
         : '',
     sidebarGroupName:
       activity.action.type === 'app_advisor_prompt' ||
@@ -565,6 +584,13 @@ export function activityToFormState(activity: ScheduledActivity): FormState {
   return base;
 }
 
+/**
+ * A one-time moment that has passed. The form's Time field shows it while the
+ * picked moment is past, so a refused Save's same reason isn't repeated
+ * under the form (CAN-8559).
+ */
+export const FUTURE_TIME_ERROR = 'Choose a future time.';
+
 export function buildTrigger(state: FormState): {
   trigger?: AutomationTrigger;
   error?: string;
@@ -589,7 +615,7 @@ export function buildTrigger(state: FormState): {
     return { error: 'Choose a valid date and time.' };
   }
   if (dt.getTime() <= Date.now()) {
-    return { error: 'Choose a future time.' };
+    return { error: FUTURE_TIME_ERROR };
   }
   return {
     trigger: { kind: 'one_time', runAt: dt.toISOString(), timezone: 'local' },
@@ -818,6 +844,63 @@ export function applyAppAdvisorRunModeSelection(
 }
 
 /**
+ * The custom Bot the form's `app_advisor_prompt` runs in, or `undefined` for
+ * the default Bot (and for every other action).
+ */
+export function automationFormCustomBotId(state: FormState): BotId | undefined {
+  return state.actionType === 'app_advisor_prompt' &&
+    state.botId !== APP_ADVISOR_BOT_ID &&
+    isBotId(state.botId)
+    ? state.botId
+    : undefined;
+}
+
+/**
+ * Pick the Bot the prompt runs in ('' for the default Bot). A custom Bot
+ * starts a new task each run and joins no sidebar group, so the form moves
+ * to New chat and both are cleared. The default Bot keeps the form's chat
+ * state, New chat or Existing chat, so re-picking it changes nothing.
+ */
+export function applyAutomationFormBot(
+  state: FormState,
+  botId: string,
+): FormState {
+  if (botId === APP_ADVISOR_BOT_ID || !isBotId(botId)) {
+    const withDefault = { ...state, botId: '' };
+    return automationFormActionCategory(state) === 'app_advisor'
+      ? withDefault
+      : applyAppAdvisorRunModeSelection(withDefault, 'new_chat');
+  }
+  const next = applyAppAdvisorRunModeSelection({ ...state, botId }, 'new_chat');
+  return { ...next, workEntryId: '', sidebarGroupName: '' };
+}
+
+/**
+ * The Existing chat destination status after a Bot pick moves the form from
+ * `before` to `after`. Only the picker knows whether a destination is still
+ * there, and it reports again only when the destination changes, so a pick
+ * that keeps the same destination (re-picking the default Bot) keeps the
+ * last status it reported: an unavailable chat still blocks Save. A pick
+ * that leaves Existing chat needs no destination; one that changes it waits
+ * for the picker.
+ */
+export function chatTargetStatusAfterBotPick(
+  before: FormState,
+  after: FormState,
+  current: AutomationChatTargetStatus,
+): AutomationChatTargetStatus {
+  if (automationFormChatRunMode(after) !== 'existing_chat') return 'ready';
+  const was = automationFormChatTarget(before);
+  const now = automationFormChatTarget(after);
+  return automationFormChatRunMode(before) === 'existing_chat' &&
+    was?.workspaceId === now?.workspaceId &&
+    was?.worktreeId === now?.worktreeId &&
+    was?.chatId === now?.chatId
+    ? current
+    : 'incomplete';
+}
+
+/**
  * Change the form target to App Advisor. Sidebar groups are scoped separately
  * from project workspaces, so a project group's label must not carry across.
  */
@@ -831,6 +914,8 @@ export function applyAppAdvisorActionCategorySelection(
       actionType: 'app_advisor_prompt',
       existingWorktreeId: '',
       workEntryId: '',
+      // The target starts at the default Bot; the Bot picker changes it.
+      botId: '',
       sidebarGroupName: '',
     },
     runMode,
@@ -872,7 +957,10 @@ export function automationFormSidebarGroupScope(
 ): SidebarItemGroupScope | undefined {
   switch (state.actionType) {
     case 'app_advisor_prompt':
-      return state.workEntryId ? undefined : { appAdvisor: true };
+      // A custom Bot's workspace has no sidebar groups yet.
+      return state.workEntryId || automationFormCustomBotId(state)
+        ? undefined
+        : { appAdvisor: true };
     case 'worktree_prompt':
       // A worktree branched from a base worktree joins that worktree's branch
       // stack, and stack children follow their root instead of joining groups.
@@ -1325,14 +1413,23 @@ export function buildAction(state: FormState): {
   )
     return { error: AUTOMATION_SHARED_WRITES_TOO_MANY_ERROR };
   switch (state.actionType) {
-    case 'app_advisor_prompt':
+    case 'app_advisor_prompt': {
+      const customBotId = automationFormCustomBotId(state);
       if (!prompt)
-        return { error: `Enter a prompt for ${ORCHESTRATOR_LABEL}.` };
+        return {
+          error: customBotId
+            ? 'Enter a prompt for the Bot.'
+            : `Enter a prompt for ${ORCHESTRATOR_LABEL}.`,
+        };
       return {
         action: {
           type: 'app_advisor_prompt',
-          ...(state.workEntryId ? { workEntryId: state.workEntryId } : {}),
-          ...(!state.workEntryId && normalizedSidebarGroupName
+          // A custom Bot starts a new task each run, with no sidebar group.
+          ...(customBotId ? { botId: customBotId } : {}),
+          ...(!customBotId && state.workEntryId
+            ? { workEntryId: state.workEntryId }
+            : {}),
+          ...(!customBotId && !state.workEntryId && normalizedSidebarGroupName
             ? { sidebarGroupName: normalizedSidebarGroupName }
             : {}),
           prompt,
@@ -1341,6 +1438,7 @@ export function buildAction(state: FormState): {
           ...referencePayload,
         },
       };
+    }
     case 'standalone_prompt':
       if (!state.chatProjectId) return { error: 'Pick a project.' };
       if (!prompt)
@@ -1865,10 +1963,12 @@ export function automationFormSnapshot(state: FormState): string {
  */
 export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
   if (!seed) return applyGlobalPipelineSelection(emptyFormState());
+  // A Bot's workspace opens a prompt for that Bot (BOTS-15).
   if ('botId' in seed)
-    return seed.botId === APP_ADVISOR_BOT_ID
-      ? applyAppAdvisorActionCategorySelection(emptyFormState(), 'new_chat')
-      : applyGlobalPipelineSelection(emptyFormState());
+    return applyAutomationFormBot(
+      applyAppAdvisorActionCategorySelection(emptyFormState(), 'new_chat'),
+      seed.botId,
+    );
   if ('trigger' in seed)
     return {
       ...applyGlobalPipelineSelection(emptyFormState()),
@@ -1887,4 +1987,30 @@ export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
   return !seed.isCowork && seed.existingWorktreeId
     ? { ...state, existingWorktreeId: seed.existingWorktreeId }
     : state;
+}
+
+/**
+ * The custom Bot a workflow's Bot input names, or undefined for the default
+ * Bot (an empty value or the Orchestrator's id).
+ */
+export function customBotOfInput(
+  value: string | undefined,
+): string | undefined {
+  return value === undefined || value === '' || value === APP_ADVISOR_BOT_ID
+    ? undefined
+    : value;
+}
+
+/** The Bots a Bot picker offers: `null` while Bots are off in Labs. */
+export type BotPickerBots = ReturnType<typeof deriveWorkflowTargetBots>;
+
+/**
+ * Whether the Bot picker shows anything (BOTS-15): the picker while Bots are
+ * on, or the notice for a custom Bot that is no longer active.
+ */
+export function botPickerShown(
+  bots: BotPickerBots,
+  customBotId: string | undefined,
+): boolean {
+  return bots !== null || customBotId !== undefined;
 }

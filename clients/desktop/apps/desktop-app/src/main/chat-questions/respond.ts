@@ -311,7 +311,11 @@ export function respondToLiveChatQuestion(
  */
 export async function dismissChatQuestionFromRenderer(
   requestId: string,
-  options: { remoteController?: true; canCommitSend?: () => boolean } = {},
+  options: {
+    remoteController?: true;
+    remoteInput?: true;
+    canCommitSend?: () => boolean;
+  } = {},
 ): Promise<void> {
   const remote = options.remoteController === true;
   const outcome = await respondToLiveChatQuestion(
@@ -342,7 +346,11 @@ export async function dismissChatQuestionFromRenderer(
 export async function answerChatQuestionFromRenderer(
   requestId: string,
   answers: McpQuestionAnswer[],
-  options: { remoteController?: true; canCommitSend?: () => boolean } = {},
+  options: {
+    remoteController?: true;
+    remoteInput?: true;
+    canCommitSend?: () => boolean;
+  } = {},
 ): Promise<McpAnswerUserResponse> {
   // Only a question card sends this, so a person answered; a remote
   // controller's card is still refused a secret or person-only question.

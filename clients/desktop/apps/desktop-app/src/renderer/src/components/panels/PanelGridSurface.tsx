@@ -28,14 +28,13 @@ import {
 import { initBrowserPanelSync } from '@/lib/panels/browser-panel-sync';
 import { isBusyChatPanel, useBusyChatIds } from '@/lib/panels/busy-chat-panels';
 import { initChatPanelReveal } from '@/lib/panels/chat-panel-activation';
-import { chatReadStateServices } from '@/lib/panels/chat-read-state';
+import { useChatReadStateServices } from '@/lib/panels/chat-read-state';
 import {
   closePanelGroup,
   closePanelTab,
   closePanelTabs,
   registerChatPanelSyncOwner,
 } from '@/lib/panels/chat-panel-sync';
-import { ensureEarlyAccessPanelRulesSync } from '@/lib/panels/early-access-panel-rules';
 import { isLastTabOfFixedGroup } from '@/lib/panels/fixed-group-close';
 import {
   createBrowserPanel,
@@ -98,10 +97,8 @@ import {
 } from '@/stores/chat/chat-prefetch';
 import { useChatStore } from '@/stores/chatStore';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import {
-  botScopeAdmitsNewChats,
-  customBotIdForProject,
-} from '@/lib/bots/bot-workspace';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import { botScopeAdmitsNewChats } from '@/lib/bots/bot-workspace';
 import { useNavigationMode } from '@/stores/navigationModeStore';
 import { isLocalFileActionAvailable } from '@/lib/file-reveal';
 import { createChatTabHoverCardRenderer } from '@/lib/panels/chat-tab-preview';
@@ -346,7 +343,8 @@ export function PanelGridSurface({
   // A cloud task's first chat is the task: closing it would archive the
   // whole task, so a scope that can't close it keeps its tab. Paired-computer
   // scopes cannot create, rename, or close chat tabs yet (CAN-7907). A
-  // custom Bot's Primary scope holds only its Primary chat (CAN-7376).
+  // Bot's Primary scope, the Orchestrator's included, holds only its Primary
+  // chat (CAN-7376, BOTS-20).
   const canCreateChatTab =
     scopeCapabilities.chatTabCreation !== false &&
     botScopeAdmitsNewChats(projectId, worktreeId);
@@ -367,12 +365,12 @@ export function PanelGridSurface({
         : canClose,
     [rootChatId, rootChatTabKept, worktreeId],
   );
-  // A custom Bot's Primary tab has no close button and cannot be dragged
-  // (BOTS-09, 02-product-and-ux.md › Bot workspace); main refuses closing
-  // or moving it either way.
+  // A Bot's Primary tab, the Orchestrator's included (BOTS-20), has no close
+  // button and cannot be dragged (BOTS-09, 02-product-and-ux.md › Bot
+  // workspace); main refuses closing or moving it either way.
   const keepsBotPrimaryTab =
     useLabsExperimentEnabled(BOTS_EXPERIMENT_ID) &&
-    customBotIdForProject(projectId) !== null;
+    botIdForProjectId(projectId) !== null;
   const isBotPrimaryChatPanel = useCallback(
     (tab: PanelTabModel): boolean =>
       keepsBotPrimaryTab &&
@@ -490,9 +488,8 @@ export function PanelGridSurface({
     () => panelKindsUnavailableFor(scopeCapabilities, projectId),
     [scopeCapabilities, projectId],
   );
-  const activityIsCard =
-    useLabsExperimentEnabled('activity-card') &&
-    !isSharedContainerViewerLayout(worktreeKey);
+  // A shared-container viewer is not the selected worktree, so it has no card.
+  const activityIsCard = !isSharedContainerViewerLayout(worktreeKey);
   const effectiveAddMenuExcludeKinds = useMemo(():
     | readonly PanelKind[]
     | undefined => {
@@ -502,10 +499,8 @@ export function PanelGridSurface({
     const unavailable: PanelKind[] = [...unavailableForScope];
     if (!canCreateChatTab) unavailable.push('chat');
     if (!isInAppBrowserAvailable()) unavailable.push('browser');
-    if (activityIsCard) unavailable.push('activity-section');
     return unavailable.length > 0 ? [...(kinds ?? []), ...unavailable] : kinds;
   }, [
-    activityIsCard,
     addMenuExcludeKinds,
     canCreateChatTab,
     readOnly,
@@ -525,12 +520,12 @@ export function PanelGridSurface({
   );
   const gridLoading = !modeHydrated || !layoutInMemory;
 
-  // Early access: the Side Panel can be emptied (it then lists what to
+  // The Side Panel can be emptied (it then lists what to
   // open), so its Activity and File explorer tabs close like any other.
   useEffect(() => {
     setFixedSidePanelTabsClosable(true);
   }, []);
-  // Early access: the Side Panel is never tabless. Closing its last tab hides
+  // The Side Panel is never tabless. Closing its last tab hides
   // it, and it holds a New tab for when it is shown again, so its starting
   // point reads as a tab like any other. Added without activating, so the
   // hidden Side Panel stays hidden. Not in a read-only shared container,
@@ -616,7 +611,6 @@ export function PanelGridSurface({
   // Before paint: a grid shown in its remembered mode takes that mode's
   // locked arrangement in the same frame, never one frame later.
   useLayoutEffect(() => {
-    ensureEarlyAccessPanelRulesSync();
     void useWorkspaceLayoutModeStore.getState().load(worktreeKey);
   }, [worktreeKey]);
   useEffect(
@@ -736,27 +730,17 @@ export function PanelGridSurface({
     [openChatTabRename, projectId, worktreeId],
   );
 
-  const chatReadState = useMemo(
-    () =>
-      scopeCapabilities.chatReadState === false
-        ? undefined
-        : chatReadStateServices(projectId, worktreeId),
-    [projectId, scopeCapabilities.chatReadState, worktreeId],
-  );
+  const chatReadState = useChatReadStateServices({ projectId, worktreeId });
 
   // Archived chats live in each surface's top bar, never the tab strip.
-  // Early access puts the Activity toggle at the main chat group's right end,
-  // beside the card it opens, while that group shows a chat.
+  // The Activity toggle sits at the right end of the group whose chat hosts
+  // the card, beside the card it opens.
   const renderTabStripAccessory = useCallback(
     (group: PanelGroupModel): ReactNode => (
       <ActivityCardToggle
         projectId={projectId}
         worktreeId={worktreeId}
-        groupId={group.groupId}
-        activeTabKind={
-          group.tabs.find((tab) => tab.panelId === group.activePanelId)?.kind ??
-          null
-        }
+        activePanelId={group.activePanelId}
       />
     ),
     [projectId, worktreeId],
@@ -773,8 +757,8 @@ export function PanelGridSurface({
     [onNewChatTab, projectId, worktreeId],
   );
 
-  // Minimal keeps Activity and File explorer open. Early access lets the
-  // Side Panel empty, so they close like any other tab there, and only the
+  // Minimal keeps Activity and File explorer open, but the Side Panel can
+  // empty, so they close like any other tab there, and only the
   // last tab of a group Minimal must keep (the chat group) has no close.
   const canCloseMinimalTab = useCallback(
     (tab: PanelTabModel): boolean =>
@@ -987,7 +971,7 @@ export function PanelGridSurface({
       // Terminal, and the rest); Cmd/Ctrl+T still creates a chat directly.
       addTabOpensMenu: true,
       tabStyle: 'fill',
-      // Early access: `+` in the Side Panel and Bottom Drawer opens an empty
+      // `+` in the Side Panel and Bottom Drawer opens an empty
       // new tab that lists what can be opened, instead of the add menu.
       onNewTabInGroup: !readOnly
         ? (groupId): void => {
@@ -1015,7 +999,7 @@ export function PanelGridSurface({
       tabStripAccessoryForGroup: activityIsCard
         ? renderTabStripAccessory
         : undefined,
-      // Early access: an empty Side Panel lists what can be opened there.
+      // An empty Side Panel lists what can be opened there.
       emptyContentForGroup: (group, actions): ReactNode =>
         group.groupId === DEFAULT_EXTRAS_GROUP_ID ? (
           <SidePanelEmptyState

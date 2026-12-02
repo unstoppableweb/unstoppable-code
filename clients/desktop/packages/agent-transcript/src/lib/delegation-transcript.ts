@@ -261,10 +261,12 @@ const LEGACY_ROW_FIELDS = {
   final: true,
   truncated: true,
   agentSent: true,
+  remoteInput: true,
   cancelled: true,
   silent: true,
   silentInput: true,
   contextProjectId: true,
+  handoffPending: true,
   // Read results only; a rewrite never carries one forward.
   blocksOmitted: true,
 } satisfies Record<Exclude<keyof DelegationChildRow, 'blocksRef'>, true>;

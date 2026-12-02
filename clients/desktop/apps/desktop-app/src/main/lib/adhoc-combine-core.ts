@@ -123,6 +123,8 @@ const WORKTREE_FIELD_EXHAUSTIVENESS: Record<keyof WorktreeData, true> = {
   replica: true,
   // A destination never inherits a source creation operation or its checkout paths.
   creation: true,
+  // A combined destination is a new task a person made, never a source's Bot task.
+  createdBy: true,
   // A destination is a new row; its list writer derives its own identity.
   uuid: true,
   displayName: true,
@@ -1425,15 +1427,20 @@ export async function cleanupFailedDestination(params: {
   createdTemporaryWorkspace: boolean;
   destinationWorkspaceId: string;
   destinationRoot: string;
+  onCleanupError?: (error: unknown) => void;
 }): Promise<void> {
+  const report = params.onCleanupError ?? ((): void => undefined);
   if (params.createdTemporaryWorkspace) {
-    await cleanupCompositionDestination({
-      source: 'workspace_combine',
-      workspaceId: params.destinationWorkspaceId,
-    });
+    await cleanupCompositionDestination(
+      {
+        source: 'workspace_combine',
+        workspaceId: params.destinationWorkspaceId,
+      },
+      report,
+    );
   } else {
     await rm(params.destinationRoot, { recursive: true, force: true }).catch(
-      () => undefined,
+      report,
     );
   }
 }

@@ -1,4 +1,3 @@
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   memo,
   useEffect,
@@ -18,62 +17,84 @@ import {
 } from '@canopy/ui-shared';
 import { BulletListIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { openActivitySectionInSidePanel } from '@/lib/panels/activity-section-panel-open';
-import { DEFAULT_CHAT_GROUP_ID } from '@/lib/panels/panel-group-ids';
 import { useChatStore } from '@/stores/chatStore';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import {
   makeWorktreePanelKey,
   usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
 import {
   ACTIVITY_CARD_ELEMENT_ID,
+  activityCardChatKey,
+  activityCardHost,
   isActivityCardOpen,
   useActivityCardStore,
 } from '@/stores/activityCardStore';
+import { usePanelPlacement } from '@/lib/panels/panel-placement-context';
 import { SharedActivityPanelAdapter } from './SharedActivityPanelAdapter';
 
 /**
- * The button that shows or hides the Activity card, at the
- * right end of the main chat group's title row, beside the card it opens.
+ * The chat tab id of the chat that hosts the card (see
+ * {@link activityCardHost}) when it is the tab `activePanelId` names, else
+ * `null`. A string, not the layout, so other layout changes don't re-render.
+ */
+function useHostedChatTabId(
+  worktreeKey: string | null,
+  activePanelId: string | null,
+): string | null {
+  const focusedPanelId = useActivityCardStore((state) =>
+    worktreeKey === null ? undefined : state.focusedChatPanels[worktreeKey],
+  );
+  return usePanelLayoutStore((state) => {
+    if (worktreeKey === null) return null;
+    const host = activityCardHost(state.layouts[worktreeKey], focusedPanelId);
+    return host !== null && host.panelId === activePanelId
+      ? host.chatTabId
+      : null;
+  });
+}
+
+/**
+ * The button that shows or hides the Activity card, at the right end of the
+ * title row of the group whose chat hosts the card, beside the card it opens.
  * It is a toggle, not a popover trigger: the card stays put while the user
  * works and closes only from here.
  *
- * Renders only where the card can show: the selected worktree's grid, in
- * its main chat group, while that group shows a chat tab
- * (`ActivityCardChatLayout` hosts the card inside the chat). A browser,
- * terminal, or other tab shown there hides it. Pop-out windows render no
- * title-row accessories, so it stays in the main window.
+ * Renders only where the card can show: the selected worktree's grid, in the
+ * group whose shown chat hosts the card (`ActivityCardChatLayout` hosts the
+ * card inside the chat). Pop-out windows render no title-row accessories, so
+ * it stays in the main window.
  */
 export function ActivityCardToggle({
   projectId,
   worktreeId,
-  groupId,
-  activeTabKind,
+  activePanelId,
 }: {
   readonly projectId: string;
   readonly worktreeId: string;
-  readonly groupId: string;
-  /** The kind of the tab the group shows, or `null` for an empty group. */
-  readonly activeTabKind: string | null;
+  /** The tab the group shows, or `null` for an empty group. */
+  readonly activePanelId: string | null;
 }): JSX.Element | null {
-  const enabled = useLabsExperimentEnabled('activity-card');
-  const selected = useChatStore(
-    (state) =>
-      state.selectedWorktree?.projectId === projectId &&
-      state.selectedWorktree.worktreeId === worktreeId,
-  );
+  // The task the window shows, a task on another computer included
+  // (CAN-7777): its Activity reads only what its scope serves.
+  const selected = useChatStore((state) => {
+    const shown = activeChatSelection(state);
+    return shown?.projectId === projectId && shown.worktreeId === worktreeId;
+  });
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
-  const open = useActivityCardStore((state) =>
-    isActivityCardOpen(state, worktreeKey),
+  const hostedChatTabId = useHostedChatTabId(
+    selected ? worktreeKey : null,
+    activePanelId,
   );
-  const toggleWorktree = useActivityCardStore((state) => state.toggle);
-  if (
-    !enabled ||
-    !selected ||
-    groupId !== DEFAULT_CHAT_GROUP_ID ||
-    activeTabKind !== 'chat'
-  ) {
-    return null;
-  }
+  const chatKey =
+    hostedChatTabId === null
+      ? null
+      : activityCardChatKey(worktreeKey, hostedChatTabId);
+  const open = useActivityCardStore((state) =>
+    isActivityCardOpen(state, chatKey),
+  );
+  const toggleChat = useActivityCardStore((state) => state.toggle);
+  if (chatKey === null) return null;
   return (
     // Centered on the 36px title row, like the tabs and `+`, which leaves 4px
     // above it; as the row's last control it keeps the same 4px from the
@@ -89,7 +110,7 @@ export function ActivityCardToggle({
         surface="panelChrome"
         data-testid="worktree-activity-card-toggle"
         icon={BulletListIcon}
-        onClick={(): void => toggleWorktree(worktreeKey)}
+        onClick={(): void => toggleChat(chatKey)}
         aria-expanded={open}
         aria-controls={open ? ACTIVITY_CARD_ELEMENT_ID : undefined}
         aria-label={open ? 'Hide activity' : 'Show activity'}
@@ -278,65 +299,77 @@ function activityCardFit(
 
 /**
  * Lays a chat panel out with the Activity card. The card lives inside the
- * main chat surface, not in a column of its own: in the margin beside the
- * chat's centered column, which stays where it is while the margin fits the
- * card, or over the chat's right side when the margin is too narrow. It
- * shows and hides at once, with no motion.
+ * chat surface, not in a column of its own: in the margin beside the chat's
+ * centered column, which stays where it is while the margin fits the card,
+ * or over the chat's right side when the margin is too narrow. It shows and
+ * hides at once, with no motion.
  *
- * Only the main chat group's shown tab hosts the card, so there is one card
+ * Only the chat that hosts the card ({@link activityCardHost}: the last
+ * focused chat, else the main chat group's) shows it, so there is one card
  * at a time: a split layout or a group of many chats never runs a copy per
- * chat. The wrapper is always present (early access only), so showing or
- * hiding the card never remounts the chat.
- *
- * Disabled (early access off), it adds no layout: its wrappers are
- * `display: contents` and the card is never rendered. It stays mounted either
- * way, with the chat in the same keyed slot, so turning early access on or
- * off keeps the chat's state (open turns, scroll position).
+ * chat. The wrapper is always present, so showing or hiding the card, or
+ * moving it to another chat, never remounts the chat.
  */
 export function ActivityCardChatLayout({
   panelId,
-  enabled = true,
-  visible: panelVisible = true,
+  chatTabId,
+  active,
+  visible: panelVisible,
   children,
 }: {
   readonly panelId: string;
-  /** Whether the card is available at all (early access). */
-  readonly enabled?: boolean;
+  /** The chat this panel shows, which keys its shown/hidden choice. */
+  readonly chatTabId: string | undefined;
+  /** Whether this panel is the active tab of the focused group. */
+  readonly active: boolean;
   /** Whether this chat's tab is the one shown in its group. */
-  readonly visible?: boolean;
+  readonly visible: boolean;
   readonly children: ReactNode;
 }): JSX.Element {
-  // Disabled, the layout follows no worktree, so the selectors below do no
-  // work for chats without the card.
-  const selectedWorktree = useChatStore((state) =>
-    enabled ? state.selectedWorktree : null,
+  const selectedWorktree = useChatStore(activeChatSelection);
+  const worktreeKey = selectedWorktree
+    ? makeWorktreePanelKey(
+        selectedWorktree.projectId,
+        selectedWorktree.worktreeId,
+      )
+    : null;
+  const setFocusedChatPanel = useActivityCardStore(
+    (state) => state.setFocusedChatPanel,
   );
-  // Each worktree remembers whether its card is shown.
+  // The card follows the focused chat; the store only records chats, so it
+  // stays with the last one while focus sits on another kind of panel. Only
+  // a chat in the selected worktree's own layout records itself: a pop-out
+  // window's chat stays active there across worktree switches.
+  const layoutKey = usePanelPlacement()?.layoutKey ?? null;
+  useEffect(() => {
+    if (
+      active &&
+      worktreeKey !== null &&
+      layoutKey === worktreeKey &&
+      chatTabId !== undefined
+    ) {
+      setFocusedChatPanel(worktreeKey, panelId);
+    }
+  }, [active, chatTabId, layoutKey, panelId, setFocusedChatPanel, worktreeKey]);
+  const focusedPanelId = useActivityCardStore((state) =>
+    worktreeKey === null ? undefined : state.focusedChatPanels[worktreeKey],
+  );
+  // A string, not the layout, so other layout changes don't re-render chats.
+  const hostPanelId = usePanelLayoutStore((state) =>
+    worktreeKey === null
+      ? null
+      : (activityCardHost(state.layouts[worktreeKey], focusedPanelId)
+          ?.panelId ?? null),
+  );
+  const chatKey =
+    worktreeKey !== null && chatTabId !== undefined
+      ? activityCardChatKey(worktreeKey, chatTabId)
+      : null;
   const open = useActivityCardStore((state) =>
-    isActivityCardOpen(
-      state,
-      selectedWorktree
-        ? makeWorktreePanelKey(
-            selectedWorktree.projectId,
-            selectedWorktree.worktreeId,
-          )
-        : null,
-    ),
-  );
-  const inMainChatGroup = usePanelLayoutStore((state) =>
-    selectedWorktree
-      ? (state.layouts[
-          makeWorktreePanelKey(
-            selectedWorktree.projectId,
-            selectedWorktree.worktreeId,
-          )
-        ]?.groups[DEFAULT_CHAT_GROUP_ID]?.tabs.some(
-          (tab) => tab.panelId === panelId,
-        ) ?? false)
-      : false,
+    isActivityCardOpen(state, chatKey),
   );
   const hostsCard =
-    enabled && panelVisible && inMainChatGroup && selectedWorktree !== null;
+    panelVisible && hostPanelId === panelId && selectedWorktree !== null;
   const visible = open && hostsCard;
   // Rendering the Activity panel is the expensive part of showing the card,
   // and doing it on the click stalled it. So the card is rendered ahead of
@@ -375,15 +408,6 @@ export function ActivityCardChatLayout({
     paddingRight: chatInset,
     '--chat-scrollbar-inset': `${-chatInset}px`,
   };
-  if (!enabled) {
-    return (
-      <div className="contents">
-        <div key="chat" className="contents">
-          {children}
-        </div>
-      </div>
-    );
-  }
   return (
     <div
       ref={layoutRef}

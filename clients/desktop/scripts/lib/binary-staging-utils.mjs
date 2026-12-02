@@ -7,11 +7,13 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -520,6 +522,21 @@ export async function downloadToFile(
     } finally {
       cleanup();
     }
+  }
+}
+
+export async function downloadText(
+  url,
+  requestOptions = {},
+  downloadOptions = {},
+) {
+  const directory = mkdtempSync(join(tmpdir(), 'canopy-download-'));
+  try {
+    const filePath = join(directory, 'body');
+    await downloadToFile(url, filePath, requestOptions, downloadOptions);
+    return readFileSync(filePath, 'utf8');
+  } finally {
+    cleanupTempPaths([directory]);
   }
 }
 

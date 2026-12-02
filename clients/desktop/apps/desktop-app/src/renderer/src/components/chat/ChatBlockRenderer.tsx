@@ -38,6 +38,7 @@ import {
   ApprovalSafetyDeniedNotice,
   type AskUserQuestionResultEvidence,
   ChatAppNote,
+  ChatVoiceTurn,
   compactionHeadline,
   CompactionInfoBlock,
   copyTextToClipboard,
@@ -1892,6 +1893,9 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         </TranscriptEventMarker>
       );
     }
+
+    case 'voice_turn':
+      return <ChatVoiceTurn speaker={block.speaker} text={block.text} />;
 
     case 'claude_terminal_sync_warning':
       return (

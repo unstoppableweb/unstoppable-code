@@ -27,6 +27,11 @@ export interface WriteLatch {
 export interface WriteLatchOptions {
   /** The refusal's message, for the person whose save waits. */
   readonly message: string;
+  /**
+   * The refusal's `details.reason`, which a client reads to tell it from an
+   * unknown outcome once the dispatcher answers it with the same key.
+   */
+  readonly reason: string;
   /** Called after a refusal of a client's write; must not throw. */
   readonly onRefused?: () => void;
 }
@@ -40,6 +45,7 @@ export function createWriteLatch(options: WriteLatchOptions): WriteLatch {
       throw new CanopyOperationError({
         kind: 'unavailable',
         message: options.message,
+        details: { reason: options.reason },
         // Definite: never `never`, which a client reads as an unknown outcome.
         retry: { kind: 'same_request' },
       });

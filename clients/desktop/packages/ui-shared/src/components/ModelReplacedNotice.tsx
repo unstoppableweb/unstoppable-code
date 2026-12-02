@@ -52,6 +52,8 @@ function usesClause(scope: ModelReplacedNoticeScope): string {
       return 'Git writing uses';
     case 'orchestrator':
       return `new ${ORCHESTRATOR_LABEL} chats use`;
+    case 'defaultBot':
+      return 'new Bot chats use';
     case 'workflowMonitor':
       return 'the workflow monitor uses';
     case 'thisChat':

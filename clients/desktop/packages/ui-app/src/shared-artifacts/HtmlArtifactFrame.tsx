@@ -8,6 +8,7 @@ import {
 import {
   AGENT_VISUAL_LOAD_MAX_CHARS,
   buildAgentVisualSrcDoc,
+  type AgentVisualNetworkAccess,
 } from '@canopy/ui-shared/lib';
 import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 import type { SharedArtifactFrameHost } from './shared-artifacts-host';
@@ -29,12 +30,12 @@ export const SHARED_ARTIFACT_FRAME_TEST_IDS = {
  */
 export function fitsSharedArtifactFrame(
   markup: string,
-  remoteAssets: boolean,
+  network: AgentVisualNetworkAccess,
 ): boolean {
   const built = buildAgentVisualSrcDoc(
     markup,
     { appearance: 'light', variables: {} },
-    { remoteAssets },
+    { network },
   );
   return built.length <= AGENT_VISUAL_LOAD_MAX_CHARS;
 }
@@ -60,8 +61,8 @@ export function HtmlArtifactFrame({
 }): JSX.Element {
   const theme = useAgentVisualHostTheme();
   const fits = useMemo(
-    () => fitsSharedArtifactFrame(markup, frame.remoteAssets),
-    [frame.remoteAssets, markup],
+    () => fitsSharedArtifactFrame(markup, frame.network),
+    [frame.network, markup],
   );
   if (!fits) {
     return (
@@ -87,7 +88,7 @@ export function HtmlArtifactFrame({
         variant="expanded"
         prioritized
         {...(frame.frameUrl === undefined ? {} : { frameUrl: frame.frameUrl })}
-        remoteAssets={frame.remoteAssets}
+        network={frame.network}
         {...(onNavigate === undefined ? {} : { onNavigate })}
         {...(scrollTarget === undefined ? {} : { scrollTarget })}
         testIds={SHARED_ARTIFACT_FRAME_TEST_IDS}

@@ -9,7 +9,12 @@ export interface AgentExperimentWriteResult {
   generationAtCommit: number;
   revisionAtCommit: number;
 }
+export interface AgentExperimentChoiceResult {
+  storedChoice: boolean | null;
+  effectiveEnabled: boolean;
+}
 export interface AgentExperimentsPort<H> {
+  getChoice(call: AgentActionCall<H>): Promise<AgentExperimentChoiceResult>;
   setEnabled(
     request: LabsExperimentChoiceRequest,
     call: AgentActionCall<H>,

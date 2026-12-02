@@ -556,3 +556,64 @@ export function sidebarItemGroupMultiMoves(
     };
   });
 }
+
+/**
+ * Groups collapsed or expanded in this window only, for a list that cannot
+ * write its groups' collapse (a paired computer's, CAN-8093). Each entry
+ * holds the group as it was when toggled, so a change to that group drops
+ * the entry and the group shows as its owner has it again.
+ */
+export type SidebarItemGroupLocalCollapse = ReadonlyMap<
+  string,
+  { readonly base: SidebarItemGroup; readonly collapsed: boolean }
+>;
+
+/** The entries whose group is unchanged in `blocks`. */
+export function currentSidebarItemGroupLocalCollapse(
+  collapse: SidebarItemGroupLocalCollapse,
+  blocks: readonly SidebarItemGroupBlock[],
+): SidebarItemGroupLocalCollapse {
+  return new Map(
+    [...collapse].filter(([id, value]) =>
+      blocks.some((block) => block.id === id && block.group === value.base),
+    ),
+  );
+}
+
+/**
+ * `blocks` as this window shows them: a group's collapse from `collapse`
+ * where it holds one, which a caller has checked is current. A collapsed
+ * group still shows its selected row.
+ */
+export function applySidebarItemGroupLocalCollapse(
+  blocks: readonly SidebarItemGroupBlock[],
+  collapse: SidebarItemGroupLocalCollapse,
+  selectedId: string | undefined,
+): SidebarItemGroupBlock[] {
+  return blocks.map((block) => {
+    const local = collapse.get(block.id);
+    if (!block.group || !local) return block;
+    const ids = block.units.flatMap((unit) => [...unit.itemIds]);
+    return {
+      ...block,
+      group: { ...block.group, collapsed: local.collapsed },
+      visibleItemIds: local.collapsed
+        ? ids.filter((id) => id === selectedId)
+        : ids,
+    };
+  });
+}
+
+/** `collapse` with group `id` toggled; `undefined` when no block holds it. */
+export function toggleSidebarItemGroupLocalCollapse(
+  collapse: SidebarItemGroupLocalCollapse,
+  blocks: readonly SidebarItemGroupBlock[],
+  id: string,
+): SidebarItemGroupLocalCollapse | undefined {
+  const base = blocks.find((block) => block.id === id)?.group;
+  if (!base) return undefined;
+  return new Map(collapse).set(id, {
+    base,
+    collapsed: !(collapse.get(id)?.collapsed ?? base.collapsed),
+  });
+}

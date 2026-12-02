@@ -949,7 +949,7 @@ export function SidebarWorkspacesSection({
               spacing="inset"
               header={
                 <div className="flex h-8 min-w-0 items-center gap-1 px-1 text-s font-normal">
-                  <span className="min-w-0 truncate fg-quaternary transition-colors group-hover/hidden-workspaces:fg-secondary group-focus-within/hidden-workspaces:fg-secondary">
+                  <span className="min-w-0 truncate-fade fg-quaternary transition-colors group-hover/hidden-workspaces:fg-secondary group-focus-within/hidden-workspaces:fg-secondary">
                     Hidden
                   </span>
                   <ChevronDownMediumIcon
