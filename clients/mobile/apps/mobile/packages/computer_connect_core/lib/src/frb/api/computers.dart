@@ -12,6 +12,7 @@ import 'orchestrator.dart';
 import 'overview.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'projects.dart';
+import 'voice.dart';
 import 'worktrees.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `viewed`
@@ -127,6 +128,9 @@ abstract class AccountService implements RustOpaqueInterface {
     required String computerId,
     required int binding,
   });
+
+  /// The computer's voice calls (mobile only).
+  VoiceService voice({required String computerId});
 
   /// The current view, then every change (latest wins).
   Stream<AccountView> watch();
@@ -282,6 +286,9 @@ class ConnectionView {
   /// phase was seen between them.
   final int session;
 
+  /// The computer's hello announced voice calls for this phone.
+  final bool voiceCall;
+
   const ConnectionView({
     required this.computerId,
     required this.phase,
@@ -292,6 +299,7 @@ class ConnectionView {
     required this.recoveryExpired,
     required this.reconnectNoticeVisible,
     required this.session,
+    required this.voiceCall,
   });
 
   @override
@@ -304,7 +312,8 @@ class ConnectionView {
       canReconnect.hashCode ^
       recoveryExpired.hashCode ^
       reconnectNoticeVisible.hashCode ^
-      session.hashCode;
+      session.hashCode ^
+      voiceCall.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -319,7 +328,8 @@ class ConnectionView {
           canReconnect == other.canReconnect &&
           recoveryExpired == other.recoveryExpired &&
           reconnectNoticeVisible == other.reconnectNoticeVisible &&
-          session == other.session;
+          session == other.session &&
+          voiceCall == other.voiceCall;
 }
 
 enum LinkPhase {

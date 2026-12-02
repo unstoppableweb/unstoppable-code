@@ -11,6 +11,9 @@ abstract interface class ComputerLinkModel implements Listenable {
 
   /// The computer's name from its hello, while one is known.
   String? get hostName;
+
+  /// The connected computer offers voice calls to this phone.
+  bool get voiceCall;
   bool get reconnecting;
   Future<void> reconnect();
 

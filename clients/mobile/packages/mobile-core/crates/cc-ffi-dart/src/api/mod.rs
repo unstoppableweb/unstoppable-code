@@ -18,4 +18,5 @@ pub mod overview;
 pub mod pipelines;
 pub mod projects;
 pub mod usage;
+pub mod voice;
 pub mod worktrees;

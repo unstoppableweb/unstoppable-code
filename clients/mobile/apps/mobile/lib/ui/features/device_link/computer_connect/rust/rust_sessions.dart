@@ -138,6 +138,14 @@ final class RustComputerSessions extends ChangeNotifier
   }
 
   @override
+  VoiceService? get voice {
+    final id = _selectedId;
+    final service = _service;
+    if (id == null || service == null) return null;
+    return service.voice(computerId: id);
+  }
+
+  @override
   ComputerHomeLauncher get homeLauncher {
     final id = _selectedId;
     if (id == null) throw StateError('Choose a computer first.');

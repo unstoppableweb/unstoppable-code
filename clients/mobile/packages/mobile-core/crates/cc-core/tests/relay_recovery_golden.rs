@@ -404,6 +404,18 @@ impl Fixture {
     fn opens(&self) -> usize {
         self.relays.opens.load(Ordering::SeqCst)
     }
+    /// Waits until exactly `n` relay opens started. Opens run one at a
+    /// time, so one still waiting on its step holds off every later one.
+    fn until_opened(&self, n: usize) {
+        for _ in 0..250 {
+            if self.opens() >= n {
+                assert_eq!(self.opens(), n, "more relay opens than expected");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the relay never opened {n} times");
+    }
     fn attempts(&self) -> usize {
         self.relays.attempts.load(Ordering::SeqCst)
     }
@@ -464,6 +476,10 @@ fn a_refusal_from_before_a_retry_is_not_terminal() {
     // person reconnects the computer, and only then does the refusal from
     // before that arrive.
     assert!(f.view("acct-1").finding);
+    // The discovery must have taken the open: a connect that opened first
+    // would get the refusal itself, after the person's step, which is a
+    // new replacement.
+    f.until_opened(1);
     f.driver
         .block_on(
             f.core

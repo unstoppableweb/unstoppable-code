@@ -1637,9 +1637,11 @@ body {
   );
 }
 
-/* A one-line label too long for its box fades out over its last 8px instead
+/* A one-line label too long for its box fades out over its last 24px instead
  * of ending in "…", like a fill tab's title (panels.css), so a narrow row
- * keeps more of its letters. Only a label that overflows fades: its own
+ * keeps more of its letters. The ramp is eased (a smoothstep in four steps),
+ * not a straight line, so the letters dissolve rather than stop at a hard
+ * edge. Only a label that overflows fades: its own
  * inline scroll timeline is active only then, and the animation bound to it
  * lifts the `none` override. Without scroll timelines the label keeps the
  * plain ellipsis, so a label that fits never loses its last letters. The
@@ -1660,7 +1662,10 @@ body {
       --truncate-fade-no-mask,
       linear-gradient(
         to right,
-        #000 calc(100% - var(--truncate-fade-length, 8px)),
+        #000 calc(100% - var(--truncate-fade-length, 24px)),
+        rgb(0 0 0 / 0.84) calc(100% - var(--truncate-fade-length, 24px) * 0.75),
+        rgb(0 0 0 / 0.5) calc(100% - var(--truncate-fade-length, 24px) * 0.5),
+        rgb(0 0 0 / 0.16) calc(100% - var(--truncate-fade-length, 24px) * 0.25),
         transparent
       )
     );
@@ -1668,7 +1673,10 @@ body {
       --truncate-fade-no-mask,
       linear-gradient(
         to right,
-        #000 calc(100% - var(--truncate-fade-length, 8px)),
+        #000 calc(100% - var(--truncate-fade-length, 24px)),
+        rgb(0 0 0 / 0.84) calc(100% - var(--truncate-fade-length, 24px) * 0.75),
+        rgb(0 0 0 / 0.5) calc(100% - var(--truncate-fade-length, 24px) * 0.5),
+        rgb(0 0 0 / 0.16) calc(100% - var(--truncate-fade-length, 24px) * 0.25),
         transparent
       )
     );
@@ -2226,6 +2234,23 @@ body {
  * `background-clip: text`; `currentColor` still reads the element's `color`
  * because only the fill is made transparent. At rest (reduced motion) the
  * visible window holds no band, so the text reads in its plain color. */
+/* A browser paints the control a <label> names as hovered while the pointer
+ * is over the label, so a settings row's dropdown or button lit up whenever
+ * its title was hovered (Daniil, 2026-11-30). The label lets the pointer
+ * through unless its line holds a text field, which a click on its label
+ * focuses. The label still names the control for assistive technology. */
+[data-settings-row-line]:not(:has(input, textarea, select)) label[for] {
+  pointer-events: none;
+}
+
+/* A running launch's name stops shimmering under the pointer, so its stop
+ * hover reads in one ink: the shimmer's bright band would otherwise stay
+ * white across a destructive name. */
+[data-launch-status='shimmer']:is(:hover, :focus-visible) .canopy-text-shimmer {
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
+}
+
 .canopy-text-shimmer {
   background-image: linear-gradient(
     90deg,

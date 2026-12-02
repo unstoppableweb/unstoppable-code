@@ -94,6 +94,8 @@ pub struct ConnectionView {
     /// the connected view before it is a new session even when no other
     /// phase was seen between them.
     pub session: u64,
+    /// The computer's hello announced voice calls for this phone.
+    pub voice_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +312,15 @@ impl AccountService {
             self.handle().view(),
         );
         Ok(super::OverviewService::new(self.core.clone(), handle))
+    }
+    /// The computer's voice calls (mobile only); offer one only while
+    /// its connection's `voice_call` is true.
+    pub fn voice(&self, computer_id: String) -> Result<super::VoiceService, CoreFailure> {
+        crate::bridge::computer_id(&computer_id).map_err(CoreFailure::from)?;
+        Ok(super::VoiceService::new(
+            self.core.clone(),
+            crate::chats::Peer::main(computer_id, self.core.app.scope()),
+        ))
     }
     /// The computer's worktree creation and archive (P8). One per host
     /// controller; each lives until its `WorktreesIntent::Close`.

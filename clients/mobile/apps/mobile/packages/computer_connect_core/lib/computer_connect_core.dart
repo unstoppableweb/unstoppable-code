@@ -41,6 +41,7 @@ export 'src/frb/api/overview.dart';
 export 'src/frb/api/pipelines.dart';
 export 'src/frb/api/projects.dart';
 export 'src/frb/api/usage.dart';
+export 'src/frb/api/voice.dart';
 export 'src/frb/api/worktrees.dart';
 
 Future<void>? _initialized;

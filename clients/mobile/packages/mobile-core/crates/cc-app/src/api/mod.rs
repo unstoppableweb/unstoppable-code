@@ -26,6 +26,7 @@ mod overview;
 mod pipelines;
 mod projects;
 mod usage;
+mod voice;
 mod worktrees;
 
 pub use crate::outbox::Subscription;
@@ -114,6 +115,10 @@ pub use usage::{
     UsageAccount, UsageAccountSource, UsageAccountStatus, UsageAuthState, UsageCredits,
     UsageDelivery, UsageError, UsageErrorKind, UsageProjection, UsageProvider, UsageSpend,
     UsageView, UsageWindow,
+};
+pub use voice::{
+    HandoffSentView, IceCandidateView, IceServerView, VoiceCapabilitiesView, VoiceControl,
+    VoiceEventView, VoiceEvents, VoiceHandoffAnswer, VoiceService, VoiceStartView,
 };
 pub use worktrees::{
     AttemptView, CreatedWorktreeView, WorktreesIntent, WorktreesService, WorktreesSettled,

@@ -1,5 +1,5 @@
 import 'package:computer_connect_core/computer_connect_core.dart'
-    show SetupRow, SwitcherRow;
+    show SetupRow, SwitcherRow, VoiceService;
 import 'package:flutter/widgets.dart';
 import 'package:mobile/device_link/desktop/saved_computer.dart';
 import 'controller.dart';
@@ -76,4 +76,7 @@ abstract interface class ComputerSessions implements Listenable {
   Map<String, ComputerConnectController> get sessions;
   ComputerOrchestrator? get orchestrator;
   ComputerHomeLauncher get homeLauncher;
+
+  /// The selected computer's voice calls, while one is selected.
+  VoiceService? get voice;
 }

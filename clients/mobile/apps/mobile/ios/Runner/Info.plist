@@ -29,7 +29,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Unstoppable uses the microphone to dictate messages to your agents.</string>
+	<string>Unstoppable uses the microphone to dictate messages to your agents and for voice calls with your computer.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Unstoppable turns your dictation into text for chat messages.</string>
 	<key>NSCameraUsageDescription</key>

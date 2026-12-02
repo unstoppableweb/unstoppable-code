@@ -19,6 +19,9 @@ import 'overview_model.dart';
 import 'project_open_queue.dart';
 import 'new_task_screen.dart';
 import 'search_screen.dart';
+import 'voice_call/voice_call_controller.dart';
+import 'voice_call/voice_call_screen.dart';
+import 'voice_call/webrtc_voice_peer.dart';
 import '../chats_screen.dart';
 import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/data/models/workspace_context.dart';
@@ -343,6 +346,24 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
     );
   }
 
+  void _openVoiceCall(ComputerAccountModel account, String computerName) {
+    final service = account.sessions.voice;
+    if (service == null) return;
+    unawaited(
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => VoiceCallScreen(
+            controller: VoiceCallController(
+              service: service,
+              createPeer: WebRtcVoicePeer.new,
+            ),
+            computerName: computerName,
+          ),
+        ),
+      ),
+    );
+  }
+
   bool _includes(DeviceWorktree worktree) =>
       mounted &&
       widget.controller!
@@ -440,6 +461,16 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
                       ),
                       child: const Text('Search chats'),
                     ),
+                    if (connection?.voiceCall == true)
+                      MenuItemButton(
+                        key: const ValueKey('computer-connect-voice-call'),
+                        leadingIcon: CanopyIcon(
+                          glyph: CanopyGlyph.phone,
+                          tint: AppColors.of(context).foregroundSecondary,
+                        ),
+                        onPressed: () => _openVoiceCall(account, title),
+                        child: const Text('Voice call'),
+                      ),
                     MenuItemButton(
                       leadingIcon: const SizedBox(width: 24, height: 24),
                       onPressed: () {

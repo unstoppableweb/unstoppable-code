@@ -226,6 +226,8 @@ struct Link {
     code: Option<String>,
     error: Option<String>,
     host_name: Option<String>,
+    /// The hello announced voice calls (`features.voiceCall`).
+    voice_call: bool,
     /// `_target != null`: a computer to reconnect to.
     target: bool,
     recovery_expired: bool,
@@ -252,6 +254,7 @@ impl Link {
             code: None,
             error: None,
             host_name: None,
+            voice_call: false,
             target: false,
             recovery_expired: false,
             revision: 0,
@@ -785,6 +788,7 @@ impl Actor {
         link.code = None;
         if !recovering {
             link.host_name = None;
+            link.voice_call = false;
         }
         let (abort, aborted) = watch::channel(false);
         link.connecting = Some(Connecting {
@@ -859,6 +863,7 @@ impl Actor {
         link.session_live = true;
         link.sessions += 1;
         link.host_name = hello["name"].as_str().map(String::from);
+        link.voice_call = hello["features"]["voiceCall"] == true;
         link.code = None;
         link.phase = LinkPhase::Connected;
         self.recovery_cancel(id);
@@ -888,6 +893,7 @@ impl Actor {
             } else if let Some(status) = failures::access_status(e) {
                 link.error = Some(failures::connection_failure(e));
                 link.host_name = None;
+                link.voice_call = false;
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
                 link.code = None;
@@ -943,6 +949,7 @@ impl Actor {
         link.phase = LinkPhase::Disconnected;
         link.code = None;
         link.host_name = None;
+        link.voice_call = false;
         self.stop_session(id);
     }
 
@@ -2167,6 +2174,7 @@ impl Actor {
                     recovery_expired: l.recovery_expired,
                     reconnect_notice_visible: l.notice_visible,
                     session: l.sessions,
+                    voice_call: l.voice_call && l.phase == LinkPhase::Connected,
                 })
                 .collect(),
         }

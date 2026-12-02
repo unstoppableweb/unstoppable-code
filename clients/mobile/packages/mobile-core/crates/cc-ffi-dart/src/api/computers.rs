@@ -89,6 +89,8 @@ pub struct ConnectionView {
     /// the connected view before it is a new session even when no other
     /// phase was seen between them.
     pub session: u64,
+    /// The computer's hello announced voice calls for this phone.
+    pub voice_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +225,7 @@ impl From<cc_core::AccountView> for AccountView {
                     recovery_expired: c.recovery_expired,
                     reconnect_notice_visible: c.reconnect_notice_visible,
                     session: c.session,
+                    voice_call: c.voice_call,
                 })
                 .collect(),
         }
@@ -353,6 +356,14 @@ impl AccountService {
         self.inner
             .files(computer_id)
             .map(super::files::FilesService::new)
+            .map_err(Into::into)
+    }
+    /// The computer's voice calls (mobile only).
+    #[frb(sync)]
+    pub fn voice(&self, computer_id: String) -> Result<super::voice::VoiceService, CoreFailure> {
+        self.inner
+            .voice(computer_id)
+            .map(super::voice::VoiceService::new)
             .map_err(Into::into)
     }
     /// The computer's worktree creation and archive (P8). Lives until its

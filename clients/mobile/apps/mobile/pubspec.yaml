@@ -74,6 +74,9 @@ dependencies:
   # Native share sheet for the desktop app download link (CAN-4424).
   share_plus: ^13.3.1
   flutter_inappwebview: 6.2.0-beta.3
+  # Voice calls with a computer: the phone's microphone and speaker on a
+  # WebRTC peer connection (Opus over DTLS-SRTP). Pinned exactly; MIT.
+  flutter_webrtc: 1.6.3
 
 dev_dependencies:
   flutter_test:

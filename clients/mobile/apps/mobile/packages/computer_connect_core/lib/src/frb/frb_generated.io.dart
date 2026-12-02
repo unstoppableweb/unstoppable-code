@@ -19,6 +19,7 @@ import 'api/overview.dart';
 import 'api/pipelines.dart';
 import 'api/projects.dart';
 import 'api/usage.dart';
+import 'api/voice.dart';
 import 'api/worktrees.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -108,6 +109,10 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_TransportBridgePtr => wire
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridgePtr;
+
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_VoiceServicePtr => wire
+      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceServicePtr;
 
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_WorktreesServicePtr => wire
@@ -231,6 +236,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  VoiceService
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    dynamic raw,
+  );
+
+  @protected
   WorktreesService
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     dynamic raw,
@@ -347,6 +358,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   TransportBridge
   dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridge(
+    dynamic raw,
+  );
+
+  @protected
+  VoiceService
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
     dynamic raw,
   );
 
@@ -487,6 +504,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  VoiceService
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    dynamic raw,
+  );
+
+  @protected
   WorktreesService
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     dynamic raw,
@@ -547,6 +570,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   RustStreamSink<UsageView> dco_decode_StreamSink_usage_view_Sse(dynamic raw);
+
+  @protected
+  RustStreamSink<VoiceEventView> dco_decode_StreamSink_voice_event_view_Sse(
+    dynamic raw,
+  );
 
   @protected
   RustStreamSink<WorkDrawerView> dco_decode_StreamSink_work_drawer_view_Sse(
@@ -1079,6 +1107,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   FormRulesView dco_decode_form_rules_view(dynamic raw);
 
   @protected
+  HandoffSentView dco_decode_handoff_sent_view(dynamic raw);
+
+  @protected
   HarnessChoiceView dco_decode_harness_choice_view(dynamic raw);
 
   @protected
@@ -1143,6 +1174,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
+
+  @protected
+  IceCandidateView dco_decode_ice_candidate_view(dynamic raw);
+
+  @protected
+  IceServerView dco_decode_ice_server_view(dynamic raw);
 
   @protected
   IdentityImport dco_decode_identity_import(dynamic raw);
@@ -1265,6 +1302,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<HttpHeader> dco_decode_list_http_header(dynamic raw);
+
+  @protected
+  List<IceCandidateView> dco_decode_list_ice_candidate_view(dynamic raw);
+
+  @protected
+  List<IceServerView> dco_decode_list_ice_server_view(dynamic raw);
 
   @protected
   List<List<int?>> dco_decode_list_list_opt_CastedPrimitive_i_64(dynamic raw);
@@ -2182,6 +2225,21 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   BigInt dco_decode_usize(dynamic raw);
 
   @protected
+  VoiceCapabilitiesView dco_decode_voice_capabilities_view(dynamic raw);
+
+  @protected
+  VoiceControl dco_decode_voice_control(dynamic raw);
+
+  @protected
+  VoiceEventView dco_decode_voice_event_view(dynamic raw);
+
+  @protected
+  VoiceHandoffAnswer dco_decode_voice_handoff_answer(dynamic raw);
+
+  @protected
+  VoiceStartView dco_decode_voice_start_view(dynamic raw);
+
+  @protected
   WatcherEntryView dco_decode_watcher_entry_view(dynamic raw);
 
   @protected
@@ -2362,6 +2420,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  VoiceService
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   WorktreesService
   sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     SseDeserializer deserializer,
@@ -2478,6 +2542,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   TransportBridge
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridge(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VoiceService
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
     SseDeserializer deserializer,
   );
 
@@ -2616,6 +2686,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  VoiceService
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   WorktreesService
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     SseDeserializer deserializer,
@@ -2682,6 +2758,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   RustStreamSink<UsageView> sse_decode_StreamSink_usage_view_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<VoiceEventView> sse_decode_StreamSink_voice_event_view_Sse(
     SseDeserializer deserializer,
   );
 
@@ -3332,6 +3413,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   FormRulesView sse_decode_form_rules_view(SseDeserializer deserializer);
 
   @protected
+  HandoffSentView sse_decode_handoff_sent_view(SseDeserializer deserializer);
+
+  @protected
   HarnessChoiceView sse_decode_harness_choice_view(
     SseDeserializer deserializer,
   );
@@ -3404,6 +3488,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
+
+  @protected
+  IceCandidateView sse_decode_ice_candidate_view(SseDeserializer deserializer);
+
+  @protected
+  IceServerView sse_decode_ice_server_view(SseDeserializer deserializer);
 
   @protected
   IdentityImport sse_decode_identity_import(SseDeserializer deserializer);
@@ -3574,6 +3664,16 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<HttpHeader> sse_decode_list_http_header(SseDeserializer deserializer);
+
+  @protected
+  List<IceCandidateView> sse_decode_list_ice_candidate_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<IceServerView> sse_decode_list_ice_server_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<List<int?>> sse_decode_list_list_opt_CastedPrimitive_i_64(
@@ -4753,6 +4853,25 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   BigInt sse_decode_usize(SseDeserializer deserializer);
 
   @protected
+  VoiceCapabilitiesView sse_decode_voice_capabilities_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VoiceControl sse_decode_voice_control(SseDeserializer deserializer);
+
+  @protected
+  VoiceEventView sse_decode_voice_event_view(SseDeserializer deserializer);
+
+  @protected
+  VoiceHandoffAnswer sse_decode_voice_handoff_answer(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VoiceStartView sse_decode_voice_start_view(SseDeserializer deserializer);
+
+  @protected
   WatcherEntryView sse_decode_watcher_entry_view(SseDeserializer deserializer);
 
   @protected
@@ -4962,6 +5081,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    VoiceService self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     WorktreesService self,
     SseSerializer serializer,
@@ -5097,6 +5223,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridge(
     TransportBridge self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    VoiceService self,
     SseSerializer serializer,
   );
 
@@ -5263,6 +5396,13 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    VoiceService self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerWorktreesService(
     WorktreesService self,
     SseSerializer serializer,
@@ -5343,6 +5483,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_StreamSink_usage_view_Sse(
     RustStreamSink<UsageView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_voice_event_view_Sse(
+    RustStreamSink<VoiceEventView> self,
     SseSerializer serializer,
   );
 
@@ -6220,6 +6366,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_form_rules_view(FormRulesView self, SseSerializer serializer);
 
   @protected
+  void sse_encode_handoff_sent_view(
+    HandoffSentView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_harness_choice_view(
     HarnessChoiceView self,
     SseSerializer serializer,
@@ -6311,6 +6463,15 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ice_candidate_view(
+    IceCandidateView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ice_server_view(IceServerView self, SseSerializer serializer);
 
   @protected
   void sse_encode_identity_import(
@@ -6528,6 +6689,18 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_http_header(
     List<HttpHeader> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ice_candidate_view(
+    List<IceCandidateView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ice_server_view(
+    List<IceServerView> self,
     SseSerializer serializer,
   );
 
@@ -8038,6 +8211,33 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_usize(BigInt self, SseSerializer serializer);
 
   @protected
+  void sse_encode_voice_capabilities_view(
+    VoiceCapabilitiesView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_voice_control(VoiceControl self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_voice_event_view(
+    VoiceEventView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_voice_handoff_answer(
+    VoiceHandoffAnswer self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_voice_start_view(
+    VoiceStartView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_watcher_entry_view(
     WatcherEntryView self,
     SseSerializer serializer,
@@ -8795,6 +8995,40 @@ class CoreBridgeWire implements BaseWire {
       );
   late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridge =
       _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTransportBridgePtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceServicePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_computer_connect_core_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService',
+      );
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService =
+      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceServicePtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceServicePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_computer_connect_core_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService',
+      );
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceService =
+      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerVoiceServicePtr
           .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
 
   void

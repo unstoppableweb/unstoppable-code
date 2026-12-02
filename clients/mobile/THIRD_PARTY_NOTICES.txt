@@ -333,6 +333,10 @@ cupertino_icons
 Version: 1.0.9
 Source: https://pub.dev
 
+dart_webrtc
+Version: 1.9.0
+Source: https://pub.dev
+
 dbus
 Version: 0.8.0
 Source: https://pub.dev
@@ -545,6 +549,10 @@ flutter_web_plugins
 Version: 0.0.0
 Source: Flutter SDK
 
+flutter_webrtc
+Version: 1.6.3
+Source: https://pub.dev
+
 freezed_annotation
 Version: 3.1.0
 Source: https://pub.dev
@@ -647,6 +655,10 @@ Source: https://pub.dev
 
 lints
 Version: 6.1.0
+Source: https://pub.dev
+
+logger
+Version: 2.8.0
 Source: https://pub.dev
 
 logging
@@ -845,6 +857,10 @@ sync_http
 Version: 0.3.1
 Source: https://pub.dev
 
+synchronized
+Version: 3.6.1+1
+Source: https://pub.dev
+
 term_glyph
 Version: 1.2.2
 Source: https://pub.dev
@@ -927,6 +943,10 @@ Source: https://pub.dev
 
 webdriver
 Version: 3.1.0
+Source: https://pub.dev
+
+webrtc_interface
+Version: 1.6.0
 Source: https://pub.dev
 
 win32

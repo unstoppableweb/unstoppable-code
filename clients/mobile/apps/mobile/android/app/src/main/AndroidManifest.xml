@@ -7,9 +7,12 @@
          runtime request happens on the Dart side via
          firebase_messaging's requestPermission() — no extra native code. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Composer voice dictation (speech_to_text). The runtime prompt is
-         raised by the plugin on the first dictation. -->
+    <!-- Composer voice dictation (speech_to_text) and voice calls with a
+         computer (flutter_webrtc). The runtime prompt is raised on first use. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Voice calls route call audio (speakerphone, headset) through
+         flutter_webrtc's audio manager. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Chat attachments: camera capture (image_picker). The photo picker on
          API 33+ needs no storage permission; older releases fall back to the
          legacy picker, which image_picker handles without READ_EXTERNAL_STORAGE
