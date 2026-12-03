@@ -1,12 +1,11 @@
 /**
  * Page-shell state threaded to panel content wrappers.
  *
- * The worktree view mode (list/kanban) and its readiness flag are
- * WorktreeManager component-local state (loaded from preferences), not store
- * state, so the panel registry cannot read them from a store hook. The
- * `WorktreePart` grid host provides this context around `PanelGridHost`;
- * registry wrappers (`chat`, `activity-section`) read it instead of the old
- * `'list'`/ready constants. React context flows through the host's portals,
+ * The worktree layout's readiness flag is WorktreeManager component-local
+ * state (loaded from preferences), not store state, so the panel registry
+ * cannot read it from a store hook. The `WorktreePart` grid host provides this
+ * context around `PanelGridHost`; registry wrappers (`chat`,
+ * `activity-section`) read it. React context flows through the host's portals,
  * so every panel content subtree sees the provided value.
  *
  * The default value keeps out-of-tree consumers (tests rendering registry

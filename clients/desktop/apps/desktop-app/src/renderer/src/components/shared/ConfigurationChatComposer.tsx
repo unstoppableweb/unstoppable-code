@@ -465,8 +465,12 @@ function ComposerInstance({
     (context.kind === 'unresolved' ? context.reason : undefined);
   useEffect(
     () =>
-      onValidityChange?.({ valid: validity.valid, reason: validity.reason }),
-    [onValidityChange, validity.valid, validity.reason],
+      onValidityChange?.({
+        valid: validity.valid,
+        reason: validity.reason,
+        hasUncommittedEdit: serializationError !== null,
+      }),
+    [onValidityChange, serializationError, validity.valid, validity.reason],
   );
   useEffect(
     () => onPendingChange?.(pending || voicePending),

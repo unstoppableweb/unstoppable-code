@@ -1,6 +1,7 @@
 import type {
   WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
   WorkerGitRecordedRepositoryScope,
+  WorkerGitWorktreeAddParams,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type {
@@ -15,8 +16,25 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
+/** A revision 2 create mode of `worker.git.worktree.add` (CAN-4097 L5-1). */
+export type WorkerGitWorktreeAddMode =
+  | {
+      readonly kind: 'startPoint';
+      readonly startPoint: string;
+      readonly trackingRef?: string;
+    }
+  | {
+      readonly kind: 'existingBranch';
+      readonly namespace?: 'local' | 'origin';
+    };
+
 export interface WorkerGitWorktreeWritePort {
-  add(branch: string, backgroundPriority?: boolean): Promise<string>;
+  /** No `mode` is revision 1's add. */
+  add(
+    branch: string,
+    backgroundPriority?: boolean,
+    mode?: WorkerGitWorktreeAddMode,
+  ): Promise<string>;
   remove(): Promise<void>;
   prune(): Promise<void>;
 }
@@ -24,6 +42,11 @@ export type WorkerGitWorktreeScope = WorkerGitRecordedRepositoryScope & {
   worktreeId?: string;
 };
 export interface WorkerGitWorktreeWriteHost extends WorkerGitServedSelection {
+  /**
+   * Whether `add` serves revision 2's modes. A host without it refuses
+   * `revision` and every mode field before resolving (the daemon until L8, CAN-4737).
+   */
+  readonly servesAddRevision?: boolean;
   /** Resolve only trusted records or an owning command's admitted reservation. */
   resolve(
     scope: WorkerGitWorktreeScope,
@@ -35,6 +58,64 @@ export type WorkerGitWorktreeWriteHandlers =
   CanopyDispatcherInstructionHandlerMap<
     typeof WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS
   >;
+const ADD_REVISION_FIELDS = [
+  'revision',
+  'startPoint',
+  'trackingRef',
+  'existingBranch',
+] as const;
+
+function invalidAddMode(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'invalid_argument',
+    message,
+    retry: { kind: 'never' },
+  });
+}
+
+/** The add's revision 2 mode, refused before resolution when unserved or ill-formed. */
+function admitAddMode(
+  params: WorkerGitWorktreeAddParams,
+  servesAddRevision: boolean,
+): WorkerGitWorktreeAddMode | undefined {
+  if (!servesAddRevision) {
+    const unsupported = ADD_REVISION_FIELDS.filter(
+      (field) => params[field] !== undefined,
+    );
+    if (unsupported.length > 0)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        code: 'worker.git.worktree.scopeUnsupported',
+        message: 'This host does not serve worktree add revision 2.',
+        details: { unsupported, reason: 'unserved' },
+        // As worker.git.commit's unserved revision: the manifest says when it is.
+        retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
+      });
+    return undefined;
+  }
+  const { startPoint, trackingRef, existingBranch } = params;
+  if (
+    startPoint === undefined &&
+    trackingRef === undefined &&
+    existingBranch === undefined
+  )
+    return undefined;
+  if (params.revision === undefined)
+    throw invalidAddMode('A worktree add mode needs revision 2.');
+  if (existingBranch !== undefined) {
+    if (startPoint !== undefined || trackingRef !== undefined)
+      throw invalidAddMode('An existing-branch add takes no start point.');
+    return existingBranch.namespace === undefined
+      ? { kind: 'existingBranch' }
+      : { kind: 'existingBranch', namespace: existingBranch.namespace };
+  }
+  if (startPoint === undefined)
+    throw invalidAddMode('A tracking ref needs a start point.');
+  return trackingRef === undefined
+    ? { kind: 'startPoint', startPoint }
+    : { kind: 'startPoint', startPoint, trackingRef };
+}
+
 export function createWorkerGitWorktreeWriteHandlers(
   host: WorkerGitWorktreeWriteHost,
 ): WorkerGitWorktreeWriteHandlers {
@@ -42,7 +123,8 @@ export function createWorkerGitWorktreeWriteHandlers(
     scope: WorkerGitWorktreeScope,
     context: CanopyHandlerContext,
     operation: 'add' | 'remove' | 'prune',
-    effect: (port: WorkerGitWorktreeWritePort) => Promise<T>,
+    /** Runs once the caller and selection are admitted, before resolution. */
+    admit: () => (port: WorkerGitWorktreeWritePort) => Promise<T>,
   ): Promise<T> => {
     if (!isWorkerGitWriteCaller(context.caller))
       throw new CanopyOperationError({
@@ -52,6 +134,7 @@ export function createWorkerGitWorktreeWriteHandlers(
         retry: { kind: 'never' },
       });
     assertWorkerGitServedSelection(scope, host);
+    const effect = admit();
     try {
       return await effect(await host.resolve(scope, context, operation));
     } catch (error) {
@@ -89,16 +172,21 @@ export function createWorkerGitWorktreeWriteHandlers(
   };
   return {
     'worker.git.worktree.add': (params, context) =>
-      run(params.scope, context, 'add', async (port) => ({
-        branch: await port.add(params.branch, params.backgroundPriority),
-      })),
+      run(params.scope, context, 'add', () => {
+        const mode = admitAddMode(params, host.servesAddRevision === true);
+        return async (port) => ({
+          branch: await (mode === undefined
+            ? port.add(params.branch, params.backgroundPriority)
+            : port.add(params.branch, params.backgroundPriority, mode)),
+        });
+      }),
     'worker.git.worktree.remove': (params, context) =>
-      run(params.scope, context, 'remove', async (port) => {
+      run(params.scope, context, 'remove', () => async (port) => {
         await port.remove();
         return {};
       }),
     'worker.git.worktree.prune': (params, context) =>
-      run(params.scope, context, 'prune', async (port) => {
+      run(params.scope, context, 'prune', () => async (port) => {
         await port.prune();
         return {};
       }),

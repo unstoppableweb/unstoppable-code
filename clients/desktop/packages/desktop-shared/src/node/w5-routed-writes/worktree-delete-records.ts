@@ -30,6 +30,8 @@ import {
 import {
   includedMemberCheckouts,
   memberCheckoutSweep,
+  readRecordedCheckouts,
+  recordedMemberCheckoutDirName,
   type MemberCheckoutRepo,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
@@ -236,6 +238,9 @@ export async function readWorktreeDeletePlan(
   // (grouped), or one per member (legacy, written before grouping).
   let layouts: DeleteCheckout[][];
   let sweep: DeleteCheckout[];
+  // Tried last: a reorder moves a group's owner, not its checkout.
+  let reordered: DeleteCheckout[] | undefined;
+  const formerOwnerPeers = new Map<string, string[]>();
   if (workspace.type === 'single-repo') {
     sweep = [
       { repositoryPath: add(config.repoPath, false), checkoutPath: root },
@@ -300,6 +305,29 @@ export async function readWorktreeDeletePlan(
           [...legacy, ...source],
         ]
       : [[...legacy, ...source]];
+    const recorded = readRecordedCheckouts(target.creation);
+    const regrouped = groups.map((group) => {
+      const dirName = recordedMemberCheckoutDirName(
+        members,
+        group.dirName,
+        recorded,
+      );
+      const formerOwner =
+        dirName === group.dirName || !group.memberIds.includes(dirName)
+          ? undefined
+          : members.find((member) => member.id === dirName);
+      if (!formerOwner) return checkout(group.repoPath, group.dirName);
+      // Create recorded the then-owner's own spelling of the repository path.
+      const entry = checkout(formerOwner.repoPath, dirName);
+      formerOwnerPeers.set(
+        entry.checkoutPath,
+        group.memberIds
+          .filter((id) => id !== dirName)
+          .map((id) => join(root, 'repos', id)),
+      );
+      return entry;
+    });
+    if (formerOwnerPeers.size > 0) reordered = [...regrouped, ...source];
     sweep = [
       ...memberCheckoutSweep(members, included).map((member) =>
         checkout(member.repoPath, member.id),
@@ -332,11 +360,25 @@ export async function readWorktreeDeletePlan(
       workspace.type === 'single-repo' ||
       config.sourceRepoPath === undefined ||
       target.includedRepoIds !== undefined;
-    const selected = layouts
-      .map((layout) =>
-        selectRecordedCheckouts(layout, recordedCheckouts, root, exact),
-      )
+    const select = (layout: DeleteCheckout[]): DeleteCheckout[] | undefined =>
+      selectRecordedCheckouts(layout, recordedCheckouts, root, exact);
+    let selected = layouts
+      .map(select)
       .find((selection) => selection !== undefined);
+    if (!selected && reordered) {
+      selected = select(reordered);
+      // Settings and record can't tell a reorder from a record naming the
+      // wrong member; the folders can. Once deleted, neither folder is present.
+      for (const { checkoutPath } of selected ?? []) {
+        const peers = formerOwnerPeers.get(checkoutPath);
+        if (!peers || (await presentUnaliased(checkoutPath))) continue;
+        for (const peer of peers)
+          if (await presentUnaliased(peer))
+            throw deleteRefusal(
+              'The recorded checkout targets disagree with the worktree folders.',
+            );
+      }
+    }
     if (!selected)
       throw deleteRefusal(
         'The recorded checkout targets disagree with project settings.',
@@ -415,6 +457,17 @@ export async function assertDeleteTargetUnaliased(path: string): Promise<void> {
   }
   if ((await realpath(root)) !== canonicalRoot)
     throw deleteRefusal('The admitted deletion root changed.');
+}
+
+async function presentUnaliased(path: string): Promise<boolean> {
+  await assertDeleteTargetUnaliased(path);
+  return lstat(path).then(
+    () => true,
+    (error: unknown) => {
+      if (!absent(error)) throw error;
+      return false;
+    },
+  );
 }
 
 function lifecycleRefusal(

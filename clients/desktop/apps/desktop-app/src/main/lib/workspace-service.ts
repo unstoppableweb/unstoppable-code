@@ -72,7 +72,6 @@ import {
   cloneRemoteWorkspace,
   commitNewWorkspace,
   importManifestWorkspace,
-  refuseTrackedRepository,
   refuseWorkspaceCreation,
   stageWorkspaceAddition,
   type TrackedRepositoryRemote,
@@ -751,6 +750,33 @@ function findTrackedWorkspaceForRepoPath(
   );
 }
 
+/**
+ * The projects whose repository folder is `repoPath`, compared by real path on
+ * both sides (CAN-8697). A symlink, trailing-slash or `..` form of a tracked
+ * folder, or a tracked folder stored through a symlink, is the same folder.
+ */
+async function findTrackedWorkspacesForFolder(
+  items: readonly SidebarItem[],
+  repoPath: string,
+): Promise<SidebarItem[]> {
+  const folder = await resolveRealPath(repoPath);
+  const matches = await settleAll(
+    items.map(async (item) => {
+      const tracked =
+        item.type === 'single-repo'
+          ? item.repoPath
+          : item.type === 'multi-repo'
+            ? item.sourceRepoPath
+            : undefined;
+      if (tracked === undefined) return undefined;
+      return tracked === repoPath || (await resolveRealPath(tracked)) === folder
+        ? item
+        : undefined;
+    }),
+  );
+  return matches.filter((item): item is SidebarItem => item !== undefined);
+}
+
 /** Read-only host check; import must still validate against the live registry. */
 export async function checkAddWorkspaceFromFolder(
   request: CheckAddWorkspaceFromFolderRequest,
@@ -763,16 +789,14 @@ export async function checkAddWorkspaceFromFolder(
     return { status: 'not-tracked' };
   }
   const items = await readExistingSidebarItems({ includeEmptyTemporary: true });
-  const duplicate = findTrackedWorkspaceForRepoPath(items, repoPath);
+  const [duplicate, conflict] = await findTrackedWorkspacesForFolder(
+    items,
+    repoPath,
+  );
   if (!duplicate) {
     return { status: 'not-tracked' };
   }
-  if (
-    findTrackedWorkspaceForRepoPath(
-      items.filter((item) => item !== duplicate),
-      repoPath,
-    )
-  ) {
+  if (conflict) {
     throw new Error('Repository has conflicting tracked workspace bindings');
   }
   const owner = duplicate.owner;
@@ -830,7 +854,7 @@ async function importAdmittedWorkspaceFromRepoPath(
   return commitNewWorkspace(
     createPorts,
     async (items) => {
-      assertRepositoryNotTracked(items, repoPath);
+      await assertRepositoryNotTracked(items, repoPath);
       // Only once the import is admitted (F7): a rejected import leaves the
       // user's repository untouched.
       const name = basename(repoPath);
@@ -845,11 +869,18 @@ async function importAdmittedWorkspaceFromRepoPath(
   );
 }
 
-function assertRepositoryNotTracked(
+/** The import's recheck in the mutation queue, by real path like the precheck. */
+async function assertRepositoryNotTracked(
   items: readonly SidebarItem[],
   repoPath: string,
-): void {
-  refuseTrackedRepository(createPorts.plan, items, repoPath);
+): Promise<void> {
+  const [tracking] = await findTrackedWorkspacesForFolder(items, repoPath);
+  if (tracking !== undefined) {
+    refuseWorkspaceCreation(
+      'already-tracked',
+      `This repository is already tracked as project "${tracking.name}"`,
+    );
+  }
 }
 
 /**
@@ -933,7 +964,7 @@ async function registerAdmittedSingleRepoWorkspace(
     return commitNewWorkspace(
       createPorts,
       async (items) => {
-        assertRepositoryNotTracked(items, repoPath);
+        await assertRepositoryNotTracked(items, repoPath);
         await assertFolderIsImportable(await resolveRealPath(repoPath), items);
         const name = preferredName?.trim() || basename(repoPath);
         return createPorts.plan.singleRepoItem({

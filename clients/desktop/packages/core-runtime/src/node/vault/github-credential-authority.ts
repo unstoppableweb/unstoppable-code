@@ -313,7 +313,11 @@ export function createGitHubCredentialAuthority(
     resolve: (purpose) =>
       serial<GitHubCredentialResolution>(async () => {
         if (!identityBound) return blocked('denied');
-        if (purpose !== 'git-push' && purpose !== 'git-fetch')
+        if (
+          purpose !== 'git-push' &&
+          purpose !== 'git-fetch' &&
+          purpose !== 'github-api'
+        )
           return blocked('denied');
         const repository = await options.repository();
         const found = await lookup(repository);

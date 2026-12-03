@@ -59,10 +59,12 @@ import { noteChatDriver } from '../remote-control/host/chat-drivers';
 import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
+  remoteBridgeHoldOwner,
   remoteBridgeIsOneWindow,
   remoteBridgeReadsSendRefusal,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
+import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import {
   chatTabHasStarted,
@@ -141,6 +143,7 @@ import type {
   ChatResumeStoppedTurnResult,
   ChatQueueEditRequest,
   ChatQueueEntryRequest,
+  ChatQueueForceRequest,
   ChatQueueSetEditLockRequest,
   ChatQueueSnapshotRequest,
   ChatQueueUpdatedEvent,
@@ -2320,6 +2323,21 @@ function autoRoutingTurnKey(
  * Captures the live pairing guard synchronously at IPC entry before any await
  * so closing a remote bridge mid-call can never fall back to local authority.
  */
+/** The sending computer's name, from this computer's pairing record (CAN-7947). */
+function remoteHoldOwnerOption(sender: { id: number }): {
+  remoteHoldOwner?: string;
+} {
+  const remoteHoldOwner = remoteBridgeHoldOwner(sender);
+  return remoteHoldOwner ? { remoteHoldOwner } : {};
+}
+
+function remoteSenderLabelOption(sender: { id: number }): {
+  remoteSenderLabel?: string;
+} {
+  const remoteSenderLabel = remoteBridgeSenderLabel(sender);
+  return remoteSenderLabel ? { remoteSenderLabel } : {};
+}
+
 /**
  * A legacy question call's remote-controller settlement options: refusal of
  * secret and person-only questions (CAN-7865) and the live pairing check,
@@ -2435,6 +2453,13 @@ export async function stopChatForUser(
   expectedUserMessageId?: string,
 ): Promise<ChatCancelResult | null> {
   assertWritableScope(req.projectId);
+  // A Stop for a turn that isn't running opens no storage: the load below
+  // would readmit a deleted scope and recreate its store (CAN-7911).
+  if (
+    expectedUserMessageId !== undefined &&
+    captureChatTurnStopWithTurn(req).userMessageId !== expectedUserMessageId
+  )
+    return null;
   const stateBeforeCancel = await getChatStateService()
     .getState({ projectId: req.projectId, worktreeId: req.worktreeId })
     .catch(() => null);
@@ -2739,8 +2764,17 @@ export function registerChatHandlers(
     // Another computer's send (CAN-8335): marked once it passed the untrusted
     // input check, it rides the queued request and the committed message. A
     // queued row dispatches main-owned and keeps the mark it was saved with.
-    if (event !== undefined && resolveRemoteBridgeSender(event.sender) !== null)
-      req = { ...req, remoteInput: true };
+    if (
+      event !== undefined &&
+      resolveRemoteBridgeSender(event.sender) !== null
+    ) {
+      // Named from this computer's pairing record only (CAN-7947).
+      req = {
+        ...req,
+        remoteInput: true,
+        ...remoteSenderLabelOption(event.sender),
+      };
+    }
     const {
       projectId,
       worktreeId,
@@ -4571,7 +4605,12 @@ export function registerChatHandlers(
               ? { assistantMode: 'pipeline-editor' as const }
               : {}),
             // Another computer's input (CAN-8335); see the send body.
-            ...(remoteSender === null ? {} : { remoteInput: true as const }),
+            ...(remoteSender === null
+              ? {}
+              : {
+                  remoteInput: true as const,
+                  ...(event ? remoteSenderLabelOption(event.sender) : {}),
+                }),
           };
           await (canCommit || remoteSend
             ? dispatchLocalWorktreeChatMessage(
@@ -4655,15 +4694,6 @@ export function registerChatHandlers(
           // the queue it releases to the pairing comes with CAN-7877.
           if (stillAuthorized?.() !== true)
             throw new Error('This session is no longer paired.');
-          // A Work Entry's exact Stop loads its chat state before it checks
-          // the turn, which could bring back a deleted Work Entry's storage.
-          // Check the named turn from live state first.
-          if (
-            isCoworkWorkspace(req.projectId) &&
-            captureChatTurnStopWithTurn(req).userMessageId !==
-              req.expectedUserMessageId
-          )
-            return { outcome: 'turn_not_active' };
         }
         // Only that turn, never a newer one (CAN-5985).
         return stopExactChatTurn(req, req.expectedUserMessageId, {
@@ -4772,6 +4802,7 @@ export function registerChatHandlers(
 
   const queueCommandDispatchFor = (
     event: IpcMainInvokeEvent | undefined,
+    refuseUnapplied = true,
   ): QueueCommandDispatch => {
     const canCommit = captureRemotePairingGuard(event);
     if (!canCommit) return dispatchCanonicalChatCommand;
@@ -4779,11 +4810,30 @@ export function registerChatHandlers(
       const result = await dispatchCanonicalChatCommand(command, {
         canCommitSend: canCommit,
         // A queued message another computer edits is that computer's input
-        // (CAN-8335).
+        // (CAN-8335), named from this computer's pairing record (CAN-7947).
         remoteInput: true,
+        // A one-window controller acts only on live queued rows, never a
+        // terminal's retained input (CAN-8532).
+        ...(event && remoteBridgeIsOneWindow(event.sender)
+          ? { queueLiveRowsOnly: true as const }
+          : {}),
+        ...(event ? remoteSenderLabelOption(event.sender) : {}),
+        // Its session owns the edit holds it takes (CAN-8548).
+        ...(event ? remoteHoldOwnerOption(event.sender) : {}),
       });
       if (result.outcome === 'rejected' && !canCommit())
         throw new ChatSendAuthorizationRevokedError();
+      // Another computer acts on a row it saw: one that's gone, changed or
+      // refused is a refusal it can show, never a silent success (CAN-8532).
+      if (
+        refuseUnapplied &&
+        result.outcome !== 'applied' &&
+        result.outcome !== 'already_applied'
+      )
+        throw classifyError(
+          new Error('The queued message changed. Refresh and try again.'),
+          'external.state_changed',
+        );
       return result;
     };
   };
@@ -4813,7 +4863,7 @@ export function registerChatHandlers(
     },
   );
 
-  registerIpcHandler<[ChatQueueEntryRequest], void>(
+  registerIpcHandler<[ChatQueueForceRequest], void>(
     IPC_CHANNELS.chatQueueForce,
     async (event, request) => {
       assertWritableScope(request.projectId);
@@ -4821,7 +4871,32 @@ export function registerChatHandlers(
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.chatId, 'chatId');
       validateId(request.entryId, 'entryId');
-      await projectQueueForce(request, queueCommandDispatchFor(event));
+      const { releaseHold, ...forced } = request;
+      // Only a Run now pressed in this computer's window may release a held
+      // remote row (CAN-7947), and only this call's force: it travels as a
+      // host-only execution option, never in the command.
+      if (releaseHold !== undefined && captureRemotePairingGuard(event))
+        throw new Error('Only this computer can send a held message.');
+      let result: ChatCommandResult | undefined;
+      await projectQueueForce(
+        forced,
+        releaseHold === true
+          ? async (command): Promise<ChatCommandResult> =>
+              (result = await dispatchCanonicalChatCommand(command, {
+                releaseHold,
+              }))
+          : queueCommandDispatchFor(event),
+      );
+      // A held row that stays held (it changed since it was shown, or can't
+      // run now) says so, rather than nothing happening.
+      if (
+        result !== undefined &&
+        result.outcome !== 'applied' &&
+        result.outcome !== 'already_applied'
+      )
+        throw new Error(
+          'This message changed or can’t be sent yet. Check it, then try Run now again.',
+        );
     },
   );
 
@@ -4833,7 +4908,12 @@ export function registerChatHandlers(
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.chatId, 'chatId');
       validateId(request.entryId, 'entryId');
-      await projectQueueEditLock(request, queueCommandDispatchFor(event));
+      // A refused hold keeps the queue's own reason, such as another editor
+      // holding the row (CAN-8532).
+      await projectQueueEditLock(
+        request,
+        queueCommandDispatchFor(event, false),
+      );
     },
   );
 

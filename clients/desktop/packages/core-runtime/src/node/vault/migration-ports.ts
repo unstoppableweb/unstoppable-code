@@ -1,6 +1,6 @@
 import type { CopilotVaultAccount } from './copilot-grant-contracts';
 import type { MigrationProcessIdentity } from './migration-platform';
-import type { VaultSecretPin } from '../../vault/contracts';
+import type { VaultSecretPin, VaultSecretRef } from '../../vault/contracts';
 import type { MigrationUseReceipt } from './repository/migration-codec';
 
 /**
@@ -18,6 +18,12 @@ export interface MigrationSlotDefinition {
   readonly id: string;
   /** Hosts whose Electron build ever wrote this legacy store. */
   readonly platforms: readonly MigrationHostOs[];
+  /**
+   * An ADR 7 copy slot: the legacy source stays in use, so the slot ends at
+   * `verified`, is never deleted, and a new source generation replaces the
+   * vault copy at its previous revision.
+   */
+  readonly copy?: true;
 }
 
 const ALL_HOSTS: readonly MigrationHostOs[] = Object.freeze([
@@ -42,7 +48,23 @@ export const MIGRATION_SLOTS_AT_PIN: readonly MigrationSlotDefinition[] =
         id: 'copilot-account',
         platforms: Object.freeze<MigrationHostOs[]>(['darwin', 'win32']),
       },
+      // ADR 7 copy slot (CAN-8407): Electron keeps its own key file.
+      {
+        id: 'remote-control-device-key',
+        platforms: ALL_HOSTS,
+        copy: true as const,
+      },
     ].map((slot) => Object.freeze(slot)),
+  );
+
+/**
+ * The slots a migration module may serve, compiled: no runtime switch. A
+ * catalog entry is not enablement. Copilot only; the Remote Control device
+ * key joins on darwin in CAN-8407's next slice.
+ */
+export const MIGRATION_ENABLED_SLOTS: readonly MigrationSlotDefinition[] =
+  Object.freeze(
+    MIGRATION_SLOTS_AT_PIN.filter((slot) => slot.id === 'copilot-account'),
   );
 
 /**
@@ -256,6 +278,14 @@ export interface MigrationFamilyPorts {
         readonly idempotencyKey: string;
         readonly value: Uint8Array;
         readonly isCurrent?: () => boolean;
+        /**
+         * Copy slots only: null for the first generation's create, otherwise
+         * the entry and revision the new generation must replace.
+         */
+        readonly replace?: {
+          readonly ref: VaultSecretRef;
+          readonly expectedRevision: number;
+        } | null;
       },
     ): Promise<void>;
   };

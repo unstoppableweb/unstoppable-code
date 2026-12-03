@@ -8,7 +8,13 @@ import {
   type DaemonGitQueryClient,
   type DaemonGitRoute,
   type DaemonGitRouteOptions,
+  type DaemonGitRouteRequest,
 } from './daemon-git-route';
+import type { CanopyQueryOptions } from '@canopy/core-runtime';
+import type {
+  WorkerGitRemoteGetParams,
+  WorkerGitRemoteGetResult,
+} from '@canopy/protocol/canopy-core';
 import { daemonUnreachableReason } from './electron-daemon-connection';
 import type { DaemonRouteReason } from './daemon-route-telemetry';
 
@@ -390,6 +396,18 @@ export function createReachableDaemonGitRoute(
           ),
         direct,
         () => untilAborted(direct(ended), ended, CHANGED_FILES),
+      );
+    },
+    remoteGet<T>(
+      params: WorkerGitRemoteGetParams,
+      context: CanopyQueryOptions,
+      request: DaemonGitRouteRequest,
+      direct: () => Promise<T>,
+    ): Promise<WorkerGitRemoteGetResult | T> {
+      return guarded<WorkerGitRemoteGetResult | T>(
+        (routedDirect) =>
+          route.remoteGet(params, context, request, routedDirect),
+        direct,
       );
     },
     ownerFor: (sender) => route.ownerFor(sender),

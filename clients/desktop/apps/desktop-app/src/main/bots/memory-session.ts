@@ -450,6 +450,27 @@ export function isLocalPersonBotMemoryTurn(turn: BotMemoryTurn): boolean {
   );
 }
 
+/**
+ * Whether the chat's running turn answers only input the person at this
+ * computer typed in a local app window into this Bot's own chat (R8-D02's
+ * turn origin, without the memory-tools condition). CAN-8696 saves an
+ * instructions change directly only on such a turn. A turn started or
+ * steered by anything else, or a chat with no recorded turn, is not.
+ */
+export function isLocalPersonBotChatTurn(turn: {
+  botId: string;
+  projectId: string;
+  chatId: string;
+}): boolean {
+  const record = chats.get(turn.chatId);
+  return (
+    record !== undefined &&
+    record.projectId === turn.projectId &&
+    botIdForProjectId(turn.projectId) === turn.botId &&
+    record.localPersonTurn
+  );
+}
+
 /** Whether the chat's current session started with the memory tools. */
 export function botChatSessionHasMemoryTools(options: {
   projectId: string;

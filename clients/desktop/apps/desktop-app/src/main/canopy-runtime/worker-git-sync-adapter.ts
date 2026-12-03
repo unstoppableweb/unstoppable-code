@@ -23,7 +23,7 @@ import {
   pullBranchRebase,
 } from '../lib/git';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
-import { desktopWorkerGitBranchWriteHost } from './worker-git-adapter';
+import { resolveSyncWriteCheckout } from './worker-git-adapter';
 
 /** The dispatcher surface the `worker.git` fetch and pull projections use. */
 export interface WorkerGitSyncDispatcher {
@@ -77,15 +77,14 @@ export function desktopGitSyncWritePort(repoPath: string): GitSyncWritePort {
 }
 
 /**
- * The desktop host for `worker.git.fetch` and `worker.git.pull`: the branch
+ * The desktop host for `worker.git.fetch` and `worker.git.pull`: the sync
  * writes' resolution locates the checkout from trusted workspace records,
  * and today's helpers run in it.
  */
 export const desktopWorkerGitSyncWriteHost: WorkerGitSyncWriteHost<string> = {
   // No enrolled targets: any explicit target is refused.
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  resolveCheckout: (scope, context) =>
-    desktopWorkerGitBranchWriteHost.resolveCheckout(scope, context),
+  resolveCheckout: (scope) => resolveSyncWriteCheckout(scope),
   port: (repoPath) => desktopGitSyncWritePort(repoPath),
 };
 

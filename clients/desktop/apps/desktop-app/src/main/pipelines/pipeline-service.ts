@@ -19,17 +19,19 @@ export {
   clearStoredPipelineRemoteMetadataByRemoteId as clearPipelineRemoteMetadataByRemoteId,
   deleteStoredPipeline as deletePipeline,
   duplicateStoredPipeline as duplicatePipeline,
+  saveStoredPipeline as savePipeline,
+  writeStoredPipelineRemoteMetadata as writePipelineRemoteMetadata,
+  updateStoredPipeline as updatePipeline,
+} from '@canopy/execution-engine/pipelines/store';
+export {
   getStoredPipeline as getPipeline,
   getStoredPipelineBySource,
   getStoredPipelinePath as getPipelinePath,
   getStoredPipelineText as getPipelineText,
   listStoredPipelines as listPipelines,
   readStoredPipelineRevision,
-  saveStoredPipeline as savePipeline,
-  writeStoredPipelineRemoteMetadata as writePipelineRemoteMetadata,
-  updateStoredPipeline as updatePipeline,
   withStoredPipelineIndexSnapshot,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 
 export { listPipelineCapabilityData } from './pipeline-capability-data';
 

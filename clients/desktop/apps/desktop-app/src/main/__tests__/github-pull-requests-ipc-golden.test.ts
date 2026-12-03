@@ -158,6 +158,7 @@ import {
   type CanopyCallerDescriptor,
   type CorePullRequest,
   type CorePullRequestListParams,
+  type WorkerGitRemoteGetParams,
 } from '@canopy/protocol/canopy-core';
 import {
   createCanopyDispatcher,
@@ -177,6 +178,11 @@ import {
 import { createCorePullRequestAdapter } from '../canopy-runtime/core-pull-request-adapter';
 import { desktopGitHubRequestHandle } from '../github/request-handle';
 import { desktopWorkerGitRemoteHost } from '../canopy-runtime/worker-git-adapter';
+import {
+  createDaemonGitRoute,
+  type DaemonGitRoute,
+} from '../canopy-runtime/daemon-git-route';
+import { createElectronDaemonCallerLifetime } from '../canopy-runtime/electron-daemon-caller-lifetime';
 import {
   deriveDesktopIpcCaller,
   type DesktopIpcFrame,
@@ -310,7 +316,7 @@ async function rejection(
 
 const mockWindowSend = jest.fn<void, [string, unknown]>();
 
-function registerHandlers(): void {
+function registerHandlers(daemonGitRoute?: () => DaemonGitRoute): void {
   const window = {
     isDestroyed: (): boolean => false,
     webContents: {
@@ -320,11 +326,14 @@ function registerHandlers(): void {
       mainFrame: { isDestroyed: (): boolean => false, detached: false },
     },
   };
-  // A partial window: these channels push no progress events.
-  registerGitHubHandlers(() => window as never, {
+  const runtime = {
     dispatcher,
-    resolveCaller: (event) => resolveIpcCaller(event),
-  });
+    resolveCaller: (event: unknown): CanopyCallerDescriptor =>
+      resolveIpcCaller(event),
+    ...(daemonGitRoute && { daemonGitRoute }),
+  };
+  // A partial window: these channels push no progress events.
+  registerGitHubHandlers(() => window as never, runtime);
 }
 
 beforeAll(() => {
@@ -1039,6 +1048,376 @@ describe('github:get-repo-slug', () => {
       name: 'Error',
       message: 'Invalid repoPath: must be an absolute path',
     });
+  });
+});
+
+// CAN-4729: the slug read needs only the origin's host and path, so on macOS
+// and Linux a recorded checkout's slug comes from the daemon's remote read.
+describe('github:get-repo-slug through the daemon Git route (CAN-4729)', () => {
+  const authorityId = 'authority-can-4729-slug';
+  const lifetime = createElectronDaemonCallerLifetime();
+  const remote = createWorkerGitRemoteHandlers(desktopWorkerGitRemoteHost);
+  const routes: DaemonGitRoute[] = [];
+  const sent: Array<{ name: string; params: unknown }> = [];
+  let refuse = false;
+  const client = {
+    signal: new AbortController().signal,
+    query: (name: string, params: unknown): Promise<unknown> => {
+      sent.push({ name, params });
+      if (refuse)
+        return Promise.reject(
+          new Error('The background service refused the read.'),
+        );
+      const { scope, repository } = params as WorkerGitRemoteGetParams;
+      return Promise.resolve(
+        remote['worker.git.remote.get'](
+          {
+            scope: {
+              workspaceId: scope.workspaceId,
+              ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
+            },
+            repository,
+          },
+          {
+            requestId: 'slug-route',
+            caller: { ...DESKTOP_IPC_CALLER, grants: ['worker.git.read'] },
+            signal: new AbortController().signal,
+            metadata: {},
+          },
+        ),
+      );
+    },
+  };
+  const routeFor =
+    (platform: 'darwin' | 'linux' | 'win32') => (): DaemonGitRoute => {
+      const route = createDaemonGitRoute({
+        lifetime,
+        hostContext: () => Promise.resolve({ authorityId }),
+        connections: () => ({
+          get: (): Promise<{ client: typeof client }> =>
+            Promise.resolve({ client }),
+        }),
+        workspaceType: (workspaceId) =>
+          workspaceId === 'golden-multi' ? 'multi-repo' : 'single-repo',
+        resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+          projectId,
+          worktreeId,
+        }),
+        platform,
+        execution: () => ({
+          childEnvironment: {
+            GIT_TERMINAL_PROMPT: '0',
+            PATH: process.env.PATH ?? '',
+          },
+        }),
+      });
+      routes.push(route);
+      return route;
+    };
+  // The route holds the sender's document lifetime, as a window's would be.
+  const sender = {
+    id: IPC_EVENT.sender.id,
+    isDestroyed: (): boolean => false,
+    on: (): unknown => sender,
+    removeListener: (): unknown => sender,
+  };
+  const slug = async (repoPath: string): Promise<string> =>
+    JSON.stringify(
+      await handler(IPC_CHANNELS.githubGetRepoSlug)({ sender }, { repoPath }),
+    );
+
+  beforeEach(() => {
+    sent.length = 0;
+    refuse = false;
+  });
+  afterAll(() => {
+    routes.forEach((route) => route.dispose());
+    lifetime.disposeAll();
+    resolveIpcCaller = (): CanopyCallerDescriptor => DESKTOP_IPC_CALLER;
+    registerHandlers();
+  });
+
+  it.each<[string, () => string, Record<string, string>, string]>([
+    [
+      'an scp-like GitHub origin',
+      (): string => repos.single,
+      { workspaceId: 'golden-single' },
+      '{"owner":"golden-org","repo":"golden-repo"}',
+    ],
+    [
+      'an https origin of a multi-repository source',
+      (): string => repos.source,
+      { workspaceId: 'golden-multi' },
+      '{"owner":"golden-org","repo":"source"}',
+    ],
+    [
+      'an https origin with userinfo',
+      (): string => repos.member,
+      { workspaceId: 'golden-multi', repoId: 'member' },
+      '{"owner":"golden-org","repo":"member"}',
+    ],
+    [
+      'an ssh:// GitHub origin, which is not parsed',
+      (): string => repos.sshUrl,
+      { workspaceId: 'golden-ssh-url' },
+      'null',
+    ],
+    [
+      'a non-GitHub origin',
+      (): string => repos.gitlab,
+      { workspaceId: 'golden-gitlab' },
+      'null',
+    ],
+    [
+      'no origin',
+      (): string => repos.noOrigin,
+      { workspaceId: 'golden-no-origin' },
+      'null',
+    ],
+  ])(
+    'answers %s from the daemon on macOS and Linux',
+    async (_label, repoPath, scope, expected) => {
+      for (const platform of ['darwin', 'linux'] as const) {
+        registerHandlers(routeFor(platform));
+        __resetRepoSlugCacheForTests();
+        sent.length = 0;
+        await expect(slug(repoPath())).resolves.toBe(expected);
+        expect(sent).toEqual([
+          {
+            name: 'worker.git.remote.get',
+            params: {
+              scope: { ...scope, authorityId },
+              repository: { kind: 'recorded' },
+            },
+          },
+        ]);
+      }
+    },
+  );
+
+  it('reads an unrecorded checkout in process', async () => {
+    registerHandlers(routeFor('darwin'));
+    await expect(slug(repos.untracked)).resolves.toBe(
+      '{"owner":"golden-org","repo":"untracked"}',
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('keeps Windows and remote-bridge callers in process', async () => {
+    registerHandlers(routeFor('win32'));
+    await expect(slug(repos.single)).resolves.toBe(
+      '{"owner":"golden-org","repo":"golden-repo"}',
+    );
+    registerHandlers(routeFor('darwin'));
+    __resetRepoSlugCacheForTests();
+    resolveIpcCaller = (): CanopyCallerDescriptor => ({
+      ...DESKTOP_IPC_CALLER,
+      clientInstanceId: 'remote-bridge:1',
+    });
+    await expect(slug(repos.single)).resolves.toBe(
+      '{"owner":"golden-org","repo":"golden-repo"}',
+    );
+    resolveIpcCaller = (): CanopyCallerDescriptor => DESKTOP_IPC_CALLER;
+    expect(sent).toEqual([]);
+  });
+
+  it("reads a local remote's URL in process after the daemon withholds it", async () => {
+    registerHandlers(routeFor('darwin'));
+    git(repos.single, [
+      'remote',
+      'set-url',
+      'origin',
+      'gcrypt::git@github.com:golden-org/golden-repo.git',
+    ]);
+    try {
+      await expect(slug(repos.single)).resolves.toBe(
+        '{"owner":"golden-org","repo":"golden-repo"}',
+      );
+      expect(sent.map(({ name }) => name)).toEqual(['worker.git.remote.get']);
+    } finally {
+      git(repos.single, [
+        'remote',
+        'set-url',
+        'origin',
+        'git@github.com:golden-org/golden-repo.git',
+      ]);
+    }
+  });
+
+  it('answers null for a refused daemon read without caching it', async () => {
+    registerHandlers(routeFor('darwin'));
+    refuse = true;
+    await expect(slug(repos.single)).resolves.toBe('null');
+    refuse = false;
+    await expect(slug(repos.single)).resolves.toBe(
+      '{"owner":"golden-org","repo":"golden-repo"}',
+    );
+    expect(sent.map(({ name }) => name)).toEqual([
+      'worker.git.remote.get',
+      'worker.git.remote.get',
+    ]);
+  });
+
+  // github:resolve-pull-request binds the reference to the origin's owner and
+  // repository only, so it reads the same endpoint as the slug.
+  const resolve = async (
+    repoPath: string,
+    reference: string,
+  ): Promise<string> =>
+    JSON.stringify(
+      await handler(IPC_CHANNELS.githubResolvePullRequest)(
+        { sender },
+        { repoPath, reference },
+      ),
+    );
+  const refusal = async (
+    repoPath: string,
+  ): Promise<{ name: string; message: string }> =>
+    resolve(repoPath, '42').then(
+      (answer) => {
+        throw new Error(`resolved ${answer}`);
+      },
+      (error: Error) => ({ name: error.name, message: error.message }),
+    );
+
+  it.each<
+    [string, () => string, Record<string, string>, string, string, string]
+  >([
+    [
+      'an scp-like GitHub origin',
+      (): string => repos.single,
+      { workspaceId: 'golden-single' },
+      'golden-org/golden-repo',
+      '#42',
+      '{"number":42,"title":"Resolved 42","headRefName":"head-42","baseRefName":"main","url":"https://github.com/golden-org/golden-repo/pull/42"}',
+    ],
+    [
+      'an https origin with userinfo',
+      (): string => repos.member,
+      { workspaceId: 'golden-multi', repoId: 'member' },
+      'golden-org/member',
+      '42',
+      '{"number":42,"title":"Resolved 42","headRefName":"head-42","baseRefName":"main","url":"https://github.com/golden-org/golden-repo/pull/42"}',
+    ],
+  ])(
+    'resolves a reference against %s from the daemon on macOS and Linux',
+    async (_label, repoPath, scope, repository, reference, expected) => {
+      mockGetGitHubPullRequestStatus.mockResolvedValue(
+        statusView(42, { headRepository: repository }),
+      );
+      for (const platform of ['darwin', 'linux'] as const) {
+        registerHandlers(routeFor(platform));
+        sent.length = 0;
+        await expect(resolve(repoPath(), reference)).resolves.toBe(expected);
+        expect(sent).toEqual([
+          {
+            name: 'worker.git.remote.get',
+            params: {
+              scope: { ...scope, authorityId },
+              repository: { kind: 'recorded' },
+            },
+          },
+        ]);
+      }
+      const [owner, repo] = repository.split('/');
+      expect(mockGetGitHubPullRequestStatus).toHaveBeenCalledWith(
+        { owner, repo, number: 42 },
+        { priority: 'interactive', caller: 'pr-resolver' },
+      );
+    },
+  );
+
+  it.each([
+    ['a non-GitHub origin', (): string => repos.gitlab],
+    ['no origin', (): string => repos.noOrigin],
+  ])(
+    'refuses a repository with %s read from the daemon',
+    async (_label, repoPath) => {
+      registerHandlers(routeFor('linux'));
+      await expect(refusal(repoPath())).resolves.toEqual({
+        name: 'Error',
+        message:
+          'This repository has no GitHub origin remote, so a pull request cannot be resolved.',
+      });
+      expect(sent.map(({ name }) => name)).toEqual(['worker.git.remote.get']);
+      expect(mockGetGitHubPullRequestStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it('binds to a local origin, which the daemon withholds, from main', async () => {
+    mockGetGitHubPullRequestStatus.mockResolvedValue(statusView(42));
+    registerHandlers(routeFor('darwin'));
+    git(repos.single, [
+      'remote',
+      'set-url',
+      'origin',
+      'gcrypt::git@github.com:golden-org/golden-repo.git',
+    ]);
+    try {
+      await expect(resolve(repos.single, '42')).resolves.toContain(
+        '"number":42',
+      );
+    } finally {
+      git(repos.single, [
+        'remote',
+        'set-url',
+        'origin',
+        'git@github.com:golden-org/golden-repo.git',
+      ]);
+    }
+    expect(sent.map(({ name }) => name)).toEqual(['worker.git.remote.get']);
+    expect(mockGetGitHubPullRequestStatus).toHaveBeenCalledWith(
+      { owner: 'golden-org', repo: 'golden-repo', number: 42 },
+      { priority: 'interactive', caller: 'pr-resolver' },
+    );
+  });
+
+  it('reads the origin in process, exactly as before, when no route is given', async () => {
+    mockGetGitHubPullRequestStatus.mockResolvedValue(statusView(42));
+    registerHandlers();
+    await expect(resolve(repos.single, '#42')).resolves.toBe(
+      '{"number":42,"title":"Resolved 42","headRefName":"head-42","baseRefName":"main","url":"https://github.com/golden-org/golden-repo/pull/42"}',
+    );
+    await expect(refusal(repos.gitlab)).resolves.toEqual({
+      name: 'Error',
+      message:
+        'This repository has no GitHub origin remote, so a pull request cannot be resolved.',
+    });
+    expect(sent).toEqual([]);
+    expect(mockGetGitHubPullRequestStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves an unrecorded checkout, Windows and remote-bridge callers in process', async () => {
+    mockGetGitHubPullRequestStatus.mockResolvedValue(
+      statusView(42, { headRepository: 'golden-org/untracked' }),
+    );
+    registerHandlers(routeFor('darwin'));
+    await expect(resolve(repos.untracked, '42')).resolves.toContain(
+      '"number":42',
+    );
+    mockGetGitHubPullRequestStatus.mockResolvedValue(statusView(42));
+    registerHandlers(routeFor('win32'));
+    await expect(resolve(repos.single, '42')).resolves.toContain('"number":42');
+    registerHandlers(routeFor('darwin'));
+    resolveIpcCaller = (): CanopyCallerDescriptor => ({
+      ...DESKTOP_IPC_CALLER,
+      clientInstanceId: 'remote-bridge:1',
+    });
+    await expect(resolve(repos.single, '42')).resolves.toContain('"number":42');
+    resolveIpcCaller = (): CanopyCallerDescriptor => DESKTOP_IPC_CALLER;
+    expect(sent).toEqual([]);
+  });
+
+  it('refuses as a missing origin when the daemon refuses the read', async () => {
+    registerHandlers(routeFor('darwin'));
+    refuse = true;
+    await expect(refusal(repos.single)).resolves.toEqual({
+      name: 'Error',
+      message:
+        'This repository has no GitHub origin remote, so a pull request cannot be resolved.',
+    });
+    expect(sent.map(({ name }) => name)).toEqual(['worker.git.remote.get']);
+    expect(mockGetGitHubPullRequestStatus).not.toHaveBeenCalled();
   });
 });
 

@@ -1805,8 +1805,7 @@ export function DesktopSharedSidebarHost({
   const activePage = useNavigationStore((state) =>
     state.activePage === 'main' ||
     state.activePage === 'chat' ||
-    state.activePage === 'home' ||
-    state.activePage === 'kanban'
+    state.activePage === 'home'
       ? state.activePage
       : 'other',
   );
@@ -3409,7 +3408,7 @@ export function DesktopSharedSidebarHost({
           isPairedComputerId(workspaceId) ? 'inline' : 'more'
         }
         pendingRevealTarget={
-          activePage !== 'kanban' && pendingReveal
+          pendingReveal
             ? {
                 workspaceLocalId: pendingReveal.projectId,
                 worktreeLocalId: pendingReveal.worktreeId,
@@ -3419,7 +3418,6 @@ export function DesktopSharedSidebarHost({
         onWorktreeRowElement={(workspaceId, worktreeId, element) => {
           if (
             element &&
-            activePage !== 'kanban' &&
             pendingReveal?.projectId === workspaceId &&
             pendingReveal.worktreeId === worktreeId
           ) {

@@ -448,14 +448,7 @@ export function SidebarWorkspacesSection({
   // cowork rows.
 
   // Scroll a newly-created (or otherwise targeted) worktree row into view.
-  // `WorktreeManager`'s own consumer only scrolls the kanban board (its scroll
-  // ref is attached inside the kanban section, which only mounts on the
-  // kanban page), so the sidebar is the only consumer on every other page.
-  // Disable while the kanban page is active so the two consumers never race for
-  // the same pending signal — first-consumer-clears is otherwise ambiguous
-  // since both the sidebar and the kanban board can render a matching row.
   usePendingWorktreeScroll({
-    enabled: activePage !== 'kanban',
     containerRef: scrollContainerRef,
     pending: pendingScrollToWorktree,
     clearPending: clearPendingScrollToWorktree,
@@ -563,7 +556,7 @@ export function SidebarWorkspacesSection({
     : undefined;
 
   // Worktree click: select, then navigate to the worktree page whenever the
-  // user is elsewhere (overview, pipelines, kanban, …) so the selection is
+  // user is elsewhere (pipelines, plugins, …) so the selection is
   // actually visible. MainPage is always mounted, so navigation is instant.
   const handleSelectWorktree = (
     projectId: string,

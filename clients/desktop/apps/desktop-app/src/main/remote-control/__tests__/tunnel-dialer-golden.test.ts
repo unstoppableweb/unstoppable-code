@@ -448,6 +448,25 @@ async function outcomeWithReason(
   return reason === undefined ? { outcome } : { outcome, reason };
 }
 
+/**
+ * Dev servers whose IPv6 port has none of the numbers `taken` names.
+ * Canopy's ports and cached denials are kept by number, whatever the
+ * address, so an IPv6 listener the kernel happened to give a recorded IPv4
+ * port's number is refused as Canopy's: failing closed, as intended, but not
+ * the case a test about another listener means to check.
+ */
+async function startDevServersAvoiding(
+  taken: (started: DevServers) => readonly number[],
+): Promise<DevServers> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const started = await startDevServers();
+    if (started.v6Port === null || !taken(started).includes(started.v6Port))
+      return started;
+    await started.stop();
+  }
+  throw new Error('The dev servers kept an IPv6 port the test needs unused.');
+}
+
 async function until(check: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     if (check()) return;
@@ -847,8 +866,18 @@ describe('web preview through a host session', () => {
     const dir = proxyRecordDir();
     // Its command line names the proxy's config, as a real proxy's does.
     const proxy = await startDevServers([join(dir, 'config-earlier.yaml')]);
-    // Another program that reused a recorded pid after the proxy exited.
-    const reused = await startDevServers();
+    // Another program that reused a recorded pid after the proxy exited. Its
+    // IPv6 port is opened last, expecting `ok`, once the records name both
+    // IPv4 ports and the denial cache holds them; the proxy's IPv6 port, also
+    // cached, can't be its number while both listen on ::1. Re-check this
+    // list if the opens below change order.
+    const reused = await startDevServersAvoiding((started) => [
+      proxy.port,
+      started.port,
+    ]).catch(async (error: unknown) => {
+      await proxy.stop();
+      throw error;
+    });
     // The command lines /proc or ps report for them, read the same way on
     // every platform, Windows included, where no reader exists.
     const commandLines = new Map([

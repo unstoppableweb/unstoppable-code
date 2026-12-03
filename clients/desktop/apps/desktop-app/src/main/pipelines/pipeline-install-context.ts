@@ -499,7 +499,8 @@ async function projectPipelineRoots(item: SidebarItem): Promise<string[]> {
         );
     }
   }
-  return roots;
+  // Members sharing a repository share one checkout and one repoPath.
+  return [...new Set(roots)];
 }
 
 export async function authorizeProjectPipelineRequest(

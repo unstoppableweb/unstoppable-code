@@ -1,4 +1,5 @@
 import { outputlessPersistedAutoResumes } from '@canopy/ui-shared/components/chat';
+import { useQueuedHeldOn } from '@/lib/remote-control/queued-held-on';
 import {
   TranscriptTurnSection,
   TranscriptReadingColumn,
@@ -147,7 +148,7 @@ import {
   queuedRowTurnPhase,
 } from '@/stores/chat/queue-mirror';
 import { localTurnActivity } from '@/stores/chat/turn-activity';
-import { CHAT_STEER_FAILED_TITLE } from '@/stores/chat/revisioned-copy';
+import { runPairedQueueAction } from '@/stores/chat/slices/queue';
 import {
   chatBackgroundWorkKey,
   publishChatBackgroundAgents,
@@ -273,10 +274,6 @@ import {
   promptTurnOwnerId,
 } from './continuation-transcript-turns';
 
-/** A refused steer says so; the message stays queued, so nothing is lost. */
-const STEER_FAILURE_OPTIONS = {
-  failureNotice: { title: CHAT_STEER_FAILED_TITLE, scope: 'chat' },
-} as const;
 const EMPTY_AGENT_ARTIFACTS: readonly AgentArtifactReceiptV1[] = [];
 const NO_RUN_KEYS: ReadonlySet<string> = new Set();
 const NO_VIRTUAL_ITEMS: VirtualItem[] = [];
@@ -1142,6 +1139,7 @@ export function ChatMessageList({
         : null,
     [worktreeTarget, chatId],
   );
+  const queuedHeldOn = useQueuedHeldOn(worktreeTarget?.projectId);
   const cloudFileTarget = useMemo(
     () => cloudChatFileTarget(chatTarget),
     [chatTarget],
@@ -1439,11 +1437,16 @@ export function ChatMessageList({
   // this; the drawer and, under the Subagents view, the Subagents panel get
   // Stop all. Read-only views offer neither, and nor does a scope that
   // doesn't stop its delegates itself (a cloud chat's).
-  const { chatQueueEdits, delegationStop, delegationWorktreeDetails } =
-    useScopeCapabilities({
-      projectId: worktreeTarget?.projectId ?? '',
-    });
+  const {
+    chatQueueEdits,
+    chatQueueSteerAndMove,
+    delegationStop,
+    delegationWorktreeDetails,
+  } = useScopeCapabilities({
+    projectId: worktreeTarget?.projectId ?? '',
+  });
   const canEditQueue = chatQueueEdits !== false;
+  const canArrangeQueue = chatQueueSteerAndMove ?? canEditQueue;
   const canStopDelegations =
     !readOnlyScope && worktreeTarget !== null && delegationStop === true;
   // A cloud chat's cards keep their first state; the web core reads their
@@ -3717,7 +3720,7 @@ export function ChatMessageList({
   ]);
 
   const queueSteeringSupported =
-    canEditQueue &&
+    canArrangeQueue &&
     !sourceIsClaudeTerminal &&
     Boolean(worktreeTarget && steeringCapabilities?.steer);
   const compactRows = compactQueue
@@ -3755,7 +3758,7 @@ export function ChatMessageList({
         ids={compactRows.map((row) => row.id)}
         moveUnavailableReason={compactMoveUnavailableReason}
         onMove={
-          canEditQueue && worktreeTarget
+          canArrangeQueue && worktreeTarget
             ? async (id, beforeId): Promise<void> => {
                 const entryId =
                   compactRowById.get(id)?.message.hostQueueEntryId;
@@ -3765,6 +3768,15 @@ export function ChatMessageList({
                     : compactRowById.get(beforeId)?.message.hostQueueEntryId;
                 if (!entryId || beforeEntryId === undefined)
                   throw new Error('The queue changed.');
+                // A paired computer's row moves there (CAN-8532).
+                if (isPairedScope)
+                  // The stack shows a refusal as its own failure.
+                  return runPairedQueueAction(
+                    worktreeTarget,
+                    chatId,
+                    { kind: 'move', entryId, beforeEntryId },
+                    true,
+                  );
                 const result = await useChatStore
                   .getState()
                   .dispatchChatCommand(
@@ -3797,6 +3809,7 @@ export function ChatMessageList({
             message.pendingSend === true && localTurn === 'streaming';
           return (
             <QueuedMessageCompactRow
+              heldOn={queuedHeldOn}
               surface={inDrawer ? 'drawer' : 'tray'}
               settingsHeld={message.restartHeldChanges}
               message={message}
@@ -3822,16 +3835,14 @@ export function ChatMessageList({
                 message.canSteer === true &&
                 !message.editLocked
                   ? (): void => {
-                      if (!message.hostQueueEntryId) return;
-                      void useChatStore.getState().dispatchChatCommand(
-                        worktreeTarget,
-                        {
-                          type: 'chat.steer_queued_message',
-                          chatId,
-                          queuedMessageId: message.hostQueueEntryId,
-                        },
-                        STEER_FAILURE_OPTIONS,
-                      );
+                      if (message.hostQueueEntryId)
+                        useChatStore
+                          .getState()
+                          .steerQueuedMessage(
+                            worktreeTarget,
+                            chatId,
+                            message.hostQueueEntryId,
+                          );
                     }
                   : undefined
               }
@@ -4065,6 +4076,7 @@ export function ChatMessageList({
                   return (
                     <QueuedMessageBubble
                       key={`bubble-${getQueuedMessageKey(message)}`}
+                      heldOn={queuedHeldOn}
                       settingsHeld={message.restartHeldChanges}
                       message={message}
                       index={i}
@@ -4093,16 +4105,14 @@ export function ChatMessageList({
                         !message.editLocked &&
                         steeringCapabilities?.steer
                           ? (): void => {
-                              if (!message.hostQueueEntryId) return;
-                              void useChatStore.getState().dispatchChatCommand(
-                                worktreeTarget,
-                                {
-                                  type: 'chat.steer_queued_message',
-                                  chatId,
-                                  queuedMessageId: message.hostQueueEntryId,
-                                },
-                                STEER_FAILURE_OPTIONS,
-                              );
+                              if (message.hostQueueEntryId)
+                                useChatStore
+                                  .getState()
+                                  .steerQueuedMessage(
+                                    worktreeTarget,
+                                    chatId,
+                                    message.hostQueueEntryId,
+                                  );
                             }
                           : undefined
                       }

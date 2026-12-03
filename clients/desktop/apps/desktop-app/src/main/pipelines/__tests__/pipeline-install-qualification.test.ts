@@ -1,3 +1,11 @@
+import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
+jest.mock('@canopy/core-runtime/storage', () =>
+  jest
+    .requireActual<
+      typeof LegacyPipelineDefinitionStorage
+    >('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage')
+    .createLegacyPipelineDefinitionStorageMock(),
+);
 import {
   chmod,
   lstat,
@@ -70,6 +78,7 @@ import {
   upsertPipelinePackageInstall,
 } from '../pipeline-package-install-store';
 import * as pipelineStore from '@canopy/execution-engine/pipelines/store';
+import * as pipelineReadStore from '@canopy/execution-engine/pipelines/store-read';
 import * as logging from '../../lib/main-process-logging';
 import * as durableStoreWrite from '../../lib/durable-store-write';
 import { installPipelineAssets } from '../pipeline-asset-install';
@@ -685,12 +694,12 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
     const intent = await beginPipelineInstallIntent('shared');
     for (const step of installSteps(intent, id, text, 'created')) await step();
     jest
-      .spyOn(pipelineStore, 'inspectStoredPipelineDocument')
+      .spyOn(pipelineReadStore, 'inspectStoredPipelineDocument')
       .mockReturnValue({ kind: 'unreadable', message: 'EACCES' });
 
     await recoverInterruptedPipelineInstalls();
 
-    jest.mocked(pipelineStore.inspectStoredPipelineDocument).mockRestore();
+    jest.mocked(pipelineReadStore.inspectStoredPipelineDocument).mockRestore();
     expect(getStoredPipelineText(id).data).toBe(text);
     expect(await installRecordFor(id)).toBeDefined();
     expect(

@@ -1,10 +1,6 @@
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useNavigationStore } from '../../navigationStore';
 import { isMainContentCoveredByAppAdvisorDock } from '../../appAdvisorDockCover';
-import {
-  getCurrentChatPanelVisible,
-  isWorktreeChatPage,
-} from '@/lib/worktree-layout-prefs';
 import { isWorktreeSurfaceCovered } from '@/lib/worktreeSurfaceCover';
 import { layoutFocusedChatIds } from '@/lib/chat-interest/layout-focused-chats';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
@@ -20,22 +16,38 @@ import {
   tabsStillNeedAttention,
 } from '../notifications';
 import { clearRecordedUnreadChatAgentResponsePreview } from '../unread-previews';
-import { scheduleIdleChatUnload } from '../hydration';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatAttentionSlice } from '../state';
 import {
   dropPendingUnread,
   isScopeRevisionedLive,
   persistUnreadWhenScopeLive,
+  refreshChatScopeRevisioned,
 } from './revisioned';
-import { CHAT_READ_STATE_FAILED_TITLE } from '../revisioned-copy';
+import {
+  CHAT_READ_STATE_FAILED_TITLE,
+  CHAT_STATE_COMMAND_FAILED_NOTICE,
+} from '../revisioned-copy';
+import { withCommandFailedNotice } from '../chat-state-notices';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  dispatchPairedMarkUnread,
   dispatchPairedReadState,
   pairedComputerChatBackend,
 } from '../paired-computer';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import { chatScopeKey } from '../revisioned-sync';
+import {
+  pairedComputerConnectionForProject,
+  usePairedComputerConnectionStore,
+} from '../paired-computer/connection-store';
 import type { PairedFenceToken } from '../paired-computer/account-generation';
+import {
+  isPairedCallTimeout,
+  rereadPairedChat,
+  showUnconfirmedPairedChange,
+} from '../paired-call-timeout';
+import { pendingPairedUnread } from '../paired-unread-holds';
 import type { PairedReadStateCommandType } from '../paired-computer/translate';
 import type { ChatTab } from '../types';
 
@@ -218,6 +230,107 @@ function acknowledgePairedChatRead(
     );
 }
 
+function pairedConnection(
+  projectId: string,
+): ReturnType<typeof pairedComputerConnectionForProject> {
+  return pairedComputerConnectionForProject(
+    usePairedComputerConnectionStore.getState(),
+    projectId,
+  );
+}
+
+export function awaitsPairedUnreadCommit(
+  state: Pick<ChatState, 'chatStateSync'>,
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+): boolean {
+  const key = `${worktreeKey(scope)}/${chatId}`;
+  const pending = pendingPairedUnread.get(key);
+  if (pending === undefined) return false;
+  const sync =
+    state.chatStateSync[chatScopeKey(scope.projectId, scope.worktreeId)];
+  const installed = sync?.revision ?? 0;
+  const waiting =
+    pending.resyncing === true
+      ? sync?.phase !== 'live'
+      : pending.commit === undefined || installed < pending.commit;
+  if (waiting && pairedConnection(scope.projectId) !== undefined) return true;
+  pendingPairedUnread.delete(key);
+  return false;
+}
+
+/**
+ * The person's Mark as unread of a paired chat, sent to its computer under
+ * the fence of the click (CAN-8515). One its computer doesn't apply says so,
+ * as a refused local mark does, and the chat is read back as it holds it.
+ */
+function markUnreadOnPairedComputer(
+  store: ChatStoreAccess,
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+): void {
+  const refused = (): void => {
+    store.set((state) =>
+      withCommandFailedNotice(state.chatStateNotices, worktreeKey(scope), {
+        kind: 'command_failed',
+        message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+        title: CHAT_READ_STATE_FAILED_TITLE,
+      }),
+    );
+    refreshChatScopeRevisioned(scope.projectId, scope.worktreeId);
+  };
+  const fence = mintFenceTokenFor(scope.projectId);
+  if (
+    fence === undefined ||
+    pairedConnection(scope.projectId)?.state.status !== 'connected'
+  ) {
+    refused();
+    return;
+  }
+  const key = `${worktreeKey(scope)}/${chatId}`;
+  const { projectId } = scope;
+  pendingPairedUnread.set(key, { projectId });
+  void dispatchPairedMarkUnread(fence, { ...scope, chatId }).then(
+    ({ outcome, revision }) => {
+      // Only that computer's answer says it wasn't applied: refused, not
+      // served, or dropped while the account was being checked. One from
+      // before a sign-out, account switch or unpair says nothing.
+      if (outcome !== 'applied') {
+        pendingPairedUnread.delete(key);
+        if (fence.isCurrent()) refused();
+      } else if (pendingPairedUnread.has(key))
+        pendingPairedUnread.set(key, { projectId, commit: revision });
+    },
+    (error: unknown) => {
+      reportClientAppError(error, { source: 'chat_attention.paired_unread' });
+      if (!pendingPairedUnread.has(key)) return;
+      pendingPairedUnread.set(key, { projectId, lost: true });
+      // It may still have been applied there: unanswered in time, a lost
+      // session, or an error on that computer, which this window can't
+      // tell apart. The chat is read again either way; only one unanswered
+      // in time says so (CAN-8536). The hold waits for that read, and one
+      // that fails, as on a lost session, keeps it for the reconnect's
+      // (CAN-8662).
+      const reread = isPairedCallTimeout(error)
+        ? showUnconfirmedPairedChange
+        : rereadPairedChat;
+      void reread(fence, { ...scope, chatId }).then((outcome) => {
+        if (!pendingPairedUnread.has(key)) return;
+        if (outcome === 'reading')
+          pendingPairedUnread.set(key, { projectId, resyncing: true });
+        else if (outcome === 'gone') pendingPairedUnread.delete(key);
+        // Not yet confirmed: the confirmation, or the next resync, reads it.
+        else
+          pendingPairedUnread.set(key, {
+            projectId,
+            lost: true,
+            awaitsAccount: { worktreeId: scope.worktreeId },
+          });
+      });
+    },
+  );
+}
+
 /**
  * The task on screen, a paired computer's included (CAN-8042), while its
  * chat panel is in view: no archive or shared-container page covers it.
@@ -229,9 +342,8 @@ function shownChatSelection(
   const navigation = useNavigationStore.getState();
   if (
     !selected ||
-    !isWorktreeChatPage(navigation.activePage) ||
+    navigation.activePage !== 'main' ||
     navigation.settingsOpen ||
-    !getCurrentChatPanelVisible() ||
     isMainContentCoveredByAppAdvisorDock() ||
     isWorktreeSurfaceCovered()
   ) {
@@ -422,55 +534,6 @@ export const createAttentionSlice: StateCreator<
     );
   },
 
-  dismissOverviewChatCard: (projectId, worktreeId, tabId): void => {
-    const key = `${projectId}/${worktreeId}`;
-    clearRecordedUnreadChatAgentResponsePreview(projectId, worktreeId, tabId);
-    set((state) => {
-      const wc = state.worktreeChats[key];
-      if (!wc) return state;
-      const tab = wc.tabs.find((t) => t.id === tabId);
-      if (!tab) return state;
-      const now = Date.now();
-      const tabs = wc.tabs.map((t) =>
-        t.id === tabId ? { ...t, unread: false, attentionDismissedAt: now } : t,
-      );
-      const updated = { ...wc, tabs };
-      const worktreeStillNeedsAttention = tabsStillNeedAttention(updated.tabs);
-      let nextUnread = state.unreadWorktreeKeys;
-      if (!worktreeStillNeedsAttention && nextUnread.has(key)) {
-        nextUnread = new Set(Array.from(nextUnread).filter((k) => k !== key));
-      }
-
-      return {
-        worktreeChats: { ...state.worktreeChats, [key]: updated },
-        unreadWorktreeKeys: nextUnread,
-      };
-    });
-    if (isPairedComputerId(projectId)) {
-      acknowledgePairedChatRead(
-        { get, set },
-        { projectId, worktreeId },
-        tabId,
-        READ_AND_ATTENTION,
-        'explicit',
-      );
-    } else if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
-      void Promise.all([
-        get().dispatchChatCommand(
-          { projectId, worktreeId },
-          { type: 'chat.mark_read', chatId: tabId },
-          READ_STATE_FAILURE_OPTIONS,
-        ),
-        get().dispatchChatCommand(
-          { projectId, worktreeId },
-          { type: 'chat.dismiss_attention', chatId: tabId },
-          READ_STATE_FAILURE_OPTIONS,
-        ),
-      ]);
-    }
-    scheduleIdleChatUnload();
-  },
-
   markTargetRead: (projectId, worktreeId, options): void => {
     const key = `${projectId}/${worktreeId}`;
     const allTabs = options?.allTabs === true;
@@ -614,7 +677,13 @@ export const createAttentionSlice: StateCreator<
             }),
       };
     });
-    if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
+    if (isPairedComputerId(projectId)) {
+      markUnreadOnPairedComputer(
+        { get, set },
+        { projectId, worktreeId },
+        chatId,
+      );
+    } else if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
       void persistUnreadWhenScopeLive(projectId, worktreeId, chatId, {
         manual: true,
       });

@@ -318,7 +318,7 @@ function buildCleanupTasks(
         // Deferred to keep cleanup module evaluation from starting the review
         // scheduler; packaged build coverage verifies this main-process chunk.
         const { drainCodeReviewForDeletion } =
-          await import('./code-review-scheduler');
+          await import('../canopy-runtime/core-review-scheduler');
         await drainCodeReviewForDeletion(projectId, worktreeId);
         if (options.chatSearchDisposition === 'container-archived') return [];
         // Deferred with the scheduler import above so merely importing the

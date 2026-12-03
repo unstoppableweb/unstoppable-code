@@ -1,6 +1,10 @@
 import type { PlatformSupervisionServices } from '../../../platform/platform-services';
 import { FORCE_KILL_DELAY_MS } from './process-runner';
-import type { ScriptRunChild } from './script-run-log';
+import type {
+  ScriptRunChild,
+  ScriptRunChildReap,
+  ScriptRunChildReapOptions,
+} from './script-run-log';
 
 /**
  * How a user's Stop of an orphaned run ended (CAN-6482 part 2):
@@ -473,4 +477,97 @@ export async function forceStopScriptRunGroup(
       outcome: results.get(member.pid) ?? 'still_running',
     })),
   };
+}
+
+/**
+ * A script process's identity as it starts (CAN-6482): its PID, process
+ * group, start identity and executable path, as both hosts record it
+ * (CAN-6485).
+ */
+export async function identifyScriptRunChild(
+  pid: number,
+  supervision: Pick<PlatformSupervisionServices, 'identifyProcess'>,
+): Promise<ScriptRunChild | null> {
+  let found = await supervision.identifyProcess?.({ pid });
+  // A child read between fork and exec still runs this executable; read
+  // it again once it runs its own, for at most a second.
+  for (
+    let attempt = 0;
+    attempt < 10 &&
+    found?.state === 'running' &&
+    found.executablePath === process.execPath;
+    attempt += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    found = await supervision.identifyProcess?.({ pid });
+  }
+  if (found?.state === 'running')
+    return {
+      pid,
+      processGroupId: found.processGroupId,
+      startIdentity: found.startIdentity,
+      executablePath: found.executablePath,
+    };
+  // An unreadable identity still records the PID: a restart then reports
+  // the run orphaned while it runs, and never reaps it.
+  return found?.state === 'absent' ? null : { pid };
+}
+
+/**
+ * Ends a recorded child's process group only when its PID, group, start
+ * identity and executable path all match what the OS reports now
+ * (CAN-6482), as both hosts reap it (CAN-6485).
+ */
+export async function reapScriptRunChild(
+  child: ScriptRunChild,
+  options: ScriptRunChildReapOptions | undefined,
+  supervision: Pick<
+    PlatformSupervisionServices,
+    'inspectProcess' | 'identifyProcess'
+  >,
+): Promise<ScriptRunChildReap> {
+  if (!supervision.identifyProcess) {
+    const seen = await supervision.inspectProcess({ pid: child.pid });
+    return seen.state === 'absent' ? 'gone' : 'unproven';
+  }
+  const found = await supervision.identifyProcess({ pid: child.pid });
+  // A recorded leader that exited while its group lives on leaves the
+  // run orphaned: those processes may be the run's, and are not proven.
+  if (found.state === 'absent')
+    return child.processGroupId !== undefined &&
+      scriptRunGroupRemains(child.processGroupId)
+      ? 'unproven'
+      : 'gone';
+  // Another start identity holds the PID: the recorded process ended,
+  // so the run is lost, with nothing signalled.
+  if (
+    found.state === 'running' &&
+    child.startIdentity !== undefined &&
+    found.startIdentity !== child.startIdentity
+  )
+    return child.processGroupId !== undefined &&
+      scriptRunGroupRemains(child.processGroupId)
+      ? 'unproven'
+      : 'gone';
+  if (
+    found.state !== 'running' ||
+    child.startIdentity === undefined ||
+    child.processGroupId === undefined ||
+    child.executablePath === undefined ||
+    found.processGroupId !== child.processGroupId ||
+    found.executablePath !== child.executablePath
+  )
+    return 'unproven';
+  // A proven run another host started is left running (CAN-7517).
+  if (options?.signal === false) return 'unproven';
+  try {
+    process.kill(-child.processGroupId, 'SIGKILL');
+  } catch (error) {
+    const code: unknown =
+      typeof error === 'object' && error !== null
+        ? Reflect.get(error, 'code')
+        : undefined;
+    return code === 'ESRCH' ? 'gone' : 'unproven';
+  }
+  return 'reaped';
 }

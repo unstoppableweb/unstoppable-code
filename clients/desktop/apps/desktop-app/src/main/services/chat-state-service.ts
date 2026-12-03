@@ -32,6 +32,8 @@ import {
   agentSendTargetReadiness,
   withAgentSenderAuthority,
   isAgentSenderContextError,
+  workflowSteerPendingError,
+  sameSender,
   AgentSenderContextError,
   changesAuthority,
 } from '../agent-messaging/sender-context';
@@ -158,7 +160,12 @@ import {
   ChatInputDeliveryCoordinator,
   type InputPickupObserver,
 } from './chat-input-delivery-coordinator';
-import { isHistoryCandidate, isInputLedger } from './chat-input-delivery-state';
+import {
+  hasPendingInputWork,
+  isHistoryCandidate,
+  isInputLedger,
+  isSteerRestoreIntent,
+} from './chat-input-delivery-state';
 import type { InputRow } from './chat-input-delivery-state';
 import { reopenAsyncQuestionMutations } from './async-question-reopen';
 import type {
@@ -309,6 +316,9 @@ import {
 } from '@canopy/desktop-shared/persisted-chat-state';
 import { normalizeOrgMemoryTurn } from '@canopy/desktop-shared/lib/org-memory';
 import {
+  claudeTerminalTurnStates,
+  isTerminalBackedClaudeTab,
+  isTerminalDrivenChat,
   persistedTabProvider,
   resolveTerminalDrivenChat,
 } from '../lib/terminal-driven-chat';
@@ -320,6 +330,7 @@ import {
   chatTabHasStarted,
   remoteAutoTurnOnRefusal,
   remoteModesRefusal,
+  remotePlanApprovalRefusal,
 } from '../lib/remote-chat-settings';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { formatAskUserAnswers } from '@canopy/desktop-shared/lib/ask-user-answers';
@@ -452,6 +463,8 @@ import type {
   ChatQueuePersistenceMutation,
   ChatQueuePersistenceWrite,
 } from './chat-queue-service';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import { remoteEditRefused } from './remote-edit-refusal';
 import {
   SHOW_VISUAL_TOOL_KEY,
   type StageVisualDocument,
@@ -2366,6 +2379,9 @@ function admittedSendRequest(
       : {}),
     ...(command.agentSent ? { agentSent: command.agentSent } : {}),
     ...(command.remoteInput === true ? { remoteInput: true } : {}),
+    ...(command.remoteInput === true && command.remoteSenderLabel
+      ? { remoteSenderLabel: command.remoteSenderLabel }
+      : {}),
     ...(command.agentSenderProvenance
       ? { agentSenderProvenance: command.agentSenderProvenance }
       : {}),
@@ -4453,6 +4469,10 @@ export class ChatStateService implements ChatStateCommandPort {
     this.inputDelivery = new ChatInputDeliveryCoordinator(
       {
         // Late-bound so repository spies installed after construction still apply.
+        getReceipt: (
+          ...args: Parameters<ChatStateRepositoryPort['getReceipt']>
+        ): ReturnType<ChatStateRepositoryPort['getReceipt']> =>
+          this.repository.getReceipt(...args),
         getRevision: (
           ...args: Parameters<ChatStateRepositoryPort['getRevision']>
         ): ReturnType<ChatStateRepositoryPort['getRevision']> =>
@@ -6727,7 +6747,18 @@ export class ChatStateService implements ChatStateCommandPort {
       if (inputLedger) {
         const durableMessages = runtime?.queuedMessages ?? [];
         const inMemoryIds = memoryQueueIds.get(tab.id) ?? new Set<string>();
+        let steerRestores = false;
         for (const row of inputLedger.rows) {
+          // A refused steer's restore goes back through its intent: another
+          // computer's row comes back held (CAN-8517).
+          if (
+            row.state === 'cancelled' &&
+            row.queueIntent &&
+            isSteerRestoreIntent(row.queueIntent.commandId)
+          ) {
+            steerRestores = true;
+            continue;
+          }
           // A paired computer's Queue goes back only under its live check. A
           // cancelled row whose check is gone or now refuses, or a cancelling
           // one with none (a restart), stays not sent (CAN-8457).
@@ -6806,6 +6837,15 @@ export class ChatStateService implements ChatStateCommandPort {
               ),
             );
         }
+        if (steerRestores)
+          void this.inputDelivery
+            .retryHeldSteerRestores({ ...scope, chatId: tab.id })
+            .catch((error: unknown) =>
+              logMainProcessWarn(
+                'Failed to restore a refused steer recovery found',
+                error,
+              ),
+            );
       }
     }
     // The transaction checks transcript timers before it can classify idle
@@ -7435,6 +7475,44 @@ export class ChatStateService implements ChatStateCommandPort {
         'conflict',
         { reason: 'This idempotency key was used with other parameters.' },
       );
+    }
+    if (receipt?.workflowSteerPending) {
+      if (
+        envelope.command.type === 'chat.steer_queued_message' &&
+        envelope.command.agentSteeringActor?.kind === 'pipeline' &&
+        receipt.entityId === envelope.command.chatId &&
+        receipt.agentSteeringActor &&
+        sameSender(
+          receipt.agentSteeringActor,
+          envelope.command.agentSteeringActor,
+        )
+      ) {
+        const target = { ...scope, chatId: envelope.command.chatId };
+        const attempt =
+          receipt.workflowSteerRestore ?? receipt.workflowSteerAttempt;
+        if (
+          !attempt ||
+          attempt.queuedMessageId === envelope.command.queuedMessageId
+        ) {
+          const outcome = receipt.workflowSteerRestore
+            ? await this.inputDelivery.restoreWorkflowSteer(
+                target,
+                receipt,
+                options.canCommitSend,
+              )
+            : await this.inputDelivery.settlePendingWorkflowSteer(
+                target,
+                receipt,
+              );
+          if (outcome)
+            return commandResult(
+              envelope,
+              await this.repository.getRevision(scope),
+              outcome,
+            );
+        }
+      }
+      throw workflowSteerPendingError();
     }
     if (receipt?.retryAttempt !== undefined)
       this.commandAttempts.set(envelope, receipt.retryAttempt);
@@ -10655,6 +10733,11 @@ export class ChatStateService implements ChatStateCommandPort {
     guard?: ChatQueueEntryGuard,
     /** The acting remote controller's pairing check (CAN-7877). */
     canCommit?: ChatPairingCheck,
+    /**
+     * Another computer's edit. A retained input keeps its agent's
+     * attribution, so another computer's text never lands in it (CAN-8585).
+     */
+    remoteEdit = false,
   ): Promise<'applied' | 'not_found' | 'conflict'> {
     assertChatPairingAuthorized(canCommit);
     assertUntrustedChatInput(request);
@@ -10718,6 +10801,7 @@ export class ChatStateService implements ChatStateCommandPort {
             'The retained terminal agent input is no longer editable.',
           );
         }
+        if (remoteEdit) throw remoteEditRefused();
         if (guard?.entryRevision !== undefined) {
           outcome = 'conflict';
           return [];
@@ -11102,8 +11186,15 @@ export class ChatStateService implements ChatStateCommandPort {
             !isInputLedger(ledger) ||
             ledger.epoch !== mutation.epoch ||
             !row ||
-            (!['cancelled', 'editing'].includes(row.state) &&
-              !(mutation.allowUncertain === true && row.state === 'uncertain'))
+            (mutation.steerAttemptId !== undefined
+              ? !['sending', 'uncertain'].includes(row.state) ||
+                row.currentAttemptId !== mutation.steerAttemptId
+              : !['cancelled', 'editing'].includes(row.state) &&
+                !(
+                  mutation.allowUncertain === true && row.state === 'uncertain'
+                )) ||
+            (mutation.intent !== undefined &&
+              row.queueIntent?.commandId !== mutation.intent)
           )
             throw new Error('The input is no longer available to queue');
           if (mutation.continuation) {
@@ -11358,7 +11449,10 @@ export class ChatStateService implements ChatStateCommandPort {
               mutationId:
                 mutation.type === 'agent-send-accepted'
                   ? `${mutation.commandResult.commandId}:agent-send-accepted`
-                  : mutation.commandResult.commandId,
+                  : mutation.type === 'restore-input' &&
+                      mutation.steerAttemptId !== undefined
+                    ? `${mutation.commandResult.commandId}:steer-rejected-${mutation.commandResult.retryAttempt}`
+                    : mutation.commandResult.commandId,
               commandResult: mutation.commandResult,
             }
           : { source: 'automation' }),
@@ -13621,6 +13715,29 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome = 'conflict';
             return [];
           }
+          // Only the one-window path this capability opens, after a stale
+          // request has answered conflict: a separate window's workflow
+          // launch clears its review with this same patch.
+          if (
+            options.oneWindowController === true &&
+            command.expectedPendingPlanExitRequestId !== undefined
+          ) {
+            reason = remotePlanApprovalRefusal(tab, command.patch);
+            if (reason !== null) {
+              outcome = 'rejected';
+              return [];
+            }
+            // A resumed chat keeps its old request ID with no review left:
+            // only a waiting, tracked plan can be resolved from here
+            // (CAN-8731).
+            if (
+              !tab.pendingPlanExit ||
+              tab.trackedPlanReviewStatus !== 'pending'
+            ) {
+              outcome = 'conflict';
+              return [];
+            }
+          }
           if (
             command.expectedPendingPlanExitRequestId !== undefined &&
             (command.patch.pendingPlanExit === null ||
@@ -14157,9 +14274,15 @@ export class ChatStateService implements ChatStateCommandPort {
             ...(options.agentSent !== undefined
               ? { agentSent: options.agentSent }
               : {}),
-            // Only main marks another computer's input (CAN-8335).
+            // Only main marks another computer's input (CAN-8335), and
+            // names it from this computer's pairing record (CAN-7947).
             ...(options.remoteInput === true
-              ? { remoteInput: true as const }
+              ? {
+                  remoteInput: true as const,
+                  ...(options.remoteSenderLabel
+                    ? { remoteSenderLabel: options.remoteSenderLabel }
+                    : {}),
+                }
               : {}),
           }
         : originalCommand;
@@ -14508,6 +14631,10 @@ export class ChatStateService implements ChatStateCommandPort {
     const tabBeforeAuthorization = stateBeforeAuthorization.tabsFile.tabs.find(
       (candidate) => candidate.id === command.chatId,
     );
+    // Another computer's send: web Remote Control or a paired main window
+    // (CAN-8704).
+    const remoteCaller =
+      options.canCommitSend !== undefined || options.remoteInput === true;
     // Settle the model, including one stored on the chat, before authorization
     // judges it and before the prompt is committed. Auto picks its own model,
     // except for a turn whose override names one.
@@ -14563,7 +14690,15 @@ export class ChatStateService implements ChatStateCommandPort {
       await this.authorizeSend({
         ...scope,
         tab: tabWithSendModel(tabBeforeAuthorization, command),
-        ...(command.agentSenderProvenance || implementation
+        // An implementation drives a managed terminal only from this
+        // computer's own windows; another computer's is held to the rule,
+        // unless it replays the link this chat already holds, which the
+        // commit answers without writing.
+        ...(command.agentSenderProvenance ||
+        (implementation &&
+          (!remoteCaller ||
+            tabBeforeAuthorization.trackedPlanImplementation?.userMessageId ===
+              command.userMessageId))
           ? { allowTrustedTerminal: true }
           : {}),
       });
@@ -14645,6 +14780,23 @@ export class ChatStateService implements ChatStateCommandPort {
     let implementationSource: PersistedChatTab['trackedPlanSource'];
     let previousPlanTracking: ChatTabMetadataPatch | undefined;
     let previousPlanReview: ChatTabMetadataPatch | undefined;
+    let terminalCheckedTab: PersistedChatTab | undefined;
+    // Another computer's implementation meets the terminal rule again as it
+    // commits, in case a managed terminal took the chat after authorization.
+    const terminalTurnState =
+      implementation && remoteCaller
+        ? await claudeTerminalTurnStates()
+        : undefined;
+    // Delivery types an implementation into a terminal-mode chat's terminal
+    // even before it starts, so that refuses it here too.
+    const terminalDrives = (tab: PersistedChatTab | undefined): boolean =>
+      terminalTurnState !== undefined &&
+      tab !== undefined &&
+      (isTerminalBackedClaudeTab(tab) ||
+        isTerminalDrivenChat(
+          tab,
+          terminalTurnState({ ...scope, chatId: tab.id }),
+        ));
     const commitSend = (): Promise<ChatStateCommit> =>
       this.repository.transactWith(
         scope,
@@ -14738,6 +14890,18 @@ export class ChatStateService implements ChatStateCommandPort {
                     'The message has no matching logical portal send receipt.',
                 }
               : { outcome: 'already_applied' };
+            return [];
+          }
+          // After the replay checks, so an accepted implementation replays as
+          // already applied. Read synchronously here, with no await before
+          // this commit writes the implementation link (CAN-8704).
+          terminalCheckedTab = tab;
+          if (terminalDrives(tab)) {
+            precommitResult = {
+              outcome: 'rejected',
+              reason:
+                'Terminal-backed chats cannot be driven from the revisioned renderer.',
+            };
             return [];
           }
           if (implementation) {
@@ -15028,11 +15192,16 @@ export class ChatStateService implements ChatStateCommandPort {
             ...expectedRevisionOption(envelope),
           },
           chatIds: [command.chatId],
-          ...(options.canCommitSend
+          ...(options.canCommitSend || terminalTurnState
             ? {
                 beforePublish: (): void => {
                   if (options.canCommitSend?.() === false)
                     throw new ChatSendAuthorizationRevokedError();
+                  // And once more as it publishes, after storage is prepared.
+                  if (terminalDrives(terminalCheckedTab))
+                    throw new ChatSendAuthorizationRevokedError(
+                      'Terminal-backed chats cannot be driven from the revisioned renderer.',
+                    );
                 },
               }
             : {}),
@@ -16676,9 +16845,15 @@ export class ChatStateService implements ChatStateCommandPort {
       guard?: ChatQueueEntryGuard,
       canCommit?: ChatPairingCheck,
     ] = canCommit ? [guard, canCommit] : guardArgs;
-    const lockActorArgs: [canCommit?: ChatPairingCheck] = canCommit
-      ? [canCommit]
-      : [];
+    // ...and its session, which owns the edit holds it takes (CAN-8548).
+    const holdOwner = canCommit ? options?.remoteHoldOwner : undefined;
+    const editActorArgs: [
+      guard?: ChatQueueEntryGuard,
+      canCommit?: ChatPairingCheck,
+      holdOwner?: string,
+    ] = canCommit ? [guard, canCommit, holdOwner] : guardArgs;
+    const lockActorArgs: [canCommit?: ChatPairingCheck, holdOwner?: string] =
+      canCommit ? [canCommit, holdOwner] : [];
     let queueResult: 'applied' | 'not_found' | 'busy' | 'conflict';
     if (command.type === 'chat.edit_queued_message') {
       queueResult = await queue.edit(
@@ -16698,12 +16873,26 @@ export class ChatStateService implements ChatStateCommandPort {
             : {}),
           ...(command.inputMode ? { inputMode: command.inputMode } : {}),
           ...(options?.remoteInput === true
-            ? { remoteInput: true as const }
+            ? {
+                remoteInput: true as const,
+                ...(options.remoteSenderLabel
+                  ? { remoteSenderLabel: options.remoteSenderLabel }
+                  : {}),
+              }
             : {}),
         },
         durableCommandResult,
-        envelope.origin === 'portal' ? 'preserve' : 'replace',
-        ...actorArgs,
+        // Another computer's text-only edit keeps the attachments this
+        // computer saved with the row; one that sends attachments sets them
+        // (CAN-8532).
+        envelope.origin === 'portal' ||
+          (options?.remoteInput === true &&
+            command.attachmentPaths === undefined &&
+            command.fileReferences === undefined &&
+            command.attachmentPromptContexts === undefined)
+          ? 'preserve'
+          : 'replace',
+        ...editActorArgs,
       );
     } else if (command.type === 'chat.move_queued_message') {
       queueResult = await queue.move(
@@ -16714,17 +16903,30 @@ export class ChatStateService implements ChatStateCommandPort {
         ...actorArgs,
       );
     } else if (command.type === 'chat.cancel_queued_message') {
-      queueResult = await queue.cancel(
-        { ...scope, chatId: command.chatId },
-        command.queuedMessageId,
-        durableCommandResult,
-        ...actorArgs,
-      );
+      queueResult =
+        options?.queueLiveRowsOnly === true
+          ? await queue.cancel(
+              { ...scope, chatId: command.chatId },
+              command.queuedMessageId,
+              durableCommandResult,
+              guard,
+              canCommit,
+              true,
+            )
+          : await queue.cancel(
+              { ...scope, chatId: command.chatId },
+              command.queuedMessageId,
+              durableCommandResult,
+              ...actorArgs,
+            );
     } else if (command.type === 'chat.steer_queued_message') {
+      const commandAttempt = this.commandAttempts.get(envelope);
       queueResult = await queue.steer(
         { ...scope, chatId: command.chatId },
         command.queuedMessageId,
-        durableCommandResult,
+        commandAttempt === undefined
+          ? durableCommandResult
+          : { ...durableCommandResult, commandAttempt },
         ...actorArgs,
       );
     } else if (command.type === 'chat.set_queued_message_edit_lock') {
@@ -16739,6 +16941,11 @@ export class ChatStateService implements ChatStateCommandPort {
           ...lockActorArgs,
         );
       } catch (error) {
+        // A refused remote hold keeps its code for the browser (CAN-8585).
+        if (
+          readErrorClassification(error)?.code === 'input.remote_edit_refused'
+        )
+          throw error;
         return commandResult(
           envelope,
           await this.repository.getRevision(scope),
@@ -16756,7 +16963,9 @@ export class ChatStateService implements ChatStateCommandPort {
         { ...scope, chatId: command.chatId },
         command.queuedMessageId,
         durableCommandResult,
-        ...actorArgs,
+        guard,
+        canCommit,
+        options?.releaseHold,
       );
     }
     if (queueResult === 'conflict')
@@ -17175,10 +17384,7 @@ export class ChatStateService implements ChatStateCommandPort {
           );
           const hasOtherActiveWork =
             runtimeActive ||
-            (isInputLedger(tab.inputDelivery) &&
-              tab.inputDelivery.rows.some((row) =>
-                ['sending', 'pending', 'cancelling'].includes(row.state),
-              )) ||
+            hasPendingInputWork(tab.inputDelivery) ||
             (runtime?.queuedMessageIds.length ?? 0) > 0 ||
             tab.pendingPlanExit !== undefined;
           if (hasOtherActiveWork || blockReason !== null) {
@@ -17427,10 +17633,7 @@ export class ChatStateService implements ChatStateCommandPort {
             );
             const hasOtherActiveWork =
               runtimeActive ||
-              (isInputLedger(tab.inputDelivery) &&
-                tab.inputDelivery.rows.some((row) =>
-                  ['sending', 'pending', 'cancelling'].includes(row.state),
-                )) ||
+              hasPendingInputWork(tab.inputDelivery) ||
               (runtime?.queuedMessageIds.length ?? 0) > 0 ||
               tab.pendingPlanExit !== undefined;
             if (hasOtherActiveWork || blockReason !== null) {

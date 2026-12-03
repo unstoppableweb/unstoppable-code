@@ -112,10 +112,6 @@ import {
   noteShownPairedChat,
 } from './chat/shown-paired-chat';
 import {
-  isWorktreeChatPage,
-  subscribeChatPanelVisibility,
-} from '@/lib/worktree-layout-prefs';
-import {
   isWorktreeSurfaceCovered,
   subscribeWorktreeSurfaceCover,
 } from '@/lib/worktreeSurfaceCover';
@@ -466,14 +462,13 @@ let disposeVisibleContextSync: (() => void) | null = null;
 
 /**
  * Entering a page that shows the selected task's chat is seeing it. App runs
- * this once the page's panels commit, so the chat panel's visibility is
- * current.
+ * this once the page's panels commit.
  */
 export function acknowledgeWorktreeChatPageEntry(
   previousPage: string,
   page: string,
 ): void {
-  if (!isWorktreeChatPage(page) || isWorktreeChatPage(previousPage)) return;
+  if (page !== 'main' || previousPage === 'main') return;
   useChatStore.getState().acknowledgeSelectedWorktreeAttention();
 }
 
@@ -524,22 +519,6 @@ export function initializeVisibleContextSync(): () => void {
         useChatStore.getState().acknowledgeSelectedWorktreeAttention();
     },
   );
-
-  // Re-evaluate when the chat panel is shown/hidden in kanban mode.
-  // `getVisibleWorktreeKey` returns null while the chat panel is hidden, so
-  // the visible context must update to keep unread/notification gating
-  // accurate when the user toggles the panel.
-  const unsubscribeChatPanelVisibility = subscribeChatPanelVisibility(() => {
-    const next = computeVisibleContext(useChatStore.getState());
-    if (
-      next.worktreeKey !== lastVisibleWorktreeKey ||
-      next.chatId !== lastVisibleChatId
-    ) {
-      lastVisibleWorktreeKey = next.worktreeKey;
-      lastVisibleChatId = next.chatId;
-      setVisibleContext(next.worktreeKey, next.chatId);
-    }
-  });
 
   // The legacy archive overlay covers the cowork panel grid, so opening or
   // closing it changes whether the selected work entry is actually visible.
@@ -600,7 +579,6 @@ export function initializeVisibleContextSync(): () => void {
     unsubscribeChatStore();
     unsubscribeAppAdvisorDockCover();
     unsubscribeNavigationStore();
-    unsubscribeChatPanelVisibility();
     unsubscribeStandaloneChatArchiveOverlay();
     disposeVisibleContextSync = null;
   };

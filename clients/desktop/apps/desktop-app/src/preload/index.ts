@@ -2554,6 +2554,8 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.environmentConfigSave, data),
   showOsNotification: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.osNotificationShow, request),
+  closeOsNotifications: (ids) =>
+    ipcRenderer.invoke(IPC_CHANNELS.osNotificationClose, ids),
   optInToOsNotifications: () =>
     ipcRenderer.invoke(IPC_CHANNELS.osNotificationOptIn),
   openOsNotificationSettings: () =>

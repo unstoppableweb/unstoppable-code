@@ -707,6 +707,7 @@ export function createTerminalStore(
     let recoveryAttempts = 0;
     let recoveryRetryAt = 0;
     let recoveryRevision = bucket.historyRevision ?? 0;
+    let healthyProbes = 0;
     const current = (): boolean =>
       active &&
       generation === currentGeneration &&
@@ -720,6 +721,7 @@ export function createTerminalStore(
     };
     historyObservers.set(key, observer);
     const refresh = async (): Promise<void> => {
+      let healthy = false;
       try {
         if (!current()) return;
         if (manualHistoryLoads.has(key)) return;
@@ -819,10 +821,27 @@ export function createTerminalStore(
             }
           }
         }
+        const settled = store.getState().worktrees[key];
+        healthy =
+          response.history?.status === 'available' &&
+          !historyHeld &&
+          settled !== undefined &&
+          !settled.historyUnavailable &&
+          !settled.historyHeld;
       } catch {
         // Keep the notice and the current terminal; nothing blocks user work.
       } finally {
-        if (current()) timer = setTimeout((): void => void refresh(), 2_000);
+        if (current()) {
+          // Repeated healthy replies back off to 30 s so idle panels stop
+          // probing every 2 s; a new outage then shows within 30 s. Anything
+          // else keeps the 2 s cadence.
+          healthyProbes = healthy ? healthyProbes + 1 : 0;
+          const delay = Math.min(
+            30_000,
+            2_000 * 2 ** Math.min(Math.max(healthyProbes - 2, 0), 4),
+          );
+          timer = setTimeout((): void => void refresh(), delay);
+        }
       }
     };
     void refresh();

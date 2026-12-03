@@ -167,6 +167,9 @@ export function hostQueueViewsToQueuedMessages(
     .filter((message) => !isInternalChatRequest(message))
     .map((message) => ({
       hostQueueEntryId: message.id,
+      ...(message.revision !== undefined
+        ? { hostQueueRevision: message.revision }
+        : {}),
       ...(message.supersedesUserMessageId !== undefined
         ? { supersedesUserMessageId: message.supersedesUserMessageId }
         : {}),
@@ -187,6 +190,10 @@ export function hostQueueViewsToQueuedMessages(
       ...(message.turnPhase ? { turnPhase: message.turnPhase } : {}),
       ...(message.waitingReason
         ? { waitingReason: message.waitingReason }
+        : {}),
+      ...(message.waitingReason === 'remote_held' &&
+      message.heldRemoteSenderLabel
+        ? { heldRemoteSenderLabel: message.heldRemoteSenderLabel }
         : {}),
       ...(message.retryable === true ? { retryable: true } : {}),
       ...(message.retryBlockedReason

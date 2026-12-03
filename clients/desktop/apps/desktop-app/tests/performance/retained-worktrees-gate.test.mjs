@@ -27,7 +27,12 @@ import {
 const SCENARIO = 'retained-worktrees-idle';
 const KEY = `${SCENARIO}.work.retained`;
 
-function phases({ staleReads = 0, focusReads = 0, idleCpu = 4 } = {}) {
+function phases({
+  staleReads = 0,
+  focusReads = 0,
+  idleCpu = 4,
+  idleListCommits = 0,
+} = {}) {
   return {
     idle: {
       seconds: 10,
@@ -35,7 +40,13 @@ function phases({ staleReads = 0, focusReads = 0, idleCpu = 4 } = {}) {
       metadataReadsPerSecond: 0,
       metadataCapturesPerSecond: 0,
       configReadsPerSecond: 0,
-      w5PerSecond: { 'read.worktrees.list': 0.1 },
+      metadataPerSecond: {},
+      w5PerSecond: {
+        'read.worktrees.list': 0.1,
+        ...(idleListCommits
+          ? { 'replace.worktrees': idleListCommits / 10 }
+          : {}),
+      },
     },
     // W5 reads live in the W5 rates, as in real runs; `metadata` holds only
     // config and recovery keys.
@@ -213,6 +224,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       'idle.metadataReads': 0,
       'idle.metadataCaptures': 0,
       'idle.configReads': 0,
+      'idle.listCommits': 0,
       'stale.perEvent.metadataReads': 3,
       'stale.perEvent.configReads': 0,
       'stale.perEvent.ipc.invoke.desktop:session-snapshot': 1,
@@ -536,9 +548,13 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     const gate = config();
     assert.deepEqual(
       gate.flags.map(({ metric, above }) => ({ metric, above })),
-      [{ metric: 'focus.perEvent.recoveryListReads', above: 1 }],
+      [
+        { metric: 'focus.perEvent.recoveryListReads', above: 1 },
+        { metric: 'idle.listCommits', above: 0 },
+      ],
     );
     assert.match(gate.flags[0].reason, /CAN-6934/);
+    assert.match(gate.flags[1].reason, /CAN-8628/);
     const { registry } = readWorkRatchetInputs();
     for (const flag of gate.flags)
       assert.equal(
@@ -604,6 +620,47 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     assert.deepEqual(
       { outcome: flag(missing).outcome, median: flag(missing).median },
       { outcome: 'missing', median: null },
+    );
+  });
+
+  it('warns, never fails, on any worktree list write in the settled idle window (CAN-8628)', () => {
+    const gate = config();
+    const listFlag = (writes) => {
+      const counts = writes.map((idleListCommits) =>
+        run(withStaleSignal(phases({ idleListCommits }))),
+      );
+      return judgeGate({ counts, config: gate, inputs: inputsFor(counts[0]) })
+        .flags[1];
+    };
+    assert.deepEqual(
+      {
+        outcome: listFlag([0, 0, 0]).outcome,
+        median: listFlag([0, 0, 0]).median,
+      },
+      { outcome: 'ok', median: 0 },
+    );
+    const written = listFlag([1, 1, 2]);
+    assert.deepEqual(
+      {
+        metric: written.metric,
+        outcome: written.outcome,
+        median: written.median,
+      },
+      { metric: 'idle.listCommits', outcome: 'flagged', median: 1 },
+    );
+    // A build without work counters counted nothing, which is not a zero.
+    const uncounted = [1, 2, 3].map(() => {
+      const counters = withStaleSignal(phases());
+      counters.idle.metadataPerSecond = null;
+      return run(counters);
+    });
+    assert.equal(
+      judgeGate({
+        counts: uncounted,
+        config: gate,
+        inputs: inputsFor(uncounted[0]),
+      }).flags[1].outcome,
+      'missing',
     );
   });
 
@@ -1038,6 +1095,15 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     );
     assert.equal(slow.passed, true);
     assert.deepEqual(slow.notes, ['candidate sample 1: unresponsive']);
+    // CAN-8628: list writes that never went quiet are kept and named.
+    const unquiet = side(cpus(STEADY), { statuses: ['unresponsive'] });
+    unquiet.scenarios[0].counters.retained = {
+      listQuiet: { measured: true, timedOut: true },
+    };
+    assert.deepEqual(judge(good(), unquiet).notes, [
+      'candidate sample 1: unresponsive',
+      'candidate sample 1: worktree list writes were not quiet before the idle window',
+    ]);
   });
 
   it('records the develop baseline only from a clean A/A run of one commit', () => {

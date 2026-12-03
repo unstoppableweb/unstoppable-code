@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { relative, sep } from 'node:path';
+import { types } from 'node:util';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   capturedWorktreeIdForCheckoutName,
@@ -10,15 +11,24 @@ import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktr
 import {
   createWorkerGitWorktreeWriteHandlers,
   WorkerGitScopeError,
+  type WorkerGitWorktreeAddMode,
   type WorkerGitWorktreeScope,
   type WorkerGitWorktreeWritePort,
 } from '@canopy/core-runtime/node/git';
 import {
   WORKER_GIT_GRANTS,
+  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
   type CanopyCallerDescriptor,
   type WorkerGitCheckoutScope,
+  type WorkerGitWorktreeAddParams,
 } from '@canopy/protocol/canopy-core';
-import { createWorktree, removeWorktree, pruneWorktrees } from '../lib/git';
+import {
+  createWorktree,
+  createWorktreeForExistingBranch,
+  createWorktreeFromStartPoint,
+  removeWorktree,
+  pruneWorktrees,
+} from '../lib/git';
 import {
   getWorkspaceWorktreesRootDir,
   getWorkspaceWorktreeRepoDir,
@@ -33,12 +43,18 @@ import { validateId } from '../lib/validation';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
+/** An add's options; a mode dispatches as revision 2 (CAN-4097 L5-1). */
+type WorktreeAddOptions = Pick<
+  WorkerGitWorktreeAddParams,
+  'backgroundPriority' | 'startPoint' | 'trackingRef' | 'existingBranch'
+>;
 export interface SourceChangeGit {
   createWorktree(
     this: void,
     repoPath: string,
     worktreePath: string,
     branch: string,
+    add?: WorktreeAddOptions,
   ): Promise<string>;
   removeWorktree(
     this: void,
@@ -68,17 +84,51 @@ function port(
     return worktreePath;
   };
   return {
-    add: (branch, backgroundPriority) =>
-      createWorktree(repoPath, target(), branch, { backgroundPriority }),
+    add: (branch, backgroundPriority, mode) =>
+      addWorktree(repoPath, target(), branch, backgroundPriority, mode),
     remove: () => removeWorktree(repoPath, target()),
     prune: () => pruneWorktrees(repoPath),
   };
+}
+/** Each mode runs the `createWorktree*` helper worktree create runs for it. */
+function addWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branch: string,
+  backgroundPriority: boolean | undefined,
+  mode: WorkerGitWorktreeAddMode | undefined,
+): Promise<string> {
+  if (mode === undefined)
+    return createWorktree(repoPath, worktreePath, branch, {
+      backgroundPriority,
+    });
+  // As worktree create passes them: its priority options or none.
+  const priority =
+    backgroundPriority === undefined ? {} : { backgroundPriority };
+  if (mode.kind === 'existingBranch')
+    return createWorktreeForExistingBranch(repoPath, worktreePath, branch, {
+      ...priority,
+      ...(mode.namespace === undefined ? {} : { namespace: mode.namespace }),
+    });
+  return createWorktreeFromStartPoint(
+    repoPath,
+    worktreePath,
+    branch,
+    mode.startPoint,
+    {
+      ...priority,
+      ...(mode.trackingRef === undefined
+        ? {}
+        : { trackingRef: mode.trackingRef }),
+    },
+  );
 }
 export function createDesktopWorktreeGitAdapter(): ReturnType<
   typeof createWorkerGitWorktreeWriteHandlers
 > {
   return createWorkerGitWorktreeWriteHandlers({
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    servesAddRevision: true,
     resolve: async (scope, _context, operation) => {
       try {
         validateId(scope.workspaceId, 'workspaceId');
@@ -221,9 +271,11 @@ export function sourceChangeGit(
         instruction(dispatcher, captured.scope),
       );
     } catch (error) {
+      // A native Git error from another realm is still the helper's own.
       if (
         error instanceof CanopyOperationError &&
-        error.runtimeCause instanceof Error
+        (error.runtimeCause instanceof Error ||
+          types.isNativeError(error.runtimeCause))
       )
         throw error.runtimeCause;
       throw error;
@@ -236,7 +288,7 @@ export function sourceChangeGit(
     caller: { ...caller, grants: [WORKER_GIT_GRANTS.worktreeWrite] },
   };
   return {
-    createWorktree: async (repoPath, worktreePath, branch) => {
+    createWorktree: async (repoPath, worktreePath, branch, add = {}) => {
       const scope = await scopeFor(worktreePath);
       repositories.set(repoPath, {
         workspaceId,
@@ -248,7 +300,16 @@ export function sourceChangeGit(
           (
             await runtime.instruction(
               'worker.git.worktree.add',
-              { scope, branch },
+              {
+                scope,
+                branch,
+                ...add,
+                ...(add.startPoint === undefined &&
+                add.trackingRef === undefined &&
+                add.existingBranch === undefined
+                  ? {}
+                  : { revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION }),
+              },
               options,
             )
           ).branch,

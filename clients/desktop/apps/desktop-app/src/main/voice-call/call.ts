@@ -7,7 +7,10 @@ import {
   type VoiceIceServer,
 } from '@canopy/protocol/remote-control';
 import type { VoiceMediaEvent } from '@canopy/desktop-shared/voice-call/media-channels';
-import { VOICE_MODE_HOME_HANDOVER_MS } from '@canopy/desktop-shared/voice-call/local-call';
+import {
+  VOICE_MODE_HOME_HANDOVER_MS,
+  type VoiceHomeSendOutcome,
+} from '@canopy/desktop-shared/voice-call/local-call';
 import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
 import type { AsrModelFiles, TtsModelFiles } from './config';
 import {
@@ -57,6 +60,21 @@ export interface VoiceModeAgent {
     handoffId: string,
     send: boolean,
   ): Promise<VoiceAgentTurn>;
+  /**
+   * Follows the message Home sent with the person's first turn in the chat
+   * it opened, sent at or after `sentAfter`; null while the chat doesn't
+   * show it yet.
+   */
+  follow(
+    target: VoiceChatTarget,
+    sessionId: string,
+    text: string,
+    sentAfter: number,
+  ): Promise<{
+    readonly handoffId: string;
+    readonly title: string;
+    readonly status: VoiceHandoffStatus;
+  } | null>;
   /** Null once core no longer follows the handoff (it said why already). */
   report(
     target: VoiceChatTarget,
@@ -100,9 +118,25 @@ export interface VoiceCallDeps {
 const ANSWER_TIMEOUT_MS = 15_000;
 const DISCONNECT_GRACE_MS = 15_000;
 const AUTHORIZATION_CHECK_MS = 5_000;
+/** How often a progress line queued while the person talked is retried. */
+const PENDING_SPEECH_MS = 1_000;
 const GREETING = "Hi, I'm listening.";
 /** Voice mode: failed progress checks in a row before it stops following. */
 const HANDOFF_REPORT_FAILURES = 10;
+/**
+ * Voice mode: how long after Home's turn was heard the call keeps looking
+ * for it in the chat it opened (a new worktree's chat can take a while).
+ */
+const HOME_FOLLOW_DEADLINE_MS = 60_000;
+/**
+ * Voice mode on Home: how long the call waits for the window to say whether
+ * Home's send of the first turn started. Home decides at once; a window that
+ * never says (it closed) counts as a blocked send.
+ */
+const HOME_SEND_REPORT_MS = 5_000;
+const HOME_SEND_STARTED_LINE = 'On it.';
+const HOME_SEND_BLOCKED_LINE =
+  "I couldn't start a chat for that. Check Home, then say it again.";
 
 /**
  * One phone call: a hidden media window holding the peer connection, the
@@ -129,6 +163,16 @@ export class VoiceCall {
   private target: VoiceChatTarget | null;
   /** Voice mode on Home: when the turn that starts its chat was heard. */
   private homeTurnAt: number | null = null;
+  /** Voice mode on Home: that turn, to follow once its chat opens. */
+  private homeTurnText: string | null = null;
+  /** Voice mode: looking for Home's turn in the chat it opened. */
+  private homeFollow: NodeJS.Timeout | null = null;
+  /**
+   * Voice mode on Home: settles the first turn's reply once the window says
+   * how Home's send went (CAN-8638).
+   */
+  private homeSendWaiter: ((outcome: VoiceHomeSendOutcome) => void) | null =
+    null;
   /** Voice mode: the handoffs it follows, by handoff ID. */
   private readonly following = new Map<string, NodeJS.Timeout>();
   private readonly endListeners = new Set<
@@ -150,7 +194,91 @@ export class VoiceCall {
    */
   retarget(target: VoiceChatTarget): void {
     if (this.ended || this.deps.agent === undefined) return;
+    const fromHome = this.target === null;
     this.target = target;
+    const text = this.homeTurnText;
+    const heardAt = this.homeTurnAt;
+    this.homeTurnText = null;
+    // Home sent the person's first turn as typed text to open this chat:
+    // follow its answer like a handoff, so the person hears it. A chat that
+    // opens after Home's wait lapsed didn't come from that turn.
+    if (
+      fromHome &&
+      text !== null &&
+      heardAt !== null &&
+      this.deps.timers.now() - heardAt <= VOICE_MODE_HOME_HANDOVER_MS
+    )
+      this.followHomeTurn(target, text, heardAt);
+  }
+
+  /**
+   * Voice mode on Home: the turn that should open a chat opened none within
+   * Home's wait (its send failed or was refused). Says so once, since "On
+   * it." promised an answer.
+   */
+  private checkHomeHandover(): void {
+    if (
+      this.target !== null ||
+      this.homeTurnText === null ||
+      this.homeTurnAt === null ||
+      this.deps.timers.now() - this.homeTurnAt <= VOICE_MODE_HOME_HANDOVER_MS
+    )
+      return;
+    this.homeTurnText = null;
+    this.conversation?.announce(
+      "I couldn't open a chat for that. Try saying it again.",
+    );
+  }
+
+  /**
+   * Voice mode on Home: the window says how Home's send of the first turn
+   * went (CAN-8638). The first turn's reply waits for this, so nothing
+   * promises an answer before the send started. A blocked send, now or
+   * after it started but before a chat opened, says so and makes the next
+   * turn Home's first again instead of "the chat's still opening".
+   */
+  homeSend(outcome: VoiceHomeSendOutcome): void {
+    if (this.ended || this.target !== null) return;
+    const waiter = this.homeSendWaiter;
+    if (waiter !== null) {
+      waiter(outcome);
+      return;
+    }
+    if (outcome === 'blocked' && this.homeTurnText !== null) {
+      this.clearHomeTurn();
+      this.conversation?.announce(HOME_SEND_BLOCKED_LINE);
+    }
+  }
+
+  private clearHomeTurn(): void {
+    this.homeTurnAt = null;
+    this.homeTurnText = null;
+  }
+
+  /** The reply to Home's first turn, once Home's send started or didn't. */
+  private awaitHomeSend(): Promise<VoiceAgentTurn> {
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      const settle = (outcome: VoiceHomeSendOutcome): void => {
+        if (this.homeSendWaiter !== settle) return;
+        this.homeSendWaiter = null;
+        if (timer !== null) this.deps.timers.clearTimeout(timer);
+        if (outcome === 'blocked') this.clearHomeTurn();
+        resolve({
+          say:
+            outcome === 'started'
+              ? // The answer follows once the chat's agent replies.
+                HOME_SEND_STARTED_LINE
+              : HOME_SEND_BLOCKED_LINE,
+          handoff: null,
+        });
+      };
+      this.homeSendWaiter = settle;
+      timer = this.deps.timers.setTimeout(
+        () => settle('blocked'),
+        HOME_SEND_REPORT_MS,
+      );
+    });
   }
 
   /** Voice mode's chat, for the service. */
@@ -301,13 +429,15 @@ export class VoiceCall {
                   const waiting =
                     this.homeTurnAt !== null &&
                     now - this.homeTurnAt < VOICE_MODE_HOME_HANDOVER_MS;
-                  if (!waiting) this.homeTurnAt = now;
-                  return Promise.resolve({
-                    say: waiting
-                      ? "One moment, the chat's still opening. Say that again once it's open."
-                      : 'Starting a chat with that.',
-                    handoff: null,
-                  });
+                  if (waiting)
+                    return Promise.resolve({
+                      say: "One moment, the chat's still opening. Say that again once it's open.",
+                      handoff: null,
+                    });
+                  this.homeTurnAt = now;
+                  this.homeTurnText = text;
+                  // Home sends this turn; what to say waits for how that went.
+                  return this.awaitHomeSend();
                 }
                 return agent.reply(target, this.callId, deps.newId(), text);
               },
@@ -392,6 +522,14 @@ export class VoiceCall {
         if (!this.owner.isAuthorized()) this.end('session_closed');
       }, AUTHORIZATION_CHECK_MS),
     );
+    // A handoff's result that arrived while the person talked plays once
+    // they stop, even when nothing else is said.
+    this.intervals.push(
+      deps.timers.setInterval(() => {
+        this.checkHomeHandover();
+        conversation.speakPending();
+      }, PENDING_SPEECH_MS),
+    );
     this.offOwnerGone = this.owner.onGone(() => this.end('session_closed'));
     return media;
   }
@@ -465,6 +603,10 @@ export class VoiceCall {
     this.offOwnerGone?.();
     this.offOwnerGone = null;
     this.tracker?.stop();
+    if (this.homeFollow !== null)
+      this.deps.timers.clearInterval(this.homeFollow);
+    this.homeFollow = null;
+    this.homeSendWaiter?.('blocked');
     for (const timer of this.following.values())
       this.deps.timers.clearInterval(timer);
     this.following.clear();
@@ -521,8 +663,10 @@ export class VoiceCall {
       case 'local-started':
         if (!this.connected) {
           this.connected = true;
+          // Voice mode opens quietly: the composer already says Listening…,
+          // so a spoken greeting only talks over the person's first words.
           this.deps.log('Voice call started on this computer');
-          this.conversation?.greet(GREETING);
+          this.conversation?.begin();
         }
         return;
       case 'failed':
@@ -545,6 +689,68 @@ export class VoiceCall {
     if (event.kind === 'handoff' && event.status === 'confirmed')
       this.confirmed.set(event.handoffId, event.title);
     this.push({ ...event, callId: this.callId });
+  }
+
+  /**
+   * Voice mode: finds the message Home sent in the chat it opened (the send
+   * may still be landing) and follows it through core.
+   */
+  private followHomeTurn(
+    target: VoiceChatTarget,
+    text: string,
+    heardAt: number,
+  ): void {
+    const agent = this.deps.agent;
+    if (agent === undefined) return;
+    if (this.homeFollow !== null)
+      this.deps.timers.clearInterval(this.homeFollow);
+    let attempts = 0;
+    let busy = false;
+    const stop = (): void => {
+      if (this.homeFollow !== null)
+        this.deps.timers.clearInterval(this.homeFollow);
+      this.homeFollow = null;
+    };
+    const attempt = async (): Promise<void> => {
+      if (this.ended) return;
+      // Checked on every tick, even while a slow read is still out, so a
+      // read that never returns still ends in a spoken line.
+      if (this.deps.timers.now() - heardAt > HOME_FOLLOW_DEADLINE_MS) {
+        stop();
+        this.deps.log('Voice mode could not find Home’s turn in its chat', {
+          attempts,
+        });
+        this.conversation?.announce(
+          "I can't follow that one from here. The answer will be in the chat.",
+        );
+        return;
+      }
+      if (busy) return;
+      busy = true;
+      attempts += 1;
+      try {
+        const handoff = await agent.follow(target, this.callId, text, heardAt);
+        if (this.ended || this.homeFollow === null) return;
+        if (handoff !== null) {
+          stop();
+          // Already finished (and spoken) in this session: nothing to follow.
+          if (handoff.status !== 'done' && handoff.status !== 'failed')
+            this.follow(handoff.handoffId, handoff.title);
+        }
+      } catch (error) {
+        // Counted like a miss; the chat may still be opening. The error's
+        // name only: messages can carry chat text.
+        this.deps.log('Voice mode Home follow failed', {
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      } finally {
+        busy = false;
+      }
+    };
+    this.homeFollow = this.deps.timers.setInterval(
+      () => void attempt(),
+      HANDOFF_POLL_MS,
+    );
   }
 
   /**

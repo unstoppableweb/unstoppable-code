@@ -44,6 +44,7 @@ import {
 } from '../client/paired-computer-connections';
 import type { HostBridge } from '../host/bridge-window';
 import { RemoteHostSession } from '../host/host-session';
+import type { HostClocks } from '../host/session-clock';
 import { RemoteUploadStore } from '../host/uploads';
 import { RemoteAccessStore } from '../remote-access-store';
 import type { LegacyPortalOptInRead } from '../legacy-portal-opt-in';
@@ -87,6 +88,9 @@ interface Harness {
   installs: string[];
   /** Every attempt record the host was given; null withdraws it. */
   attempts: Array<string | null>;
+  /** Holds the controller's frames at the relay until `release`. */
+  hold: () => void;
+  release: () => void;
   close: () => Promise<void>;
 }
 
@@ -95,6 +99,7 @@ async function harness(
   kind: DeviceKind = 'desktop',
   wrapCore: (core: RemoteCoreAccess) => RemoteCoreAccess = (core) => core,
   minIntervalMs = 0,
+  clock?: HostClocks,
 ): Promise<Harness> {
   let snapshot: DesktopUpdateSnapshot = {
     phase: 'downloaded',
@@ -172,8 +177,19 @@ async function harness(
     session: responder,
     kind,
     attributedDeviceId: responder.peerDeviceId,
-    createBridge: (): Promise<never> =>
-      Promise.reject(new Error('no bridge in this test')),
+    // A compatible hello warms the bridge, and a bridge that fails to start
+    // ends the session: this one starts and serves no tunneled call.
+    createBridge: (): Promise<HostBridge> =>
+      Promise.resolve({
+        getChatInterest: () => undefined,
+        window: null,
+        invoke: (): Promise<never> =>
+          Promise.reject(new Error('no tunneled calls in this test')),
+        post: (): void => undefined,
+        onPush: () => (): void => undefined,
+        onClosed: () => (): void => undefined,
+        destroy: (): void => undefined,
+      }),
     mainWindowPushes: { subscribe: (): (() => void) => (): void => undefined },
     uploads: new RemoteUploadStore(join(tmpdir(), 'remote-updates-uploads')),
     readFile: (): Promise<never> =>
@@ -187,6 +203,7 @@ async function harness(
     }),
     onClose: (): void => undefined,
     core: wrapCore(createRemoteCoreAccess(() => dispatcher)),
+    ...(clock ? { clock } : {}),
   });
   const events: unknown[] = [];
   const controller = new RpcPeer(initiator, {
@@ -207,6 +224,8 @@ async function harness(
     },
     installs,
     attempts,
+    hold: () => hub.hold(initiator.peerDeviceId),
+    release: () => hub.release(initiator.peerDeviceId),
     close: async () => {
       controller.close('closed');
       session.rpc.close('closed');
@@ -758,10 +777,11 @@ describe('updates over a remote session, across protocol versions', () => {
     expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
       ok: true,
     });
-    // Not a listed operation, and no channel, even one on the one-window list.
+    // Not an update operation, and no channel, even one on the one-window
+    // list: below the floor the compatible-hello gate refuses it (CAN-4182).
     expect(await call(controller, 'core.chat.list', {})).toMatchObject({
       ok: false,
-      error: { kind: 'capability_unavailable' },
+      error: { kind: 'failed_precondition', code: 'controller_incompatible' },
     });
     for (const channel of ['chat:get-state', 'update:get-state']) {
       await expect(
@@ -797,8 +817,274 @@ describe('updates over a remote session, across protocol versions', () => {
     await controller.request(REMOTE_METHODS.hello, { version: OLD_CONTROLLER });
     expect(await call(controller, 'core.chat.list', {})).toMatchObject({
       ok: false,
-      error: { kind: 'capability_unavailable' },
+      error: { kind: 'failed_precondition', code: 'controller_incompatible' },
     });
+  });
+});
+
+/*
+ * CAN-4182 PR 4: the per-call gate. A core operation beyond `core.update.*`
+ * needs a compatible hello that announced delivery expiries, and every such
+ * call or subscription carries an expiry on the host's session clock, checked
+ * before dispatch. No such operation is served yet, so a call that passes the
+ * gate reaches `capability_unavailable`.
+ */
+describe('the per-call gate for core operations beyond updates (CAN-4182)', () => {
+  const COMPATIBLE = { version: HOST_VERSION, expiries: true };
+  const SessionClockSchema = z.object({
+    reading: z.number(),
+    generation: z.number().int(),
+  });
+  let current: Harness | null = null;
+  afterEach(async () => {
+    await current?.close();
+    current = null;
+  });
+
+  /** A host whose wall and monotonic clocks the test moves. */
+  async function gated(): Promise<{
+    controller: RpcPeer;
+    sleep: (ms: number) => void;
+    tick: (ms: number) => void;
+    resume: () => void;
+    hold: () => void;
+    release: () => void;
+  }> {
+    const time = { wall: 1_000_000, monotonic: 5_000, resumes: 0 };
+    current = await harness(undefined, 'desktop', undefined, 0, {
+      wall: () => time.wall,
+      monotonic: () => time.monotonic,
+      resumes: () => time.resumes,
+    });
+    return {
+      controller: current.controller,
+      hold: current.hold,
+      release: current.release,
+      // A sleep: the wall clock runs on while the monotonic clock pauses.
+      sleep: (ms) => {
+        time.wall += ms;
+      },
+      tick: (ms) => {
+        time.wall += ms;
+        time.monotonic += ms;
+      },
+      // The system reports a resume from sleep.
+      resume: () => {
+        time.resumes += 1;
+      },
+    };
+  }
+
+  async function hello(
+    controller: RpcPeer,
+    params: unknown,
+  ): Promise<{ reading: number; generation: number }> {
+    const result = HelloResultSchema.parse(
+      await controller.request(REMOTE_METHODS.hello, params),
+    );
+    return SessionClockSchema.parse(result.clock);
+  }
+
+  async function stamped(
+    controller: RpcPeer,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<ReturnType<typeof CoreCallResultSchema.parse>> {
+    return CoreCallResultSchema.parse(
+      await controller.request(method, { version: 1, params: {}, ...params }),
+    );
+  }
+
+  it('refuses a compatible controller that did not announce expiries', async () => {
+    const { controller } = await gated();
+    await controller.request(REMOTE_METHODS.hello, { version: HOST_VERSION });
+    const refused = {
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'controller_incompatible' },
+    };
+    expect(await call(controller, 'core.chat.list', {})).toMatchObject(refused);
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreSubscribe, {
+        subscriptionKey: 'chats',
+        operation: 'core.chat.events',
+      }),
+    ).toMatchObject(refused);
+    // Its update operations stay reachable, with no expiry.
+    expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it('needs an expiry on the current clock generation, not yet passed', async () => {
+    const { controller, tick } = await gated();
+    const clock = await hello(controller, COMPATIBLE);
+
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'invalid_argument', code: 'expiry_required' },
+    });
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: clock.reading + 5_000, generation: clock.generation + 1 },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'stale_clock' },
+    });
+    // An expiry already past when the call arrives.
+    const expiry = { at: clock.reading + 1_000, generation: clock.generation };
+    tick(1_500);
+    for (const method of [
+      REMOTE_METHODS.coreCall,
+      REMOTE_METHODS.coreSubscribe,
+    ]) {
+      expect(
+        await stamped(controller, method, {
+          operation: 'core.chat.list',
+          subscriptionKey: 'late',
+          expiry,
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: 'deadline_exceeded', code: 'delivery_expired' },
+      });
+    }
+    // A live expiry passes the gate and meets the served check.
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: clock.reading + 60_000, generation: clock.generation },
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+  });
+
+  // The params check runs before the gate: a half-built stamp is a client bug,
+  // refused as an RPC error and never dispatched; the session keeps serving.
+  it('refuses an expiry missing a field before the gate', async () => {
+    const { controller } = await gated();
+    const clock = await hello(controller, COMPATIBLE);
+    await expect(
+      controller.request(REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        version: 1,
+        params: {},
+        expiry: { at: clock.reading + 60_000 },
+      }),
+    ).rejects.toBeInstanceOf(RpcRemoteError);
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: clock.reading + 60_000, generation: clock.generation },
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+  });
+
+  // A frame the relay held, or a resume replayed, reaches the same check on
+  // arrival: its expiry has passed by then, so it is never run.
+  it('refuses a delivery the relay held past its expiry', async () => {
+    const { controller, tick, hold, release } = await gated();
+    const clock = await hello(controller, COMPATIBLE);
+    hold();
+    const late = stamped(controller, REMOTE_METHODS.coreCall, {
+      operation: 'core.chat.list',
+      expiry: { at: clock.reading + 1_000, generation: clock.generation },
+    });
+    await flushRelay();
+    tick(1_500);
+    release();
+    expect(await late).toMatchObject({
+      ok: false,
+      error: { kind: 'deadline_exceeded', code: 'delivery_expired' },
+    });
+  });
+
+  it('starts a new clock generation after the host sleeps', async () => {
+    const { controller, sleep } = await gated();
+    const before = await hello(controller, COMPATIBLE);
+    sleep(60_000);
+
+    // The first request after the sleep already reads the new generation.
+    const after = SessionClockSchema.parse(
+      await controller.request(REMOTE_METHODS.sessionClock, {}),
+    );
+    expect(after.generation).toBeGreaterThan(before.generation);
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: before.reading + 60_000, generation: before.generation },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'stale_clock' },
+    });
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: after.reading + 60_000, generation: after.generation },
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    // An update call carries no expiry, so no sleep fails it.
+    sleep(60_000);
+    expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
+      ok: true,
+    });
+  });
+
+  // Where the monotonic clock counts through sleep (Windows), wall and
+  // monotonic agree, so only the system's resume event marks the sleep.
+  it('starts a new clock generation on a resume the clocks do not show', async () => {
+    const { controller, tick, resume } = await gated();
+    const before = await hello(controller, COMPATIBLE);
+    tick(60_000);
+    resume();
+
+    const after = SessionClockSchema.parse(
+      await controller.request(REMOTE_METHODS.sessionClock, {}),
+    );
+    expect(after.generation).toBe(before.generation + 1);
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: before.reading + 120_000, generation: before.generation },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'stale_clock' },
+    });
+  });
+
+  it('refuses a stamped call after a re-hello the host is incompatible with', async () => {
+    const { controller } = await gated();
+    const clock = await hello(controller, COMPATIBLE);
+    await controller.request(REMOTE_METHODS.hello, { version: OLD_CONTROLLER });
+    expect(
+      await stamped(controller, REMOTE_METHODS.coreCall, {
+        operation: 'core.chat.list',
+        expiry: { at: clock.reading + 60_000, generation: clock.generation },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'controller_incompatible' },
+    });
+  });
+
+  it('reads the new generation in a hello after the host sleeps', async () => {
+    const { controller, sleep } = await gated();
+    sleep(60_000);
+    // A session's clock starts at generation 1; the hello itself notices
+    // the sleep, so its reading is already on the next one.
+    const greeted = await hello(controller, COMPATIBLE);
+    expect(greeted.generation).toBe(2);
+    expect(
+      SessionClockSchema.parse(
+        await controller.request(REMOTE_METHODS.sessionClock, {}),
+      ),
+    ).toMatchObject({ generation: 2 });
   });
 });
 

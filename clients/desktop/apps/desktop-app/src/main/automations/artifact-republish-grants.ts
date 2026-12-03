@@ -1,6 +1,7 @@
 import {
   MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH,
   SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES,
+  SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
   type SharedArtifactAutoUpdateFailureCode,
 } from '@canopy/protocol/shared-artifacts';
 import type { SharedArtifactRepublishGrant } from '@canopy/protocol/canopy-core';
@@ -242,6 +243,9 @@ export function isArtifactRepublishBinding(
     record.grantId.length > 0 &&
     typeof record.artifactTitle === 'string' &&
     (record.refusedAt === undefined || typeof record.refusedAt === 'string') &&
+    (record.reselectionRequired === undefined ||
+      (record.reselectionRequired === true &&
+        typeof record.refusedAt === 'string')) &&
     (record.workflowContentHash === undefined ||
       typeof record.workflowContentHash === 'string')
   );
@@ -295,14 +299,22 @@ export function withDroppedGrants(
   return [...next.values()];
 }
 
+interface GrantRevocationAttempt {
+  readonly id: string;
+  readonly accountId: string;
+}
+
 export type GrantIssueOutcome =
   | {
       readonly ok: true;
       readonly binding: AutomationArtifactRepublishBinding;
+      readonly revocation?: GrantRevocationAttempt;
     }
   | {
       readonly ok: false;
       readonly failure: AutomationArtifactRepublishFailure;
+      readonly revocation?: GrantRevocationAttempt;
+      readonly preparationFailed?: true;
     };
 
 function failureOf(error: unknown): AutomationArtifactRepublishFailure {
@@ -324,12 +336,19 @@ export async function issueArtifactRepublishGrant(
     readonly name: string;
     readonly artifactId: string;
     readonly nonce: string;
+    readonly accountId: string;
     /** The workflow content the binding is for (CAN-8220). */
-    readonly workflowContentHash?: string;
+    readonly workflowContentHash: string | undefined;
+    readonly prepareGrantReplacement: (
+      grant: GrantRevocationAttempt,
+    ) => Promise<boolean>;
   },
 ): Promise<GrantIssueOutcome> {
+  let revocation: GrantRevocationAttempt | undefined;
   try {
     const account = await deps.requireAccount();
+    if (account.accountId !== input.accountId)
+      return { ok: false, failure: { kind: 'capability_unavailable' } };
     const client = deps.client(account);
     const { artifact } = await client.get({ artifactId: input.artifactId });
     const label = artifactRepublishGrantLabel(input.name);
@@ -344,6 +363,26 @@ export async function issueArtifactRepublishGrant(
     // A5: D5 returned this automation's active grant with its old label (a
     // rename). The label is fixed at creation, so revoke it, then create.
     if (grant.automation.label !== label) {
+      const previous = { id: grant.id, accountId: account.accountId };
+      let prepared: boolean;
+      try {
+        prepared = await input.prepareGrantReplacement(previous);
+      } catch (error) {
+        return {
+          ok: false,
+          failure: failureOf(error),
+          preparationFailed: true,
+        };
+      }
+      if (!prepared)
+        return {
+          ok: false,
+          failure: {
+            kind: 'failed_precondition',
+            code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+          },
+        };
+      revocation = previous;
       await client.grantRevoke({
         artifactId: input.artifactId,
         grantId: grant.id,
@@ -353,6 +392,7 @@ export async function issueArtifactRepublishGrant(
     }
     return {
       ok: true,
+      ...(revocation ? { revocation } : {}),
       binding: {
         version: 1,
         accountId: account.accountId,
@@ -365,7 +405,11 @@ export async function issueArtifactRepublishGrant(
       },
     };
   } catch (error) {
-    return { ok: false, failure: failureOf(error) };
+    return {
+      ok: false,
+      failure: failureOf(error),
+      ...(revocation ? { revocation } : {}),
+    };
   }
 }
 

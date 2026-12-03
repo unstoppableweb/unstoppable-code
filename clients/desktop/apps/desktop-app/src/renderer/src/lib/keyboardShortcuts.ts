@@ -55,7 +55,6 @@ export type CommandId =
   | 'open-ledger-panel'
   | 'open-cost-panel'
   | 'open-session-breakdown'
-  | 'navigate-overview'
   | 'navigate-worktrees'
   | 'navigate-chat'
   | 'navigate-pipelines'
@@ -618,14 +617,6 @@ export const COMMAND_DEFINITIONS: CommandDefinition[] = [
     allowCoworkSelection: true,
     requiresActiveChatTab: true,
     requiresActiveConversationTab: true,
-  },
-  {
-    id: 'navigate-overview',
-    title: 'Open Overview',
-    category: 'navigation',
-    keywords: ['overview', 'home', 'dashboard'],
-    shortcut: formatShortcutHint('navigate-overview'),
-    page: 'overview',
   },
   {
     id: 'navigate-worktrees',

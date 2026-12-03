@@ -84,6 +84,9 @@ export interface UsePipelineEditorReturn {
   ) => void;
 
   replaceEntirePipeline: (newPipeline: Pipeline) => void;
+  /** Changes synchronously when a draft mutation is queued. */
+  getDraftRevision: () => number;
+  discardChanges: (baseline: Pipeline, info?: PipelineInfo) => Pipeline;
 
   canUndo: boolean;
   canRedo: boolean;
@@ -210,6 +213,11 @@ export function usePipelineEditor({
   const pastRef = useRef<Pipeline[]>([]);
   const futureRef = useRef<Pipeline[]>([]);
   const [historyRevision, setHistoryRevision] = useState(0);
+  const draftRevisionRef = useRef(0);
+  const getDraftRevision = useCallback(
+    (): number => draftRevisionRef.current,
+    [],
+  );
 
   // Baseline for dirty tracking (last saved state)
   const baselineRef = useRef<string>('');
@@ -330,6 +338,7 @@ export function usePipelineEditor({
   // Apply a mutation to the pipeline
   const applyMutation = useCallback(
     (mutator: (p: Pipeline) => Pipeline): void => {
+      draftRevisionRef.current += 1;
       setPipeline((prev: Pipeline | null): Pipeline | null => {
         if (!prev) return prev;
         pushHistory(prev);
@@ -593,6 +602,7 @@ export function usePipelineEditor({
   const canRedo: boolean = futureRef.current.length > 0;
 
   const undo = useCallback((): void => {
+    draftRevisionRef.current += 1;
     setPipeline((current: Pipeline | null): Pipeline | null => {
       if (!current || pastRef.current.length === 0) return current;
       const prev = pastRef.current[pastRef.current.length - 1];
@@ -604,6 +614,7 @@ export function usePipelineEditor({
   }, []);
 
   const redo = useCallback((): void => {
+    draftRevisionRef.current += 1;
     setPipeline((current: Pipeline | null): Pipeline | null => {
       if (!current || futureRef.current.length === 0) return current;
       const next = futureRef.current[futureRef.current.length - 1];
@@ -647,6 +658,39 @@ export function usePipelineEditor({
   const clearScheduleRefusal = useCallback((): void => {
     scheduleRefusalRef.current = undefined;
   }, []);
+  const discardChanges = useCallback(
+    (baseline: Pipeline, info?: PipelineInfo): Pipeline => {
+      draftRevisionRef.current += 1;
+      // Step setup drafts are keyed by step object. Restoring fresh objects
+      // keeps a parked draft from attaching to a restored step.
+      const restored = {
+        ...baseline,
+        jobs: Object.fromEntries(
+          Object.entries(baseline.jobs).map(([id, job]) => [
+            id,
+            { ...job, steps: job.steps.map((step) => ({ ...step })) },
+          ]),
+        ),
+      };
+      if (info !== undefined) {
+        if (!info.readonly) delete restored.readonly;
+        baselineRef.current = JSON.stringify(restored);
+        savedPipelineRef.current = restored;
+        persistedIdRef.current = info.id;
+        setPipelineInfo(info);
+        setSelection({ type: 'none' });
+      }
+      setPipeline(restored);
+      pastRef.current = [];
+      futureRef.current = [];
+      deferredRetitleRef.current = [];
+      lastSaveErrorRef.current = null;
+      setError(null);
+      clearScheduleRefusal();
+      return restored;
+    },
+    [clearScheduleRefusal],
+  );
   // Save
   const save = useCallback(
     async (
@@ -768,6 +812,7 @@ export function usePipelineEditor({
 
   const adoptSaved = useCallback(
     (savedPipeline: Pipeline, info: PipelineInfo, shown?: Pipeline): void => {
+      draftRevisionRef.current += 1;
       setError(null);
       // Set directly, never as an edit, so Undo can't bring back the draft
       // it replaces.
@@ -851,6 +896,8 @@ export function usePipelineEditor({
     moveStepBetweenJobs,
 
     replaceEntirePipeline,
+    getDraftRevision,
+    discardChanges,
 
     canUndo,
     canRedo,

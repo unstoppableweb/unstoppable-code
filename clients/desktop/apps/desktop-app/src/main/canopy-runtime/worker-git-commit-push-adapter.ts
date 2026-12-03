@@ -23,7 +23,7 @@ import {
   resolveRefSha,
 } from '../lib/git';
 import { withGitHubPushAuthFailure } from '../lib/github-push';
-import { desktopWorkerGitBranchWriteHost } from './worker-git-adapter';
+import { resolveSyncWriteCheckout } from './worker-git-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 export interface WorkerGitCommitPushDispatcher {
@@ -115,8 +115,7 @@ export function desktopGitCommitPushPort(repoPath: string): GitCommitPushPort {
 
 export const desktopWorkerGitCommitPushHost: WorkerGitCommitPushHost<string> = {
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  resolveCheckout: (scope, context) =>
-    desktopWorkerGitBranchWriteHost.resolveCheckout(scope, context),
+  resolveCheckout: (scope) => resolveSyncWriteCheckout(scope),
   port: (repoPath) => desktopGitCommitPushPort(repoPath),
 };
 

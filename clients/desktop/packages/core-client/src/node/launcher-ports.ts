@@ -1,7 +1,7 @@
 // Host-injected stand-ins for the C5 startup claim and C2c supervised launch;
 // replace with their contracts once those land.
 import type { CanopyDaemonProcessInspector } from './daemon-ports';
-import type { CanopyClaimCause } from './daemon-refusal';
+import type { CanopyClaimCause, CanopyGuardHolder } from './daemon-refusal';
 
 /** Opaque, unique token per acquisition; never reused, retained on adoption. */
 export type CanopyStartupClaimHandle = object;
@@ -20,6 +20,8 @@ export type CanopyStartupClaimAcquisition =
       readonly cause?: CanopyClaimCause;
       /** Raw errno name; the launcher allowlists it before it crosses. */
       readonly errno?: string;
+      /** With `stale_guard`: what held the guard; absent from older ports. */
+      readonly guardHolder?: CanopyGuardHolder;
     };
 
 export interface CanopyStartupClaimPort {

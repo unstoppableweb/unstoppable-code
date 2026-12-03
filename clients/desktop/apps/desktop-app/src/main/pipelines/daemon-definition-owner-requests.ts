@@ -12,7 +12,7 @@ import {
   getStoredPipelineText,
   readStoredPipelineIndexStatus,
   readStoredPipelinePresence,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import {
   readSharedItemSubscriptionLedger,
   recordSharedItemLocalUninstall,
@@ -31,6 +31,7 @@ import {
   type DaemonPipelineOwnerAnswer,
 } from './daemon-pipeline-owner';
 import {
+  claimPendingDefinitionOwner,
   clearDefinitionOwnerInFlight,
   isDefinitionOwnerInFlight,
   markDefinitionOwnerInFlight,
@@ -159,18 +160,31 @@ async function applyEffects(
  * before its commit (CAN-7507). A key with no owner registered in this
  * owner session, such as another client's write, records nothing. A save
  * that can't be shown durable refuses the write for a same-key resend, so
- * nothing is committed without its owner.
+ * nothing is committed without its owner. An agent write, an edit included,
+ * is only marked pending here, as an in-process marker write is before its
+ * commit: its content is refused for runs until main records its author
+ * once it answers, and a person's approval stays until then. Main takes
+ * the mark back when the daemon refuses the commit. A person's write has
+ * only its owner recorded here.
  */
 function recordPendingOwner(ownerKey: string, definitionId: string): void {
   const pending = pendingDefinitionOwner(ownerKey);
   if (!pending) return;
+  const agentWrite = pending.agentAuthor !== null;
+  if (!agentWrite && pending.owner === undefined) return;
   markDefinitionOwnerInFlight(definitionId);
-  const outcome = recordUserPipelineOwnerReported(
+  const { outcome, wasPending } = recordUserPipelineOwnerReported(
     definitionId,
-    pending.owner,
-    pending.agentAuthor,
+    { owner: pending.owner, ...(agentWrite && { markPending: true }) },
   );
-  if (outcome === 'written') return;
+  if (outcome === 'written') {
+    if (agentWrite)
+      claimPendingDefinitionOwner(ownerKey, {
+        definitionId,
+        markedPending: !wasPending,
+      });
+    return;
+  }
   clearDefinitionOwnerInFlight(definitionId);
   throw new PipelineDefinitionSourceError(
     'core.pipeline.sourceUnavailable',

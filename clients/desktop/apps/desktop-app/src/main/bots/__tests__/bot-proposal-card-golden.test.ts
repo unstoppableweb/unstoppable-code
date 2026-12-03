@@ -57,9 +57,11 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   deriveBotProposalCardModel,
+  type BotProposalCardModel,
   type BotProposalCardSource,
 } from '@canopy/ui-shared/components/bots/bot-proposal-card-model';
 import {
+  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   projectIdForBotId,
   type BotId,
@@ -75,8 +77,11 @@ import {
   type BotRegistryStore,
 } from '../registry-store';
 import { createBotVisibility } from '../visibility';
+import { createBotArchiveService } from '../archive';
+import { createBotDeletionService } from '../deletion';
 import {
   createBotProposalStore,
+  type BotProposalChange,
   type BotProposalRecord,
   type BotProposalStore,
   type BotProposer,
@@ -183,8 +188,42 @@ function fixture(): Fixture {
     isEnabled: () => gate.enabled,
     projectExists,
   });
+  // BOTS-27: `core.bots.delete` runs the Bot deletion owner over this
+  // registry. These Bots have no activity, Tasks or schedules to stop, so a
+  // delete archives the Bot, then tombstones it.
+  const archive = createBotArchiveService({
+    store: registry,
+    isEnabled: () => gate.enabled,
+    log: () => undefined,
+    beginStops: () => [],
+  });
+  const deletion = createBotDeletionService({
+    store: registry,
+    archive,
+    isEnabled: () => gate.enabled,
+    log: () => undefined,
+    hasRunningTurns: () => Promise.resolve(false),
+    listTasks: () => Promise.resolve([]),
+    archiveTask: () => Promise.resolve(),
+    tombstone: (botId, revision) =>
+      registry.delete(botId, revision, {
+        scope: randomUUID().replaceAll('-', '').padEnd(64, '0'),
+        fingerprint: String(revision).padStart(64, '0'),
+      }),
+    markSchedulesDeleted: () => Promise.resolve([]),
+    clearSchedulesDeletedReason: () => Promise.resolve(),
+    countArchivedEntries: () => Promise.resolve(0),
+    retentionDays: () => Promise.resolve(30),
+    removeBotFiles: () => Promise.resolve(),
+  });
   const runtime = createDesktopRuntime({
-    botsHost: { store: registry, visibility, postCreate: [] },
+    botsHost: {
+      store: registry,
+      visibility,
+      postCreate: [],
+      archive,
+      deletion,
+    },
   });
   const hooks = { crashAfterBotWrite: false };
   type Runtime = ReturnType<typeof createDesktopRuntime>;
@@ -654,6 +693,114 @@ describe('Bot proposal card route (CAN-8133)', () => {
     expect(f.delivered).toHaveLength(1);
   });
 
+  it('a new-Bot card shows its description as one plain line and a Sidebar row only off the default; an update keeps its labelled rows (CAN-8707)', async () => {
+    const f = fixture();
+    const h = f.handlers(trustAll);
+    const card = async (
+      draft: Record<string, unknown>,
+    ): Promise<ReturnType<typeof deriveBotProposalCardModel>> => {
+      const { proposalId } = await f.service.propose({
+        proposer: chat,
+        change: {
+          kind: 'create',
+          draft: { name: `Bot ${randomUUID().slice(0, 8)}`, ...draft },
+        },
+      });
+      return deriveBotProposalCardModel(
+        (await h.get(event, {
+          chatId: 'c1',
+          proposalId,
+        })) as BotProposalCardSource,
+        { pending: null, error: null },
+        f.state.now,
+      );
+    };
+    const labels = (model: { rows: readonly { label: string }[] }): string[] =>
+      model.rows.map((row) => row.label);
+
+    const plain = await card({
+      description: 'Turns rough notes into a checklist.',
+      pins: [PROJECT],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    expect(plain.summary).toBe('Turns rough notes into a checklist.');
+    expect(labels(plain)).toEqual(['Pinned to']);
+
+    expect(await card({})).toMatchObject({ summary: null, rows: [] });
+
+    expect((await card({ showInSidebar: false })).rows).toContainEqual({
+      label: 'Sidebar',
+      value: 'Hide from the sidebar',
+    });
+    expect((await card({ pinnedToTop: true })).rows).toContainEqual({
+      label: 'Sidebar',
+      value: 'Keep at the top',
+    });
+
+    const docs = await f.createBot('Docs');
+    const { proposalId: update } = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: docs.botId,
+        expectedRevision: docs.revision,
+        patch: {
+          description: 'Writes the docs.',
+          showInSidebar: true,
+          pinnedToTop: false,
+        },
+      },
+    });
+    const changes = deriveBotProposalCardModel(
+      (await h.get(event, {
+        chatId: 'c1',
+        proposalId: update,
+      })) as BotProposalCardSource,
+      { pending: null, error: null },
+      f.state.now,
+    );
+    expect(changes.summary).toBeNull();
+    expect(changes.rows).toEqual([
+      { label: 'Description', value: 'Writes the docs.' },
+      { label: 'Sidebar', value: 'Show in the sidebar, not at the top' },
+    ]);
+  });
+
+  it('only an accepted create asks the chat to offer a first job; an update, a decline and a refusal keep their guidance (CAN-8700)', async () => {
+    const f = fixture();
+    const h = f.handlers(trustAll);
+    const created = await propose(f, 'Twin');
+    const clash = await propose(f, 'Twin');
+    const declined = await propose(f, 'Later');
+    const docs = await f.createBot('Docs');
+    const update = await proposeUpdate(f, docs, { name: 'Docs 2' });
+    for (const [proposalId, answer] of [
+      [created, 'accept'],
+      [clash, 'accept'],
+      [declined, 'decline'],
+      [update, 'accept'],
+    ] as const)
+      await h.answer(event, { chatId: 'c1', proposalId, answer });
+    await f.restartDelivery().flush();
+    const firstJob = 'accepted create: the new Bot exists now';
+    expect(
+      f.delivered.map((m) => [m.text, m.hiddenContextText.includes(firstJob)]),
+    ).toEqual([
+      ['Bot created: Twin', true],
+      ['Bot proposal not applied: a Bot with that name already exists', false],
+      ['Bot proposal declined: Later', false],
+      ['Bot changes applied: Docs 2', false],
+    ]);
+    const createNotice = f.delivered[0]?.hiddenContextText ?? '';
+    // A question first; the hand-off reuses bots.send_message after a fresh bots.get.
+    expect(createNotice).toContain('do not send, start or create anything');
+    expect(createNotice).toContain('bots.list');
+    expect(createNotice).toContain('read each target Bot again with bots.get');
+    expect(createNotice).toContain('bots.send_message');
+    expect(createNotice).toContain('accepted: the change is done');
+  });
+
   it('an update whose Bot was deleted is refused as unknown_bot and offers only Not now', async () => {
     const f = fixture();
     const h = f.handlers(trustAll);
@@ -699,6 +846,200 @@ describe('Bot proposal card route (CAN-8133)', () => {
     expect((await f.list()).map((b) => b.name)).toEqual(
       expect.not.arrayContaining(['Docs 2']),
     );
+  });
+
+  it('a pins and sidebar card offers Don’t ask again; with it checked, later such cards for that Bot read Changes applied (CAN-8702)', async () => {
+    const f = fixture();
+    const h = f.handlers(trustAll);
+    const docs = await f.createBot('Docs');
+    const pinsChange = (bot: BotRecord): BotProposalChange => ({
+      kind: 'update',
+      botId: bot.botId,
+      expectedRevision: bot.revision,
+      patch: { pins: { add: [PROJECT] } },
+    });
+    const model = (view: unknown, local = {}): BotProposalCardModel =>
+      deriveBotProposalCardModel(
+        view as BotProposalCardSource,
+        { pending: null, error: null, ...local },
+        f.state.now,
+      );
+    // A rename has no checkbox, and the checkbox sent with it applies nothing.
+    const rename = await proposeUpdate(f, docs, { name: 'Docs 2' });
+    const renameView = await h.get(event, { chatId: 'c1', proposalId: rename });
+    expect(model(renameView).dontAskAgain).toBeNull();
+    const botWrites = f.state.botWrites;
+    expect(
+      await h.answer(event, {
+        chatId: 'c1',
+        proposalId: rename,
+        answer: 'accept',
+        dontAskAgain: true,
+      }),
+    ).toMatchObject({ error: null, view: { state: 'open', refusal: null } });
+    expect(f.state.botWrites).toBe(botWrites);
+    // Only with Apply: a decline carrying it is not a valid answer.
+    await expect(
+      h.answer(event, {
+        chatId: 'c1',
+        proposalId: rename,
+        answer: 'decline',
+        dontAskAgain: true,
+      }),
+    ).rejects.toThrow(/Invalid/);
+
+    // The pins card: unchecked by default, labelled as on the ticket.
+    const first = (
+      await f.service.propose({ proposer: chat, change: pinsChange(docs) })
+    ).proposalId;
+    const firstView = await h.get(event, { chatId: 'c1', proposalId: first });
+    expect(model(firstView).dontAskAgain).toEqual({
+      label: "Don't ask again for pin and sidebar changes",
+      checked: false,
+      disabled: false,
+    });
+    expect(model(firstView, { dontAskAgain: true }).dontAskAgain?.checked).toBe(
+      true,
+    );
+    // The Bot changes before Apply; the pins still apply.
+    await f.editBot(docs, 'edited by the person');
+    const applied = await h.answer(event, {
+      chatId: 'c1',
+      proposalId: first,
+      answer: 'accept',
+      dontAskAgain: true,
+    });
+    expect(applied).toMatchObject({ error: null, view: { state: 'accepted' } });
+    expect(model(applied.view)).toMatchObject({
+      message: 'Changes applied.',
+      dontAskAgain: null,
+    });
+
+    // The next pins and sidebar proposal for this Bot is applied already.
+    const next = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: docs.botId,
+        expectedRevision: docs.revision,
+        patch: { showInSidebar: false },
+      },
+    });
+    expect(next.applied).not.toBeNull();
+    const nextView = await h.get(event, {
+      chatId: 'c1',
+      proposalId: next.proposalId,
+    });
+    expect(nextView).toMatchObject({
+      state: 'accepted',
+      appliedWithoutAsking: true,
+    });
+    expect(model(nextView)).toMatchObject({
+      phase: 'accepted',
+      message:
+        'Changes applied without asking. You can turn this off in Bot settings.',
+      actions: [],
+      dontAskAgain: null,
+    });
+    expect(
+      (await f.list()).find((bot) => bot.botId === docs.botId)?.showInSidebar,
+    ).toBe(false);
+  });
+
+  it('the default Bot’s pins and sidebar card has no Don’t ask again, and the checkbox sent anyway saves nothing (CAN-8702)', async () => {
+    const f = fixture();
+    const h = f.handlers(trustAll);
+    const proposed = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: APP_ADVISOR_BOT_ID,
+        expectedRevision: 0,
+        patch: { showInSidebar: false },
+      },
+    });
+    expect(proposed.applied).toBeNull();
+    const view = await h.get(event, {
+      chatId: 'c1',
+      proposalId: proposed.proposalId,
+    });
+    expect(view).toMatchObject({ state: 'open', noStandingChoice: true });
+    const model = deriveBotProposalCardModel(
+      view as BotProposalCardSource,
+      { pending: null, error: null, dontAskAgain: true },
+      f.state.now,
+    );
+    expect(model.phase).toBe('open');
+    expect(model.dontAskAgain).toBeNull();
+    // A crafted answer with the checkbox is refused before any write.
+    const botWrites = f.state.botWrites;
+    expect(
+      await h.answer(event, {
+        chatId: 'c1',
+        proposalId: proposed.proposalId,
+        answer: 'accept',
+        dontAskAgain: true,
+      }),
+    ).toMatchObject({ view: { state: 'open' } });
+    expect(f.state.botWrites).toBe(botWrites);
+    expect(await f.service.readAutoApply(APP_ADVISOR_BOT_ID)).toBe(false);
+    // A custom Bot's card still offers it.
+    const docs = await f.createBot('Docs');
+    const custom = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: docs.botId,
+        expectedRevision: docs.revision,
+        patch: { showInSidebar: false },
+      },
+    });
+    const customView = await h.get(event, {
+      chatId: 'c1',
+      proposalId: custom.proposalId,
+    });
+    expect(customView).not.toHaveProperty('noStandingChoice');
+    expect(
+      deriveBotProposalCardModel(
+        customView as BotProposalCardSource,
+        { pending: null, error: null },
+        f.state.now,
+      ).dontAskAgain,
+    ).not.toBeNull();
+  });
+
+  it('a pins card refused because the Bot changed during Apply offers Apply again (CAN-8702)', () => {
+    const view: BotProposalCardSource = {
+      kind: 'update',
+      state: 'open',
+      botName: 'Docs',
+      pinsAdded: ['One'],
+      pinsRemoved: [],
+      expiresAt: new Date(Date.UTC(2030, 0, 1)).toISOString(),
+      acceptInterrupted: false,
+      refusal: 'revision_conflict',
+    };
+    const model = deriveBotProposalCardModel(
+      view,
+      { pending: null, error: null },
+      Date.UTC(2026, 10, 27),
+    );
+    expect(model.message).toBe(
+      'This Bot changed while the changes were being applied. Apply them again.',
+    );
+    expect(model.actions.map((action) => action.answer)).toEqual([
+      'decline',
+      'accept',
+    ]);
+    expect(model.dontAskAgain).not.toBeNull();
+    // A rename refused the same way keeps only Not now.
+    const rename = deriveBotProposalCardModel(
+      { ...view, name: 'Docs 2', pinsAdded: [] },
+      { pending: null, error: null },
+      Date.UTC(2026, 10, 27),
+    );
+    expect(rename.actions.map((action) => action.answer)).toEqual(['decline']);
+    expect(rename.dontAskAgain).toBeNull();
   });
 
   it("only the live main frame of this computer's app window is admitted", async () => {

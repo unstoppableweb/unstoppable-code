@@ -116,7 +116,11 @@ import {
   IPC_CHANNELS,
   type FileAnnotationDocument,
 } from '@canopy/desktop-shared/types';
-import { ANNOTATION_ERROR_CODES } from '@canopy/protocol/canopy-core';
+import {
+  ANNOTATION_DOCUMENT_RESOURCE,
+  ANNOTATION_ERROR_CODES,
+} from '@canopy/protocol/canopy-core';
+import { AppErrorSchema } from '@canopy/protocol/app-errors';
 import { annotationCaller } from '../canopy-runtime/annotation-legacy-projection';
 import { createDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { agentCoreOperations } from '../canopy-tools/agent-core-operations';
@@ -617,9 +621,18 @@ describe('useFileComments after a rejected save (file_annotations)', () => {
     act(() => current().addComment(anchor, 'Ours second.'));
     await settle();
 
-    expect(resolveIpcOperationFailure(rejections[0])?.code).toBe(
-      ANNOTATION_ERROR_CODES.REVISION_CONFLICT,
-    );
+    // A stale edit keeps its refresh advice and stays Something went wrong,
+    // never a generic Try again; the hook replays it once, itself.
+    expect(resolveIpcOperationFailure(rejections[0])).toEqual({
+      status: 'conflict',
+      code: ANNOTATION_ERROR_CODES.REVISION_CONFLICT,
+      retry: { kind: 'after_refresh', resource: ANNOTATION_DOCUMENT_RESOURCE },
+    });
+    expect(
+      AppErrorSchema.parse(
+        resolveIpcAppError(Reflect.get(Object(rejections[0]), 'message')),
+      ),
+    ).toMatchObject({ code: 'app.unexpected' });
     await expectReplayedOverTheirs(projectId);
   });
 

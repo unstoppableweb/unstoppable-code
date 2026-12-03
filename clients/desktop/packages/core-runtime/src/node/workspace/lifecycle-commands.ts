@@ -198,6 +198,29 @@ export function isCoreWorkspaceLifecycleCaller(
   );
 }
 
+/**
+ * CAN-8697: a Bot or the Orchestrator running an App Advisor action in this
+ * desktop's main process for the local desktop user. Only main builds this
+ * caller (`advisorWorkspaceCaller`): a paired controller carries a
+ * `remote-device:` principal, a renderer relay a `local-desktop-renderer:`
+ * one, a Portal session its own client and interface, and no web or cloud
+ * caller reaches the desktop lifecycle. It is admitted to project create and
+ * import only (`admitsLocalAgentAction`), never to a worktree create,
+ * archive, delete or restore.
+ */
+export function isLocalDesktopAgentActionCaller(
+  caller: Pick<
+    CanopyCallerDescriptor,
+    'principalId' | 'interfaceKind' | 'clientInstanceId'
+  >,
+): boolean {
+  return (
+    caller.principalId === 'local-desktop-user' &&
+    caller.interfaceKind === 'mcp' &&
+    caller.clientInstanceId.startsWith('agent-action:')
+  );
+}
+
 export const CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE =
   'Projects and worktrees can be created only from the desktop app on this machine.';
 
@@ -207,6 +230,8 @@ export const CORE_LIFECYCLE_ARCHIVE_CALLER_REFUSED_MESSAGE =
 
 interface CoreLifecyclePage extends CoreLifecycleWireProfile {
   readonly callerRefusedMessage: string;
+  /** Also admits {@link isLocalDesktopAgentActionCaller} (CAN-8697). */
+  readonly admitsLocalAgentAction?: true;
 }
 
 const CREATES = {
@@ -221,8 +246,16 @@ const ARCHIVES = {
 const PAGES: Readonly<
   Record<CoreWorkspaceLifecycleCommandName, CoreLifecyclePage>
 > = {
-  'core.workspace.create': { ...CREATES, namespace: 'core.workspace' },
-  'core.workspace.import': { ...CREATES, namespace: 'core.workspace' },
+  'core.workspace.create': {
+    ...CREATES,
+    namespace: 'core.workspace',
+    admitsLocalAgentAction: true,
+  },
+  'core.workspace.import': {
+    ...CREATES,
+    namespace: 'core.workspace',
+    admitsLocalAgentAction: true,
+  },
   'core.worktree.create': { ...CREATES, namespace: 'core.worktree' },
   'core.worktree.archive': {
     ...ARCHIVES,
@@ -483,7 +516,13 @@ export function createCoreWorkspaceLifecycleHandlers(
     command: () => Promise<Result>,
   ): Promise<Result> => {
     const page = PAGES[operation];
-    if (!isCoreWorkspaceLifecycleCaller(context.caller))
+    if (
+      !isCoreWorkspaceLifecycleCaller(context.caller) &&
+      !(
+        page.admitsLocalAgentAction === true &&
+        isLocalDesktopAgentActionCaller(context.caller)
+      )
+    )
       throw refused(
         'permission_denied',
         page.callerRefusedMessage,

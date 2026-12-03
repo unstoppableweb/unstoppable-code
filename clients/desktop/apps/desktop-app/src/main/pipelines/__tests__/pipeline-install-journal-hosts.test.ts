@@ -1,3 +1,11 @@
+import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
+jest.mock('@canopy/core-runtime/storage', () =>
+  jest
+    .requireActual<
+      typeof LegacyPipelineDefinitionStorage
+    >('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage')
+    .createLegacyPipelineDefinitionStorageMock(),
+);
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,

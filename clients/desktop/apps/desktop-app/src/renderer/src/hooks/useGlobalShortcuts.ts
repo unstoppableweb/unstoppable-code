@@ -32,6 +32,7 @@ import {
   type ShortcutEventLike,
 } from '@/lib/keyboardShortcuts';
 import { runNewTabShortcut } from '@/lib/newTabShortcut';
+import { createChatFromPress } from '@/stores/chat/paired-create-chat';
 import { runCloseTabShortcut } from '@/lib/closeTabShortcut';
 import { requestBrowserUrlFocus } from '@/lib/browserUrlFocus';
 import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
@@ -74,7 +75,6 @@ interface PageShortcut {
 }
 
 const PAGE_SHORTCUTS: PageShortcut[] = [
-  { key: '1', page: 'overview' },
   { key: '2', page: 'main' },
   { key: '3', page: 'chat' },
   { key: '4', page: 'workflows-library' },
@@ -191,8 +191,8 @@ function handleNewTabChord(target: EventTarget | null): void {
   }
 
   const normal = getNormalSelectedWorktree();
-  // A task on another computer creates its chats there (CAN-8567), so it
-  // gets the "new ..." palette below instead.
+  // A task on another computer creates its chats there (CAN-8567); one on a
+  // computer that doesn't announce that gets the "new ..." palette below.
   if (
     navigation.activePage === 'main' &&
     normal &&
@@ -203,7 +203,7 @@ function handleNewTabChord(target: EventTarget | null): void {
       worktreeId: normal.worktreeId,
       target,
       createChatTab: (): void => {
-        useChatStore.getState().createTab();
+        createChatFromPress(normal);
       },
     });
     return;

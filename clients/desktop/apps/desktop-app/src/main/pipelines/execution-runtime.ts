@@ -16,12 +16,12 @@ import {
   validateDependencyGraph,
   type ResourceContextInput,
 } from '@canopy/execution-engine/lib/resource-context-policy';
+import { withStoredPipelineDefinitionLock } from '@canopy/execution-engine/pipelines/definition-lock';
 import {
   findStoredUserPipelineIdByFilename,
   getStoredPipelinePathWithSource,
   readStoredPipelineDocument,
-  withStoredPipelineDefinitionLock,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import { realpath } from 'node:fs/promises';
 import type { ResolvedChildPipeline } from '@canopy/execution-engine/node/pipelines/executor/child-pipeline-resolver';
 import {

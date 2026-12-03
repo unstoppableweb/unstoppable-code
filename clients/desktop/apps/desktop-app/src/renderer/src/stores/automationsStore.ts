@@ -35,6 +35,8 @@ export interface AutomationsStore {
   recentRuns: ScheduledActivityRun[];
   loading: boolean;
   hydrated: boolean;
+  /** Ordering of the last complete snapshot applied to activities. */
+  appliedSnapshotRevision: number;
   /** Snapshot/hydration error message (network/IPC). */
   error: string | null;
   /**
@@ -120,11 +122,17 @@ const pendingHydrations = new Map<number | undefined, Promise<void>>();
 // roll back its live enabled state.
 let snapshotRevision = 0;
 
+/** Includes in-flight requests that may have captured an older list. */
+export function automationSnapshotRequestRevision(): number {
+  return snapshotRevision;
+}
+
 export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
   activities: [],
   recentRuns: [],
   loading: false,
   hydrated: false,
+  appliedSnapshotRevision: 0,
   error: null,
   mutationError: null,
   subscribeBridge: (): (() => void) => {
@@ -156,6 +164,7 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
       set({
         activities: snapshot.activities,
         recentRuns: snapshot.recentRuns,
+        appliedSnapshotRevision: snapshotRevision,
         hydrated: true,
         loading: false,
         error: null,
@@ -192,6 +201,7 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
               set({
                 activities: snapshot.activities,
                 recentRuns: snapshot.recentRuns,
+                appliedSnapshotRevision: revision,
                 loading: false,
                 hydrated: true,
                 error: null,

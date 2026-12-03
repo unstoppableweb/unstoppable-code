@@ -3,7 +3,6 @@ import {
   WorktreeTopBar as SharedWorktreeTopBar,
   type WorktreeTopBarPinnedAction,
 } from '@canopy/ui-app';
-import type { WorktreeViewMode } from '@/lib/worktree-layout-prefs';
 import { PrStatusBar } from '@/components/github/PrStatusBar';
 import { WorktreeLaunchButton } from '@/components/activity/WorktreeLaunchButton';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
@@ -12,7 +11,6 @@ import { WorkspaceLayoutControls } from '@/components/panels/WorkspaceLayoutCont
 export interface WorktreeTopBarProps {
   projectId: string;
   worktreeId: string;
-  viewMode: WorktreeViewMode;
   viewModeReady: boolean;
   /**
    * Runnable pinned scripts, from `useWorktreeScriptActions` in WorktreePart
@@ -38,13 +36,12 @@ export interface WorktreeTopBarProps {
  *
  * When the sidebar is collapsed, the persistent titlebar corner overlay (the
  * sidebar toggle and adjacent controls, rendered by App.tsx) occupies the
- * worktree top bar's leading edge. Reserve that corner in every view mode so
+ * worktree top bar's leading edge. Reserve that corner so
  * its drag region never covers the New Chat button.
  */
 export const WorktreeTopBar = memo(function WorktreeTopBar({
   projectId,
   worktreeId,
-  viewMode,
   viewModeReady,
   pinnedActions,
 }: WorktreeTopBarProps): JSX.Element {
@@ -56,7 +53,6 @@ export const WorktreeTopBar = memo(function WorktreeTopBar({
         <PrStatusBar
           projectId={projectId}
           worktreeId={worktreeId}
-          viewMode={viewMode}
           viewModeReady={viewModeReady}
         />
       }

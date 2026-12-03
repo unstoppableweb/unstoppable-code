@@ -21,8 +21,12 @@ import {
   pipelineSenderIdentity,
   resolveAgentSenderIdentity,
   revalidatePipelineAgentOrigin,
+  revalidatePipelineAuthorTarget,
 } from './sender-context';
-import { resolveAuthorizedChat } from '../project-discovery/chat-target';
+import {
+  AuthorizedChatNotFoundError,
+  resolveAuthorizedChat,
+} from '../project-discovery/chat-target';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { DiscoveryError } from '../project-discovery/errors';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
@@ -120,7 +124,14 @@ async function steer(
       chatId: action.chatId,
     },
     caller,
-  );
+  ).catch(async (error: unknown) => {
+    if (
+      trustedCaller.kind === 'pipeline' &&
+      error instanceof AuthorizedChatNotFoundError
+    )
+      await revalidatePipelineAuthorTarget(trustedCaller.source, action);
+    throw error;
+  });
   if (
     target.tab.readOnly ||
     target.tab.staleSessionDetected !== undefined ||
@@ -129,14 +140,6 @@ async function steer(
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
-    );
-  // D11: before any effect, the run's agent must still be current and keep
-  // the run's owner, as for a send or a creation.
-  if (trustedCaller.kind === 'pipeline' && trustedCaller.source.agentOrigin)
-    await revalidatePipelineAgentOrigin(
-      trustedCaller.source.agentOrigin,
-      trustedCaller.source.owner,
-      target.scope.workspaceId,
     );
   const agentSteeringActor = await steeringActor();
   const envelope: ChatCommandEnvelope = {
@@ -161,6 +164,20 @@ async function steer(
   const replayed = fixedCommandId
     ? await port.getCommandReceipt?.(envelope)
     : undefined;
+  if (trustedCaller.kind === 'pipeline' && trustedCaller.source.agentOrigin) {
+    if (replayed?.workflowSteerRefusal && replayed.reason)
+      throw new AgentChatSendError(
+        replayed.workflowSteerRefusal,
+        replayed.reason,
+      );
+    // D11: before any effect, the author's chat and owner must still hold.
+    if (!replayed?.workflowSteerPending)
+      await revalidatePipelineAgentOrigin(
+        trustedCaller.source.agentOrigin,
+        trustedCaller.source.owner,
+        target.scope.workspaceId,
+      );
+  }
   if (
     replayed?.outcome === 'applied' ||
     replayed?.outcome === 'already_applied'

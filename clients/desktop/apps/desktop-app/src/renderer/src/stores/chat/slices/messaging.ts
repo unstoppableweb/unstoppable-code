@@ -191,6 +191,7 @@ import {
   dispatchPairedSend,
   dispatchPairedStop,
 } from '../paired-computer';
+import { pairedSessionOverForProject } from '../paired-computer/connection-store';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
@@ -3561,6 +3562,23 @@ export const createMessagingSlice: StateCreator<
         return;
       }
       if (err instanceof PairedSendStoppedError) {
+        hostDispatchStarted = false;
+        await rejectCancelledSend();
+        return;
+      }
+      // Refused before it went, because that computer ended the session
+      // (CAN-8711): nothing was sent, so its text goes back to the composer.
+      // A composer edited meanwhile doesn't take it: it stays below as a
+      // failed send instead.
+      if (
+        pairedFence !== undefined &&
+        !cancelledSendNotified &&
+        isCapabilityUnavailable(err) &&
+        pairedSessionOverForProject(sel.projectId) &&
+        options?.onPreDispatchRejected?.() === true
+      ) {
+        cancelledSendNotified = true;
+        options.onDispatchRejected?.();
         hostDispatchStarted = false;
         await rejectCancelledSend();
         return;

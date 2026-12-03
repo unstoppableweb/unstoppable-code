@@ -26,11 +26,12 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type * as NodeFs from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
 import { app } from 'electron';
 import type * as BridgeWindow from '../../remote-control/host/bridge-window';
 import * as storeModule from '@canopy/execution-engine/pipelines/store';
+import * as readStoreModule from '@canopy/execution-engine/pipelines/store-read';
 import * as pipelineInstallContext from '../../pipelines/pipeline-install-context';
 import * as resourceLanes from '../../pipelines/resource-lanes';
 import { PIPELINE_GRANTS } from '@canopy/protocol/canopy-core';
@@ -40,7 +41,28 @@ import type {
   WorkflowHistoryView,
 } from '@canopy/protocol/pipelines';
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
+import { CanopyClientError } from '@canopy/core-client';
+import * as directoryFlush from '@canopy/core-platform/directory-flush';
+import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
+import { pipelineDefinitionOwnerKey } from '@canopy/core-runtime/node/pipeline';
+import {
+  PIPELINE_DEFINITION_DESKTOP_CALLER,
+  saveUserPipeline,
+  setPipelineDefinitionRouteProvider,
+  type PipelineDefinitionWriteRoute,
+} from '../../canopy-runtime/pipeline-definition-dispatch';
+import {
+  pendingDefinitionOwner,
+  registerPendingDefinitionOwner,
+  type PendingDefinitionOwnerRelease,
+} from '../../pipelines/daemon-definition-pending-owners';
+import { answerDaemonDefinitionOwnerRequest } from '../../pipelines/daemon-definition-owner-requests';
+import type { WorkflowProvenanceEvent } from '@canopy/protocol/pipelines';
+import {
+  getPipelinePluginPreferencesFilePath,
+  savePipelinePluginCollectionPreferences,
+} from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import { getFeatureFlagService } from '../../feature-flags';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import {
@@ -49,13 +71,17 @@ import {
   setTriggerTypes,
   type IPCResult,
   type PipelineInfo,
+  type PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
 import {
+  markUserPipelineWorkflowPage,
   personTakeoverHolds,
+  pipelineMarkerRefusalMessage,
   readPipelineLocalMetadata,
   setUserPipelineAgentAuthorIfCurrent,
   setUserPipelineNativeGrant,
   setUserPipelineOwnerAutomation,
+  userPipelinePersonAuthorship,
 } from '../../pipelines/pipeline-local-metadata-store';
 import { withPipelineListMakers } from '../../pipelines/workflow-provenance-reads';
 import {
@@ -96,6 +122,16 @@ import {
   getPipelineLocalMetadataFilePath,
   getPipelinePackageInstallStorePath,
 } from '../../lib/paths';
+import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
+import {
+  createAutomationFromForm,
+  updateAutomationFromForm,
+} from '../../automations/chat-automation-save';
+import {
+  isPersonApprovedUserPipeline,
+  readApprovedStoredUserPipeline,
+  scheduleApprovalFacts,
+} from '../../pipelines/pipeline-person-approval';
 import * as advisorAccess from '../../lib/app-advisor-project-agent-access';
 import * as chatTargetModule from '../../project-discovery/chat-target';
 import * as senderContextModule from '../../agent-messaging/sender-context';
@@ -362,6 +398,223 @@ const projectFile = (): string =>
   `${world.worktreePath}/.canopy/pipelines/${GOLDEN_PROJECT_PIPELINE_FILE}`;
 
 describe('desktop IPC', () => {
+  it('requires readable workflow preferences when resolving collections for Discard', async () => {
+    const request = {
+      pipeline: { yaml: GOLDEN_USER_PIPELINE_YAML },
+      pipelinePreferenceLocator: {
+        type: 'stored',
+        source: 'user',
+        value: world.userPipelineId,
+      },
+    };
+    const resolveForDiscard = (): Promise<unknown> =>
+      invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, {
+        ...request,
+        requireReadablePreferences: true,
+      });
+    await expect(resolveForDiscard()).resolves.toMatchObject({
+      success: true,
+      data: { effectivePreferences: {} },
+    });
+
+    const preferencesPath = getPipelinePluginPreferencesFilePath();
+    writeFileSync(preferencesPath, '{', { flag: 'wx' });
+    try {
+      await expect(resolveForDiscard()).resolves.toEqual({
+        success: false,
+        error: "Couldn't read the saved workflow preferences.",
+      });
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, request),
+      ).resolves.toMatchObject({ success: true });
+      for (const collections of [
+        'damaged',
+        { senders: { extraSelections: { mcpHttpAuthPreferences: 'damaged' } } },
+      ]) {
+        writeFileSync(
+          preferencesPath,
+          JSON.stringify({
+            version: 2,
+            entries: {
+              [`stored:user:${world.userPipelineId}`]: {
+                plugin_collections: collections,
+              },
+            },
+          }),
+        );
+        await expect(resolveForDiscard()).resolves.toEqual({
+          success: false,
+          error: "Couldn't read the saved workflow preferences.",
+        });
+      }
+    } finally {
+      rmSync(preferencesPath);
+    }
+  });
+
+  it('keeps Discard from applying preferences that become unreadable during the coordinated read', async () => {
+    const { getPipelineForCaller } =
+      await import('../../pipelines/pipeline-handlers');
+    const resolver = await import('../../pipelines/plugin-collection-resolver');
+    const locator: PipelinePreferenceLocator = {
+      type: 'stored',
+      source: 'user',
+      value: world.userPipelineId,
+    };
+    const current = await getPipelineForCaller({
+      source: 'user',
+      id: world.userPipelineId,
+    });
+    if (!current.data) throw new Error('Missing workflow document');
+    const request = {
+      pipeline: current.data.content,
+      pipelinePreferenceLocator: locator,
+      requireReadablePreferences: true,
+      expectedSavedWorkflow: {
+        content: current.data.content,
+        schedules: [],
+        info: {
+          id: current.data.info.id,
+          source: current.data.info.source,
+          revision: current.data.info.revision,
+          readonly: current.data.info.readonly,
+          canUpdate: current.data.info.canUpdate,
+        },
+      },
+    };
+    const resolve = (): Promise<unknown> =>
+      invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, request);
+    const originalResolve = resolver.resolvePipelinePluginCollections;
+    const preferencesPath = getPipelinePluginPreferencesFilePath();
+    const spy = jest
+      .spyOn(resolver, 'resolvePipelinePluginCollections')
+      .mockImplementationOnce(async (...args) => {
+        const result = await originalResolve(...args);
+        writeFileSync(preferencesPath, '{', { flag: 'wx' });
+        return result;
+      });
+    try {
+      await expect(resolve()).resolves.toEqual({
+        success: false,
+        error: "Couldn't read the saved workflow preferences.",
+      });
+    } finally {
+      spy.mockRestore();
+      rmSync(preferencesPath, { force: true });
+    }
+    await expect(resolve()).resolves.toMatchObject({
+      success: true,
+      data: { verifiedSavedWorkflow: true },
+    });
+    await expect(
+      invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, {
+        ...request,
+        pipelinePreferenceLocator: { ...locator, value: 'other-workflow' },
+      }),
+    ).resolves.toMatchObject({ success: false });
+    await expect(
+      invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, {
+        ...request,
+        expectedSavedWorkflow: {
+          ...request.expectedSavedWorkflow,
+          schedules: [
+            {
+              id: 'no-longer-saved',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+              enabled: false,
+              executionLocation: 'local',
+              cloudScheduleId: null,
+              cloudRevision: null,
+              inputs: { destination: 'old' },
+            },
+          ],
+        },
+      }),
+    ).resolves.toMatchObject({ success: false });
+    const service = getAutomationsService();
+    const created = await service.create({
+      name: 'Send as schedule',
+      enabled: false,
+      schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+      action: {
+        type: 'worktree_pipeline',
+        workspaceId: GOLDEN_WORKSPACE_ID,
+        target: { kind: 'project' },
+        pipelineId: world.userPipelineId,
+        pipelineSource: 'user',
+        inputs: { greeting: 'current' },
+      },
+    });
+    if (!created.ok) throw new Error(created.error);
+    if (!created.activity) throw new Error('Missing saved schedule');
+    const id = created.activity.id;
+    try {
+      for (const [greeting, success] of [
+        ['current', true],
+        ['previous', false],
+      ] as const)
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, {
+            ...request,
+            expectedSavedWorkflow: {
+              ...request.expectedSavedWorkflow,
+              schedules: [
+                {
+                  id,
+                  updatedAt: created.activity.updatedAt,
+                  enabled: false,
+                  executionLocation: 'local',
+                  cloudScheduleId: null,
+                  cloudRevision: null,
+                  inputs: { greeting },
+                },
+              ],
+            },
+          }),
+        ).resolves.toMatchObject({ success });
+    } finally {
+      await service.delete({ id, keepPipeline: true });
+      markUserPipelineWorkflowPage(world.userPipelineId);
+    }
+  });
+
+  it('reads saved GitHub skill references during Discard', async () => {
+    const locator: PipelinePreferenceLocator = {
+      type: 'stored',
+      source: 'user',
+      value: world.userPipelineId,
+    };
+    const skillRefs = [
+      { sourceId: 'github:example/skills', skillName: 'review' },
+    ];
+    await savePipelinePluginCollectionPreferences(
+      locator,
+      {
+        senders: {
+          disabledDefaultKeys: [],
+          extraSelections: { collectionIds: [], skillRefs, pluginRefs: [] },
+        },
+      },
+      'electron_main',
+    );
+    try {
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.RESOLVE_PLUGIN_COLLECTIONS, {
+          pipeline: { yaml: GOLDEN_USER_PIPELINE_YAML },
+          pipelinePreferenceLocator: locator,
+          requireReadablePreferences: true,
+        }),
+      ).resolves.toMatchObject({
+        success: true,
+        data: {
+          effectivePreferences: { senders: { extraSelections: { skillRefs } } },
+        },
+      });
+    } finally {
+      rmSync(getPipelinePluginPreferencesFilePath());
+    }
+  });
+
   it('lists bundled, user and curated definitions and discovers project ones', async () => {
     expect(
       await captureAll({
@@ -1704,10 +1957,10 @@ describe('core definition copies, enablement and replay', () => {
     const read = getStoredPipeline(world.userPipelineId).data;
     // A save landing between core's read and the row's index lookup.
     const index = jest
-      .spyOn(storeModule, 'getStoredPipelineIndexEntry')
+      .spyOn(readStoreModule, 'getStoredPipelineIndexEntry')
       .mockImplementation((id, source) => {
         index.mockRestore();
-        const entry = storeModule.getStoredPipelineIndexEntry(id, source);
+        const entry = readStoreModule.getStoredPipelineIndexEntry(id, source);
         return entry ? { ...entry, revision: (entry.revision ?? 0) + 1 } : null;
       });
     try {
@@ -6758,5 +7011,1395 @@ describe("Electron main's owners (CAN-6003 part B)", () => {
       const fromWindow = await capture(() => invokeIpc(channel, ...args));
       expect([channel, await capture(owner)]).toEqual([channel, fromWindow]);
     }
+  });
+});
+
+// The route provider is set once per process, so the two route describes
+// below share it, and each case sets the route it sends to.
+let goldenRoute: PipelineDefinitionWriteRoute | null = null;
+beforeAll(() => {
+  setPipelineDefinitionRouteProvider(() => goldenRoute);
+});
+
+type ProvenanceRow = Pick<WorkflowProvenanceEvent, 'change' | 'actor' | 'via'>;
+
+/** A log's rows without their times, which differ between twin saves. */
+function provenanceRows(
+  events: readonly WorkflowProvenanceEvent[] | undefined,
+): ProvenanceRow[] {
+  return (events ?? []).map(({ change, actor, via }) => ({
+    change,
+    actor,
+    via,
+  }));
+}
+
+/** A person's new workflow, saved in process; its id. */
+async function savedPipeline(name: string): Promise<string> {
+  const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+    name,
+    description: '',
+    icon: '',
+    content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+  })) as IPCResult<PipelineInfo>;
+  return saved.data?.id ?? '';
+}
+
+describe("the workflow page's copy on a daemon route (CAN-7507)", () => {
+  const seen: unknown[] = [];
+  const keyOf = (params: { _meta?: { idempotencyKey?: string } }): string =>
+    params._meta?.idempotencyKey ?? '';
+  const unused = (): Promise<never> =>
+    Promise.reject(new Error('Not sent in this case.'));
+
+  beforeEach(() => {
+    seen.length = 0;
+    goldenRoute = {
+      serves: (operation): boolean =>
+        operation === 'duplicate' || operation === 'upsert',
+      claimsOwnerBeforeCommit: (operation): boolean =>
+        operation === 'duplicate' || operation === 'upsert',
+      clientInstanceId: 'golden-route',
+      upsert: (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        seen.push(
+          pendingDefinitionOwner(
+            pipelineDefinitionOwnerKey('golden-route', keyOf(params)),
+          ),
+        );
+        return runtime.instruction('core.pipeline.definition.upsert', params, {
+          caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+          metadata: options?.metadata ?? {},
+        });
+      },
+      duplicate: (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['duplicate']> => {
+        seen.push(
+          pendingDefinitionOwner(
+            pipelineDefinitionOwnerKey('golden-route', keyOf(params)),
+          ),
+        );
+        return runtime.instruction(
+          'core.pipeline.definition.duplicate',
+          params,
+          {
+            caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+            metadata: options?.metadata ?? {},
+          },
+        );
+      },
+      delete: unused,
+      setEnabled: unused,
+      import: unused,
+    };
+  });
+  afterEach(() => {
+    goldenRoute = null;
+  });
+
+  it('registers the owner it records for a routed copy, before the copy commits', async () => {
+    const copied = (await invokeIpc(
+      PIPELINE_CHANNELS.DUPLICATE,
+      GOLDEN_BUNDLED_PIPELINE_ID,
+    )) as IPCResult<PipelineInfo>;
+    expect(copied).toMatchObject({ success: true });
+    expect(seen).toEqual([{ owner: 'personal', agentAuthor: null }]);
+    goldenRoute = null;
+    const id = copied.data?.id ?? '';
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('registers the owner it records for a routed copy of a project file, before the save commits', async () => {
+    const copied = (await invokeIpc(PIPELINE_CHANNELS.DUPLICATE, {
+      id: GOLDEN_PROJECT_PIPELINE_ID,
+      cwd: world.worktreePath,
+      filePath: projectFile(),
+    })) as IPCResult<PipelineInfo>;
+    expect(copied).toMatchObject({ success: true });
+    expect(seen).toEqual([{ owner: 'personal', agentAuthor: null }]);
+    goldenRoute = null;
+    const id = copied.data?.id ?? '';
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it("records a routed copy's provenance as the same copy records it in process (CAN-7507)", async () => {
+    const copy = async (): Promise<string> => {
+      const copied = (await invokeIpc(
+        PIPELINE_CHANNELS.DUPLICATE,
+        GOLDEN_BUNDLED_PIPELINE_ID,
+      )) as IPCResult<PipelineInfo>;
+      expect(copied).toMatchObject({ success: true });
+      return copied.data?.id ?? '';
+    };
+    const logged = (id: string): ProvenanceRow[] =>
+      provenanceRows(
+        readPipelineLocalMetadata({ type: 'stored', source: 'user', value: id })
+          .workflowProvenance?.events,
+      );
+    const route = goldenRoute;
+    goldenRoute = null;
+    const localId = await copy();
+    goldenRoute = route;
+    let routedId = '';
+    try {
+      routedId = await copy();
+    } finally {
+      goldenRoute = null;
+    }
+    expect(logged(routedId)).toEqual(logged(localId));
+    expect(logged(routedId)).toMatchObject([
+      { change: 'created', actor: { kind: 'person' } },
+    ]);
+    expect(
+      readPipelineLocalMetadata({
+        type: 'stored',
+        source: 'user',
+        value: routedId,
+      }).owner,
+    ).toBe('personal');
+    for (const id of [routedId, localId])
+      expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+        success: true,
+      });
+  });
+});
+
+describe("an agent's writes and a rollback on a daemon route (CAN-7507)", () => {
+  let golden: PipelineDefinitionWriteRoute;
+  const registered: unknown[] = [];
+  let afterCommit: (() => void) | undefined;
+  const keyOf = (params: { _meta?: { idempotencyKey?: string } }): string =>
+    params._meta?.idempotencyKey ?? '';
+  const unused = (): Promise<never> =>
+    Promise.reject(new Error('Not sent in this case.'));
+  // Built in each case: the golden world exists only once its beforeAll ran.
+  const agent = (): ReturnType<typeof goldenWorktreeActionRuntime> =>
+    goldenWorktreeActionRuntime(world.worktreePath);
+  const metadata = (id: string): ReturnType<typeof readPipelineLocalMetadata> =>
+    readPipelineLocalMetadata({ type: 'stored', source: 'user', value: id });
+
+  beforeEach(() => {
+    registered.length = 0;
+    afterCommit = undefined;
+    // A daemon serving revision 2: it raises an edit's owner effect with the
+    // write's key before it commits through this process's core.
+    golden = {
+      serves: (operation): boolean => operation === 'upsert',
+      claimsOwnerBeforeCommit: (operation): boolean => operation === 'upsert',
+      clientInstanceId: 'golden-route',
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        const ownerKey = pipelineDefinitionOwnerKey(
+          'golden-route',
+          keyOf(params),
+        );
+        registered.push(pendingDefinitionOwner(ownerKey));
+        if (params.definitionId !== null)
+          await answerDaemonDefinitionOwnerRequest(
+            {
+              requestId: `golden-effects-${keyOf(params)}`,
+              executionId: 'core:pipeline-definitions',
+              jobId: '_run',
+              stepId: '_run',
+              childExecutionId: null,
+              attempt: 0,
+              iteration: 0,
+              owner: null,
+              deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+              request: {
+                action: 'owner.definition.effects',
+                op: 'upsert',
+                phase: 'beforeCommit',
+                definitionId: params.definitionId,
+                ownerKey,
+              },
+            },
+            new AbortController().signal,
+          );
+        const result = await runtime.instruction(
+          'core.pipeline.definition.upsert',
+          params,
+          {
+            caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+            metadata: options?.metadata ?? {},
+          },
+        );
+        afterCommit?.();
+        return result;
+      },
+      duplicate: unused,
+      delete: unused,
+      setEnabled: unused,
+      import: unused,
+    };
+  });
+  afterEach(() => {
+    goldenRoute = null;
+  });
+
+  it("answers unknown when an agent edit's record after the answer fails, and the pending mark set before the commit keeps its content refused for runs and schedules (CAN-7507)", async () => {
+    const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+      name: 'Golden routed approval',
+      description: '',
+      icon: '',
+      content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+    })) as IPCResult<PipelineInfo>;
+    const id = saved.data?.id ?? '';
+    expect(metadata(id).personApprovedDigest).toBeDefined();
+    const personHash = metadata(id).personApprovedDigest?.contentHash;
+    let failing: jest.SpyInstance | undefined;
+    afterCommit = (): void => {
+      const real = atomicFile.writeFileAtomicallySync;
+      failing = jest
+        .spyOn(atomicFile, 'writeFileAtomicallySync')
+        .mockImplementation((file, data, options) => {
+          if (String(file) !== getPipelineLocalMetadataFilePath())
+            return real(file, data, options);
+          throw Object.assign(new Error('ENOSPC: no space left on device'), {
+            code: 'ENOSPC',
+          });
+        });
+    };
+    goldenRoute = golden;
+    let result: unknown;
+    try {
+      // The name is part of the content, so the agent's edit changes its hash.
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, author unconfirmed',
+        },
+        agent(),
+      );
+    } finally {
+      failing?.mockRestore();
+      goldenRoute = null;
+    }
+    expect(JSON.stringify(result)).not.toContain(
+      'could not be recorded by its writer',
+    );
+    expect(registered).toEqual([{ agentAuthor: expect.anything() as unknown }]);
+    expect(result).toMatchObject({ isError: true });
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    const stored = getStoredPipelineBySource('user', id).data;
+    const agentHash = nativeGrantContentHash(stored?.content);
+    expect(agentHash).not.toBe(personHash);
+    expect(
+      await isPersonApprovedUserPipeline(id, stored?.content, undefined),
+    ).toBe(false);
+    expect(userPipelinePersonAuthorship(id)?.contentHash).not.toBe(agentHash);
+    expect(await scheduleApprovalFacts(id)).toMatchObject({
+      approved: false,
+      contentDigest: agentHash,
+    });
+    expect(await readApprovedStoredUserPipeline(id)).toMatchObject({
+      approved: false,
+    });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('clears a pending agent write once a routed agent save records its author (CAN-7507)', async () => {
+    const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+      name: 'Golden routed pending',
+      description: '',
+      icon: '',
+      content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+    })) as IPCResult<PipelineInfo>;
+    const id = saved.data?.id ?? '';
+    expect(
+      setUserPipelineAgentAuthorIfCurrent(id, null, {
+        revision: saved.data?.revision ?? 0,
+        preservePending: true,
+      }),
+    ).toBe('written');
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    goldenRoute = golden;
+    const result = await dispatchAgentAction(
+      {
+        type: 'pipeline.update',
+        pipelineId: id,
+        name: 'Agent edit, author confirmed',
+      },
+      agent(),
+    );
+    goldenRoute = null;
+    expect(JSON.stringify(result)).not.toContain(
+      'could not be recorded by its writer',
+    );
+    expect(registered).toEqual([{ agentAuthor: expect.anything() as unknown }]);
+    expect(result).toMatchObject({ isError: false });
+    expect(metadata(id).agentAuthor).toBeDefined();
+    expect(metadata(id).markerWritePending).toBeUndefined();
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('rolls back an in-place automation edit that fails after its routed save: the old content comes back with its pending agent write, the failure is typed and runs stay refused (CAN-7507)', async () => {
+    const created = await createAutomationFromForm({
+      name: 'Golden routed chat',
+      schedule: { kind: 'cron', expression: '0 * * * *', timezone: 'local' },
+      action: {
+        type: 'worktree_prompt',
+        workspaceId: GOLDEN_WORKSPACE_ID,
+        prompt: 'Summarize new issues',
+      },
+      enabled: false,
+    });
+    expect(created).toMatchObject({ ok: true });
+    const automationId = created.ok ? (created.activity?.id ?? '') : '';
+    const service = getAutomationsService();
+    const activity = (await service.allActivities()).find(
+      (entry) => entry.id === automationId,
+    );
+    const workflowId =
+      (activity === undefined
+        ? undefined
+        : scheduledUserPipelineId(activity)) ?? '';
+    const before = getStoredPipelineBySource('user', workflowId).data;
+    const owner = metadata(workflowId).owner;
+    // An earlier agent write whose author never confirmed: runs are refused
+    // until a save confirms it.
+    expect(
+      setUserPipelineAgentAuthorIfCurrent(workflowId, null, {
+        revision: before?.info.revision ?? 0,
+        preservePending: true,
+      }),
+    ).toBe('written');
+    expect(pipelineMarkerRefusalMessage(workflowId)).toBeDefined();
+    const write = jest
+      .spyOn(
+        service as unknown as { writeFile(file: unknown): Promise<void> },
+        'writeFile',
+      )
+      .mockRejectedValueOnce(new Error('Golden automations write failed'));
+    goldenRoute = golden;
+    let outcome: { ok: boolean; error?: string };
+    try {
+      outcome = await updateAutomationFromForm({
+        id: automationId,
+        action: {
+          type: 'worktree_prompt',
+          workspaceId: GOLDEN_WORKSPACE_ID,
+          prompt: 'Summarize every new issue',
+        },
+      }).catch((error: unknown) => ({ ok: false, error: String(error) }));
+    } finally {
+      write.mockRestore();
+      goldenRoute = null;
+    }
+    expect(registered).toEqual([
+      { owner: expect.any(String) as unknown, agentAuthor: null },
+      { owner, agentAuthor: null },
+    ]);
+    expect(outcome).toMatchObject({ ok: false });
+    expect(outcome.error).toContain('Golden automations write failed');
+    expect(outcome.error).not.toContain('could not be restored');
+    const after = getStoredPipelineBySource('user', workflowId).data;
+    expect(nativeGrantContentHash(after?.content)).toBe(
+      nativeGrantContentHash(before?.content),
+    );
+    expect(metadata(workflowId).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(workflowId)).toBeDefined();
+    await invokeIpc(IPC_CHANNELS.automationsDelete, { id: automationId });
+  });
+
+  it("records a routed agent edit's provenance as the same edit records it in process (CAN-7507)", async () => {
+    const routedId = await savedPipeline('Golden routed provenance');
+    const localId = await savedPipeline('Golden local provenance');
+    const rename = (pipelineId: string, name: string): Promise<unknown> =>
+      dispatchAgentAction(
+        { type: 'pipeline.update', pipelineId, name },
+        agent(),
+      );
+    expect(await rename(localId, 'Agent rename, in process')).toMatchObject({
+      isError: false,
+    });
+    goldenRoute = golden;
+    let result: unknown;
+    try {
+      result = await rename(routedId, 'Agent rename, routed');
+    } finally {
+      goldenRoute = null;
+    }
+    expect(JSON.stringify(result)).not.toContain(
+      'could not be recorded by its writer',
+    );
+    expect(result).toMatchObject({ isError: false });
+    const logged = (id: string): ProvenanceRow[] =>
+      provenanceRows(metadata(id).workflowProvenance?.events);
+    expect(logged(routedId)).toEqual(logged(localId));
+    expect(logged(routedId)[logged(routedId).length - 1]).toMatchObject({
+      change: 'renamed',
+      actor: { kind: 'agent' },
+    });
+    for (const id of [routedId, localId])
+      expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+        success: true,
+      });
+  });
+
+  it("seeds a legacy workflow's provenance from its stored author when a route that marks the write pending first saves an agent's edit (CAN-7507)", async () => {
+    const older = goldenWorktreeActionRuntime(world.worktreePath, {
+      chatId: 'provenance-older-chat',
+    });
+    // An agent-made workflow from before provenance: an agent author, no log.
+    const legacy = async (name: string): Promise<string> => {
+      const id = await savedPipeline(name);
+      expect(
+        await dispatchAgentAction(
+          { type: 'pipeline.update', pipelineId: id, name: `${name}, older` },
+          older,
+        ),
+      ).toMatchObject({ isError: false });
+      const revision =
+        getStoredPipelineBySource('user', id).data?.info.revision ?? 0;
+      expect(
+        setUserPipelineAgentAuthorIfCurrent(
+          id,
+          metadata(id).agentAuthor ?? null,
+          { revision, restoreProvenance: {} },
+        ),
+      ).toBe('written');
+      expect(metadata(id).workflowProvenance).toBeUndefined();
+      expect(metadata(id).agentAuthor).toBeDefined();
+      return id;
+    };
+    const localId = await legacy('Golden legacy local');
+    const routedId = await legacy('Golden legacy routed');
+    const pendingBeforeCommit: boolean[] = [];
+    // A daemon that raises the write's key before its commit, as this change's does.
+    const recordingFirst: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        const ownerKey = pipelineDefinitionOwnerKey(
+          'golden-route',
+          keyOf(params),
+        );
+        await answerDaemonDefinitionOwnerRequest(
+          {
+            requestId: 'golden-provenance-effects',
+            executionId: 'core:pipeline-definitions',
+            jobId: '_run',
+            stepId: '_run',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+            request: {
+              action: 'owner.definition.effects',
+              op: 'upsert',
+              phase: 'beforeCommit',
+              definitionId: params.definitionId,
+              ownerKey,
+            },
+          },
+          new AbortController().signal,
+        );
+        pendingBeforeCommit.push(
+          metadata(params.definitionId ?? '').markerWritePending === true,
+        );
+        return runtime.instruction('core.pipeline.definition.upsert', params, {
+          caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+          metadata: options?.metadata ?? {},
+        });
+      },
+    };
+    expect(
+      await dispatchAgentAction(
+        { type: 'pipeline.update', pipelineId: localId, name: 'Legacy, local' },
+        agent(),
+      ),
+    ).toMatchObject({ isError: false });
+    goldenRoute = recordingFirst;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: routedId,
+          name: 'Legacy, routed',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(JSON.stringify(result)).not.toContain(
+      'could not be recorded by its writer',
+    );
+    expect(result).toMatchObject({ isError: false });
+    expect(pendingBeforeCommit).toEqual([true]);
+    const logged = (id: string): ProvenanceRow[] =>
+      provenanceRows(metadata(id).workflowProvenance?.events);
+    expect(logged(routedId)).toEqual(logged(localId));
+    expect(logged(routedId).map(({ actor }) => actor.kind)).toEqual([
+      'system',
+      'agent',
+      'agent',
+    ]);
+    for (const id of [routedId, localId])
+      expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+        success: true,
+      });
+  });
+
+  it("keeps a person's approval for runs and schedules when the daemon refuses a routed agent edit's commit (CAN-7507)", async () => {
+    const id = await savedPipeline('Golden refused routed edit');
+    const storedBefore = getStoredPipelineBySource('user', id).data;
+    const metadataBefore = metadata(id);
+    expect(metadataBefore.personApprovedDigest).toBeDefined();
+    // A daemon whose revision check refuses the edit after its owner effect.
+    const refusing: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: (params, options) =>
+        golden.upsert(
+          { ...params, expectedRevision: (params.expectedRevision ?? 0) + 1 },
+          options,
+        ),
+    };
+    goldenRoute = refusing;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, refused',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(result).toMatchObject({ isError: true });
+    expect(registered).toEqual([{ agentAuthor: expect.anything() as unknown }]);
+    expect(getStoredPipelineBySource('user', id).data).toEqual(storedBefore);
+    expect(metadata(id)).toEqual(metadataBefore);
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await scheduleApprovalFacts(id)).toMatchObject({ approved: true });
+    expect(await readApprovedStoredUserPipeline(id)).toMatchObject({
+      approved: true,
+    });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it("keeps a routed agent edit whose answer is lost after its commit refused for runs, with the person's approval not naming its content (CAN-7507)", async () => {
+    const id = await savedPipeline('Golden lost routed answer');
+    const personHash = metadata(id).personApprovedDigest?.contentHash;
+    expect(personHash).toBeDefined();
+    afterCommit = (): void => {
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        message: 'The daemon connection closed before the reply.',
+        retry: { kind: 'never' },
+      });
+    };
+    goldenRoute = golden;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, answer lost',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(result).toMatchObject({ isError: true });
+    expect(registered).toEqual([{ agentAuthor: expect.anything() as unknown }]);
+    const stored = getStoredPipelineBySource('user', id).data;
+    expect(stored?.info.name).toBe('Agent edit, answer lost');
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(nativeGrantContentHash(stored?.content)).not.toBe(personHash);
+    expect(await scheduleApprovalFacts(id)).toMatchObject({ approved: false });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps the pending mark a later routed agent write set before its commit when an earlier routed write answers (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden overlapping routed writes');
+    const laterKey = pipelineDefinitionOwnerKey('golden-route', 'golden-later');
+    let releaseLater: PendingDefinitionOwnerRelease | undefined;
+    // The earlier write commits; a later agent write's owner effect reaches
+    // main before the earlier write's answer does.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        const answer = await golden.upsert(params, options);
+        const earlier = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('golden-route', keyOf(params)),
+        );
+        if (!earlier?.agentAuthor)
+          throw new Error('The earlier write registered no agent author.');
+        releaseLater = registerPendingDefinitionOwner(laterKey, {
+          agentAuthor: earlier.agentAuthor,
+        });
+        await answerDaemonDefinitionOwnerRequest(
+          {
+            requestId: 'golden-later-effects',
+            executionId: 'core:pipeline-definitions',
+            jobId: '_run',
+            stepId: '_run',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+            request: {
+              action: 'owner.definition.effects',
+              op: 'upsert',
+              phase: 'beforeCommit',
+              definitionId: id,
+              ownerKey: laterKey,
+            },
+          },
+          new AbortController().signal,
+        );
+        return answer;
+      },
+    };
+    goldenRoute = overlapping;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier of two',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(result).toMatchObject({ isError: false });
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    releaseLater?.('settled');
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps a routed agent edit refused for runs when the record after its answer is installed unflushed and its restore fails (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden routed restore unconfirmed');
+    const metadataFolder = dirname(getPipelineLocalMetadataFilePath());
+    let installs: jest.SpyInstance | undefined;
+    let flushes: jest.SpyInstance | undefined;
+    afterCommit = (): void => {
+      const realWrite = atomicFile.writeFileAtomicallySync;
+      const realFlush = directoryFlush.flushDirectorySync;
+      let writes = 0;
+      installs = jest
+        .spyOn(atomicFile, 'writeFileAtomicallySync')
+        .mockImplementation((file, data, options) => {
+          if (String(file) !== getPipelineLocalMetadataFilePath())
+            return realWrite(file, data, options);
+          writes += 1;
+          if (writes > 1)
+            throw Object.assign(new Error('ENOSPC: no space left on device'), {
+              code: 'ENOSPC',
+            });
+          realWrite(file, data, options);
+          throw new StorageOutcomeUnknownError(
+            'directory_flush',
+            new Error('EIO'),
+          );
+        });
+      flushes = jest
+        .spyOn(directoryFlush, 'flushDirectorySync')
+        .mockImplementation((folder) => {
+          if (folder === metadataFolder) throw new Error('EIO');
+          return realFlush(folder);
+        });
+    };
+    goldenRoute = golden;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, restore unconfirmed',
+        },
+        agent(),
+      );
+    } finally {
+      installs?.mockRestore();
+      flushes?.mockRestore();
+      goldenRoute = null;
+    }
+    expect(result).toMatchObject({ isError: true });
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps a routed agent edit whose record after the answer fails refused for runs when an overlapping write is refused after it (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden failed record, late refusal');
+    let openLater!: () => void;
+    const laterMayCommit = new Promise<void>((resolve) => {
+      openLater = resolve;
+    });
+    let laterMarked!: () => void;
+    const laterMarkedFirst = new Promise<void>((resolve) => {
+      laterMarked = resolve;
+    });
+    let writes = 0;
+    // The later write's owner effect marks the workflow pending before the
+    // earlier write commits; the daemon refuses the later write only after
+    // the earlier one answered, on a stale expected revision.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes === 1) {
+          await answerDaemonDefinitionOwnerRequest(
+            {
+              requestId: `golden-effects-${keyOf(params)}`,
+              executionId: 'core:pipeline-definitions',
+              jobId: '_run',
+              stepId: '_run',
+              childExecutionId: null,
+              attempt: 0,
+              iteration: 0,
+              owner: null,
+              deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+              request: {
+                action: 'owner.definition.effects',
+                op: 'upsert',
+                phase: 'beforeCommit',
+                definitionId: params.definitionId,
+                ownerKey: pipelineDefinitionOwnerKey(
+                  'golden-route',
+                  keyOf(params),
+                ),
+              },
+            },
+            new AbortController().signal,
+          );
+          laterMarked();
+          await laterMayCommit;
+          // Its owner effect was raised once, above; the commit is refused.
+          return runtime.instruction(
+            'core.pipeline.definition.upsert',
+            {
+              ...params,
+              expectedRevision: (params.expectedRevision ?? 0) + 1000,
+            },
+            {
+              caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+              metadata: options?.metadata ?? {},
+            },
+          );
+        }
+        return golden.upsert(params, options);
+      },
+    };
+    let failing: jest.SpyInstance | undefined;
+    afterCommit = (): void => {
+      if (writes !== 2 || failing) return;
+      const real = atomicFile.writeFileAtomicallySync;
+      failing = jest
+        .spyOn(atomicFile, 'writeFileAtomicallySync')
+        .mockImplementation((file, data, options) => {
+          if (String(file) !== getPipelineLocalMetadataFilePath())
+            return real(file, data, options);
+          throw Object.assign(new Error('ENOSPC: no space left on device'), {
+            code: 'ENOSPC',
+          });
+        });
+    };
+    goldenRoute = overlapping;
+    let later: Promise<unknown> | undefined;
+    let earlier: unknown;
+    let refused: unknown;
+    try {
+      later = dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, refused late',
+        },
+        agent(),
+      );
+      await laterMarkedFirst;
+      try {
+        earlier = await dispatchAgentAction(
+          {
+            type: 'pipeline.update',
+            pipelineId: id,
+            name: 'Agent edit, record failed',
+          },
+          agent(),
+        );
+      } finally {
+        failing?.mockRestore();
+      }
+      openLater();
+      refused = await later;
+    } finally {
+      openLater();
+      await later;
+      goldenRoute = null;
+    }
+    expect(earlier).toMatchObject({ isError: true });
+    expect(refused).toMatchObject({ isError: true });
+    // On disk, so the refusal outlasts a restart.
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('lets a workflow run again once a routed save after a failed record is confirmed (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden failed record, then confirmed');
+    let failing: jest.SpyInstance | undefined;
+    afterCommit = (): void => {
+      if (failing) return;
+      const real = atomicFile.writeFileAtomicallySync;
+      failing = jest
+        .spyOn(atomicFile, 'writeFileAtomicallySync')
+        .mockImplementation((file, data, options) => {
+          if (String(file) !== getPipelineLocalMetadataFilePath())
+            return real(file, data, options);
+          throw Object.assign(new Error('ENOSPC: no space left on device'), {
+            code: 'ENOSPC',
+          });
+        });
+    };
+    goldenRoute = golden;
+    let failed: unknown;
+    let confirmed: unknown;
+    try {
+      try {
+        failed = await dispatchAgentAction(
+          {
+            type: 'pipeline.update',
+            pipelineId: id,
+            name: 'Agent edit, record failed',
+          },
+          agent(),
+        );
+      } finally {
+        failing?.mockRestore();
+      }
+      expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+      afterCommit = undefined;
+      confirmed = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, confirmed',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(failed).toMatchObject({ isError: true });
+    expect(confirmed).toMatchObject({ isError: false });
+    expect(metadata(id).markerWritePending).toBeUndefined();
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('lets a workflow run once the later of two overlapping routed writes is confirmed before the earlier one answers, superseded (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden superseded, later confirmed first');
+    let writes = 0;
+    let later: unknown;
+    // The earlier write commits; the later one commits and is confirmed
+    // before the earlier one's answer arrives.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes !== 1) return golden.upsert(params, options);
+        const answer = await golden.upsert(params, options);
+        later = await dispatchAgentAction(
+          {
+            type: 'pipeline.update',
+            pipelineId: id,
+            name: 'Agent edit, later',
+          },
+          agent(),
+        );
+        return answer;
+      },
+    };
+    goldenRoute = overlapping;
+    try {
+      await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(later).toMatchObject({ isError: false });
+    expect(metadata(id).markerWritePending).toBeUndefined();
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('lets a workflow run once the earlier of two overlapping routed writes answers, superseded, before the later one is confirmed (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden superseded, earlier answers first');
+    let writes = 0;
+    let laterCommitted!: () => void;
+    const committed = new Promise<void>((resolve) => {
+      laterCommitted = resolve;
+    });
+    let openLater!: () => void;
+    const laterMayAnswer = new Promise<void>((resolve) => {
+      openLater = resolve;
+    });
+    let later: Promise<unknown> | undefined;
+    // The later write commits before the earlier one answers, so the
+    // earlier one's record finds a newer revision; the later one answers
+    // only after that.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        const answer = await golden.upsert(params, options);
+        if (writes === 1) {
+          later = dispatchAgentAction(
+            {
+              type: 'pipeline.update',
+              pipelineId: id,
+              name: 'Agent edit, later',
+            },
+            agent(),
+          );
+          await committed;
+        } else {
+          laterCommitted();
+          await laterMayAnswer;
+        }
+        return answer;
+      },
+    };
+    goldenRoute = overlapping;
+    let confirmed: unknown;
+    try {
+      await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier',
+        },
+        agent(),
+      );
+      openLater();
+      confirmed = await later;
+    } finally {
+      openLater();
+      await later;
+      goldenRoute = null;
+    }
+    expect(confirmed).toMatchObject({ isError: false });
+    expect(metadata(id).markerWritePending).toBeUndefined();
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps a routed agent edit whose record after the answer fails pending on disk when an earlier write answers late, superseded (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden failed record, late supersede');
+    let writes = 0;
+    let failing: jest.SpyInstance | undefined;
+    let later: unknown;
+    // The earlier write commits; a later one commits and its record fails
+    // before the earlier write's answer arrives.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes !== 1) return golden.upsert(params, options);
+        const answer = await golden.upsert(params, options);
+        try {
+          later = await dispatchAgentAction(
+            {
+              type: 'pipeline.update',
+              pipelineId: id,
+              name: 'Agent edit, record failed',
+            },
+            agent(),
+          );
+        } finally {
+          failing?.mockRestore();
+        }
+        return answer;
+      },
+    };
+    afterCommit = (): void => {
+      if (writes !== 2 || failing) return;
+      const real = atomicFile.writeFileAtomicallySync;
+      failing = jest
+        .spyOn(atomicFile, 'writeFileAtomicallySync')
+        .mockImplementation((file, data, options) => {
+          if (String(file) !== getPipelineLocalMetadataFilePath())
+            return real(file, data, options);
+          throw Object.assign(new Error('ENOSPC: no space left on device'), {
+            code: 'ENOSPC',
+          });
+        });
+    };
+    goldenRoute = overlapping;
+    try {
+      await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(later).toMatchObject({ isError: true });
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps the pending mark a rollback kept when an earlier routed write answers late, superseded (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden kept rollback, late supersede');
+    let writes = 0;
+    let rollback: Awaited<ReturnType<typeof saveUserPipeline>> | undefined;
+    // The earlier agent write commits; a rollback that keeps the pending
+    // mark commits and is recorded before the earlier write's answer arrives.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes !== 1) return golden.upsert(params, options);
+        const answer = await golden.upsert(params, options);
+        const earlier = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('golden-route', keyOf(params)),
+        );
+        if (!earlier?.agentAuthor)
+          throw new Error('The earlier write registered no agent author.');
+        rollback = await saveUserPipeline(
+          {
+            id,
+            name: 'Rolled back',
+            description: '',
+            icon: '',
+            content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+          },
+          PIPELINE_DEFINITION_DESKTOP_CALLER,
+          { author: earlier.agentAuthor, preservePending: true },
+        );
+        return answer;
+      },
+    };
+    goldenRoute = overlapping;
+    try {
+      await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(rollback).toMatchObject({ success: true });
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('lets a workflow run once the later of two overlapping routed writes, which found it pending, is refused after the earlier one is confirmed (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden later write refused after earlier');
+    let writes = 0;
+    let laterMarked!: () => void;
+    const laterMarkedFirst = new Promise<void>((resolve) => {
+      laterMarked = resolve;
+    });
+    let openLater!: () => void;
+    const laterMayCommit = new Promise<void>((resolve) => {
+      openLater = resolve;
+    });
+    let later: Promise<unknown> | undefined;
+    // The earlier write marks the workflow and commits; the later write's
+    // owner effect finds it pending before the earlier one answers, and the
+    // daemon refuses the later write on a stale revision after that.
+    const overlapping: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes === 1) {
+          const answer = await golden.upsert(params, options);
+          later = dispatchAgentAction(
+            {
+              type: 'pipeline.update',
+              pipelineId: id,
+              name: 'Agent edit, later, refused',
+            },
+            agent(),
+          );
+          await laterMarkedFirst;
+          return answer;
+        }
+        await answerDaemonDefinitionOwnerRequest(
+          {
+            requestId: `golden-effects-${keyOf(params)}`,
+            executionId: 'core:pipeline-definitions',
+            jobId: '_run',
+            stepId: '_run',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+            request: {
+              action: 'owner.definition.effects',
+              op: 'upsert',
+              phase: 'beforeCommit',
+              definitionId: params.definitionId,
+              ownerKey: pipelineDefinitionOwnerKey(
+                'golden-route',
+                keyOf(params),
+              ),
+            },
+          },
+          new AbortController().signal,
+        );
+        laterMarked();
+        await laterMayCommit;
+        return runtime.instruction(
+          'core.pipeline.definition.upsert',
+          {
+            ...params,
+            expectedRevision: (params.expectedRevision ?? 0) + 1000,
+          },
+          {
+            caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+            metadata: options?.metadata ?? {},
+          },
+        );
+      },
+    };
+    goldenRoute = overlapping;
+    let earlier: unknown;
+    let refused: unknown;
+    try {
+      earlier = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, earlier, confirmed',
+        },
+        agent(),
+      );
+      openLater();
+      refused = await later;
+    } finally {
+      openLater();
+      await later;
+      goldenRoute = null;
+    }
+    expect(earlier).toMatchObject({ isError: false });
+    expect(refused).toMatchObject({ isError: true });
+    expect(metadata(id).markerWritePending).toBeUndefined();
+    expect(pipelineMarkerRefusalMessage(id)).toBeUndefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it('keeps the pending mark while an earlier routed write whose answer was lost can still commit, through a later confirmed save (CAN-7507)', async () => {
+    const id = await savedPipeline('Golden lost answer, later confirmed');
+    let writes = 0;
+    let lost: Parameters<PipelineDefinitionWriteRoute['upsert']>[0] | undefined;
+    // The earlier write's owner effect marks the workflow; its reply is lost
+    // before the daemon commits it, so it may still commit later.
+    const losing: PipelineDefinitionWriteRoute = {
+      ...golden,
+      upsert: async (
+        params,
+        options,
+      ): ReturnType<PipelineDefinitionWriteRoute['upsert']> => {
+        writes += 1;
+        if (writes !== 1) return golden.upsert(params, options);
+        lost = params;
+        await answerDaemonDefinitionOwnerRequest(
+          {
+            requestId: `golden-effects-${keyOf(params)}`,
+            executionId: 'core:pipeline-definitions',
+            jobId: '_run',
+            stepId: '_run',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+            request: {
+              action: 'owner.definition.effects',
+              op: 'upsert',
+              phase: 'beforeCommit',
+              definitionId: params.definitionId,
+              ownerKey: pipelineDefinitionOwnerKey(
+                'golden-route',
+                keyOf(params),
+              ),
+            },
+          },
+          new AbortController().signal,
+        );
+        throw new CanopyClientError({
+          kind: 'unavailable',
+          message: 'The daemon connection closed before the reply.',
+          retry: { kind: 'never' },
+        });
+      },
+    };
+    goldenRoute = losing;
+    let unknown: unknown;
+    let confirmed: unknown;
+    try {
+      unknown = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, answer lost',
+        },
+        agent(),
+      );
+      confirmed = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit, confirmed after',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(unknown).toMatchObject({ isError: true });
+    expect(confirmed).toMatchObject({ isError: false });
+    // The lost write may still commit, so the confirmed save keeps the mark.
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    if (!lost) throw new Error('The lost write was never sent.');
+    // It commits late, with no further owner effect before the commit.
+    await runtime.instruction(
+      'core.pipeline.definition.upsert',
+      { ...lost, expectedRevision: null },
+      {
+        caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+        metadata: { idempotencyKey: keyOf(lost) },
+      },
+    );
+    expect(getStoredPipelineBySource('user', id).data?.info.name).toBe(
+      'Agent edit, answer lost',
+    );
+    expect(metadata(id).markerWritePending).toBe(true);
+    expect(pipelineMarkerRefusalMessage(id)).toBeDefined();
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
+  it("refuses an agent edit on an older daemon's route, typed, sends nothing, and leaves the workflow as it was (CAN-7507)", async () => {
+    const id = await savedPipeline('Golden older daemon');
+    const storedBefore = getStoredPipelineBySource('user', id).data;
+    const metadataBefore = metadata(id);
+    const older: PipelineDefinitionWriteRoute = {
+      ...golden,
+      claimsOwnerBeforeCommit: (): boolean => false,
+    };
+    goldenRoute = older;
+    let result: unknown;
+    try {
+      result = await dispatchAgentAction(
+        {
+          type: 'pipeline.update',
+          pipelineId: id,
+          name: 'Agent edit on an older daemon',
+        },
+        agent(),
+      );
+    } finally {
+      goldenRoute = null;
+    }
+    expect(JSON.stringify(result)).toContain(
+      'could not be recorded by its writer',
+    );
+    expect(registered).toEqual([]);
+    expect(getStoredPipelineBySource('user', id).data).toEqual(storedBefore);
+    expect(metadata(id)).toEqual(metadataBefore);
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
   });
 });

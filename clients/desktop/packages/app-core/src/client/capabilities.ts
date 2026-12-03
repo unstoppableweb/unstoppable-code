@@ -242,8 +242,9 @@ export interface CanopyCapabilities {
   readonly chatApprovalRespond?: boolean;
   /**
    * The user can answer ask-user questions in this scope. Optional and
-   * default-deny: unset leaves a question read-only. Paired-computer scopes
-   * report `false` until CAN-8566's question answers land.
+   * default-deny: unset leaves a question read-only. A paired-computer scope
+   * reports it only when that computer announces `answerQuestions`
+   * (CAN-8566).
    */
   readonly chatQuestionAnswer?: boolean;
   /**
@@ -270,10 +271,17 @@ export interface CanopyCapabilities {
    */
   readonly chatSend?: boolean;
   /**
-   * The user can create, rename, or close chat tabs in this scope. Optional;
-   * paired-computer scopes report `false` until CAN-7907 adds remote tab creation.
+   * The user can create chat tabs in this scope, and rename or close them
+   * unless `chatTabManagement` is `false`. Optional; paired-computer scopes
+   * report it once their computer announces `createChat` (CAN-8567).
    */
   readonly chatTabCreation?: boolean;
+  /**
+   * The user can rename or close chat tabs in this scope. Optional; omitted,
+   * it follows `chatTabCreation`. Paired-computer scopes report `false`: the
+   * computer that runs a chat renames and archives it.
+   */
+  readonly chatTabManagement?: boolean;
   /**
    * The user can cancel/remove queued messages in this scope. Optional;
    * paired-computer scopes report `false` until CAN-7877 wires remote queue writes.
@@ -326,6 +334,12 @@ export interface CanopyCapabilities {
    * once the web core serves queued text and edit holds (CAN-6106).
    */
   readonly chatQueueEdits?: boolean;
+  /**
+   * Queued messages can be steered into the turn and reordered. Optional;
+   * omitted, it follows `chatQueueEdits`. A paired computer's scope opens it
+   * with `chatQueueCancel` under that computer's `queue` (CAN-8532).
+   */
+  readonly chatQueueSteerAndMove?: boolean;
   /**
    * The chat can be reset to an earlier point. Optional and default-deny;
    * desktop reports `true` for local chats. The web core has no rewind, so a

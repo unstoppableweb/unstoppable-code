@@ -69,7 +69,12 @@ function formatHit(
   index: number,
 ): string {
   const context = hit.heading ? ` > ${hit.heading}` : '';
-  return `${index + 1}. [${hit.memory}] ${hit.fileKey}${context}\n${hit.snippet}`;
+  // A pinned project's hit: read it with scope "project" and this project.
+  const label =
+    hit.projectId === undefined
+      ? hit.memory
+      : `project ${hit.projectId}, read-only`;
+  return `${index + 1}. [${label}] ${hit.fileKey}${context}\n${hit.snippet}`;
 }
 
 /**
@@ -123,9 +128,12 @@ export async function runBotChatMemoryTool(
     }
     const parsed = readBotChatMemoryInputSchema.safeParse(rawArgs);
     if (!parsed.success) return invalid(key);
+    const { scope: memoryScope, project, file } = parsed.data;
     const { content } = await memory.query(
       'core.memory.entry.get',
-      { scope, memory: parsed.data.scope, fileKey: parsed.data.file },
+      memoryScope === 'project'
+        ? { scope, memory: 'workspace', projectId: project, fileKey: file }
+        : { scope, memory: memoryScope, fileKey: file },
       { caller: executorCaller(call.chatId, MEMORY_GRANTS.read) },
     );
     return { text: content };

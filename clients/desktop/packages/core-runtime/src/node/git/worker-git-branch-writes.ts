@@ -72,7 +72,12 @@ export interface WorkerGitBranchWriteHost<
   Checkout,
   Repository = Checkout,
 > extends WorkerGitServedSelection {
-  /** Throws {@link WorkerGitScopeError} for a refused scope. */
+  /**
+   * Throws {@link WorkerGitScopeError} for a refused scope, including a
+   * member checkout where Git would run in another repository. Fetch, pull,
+   * merge, commit and push resolve a member's own folder instead, with the
+   * same refusal.
+   */
   resolveCheckout(
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,

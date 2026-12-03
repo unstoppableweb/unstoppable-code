@@ -360,6 +360,32 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(groupPublishes).toHaveLength(1);
   });
 
+  test('reuse never takes an empty Task a Bot made (CAN-8689)', async () => {
+    // New chat reaches this default create through
+    // IPC_CHANNELS.workEntriesCreate, which forwards no id; New chat sends no
+    // title.
+    const made = {
+      id: 'made',
+      createdAt: T1,
+      createdBy: { kind: 'bot', botId: 'bot_01m8s1g2qf0nex3ns0tne8ac24' },
+    };
+    const person = { id: 'person', createdAt: T0 };
+    await seed(ws, bytes([made, person]));
+    setClock(T2);
+    const reused = await createWorkEntry(ws.id);
+    expect(reused).toMatchObject({
+      reusedExistingEmpty: true,
+      entry: { id: 'person' },
+    });
+    const fresh = await createWorkEntry(ws.id, {});
+    expect(fresh.reusedExistingEmpty).toBe(true);
+    expect(fresh.entry.id).toBe('person');
+    await seed(ws, bytes([made]));
+    const created = await createWorkEntry(ws.id);
+    expect(created.reusedExistingEmpty).toBe(false);
+    expect(created.entry.id).toMatch(UUID);
+  });
+
   test('serializes concurrent mutations in call order, past a failure', async () => {
     await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
     const settled = await Promise.all([

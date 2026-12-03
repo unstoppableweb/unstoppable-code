@@ -2,8 +2,8 @@
  * CAN-8614 golden: main lets a person open a custom Bot's own chats. A window
  * open request that names a custom Bot may name one of its chats or Tasks,
  * which main resolves in that Bot's workspace; fields that name only the
- * default Bot's archives, new chats or prompts are still refused beside a
- * custom Bot, an unavailable Bot is still refused (fail closed), and settings
+ * default Bot's archives or prompts are still refused beside a custom Bot
+ * (its own new chat is admitted since CAN-8682), an unavailable Bot is still refused (fail closed), and settings
  * cannot also open a chat. A workflow run that sent to a custom Bot records
  * that Bot's workspace, so the run's Go to chat finds the chat there; a run
  * for the Orchestrator records what it did before.
@@ -164,13 +164,12 @@ describe("opening a custom Bot's own chats (CAN-8614)", () => {
     ).toBe(APP_ADVISOR_PROJECT_ID);
   });
 
-  it("still refuses the default Bot's archives, new chats and prompts beside a custom Bot", async () => {
+  // A custom Bot's own new chat is admitted since CAN-8682
+  // (custom-bot-new-chat-golden).
+  it("still refuses the default Bot's archives and prompts beside a custom Bot", async () => {
     await expect(
       admit({ botId: BOT_ID, archivedOverview: {} }),
     ).rejects.toThrow('A custom Bot opens only its own chats.');
-    await expect(admit({ botId: BOT_ID, newWorkEntry: true })).rejects.toThrow(
-      'A custom Bot opens only its own chats.',
-    );
     await expect(admit({ botId: BOT_ID, quickPrompt: 'hi' })).rejects.toThrow(
       'A custom Bot opens only its own chats.',
     );

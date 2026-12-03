@@ -122,7 +122,7 @@ export function computeFocusedChats(
   } else if (!sources.settingsOpen) {
     const page = sources.activePage;
     const selected = sources.selectedWorktree;
-    if (page === 'main' || page === 'kanban') {
+    if (page === 'main') {
       // WorktreePart's `visible`: the Code page, for a worktree selection.
       if (selected && !isCoworkChatTarget(selected.projectId)) {
         const key = `${selected.projectId}/${selected.worktreeId}`;

@@ -65,7 +65,7 @@ export type AppAdvisorAccessDecision =
   | { allowed: false; reason: 'advisor_access_disabled' | 'owner_unknown' };
 
 /** Whether the signed-in account currently belongs to the organization. */
-async function isCurrentOrganizationMember(
+export async function isCurrentOrganizationMember(
   organizationId: string,
 ): Promise<boolean> {
   try {

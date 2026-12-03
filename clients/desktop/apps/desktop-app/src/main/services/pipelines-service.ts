@@ -93,7 +93,7 @@ import {
   getStoredPipeline,
   getStoredPipelinePath,
   listStoredPipelines,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import {
   isPathInsideExecutionsDir,
   listExecutionSummaries,

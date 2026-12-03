@@ -2,11 +2,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ChatCommandRequest } from '@canopy/desktop-shared/types';
+import type {
+  ChatCommandRequest,
+  PersistedChatMessage,
+} from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { VoiceAgentUnavailableError } from '@canopy/core-runtime/voice';
 import type { VoiceMediaEvent } from '@canopy/desktop-shared/voice-call/media-channels';
 import type { SpeechEngines, SpeechWorker } from '../../voice-call/speech-host';
+import type { VoiceCall } from '../../voice-call/call';
 import type { VoiceMediaWindow } from '../../voice-call/media-window';
 import type {
   ConversationEvent,
@@ -323,10 +327,17 @@ describe('the desktop voice agent host (CAN-8468)', () => {
 
   it('sends a handoff as a normal message through the chat command path, as voice input', async () => {
     const voiceHost = await host();
-    await voiceHost.sendHandoff(TARGET, {
-      messageId: 'handoff-00000000001',
-      text: 'Add dark mode.\n\nFrom a voice conversation: Dark mode.',
-    });
+    const VOICE_MODE_CALLER = (
+      await import('../voice-mode-caller')
+    ).voiceModeCaller();
+    await voiceHost.sendHandoff(
+      TARGET,
+      {
+        messageId: 'handoff-00000000001',
+        text: 'Add dark mode.\n\nFrom a voice conversation: Dark mode.',
+      },
+      VOICE_MODE_CALLER,
+    );
     expect(mockState.dispatched).toHaveLength(1);
     const [dispatched] = mockState.dispatched;
     expect(dispatched?.request).toMatchObject({
@@ -340,19 +351,47 @@ describe('the desktop voice agent host (CAN-8468)', () => {
         inputMode: 'voice',
       },
     });
-    expect(dispatched?.caller).toMatchObject({
+    // This computer's voice mode calls as its person, who may write the chat.
+    expect(dispatched?.caller).toEqual(VOICE_MODE_CALLER);
+    expect(VOICE_MODE_CALLER).toMatchObject({
       principalId: 'local-desktop-user',
       interfaceKind: 'desktop',
-      grants: ['core.chat.write'],
     });
+    expect(VOICE_MODE_CALLER.grants).toEqual(
+      expect.arrayContaining([
+        'core.voice.read',
+        'core.voice.write',
+        'core.chat.write',
+      ]),
+    );
 
     mockState.outcome = 'rejected';
     await expect(
-      voiceHost.sendHandoff(TARGET, {
-        messageId: 'handoff-00000000002',
-        text: 'X',
-      }),
+      voiceHost.sendHandoff(
+        TARGET,
+        { messageId: 'handoff-00000000002', text: 'X' },
+        VOICE_MODE_CALLER,
+      ),
     ).rejects.toThrow('Not now.');
+  });
+
+  it('sends a handoff as the voice operation’s caller, with only that caller’s grants (CAN-8638)', async () => {
+    const voiceHost = await host();
+    const other: CanopyCallerDescriptor = {
+      principalId: 'paired-phone-person',
+      clientInstanceId: 'another-interface',
+      authorityId: 'local-authority',
+      interfaceKind: 'portal',
+      grants: ['core.voice.write'],
+    };
+    await voiceHost.sendHandoff(
+      TARGET,
+      { messageId: 'handoff-00000000003', text: 'Add dark mode.' },
+      other,
+    );
+    // Never widened to this computer's person or to chat write: the chat
+    // command path checks the caller's own grants.
+    expect(mockState.dispatched.at(-1)?.caller).toEqual(other);
   });
 
   it('gives the voice agent the chat and its earlier voice turns, and names the chat’s agent', async () => {
@@ -372,6 +411,45 @@ describe('the desktop voice agent host (CAN-8468)', () => {
       voiceHost.chatContext({ ...TARGET, projectId: 'app-advisor' }),
     ).resolves.toMatchObject({ agentLabel: 'the Orchestrator' });
     await expect(voiceHost.handoffAsksFirst()).resolves.toBe(true);
+  });
+
+  it('finds Home’s sent turn only among messages sent after it was heard', async () => {
+    const { sentMessageIdIn } = await import('../voice-agent-host');
+    const message = (
+      id: string,
+      timestamp: number,
+      text: string,
+    ): PersistedChatMessage => ({
+      id,
+      role: 'user',
+      timestamp,
+      blocks: [{ type: 'text', text }],
+    });
+    const question = "What's the weather in Raleigh?";
+    // An older message with the same words never matches.
+    expect(
+      sentMessageIdIn([message('old', 100, question)], question, 1_000),
+    ).toBeNull();
+    // The exact text wins over one that only contains it.
+    expect(
+      sentMessageIdIn(
+        [
+          message('old', 100, question),
+          message('draft', 1_200, `Before that, ${question}`),
+          message('home', 1_100, `  ${question}\n`),
+        ],
+        question,
+        1_000,
+      ),
+    ).toBe('home');
+    // Home sent it after a draft: the message that contains it matches.
+    expect(
+      sentMessageIdIn(
+        [message('draft', 1_200, `Also check this. ${question}`)],
+        question,
+        1_000,
+      ),
+    ).toBe('draft');
   });
 
   it('runs the voice agent model and says where to fix one that can’t run', async () => {
@@ -434,7 +512,12 @@ describe('voice mode in the voice call (CAN-8468)', () => {
    * on Home until a chat opens), the reply is spoken, and a sent handoff
    * is followed by the call's interval (this.deps.timers.setInterval)
    * through core.voice.handoff.report, speaking each line once, until it is
-   * done. Ending the call stops following and closes the media.
+   * done. Home's first turn, which Home sends as typed text to open the
+   * chat, is found there through core.voice.handoff.follow and followed the
+   * same way, so its answer is spoken too. Ending the call stops following
+   * and closes the media. It opens without a spoken greeting, reporting it
+   * is listening as soon as the window's microphone starts, so the composer
+   * leaves its connecting state.
    */
   it('answers through core for its chat, speaks progress of a sent handoff, and stops following when it ends', async () => {
     const { VoiceCall } = await import('../../voice-call/call');
@@ -447,6 +530,8 @@ describe('voice mode in the voice call (CAN-8468)', () => {
     } = {};
     const replies: { target: unknown; text: string }[] = [];
     const reports: string[] = [];
+    const follows: { target: unknown; text: string; sentAfter: number }[] = [];
+    const HOME_HANDOFF = 'home-turn-00000000000001';
     let mediaClosed = false;
     let clock = 1_000_000;
     const worker = (role: 'asr' | 'tts'): SpeechWorker => ({
@@ -505,11 +590,38 @@ describe('voice mode in the voice call (CAN-8468)', () => {
           },
           answer: (): Promise<VoiceAgentTurn> =>
             Promise.reject(new Error('unused')),
+          follow: (
+            target,
+            _sessionId,
+            text,
+            sentAfter,
+          ): Promise<{
+            handoffId: string;
+            title: string;
+            status: VoiceHandoffStatus;
+          } | null> => {
+            follows.push({ target, text, sentAfter });
+            // The chat doesn't show Home's send at first.
+            return Promise.resolve(
+              follows.length === 1
+                ? null
+                : {
+                    handoffId: HOME_HANDOFF,
+                    title: 'Start a notes app',
+                    status: 'sent',
+                  },
+            );
+          },
           report: (
             _target,
             _sessionId,
             handoffId,
           ): Promise<{ status: VoiceHandoffStatus; say: string | null }> => {
+            if (handoffId === HOME_HANDOFF)
+              return Promise.resolve({
+                status: 'done',
+                say: 'Your notes app is ready.',
+              });
             reports.push(handoffId);
             return Promise.resolve(
               reports.length === 1
@@ -559,8 +671,14 @@ describe('voice mode in the voice call (CAN-8468)', () => {
         if (command.type === 'local-stop') mediaClosed = true;
       },
       attachPorts: (): void => undefined,
+      // The window's media reports to every listener: the start's own and
+      // the call's.
       onEvent: (listener): void => {
-        hooks.media = listener;
+        const earlier = hooks.media;
+        hooks.media = (event): void => {
+          earlier?.(event);
+          listener(event);
+        };
       },
       onGone: (): void => undefined,
       close: (): void => {
@@ -570,14 +688,29 @@ describe('voice mode in the voice call (CAN-8468)', () => {
     await flushAll();
     hooks.media?.({ type: 'local-started' });
     await started;
+    expect(spoken).toEqual([]);
+    expect(
+      pushed.some(
+        (event) =>
+          typeof event === 'object' &&
+          event !== null &&
+          'kind' in event &&
+          event.kind === 'state' &&
+          'state' in event &&
+          event.state === 'listening',
+      ),
+    ).toBe(true);
     // Home: no chat yet, so core isn't asked. The first turn starts a chat;
     // a turn before it opens is asked again rather than dropped silently.
     hooks.asr?.({ type: 'final', text: 'Start a todo app.' });
     await flushAll();
+    // The window says Home's send started (CAN-8638).
+    call.homeSend('started');
+    await flushAll();
     hooks.asr?.({ type: 'final', text: 'Make it blue.' });
     await flushAll();
     expect(replies).toEqual([]);
-    expect(spoken.join(' ')).toContain('Starting a chat with that.');
+    expect(spoken.join(' ')).toContain('On it.');
     expect(spoken.join(' ')).toContain(
       "One moment, the chat's still opening. Say that again once it's open.",
     );
@@ -586,11 +719,30 @@ describe('voice mode in the voice call (CAN-8468)', () => {
     clock += 20_001;
     hooks.asr?.({ type: 'final', text: 'Start a notes app.' });
     await flushAll();
-    expect(
-      spoken.filter((line) => line.includes('Starting a chat with that.')),
-    ).toHaveLength(2);
+    call.homeSend('started');
+    await flushAll();
+    expect(spoken.filter((line) => line === 'On it.')).toHaveLength(2);
 
+    // The chat opened with Home's latest first turn: core finds it there
+    // (asked again while the send lands) and follows it to its answer.
     call.retarget(TARGET);
+    const homeFollow = intervals.at(-1);
+    homeFollow?.callback();
+    await flushAll();
+    homeFollow?.callback();
+    await flushAll();
+    expect(follows).toEqual([
+      // Only a message sent after the person said it may match.
+      { target: TARGET, text: 'Start a notes app.', sentAfter: 1_020_001 },
+      { target: TARGET, text: 'Start a notes app.', sentAfter: 1_020_001 },
+    ]);
+    expect(homeFollow?.cleared).toBe(true);
+    const homeReport = intervals.at(-1);
+    expect(homeReport).not.toBe(homeFollow);
+    homeReport?.callback();
+    await flushAll();
+    expect(homeReport?.cleared).toBe(true);
+
     hooks.asr?.({ type: 'final', text: 'Add dark mode to the settings.' });
     await flushAll();
     expect(replies).toEqual([
@@ -622,11 +774,281 @@ describe('voice mode in the voice call (CAN-8468)', () => {
           ? [event.status]
           : [],
       ),
-    ).toEqual(['sent', 'working', 'working', 'done']);
+    ).toEqual(['done', 'sent', 'working', 'working', 'done']);
     expect(follow?.cleared).toBe(true);
 
     call.end('hangup');
     expect(mediaClosed).toBe(true);
+  });
+});
+
+describe('voice mode on Home when its turn is hard to follow (CAN-8468)', () => {
+  /*
+   * Home's first spoken turn opens a chat and is followed there. A chat
+   * that opens after Home's wait isn't that turn's; a turn that opens no
+   * chat says so; a follow that never answers still ends in a spoken line;
+   * and a handoff core already finished isn't followed again.
+   */
+  type FollowResult = {
+    handoffId: string;
+    title: string;
+    status: VoiceHandoffStatus;
+  } | null;
+
+  async function homeCall(follow: () => Promise<FollowResult>): Promise<{
+    call: VoiceCall;
+    spoken: string[];
+    intervals: { callback: () => void; cleared: boolean }[];
+    logs: string[];
+    reports: string[];
+    follows: number[];
+    tick: (ms: number) => Promise<void>;
+    heard: (text: string) => Promise<void>;
+  }> {
+    const { VoiceCall: Call } = await import('../../voice-call/call');
+    const spoken: string[] = [];
+    const utterances: string[] = [];
+    const intervals: { callback: () => void; cleared: boolean }[] = [];
+    const logs: string[] = [];
+    const reports: string[] = [];
+    const follows: number[] = [];
+    const hooks: {
+      asr?: (event: SpeechWorkerEvent) => void;
+      media?: (event: VoiceMediaEvent) => void;
+    } = {};
+    let clock = 2_000_000;
+    let ids = 0;
+    const worker = (role: 'asr' | 'tts'): SpeechWorker => ({
+      post: (command): void => {
+        if (role === 'tts' && command.type === 'speak') {
+          spoken.push(command.text);
+          utterances.push(command.id);
+        }
+      },
+      transfer: (): void => undefined,
+      onEvent: (listener): void => {
+        if (role === 'asr') hooks.asr = listener;
+      },
+      onExit: (): void => undefined,
+      kill: (): void => undefined,
+    });
+    const call = new Call(
+      'call-bbbbbbbbbbbbbbbb',
+      {
+        controllerDeviceId: 'this-computer',
+        bridgeId: 1,
+        push: (): void => undefined,
+        isAuthorized: (): boolean => true,
+        onGone: (): (() => void) => (): void => undefined,
+      },
+      {
+        models: {
+          asr: { root: '/models/asr', model: 'small' },
+          tts: { root: '/models/tts', voice: 'af_heart' },
+        },
+        languageModel: {
+          generate: (): AsyncIterable<string> => {
+            throw new Error('Voice mode answers through core.');
+          },
+          summarize: (): Promise<string> => Promise.resolve(''),
+        },
+        target: null,
+        agent: {
+          reply: (): Promise<VoiceAgentTurn> =>
+            Promise.reject(new Error('unused')),
+          answer: (): Promise<VoiceAgentTurn> =>
+            Promise.reject(new Error('unused')),
+          follow: (
+            _target,
+            _sessionId,
+            _text,
+            sentAfter,
+          ): Promise<FollowResult> => {
+            follows.push(sentAfter);
+            return follow();
+          },
+          report: (
+            _target,
+            _sessionId,
+            handoffId,
+          ): Promise<{
+            status: VoiceHandoffStatus;
+            say: string | null;
+          } | null> => {
+            reports.push(handoffId);
+            return Promise.resolve(null);
+          },
+        },
+        openMedia: (): Promise<VoiceMediaWindow> =>
+          Promise.reject(new Error('unused')),
+        startSpeech: (): Promise<SpeechEngines> =>
+          Promise.resolve({
+            asr: worker('asr'),
+            tts: worker('tts'),
+            mediaPorts: {
+              asr: {} as Electron.MessagePortMain,
+              tts: {} as Electron.MessagePortMain,
+            },
+            close: (): void => undefined,
+          }),
+        newId: (): string => `home-${String((ids += 1)).padStart(12, '0')}`,
+        timers: {
+          setTimeout: (): NodeJS.Timeout => setTimeout(() => undefined, 0),
+          clearTimeout: (): void => undefined,
+          setInterval: (callback): NodeJS.Timeout => {
+            intervals.push({ callback, cleared: false });
+            return setTimeout(() => undefined, 0);
+          },
+          clearInterval: (): void => {
+            const last = intervals.at(-1);
+            if (last) last.cleared = true;
+          },
+          now: (): number => clock,
+        },
+        log: (message): void => {
+          logs.push(message);
+        },
+      },
+    );
+    const started = call.startLocal({
+      send: (): void => undefined,
+      attachPorts: (): void => undefined,
+      onEvent: (listener): void => {
+        const earlier = hooks.media;
+        hooks.media = (event): void => {
+          earlier?.(event);
+          listener(event);
+        };
+      },
+      onGone: (): void => undefined,
+      close: (): void => undefined,
+    });
+    await flushAll();
+    hooks.media?.({ type: 'local-started' });
+    await started;
+    // Every phrase so far finished playing, and the person is quiet.
+    const finishSpeech = (): void => {
+      for (const id of utterances.splice(0))
+        hooks.media?.({ type: 'utterance-done', id });
+    };
+    return {
+      call,
+      spoken,
+      intervals,
+      logs,
+      reports,
+      follows,
+      tick: async (ms: number): Promise<void> => {
+        clock += ms;
+        finishSpeech();
+        // The call's one-second tick (pending lines and Home's wait).
+        intervals[1]?.callback();
+        await flushAll();
+      },
+      heard: async (text: string): Promise<void> => {
+        hooks.asr?.({ type: 'final', text });
+        await flushAll();
+      },
+    };
+  }
+
+  it('reports a Home turn that opened no chat, and never follows one that opened late', async () => {
+    const home = await homeCall(() => Promise.resolve(null));
+    await home.heard('Start a todo app.');
+    home.call.homeSend('started');
+    await flushAll();
+    expect(home.spoken).toContain('On it.');
+    // Home's wait lapses with no chat: the promise of an answer is withdrawn.
+    await home.tick(20_001);
+    await home.tick(1_000);
+    expect(home.spoken).toContain(
+      "I couldn't open a chat for that. Try saying it again.",
+    );
+    // A chat that opens afterwards wasn't that turn's: nothing is followed.
+    const before = home.intervals.length;
+    home.call.retarget(TARGET);
+    expect(home.intervals).toHaveLength(before);
+    expect(home.follows).toEqual([]);
+  });
+
+  it('waits for Home’s send before promising an answer, and hears the next turn as Home’s first after a blocked send (CAN-8638)', async () => {
+    // The reply waits for the window's home-send report; the call's report
+    // timer (this.deps.timers.setTimeout) settles it as blocked if none comes.
+    const home = await homeCall(() => Promise.resolve(null));
+    const blocked =
+      "I couldn't start a chat for that. Check Home, then say it again.";
+    await home.heard('Start a todo app.');
+    // Nothing is promised before Home says whether its send started.
+    expect(home.spoken).toEqual([]);
+    home.call.homeSend('blocked');
+    await flushAll();
+    expect(home.spoken).toEqual([blocked]);
+
+    // Blocked: the next turn is Home's first again, not "still opening".
+    await home.tick(1_000);
+    await home.heard('Start a notes app.');
+    expect(home.spoken.join(' ')).not.toContain('still opening');
+    home.call.homeSend('started');
+    await flushAll();
+    expect(home.spoken.at(-1)).toBe('On it.');
+
+    // A send that started, then failed before any chat opened.
+    home.call.homeSend('blocked');
+    await home.tick(1_000);
+    expect(home.spoken.at(-1)).toBe(blocked);
+    await home.heard('Start a notes app again.');
+    expect(home.spoken.join(' ')).not.toContain('still opening');
+    home.call.homeSend('started');
+    await flushAll();
+    expect(home.spoken.at(-1)).toBe('On it.');
+    // The chat it opened follows that turn.
+    home.call.retarget(TARGET);
+    home.intervals.at(-1)?.callback();
+    await flushAll();
+    expect(home.follows).toHaveLength(1);
+  });
+
+  it('still says so when a follow never answers, and skips a handoff core already finished', async () => {
+    // A read that never returns.
+    const hung = await homeCall(() => new Promise<FollowResult>(() => {}));
+    await hung.heard('What is the weather in Raleigh?');
+    hung.call.homeSend('started');
+    await flushAll();
+    hung.call.retarget(TARGET);
+    const homeFollow = hung.intervals.at(-1);
+    homeFollow?.callback();
+    await flushAll();
+    expect(hung.follows).toHaveLength(1);
+    await hung.tick(60_001);
+    homeFollow?.callback();
+    await flushAll();
+    expect(homeFollow?.cleared).toBe(true);
+    expect(hung.logs).toContain(
+      'Voice mode could not find Home’s turn in its chat',
+    );
+    await hung.tick(1_000);
+    expect(hung.spoken).toContain(
+      "I can't follow that one from here. The answer will be in the chat.",
+    );
+
+    // Core already finished following it: nothing new to follow or report.
+    const done = await homeCall(() =>
+      Promise.resolve({
+        handoffId: 'home-turn-00000000000002',
+        title: 'What is the weather',
+        status: 'done',
+      }),
+    );
+    await done.heard('What is the weather in Raleigh?');
+    done.call.homeSend('started');
+    await flushAll();
+    done.call.retarget(TARGET);
+    const follow = done.intervals.at(-1);
+    follow?.callback();
+    await flushAll();
+    expect(follow?.cleared).toBe(true);
+    expect(done.intervals.at(-1)).toBe(follow);
+    expect(done.reports).toEqual([]);
   });
 });
 
@@ -637,6 +1059,7 @@ describe('voice mode turns that the person cuts off (CAN-8468)', () => {
 
   async function conversationWith(
     agent: NonNullable<ConversationPorts['agent']>,
+    now: () => number = (): number => 0,
   ): Promise<{
     conversation: VoiceConversation;
     events: ConversationEvent[];
@@ -659,7 +1082,7 @@ describe('voice mode turns that the person cuts off (CAN-8468)', () => {
         events.push(event);
       },
       newId: (): string => `id-${String((ids += 1))}`,
-      now: (): number => 0,
+      now,
     });
     return { conversation, events, spoken };
   }
@@ -776,6 +1199,32 @@ describe('voice mode turns that the person cuts off (CAN-8468)', () => {
       'handoff-0000000000000003:proposed',
       'handoff-0000000000000003:failed',
     ]);
+  });
+
+  it('speaks a result that arrived while the person talked once they stop, even when nothing else is said', async () => {
+    let clock = 10_000;
+    const { conversation, spoken } = await conversationWith(
+      {
+        reply: (): Promise<VoiceAgentTurn> =>
+          Promise.reject(new Error('unused')),
+        answer: (): Promise<VoiceAgentTurn> =>
+          Promise.reject(new Error('unused')),
+      },
+      () => clock,
+    );
+
+    // The person is mid-sentence when the handed-off answer arrives.
+    conversation.partial('and also maybe');
+    conversation.announce("It's sunny and seventy degrees in Raleigh.");
+    conversation.speakPending();
+    expect(spoken).toEqual([]);
+
+    // They trail off without finishing a turn: the answer still plays.
+    clock += 2_000;
+    conversation.speakPending();
+    expect(spoken).toEqual(["It's sunny and seventy degrees in Raleigh."]);
+    conversation.speakPending();
+    expect(spoken).toHaveLength(1);
   });
 });
 

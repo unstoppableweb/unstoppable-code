@@ -120,6 +120,11 @@ export interface CloudChatThreadTarget {
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly chatId: string;
+  /**
+   * A chat shared with this viewer: its task feed names it, so it carries
+   * this chat alone (`core.chat.events` revision 6, CAN-6924).
+   */
+  readonly recipient?: true;
 }
 
 /**
@@ -230,6 +235,12 @@ export interface CloudChatThread {
    */
   getSession(): CloudChatSession | null | undefined;
   subscribeSession(listener: () => void): () => void;
+  /**
+   * The web core refused the chat as not found: the viewer no longer has it
+   * (a shared chat's revoked recipient, CAN-6924). Called at once when it
+   * already was.
+   */
+  subscribeNotFound(listener: () => void): () => void;
   answerQuestion(
     requestId: string,
     answers: readonly RemoteControlAskUserQuestionAnswer[],
@@ -642,6 +653,9 @@ export function bindCloudChatThread(
   /** Undefined until the first snapshot read answers. */
   let session: CloudChatSession | null | undefined;
   const sessionListeners = new Set<() => void>();
+  const notFoundListeners = new Set<() => void>();
+  /** Refused as not found: a later subscriber hears it too. */
+  let notFound = false;
   const compactionListeners = new Set<
     (read: CloudChatCompactionRead) => void
   >();
@@ -1238,7 +1252,7 @@ export function bindCloudChatThread(
         if (isRecord(frame) && frame.kind === 'end') {
           const error = CanopyErrorPayloadSchema.safeParse(frame.error);
           if (error.success && TERMINAL_KINDS.has(error.data.kind)) {
-            liveRefused = true;
+            refuseLive(error.data.kind);
             reopen = false;
           }
         }
@@ -1261,6 +1275,37 @@ export function bindCloudChatThread(
         publishLive();
       }
     }
+  }
+
+  /**
+   * Live replies refused for good. A recipient refused as not found lost the
+   * chat (CAN-6924): their provisional reply goes now, and their binding
+   * hears it as it would from the task feed.
+   */
+  function refuseLive(kind: string): void {
+    liveRefused = true;
+    if (kind !== 'not_found' || target.recipient !== true) return;
+    liveReplies.clear();
+    if (failed) dropPublishedLive();
+    else publishLive();
+    reportNotFound();
+  }
+
+  /** A failed thread keeps its notice: only its provisional rows go. */
+  function dropPublishedLive(): void {
+    if (closed || publishedLive.size === 0) return;
+    const gone = publishedLive;
+    publishedLive = new Set();
+    chatStore.getState().hydrate(
+      target.key,
+      (chatStore.getState().threads[target.key]?.messages ?? []).filter(
+        (message) => !gone.has(message.messageId),
+      ),
+      {
+        replaceMessages: true,
+        ...(claim === undefined ? {} : { transcriptOwner: claim }),
+      },
+    );
   }
 
   /** Follows the live reply while a turn runs; the transcript never waits on it. */
@@ -1300,7 +1345,7 @@ export function bindCloudChatThread(
             error instanceof CoreCoworkRequestError &&
             TERMINAL_KINDS.has(error.payload.kind)
           )
-            liveRefused = true;
+            refuseLive(error.payload.kind);
           else scheduleLive();
         },
       );
@@ -1562,9 +1607,21 @@ export function bindCloudChatThread(
     reopenBackoffMs = Math.min(reopenBackoffMs * 2, REOPEN_MAX_MS);
   }
 
+  /** Once per thread, so the binding's recheck stays once per scope. */
+  function reportNotFound(): void {
+    if (notFound) return;
+    notFound = true;
+    for (const listener of notFoundListeners) listener();
+  }
+
   function fail(error: unknown): void {
     if (closed) return;
     failed = true;
+    if (
+      error instanceof CoreCoworkRequestError &&
+      error.payload.kind === 'not_found'
+    )
+      reportNotFound();
     noticeShown = options.hostOwnsRuntime === true;
     const message =
       error instanceof Error ? error.message : 'Cloud chat unavailable.';
@@ -1841,7 +1898,11 @@ export function bindCloudChatThread(
       const cursor: CanopyStreamCursor | null =
         snapshot.data.eventsCursor ?? null;
       const opened = await invoker.openStream('core.chat.events', {
-        scope: { projectId: target.workspaceId, worktreeId: target.worktreeId },
+        scope: {
+          projectId: target.workspaceId,
+          worktreeId: target.worktreeId,
+          ...(target.recipient === true ? { chatId: target.chatId } : {}),
+        },
         cursor,
       });
       if (closed || current !== epoch) {
@@ -2131,6 +2192,7 @@ export function bindCloudChatThread(
     compactionListeners.clear();
     runningListeners.clear();
     sessionListeners.clear();
+    notFoundListeners.clear();
     const store = chatStore.getState();
     const entry = store.threads[target.key];
     if (claim === undefined) {
@@ -2217,6 +2279,13 @@ export function bindCloudChatThread(
       sessionListeners.add(listener);
       return () => {
         sessionListeners.delete(listener);
+      };
+    },
+    subscribeNotFound: (listener) => {
+      if (notFound) listener();
+      notFoundListeners.add(listener);
+      return () => {
+        notFoundListeners.delete(listener);
       };
     },
     subscribeTurnRunning: (listener) => {

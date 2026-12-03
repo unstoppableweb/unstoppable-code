@@ -536,7 +536,7 @@ export interface ProjectsState {
   setHiddenWorkspaceIds: (ids: string[]) => void;
   /**
    * Workspace/worktree pair that should be scrolled into view in the sidebar
-   * list/kanban on its next render, plus why. `created` is set by
+   * list on its next render, plus why. `created` is set by
    * `finalizeCreatedWorktree`
    * for every creation flow (workspace +, worktree-list +, CreateTaskModal);
    * `selected` is set by selection/navigation entry points. The list view
@@ -545,7 +545,7 @@ export interface ProjectsState {
    */
   pendingScrollToWorktree: PendingWorktreeScroll | null;
   /**
-   * Request that the worktree list/kanban scrolls the given workspace/worktree
+   * Request that the sidebar worktree list scrolls the given workspace/worktree
    * pair into view on its next render. Use for navigation entry points (toasts,
    * in-app links, restored selections) where the target may be off-screen.
    * The scroll uses `block/inline: 'nearest'` so already-visible items are

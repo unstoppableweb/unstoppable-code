@@ -2069,6 +2069,15 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     access: 'write',
     grants: Object.freeze(['core.workspace.write'] as const),
   }),
+  // CAN-8697: runs in main through the same core create and import the Add
+  // project dialog uses.
+  'workspace.create_code_project': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'worktree-actions',
+    grants: Object.freeze(['core.workspace.write'] as const),
+    revision: 'none',
+  }),
   'workspace.create_multi_repo': Object.freeze({
     kind: 'legacy',
     access: 'write',

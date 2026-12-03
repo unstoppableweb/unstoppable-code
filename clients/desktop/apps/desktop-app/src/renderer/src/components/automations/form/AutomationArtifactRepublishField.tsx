@@ -63,6 +63,7 @@ export function AutomationArtifactRepublishField({
         ? {
             storedTitle: stored.artifactTitle,
             refused: stored.refusedAt !== undefined,
+            reselectionRequired: stored.reselectionRequired === true,
             otherAccount:
               accountId !== null &&
               accountId !== '' &&
@@ -74,7 +75,16 @@ export function AutomationArtifactRepublishField({
         delete rest.artifactRepublish;
         onChange(
           next.enabled
-            ? { ...rest, artifactRepublish: { artifactId: next.artifactId } }
+            ? {
+                ...rest,
+                artifactRepublish: {
+                  artifactId: next.artifactId,
+                  ...(stored?.artifactId === next.artifactId &&
+                  stored.refusedAt !== undefined
+                    ? { reselected: true }
+                    : {}),
+                },
+              }
             : rest,
         );
       }}

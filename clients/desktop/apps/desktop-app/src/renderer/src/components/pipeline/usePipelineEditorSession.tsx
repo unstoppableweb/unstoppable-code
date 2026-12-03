@@ -43,6 +43,10 @@ import {
   readListedChild,
 } from '@/lib/runWorkflowStepProblems';
 import {
+  fetchPipelineDocument,
+  serializePipelineDocument,
+} from '@/lib/pipelineDocument';
+import {
   usePipelineEditor,
   type MainView,
   type ReadView,
@@ -78,6 +82,9 @@ export const SHARED_PIPELINE_SAVE_IMPACT_MESSAGE =
   'People using this workflow in their automations will need to approve your changes before they run again.';
 
 const SAVE_FAILED_MESSAGE = 'The workflow could not be saved.';
+const DISCARD_FAILED_MESSAGE = "Couldn't reload the saved workflow. Try again.";
+const DISCARD_DRAFT_CHANGED_MESSAGE =
+  'The workflow changed while it was reloading. Review your edits before discarding.';
 // CAN-8148: what an agent's save command is told when the editor can't
 // start a save at all. The person sees no message for these.
 const COMMAND_READ_ONLY_REASON =
@@ -149,6 +156,11 @@ export interface PipelineEditorSessionOptions {
   saveCommand?: (agentPipelineId?: string) => Promise<PipelineHostSaveResult>;
 }
 
+export interface PreparedPipelineDiscard {
+  readonly apply: () => void;
+  readonly verifiedDefinition?: true;
+}
+
 export interface PipelineEditorSession {
   /** The underlying editor state and mutators, for the body. */
   editor: UsePipelineEditorReturn;
@@ -192,6 +204,17 @@ export interface PipelineEditorSession {
   requestSave: () => void;
   /** Drops unsaved edits back to the last saved definition. */
   discard: () => void;
+  /**
+   * Reloads the saved workflow. Prepare related reads first, then apply their
+   * results only if the draft is still unchanged and restoration is allowed.
+   */
+  discardLatest: (
+    beforeRestore?: () => boolean,
+    prepare?: (
+      saved: Pipeline,
+      info: PipelineInfo,
+    ) => Promise<PreparedPipelineDiscard>,
+  ) => Promise<boolean>;
 
   designerView: TreeListView;
   /**
@@ -398,6 +421,11 @@ export function usePipelineEditorSession(
 
   // Raw YAML view state
   const [rawYamlText, setRawYamlText] = useState<string>('');
+  const rawYamlEditRevisionRef = useRef(0);
+  const editRawYamlText = useCallback((text: string): void => {
+    rawYamlEditRevisionRef.current += 1;
+    setRawYamlText(text);
+  }, []);
   const [rawYamlError, setRawYamlError] = useState<string | null>(null);
   const rawYamlBaselineRef = useRef<string>('');
 
@@ -516,9 +544,7 @@ export function usePipelineEditorSession(
       getRawYamlText: () => rawYamlTextRef.current,
       getRawYamlError: () => rawYamlErrorRef.current,
       isRawYamlDirty: () => isRawYamlDirtyRef.current,
-      setRawYamlText: (text: string): void => {
-        setRawYamlText(text);
-      },
+      setRawYamlText: editRawYamlText,
       clearRawYamlError: (): void => {
         setRawYamlError(null);
       },
@@ -535,7 +561,7 @@ export function usePipelineEditorSession(
     return (): void => {
       unregisterEditorController(adapter);
     };
-  }, [registerEditorController, unregisterEditorController]);
+  }, [editRawYamlText, registerEditorController, unregisterEditorController]);
 
   /**
    * Handle switching the main view, with validation gating when leaving raw mode.
@@ -1048,17 +1074,89 @@ export function usePipelineEditorSession(
     editorTarget.pipelineId ?? `draft-${editorTarget.draftKey ?? 0}`,
   ].join('\0');
 
+  const restoreDefinition = useCallback(
+    (saved: Pipeline, info?: PipelineInfo): void => {
+      const restored = editor.discardChanges(saved, info);
+      if (isRawMode) {
+        const text = serializePipelineToYaml(restored);
+        setRawYamlText(text);
+        rawYamlBaselineRef.current = text;
+      }
+      setRawYamlError(null);
+    },
+    [editor, isRawMode],
+  );
   const discard = useCallback((): void => {
     if (editor.readonly) return;
-    const saved = savedPipelineRef.current;
-    if (saved && editor.isDirty) editor.replaceEntirePipeline(saved);
-    if (isRawMode && saved) {
-      const text = serializePipelineToYaml(saved);
-      setRawYamlText(text);
-      rawYamlBaselineRef.current = text;
-    }
-    setRawYamlError(null);
-  }, [editor, isRawMode]);
+    const saved = editor.getSavedPipeline() ?? savedPipelineRef.current;
+    if (saved) restoreDefinition(saved);
+  }, [editor, restoreDefinition]);
+
+  const discardLatest = useCallback<PipelineEditorSession['discardLatest']>(
+    async (beforeRestore, prepare): Promise<boolean> => {
+      const info = editor.pipelineInfo;
+      if (
+        !info ||
+        editor.readonly ||
+        (info.source !== 'user' && info.source !== 'shared')
+      ) {
+        if (beforeRestore?.() === false)
+          throw new Error(DISCARD_DRAFT_CHANGED_MESSAGE);
+        discard();
+        return true;
+      }
+      const release = editor.holdSave();
+      if (release === null) throw new Error(DISCARD_FAILED_MESSAGE);
+      const draftRevision = editor.getDraftRevision();
+      const rawRevision = rawYamlEditRevisionRef.current;
+      const yaml = rawYamlTextRef.current;
+      const rawMode = isRawModeRef.current;
+      try {
+        const loaded = await fetchPipelineDocument(info, editorTarget.cwd);
+        if (editorTargetRef.current !== editorTarget) return false;
+        if (!loaded.data)
+          throw new Error(loaded.error ?? DISCARD_FAILED_MESSAGE);
+        const initial = loaded.data;
+        if (initial.info.readonly || initial.info.canUpdate === false)
+          throw new Error(DISCARD_DRAFT_CHANGED_MESSAGE);
+        const prepared = prepare
+          ? await prepare(initial.content, initial.info)
+          : undefined;
+        if (editorTargetRef.current !== editorTarget) return false;
+        let saved = initial;
+        if (prepare && !prepared?.verifiedDefinition) {
+          const latest = await fetchPipelineDocument(info, editorTarget.cwd);
+          if (editorTargetRef.current !== editorTarget) return false;
+          if (!latest.data)
+            throw new Error(latest.error ?? DISCARD_FAILED_MESSAGE);
+          if (
+            latest.data.info.revision !== initial.info.revision ||
+            latest.data.info.readonly !== initial.info.readonly ||
+            latest.data.info.canUpdate !== initial.info.canUpdate ||
+            serializePipelineDocument(latest.data.content) !==
+              serializePipelineDocument(initial.content)
+          )
+            throw new Error(DISCARD_DRAFT_CHANGED_MESSAGE);
+          saved = latest.data;
+        }
+        if (
+          editor.getDraftRevision() !== draftRevision ||
+          editorRef.current.pipeline !== editor.pipeline ||
+          rawYamlEditRevisionRef.current !== rawRevision ||
+          rawYamlTextRef.current !== yaml ||
+          isRawModeRef.current !== rawMode ||
+          beforeRestore?.() === false
+        )
+          throw new Error(DISCARD_DRAFT_CHANGED_MESSAGE);
+        restoreDefinition(saved.content, saved.info);
+        prepared?.apply();
+        return true;
+      } finally {
+        release();
+      }
+    },
+    [discard, editor, editorTarget, restoreDefinition],
+  );
 
   // Effective canSave: in raw mode, the textarea is validated at save time.
   const effectiveCanSave: boolean = isRawMode
@@ -1280,6 +1378,7 @@ export function usePipelineEditorSession(
     save,
     requestSave: handleSave,
     discard,
+    discardLatest,
 
     designerView,
     designerViewSettled,
@@ -1289,7 +1388,7 @@ export function usePipelineEditorSession(
     isRawMode,
     isRawYamlDirty,
     rawYamlText,
-    setRawYamlText,
+    setRawYamlText: editRawYamlText,
     rawYamlError,
     readDetailView,
     setReadDetailView,

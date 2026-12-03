@@ -559,7 +559,6 @@ describe('Files production selection is independent of platform qualification', 
 const RESERVED_GIT_READS: ReadonlyArray<
   readonly [GitReadRouteOperation, 'CAN-4729' | 'CAN-4103']
 > = [
-  ['git.remote.get', 'CAN-4729'],
   ['git.executable.get', 'CAN-4729'],
   ['git.status.get', 'CAN-4103'],
 ];

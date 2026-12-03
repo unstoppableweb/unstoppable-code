@@ -3,6 +3,7 @@ import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
   isBotProjectId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -24,7 +25,7 @@ import {
   ledgerIncarnationRetiredByPurge,
   ledgerRestoreMappingOf,
 } from '../ledger/lifecycle-containers';
-import { readBotSettings } from '../bots/bot-settings';
+import { readBotSettingsForArchive } from '../bots/bot-settings';
 import { readAppAdvisorWorkspaceSettings } from './app-advisor-workspace';
 import {
   listArchivedContainerManifests,
@@ -51,9 +52,12 @@ const RETENTION_SWEEP_INTERVAL_MS = 12 * 60 * 60 * 1_000;
 /**
  * Days a "Deleted" container in `projectId` is kept before the sweep removes
  * it. Deletion retention is always on, so this never resolves to "off".
+ * `strictRead` (BOTS-27, the purge of a deleted Bot) rejects when a custom
+ * Bot's settings cannot be parsed instead of reading them as defaults.
  */
 export async function resolveContainerRetentionDays(
   projectId: string,
+  options?: { readonly strictRead?: boolean },
 ): Promise<number> {
   validateId(projectId, 'projectId');
   const botId = botIdForProjectId(projectId);
@@ -61,7 +65,7 @@ export async function resolveContainerRetentionDays(
     const settings =
       botId === APP_ADVISOR_BOT_ID
         ? await readAppAdvisorWorkspaceSettings()
-        : await readBotSettings(botId);
+        : await readBotSettingsForArchive(botId, options);
     return resolveArchiveRetentionDays(
       'app-advisor',
       settings.archiveRetentionDays,
@@ -291,9 +295,62 @@ export async function purgeExpiredArchivedContainersForWorkspace(
   return purged;
 }
 
+/**
+ * BOTS-27 (D6): the projects of deleted custom Bots. Their archives sit in
+ * the Bot's folder, outside the workspaces root, so the sweep finds them in
+ * the Bot registry. Nothing while Bots is off: the guards refuse every
+ * custom Bot folder then.
+ */
+async function listDeletedBotProjectIds(): Promise<string[]> {
+  const [{ isBotsExperimentEnabled }, { getBotRegistryStore }] =
+    await Promise.all([
+      import('../bots/gate'),
+      import('../bots/registry-store'),
+    ]);
+  if (!isBotsExperimentEnabled()) return [];
+  const store = getBotRegistryStore();
+  await store.loadForRead();
+  return store
+    .snapshot()
+    .filter((record) => record.kind === 'custom' && record.deletedAt !== null)
+    .map((record) => projectIdForBotId(record.botId));
+}
+
+/**
+ * BOTS-27 (D6): a deleted Bot's expired archives go as anyone's do; then,
+ * once its retention window has passed and none remain, its folder, memory
+ * and tombstone go together, under the same lock a restore takes.
+ */
+async function applyDeletedBotRetention(now: number): Promise<void> {
+  let projectIds: string[];
+  try {
+    projectIds = await listDeletedBotProjectIds();
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.warn('Failed to list deleted Bots for retention.', error);
+    return;
+  }
+  if (projectIds.length === 0) return;
+  const { getBotDeletionService } = await import('../bots/deletion-host');
+  for (const projectId of projectIds) {
+    await withArchivedWorkspaceOperationLock(projectId, async () => {
+      await purgeExpiredArchivedContainersForWorkspace(projectId, now).catch(
+        () => 0,
+      );
+      await getBotDeletionService()
+        .purgeIfDone(projectId)
+        .catch((error: unknown) => {
+          // eslint-disable-next-line no-console
+          console.warn('Failed to purge a deleted Bot.', { projectId, error });
+        });
+    });
+  }
+}
+
 export async function applyArchivedContainerRetention(
   now = Date.now(),
 ): Promise<void> {
+  await applyDeletedBotRetention(now);
   for (const projectId of await listWorkspaceIds()) {
     // Recovery re-enters normal worktree archival, whose activity fence must
     // drain queued touches before that operation acquires this project lock.

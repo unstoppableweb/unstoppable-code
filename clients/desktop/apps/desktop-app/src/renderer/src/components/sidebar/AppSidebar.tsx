@@ -2468,8 +2468,6 @@ const NAV_PAGE_FOR_KEY: Record<string, NavigationPage> = {
   workflows: 'workflows',
   plugins: 'plugins',
   feed: 'feed',
-  overview: 'overview',
-  kanban: 'kanban',
   statistics: 'statistics',
   audit: 'audit',
   workers: 'workers',
@@ -3768,6 +3766,12 @@ export function AppSidebar({
                           >
                             {mainNav.map((key) => renderMainNavItem(key))}
                           </nav>
+                          {/* With Bots on, More is the top nav's last row,
+                            right below its links, instead of the sticky
+                            lead under the Bots section (CAN-8706). It is
+                            not a sticky lead there, so the rail seats its
+                            headers without it. */}
+                          {botsSidebar.visible && moreControl}
                           {navContextMenu && (
                             <>
                               <MenuPointAnchor
@@ -3836,7 +3840,11 @@ export function AppSidebar({
                               carries `data-sidebar-more-lead`, which the rail
                               measures to seat the Chats and Projects headers.
                             */}
-                              <MoreStickyLead lead={moreControl} />
+                              <MoreStickyLead
+                                lead={
+                                  botsSidebar.visible ? undefined : moreControl
+                                }
+                              />
                               {/* No band here: the shared host renders the
                                 rail's sticky band itself, around the Projects
                                 header and after the Chats section, exactly
@@ -3848,7 +3856,9 @@ export function AppSidebar({
                             </Suspense>
                           ) : (
                             <SidebarWorkspacesSection
-                              stickyHeaderLead={moreControl}
+                              stickyHeaderLead={
+                                botsSidebar.visible ? undefined : moreControl
+                              }
                               worktreeDiffStatsStyle={worktreeDiffStatsStyle}
                             />
                           )}

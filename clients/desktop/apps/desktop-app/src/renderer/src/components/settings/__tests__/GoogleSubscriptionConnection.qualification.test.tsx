@@ -851,18 +851,21 @@ it('a picker mount with Google chats off asks main nothing about Antigravity', a
   expect(runtimeCalls()).toEqual([]);
 });
 
-it('a picker mount with Google chats on reads host support, never the runtime status', async () => {
-  await mountWithApi(
-    'linux',
-    { harness: true, released: true },
-    {
-      'api.antigravityRuntime.hostSupported': () => Promise.resolve(true),
-      'api.antigravityRuntime.status': () => Promise.resolve(NOT_INSTALLED),
-    },
-    picker,
-  );
-  expect(runtimeCalls()).toEqual(['api.antigravityRuntime.hostSupported']);
-});
+it.each(['linux', 'win32'] as const)(
+  'a %s picker with Google chats on reads host support, never the runtime status',
+  async (platform) => {
+    await mountWithApi(
+      platform,
+      { harness: true, released: true },
+      {
+        'api.antigravityRuntime.hostSupported': () => Promise.resolve(true),
+        'api.antigravityRuntime.status': () => Promise.resolve(NOT_INSTALLED),
+      },
+      picker,
+    );
+    expect(runtimeCalls()).toEqual(['api.antigravityRuntime.hostSupported']);
+  },
+);
 
 /** Whether the Google row is on the page at all. */
 function googleRowShown(): boolean {
@@ -877,6 +880,8 @@ it.each([
   ['linux', true, true],
   ['linux', false, false],
   ['darwin', true, true],
+  ['win32', true, true],
+  ['win32', false, false],
 ] as const)(
   'Settings › Providers on %s with host support %p shows the Google card: %p',
   async (platform, supported, shown) => {
@@ -1097,20 +1102,6 @@ it('Settings › Providers moves Ollama to Connected when its status says it is 
   await flush();
   expect(inList('settings-providers-connected')).toBe(true);
   expect(inList('settings-providers-not-connected')).toBe(false);
-});
-
-it('Settings › Providers on Windows shows no Google card and never asks main', async () => {
-  await mountWithApi(
-    'win32',
-    { harness: true, released: false },
-    { 'api.antigravityRuntime.hostSupported': () => Promise.resolve(true) },
-    providers,
-  );
-  expect(container.querySelector('[data-testid="antigravity-runtime"]')).toBe(
-    null,
-  );
-  expect(googleRowShown()).toBe(false);
-  expect(runtimeCalls()).toEqual([]);
 });
 
 // A host older than the host-support channel refuses it. Such a host

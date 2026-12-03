@@ -1,6 +1,15 @@
 import { logMainProcessError } from '../lib/main-process-logging';
 import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 import { saveGitHubPat } from '../lib/github-pat-save';
+import {
+  captureGitHubPatSave,
+  captureLinearTokenSave,
+  projectCredentialSaveOutcome,
+} from '../lib/credential-save-outcome';
+import {
+  captureGitHubCredentialStateReset,
+  unwrapGitHubCredentialStateResetOutcome,
+} from '../lib/github-credential-state-reset-outcome';
 import { createAppError } from '@canopy/protocol/app-errors';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 import {
@@ -2466,35 +2475,39 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsSaveGitHubPat,
-    async (_event, token: string): Promise<CredentialSaveResult> => {
-      try {
-        await saveGitHubPat(token);
-      } catch (error) {
-        const failure = credentialStorageFailure(error);
-        reportCredentialSaveFailure('github-pat', error, failure);
-        return (
-          failure ?? { success: false, error: "Couldn't save credentials." }
-        );
-      }
-      resetGitHubCredentialState();
-      refreshFeatureFlagContextAfterSettingsChange('GitHub token save');
-      return { success: true };
-    },
+    async (_event, token: string): Promise<CredentialSaveResult> =>
+      projectCredentialSaveOutcome(
+        await captureGitHubPatSave(token, {
+          save: saveGitHubPat,
+          storageFailure: credentialStorageFailure,
+          resetCredentialState: resetGitHubCredentialState,
+          refreshFeatureFlags: () =>
+            refreshFeatureFlagContextAfterSettingsChange('GitHub token save'),
+        }),
+        (error, failure) =>
+          reportCredentialSaveFailure('github-pat', error, failure),
+      ),
   );
 
   registerIpcHandler(
     IPC_CHANNELS.settingsRefreshGitHubCredentials,
-    async (event): Promise<void> => {
-      resetGitHubCredentialState();
-      if (await resolveGitHubToken()) {
-        const { resumeChatsAfterGitHubLogin } =
-          await import('../lib/auth-failure-resume');
-        await resumeChatsAfterGitHubLogin({
-          getWindow: () =>
-            event?.sender ? BrowserWindow.fromWebContents(event.sender) : null,
-        });
-      }
-    },
+    async (event): Promise<void> =>
+      unwrapGitHubCredentialStateResetOutcome(
+        await captureGitHubCredentialStateReset({
+          reset: resetGitHubCredentialState,
+          resolveToken: resolveGitHubToken,
+          resume: async () => {
+            const { resumeChatsAfterGitHubLogin } =
+              await import('../lib/auth-failure-resume');
+            await resumeChatsAfterGitHubLogin({
+              getWindow: () =>
+                event?.sender
+                  ? BrowserWindow.fromWebContents(event.sender)
+                  : null,
+            });
+          },
+        }),
+      ),
   );
 
   registerIpcHandler(
@@ -2504,19 +2517,16 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsSaveLinearToken,
-    async (_event, token: string): Promise<CredentialSaveResult> => {
-      try {
-        await saveLinearToken(token);
-      } catch (error) {
-        const failure = credentialStorageFailure(error);
-        reportCredentialSaveFailure('linear-token', error, failure);
-        return (
-          failure ?? { success: false, error: "Couldn't save credentials." }
-        );
-      }
-      invalidateLinearTokenCache();
-      return { success: true };
-    },
+    async (_event, token: string): Promise<CredentialSaveResult> =>
+      projectCredentialSaveOutcome(
+        await captureLinearTokenSave(token, {
+          save: saveLinearToken,
+          storageFailure: credentialStorageFailure,
+          invalidateCache: invalidateLinearTokenCache,
+        }),
+        (error, failure) =>
+          reportCredentialSaveFailure('linear-token', error, failure),
+      ),
   );
 
   registerIpcHandler(

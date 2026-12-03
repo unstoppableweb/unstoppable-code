@@ -18,6 +18,8 @@ import {
   oneWindowSendAllowed,
   ONE_WINDOW_REQUEST_FIELDS,
   ONE_WINDOW_ORGANIZE_CHANNELS,
+  ONE_WINDOW_ACTIVITY_READ_CHANNELS,
+  oneWindowPushAllowed,
   oneWindowControllerProfile,
 } from '../channels';
 import { buildPairingLink, parsePairingFragment } from '../pairing-link';
@@ -355,6 +357,305 @@ it("reads a paired computer's plugin catalog only under its own capability, for 
     expect(oneWindowInvocationAllowed('plugin-catalog:list', args)).toBe(false);
 });
 
+it("reads a paired task's summary, plans and live background work only under activityReads, each held to its task's own ids (CAN-7777)", () => {
+  expect(ONE_WINDOW_CAPABILITIES).toContain('activityReads');
+  expect([...oneWindowChannelsFor(['activityReads'])].sort()).toEqual([
+    'activity:list-live-bg-tasks',
+    'activity:live-bg-tasks-changed',
+    'tracked-plans:list',
+    'tracked-plans:updated',
+    'worktree-summary:generating',
+    'worktree-summary:load',
+    'worktree-summary:updated',
+  ]);
+  expect([...ONE_WINDOW_ACTIVITY_READ_CHANNELS].sort()).toEqual([
+    'activity:list-live-bg-tasks',
+    'tracked-plans:list',
+    'worktree-summary:load',
+  ]);
+  // Its writes, a plan's own read and output reads stay off the list.
+  for (const channel of [
+    'worktree-summary:refresh',
+    'worktree-summary:load-batch',
+    'activity:stop-bg-process',
+    'tracked-plans:get',
+    'tracked-plans:update',
+    'tracked-plans:delete',
+    'activity:start-output-polling',
+    'activity:read-full-output',
+  ])
+    expect(oneWindowChannelAllowed(channel)).toBe(false);
+  const activityReads = new Set(['activityReads']);
+  const task = { projectId: 'shop', worktreeId: 'release' };
+  for (const channel of ONE_WINDOW_ACTIVITY_READ_CHANNELS) {
+    expect(oneWindowInvocationAllowed(channel, [task])).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [task], activityReads)).toBe(
+      true,
+    );
+    // Only where the host announced it.
+    expect(
+      oneWindowInvocationAllowed(channel, [task], new Set(['chats'])),
+    ).toBe(false);
+    // Invokes only: a send would get no reply.
+    expect(oneWindowSendAllowed(channel, [task])).toBe(false);
+    for (const args of [
+      [],
+      [{}],
+      [task, task],
+      ['shop'],
+      [{ projectId: 'shop' }],
+      [{ worktreeId: 'release' }],
+      [{ ...task, chatId: 'chat-1' }],
+      [{ ...task, planId: 'plan-1' }],
+      [{ projectId: 42, worktreeId: 'release' }],
+      // Another computer's ids are never sent to this one.
+      [{ projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop', worktreeId: 'w' }],
+      [{ projectId: 'shop', worktreeId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:w' }],
+      // Synthetic workspaces read this computer's own views.
+      [{ projectId: 'shared-container-viewer', worktreeId: 'release' }],
+      [{ projectId: 'plan-explore-chat', worktreeId: 'release' }],
+      [{ projectId: 'code-review-chat', worktreeId: 'release' }],
+      // The Pipeline Editor's sentinel scope is not a task (review 1).
+      [{ projectId: 'pipeline-editor', worktreeId: 'pipeline-editor' }],
+      // Nor is the legacy standalone alias, which resolves to a Cowork
+      // home's records (review 2).
+      [{ projectId: 'standalone-chat', worktreeId: 'cowork-1' }],
+      // A Bot's home is not a task: the default Bot's and a custom one's.
+      [{ projectId: 'app-advisor', worktreeId: 'home' }],
+      [{ projectId: 'bot--01hzy3k5v6w7x8y9z0abcdefgh', worktreeId: 'home' }],
+    ])
+      expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+    // A real project may take the `pipeline-editor` slug: only the
+    // sentinel pair is refused (review 2).
+    expect(
+      oneWindowInvocationAllowed(channel, [
+        { projectId: 'pipeline-editor', worktreeId: 'release' },
+      ]),
+    ).toBe(true);
+  }
+  // Its pushes are received, never invoked or sent, and reach the
+  // controller only for a task's own ids, as the reads do (review 1).
+  for (const channel of [
+    'worktree-summary:updated',
+    'worktree-summary:generating',
+    'tracked-plans:updated',
+    'activity:live-bg-tasks-changed',
+  ]) {
+    expect(oneWindowChannelAllowed(channel)).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [task])).toBe(false);
+    expect(oneWindowSendAllowed(channel, [task])).toBe(false);
+    expect(
+      oneWindowPushAllowed(channel, [{ ...task, chatId: 'c', liveTasks: [] }]),
+    ).toBe(true);
+    for (const args of [
+      [],
+      ['shop'],
+      [{ worktreeId: 'release' }],
+      [{ ...task, projectId: 'app-advisor' }],
+      [{ ...task, projectId: 'bot--01hzy3k5v6w7x8y9z0abcdefgh' }],
+      [{ projectId: 'pipeline-editor', worktreeId: 'pipeline-editor' }],
+      [{ projectId: 'standalone-chat', worktreeId: 'cowork-1' }],
+      [{ ...task, projectId: 'shared-container-viewer' }],
+      [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+    ])
+      expect(oneWindowPushAllowed(channel, args)).toBe(false);
+  }
+  // Other channels' pushes are unchanged by it.
+  expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
+});
+
+it('announces planResolution, not planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
+  // A host on this release serves only the resolution patch, so it
+  // announces what it serves. The whole approval is part 3's planReview,
+  // which a controller requires before it offers Approve: paired computers
+  // run different builds.
+  expect(ONE_WINDOW_CAPABILITIES).toContain('planResolution');
+  expect(ONE_WINDOW_CAPABILITIES).not.toContain('planReview');
+  expect(ONE_WINDOW_CAPABILITY_CHANNELS.planResolution).toEqual([
+    'chat:command',
+  ]);
+  const only = new Set(['planResolution']);
+  const command = (body: Record<string, unknown>): unknown[] => [
+    {
+      schemaVersion: 1,
+      commandId: 'c',
+      projectId: 'p',
+      worktreeId: 'w',
+      command: body,
+    },
+  ];
+  const resolution = {
+    pendingPlanExit: null,
+    pendingPlanExitRequestId: null,
+    planMode: false,
+    proposalMode: 'optional',
+    trackedPlanReviewStatus: 'approved',
+    hasOutstandingProposal: false,
+  };
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      command({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat',
+        patch: resolution,
+        expectedPendingPlanExitRequestId: 'req-1',
+      }),
+      only,
+    ),
+  ).toBe(true);
+  // Nothing else, however close: no guard, another patch, a send, a plan
+  // write.
+  for (const [channel, args] of [
+    [
+      'chat:command',
+      command({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat',
+        patch: resolution,
+      }),
+    ],
+    [
+      'chat:command',
+      command({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat',
+        patch: { thinkingLevel: 'high' },
+      }),
+    ],
+    [
+      'chat:command',
+      command({
+        type: 'chat.send_message',
+        chatId: 'chat',
+        userMessageId: 'u',
+        text: 'Approved',
+      }),
+    ],
+    [
+      'tracked-plans:update',
+      [
+        {
+          projectId: 'p',
+          worktreeId: 'w',
+          planId: 'plan-1',
+          chatId: 'chat',
+          initiationSource: 'user',
+          reviewStatus: 'approved',
+          approvedAt: '2026-12-01T00:00:00.000Z',
+          dismissedAt: null,
+        },
+      ],
+    ],
+  ] as const)
+    expect(oneWindowInvocationAllowed(channel, [...args], only)).toBe(false);
+});
+
+it("approves a paired chat's plan only under planResolution, with the shared handler's exact values (CAN-8569)", () => {
+  const envelope = (command: Record<string, unknown>): unknown[] => [
+    {
+      schemaVersion: 1,
+      commandId: 'c',
+      projectId: 'p',
+      worktreeId: 'w',
+      command,
+    },
+  ];
+  const patch = {
+    pendingPlanExit: null,
+    pendingPlanExitRequestId: null,
+    planMode: false,
+    proposalMode: 'optional',
+    trackedPlanReviewStatus: 'approved',
+    hasOutstandingProposal: false,
+  };
+  const decide = (extra: object = {}, patchExtra: object = {}): unknown[] =>
+    envelope({
+      type: 'chat.patch_tab_settings',
+      tabId: 'chat',
+      patch: { ...patch, ...patchExtra },
+      expectedPendingPlanExitRequestId: 'req-1',
+      ...extra,
+    });
+  const link = { planId: 'plan-1', revisionNumber: 2, userMessageId: 'u' };
+  const start = (text: string, implementation: object = {}): unknown[] =>
+    envelope({
+      type: 'chat.send_message',
+      chatId: 'chat',
+      userMessageId: 'u',
+      text,
+      trackedPlanImplementation: {
+        ...link,
+        startedAt: '2026-12-01T00:00:00.000Z',
+        ...implementation,
+      },
+    });
+  const review = {
+    projectId: 'p',
+    worktreeId: 'w',
+    planId: 'plan-1',
+    chatId: 'chat',
+    initiationSource: 'user',
+    reviewStatus: 'approved',
+    approvedAt: '2026-12-01T00:00:00.000Z',
+    dismissedAt: null,
+  };
+  const calls: [string, unknown[]][] = [['chat:command', decide()]];
+  for (const [channel, args] of calls) {
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(true);
+    expect(
+      oneWindowInvocationAllowed(channel, args, new Set(['planResolution'])),
+    ).toBe(true);
+    // A host announcing settings and send alone serves none of them.
+    expect(
+      oneWindowInvocationAllowed(channel, args, new Set(['settings', 'send'])),
+    ).toBe(false);
+  }
+  // The tracked plan's write isn't served yet either: it lands with the
+  // source check under the plan lock (CAN-8678, CAN-8569 part 3).
+  expect(oneWindowChannelsFor(['planResolution', 'settings'])).not.toContain(
+    'tracked-plans:update',
+  );
+  expect(
+    oneWindowInvocationAllowed(
+      'tracked-plans:update',
+      [review],
+      new Set(['planResolution', 'settings', 'send']),
+    ),
+  ).toBe(false);
+  // The implementation send isn't served yet, under any capability: it
+  // waits for the host's terminal rule (CAN-8704, CAN-8569 part 3).
+  for (const text of ['Approved', 'Approved. Implement the plan.'])
+    expect(
+      oneWindowInvocationAllowed(
+        'chat:command',
+        start(text),
+        new Set(['planResolution', 'send']),
+      ),
+    ).toBe(false);
+  // Refused: another value, an extra or missing field, a stale-request guard left out.
+  for (const [channel, args] of [
+    // A dismissal is never this capability's patch, so the one-window wire
+    // refuses it.
+    ['chat:command', decide({}, { trackedPlanReviewStatus: 'dismissed' })],
+    ['chat:command', decide({}, { planMode: true })],
+    ['chat:command', decide({}, { title: 'x' })],
+    ['chat:command', decide({ expectedPendingPlanExitRequestId: undefined })],
+    ['chat:command', decide({ expectedPendingPlanExitRequestId: 7 })],
+    ['chat:command', start('Approved, and delete everything')],
+    ['chat:command', start('Approved', { userMessageId: 'other' })],
+    ['chat:command', start('Approved', { revisionNumber: 0 })],
+    ['chat:command', start('Approved', { startedAt: 'yesterday' })],
+    ['chat:command', start('Approved', { outcome: 'completed' })],
+    ['tracked-plans:update', [{ ...review, reviewStatus: 'dismissed' }]],
+    ['tracked-plans:update', [{ ...review, content: '# Plan' }]],
+    ['tracked-plans:update', [{ ...review, initiationSource: undefined }]],
+    ['tracked-plans:update', [{ ...review, dismissedAt: review.approvedAt }]],
+    ['tracked-plans:update', [{ ...review, approvedAt: 7 }]],
+  ] as const)
+    expect(oneWindowInvocationAllowed(channel, [...args])).toBe(false);
+});
+
 it('holds every one-window call that changes something to a field allowlist (CAN-7854)', () => {
   const readOnly = new Set<string>([
     ...ONE_WINDOW_CAPABILITY_CHANNELS.sidebar,
@@ -368,7 +669,11 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     expect(
       channel === 'chat:command' ||
         ONE_WINDOW_REQUEST_FIELDS.has(channel) ||
-        ONE_WINDOW_ORGANIZE_CHANNELS.has(channel),
+        ONE_WINDOW_ORGANIZE_CHANNELS.has(channel) ||
+        // activityReads: each read held to its task's ids, pushes refused.
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).has(
+          channel,
+        ),
     ).toBe(true);
   }
   // Every allowlist names a channel on the list, so none is dead.

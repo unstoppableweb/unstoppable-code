@@ -1,4 +1,3 @@
-import type { PrStatusData } from '@canopy/desktop-shared/types/github';
 import {
   type GitHubBrokerError,
   GitHubGraphQlRateLimitError,
@@ -7,6 +6,7 @@ import {
 import { QUEUE_EVENT_ITEM_TYPES } from './github-broker/pull-requests';
 import type { GitHubHeaders } from './github-broker/rate-limit';
 import type { GitHubClient } from './github-client';
+import type { PullRequestFingerprint } from '@canopy/desktop-shared/node/github/pull-request-swept';
 import { isRecord } from './type-guards';
 
 /** Branches per GraphQL document; GitHub prices 25 fingerprints at about 2 points. */
@@ -19,11 +19,6 @@ export const PULL_REQUEST_FULL_READ_INTERVAL_MS = 30 * 60_000;
  * and check, conflict, label, and merge queue hooks read; `remarks` covers
  * what the comment and review hooks read.
  */
-export interface PullRequestFingerprint {
-  status: string;
-  remarks: string;
-}
-
 export interface SweptPullRequest {
   number: number;
   url: string;
@@ -567,32 +562,9 @@ export function planPullRequestRead(args: {
   };
 }
 
-export interface PullRequestSweptEvent {
-  owner: string;
-  repo: string;
-  number: number;
-  fingerprint: PullRequestFingerprint;
-  status?: PrStatusData;
-}
-
-const sweptListeners = new Set<(event: PullRequestSweptEvent) => void>();
-
-/** Observe every pull request a sweep resolves, for the shared read model. */
-export function onPullRequestSwept(
-  listener: (event: PullRequestSweptEvent) => void,
-): () => void {
-  sweptListeners.add(listener);
-  return () => {
-    sweptListeners.delete(listener);
-  };
-}
-
-export function emitPullRequestSwept(event: PullRequestSweptEvent): void {
-  for (const listener of Array.from(sweptListeners)) {
-    try {
-      listener(event);
-    } catch {
-      // A failing observer must not break the sweep.
-    }
-  }
-}
+export {
+  emitPullRequestSwept,
+  onPullRequestSwept,
+  type PullRequestFingerprint,
+  type PullRequestSweptEvent,
+} from '@canopy/desktop-shared/node/github/pull-request-swept';

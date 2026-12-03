@@ -3,7 +3,13 @@ import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-acces
 import { readLedgerChatArchived } from '../ledger/session-end-sweep-ports';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getBotProposalsFilePath } from '../lib/paths';
+import { readBotInstructions, saveBotInstructions } from './bot-home';
 import { isBotsExperimentEnabled } from './gate';
+import {
+  createBotInstructionsChatChanges,
+  type BotInstructionsChatChanges,
+  type BotInstructionsIo,
+} from './instructions-change';
 import {
   createBotProposalNoticeDelivery,
   type BotProposalNoticeDelivery,
@@ -21,6 +27,13 @@ import {
 import { readVisibleBots } from './visibility';
 
 let singleton: BotProposalService | null = null;
+let instructionChangesSingleton: BotInstructionsChatChanges | null = null;
+
+/** The settings editor's instructions I/O (CAN-7410), for chat changes. */
+const BOT_INSTRUCTIONS_IO: BotInstructionsIo = {
+  read: readBotInstructions,
+  save: saveBotInstructions,
+};
 let storeSingleton: BotProposalStore | null = null;
 let noticeSingleton: BotProposalNoticeDelivery | null = null;
 
@@ -92,6 +105,17 @@ export function getBotProposalService(): BotProposalService {
         proposer.chatId,
       ),
     runtime: getDesktopCanopyRuntime,
+    instructions: BOT_INSTRUCTIONS_IO,
+  }));
+}
+
+/** Instructions changes the person asked for in a Bot's chat (CAN-8696). */
+export function getBotInstructionsChatChanges(): BotInstructionsChatChanges {
+  return (instructionChangesSingleton ??= createBotInstructionsChatChanges({
+    io: BOT_INSTRUCTIONS_IO,
+    isBotLive: async (botId) =>
+      isBotsExperimentEnabled() &&
+      (await readVisibleBots()).some((bot) => bot.botId === botId),
   }));
 }
 

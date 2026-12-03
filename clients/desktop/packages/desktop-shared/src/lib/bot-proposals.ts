@@ -21,14 +21,22 @@ export const BOT_PROPOSAL_REFUSAL_REASONS = [
   'default_bot_protected',
   'invalid_input',
   'chat_archived',
+  'instructions_changed',
+  'instructions_too_long',
 ] as const;
 export type BotProposalRefusalReason =
   (typeof BOT_PROPOSAL_REFUSAL_REASONS)[number];
 
+/** An instructions change as its card shows it (CAN-8696). */
+export type BotProposalInstructionsEdit =
+  | { op: 'append'; text: string }
+  | { op: 'replace'; find: string; replaceWith: string }
+  | { op: 'remove'; find: string };
+
 /** A proposal as its card shows it; built by main from the record. */
 export interface BotProposalView {
   proposalId: string;
-  kind: 'create' | 'update';
+  kind: 'create' | 'update' | 'instructions';
   state: 'open' | 'accepted' | 'declined' | 'expired';
   /** The changed Bot's current name; null for a create or a deleted Bot. */
   botName: string | null;
@@ -41,11 +49,25 @@ export interface BotProposalView {
   pinsRemoved: string[];
   showInSidebar?: boolean;
   pinnedToTop?: boolean;
+  /** A create's starting instructions (CAN-8696). */
+  instructions?: string;
+  /** An instructions change: what it adds, replaces or removes (CAN-8696). */
+  instructionsEdit?: BotProposalInstructionsEdit;
   expiresAt: string;
   /** An accept started and its outcome is not known; Try again finishes it. */
   acceptInterrupted: boolean;
   /** Why the last accept was refused, while it still applies. */
   refusal: BotProposalRefusalReason | null;
+  /**
+   * CAN-8702: applied at once because the person chose not to be asked again
+   * about this Bot's pin and sidebar changes.
+   */
+  appliedWithoutAsking?: boolean;
+  /**
+   * CAN-8702: the changed Bot never takes "Don't ask again" (the default
+   * Bot), so its card shows no checkbox.
+   */
+  noStandingChoice?: boolean;
 }
 
 /** Reads one proposal for the card in the chat that made it. */
@@ -54,12 +76,19 @@ export interface BotProposalGetRequest {
   proposalId: string;
 }
 
-/** The person's answer from the card in the chat that made it. */
-export interface BotProposalAnswerRequest {
-  chatId: string;
-  proposalId: string;
-  answer: 'accept' | 'decline';
-}
+/**
+ * The person's answer from the card in the chat that made it.
+ * `dontAskAgain` (CAN-8702): the card's checkbox, only with Apply on a pins
+ * and sidebar change; later such proposals for that Bot apply at once.
+ */
+export type BotProposalAnswerRequest =
+  | {
+      chatId: string;
+      proposalId: string;
+      answer: 'accept';
+      dontAskAgain?: boolean;
+    }
+  | { chatId: string; proposalId: string; answer: 'decline' };
 
 /**
  * `view` is the proposal after the answer (null when it is gone or Bots are
@@ -161,6 +190,10 @@ export type BotDeleteFailureReason =
   | 'default_bot_protected'
   /** Some activity could not be stopped; the Bot is not deleted. */
   | 'archive_incomplete'
+  /** BOTS-27: the Bot has a running chat; nothing was changed. */
+  | 'turns_running'
+  /** BOTS-27: the Bot is archived, but some Tasks are not archived yet. */
+  | 'tasks_incomplete'
   | 'archive_in_progress'
   | 'experiment_off'
   | 'storage_failed'
@@ -171,7 +204,10 @@ export type BotDeleteResponse =
   | {
       ok: false;
       reason: BotDeleteFailureReason;
-      /** The registry's own sentence for an incomplete archive. */
+      /**
+       * The host's own sentence for an incomplete archive, a running chat or
+       * Tasks not yet archived.
+       */
       message: string | null;
     };
 
@@ -181,6 +217,11 @@ export interface BotSettingsView {
   archiveRetentionDays: number | null;
   autoArchiveDays: number | null;
   pluginSelections: ChatTabPluginSelections;
+  /**
+   * CAN-8702: agents' pin and sidebar proposals for this Bot apply without
+   * asking. Turned on only from a proposal card; Bot settings turn it off.
+   */
+  proposalAutoApply: boolean;
 }
 
 /** One part of a custom Bot's settings, saved on its own. */
@@ -196,7 +237,9 @@ export type BotSettingsSaveRequest =
       botId: string;
       kind: 'plugins';
       pluginSelections: ChatTabPluginSelections;
-    };
+    }
+  /** CAN-8702: Ask again. Turning it on is only the proposal card's. */
+  | { botId: string; kind: 'proposal_auto_apply'; enabled: false };
 
 export type BotSettingsSaveResponse =
   | { kind: 'instructions'; revision: string }
@@ -205,7 +248,8 @@ export type BotSettingsSaveResponse =
       archiveRetentionDays: number | null;
       autoArchiveDays: number | null;
     }
-  | { kind: 'plugins'; pluginSelections: ChatTabPluginSelections };
+  | { kind: 'plugins'; pluginSelections: ChatTabPluginSelections }
+  | { kind: 'proposal_auto_apply'; enabled: boolean };
 
 export interface BotsApi extends BotsEventsApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */

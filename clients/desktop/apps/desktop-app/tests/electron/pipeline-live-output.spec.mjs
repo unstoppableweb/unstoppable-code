@@ -8,6 +8,7 @@ import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import {
   closePipelineRunPanels,
   expectPipelineRunPanel,
+  pipelineRunsSection,
   reopenCompletedStep,
   showPipelineJobList,
 } from './pipelineUi.mjs';
@@ -212,10 +213,10 @@ async function dispatchPipeline(window, pipelineName) {
   await expect(runButton).toBeEnabled();
   await runButton.click();
 
-  const runCard = window
+  const runsSection = await pipelineRunsSection(window);
+  const runCard = runsSection
     .locator('[data-testid^="pipeline-run-card-"]')
-    .filter({ hasText: pipelineName })
-    .first();
+    .filter({ hasText: pipelineName });
   await expect(runCard).toBeVisible({ timeout: 30_000 });
   const testId = await runCard.getAttribute('data-testid');
   expect(testId).toMatch(/^pipeline-run-card-.+/);

@@ -1294,7 +1294,7 @@ function archiveWorkerEnvironment(executable: string): {
   };
 }
 
-async function removeArchivedWorktreeWithWorker(args: {
+export async function removeArchivedWorktreeWithWorker(args: {
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
@@ -1331,7 +1331,7 @@ async function removeArchivedWorktreeWithWorker(args: {
   });
 }
 
-async function removeArchivedDirectoryWithWorker(args: {
+export async function removeArchivedDirectoryWithWorker(args: {
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
@@ -1349,7 +1349,7 @@ async function removeArchivedDirectoryWithWorker(args: {
   });
 }
 
-async function copyArchivedPipelinePayloadWithWorker(args: {
+export async function copyArchivedPipelinePayloadWithWorker(args: {
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
@@ -1368,7 +1368,7 @@ async function copyArchivedPipelinePayloadWithWorker(args: {
   });
 }
 
-async function deleteArchivedBranchesWithWorker(args: {
+export async function deleteArchivedBranchesWithWorker(args: {
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
@@ -1650,7 +1650,10 @@ async function recoverTimedOutMacosWorktreeRemoval(options: {
   );
 
   try {
-    await pruneWorktrees(options.repoPath);
+    // A prune that finished during a timeout's helper walk still reports the timeout; the check below decides.
+    await pruneWorktrees(options.repoPath).catch((error: unknown) => {
+      if (!isWorktreeRemovalTimeoutError(error)) throw normalizeError(error);
+    });
     const stillRegistered = await isRegisteredWorktreePath(
       options.repoPath,
       options.worktreePath,

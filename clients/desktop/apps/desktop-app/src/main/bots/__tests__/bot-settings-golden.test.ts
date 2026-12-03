@@ -4,9 +4,12 @@
  * revision, and never calls the Bot's own name taken. Main's window routes
  * admit only this computer's app window (Remote Control blocked), edit
  * through `core.bots.update` and `core.bots.pins.set` as the person, refuse
- * the default Bot, pass a stale revision on as a conflict, and delete only
- * after the archive stopped everything the Bot was doing: an archive that
- * could not stop it deletes nothing. A custom Bot's own chat retention
+ * the default Bot, pass a stale revision on as a conflict, and delete
+ * through `core.bots.delete`, the one delete owner (BOTS-27): refused while
+ * a chat runs, otherwise only after the archive stopped everything the Bot
+ * was doing, its schedules say why they are off and its Tasks reached the
+ * archive. An archive that could not stop it deletes nothing; a Task that
+ * could not be archived leaves the Bot archived, and a retry finishes. A custom Bot's own chat retention
  * decides its auto-archive, and unreadable settings archive nothing.
  * "Insert orchestration guidance" adds its paragraphs once.
  */
@@ -49,7 +52,12 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { createBotSettingsHandlers } from '../../ipc/bot-settings';
 import { collectAutoArchiveCandidates } from '../../lib/auto-archive';
-import { createBotArchiveService, type BotActivityStop } from '../archive';
+import {
+  BOT_TURNS_RUNNING_REASON,
+  createBotArchiveService,
+  type BotActivityStop,
+} from '../archive';
+import { createBotDeletionService } from '../deletion';
 import type { BotSettingsFile } from '../bot-settings';
 import { createBotRegistryStore } from '../registry-store';
 import { createBotVisibility } from '../visibility';
@@ -85,8 +93,14 @@ type Handlers = ReturnType<typeof createBotSettingsHandlers>;
 interface Fixture {
   /** The order things happened in: stops, then registry writes. */
   journal: string[];
-  hooks: { failStop: boolean };
+  hooks: {
+    failStop: boolean;
+    turnRunning: boolean;
+    failTask: boolean;
+  };
   settings: Map<string, BotSettingsFile>;
+  /** Bot ids with the pin and sidebar proposal choice on (CAN-8702). */
+  autoApply: Set<string>;
   list: () => Promise<BotRecord[]>;
   create: (name: string) => Promise<BotRecord>;
   handlers: (trusted?: boolean) => Handlers;
@@ -94,7 +108,7 @@ interface Fixture {
 
 function fixture(): Fixture {
   const journal: string[] = [];
-  const hooks = { failStop: false };
+  const hooks = { failStop: false, turnRunning: false, failTask: false };
   let bots: string | undefined;
   const projectExists = (id: string): Promise<boolean> =>
     Promise.resolve(id === PROJECT || id === OTHER_PROJECT);
@@ -143,15 +157,55 @@ function fixture(): Fixture {
       },
     ],
   });
+  // Each Bot has one Task until it is archived.
+  const archivedTasks = new Set<string>();
+  const deletion = createBotDeletionService({
+    store: registry,
+    archive,
+    isEnabled: () => gate.enabled,
+    log: () => undefined,
+    hasRunningTurns: () => Promise.resolve(hooks.turnRunning),
+    listTasks: (projectId) =>
+      Promise.resolve(archivedTasks.has(projectId) ? [] : ['task-1']),
+    archiveTask: (projectId, entryId) => {
+      if (hooks.failTask) return Promise.reject(new Error('capture failed'));
+      archivedTasks.add(projectId);
+      journal.push(`archive ${entryId}`);
+      return Promise.resolve();
+    },
+    tombstone: (botId, revision) => {
+      journal.push('tombstone');
+      return registry.delete(botId, revision, {
+        scope: 'd'.repeat(64),
+        fingerprint: String(revision).padStart(64, '0'),
+      });
+    },
+    markSchedulesDeleted: () => {
+      journal.push('schedules off');
+      return Promise.resolve([]);
+    },
+    clearSchedulesDeletedReason: () => Promise.resolve(),
+    countArchivedEntries: () => Promise.resolve(0),
+    retentionDays: () => Promise.resolve(30),
+    removeBotFiles: () => Promise.resolve(),
+  });
   const runtime = createDesktopRuntime({
-    botsHost: { store: registry, visibility, postCreate: [], archive },
+    botsHost: {
+      store: registry,
+      visibility,
+      postCreate: [],
+      archive,
+      deletion,
+    },
   });
   type Runtime = ReturnType<typeof createDesktopRuntime>;
-  const journaled: Pick<Runtime, 'instruction'> = {
+  const journaled: Pick<Runtime, 'instruction' | 'query'> = {
     instruction: async (operation, input, options) => {
       journal.push(operation);
       return runtime.instruction(operation, input, options);
     },
+    query: (operation, input, options) =>
+      runtime.query(operation, input, options),
   };
   const person: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -173,8 +227,16 @@ function fixture(): Fixture {
     return bot;
   };
   const settings = new Map<string, BotSettingsFile>();
+  // CAN-8702: Bots whose pin and sidebar proposals apply without asking.
+  const autoApply = new Set<string>();
   const handlers = (trusted = true): Handlers =>
     createBotSettingsHandlers({
+      readProposalAutoApply: (botId: BotId) =>
+        Promise.resolve(autoApply.has(botId)),
+      revokeProposalAutoApply: (botId: BotId) => {
+        autoApply.delete(botId);
+        return Promise.resolve();
+      },
       isTrustedSender: () => trusted,
       isEnabled: () => gate.enabled,
       runtime: () => journaled,
@@ -204,7 +266,7 @@ function fixture(): Fixture {
         return Promise.resolve(next);
       },
     });
-  return { journal, hooks, settings, list, create, handlers };
+  return { journal, hooks, settings, autoApply, list, create, handlers };
 }
 
 const event = {} as IpcMainInvokeEvent;
@@ -385,9 +447,12 @@ describe('Bot settings window routes', () => {
     const response = await f.handlers().remove(event, { botId: bot.botId });
     expect(response.ok).toBe(true);
     expect(f.journal).toEqual([
-      'core.bots.archive',
-      `stop ${bot.botId}`,
       'core.bots.delete',
+      `stop ${bot.botId}`,
+      'archive task-1',
+      'tombstone',
+      // BOTS-27: the deleted reason is true only once the Bot is tombstoned.
+      'schedules off',
     ]);
     expect(liveCustom(await f.list()).map((entry) => entry.botId)).toEqual([
       keep.botId,
@@ -403,10 +468,43 @@ describe('Bot settings window routes', () => {
       ok: false,
       reason: 'archive_incomplete',
     });
-    expect(f.journal).toEqual(['core.bots.archive']);
+    expect(f.journal).toEqual(['core.bots.delete']);
     const [still] = liveCustom(await f.list());
     expect(still?.botId).toBe(bot.botId);
     expect(still?.archive?.state ?? 'active').toBe('active');
+  });
+
+  it('refuses while a chat runs, and finishes a delete that stopped at a Task', async () => {
+    const f = fixture();
+    const bot = await f.create('Docs keeper');
+    f.hooks.turnRunning = true;
+    expect(await f.handlers().remove(event, { botId: bot.botId })).toEqual({
+      ok: false,
+      reason: 'turns_running',
+      message: BOT_TURNS_RUNNING_REASON,
+    });
+    expect(f.journal).toEqual(['core.bots.delete']);
+    expect(liveCustom(await f.list())[0]?.archive).toBeUndefined();
+
+    f.hooks.turnRunning = false;
+    f.hooks.failTask = true;
+    expect(
+      await f.handlers().remove(event, { botId: bot.botId }),
+    ).toMatchObject({ ok: false, reason: 'tasks_incomplete' });
+    const [archived] = liveCustom(await f.list());
+    expect(archived?.archive?.state).toBe('archived');
+    // A delete that stopped at a Task wrote no deleted reason.
+    expect(f.journal).not.toContain('schedules off');
+
+    f.hooks.failTask = false;
+    const retried = await f.handlers().remove(event, { botId: bot.botId });
+    expect(retried.ok).toBe(true);
+    expect(liveCustom(await f.list())).toEqual([]);
+    expect(f.journal.slice(-3)).toEqual([
+      'archive task-1',
+      'tombstone',
+      'schedules off',
+    ]);
   });
 
   it('loads and saves a custom Bot’s retention and plugins, opening with the default retention', async () => {
@@ -418,6 +516,7 @@ describe('Bot settings window routes', () => {
       archiveRetentionDays: 7,
       autoArchiveDays: null,
       pluginSelections: NO_PLUGINS,
+      proposalAutoApply: false,
     });
     expect(
       await handlers.save(event, {
@@ -451,6 +550,44 @@ describe('Bot settings window routes', () => {
       }),
     ).rejects.toThrow(/Invalid/);
     expect(f.settings.get(bot.botId)?.autoArchiveDays).toBe(3);
+  });
+
+  it('shows a Bot’s pin and sidebar choice and only turns it off (CAN-8702)', async () => {
+    const f = fixture();
+    const bot = await f.create('Docs keeper');
+    const handlers = f.handlers();
+    f.autoApply.add(bot.botId);
+    expect(
+      (await handlers.load(event, { botId: bot.botId })).proposalAutoApply,
+    ).toBe(true);
+    // Only a proposal card's Apply turns it on; settings can't.
+    await expect(
+      handlers.save(event, {
+        botId: bot.botId,
+        kind: 'proposal_auto_apply',
+        enabled: true,
+      }),
+    ).rejects.toThrow(/Invalid/);
+    // Not this computer's app window: nothing changes.
+    await expect(
+      f.handlers(false).save(event, {
+        botId: bot.botId,
+        kind: 'proposal_auto_apply',
+        enabled: false,
+      }),
+    ).rejects.toThrow(/app window/);
+    expect(f.autoApply.has(bot.botId)).toBe(true);
+    expect(
+      await handlers.save(event, {
+        botId: bot.botId,
+        kind: 'proposal_auto_apply',
+        enabled: false,
+      }),
+    ).toEqual({ kind: 'proposal_auto_apply', enabled: false });
+    expect(f.autoApply.has(bot.botId)).toBe(false);
+    expect(
+      (await handlers.load(event, { botId: bot.botId })).proposalAutoApply,
+    ).toBe(false);
   });
 });
 

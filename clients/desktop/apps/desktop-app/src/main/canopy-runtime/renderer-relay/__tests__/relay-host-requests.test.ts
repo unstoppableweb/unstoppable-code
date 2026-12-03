@@ -156,3 +156,47 @@ describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56, BOTS-21)
     expect(RENDERER_RELAY_GRANTS).not.toContain('core.bots.write');
   });
 });
+
+// CAN-8681: a Bot's page renders in App Advisor, the Bot window, and its
+// activity Memory section learns which Bots main lists through
+// core.memory.scopes.list. Both renderer surfaces reach that one read in the
+// interface modes; App Advisor reaches no other relayed core.memory
+// operation. Main still refuses it to an agent caller and lists no Bot with
+// Bots off in Labs (bot-pinned-memory-golden).
+describe('renderer relay memory scope list (CAN-8681)', () => {
+  const MEMORY_OPERATIONS = [
+    ...Object.keys(RELAY_DEFINITIONS.queries),
+    ...Object.keys(RELAY_DEFINITIONS.instructions),
+    ...Object.keys(RELAY_DEFINITIONS.streams),
+  ].filter((name) => name.startsWith('core.memory.'));
+  const INTERFACE_MODES = new Set<InterfaceRelayAccessMode>([
+    'authority',
+    'read-only',
+  ]);
+
+  it('knows core.memory.scopes.list', () => {
+    expect(MEMORY_OPERATIONS).toContain('core.memory.scopes.list');
+  });
+
+  it.each(RENDERER_RELAY_SURFACES)(
+    '%s admits core.memory.scopes.list as a query in the interface modes only',
+    (surface) => {
+      for (const mode of MODES)
+        for (const kind of KINDS)
+          expect(
+            relayAllows(surface, kind, 'core.memory.scopes.list', mode),
+          ).toBe(kind === 'query' && INTERFACE_MODES.has(mode));
+    },
+  );
+
+  it('admits no other core.memory operation on the app-advisor surface', () => {
+    const admitted = MODES.flatMap((mode) =>
+      KINDS.flatMap((kind) =>
+        MEMORY_OPERATIONS.filter((name) =>
+          relayAllows('app-advisor', kind, name, mode),
+        ),
+      ),
+    );
+    expect([...new Set(admitted)]).toEqual(['core.memory.scopes.list']);
+  });
+});

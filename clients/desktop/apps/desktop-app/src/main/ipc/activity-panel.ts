@@ -48,10 +48,14 @@ import { revalidateDefaultBranchInBackground } from '../lib/git-default-branch';
 import {
   fetchOrigin,
   getChangedFilesList,
+  listedChangePaths,
   getFileDiffUncommitted,
   getFileDiffCommitted,
   getFileDiffCombined,
   getFileDiffBetweenTrees,
+  remoteReadPin,
+  withWorkingTreePin,
+  workingTreeIgnoreState,
   type FileDiffContent,
 } from '../lib/git';
 import { startOutputPolling, stopOutputPolling } from '../lib/bg-output-poller';
@@ -83,7 +87,10 @@ import { sendToAllWindows } from '../lib/window-send';
 import { emitSessionEndedBackgroundTaskNotification } from '../lib/session-ended-background-tasks';
 import { validateId } from '../lib/validation';
 import { isPathInside } from '../lib/path-safety';
-import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
+import {
+  listWorkspaceWorktreeRepoEntries,
+  type WorktreeRepoEntry,
+} from '../lib/worktree-repo-entries';
 import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches';
 import { registerIpcHandler } from './register';
 import { secretSafeView } from '../agent-secrets/view-redaction';
@@ -99,6 +106,7 @@ import {
 } from '../canopy-runtime/worker-git-dispatch';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
+import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -357,6 +365,13 @@ function validateFilePath(filePath: string): void {
   }
 }
 
+function ignoredFileRefusal(): Error {
+  return classifyError(
+    new Error('Ignored files are not shown remotely'),
+    'input.remote_ignored_file_refused',
+  );
+}
+
 function validateChangedFileStatus(status: ChangedFileStatus): void {
   const validStatuses: ChangedFileStatus[] = [
     'added',
@@ -458,6 +473,28 @@ function listNothingUnlessCancelled(error: unknown): ChangedFileInfo[] {
   return [];
 }
 
+/**
+ * The repositories of a multi-repo task whose folder resolves inside its
+ * worktree: a symlinked `repos/` would list and fetch another checkout on
+ * this computer (CAN-8685). Each keeps its own path, which the worker route
+ * rebuilds and compares, so a worktree reached through a compatibility link
+ * keeps that route. A folder swapped for a link after the check isn't
+ * caught, as for the other readers.
+ */
+async function containedRepoEntries(
+  worktreePath: string,
+  entries: readonly WorktreeRepoEntry[],
+): Promise<WorktreeRepoEntry[]> {
+  const root = await realpath(worktreePath);
+  const contained: WorktreeRepoEntry[] = [];
+  for (const entry of entries) {
+    const repoPath = await realpath(entry.repoPath).catch(() => null);
+    if (repoPath !== null && isPathInside(root, repoPath))
+      contained.push(entry);
+  }
+  return contained;
+}
+
 async function getWorkspaceChangedFiles(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -466,9 +503,9 @@ async function getWorkspaceChangedFiles(
   routing: GitReadRouteRequest | undefined,
 ): Promise<ActivityChangedFilesResponse> {
   const worktreePath = resolveWorktreeCwd(workspaceId, worktreeId);
-  const repoEntries = await listWorkspaceWorktreeRepoEntries(
-    workspaceId,
+  const repoEntries = await containedRepoEntries(
     worktreePath,
+    await listWorkspaceWorktreeRepoEntries(workspaceId, worktreePath),
   );
 
   const results = await Promise.all(
@@ -677,7 +714,7 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[ActivityFileDiffRequest], ActivityFileDiffResponse>(
     IPC_CHANNELS.activityFileDiff,
-    async (_event, request) => {
+    async (event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       validateFilePath(request.filePath);
@@ -783,6 +820,49 @@ export function registerActivityPanelHandlers(
         allowRemoteLookup: false,
       });
 
+      // A remote caller reads the working tree only for a row Changed Files
+      // lists, never Git metadata such as `.git/config`, and opens only the
+      // entry checked (CAN-8720).
+      const remote =
+        request.source !== 'committed' &&
+        runtime
+          .resolveCaller(event)
+          .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+      const listed =
+        remote &&
+        (
+          await listedChangePaths(
+            repoPath,
+            request.source === 'combined'
+              ? { baseBranch: effectiveBaseBranch.branch ?? undefined }
+              : null,
+          )
+        ).has(request.filePath);
+      const pin = !remote
+        ? undefined
+        : listed
+          ? await remoteReadPin(repoPath, request.filePath)
+          : 'refused';
+      if (pin === 'refused')
+        throw classifyError(
+          new Error('This file is not shown remotely'),
+          'input.not_accepted',
+        );
+      // A listed entry the pin found that is untracked and ignored, such as a
+      // staged deletion recreated as a local .env, is refused too. An absent
+      // one reads nothing under the 'absent' pin, so a deletion shows only
+      // Git's side (CAN-8685).
+      if (
+        pin &&
+        pin !== 'absent' &&
+        (await workingTreeIgnoreState(repoPath, request.filePath).catch(
+          (): 'withheld' => 'withheld',
+        )) === 'withheld'
+      )
+        throw ignoredFileRefusal();
+      const pinned = <T>(read: () => Promise<T>): Promise<T> =>
+        pin ? withWorkingTreePin(pin, read) : read();
+
       let raw: {
         oldValue: string;
         newValue: string;
@@ -792,7 +872,9 @@ export function registerActivityPanelHandlers(
       };
       switch (request.source) {
         case 'uncommitted':
-          raw = await getFileDiffUncommitted(repoPath, request.filePath);
+          raw = await pinned(() =>
+            getFileDiffUncommitted(repoPath, request.filePath),
+          );
           break;
         case 'committed':
           raw = await getFileDiffCommitted(
@@ -802,10 +884,12 @@ export function registerActivityPanelHandlers(
           );
           break;
         case 'combined':
-          raw = await getFileDiffCombined(
-            repoPath,
-            request.filePath,
-            effectiveBaseBranch.branch ?? undefined,
+          raw = await pinned(() =>
+            getFileDiffCombined(
+              repoPath,
+              request.filePath,
+              effectiveBaseBranch.branch ?? undefined,
+            ),
           );
           break;
       }

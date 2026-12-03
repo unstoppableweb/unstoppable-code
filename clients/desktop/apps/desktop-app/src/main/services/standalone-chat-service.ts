@@ -27,6 +27,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import {
   getChatQueueService,
   type ChatQueueSubmitOptions,
+  queuedMessageWaitingFields,
 } from './chat-queue-service';
 import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
 import type { BrowserWindow } from 'electron';
@@ -1086,9 +1087,7 @@ function buildStandaloneChatSummary(
         ...(message.steerBlockedByCapabilityChange === true
           ? { steerBlockedByCapabilityChange: true }
           : {}),
-        ...(message.waitingReason !== undefined
-          ? { waitingReason: message.waitingReason }
-          : {}),
+        ...queuedMessageWaitingFields(message),
         ...(message.attachmentPaths?.length ||
         message.fileReferences?.length ||
         message.attachmentPromptContexts?.length

@@ -709,7 +709,8 @@ export function AuxPanelWindow({
             onRenameChat={
               ownerSelection &&
               !readOnly &&
-              scopeCapabilities.chatTabCreation !== false
+              scopeCapabilities.chatTabCreation !== false &&
+              scopeCapabilities.chatTabManagement !== false
                 ? handleRenameChat
                 : undefined
             }

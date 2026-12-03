@@ -40,7 +40,26 @@ import type {
   CheckWorktreeRemovalAdmissionResponse,
 } from '@canopy/desktop-shared/types';
 import { assertWorktreeRemovalAdmitted } from './worktree-discard-admission';
-import { listArchivedContainerManifests } from './archived-containers';
+import {
+  beginArchivedContainerCapture,
+  commitArchivedContainer,
+  listArchivedContainerManifests,
+  readArchivedContainerManifest,
+  type ArchivedContainerCaptureBase,
+} from './archived-containers';
+import {
+  captureArchivedContainerGitState,
+  completeArchivedContainerGitCapture,
+  discardIncompleteArchivedGitCapture,
+  prepareArchivedContainerTeardown,
+  type ArchivedContainerTeardownPlan,
+} from './archived-container-git';
+import type {
+  W5ArchiveCapturePort,
+  W5ArchiveCaptureTypes,
+  W5ArchiveEvidencePort,
+  W5ArchiveEvidenceTypes,
+} from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
 import { isWorktreeArchiveSourceUnavailable } from './archived-container-recovery';
 import { recordWorktreeCrudTelemetry } from './desktop-telemetry';
 import { getWorkspaceWorktreeDir } from './paths';
@@ -62,7 +81,11 @@ import {
 import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
+  copyArchivedPipelinePayloadWithWorker,
+  deleteArchivedBranchesWithWorker,
   findWorktreeArchiveSourceRefusal,
+  removeArchivedDirectoryWithWorker,
+  removeArchivedWorktreeWithWorker,
   WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
 } from './worktree-service';
 
@@ -147,7 +170,12 @@ async function checkoutExists(
  * retained archive holds it, or this process deleted it without retention.
  * Unreadable or incomplete archive directories are skipped.
  */
-async function wasArchived(request: WorktreeArchiveRequest): Promise<boolean> {
+async function wasArchived(
+  request: Pick<
+    WorktreeArchiveRequest,
+    'workspaceId' | 'worktreeId' | 'expectedCreatedAt'
+  >,
+): Promise<boolean> {
   if (
     isWorkspaceWorktreeRecentlyRemoved(
       request.workspaceId,
@@ -746,3 +774,141 @@ export async function archiveWorkspaceWorktrees(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// CAN-4098 L6a: core-runtime's archive capture and evidence ports over
+// today's archive functions, unchanged. No caller uses them yet; L6b-1 adopts
+// them with its first orchestrator slice and confirms their granularity.
+// ---------------------------------------------------------------------------
+
+/** Everything a member's host function takes beyond the container target. */
+type BeyondTarget<Args> = Omit<
+  Args,
+  'workspaceId' | 'projectId' | 'containerId' | 'expectedCreatedAt'
+>;
+
+interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
+  readonly beginOptions: Omit<
+    BeyondTarget<
+      NonNullable<Parameters<typeof beginArchivedContainerCapture>[2]>
+    >,
+    'sourceWorktreeId'
+  >;
+  readonly capture: ArchivedContainerCaptureBase;
+  readonly gitCaptureInput: BeyondTarget<
+    Parameters<typeof captureArchivedContainerGitState>[0]
+  >;
+  readonly gitCapture: Awaited<
+    ReturnType<typeof captureArchivedContainerGitState>
+  >;
+  readonly manifest: ArchivedContainerManifest;
+  readonly teardownInput: BeyondTarget<
+    Parameters<typeof prepareArchivedContainerTeardown>[0]
+  >;
+  readonly teardownPlan: ArchivedContainerTeardownPlan;
+  readonly checkoutRemoval: BeyondTarget<
+    Parameters<typeof removeArchivedWorktreeWithWorker>[0]
+  >;
+  readonly quarantineRemoval: BeyondTarget<
+    Parameters<typeof removeArchivedDirectoryWithWorker>[0]
+  >;
+  readonly branchDeletion: BeyondTarget<
+    Parameters<typeof deleteArchivedBranchesWithWorker>[0]
+  >;
+  readonly payloadCopy: BeyondTarget<
+    Parameters<typeof copyArchivedPipelinePayloadWithWorker>[0]
+  >;
+}
+
+/**
+ * The capture port. `begin` fences the worktree scope as a joiner of the
+ * caller's fence holder, and the Git members read the running destructive
+ * lifecycle, so they stay in this process with the step runner.
+ */
+export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
+  {
+    begin: (target, options) =>
+      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
+        ...options,
+        expectedCreatedAt: target.expectedCreatedAt,
+        sourceWorktreeId: target.worktreeId,
+      }),
+    captureGit: (target, input) =>
+      captureArchivedContainerGitState({
+        ...input,
+        workspaceId: target.workspaceId,
+        containerId: target.containerId,
+      }),
+    discardIncompleteCapture: (target, options) =>
+      discardIncompleteArchivedGitCapture(
+        target.workspaceId,
+        target.containerId,
+        options,
+      ),
+    commit: commitArchivedContainer,
+    completeGitCapture: (target) =>
+      completeArchivedContainerGitCapture(
+        target.workspaceId,
+        target.containerId,
+      ),
+    prepareTeardown: (target, input) =>
+      prepareArchivedContainerTeardown({
+        ...input,
+        workspaceId: target.workspaceId,
+        containerId: target.containerId,
+        expectedCreatedAt: target.expectedCreatedAt,
+      }),
+    removeCheckout: (target, removal) =>
+      removeArchivedWorktreeWithWorker({
+        ...removal,
+        ...archiveIoTarget(target),
+      }),
+    removeQuarantine: (target, removal) =>
+      removeArchivedDirectoryWithWorker({
+        ...removal,
+        ...archiveIoTarget(target),
+      }),
+    deleteBranches: (target, deletion) =>
+      deleteArchivedBranchesWithWorker({
+        ...deletion,
+        ...archiveIoTarget(target),
+      }),
+    copyPipelinePayload: (target, copy) =>
+      copyArchivedPipelinePayloadWithWorker({
+        ...copy,
+        ...archiveIoTarget(target),
+      }),
+  };
+
+function archiveIoTarget(target: {
+  workspaceId: string;
+  containerId: string;
+  expectedCreatedAt: string;
+}): { projectId: string; containerId: string; expectedCreatedAt: string } {
+  return {
+    projectId: target.workspaceId,
+    containerId: target.containerId,
+    expectedCreatedAt: target.expectedCreatedAt,
+  };
+}
+
+interface ElectronArchiveEvidenceTypes extends W5ArchiveEvidenceTypes {
+  readonly manifest: ArchivedContainerManifest;
+  readonly removalAdmissionRequest: CheckWorktreeRemovalAdmissionRequest;
+  readonly removalAdmissionResponse: CheckWorktreeRemovalAdmissionResponse;
+}
+
+export const electronArchiveEvidencePort: W5ArchiveEvidencePort<ElectronArchiveEvidenceTypes> =
+  {
+    wasArchived,
+    checkWorktreeRemovalAdmission,
+    hasWorkspaceWorktreeWithUnavailableSource,
+    assertNoLegacyArchiveRecovery: (target, options) =>
+      assertNoLegacyArchiveRecovery(
+        target.workspaceId,
+        target.worktreeId,
+        options,
+      ),
+    readManifest: readArchivedContainerManifest,
+    listManifests: listArchivedContainerManifests,
+  };

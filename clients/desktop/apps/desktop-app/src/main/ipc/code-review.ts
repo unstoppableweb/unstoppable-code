@@ -32,7 +32,7 @@ import { validateId } from '../lib/validation';
 import {
   requestManualCodeReviewRefresh,
   setCodeReviewModalOpen,
-} from '../lib/code-review-scheduler';
+} from '../canopy-runtime/core-review-scheduler';
 import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import { CodeReviewStateAdmissionError } from '../lib/code-review-persistence';
 

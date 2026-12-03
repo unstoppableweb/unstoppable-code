@@ -1,12 +1,12 @@
 import {
-  ANTIGRAVITY_MANAGED_EXECUTABLE_NAME,
+  antigravityArchiveLayout,
   getAntigravityRuntimeArtifact,
   type AntigravityRuntimeArtifact,
 } from '@canopy/desktop-shared/node/antigravity/runtime-artifacts';
 import { getAntigravityRuntimeRootDir } from '@canopy/execution-engine/pipelines/config-paths';
 import { ManagedRuntimeInstaller } from '../lib/managed-runtime-installer';
 
-/** The Antigravity CLI release tarball holds one file, `antigravity`, at its root. */
+/** Google ships the executable at the root of each platform archive. */
 export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
   constructor(options: {
     root: string;
@@ -14,13 +14,13 @@ export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
     fetchArchive?: typeof fetch;
     allowLoopback?: boolean;
   }) {
+    const layout = antigravityArchiveLayout(options.artifact);
     super({
       ...options,
       label: 'Antigravity',
-      executableName: ANTIGRAVITY_MANAGED_EXECUTABLE_NAME,
-      archivePath: ANTIGRAVITY_MANAGED_EXECUTABLE_NAME,
+      ...layout,
+      archivePath: layout.executableName,
       source: 'github-release',
-      archiveFormat: 'tgz',
     });
   }
 }

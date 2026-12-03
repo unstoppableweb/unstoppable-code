@@ -10,6 +10,9 @@ import type {
   OsNotificationPreferences,
   OsNotificationTopLevelSound,
 } from '@canopy/desktop-shared/types';
+import { OS_NOTIFICATION_CLOSE_MAX_IDS } from '@canopy/desktop-shared/types';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { parseAuthorityQualifiedId } from '@canopy/protocol/authority-qualified-id';
 import type { ToastCategory } from '@/stores/toastStore';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { noteOsNotificationOfferCompletion } from '@/lib/osNotificationOffer';
@@ -163,11 +166,33 @@ const inAppNotificationListeners = new Set<() => void>();
 // close, and a TTL sweep catches any events the OS never delivered.
 const pendingNotifications = new Map<string, PendingNotification>();
 const PENDING_TTL_MS = 5 * 60 * 1000;
-// A paired computer's banners open nothing once its access ends (CAN-8042).
+// A paired computer's banners shown, id to project, for as long as main holds
+// them (CAN-8306): kept through a close event, since on Windows a toast
+// timeout sends one while the banner stays in Action Center. Main holds at
+// most OS_NOTIFICATION_CLOSE_MAX_IDS per window and closes its oldest past
+// that, and drops one that fails late without telling this map, so this map
+// keeps many more: an id it evicts is already closed unless more than
+// PAIRED_BANNER_IDS - OS_NOTIFICATION_CLOSE_MAX_IDS banners failed late.
+const pairedBanners = new Map<string, string>();
+const PAIRED_BANNER_IDS = 4096;
+// A paired computer's banners open nothing once its access ends (CAN-8042),
+// and the ones shown leave the OS notification center (CAN-8306).
 registerPairedTeardown('pending OS notifications', (drops) => {
   for (const [id, entry] of pendingNotifications)
     if (drops(entry.navigationTarget?.projectId))
       pendingNotifications.delete(id);
+  const closing: string[] = [];
+  for (const [id, projectId] of pairedBanners)
+    if (drops(projectId)) {
+      pairedBanners.delete(id);
+      closing.push(id);
+    }
+  for (let at = 0; at < closing.length; at += OS_NOTIFICATION_CLOSE_MAX_IDS)
+    void window.api
+      ?.closeOsNotifications?.(
+        closing.slice(at, at + OS_NOTIFICATION_CLOSE_MAX_IDS),
+      )
+      .catch(reportClientAppError);
 });
 let pendingSweepTimer: ReturnType<typeof setInterval> | null = null;
 let clickListenerUnsubscribe: (() => void) | null = null;
@@ -426,11 +451,23 @@ export function maybeFireOsNotification(payload: OsNotificationPayload): void {
   ensureSweepTimer();
 
   const id = payload.toastId ?? generateNotificationId();
+  const navigationTarget = buildNavigationTarget(payload);
   pendingNotifications.set(id, {
     onClick: payload.onClick,
-    navigationTarget: buildNavigationTarget(payload),
+    navigationTarget,
     firedAt: Date.now(),
   });
+  // Only a paired computer's chat banner is flagged to close on teardown.
+  const projectId = navigationTarget?.projectId;
+  const paired =
+    projectId !== undefined &&
+    parseAuthorityQualifiedId(projectId)?.authority.kind === 'paired-computer';
+  if (paired) {
+    pairedBanners.set(id, projectId);
+    const oldest = pairedBanners.keys().next().value;
+    if (pairedBanners.size > PAIRED_BANNER_IDS && oldest)
+      pairedBanners.delete(oldest);
+  }
 
   // Payload-level overrides win; otherwise resolve from preferences.
   const explicitSilent = payload.silent;
@@ -447,13 +484,16 @@ export function maybeFireOsNotification(payload: OsNotificationPayload): void {
       body: payload.body,
       silent: resolved.silent,
       ...(resolved.sound ? { sound: resolved.sound } : {}),
+      ...(paired ? { closeOnTeardown: true as const } : {}),
     })
     .then((response) => {
       if (!response.shown) {
         pendingNotifications.delete(id);
+        pairedBanners.delete(id);
       }
     })
     .catch(() => {
       pendingNotifications.delete(id);
+      pairedBanners.delete(id);
     });
 }

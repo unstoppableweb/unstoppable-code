@@ -47,6 +47,7 @@ import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
 } from '@canopy/core-transport/node';
+import { reportStartupGuardRecovered } from './daemon-startup-guard-telemetry';
 import {
   CanopyEndpointRepairRequiredError,
   recoverStaleCanopyDaemonEndpoint,
@@ -62,6 +63,7 @@ import {
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+  CORE_PLAN_QUERY_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
@@ -132,6 +134,8 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
       WORKER_QUERY_DEFINITIONS['worker.git.worktree.health.get'],
     // CAN-4729: changed files on macOS and Linux, revision 3 only.
     'worker.git.diff.get': WORKER_QUERY_DEFINITIONS['worker.git.diff.get'],
+    // CAN-4729: the GitHub slug's recorded remote read on macOS and Linux.
+    'worker.git.remote.get': WORKER_QUERY_DEFINITIONS['worker.git.remote.get'],
     // W6g's record port (CAN-5528): served only by a W5 qualification daemon,
     // so production's manifest refuses each call capability_unavailable.
     ...CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
@@ -174,6 +178,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // CAN-7991: typing only; no daemon serves the preferences document until
     // the CAN-5722 flip, so the manifest refuses each call.
     ...CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+    // Eligible local detected-plan list reads.
+    'core.plan.detected.list':
+      CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
   },
   instructions: {
     // CAN-5908: typing only; no production entry route is selected.
@@ -613,6 +620,7 @@ export async function createElectronDaemonHost(
             ? { kind: 'alive', startIdentity: state.startIdentity }
             : { kind: state.state === 'absent' ? 'dead' : 'unknown' };
         },
+        onGuardRecovered: reportStartupGuardRecovered,
       });
     })();
     void claims.catch(() => {

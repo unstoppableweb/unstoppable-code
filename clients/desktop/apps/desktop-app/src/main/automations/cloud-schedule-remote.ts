@@ -273,6 +273,38 @@ export function createWebCoreCloudScheduleRemote(
       return (await list(sourceRecordId))[0] ?? null;
     },
     list: () => list(),
+    verifyWorkflowRevisions: (sourcePipelineId, expected) =>
+      call(async (client) => {
+        async function read(): Promise<{ match: boolean; paginated: boolean }> {
+          const remaining = new Map(expected);
+          let cursor: string | undefined;
+          let paginated = false;
+          do {
+            paginated ||= cursor !== undefined;
+            const page = PipelineScheduleListResultSchema.parse(
+              await client.query('core.pipeline.schedule.list', {
+                sourcePipelineId,
+                limit: LIST_PAGE,
+                ...(cursor === undefined ? {} : { cursor }),
+              }),
+            );
+            for (const { scheduleId, revision } of page.schedules) {
+              const expectedRevision = remaining.get(scheduleId);
+              if (expectedRevision === undefined) continue;
+              if (revision !== expectedRevision)
+                return { match: false, paginated };
+              remaining.delete(scheduleId);
+            }
+            cursor = page.nextCursor ?? undefined;
+          } while (remaining.size > 0 && cursor !== undefined);
+          return { match: remaining.size === 0, paginated };
+        }
+
+        const first = await read();
+        // Revisions only advance. Two matching traversals establish that
+        // every expected revision held at the boundary between them.
+        return first.match && (!first.paginated || (await read()).match);
+      }),
     async update(params) {
       const result = await call((client) =>
         client.instruction('core.pipeline.schedule.update', {

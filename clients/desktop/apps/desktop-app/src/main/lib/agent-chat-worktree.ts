@@ -1,5 +1,6 @@
 import type { BrowserWindow } from 'electron';
 import type {
+  TaskCreator,
   WorktreeGitFailedEvent,
   WorktreeGitReadyEvent,
   WorktreeNeedsRepairEvent,
@@ -23,7 +24,8 @@ export type AgentChatWorktreeResult =
  * through the keyed W5 writer main callers use, with the setup the
  * renderer's create path starts, and announces the new row to every window.
  * App Advisor's `worktree.create` (CAN-5997) uses it with its own caller
- * source and an optional base worktree or base branch.
+ * source and an optional base worktree or base branch, and with the calling
+ * Bot as `createdBy` (CAN-8697).
  */
 export async function createAgentChatWorktree(input: {
   workspaceId: string;
@@ -31,6 +33,8 @@ export async function createAgentChatWorktree(input: {
   baseBranch?: string;
   idempotencyKey: string;
   callerSource?: 'agent-chat' | 'app-advisor';
+  /** BOTS-21: the creating Bot, from the trusted caller only. */
+  createdBy?: TaskCreator;
   interfacePort: AgentInterfacePort;
 }): Promise<AgentChatWorktreeResult> {
   const { workspaceId, baseWorktreeId, baseBranch, interfacePort } = input;
@@ -49,6 +53,7 @@ export async function createAgentChatWorktree(input: {
     ),
     idempotencyKey: input.idempotencyKey,
     callerSource: input.callerSource ?? 'agent-chat',
+    ...(input.createdBy ? { createdBy: input.createdBy } : {}),
     onKeyedReplay: (): void => {
       replayed = true;
     },

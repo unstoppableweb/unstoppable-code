@@ -711,7 +711,7 @@ export function createCorePipelineDefinitionHandlers(
               context.signal,
               params.definitionId === null
                 ? createReplay('core.pipeline.definition.upsert', context)
-                : undefined,
+                : ownerReplay(context),
             ),
           };
         }),

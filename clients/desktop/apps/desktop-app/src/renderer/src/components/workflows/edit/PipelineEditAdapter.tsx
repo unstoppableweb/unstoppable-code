@@ -84,7 +84,11 @@ import {
 } from './PipelineEditSections';
 import { replaceSavedDraft } from './replaceSavedDraft';
 import { useWorkflowEditGuard } from './useWorkflowEditGuard';
-import { useWorkflowSchedules } from './useWorkflowSchedules';
+import {
+  scheduleInputDefaults,
+  useWorkflowSchedules,
+  type UseWorkflowSchedulesOptions,
+} from './useWorkflowSchedules';
 import { FormStateScheduleSetup } from './FormStateScheduleSetup';
 import { hasChatAuthoredPayload } from '../../automations/form/automationFormState';
 import { useWorkflowSendAs } from './useWorkflowSendAs';
@@ -109,6 +113,7 @@ export interface PipelineEditAdapterProps {
   readonly backLabel: string;
   readonly pipelines: PipelinesPageListApi;
   readonly automations: AutomationsPageBodyApi;
+  readonly scheduleCreateError?: UseWorkflowSchedulesOptions['createError'];
 }
 
 function setSection(section: WorkflowEditSection): void {
@@ -204,6 +209,7 @@ export function PipelineEditAdapter({
   backLabel,
   pipelines,
   automations,
+  scheduleCreateError,
 }: PipelineEditAdapterProps): JSX.Element {
   const capabilities = useCapabilities();
   const projectContext = pipelines.projectContext;
@@ -391,6 +397,7 @@ export function PipelineEditAdapter({
     sendAsPipeline: pipelineForSave ?? session.pipeline,
     automations,
     pipelines,
+    createError: scheduleCreateError,
     triggerShown: section === 'trigger',
     ...(session.canDuplicate ? { onDuplicateWorkflow: session.duplicate } : {}),
     ...(session.pipelineInfo !== null
@@ -434,23 +441,26 @@ export function PipelineEditAdapter({
     ((choice: GrantChoice) => void) | null
   >(null);
   // CAN-8148: the choice waits for the person, so an agent's save command
-  // waiting on this save is told it is not done. A choice asked again
-  // replaces the one shown, which no longer waits.
+  // waiting on this save is told it is not done. A second request cancels
+  // the first before replacing the dialog.
   const { noteConfirmationOpen } = session;
-  const closeGrantChoiceRef = useRef<(() => void) | null>(null);
+  const pendingGrantChoice = useRef<((choice: GrantChoice) => void) | null>(
+    null,
+  );
   const askGrant = useCallback(
     (): Promise<GrantChoice> =>
       new Promise((resolve) => {
-        closeGrantChoiceRef.current?.();
+        pendingGrantChoice.current?.('cancel');
         const close = noteConfirmationOpen();
-        closeGrantChoiceRef.current = close;
-        setGrantChoice(() => (choice: GrantChoice): void => {
+        const finish = (choice: GrantChoice): void => {
+          if (pendingGrantChoice.current !== finish) return;
+          pendingGrantChoice.current = null;
           close();
-          if (closeGrantChoiceRef.current === close)
-            closeGrantChoiceRef.current = null;
           setGrantChoice(null);
           resolve(choice);
-        });
+        };
+        pendingGrantChoice.current = finish;
+        setGrantChoice(() => finish);
       }),
     [noteConfirmationOpen],
   );
@@ -480,7 +490,7 @@ export function PipelineEditAdapter({
   // `schedules: false` is the pipeline.save command's save (CAN-7186): the
   // definition and its "Send as" choices, never schedule edits, which an
   // agent may change only through the automation update policy.
-  const save = useCallback(
+  const runSave = useCallback(
     async ({
       schedules: withSchedules = true,
       agentPipelineId,
@@ -660,6 +670,31 @@ export function PipelineEditAdapter({
       targetKey,
     ],
   );
+  const [pendingSaves, setPendingSaves] = useState(0);
+  const pendingSavesRef = useRef(0);
+  const discardingRef = useRef(false);
+  const discardGeneration = useRef(0);
+  const saveGeneration = discardGeneration.current;
+  const save = useCallback(
+    async (
+      options?: Parameters<typeof runSave>[0],
+    ): Promise<PipelineHostSaveResult> => {
+      if (discardingRef.current || discardGeneration.current !== saveGeneration)
+        return {
+          ok: false,
+          message: 'Wait for Discard changes to finish, then try saving again.',
+        };
+      pendingSavesRef.current += 1;
+      setPendingSaves((count) => count + 1);
+      try {
+        return await runSave(options);
+      } finally {
+        pendingSavesRef.current -= 1;
+        setPendingSaves((count) => count - 1);
+      }
+    },
+    [runSave, saveGeneration],
+  );
   const requestSave = useCallback((): void => {
     void save();
   }, [save]);
@@ -708,15 +743,82 @@ export function PipelineEditAdapter({
     [sessionIsDirty, save],
   );
   const sessionDiscard = session.discard;
+  const sessionDiscardLatest = session.discardLatest;
   const discardAssistantDraft = assistantDraft.discard;
   const discardSchedules = schedules.discard;
+  const captureScheduleDiscardCheck = schedules.captureDiscardCheck;
   const discardSendAs = sendAs.discard;
-  const discard = useCallback((): void => {
-    sessionDiscard();
+  const prepareSendAsDiscard = sendAs.prepareDiscard;
+  const captureSendAsDiscardCheck = sendAs.captureDiscardCheck;
+  const readSavedSchedule = useRef(schedules.readSavedSchedule);
+  readSavedSchedule.current = schedules.readSavedSchedule;
+  const discardOtherEdits = useCallback((): void => {
+    cancelFieldRequests();
+    scheduleAfterSaveRef.current = null;
     discardSchedules();
     discardSendAs();
+    setSaveFailure(null);
+  }, [discardSchedules, discardSendAs]);
+  const refreshWorkflowList = pipelines.refresh;
+  const discardWorkflowEdits = useCallback(async (): Promise<void> => {
+    if (discardingRef.current || pendingSavesRef.current > 0)
+      throw new Error(
+        'Wait for the current workflow operation to finish, then try again.',
+      );
+    discardingRef.current = true;
+    try {
+      let preparedScheduleKey: string | undefined;
+      const scheduleKey = ({
+        snapshots,
+        inputs,
+      }: ReturnType<typeof readSavedSchedule.current>): string =>
+        JSON.stringify([snapshots, Object.entries(inputs ?? {}).sort()]);
+      const schedulesUnchanged = captureScheduleDiscardCheck();
+      const sendAsUnchanged = captureSendAsDiscardCheck();
+      await sessionDiscardLatest(
+        (): boolean => {
+          if (
+            !schedulesUnchanged() ||
+            !sendAsUnchanged() ||
+            (preparedScheduleKey !== undefined &&
+              scheduleKey(readSavedSchedule.current()) !== preparedScheduleKey)
+          )
+            return false;
+          discardGeneration.current += 1;
+          discardOtherEdits();
+          return true;
+        },
+        (saved, info) => {
+          const schedule = readSavedSchedule.current();
+          preparedScheduleKey = scheduleKey(schedule);
+          return prepareSendAsDiscard(
+            saved,
+            info,
+            { ...scheduleInputDefaults(saved), ...schedule.inputs },
+            schedule.snapshots,
+            schedule.snapshots.length === 0 ? schedule.inputs : undefined,
+          );
+        },
+      );
+    } catch (error) {
+      void refreshWorkflowList();
+      throw error;
+    } finally {
+      discardingRef.current = false;
+    }
+  }, [
+    captureScheduleDiscardCheck,
+    captureSendAsDiscardCheck,
+    sessionDiscardLatest,
+    discardOtherEdits,
+    prepareSendAsDiscard,
+    refreshWorkflowList,
+  ]);
+  const discard = useCallback((): void => {
+    sessionDiscard();
+    discardOtherEdits();
     discardAssistantDraft();
-  }, [sessionDiscard, discardSchedules, discardSendAs, discardAssistantDraft]);
+  }, [sessionDiscard, discardOtherEdits, discardAssistantDraft]);
   const guard = useWorkflowEditGuard({
     isDirty: sessionIsDirty || (!session.readOnly && assistantDraft.present),
     save: guardSave,
@@ -938,7 +1040,7 @@ export function PipelineEditAdapter({
     kind: 'pipeline',
     readOnly: session.readOnly,
     dirty: sessionIsDirty,
-    saving: session.saving || schedules.saving || deleting,
+    saving: pendingSaves > 0 || session.saving || schedules.saving || deleting,
     draft,
     // A schedule-only change saves without the pipeline's own checks.
     canSubmit:
@@ -1345,6 +1447,7 @@ export function PipelineEditAdapter({
           ) : undefined
         }
         onSave={requestSave}
+        onDiscard={discardWorkflowEdits}
         // Run and Share stay in place on a draft, disabled until it is saved.
         onRun={run}
         onShare={session.requestShare}

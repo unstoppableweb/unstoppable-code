@@ -112,11 +112,18 @@ const RESERVED_SWITCHES = [
 const ambiguousClaim = (
   acquisition?: Extract<CanopyStartupClaimAcquisition, { kind: 'ambiguous' }>,
 ): CanopyClientError => {
-  const { cause, errno } = canopyLaunchDetails(acquisition);
+  const { cause, errno, guardHolder } = canopyLaunchDetails(acquisition);
   return canopyConnectError(
     'failed_precondition',
     'Core startup claim state is ambiguous.',
-    cause ? { claim: 'ambiguous', cause, ...(errno && { errno }) } : undefined,
+    cause
+      ? {
+          claim: 'ambiguous',
+          cause,
+          ...(errno && { errno }),
+          ...(guardHolder && { guardHolder }),
+        }
+      : undefined,
   );
 };
 const exitedBeforeReady = (

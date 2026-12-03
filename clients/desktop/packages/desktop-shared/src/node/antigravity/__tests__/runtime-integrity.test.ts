@@ -2,21 +2,10 @@
  * Antigravity launches fail closed on an untrusted executable (CAN-6691,
  * CAN-6718).
  *
- * Every Antigravity surface opens its native runtime through
- * openAntigravityRuntime. On macOS it must refuse any file that is not
- * Google's Developer ID-signed CLI before a child starts. On Linux, which has
- * no OS signature, it must refuse any file whose SHA-256 is not the pinned
- * executableSha256 for the host. Elsewhere, Windows included, it must refuse
- * the platform before resolving an executable at all. The child environment
- * must never let a caller re-enable the runtime's self-update.
- *
- * Google's release is not available to CI, so the refusals run the real
- * codesign or the real digest check, the Linux accepted path runs the real
- * digest check against a pinned digest the case controls, and verdict
- * caching, replacement re-verification and cancellation run against a stubbed
- * platform check that accepts only the files a case marks as trusted. The
- * official binaries themselves are qualified locally (docs/planning/
- * 2026-11-13-antigravity-followups/platform-performance.md).
+ * The launcher checks Google's Developer ID on macOS, the pinned digest on
+ * Linux, and both the digest and Google's Authenticode signature on Windows.
+ * Fixture files exercise refusals, caching, identity changes and cancellation.
+ * qualify-antigravity-windows.mjs starts the official Windows build through ACP.
  */
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
@@ -60,6 +49,7 @@ import {
   assertAntigravityExecutableUnchanged,
   antigravityExecutableIdentityForLaunch,
   assertAntigravityExecutableIdentity,
+  isAntigravityWindowsSignature,
   verifyAntigravityExecutable,
 } from '../runtime-integrity';
 
@@ -68,6 +58,23 @@ import {
  * every execFile call, including codesign, reaches the real binary.
  */
 let mockCodesign: ((file: string) => Promise<void>) | undefined;
+
+/** What Windows PowerShell reports for Google's signed release. */
+const mockGoogleSignature = {
+  status: 'Valid',
+  type: 'Authenticode',
+  subject: [
+    'OID.1.3.6.1.4.1.311.60.2.1.3=US',
+    'OID.1.3.6.1.4.1.311.60.2.1.2=Delaware',
+    'OID.2.5.4.15=Private Organization',
+    'SERIALNUMBER=3582691',
+    'C=US',
+    'S=California',
+    'L=Mountain View',
+    'O=Google LLC',
+    'CN=Google LLC',
+  ].join('\r\n'),
+};
 
 // runtime-integrity promisifies execFile at load, so the stub sits on the
 // promisify hook that call reads.
@@ -87,10 +94,19 @@ jest.mock('node:child_process', () => {
           args: readonly string[],
           options: ChildProcess.ExecFileOptions,
         ): Promise<unknown> => {
-          const file = args.at(-1);
-          if (!mockCodesign || command !== '/usr/bin/codesign' || !file)
-            return real(command, args, options);
-          return mockCodesign(file).then(() => ({ stdout: '', stderr: '' }));
+          // codesign takes the file last; PowerShell reads it from its
+          // environment.
+          const file =
+            command === '/usr/bin/codesign'
+              ? args.at(-1)
+              : /\\powershell\.exe$/i.test(command)
+                ? options.env?.ANTIGRAVITY_SIGNATURE_FILE
+                : undefined;
+          if (!mockCodesign || !file) return real(command, args, options);
+          return mockCodesign(file).then(() => ({
+            stdout: `${JSON.stringify(mockGoogleSignature)}\r\n`,
+            stderr: '',
+          }));
         },
       },
     ),
@@ -216,6 +232,9 @@ jest.mock('../runtime-integrity', () => {
 
 const darwin = process.platform === 'darwin';
 const linux = process.platform === 'linux';
+const windows = process.platform === 'win32' && process.arch === 'x64';
+const windowsIt = windows ? it : it.skip;
+if (windows) jest.setTimeout(60_000);
 const savedEnv = { ...process.env };
 const execFileAsync = promisify(execFile);
 let root: string;
@@ -249,7 +268,7 @@ function open(
 
 /** A script that would leave a marker if anything executed it. */
 function markerScript(): { file: string; marker: string } {
-  const file = join(root, 'agy');
+  const file = join(root, windows ? 'agy.exe' : 'agy');
   const marker = join(root, 'executed');
   writeFileSync(file, `#!/bin/sh\n/usr/bin/touch '${marker}'\n`, {
     mode: 0o755,
@@ -278,8 +297,8 @@ afterEach(() => {
 
 const darwinIt = darwin ? it : it.skip;
 const linuxIt = linux ? it : it.skip;
-const supportedIt = darwin || linux ? it : it.skip;
-const otherIt = darwin || linux ? it.skip : it;
+const supportedIt = darwin || linux || windows ? it : it.skip;
+const otherIt = darwin || linux || windows ? it.skip : it;
 
 /** The refusal copy for the host's check. */
 /** The Linux refusal names the pinned release. */
@@ -329,6 +348,25 @@ describe('Antigravity executable integrity', () => {
         'cli',
         file,
       ]);
+      await expect(open(file)).rejects.toThrow(/Google's signed release/);
+      expect(spawned).toEqual([]);
+    },
+  );
+
+  windowsIt(
+    'refuses a Microsoft-signed binary that is not the CLI',
+    async () => {
+      // A copied system tool keeps a valid signature, from another publisher.
+      const file = join(root, 'agy.exe');
+      copyFileSync(
+        join(
+          process.env.SystemRoot ?? process.env.SYSTEMROOT ?? '',
+          'System32',
+          'where.exe',
+        ),
+        file,
+      );
+      mockPinnedSha256 = sha256(file);
       await expect(open(file)).rejects.toThrow(/Google's signed release/);
       expect(spawned).toEqual([]);
     },
@@ -467,7 +505,7 @@ describe('Antigravity executable integrity', () => {
     },
   );
 
-  supportedIt(
+  (darwin || linux ? it : it.skip)(
     'refuses a FIFO swapped in after the file checks without waiting',
     async () => {
       // A FIFO opened for reading waits for a writer, so a swap after the
@@ -545,6 +583,73 @@ describe('Antigravity executable integrity', () => {
     );
   });
 
+  it('accepts only an embedded Google signature report', () => {
+    const report = (changes: Record<string, unknown>): string =>
+      `${JSON.stringify({ ...mockGoogleSignature, ...changes })}\r\n`;
+    expect(isAntigravityWindowsSignature(report({}))).toBe(true);
+    for (const refused of [
+      '',
+      'not json',
+      '[]',
+      report({ status: 'NotSigned' }),
+      report({ status: 'HashMismatch' }),
+      // A catalog-signed system file is valid, but carries no embedded
+      // signature of its own.
+      report({ type: 'Catalog' }),
+      report({ subject: 'C=US\r\nO=Microsoft Corporation' }),
+      report({ subject: 'C=US\r\nO=Google LLC' }),
+      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nO=Google LLC.' }),
+      report({ subject: 'SERIALNUMBER=3582691\r\nC=US\r\nCN=O=Google LLC' }),
+      report({ subject: 7 }),
+    ])
+      expect([refused, isAntigravityWindowsSignature(refused)]).toEqual([
+        refused,
+        false,
+      ]);
+  });
+
+  windowsIt('removes startup variables in any letter case', () => {
+    // Windows reads `Node_Options` as NODE_OPTIONS, so every spelling of a
+    // removed or host-owned name must go, inherited or supplied.
+    process.env.cor_profiler = '{inherited}';
+    const env = antigravityEnvironment({
+      Node_Options: '--require=./inject.js',
+      Cor_Enable_Profiling: '1',
+      COMPlus_Version: 'v4',
+      dotnet_startup_hooks: 'C:\\inject.dll',
+      agy_cli_disable_auto_update: 'false',
+      Electron_Run_As_Node: '0',
+      AppData: 'C:\\elsewhere',
+      ComSpec: 'C:\\elsewhere\\cmd.exe',
+      SystemRoot: 'C:\\elsewhere',
+      KEPT: 'yes',
+    });
+    const names = Object.keys(env).map((key) => key.toUpperCase());
+    for (const removed of [
+      'NODE_OPTIONS',
+      'COR_PROFILER',
+      'COR_ENABLE_PROFILING',
+      'COMPLUS_VERSION',
+      'DOTNET_STARTUP_HOOKS',
+    ])
+      expect(names).not.toContain(removed);
+    for (const single of [
+      'AGY_CLI_DISABLE_AUTO_UPDATE',
+      'ELECTRON_RUN_AS_NODE',
+    ])
+      expect(names.filter((name) => name === single)).toHaveLength(1);
+    expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
+    expect(env.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(env.KEPT).toBe('yes');
+    const value = (name: string): (string | undefined)[] =>
+      Object.entries(env)
+        .filter(([key]) => key.toUpperCase() === name)
+        .map(([, entry]) => entry);
+    expect(value('APPDATA')).not.toContain('C:\\elsewhere');
+    expect(value('COMSPEC')).not.toContain('C:\\elsewhere\\cmd.exe');
+    expect(value('SYSTEMROOT')).not.toContain('C:\\elsewhere');
+  });
+
   it.each([undefined, '', '0', '1', 'unexpected'])(
     'keeps vendor CLI mode despite inherited or supplied value %p',
     (value) => {
@@ -590,7 +695,7 @@ describe('Antigravity executable integrity', () => {
 
 // The platform check (codesign on macOS, the digest on Linux) is stubbed;
 // other hosts have no check to stub and refuse every file above.
-const stubbedDescribe = darwin || linux ? describe : describe.skip;
+const stubbedDescribe = darwin || linux || windows ? describe : describe.skip;
 
 stubbedDescribe('verification with a stubbed platform check', () => {
   const posixIt = process.platform === 'win32' ? it.skip : it;
@@ -621,7 +726,9 @@ stubbedDescribe('verification with a stubbed platform check', () => {
         : Promise.reject(new Error('codesign: invalid signature')),
     );
     mockCodesign = codesign;
-    mockDigestCheck = codesign;
+    mockDigestCheck = windows
+      ? (): Promise<void> => Promise.resolve()
+      : codesign;
   });
 
   afterEach(() => {
@@ -640,7 +747,20 @@ stubbedDescribe('verification with a stubbed platform check', () => {
     );
   });
 
-  it('reuses the verdict while the file is unchanged', async () => {
+  windowsIt(
+    'reads the pinned bytes again for ACP and terminal login spawns',
+    async () => {
+      const file = signedFile();
+      await verifyAntigravityExecutable(file);
+      const check = jest.fn((): Promise<void> => Promise.resolve());
+      mockDigestCheck = check;
+      const identity = await antigravityExecutableIdentityForLaunch(file);
+      await assertAntigravityExecutableIdentity(file, identity);
+      expect(check.mock.calls).toHaveLength(2);
+    },
+  );
+
+  it('reuses the signature verdict while the file is unchanged', async () => {
     const file = signedFile();
     await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);
     await expect(verifyAntigravityExecutable(file)).resolves.toBe(file);

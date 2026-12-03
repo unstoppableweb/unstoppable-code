@@ -291,7 +291,8 @@ export function PipelineChatPanel({
             if (targetOverride) clearQueuedMessage(index, targetOverride);
           }}
           onForceQueuedMessage={(index): void => {
-            if (targetOverride) forceQueuedMessage(index, targetOverride);
+            if (targetOverride)
+              forceQueuedMessage(index, targetOverride, { releaseHold: true });
           }}
           onEditQueuedMessage={(index, message): void => {
             if (targetOverride)

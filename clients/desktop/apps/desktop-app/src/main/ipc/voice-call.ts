@@ -30,14 +30,13 @@ import {
   resolveInstalledVoiceModel,
 } from '../voice/speech-model-source';
 import { voiceFeaturesEnabled } from '../voice/voice-features';
+import { voiceModeCaller } from '../voice/voice-mode-caller';
 import { CanopyOperationError } from '@canopy/core-runtime';
-import {
-  VOICE_GRANTS,
-  type VoiceAgentReply,
-  type VoiceChatTarget,
+import type {
+  VoiceAgentReply,
+  VoiceChatTarget,
 } from '@canopy/protocol/canopy-core';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { VoiceModeAgent } from '../voice-call/call';
 import {
   VoiceReplyModelUnavailableError,
@@ -171,15 +170,6 @@ function readConfig(): Promise<VoiceCallConfig> {
   });
 }
 
-/** The caller voice mode's core operations run as: this computer's person. */
-const VOICE_MODE_CALLER = {
-  principalId: 'local-desktop-user',
-  clientInstanceId: 'voice-mode',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'desktop',
-  grants: [VOICE_GRANTS.read, VOICE_GRANTS.write],
-} as const;
-
 /** A refusal the person hears: the voice agent model can't run now. */
 function spokenFailure(error: unknown): unknown {
   return error instanceof CanopyOperationError &&
@@ -194,9 +184,8 @@ function agentTurn(reply: VoiceAgentReply): VoiceAgentTurn {
 
 /** Voice mode's voice agent: `core.voice.*` on the desktop dispatcher. */
 function voiceModeAgent(): VoiceModeAgent {
-  const options = {
-    caller: { ...VOICE_MODE_CALLER, grants: [...VOICE_MODE_CALLER.grants] },
-  };
+  // This computer's person: core sends each handoff as this same caller.
+  const options = { caller: voiceModeCaller() };
   const runtime = (): ReturnType<typeof getActiveDesktopRuntime> =>
     getActiveDesktopRuntime();
   return {
@@ -220,6 +209,14 @@ function voiceModeAgent(): VoiceModeAgent {
         .then(agentTurn, (error: unknown) => {
           throw spokenFailure(error);
         }),
+    follow: (target, sessionId, text, sentAfter) =>
+      runtime()
+        .instruction(
+          'core.voice.handoff.follow',
+          { target, sessionId, text: text.slice(0, 2_000), sentAfter },
+          options,
+        )
+        .then((result) => result.handoff),
     report: (target, sessionId, handoffId) =>
       runtime()
         .instruction(

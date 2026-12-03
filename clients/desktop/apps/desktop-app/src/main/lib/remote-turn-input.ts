@@ -211,6 +211,8 @@ function messagesById(
 /**
  * The first user message a written copy of a tab marks that its prior copy
  * didn't. An unknown prior copy counts every mark: setting never fails open.
+ * When that prior copy has a pending bind whose input the written copy
+ * holds, only a mark after that input is new (CAN-8538).
  */
 function newlyMarked(
   next: PersistedChatTab,
@@ -218,11 +220,18 @@ function newlyMarked(
 ): string | undefined {
   const written = messagesOf(next);
   if (written === 'unknown') return undefined;
+  const bound = prior?.remoteTurnPendingBind?.inputId;
+  let dated = !written.some(({ id }) => id === bound);
   let before: ReadonlyMap<string, PersistedChatMessage> | 'unknown' | undefined;
   for (const message of written) {
+    if (message.id === bound) dated = true;
     if (message.role !== 'user' || message.remoteInput !== true) continue;
     before ??= messagesById(prior);
-    if (before === 'unknown' || before.get(message.id)?.remoteInput !== true)
+    if (
+      before === 'unknown'
+        ? dated
+        : before.get(message.id)?.remoteInput !== true
+    )
       return message.id;
   }
   return undefined;
@@ -271,19 +280,22 @@ export function withRemoteTurnLatch(
   const archivedTab = (chatId: string): PersistedChatTab | undefined =>
     current.archivesFile.archived.find((entry) => entry.tab.id === chatId)?.tab;
   // A transcript this commit didn't load throws when read; its message is
-  // then unknown, never absent. Each chat is indexed once per commit.
+  // then unknown, never absent. Each chat, and each copy a commit restores
+  // one as, is indexed once per commit.
   const indexes = new Map<
-    string,
+    string | PersistedChatTab,
     ReadonlyMap<string, PersistedChatMessage> | 'unknown'
   >();
   const loaded = (
     chatId: string,
     messageId: string,
   ): PersistedChatMessage | undefined | 'unknown' => {
-    let byId = indexes.get(chatId);
+    // A chat this commit restores reads the restored copy (CAN-8538).
+    const restored = restoredHere(chatId);
+    let byId = indexes.get(restored ?? chatId);
     if (byId === undefined) {
-      byId = messagesById(tab(chatId));
-      indexes.set(chatId, byId);
+      byId = messagesById(restored ?? tab(chatId));
+      indexes.set(restored ?? chatId, byId);
     }
     return byId === 'unknown' ? 'unknown' : byId.get(messageId);
   };
@@ -303,23 +315,23 @@ export function withRemoteTurnLatch(
         setLatch(chatId, message.id);
     }
   };
-  /** A written tab copy keeps the chat's latch and takes a new mark's. */
+  /**
+   * A written copy of the same chat (a same-id rewrite, an archive or a
+   * restore) keeps the chat's latch and takes a new mark's.
+   */
   const latchedCopy = (
     next: PersistedChatTab,
     prior: PersistedChatTab | undefined,
-    replacesStored: boolean,
   ): PersistedChatTab => {
     const mark = newlyMarked(next, prior);
     const value = next.remoteTurnLatch ?? prior?.remoteTurnLatch ?? mark;
-    // A pending bind lives only on the stored tab. A copy never carries one,
-    // and a write that brings a new mark or changes the latch sets it through
-    // `setLatch`, which drops the stored one too. A same-id rewrite of the
-    // stored tab is that tab: it keeps the stored bind, never the writer's
-    // (CAN-8423).
+    // The chat's own copy keeps the bind of the copy it replaces, never the
+    // writer's. A write that brings a new mark or changes the latch sets it
+    // through `setLatch`, which drops the bind; the commit's final latch and
+    // bind land on the copy at the end (CAN-8423, CAN-8538).
     const changes = mark !== undefined || value !== prior?.remoteTurnLatch;
     if (changes && value !== undefined) setLatch(next.id, value);
-    const carried =
-      replacesStored && !changes ? prior?.remoteTurnPendingBind : undefined;
+    const carried = changes ? undefined : prior?.remoteTurnPendingBind;
     if (
       value === next.remoteTurnLatch &&
       next.remoteTurnPendingBind === carried
@@ -365,6 +377,16 @@ export function withRemoteTurnLatch(
     }
   };
   const kept: ChatCoreMutation[] = [];
+  /** The copy this commit has restored an archived chat as so far. */
+  const restoredHere = (chatId: string): PersistedChatTab | undefined => {
+    if (tab(chatId) !== undefined || archivedTab(chatId) === undefined)
+      return undefined;
+    let found: PersistedChatTab | undefined;
+    for (const mutation of kept)
+      if (mutation.type === 'tab.created' && mutation.tab.id === chatId)
+        found = mutation.tab;
+    return found;
+  };
   for (const mutation of mutations) {
     switch (mutation.type) {
       case 'tab.metadata_patched': {
@@ -392,7 +414,6 @@ export function withRemoteTurnLatch(
               : latchedCopy(
                   mutation.tab,
                   tab(mutation.tab.id) ?? archivedTab(mutation.tab.id),
-                  tab(mutation.tab.id) !== undefined,
                 ),
         });
         break;
@@ -404,7 +425,6 @@ export function withRemoteTurnLatch(
             tab: latchedCopy(
               mutation.entry.tab,
               archivedTab(mutation.entry.tab.id) ?? tab(mutation.entry.tab.id),
-              false,
             ),
           },
         });
@@ -448,21 +468,18 @@ export function withRemoteTurnLatch(
         }
         const bound = newlyBoundTurn(previous?.turn, mutation.runtime.turn);
         if (bound === undefined) break;
-        const stored = tab(mutation.chatId) !== undefined;
-        const seen = stored
-          ? (written.get(mutation.chatId)?.get(bound.input) ??
-            loaded(mutation.chatId, bound.input))
-          : 'unknown';
+        // A chat this commit restores is checked against the restored copy,
+        // which holds its earlier inputs (CAN-8538).
+        const base = tab(mutation.chatId) ?? restoredHere(mutation.chatId);
+        const stored = base !== undefined;
+        const seen =
+          written.get(mutation.chatId)?.get(bound.input) ??
+          (stored ? loaded(mutation.chatId, bound.input) : 'unknown');
         // The checks that need no message: a steer or a turn that runs
         // earlier work again never clears.
         const mayClear =
           bound.record.origin !== 'steer' &&
-          !reexecutes(
-            bound.record,
-            bound.input,
-            previous?.turn,
-            tab(mutation.chatId),
-          );
+          !reexecutes(bound.record, bound.input, previous?.turn, base);
         // A newer bind replaces a pending one. An input this commit can't
         // read, or a loaded window doesn't hold, leaves the latch, and is
         // evaluated when a later commit finds it. A chat that isn't stored
@@ -511,6 +528,29 @@ export function withRemoteTurnLatch(
     pending.set(live.id, null);
     if (clearsLatch(seen)) latch.set(live.id, null);
   }
+  // The chat's own copies this commit writes carry its bind too: an archived
+  // copy, a same-id rewrite or a restored tab that holds the input decides
+  // it (CAN-8534, CAN-8538).
+  for (const mutation of kept) {
+    const copy =
+      mutation.type === 'archive.upserted'
+        ? mutation.entry.tab
+        : mutation.type === 'tab.created' &&
+            (tab(mutation.tab.id) !== undefined ||
+              restoredHere(mutation.tab.id) === mutation.tab)
+          ? mutation.tab
+          : undefined;
+    const stored = copy?.remoteTurnPendingBind;
+    if (copy === undefined || stored === undefined || pending.has(copy.id))
+      continue;
+    const inputs = messagesById(copy);
+    const seen =
+      written.get(copy.id)?.get(stored.inputId) ??
+      (inputs === 'unknown' ? undefined : inputs.get(stored.inputId));
+    if (seen === undefined) continue;
+    pending.set(copy.id, null);
+    if (clearsLatch(seen)) latch.set(copy.id, null);
+  }
   if (terminalPrompt?.remote === true)
     setLatch(terminalPrompt.chatId, `terminal:${terminalPrompt.promptId}`);
   else if (terminalPrompt?.startsTurn === true) {
@@ -535,10 +575,60 @@ export function withRemoteTurnLatch(
       (mutation) =>
         mutation.type === 'tab.removed' && mutation.tabId === chatId,
     );
+  const samePending = (
+    value: PendingBind | null,
+    stored: PendingBind | undefined,
+  ): boolean =>
+    value === null
+      ? stored === undefined
+      : stored?.turnId === value.turnId && stored.inputId === value.inputId;
+  // An archived copy takes the commit's final latch and bind in place, as
+  // the stored tab does (CAN-8538).
+  for (const [index, mutation] of kept.entries()) {
+    if (mutation.type !== 'archive.upserted') continue;
+    const copy = mutation.entry.tab;
+    const value = latch.get(copy.id);
+    const bind = pending.get(copy.id);
+    if (
+      (value === undefined || (copy.remoteTurnLatch ?? null) === value) &&
+      (bind === undefined || samePending(bind, copy.remoteTurnPendingBind))
+    )
+      continue;
+    try {
+      const {
+        remoteTurnLatch: latched,
+        remoteTurnPendingBind: carried,
+        ...rest
+      } = copy;
+      const nextLatch = value === undefined ? latched : (value ?? undefined);
+      const nextBind = bind === undefined ? carried : (bind ?? undefined);
+      kept[index] = {
+        ...mutation,
+        entry: {
+          ...mutation.entry,
+          tab: {
+            ...rest,
+            ...(nextLatch === undefined ? {} : { remoteTurnLatch: nextLatch }),
+            ...(nextBind === undefined
+              ? {}
+              : { remoteTurnPendingBind: nextBind }),
+          },
+        },
+      };
+    } catch {
+      // A copy whose transcript wasn't loaded is refused by the reducer, as
+      // in `latchedCopy`.
+    }
+  }
   for (const [chatId, value] of Array.from(latch)) {
     const target = finalTab(chatId);
     if (target === undefined || removedHere(chatId)) continue;
-    if (value === null && tab(chatId) === undefined) continue;
+    if (
+      value === null &&
+      tab(chatId) === undefined &&
+      restoredHere(chatId) === undefined
+    )
+      continue;
     if ((target.remoteTurnLatch ?? null) === value) continue;
     kept.push({
       type: 'tab.metadata_patched',
@@ -546,19 +636,14 @@ export function withRemoteTurnLatch(
       patch: { remoteTurnLatch: value },
     });
   }
-  // A pending bind is written only to a tab stored at the commit's start
-  // that this commit doesn't remove.
+  // A pending bind is written to a tab stored at the commit's start, or the
+  // chat this commit restores, that this commit doesn't remove.
   for (const [chatId, value] of Array.from(pending)) {
     const target = finalTab(chatId);
-    if (tab(chatId) === undefined || target === undefined) continue;
-    if (removedHere(chatId)) continue;
-    const stored = target.remoteTurnPendingBind;
-    if (
-      value === null
-        ? stored === undefined
-        : stored?.turnId === value.turnId && stored.inputId === value.inputId
-    )
+    if (target === undefined || removedHere(chatId)) continue;
+    if (tab(chatId) === undefined && restoredHere(chatId) === undefined)
       continue;
+    if (samePending(value, target.remoteTurnPendingBind)) continue;
     kept.push({
       type: 'tab.metadata_patched',
       tabId: chatId,

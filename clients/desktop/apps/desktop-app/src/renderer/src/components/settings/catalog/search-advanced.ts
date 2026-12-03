@@ -201,22 +201,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     shown: labsListed('bots'),
   },
   {
-    id: 'labs-overview',
-    label: 'Overview',
-    tabId: 'labs',
-    keywords: 'Experiments dashboard',
-    scrollTo: 'labs-experiment-toggle-overview-page',
-    shown: labsListed('overview-page'),
-  },
-  {
-    id: 'labs-kanban',
-    label: 'Kanban',
-    tabId: 'labs',
-    keywords: 'Experiments board columns',
-    scrollTo: 'labs-experiment-toggle-kanban-page',
-    shown: labsListed('kanban-page'),
-  },
-  {
     id: 'labs-statistics',
     label: 'Statistics',
     tabId: 'labs',

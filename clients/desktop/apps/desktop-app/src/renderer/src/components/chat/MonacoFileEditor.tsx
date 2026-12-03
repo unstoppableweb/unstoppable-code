@@ -4,6 +4,7 @@ import Editor from '@monaco-editor/react';
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type JSX,
@@ -63,6 +64,14 @@ interface MonacoFileEditorProps {
   language: string;
   value: string;
   onChange: (value: string) => void;
+  /** Shows the content without accepting edits. */
+  readOnly?: boolean;
+  /**
+   * Indents with this many spaces instead of the width Monaco detects from
+   * the content. Set on the model, because editor-level indentation options
+   * change the defaults of every standalone editor.
+   */
+  fixedIndentSize?: number;
   revealReady?: boolean;
   presentation?: {
     revision: number;
@@ -130,6 +139,8 @@ export function MonacoFileEditor({
   language,
   value,
   onChange,
+  readOnly = false,
+  fixedIndentSize,
   presentation,
   revealReady = true,
   annotations = [],
@@ -190,6 +201,10 @@ export function MonacoFileEditor({
   );
   const revealFlashDecorationsRef =
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const editorOptions = useMemo(
+    () => ({ ...resolveMonacoEditorOptions(language), readOnly }),
+    [language, readOnly],
+  );
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -213,6 +228,17 @@ export function MonacoFileEditor({
       buildFileEditorDecorations(annotations, commentThreads, lineCount),
     );
   }, [annotations, commentThreads, editorVersion, value]);
+
+  // Runs after each model attach (editorVersion), overriding the width Monaco
+  // detected when it created the model.
+  useEffect(() => {
+    if (fixedIndentSize === undefined) return;
+    editorRef.current?.getModel()?.updateOptions({
+      tabSize: fixedIndentSize,
+      indentSize: fixedIndentSize,
+      insertSpaces: true,
+    });
+  }, [editorVersion, fixedIndentSize]);
 
   const clearRevealFlash = useCallback((): void => {
     if (revealFlashTimerRef.current !== null) {
@@ -644,21 +670,25 @@ export function MonacoFileEditor({
           // Selection → composer capture (CAN-1250): a context-menu action that
           // also owns the ⌘/Ctrl+L keybinding, matching the terminal pane's
           // "Send to Chat" shortcut. The normal mouse flow is owned by the
-          // completed-selection menu emitted from `onMouseUp` above.
-          editor.addAction({
-            id: 'canopy.sendSelectionToChat',
-            label: 'Send selection to chat',
-            contextMenuGroupId: '9_cutcopypaste',
-            contextMenuOrder: 10,
-            keybindings: [monacoApi.KeyMod.CtrlCmd | monacoApi.KeyCode.KeyL],
-            precondition: 'editorHasSelection',
-            run: () => {
-              const target = dispatchSelectionToChat();
-              if (target) {
-                confirmCapture(target);
-              }
-            },
-          });
+          // completed-selection menu emitted from `onMouseUp` above. Hosts
+          // without a chat to stage into (the workflow YAML tab) get no action
+          // rather than a menu item that does nothing.
+          if (onAddSelectionToChatRef.current) {
+            editor.addAction({
+              id: 'canopy.sendSelectionToChat',
+              label: 'Send selection to chat',
+              contextMenuGroupId: '9_cutcopypaste',
+              contextMenuOrder: 10,
+              keybindings: [monacoApi.KeyMod.CtrlCmd | monacoApi.KeyCode.KeyL],
+              precondition: 'editorHasSelection',
+              run: () => {
+                const target = dispatchSelectionToChat();
+                if (target) {
+                  confirmCapture(target);
+                }
+              },
+            });
+          }
 
           // Monaco renders the find-widget button tooltips as an overlay that
           // sits on top of the toolbar in a narrow editor, which globals.css
@@ -685,7 +715,7 @@ export function MonacoFileEditor({
             rootNode?.removeEventListener('mouseover', applyNativeTitle, true);
           });
         }}
-        options={resolveMonacoEditorOptions(language)}
+        options={editorOptions}
       />
       {captureConfirmation !== null && (
         // The positioned span (not the tooltip wrapper, which is `relative`)

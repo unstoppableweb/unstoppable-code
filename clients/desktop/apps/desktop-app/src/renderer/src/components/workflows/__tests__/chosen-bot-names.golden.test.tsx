@@ -5,6 +5,8 @@
  * The schedule form's "Runs in" line names the picked Bot, the workflow
  * Run dialog shows a Bot input as the Bot picker and starts it on the
  * Orchestrator, and a custom Bot chat's alert is titled with the Bot's name.
+ * The schedule Designer's Start chat card names the picked Bot too, and
+ * follows the pick as it changes (CAN-8715).
  * A custom Bot the window cannot name (Bots off, or deleted) is "a Bot".
  */
 import { act, type ReactNode } from 'react';
@@ -24,6 +26,11 @@ import {
 import type { AutomationAction } from '@canopy/desktop-shared/types';
 import type { PipelineInputDef } from '@canopy/execution-engine/types/pipeline';
 import { AutomationAuthorTargetRequirement } from '@/components/automations/AutomationAuthorTargetRequirement';
+import {
+  emptyFormState,
+  type FormState,
+} from '@/components/automations/form/automationFormState';
+import { useAutomationActionCard } from '@/components/workflows/edit/useAutomationActionCard';
 import { PipelineTriggerBotInputField } from '@/components/activity/PipelineTriggerBotInputField';
 import { seedInitialInputValues } from '@/lib/pipelineTriggerInputs';
 import { useLabsExperimentsStore } from '@/stores/labsExperimentsStore';
@@ -140,6 +147,64 @@ describe('the schedule form names the picked Bot', () => {
 
   it('reads "Runs in a Bot" for a Bot the window cannot name', () => {
     expect(runsInLine(askAction(GONE_BOT_ID))).toBe('Runs in a Bot');
+  });
+});
+
+function StartChatCardDetail({
+  state,
+}: {
+  readonly state: FormState;
+}): ReactNode {
+  const card = useAutomationActionCard(state, null, []);
+  return <span data-testid="card-detail">{card.detail}</span>;
+}
+
+function designerDraft(botId: string): FormState {
+  return {
+    ...emptyFormState(),
+    prompt: 'Reply with the single word: ok',
+    botId,
+  };
+}
+
+describe("the schedule Designer's Start chat card names the picked Bot", () => {
+  const directory = createBotIdentityDirectory([releaseLead]);
+  const cardDetail = (view: HTMLDivElement): string =>
+    view.querySelector('[data-testid="card-detail"]')?.textContent ?? '';
+
+  it('names Release Lead once picked, and the Orchestrator again after', () => {
+    const view = render(
+      <BotIdentityDirectoryProvider directory={directory}>
+        <StartChatCardDetail state={designerDraft(BOT_ID)} />
+      </BotIdentityDirectoryProvider>,
+    );
+    expect(cardDetail(view)).toBe('Release Lead');
+    act(() => {
+      root?.render(
+        <BotIdentityDirectoryProvider directory={directory}>
+          <StartChatCardDetail state={designerDraft(APP_ADVISOR_BOT_ID)} />
+        </BotIdentityDirectoryProvider>,
+      );
+    });
+    expect(cardDetail(view)).toBe('Orchestrator');
+  });
+
+  it('reads Orchestrator with no custom Bot picked', () => {
+    const view = render(
+      <BotIdentityDirectoryProvider directory={directory}>
+        <StartChatCardDetail state={designerDraft('')} />
+      </BotIdentityDirectoryProvider>,
+    );
+    expect(cardDetail(view)).toBe('Orchestrator');
+  });
+
+  it('reads "a Bot" for a Bot the window cannot name', () => {
+    const view = render(
+      <BotIdentityDirectoryProvider directory={directory}>
+        <StartChatCardDetail state={designerDraft(GONE_BOT_ID)} />
+      </BotIdentityDirectoryProvider>,
+    );
+    expect(cardDetail(view)).toBe('a Bot');
   });
 });
 

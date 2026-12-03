@@ -42,8 +42,14 @@ jest.mock('../../pipelines/pipeline-enablement-commit', () => ({
     return undefined;
   },
 }));
+const mockSetAgentAuthor = jest.fn<string, unknown[]>(() => 'written');
+const mockRecordUnconfirmed = jest.fn<void, [string]>();
 jest.mock('../../pipelines/pipeline-local-metadata-store', () => ({
   readPipelineLocalMetadata: (): unknown => ({}),
+  setUserPipelineAgentAuthorIfCurrent: (...args: unknown[]): string =>
+    mockSetAgentAuthor(...args),
+  recordUserPipelineMarkerUnconfirmed: (id: string): void =>
+    mockRecordUnconfirmed(id),
 }));
 
 import { CanopyClientError } from '@canopy/core-client';
@@ -138,6 +144,16 @@ function fakeRoute(
     duplicate: jest.fn(),
     setEnabled: jest.fn(),
     import: jest.fn(),
+  };
+}
+
+/** A route to a daemon that raises a marked write's owner effect before it commits. */
+function claimingRoute(
+  served: readonly PipelineDefinitionWriteOperation[],
+): FakeRoute {
+  return {
+    ...fakeRoute(served),
+    claimsOwnerBeforeCommit: (operation): boolean => served.includes(operation),
   };
 }
 
@@ -836,6 +852,224 @@ describe('pipeline definition writes over the daemon route (CAN-7507)', () => {
       });
       expect(during).toBeUndefined();
       expect(read).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("an agent write's author and owner on the route (CAN-7507)", () => {
+    const AUTHOR = {
+      chat: { projectId: 'project-1', taskId: 'task-1', chatId: 'chat-1' },
+      recordedAt: '2026-11-27T00:00:00.000Z',
+    } as unknown as DispatchModule.RequiredUserPipelineMarker['author'];
+    const MARKER: DispatchModule.RequiredUserPipelineMarker = {
+      author: AUTHOR,
+      owner: 'org:golden',
+    };
+    const NEW = {
+      name: 'Release',
+      description: '',
+      icon: '',
+      content: CONTENT,
+    };
+
+    beforeEach(() => {
+      mockSetAgentAuthor.mockClear();
+    });
+
+    it('routes an agent create with its author and owner registered under the sender-bound key, never refused or run in process', async () => {
+      const route = claimingRoute(['upsert']);
+      let during: unknown;
+      route.upsert.mockImplementation((params) => {
+        during = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('owner-client', keyOf(params)),
+        );
+        return Promise.resolve({ definition: definition('a') });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      const result = await saveUserPipeline(NEW, undefined, MARKER);
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(result).toMatchObject({ success: true });
+      expect(route.upsert).toHaveBeenCalledTimes(1);
+      expect(during).toEqual({ owner: 'org:golden', agentAuthor: AUTHOR });
+      expect(mockRuntime.instruction).not.toHaveBeenCalled();
+    });
+
+    it('routes an agent copy with its author and owner registered the same way', async () => {
+      const route = claimingRoute(['duplicate']);
+      let during: unknown;
+      route.duplicate.mockImplementation((params) => {
+        during = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('owner-client', keyOf(params)),
+        );
+        return Promise.resolve({
+          definition: { ...definition('copy-1'), document: IMPORTED_DOCUMENT },
+          sourceDefinitionId: 'source-1',
+        });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      const result = await duplicatePipelineDefinition(
+        'source-1',
+        {},
+        undefined,
+        MARKER,
+      );
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(result).toMatchObject({ success: true });
+      expect(route.duplicate).toHaveBeenCalledTimes(1);
+      expect(during).toEqual({ owner: 'org:golden', agentAuthor: AUTHOR });
+      expect(mockRuntime.instruction).not.toHaveBeenCalled();
+    });
+
+    it('still refuses an agent create with no owner on a served route, typed, never sent and never run in process', async () => {
+      const route = claimingRoute(['upsert']);
+      setPipelineDefinitionRouteProvider(() => route);
+      await expect(
+        saveUserPipeline(NEW, undefined, { author: AUTHOR }),
+      ).resolves.toMatchObject({ success: false, markerRefused: true });
+      expect(route.upsert).not.toHaveBeenCalled();
+      expect(mockRuntime.instruction).not.toHaveBeenCalled();
+    });
+
+    it('routes an agent edit with only its author registered, never refused or run in process', async () => {
+      const route = claimingRoute(['upsert']);
+      let during: unknown;
+      route.upsert.mockImplementation((params) => {
+        during = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('owner-client', keyOf(params)),
+        );
+        return Promise.resolve({ definition: definition('a') });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      const result = await saveUserPipeline(
+        { ...NEW, id: 'a', expectedRevision: 1 },
+        undefined,
+        { author: AUTHOR },
+      );
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(result).toMatchObject({ success: true });
+      expect(during).toEqual({ agentAuthor: AUTHOR });
+      expect(mockRuntime.instruction).not.toHaveBeenCalled();
+    });
+
+    it("records an agent edit's author after the answer when no effect claimed it, and releases it", async () => {
+      const route = claimingRoute(['upsert']);
+      let key = '';
+      route.upsert.mockImplementation((params) => {
+        key = pipelineDefinitionOwnerKey('owner-client', keyOf(params));
+        return Promise.resolve({ definition: definition('a') });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      const result = await saveUserPipeline(
+        { ...NEW, id: 'a', expectedRevision: 1 },
+        undefined,
+        { author: AUTHOR },
+      );
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(mockSetAgentAuthor).toHaveBeenCalledWith(
+        'a',
+        AUTHOR,
+        { revision: 2, requireDurable: true },
+        undefined,
+      );
+      expect(pendingDefinitionOwner(key)).toBeUndefined();
+    });
+
+    it('routes a restore that keeps a pending agent write, kept in main and never sent (CAN-7507)', async () => {
+      const route = claimingRoute(['upsert']);
+      const sent: unknown[] = [];
+      let during: unknown;
+      route.upsert.mockImplementation((params, options) => {
+        sent.push(params, options);
+        during = pendingDefinitionOwner(
+          pipelineDefinitionOwnerKey('owner-client', keyOf(params)),
+        );
+        return Promise.resolve({ definition: definition('a') });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      const edit = { ...NEW, id: 'a', expectedRevision: 1 };
+      const result = await saveUserPipeline(edit, undefined, {
+        author: AUTHOR,
+        owner: 'org:golden',
+        preservePending: true,
+      });
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(result).toMatchObject({ success: true });
+      expect(during).toEqual({ owner: 'org:golden', agentAuthor: AUTHOR });
+      expect(JSON.stringify(sent)).not.toContain('preservePending');
+      // The daemon request is exactly what a desktop edit sends.
+      await saveUserPipeline(edit);
+      const calls = route.upsert.mock.calls.map(([params]) => params);
+      expect(calls).toHaveLength(2);
+      const [restore, desktop] = calls;
+      expect({ ...restore, _meta: undefined }).toEqual({
+        ...desktop,
+        _meta: undefined,
+      });
+      expect(Object.keys(restore?._meta ?? {})).toEqual(
+        Object.keys(desktop?._meta ?? {}),
+      );
+      expect(mockSetAgentAuthor).toHaveBeenCalledWith(
+        'a',
+        AUTHOR,
+        { revision: 2, requireDurable: true, preservePending: true },
+        'org:golden',
+      );
+    });
+
+    it("answers unknown when an agent edit's author can't be recorded after the answer, refuses its runs and settles its registration (CAN-7507)", async () => {
+      const route = claimingRoute(['upsert']);
+      let key = '';
+      route.upsert.mockImplementation((params) => {
+        key = pipelineDefinitionOwnerKey('owner-client', keyOf(params));
+        return Promise.resolve({ definition: definition('a') });
+      });
+      setPipelineDefinitionRouteProvider(() => route);
+      mockSetAgentAuthor.mockReturnValueOnce('write_failed');
+      const result = await saveUserPipeline(
+        { ...NEW, id: 'a', expectedRevision: 1 },
+        undefined,
+        { author: AUTHOR },
+      );
+      expect(result).not.toHaveProperty('markerRefused');
+      expect(result).toEqual({
+        success: false,
+        outcome: 'unknown',
+        error: CANOPY_OUTCOME_UNKNOWN_MESSAGE,
+      });
+      expect(route.upsert).toHaveBeenCalledTimes(1);
+      expect(mockRecordUnconfirmed).toHaveBeenCalledWith('a');
+      // The mark it needs is kept by the definition's mark record, not by
+      // its registration.
+      expect(pendingDefinitionOwner(key)).toBeUndefined();
+    });
+
+    it("refuses an agent create, edit, copy and restore on a route whose daemon doesn't record their author before the commit, typed, never sent and never run in process (CAN-7507)", async () => {
+      const unclaimed = fakeRoute(['upsert', 'duplicate']);
+      const answersNo: FakeRoute = {
+        ...fakeRoute(['upsert', 'duplicate']),
+        claimsOwnerBeforeCommit: (): boolean => false,
+      };
+      let current: FakeRoute = unclaimed;
+      setPipelineDefinitionRouteProvider(() => current);
+      const edit = { ...NEW, id: 'a', expectedRevision: 1 };
+      for (const route of [unclaimed, answersNo]) {
+        current = route;
+        const results = [
+          await saveUserPipeline(NEW, undefined, MARKER),
+          await saveUserPipeline(edit, undefined, { author: AUTHOR }),
+          await duplicatePipelineDefinition('source-1', {}, undefined, MARKER),
+          await saveUserPipeline(edit, undefined, {
+            author: AUTHOR,
+            owner: 'org:golden',
+            preservePending: true,
+          }),
+        ];
+        for (const result of results)
+          expect(result).toMatchObject({ success: false, markerRefused: true });
+        expect(route.upsert).not.toHaveBeenCalled();
+        expect(route.duplicate).not.toHaveBeenCalled();
+      }
+      expect(mockSetAgentAuthor).not.toHaveBeenCalled();
+      expect(mockRuntime.instruction).not.toHaveBeenCalled();
     });
   });
 });

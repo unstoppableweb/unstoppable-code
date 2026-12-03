@@ -10,7 +10,7 @@ import {
 } from '@canopy/desktop-shared/pipelines/shared-pipeline-id';
 import type { createBackgroundCapabilityResolver } from './background-capability-context';
 import type { ExecutionState } from '@canopy/execution-engine/node/pipelines/executor';
-import type { getStoredPipelineBySource } from '@canopy/execution-engine/pipelines/store';
+import type { getStoredPipelineBySource } from '@canopy/execution-engine/pipelines/store-read';
 import {
   pipelineContextResources,
   localPipelineContextResources,

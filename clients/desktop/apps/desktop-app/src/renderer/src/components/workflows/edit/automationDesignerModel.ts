@@ -66,12 +66,15 @@ function workflowLink(state: FormState): PipelineEditDeepLink | undefined {
 
 /**
  * The action card for an automation (CAN-4224 phase 06). It follows the
- * draft, so switching between a chat and a workflow redraws it.
+ * draft, so switching between a chat and a workflow redraws it. `botName`
+ * names the Bot an Orchestrator prompt runs in (CAN-8715, from
+ * `botTargetName`): the Orchestrator for the default Bot.
  */
 export function automationActionCard(
   state: FormState,
   activity: ScheduledActivity | null,
   projects: readonly Project[],
+  botName: string,
 ): AutomationActionCardModel {
   const saved = activity?.action;
   if (saved?.type === 'pipeline_execution_resume') {
@@ -94,7 +97,7 @@ export function automationActionCard(
       return {
         action: 'start-chat',
         title: promptTitle(state.prompt),
-        detail: ORCHESTRATOR_LABEL,
+        detail: botName,
         addBlockedReason: ONE_ACTION,
       };
     case 'worktree_prompt':

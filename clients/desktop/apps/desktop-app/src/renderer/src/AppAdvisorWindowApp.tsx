@@ -109,6 +109,7 @@ import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
+import { useShownBotReadWhileFocused } from '@/lib/bots/shown-bot-read';
 import { installOrchestratorPrimaryReads } from '@/lib/bots/orchestrator-primary';
 import type { BotsSnapshot } from '@canopy/app-core';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
@@ -229,6 +230,9 @@ export function AppAdvisorWindowApp(): JSX.Element {
   useEffect(() => {
     void useAppAdvisorStore.getState().hydrateForNavigation();
   }, []);
+  // A custom Bot's chats load when its page opens, often after the focus
+  // broadcast: read them too, so its next reply alerts (CAN-8640).
+  useShownBotReadWhileFocused();
 
   // Bridge managed Claude Code terminal runtime transitions into chat-tab
   // status for this window's stores. Without it, terminal/auto-mode turns

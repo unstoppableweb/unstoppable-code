@@ -282,6 +282,13 @@ function HomeComposerActionMenu({
   );
 }
 
+/**
+ * A Home send as it starts: null when Home refused it (nothing to send to,
+ * an import still running, a dialog to answer first); otherwise whether it
+ * went out.
+ */
+export type HomeSendAttempt = Promise<boolean> | null;
+
 export interface HomeComposerControlsProps {
   /** Opens the Attach a workflow dialog, which `HomeSurface` hosts. */
   onAttachWorkflow: () => void;
@@ -306,6 +313,11 @@ export interface HomeComposerControlsProps {
   /** True only for the standalone Home page that owns global shortcuts. */
   shortcutEnabled: boolean;
   onSend: () => void;
+  /**
+   * Sends voice mode's first spoken turn like Send, reporting whether the
+   * send started (null when Home refused it) and then whether it went out.
+   */
+  sendSpokenTurn: () => HomeSendAttempt;
   /**
    * Filled with the billing send guard (billing setup gate, 2026-11-25):
    * returns true, and opens the model picker, when nothing can pay for the
@@ -381,6 +393,7 @@ export function HomeComposerControls({
   targetPending = false,
   shortcutEnabled,
   onSend,
+  sendSpokenTurn,
   billingSendGuardRef,
   onEditorExternallyChanged,
   commands,
@@ -977,10 +990,24 @@ export function HomeComposerControls({
     return voiceModeClient.onHomeTurn((text) => {
       voiceTarget.commitFinal(text);
       onEditorExternallyChanged();
+      // Before sending: a send can open its chat before it returns.
       voiceModeClient.continueInNextChat();
-      onSend();
+      // The voice agent waits for this before it promises an answer
+      // (CAN-8638): a refused send, or one that fails, says so instead.
+      const sending = sendSpokenTurn();
+      if (sending === null) {
+        voiceModeClient.reportHomeSend('blocked');
+        return;
+      }
+      voiceModeClient.reportHomeSend('started');
+      void sending.then(
+        (sent) => {
+          if (!sent) voiceModeClient.reportHomeSend('blocked');
+        },
+        () => voiceModeClient.reportHomeSend('blocked'),
+      );
     });
-  }, [voiceModeClient, voiceTarget, onEditorExternallyChanged, onSend]);
+  }, [voiceModeClient, voiceTarget, onEditorExternallyChanged, sendSpokenTurn]);
   useEffect(() => {
     if (!voiceRecording) return undefined;
     onVoiceRecordingChange?.(true);

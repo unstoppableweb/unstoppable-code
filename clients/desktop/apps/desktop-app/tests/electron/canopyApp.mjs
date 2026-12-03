@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test';
+import { pipelineDispatchButton } from './workflowRunsSection.mjs';
 
 const DEFAULT_ACTIVITY_GROUP_ID = 'group-activity';
 
@@ -201,8 +202,7 @@ export async function expandDefaultActivityRail(page, options = {}) {
  * list of per-page nav buttons; navigation is split across:
  *
  *   - Direct nav buttons: `sidebar-nav-{workflows,plugins,app-advisor,...}`,
- *     including the Labs page rows Overview, Kanban, Statistics and Audit
- *     Trail (each shown only while its experiment is on; E2E builds pin them
+ *     including the Labs page rows Statistics and Audit Trail (each shown only while its experiment is on; E2E builds pin them
  *     on), Remote Control (flag-gated) and Claude Workers (gated on
  *     terminal mode / active worker).
  *   - The "More" popover (`sidebar-more` → `sidebar-more-item-*`):
@@ -517,7 +517,7 @@ export class CanopyAppDriver {
   }
 
   async openPipelineDispatchModal(pipelineName) {
-    await this.window.getByTestId('pipeline-dispatch-open').click();
+    await pipelineDispatchButton(this.window).click();
     const modal = this.window.getByTestId('pipeline-trigger-modal-body');
     await expect(modal).toBeVisible();
     const pipeline = modal.getByRole('button', {
@@ -663,19 +663,6 @@ export class CanopyAppDriver {
     await expect(
       this.window.getByTestId('environments-new-environment'),
     ).toBeVisible();
-  }
-
-  async openOverviewPage() {
-    await this.window.getByTestId('sidebar-nav-overview').click();
-    await expect(this.window.getByTestId('overview-page')).toBeVisible();
-  }
-
-  /** Navigates to the Kanban board via its main-nav row (a Labs page). */
-  async openKanbanPage() {
-    await this.window.getByTestId('sidebar-nav-kanban').click();
-    // The board lives inside MainPage's always-mounted tree; the kanban section
-    // renders `worktree-panel` when the page is active.
-    await expect(this.window.getByTestId('worktree-panel')).toBeVisible();
   }
 
   /**

@@ -1,6 +1,15 @@
 import type { BrowserWindow } from 'electron';
-import { IPC_CHANNELS, type WorktreeData } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type TaskCreator,
+  type WorktreeData,
+} from '@canopy/desktop-shared/types';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { startCreationMonitor } from '../bots/monitors-host';
 import { createAgentChatWorktree } from '../lib/agent-chat-worktree';
 import {
   launchCiCheckFixChat,
@@ -22,6 +31,17 @@ import { isSplitLocked } from '../services/split-lock-service';
 import { getWorktreeDiffStatsOnly } from '../lib/worktree-service';
 import type { AdvisorWorktreeActionHost } from './advisor-worktree-actions';
 
+/** The custom Bot whose chat is in `chatProjectId`, or undefined. */
+function creatingBot(
+  chatProjectId: string | undefined,
+): TaskCreator | undefined {
+  const botId =
+    chatProjectId === undefined ? null : botIdForProjectId(chatProjectId);
+  return botId === null || botId === APP_ADVISOR_BOT_ID
+    ? undefined
+    : { kind: 'bot', botId };
+}
+
 /**
  * The main owners behind App Advisor's moved worktree actions (CAN-5997).
  * Writes go through the keyed W5 boundaries as App Advisor; the updated row
@@ -30,6 +50,13 @@ import type { AdvisorWorktreeActionHost } from './advisor-worktree-actions';
 export function mainAdvisorWorktreeActionHost(options: {
   getMainWindow: () => BrowserWindow | null;
   selectWorktree: AdvisorWorktreeActionHost['selectWorktree'];
+  /**
+   * CAN-8697: the calling chat's project, from its trusted destination, never
+   * from the action. When it is a custom Bot's, a worktree created here
+   * records that Bot as `createdBy` and gets the Bot's default monitor
+   * (BOTS-21). The Orchestrator's worktrees record none, as before.
+   */
+  chatProjectId?: string;
   /** A fresh Git status read of the worktree; rejects when it fails. */
   /** The project's stored worktree rows. */
   readWorktrees?: (workspaceId: string) => Promise<WorktreeData[]>;
@@ -89,19 +116,29 @@ export function mainAdvisorWorktreeActionHost(options: {
       return window !== null && !window.isDestroyed();
     },
     createWorktree: async (request) => {
+      const creator = creatingBot(options.chatProjectId);
       const created = await createAgentChatWorktree({
         ...request,
         callerSource: 'app-advisor',
+        ...(creator ? { createdBy: creator } : {}),
         interfacePort: windowAgentInterfacePort(options.getMainWindow),
       });
+      if (created.status !== 'created') return created;
       // Windows reload worktrees on a debounce; send the full list, which
       // they apply at once, so a following select finds the new row.
-      if (created.status === 'created')
-        sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
-          workspaceId: request.workspaceId,
-          worktrees: await readWorktrees(request.workspaceId),
-        });
-      return created;
+      sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
+        workspaceId: request.workspaceId,
+        worktrees: await readWorktrees(request.workspaceId),
+      });
+      if (!creator) return created;
+      // BOTS-21: the worktree is committed, so monitoring never fails the
+      // creation. A keyed replay finds the monitor already running.
+      const monitoring = await startCreationMonitor(creator, {
+        projectId: request.workspaceId,
+        taskId: created.worktreeId,
+        title: null,
+      });
+      return { ...created, monitoring };
     },
     isSplitLocked,
     launchFixChat: async (type, request) => {

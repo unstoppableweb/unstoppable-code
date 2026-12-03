@@ -143,6 +143,12 @@ export type ScriptRunWriterState = 'running' | 'gone' | 'unverifiable';
 export interface ScriptRunWriterFence {
   /** The host this fence runs in, recorded on each run it starts (CAN-7517). */
   readonly spawner?: ScriptRunSpawner;
+  /**
+   * A reap signals only runs this spawner started (CAN-6485): a record
+   * without a spawner, an earlier version's, is then proven but never
+   * signalled. Absent, a reap also signals those records, as before.
+   */
+  readonly signalOnlySpawner?: ScriptRunSpawner;
   /** This process; `null` when its identity cannot be read. Called once per store. */
   self(): Promise<ScriptRunWriter | null>;
   inspect(writer: ScriptRunWriter): Promise<ScriptRunWriterState>;
@@ -709,11 +715,16 @@ export class ScriptRunLogStore {
     if (meta.child !== undefined) {
       const { writerFence } = this.options;
       // Only the host that started a run ends its process; an earlier
-      // version's record, with no spawner, is reaped as before (CAN-7517).
+      // version's record, with no spawner, is reaped as before (CAN-7517),
+      // unless the fence signals only its own spawner's runs (CAN-6485).
       // A run read through get or list never signals (CAN-7663).
+      const only = writerFence?.signalOnlySpawner;
       const signal =
         access === 'reap' &&
-        (meta.spawner === undefined || meta.spawner === writerFence?.spawner);
+        (only !== undefined
+          ? meta.spawner === only
+          : meta.spawner === undefined ||
+            meta.spawner === writerFence?.spawner);
       const reaped = writerFence?.reapChild
         ? await writerFence
             .reapChild(meta.child, { signal })

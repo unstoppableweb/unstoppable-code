@@ -307,6 +307,30 @@ export function createVaultWritePath(
     receipt.outcome = { kind: 'committed', revision };
   }
 
+  /**
+   * Forgets a stopped put whose intent a copy-slot migration retired, with
+   * the closure it alone holds: a create's placeholder goes, and a replace's
+   * entry shows its committed row again.
+   */
+  function forgetRetired(key: string, receipt: PutReceipt): void {
+    const { kind } = receipt.outcome;
+    if (
+      (kind !== 'unavailable' && kind !== 'outcome_unknown') ||
+      receipt.superseded ||
+      receipt.sequence === null
+    )
+      return;
+    const intent = store.findIntent(receipt.family, receipt.idempotencyKey);
+    if (intent?.sequence === receipt.sequence) return;
+    receipts.delete(key);
+    if (closedBy.get(receipt.entryId) !== receipt) return;
+    closedBy.delete(receipt.entryId);
+    if (entries.get(receipt.entryId)?.closure !== 'put_pending') return;
+    const row = store.readEntry(receipt.entryId);
+    if (row === null) entries.delete(receipt.entryId);
+    else entries.set(receipt.entryId, committedEntry(vaultId, row));
+  }
+
   /** Retention without a restart; receipts are untouched, so keys replay. */
   function expireTombstones(): void {
     const expired = pruneExpiredTombstones(store, clock());
@@ -329,9 +353,10 @@ export function createVaultWritePath(
   function reconcile(): void {
     recover();
     if (store.state !== 'open') return;
-    receipts.forEach((receipt) => {
+    receipts.forEach((receipt, key) => {
       if (receipt.outcome.kind === 'outcome_unknown' && !receipt.superseded)
         promote(receipt);
+      forgetRetired(key, receipt);
     });
     deletes.reconcile();
     expireTombstones();

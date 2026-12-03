@@ -35,10 +35,6 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
-import {
-  saveActivityPanelExpanded,
-  type WorktreeViewMode,
-} from '@/lib/worktree-layout-prefs';
 import { BranchNotRenamedWarning } from './BranchNotRenamedWarning';
 import { GitActionProgressTooltip } from './GitActionProgressTooltip';
 import { shouldWarnBranchNotRenamed } from '@/lib/branchRenameWarning';
@@ -621,7 +617,6 @@ function UpdatePrBaseConfirmation({
 interface PrStatusBarProps {
   projectId: string;
   worktreeId: string;
-  viewMode: WorktreeViewMode;
   viewModeReady: boolean;
 }
 
@@ -692,7 +687,6 @@ function isPrMergeWarningSurfaceVisible(
 export const PrStatusBar = memo(function PrStatusBar({
   projectId,
   worktreeId,
-  viewMode,
   viewModeReady,
 }: PrStatusBarProps): JSX.Element {
   useWorktreeEffective(projectId, worktreeId);
@@ -1388,10 +1382,10 @@ export const PrStatusBar = memo(function PrStatusBar({
     if (!panelExpanded) {
       setPanelExpanded(true);
       if (viewModeReady) {
-        saveActivityPanelExpanded(viewMode, true);
+        void window.api.savePreferences({ activityPanelExpanded: true });
       }
     }
-  }, [panelExpanded, setPanelExpanded, viewMode, viewModeReady]);
+  }, [panelExpanded, setPanelExpanded, viewModeReady]);
 
   const checkBranchWarning = useCallback(
     (action: () => void): boolean => {

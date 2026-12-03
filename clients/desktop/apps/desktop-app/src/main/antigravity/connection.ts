@@ -1,3 +1,5 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { verifyAntigravityExecutable } from '@canopy/desktop-shared/node/antigravity/runtime-integrity';
 import { lstat } from 'node:fs/promises';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import {
@@ -59,7 +61,7 @@ interface RunningInstall {
 
 let running: RunningInstall | undefined;
 // The file identity last verified, so repeated status reads do not rehash an
-// unchanged binary. Any write to the file changes its ctime.
+// unchanged binary on POSIX. Windows uses the launch verifier instead.
 let verifiedStamp: string | undefined;
 
 function managedFailure(): string {
@@ -74,6 +76,7 @@ async function verifyManagedCopy(
   let stamp: string;
   try {
     const info = await lstat(executable);
+    if (!info.isFile()) return managedFailure();
     stamp = JSON.stringify([
       executable,
       executableSha256,
@@ -84,6 +87,14 @@ async function verifyManagedCopy(
     ]);
   } catch {
     return undefined;
+  }
+  if (hostPlatformOperatingSystem() === 'win32') {
+    try {
+      await verifyAntigravityExecutable(executable);
+      return true;
+    } catch (error) {
+      return error instanceof Error ? error.message : managedFailure();
+    }
   }
   if (stamp === verifiedStamp) return true;
   try {
@@ -125,6 +136,19 @@ async function readStatus(): Promise<AntigravityRuntimeStatus> {
   }
   try {
     const executable = await resolveAntigravityExecutable();
+    if (hostPlatformOperatingSystem() === 'win32') {
+      try {
+        await verifyAntigravityExecutable(executable);
+      } catch (reason) {
+        return {
+          ...base,
+          installed: false,
+          managed: false,
+          phase: 'failed',
+          error: reason instanceof Error ? reason.message : managedFailure(),
+        };
+      }
+    }
     return {
       ...base,
       installed: true,
@@ -298,7 +322,7 @@ export async function installAntigravityRuntime(
       ...status,
       phase: 'failed',
       error:
-        'The managed Antigravity CLI is available on macOS and Linux (x64 and arm64).',
+        'The managed Antigravity CLI is available on macOS and Linux (x64 and arm64) and Windows x64.',
     };
   }
   if (running) return join(running, operationId, owner, progress);

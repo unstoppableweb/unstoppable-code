@@ -55,7 +55,11 @@ export interface ConfigurationChatComposerProps {
   disabled?: boolean;
   readOnly?: boolean;
   onPendingChange?: (pending: boolean) => void;
-  onValidityChange?: (state: { valid: boolean; reason?: string }) => void;
+  onValidityChange?: (state: {
+    valid: boolean;
+    reason?: string;
+    hasUncommittedEdit: boolean;
+  }) => void;
   /** Optional form-owned full capability picker. */
   onOpenPlugins?: () => void;
   /** Optional Advisor read adapter; no Home workspace or chat state is touched. */

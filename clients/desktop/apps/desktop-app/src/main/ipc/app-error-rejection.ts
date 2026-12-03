@@ -29,9 +29,11 @@ import {
   type IpcOperationFailure,
 } from '@canopy/desktop-shared/ipc/app-error-rejection';
 import {
+  IpcOperationFailureSchema,
   readIpcOperationDiagnostic,
   readIpcOperationFailure,
 } from '@canopy/desktop-shared/ipc/operation-failure';
+import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
 import {
   RpcClosedError,
   RpcRemoteError,
@@ -139,8 +141,8 @@ function workspaceReadOverload(
  * The latter clears on the reload that follows recovery, but `projects:save`
  * rejections are only logged by the renderer, so it changes the local record,
  * never visible copy. Only these classes qualify; any other daemon failure
- * keeps the CAN-4405 interim rule. The degraded store rejects every call with
- * one shared handoff error, so the match is read, never marked.
+ * presents by its operation code (CAN-8603). The degraded store rejects every
+ * call with one shared handoff error, so the match is read, never marked.
  */
 function backgroundServiceRefusal(
   thrown: unknown,
@@ -151,6 +153,25 @@ function backgroundServiceRefusal(
       (value instanceof W5DaemonHandoffError && value.reason !== 'cancelled') ||
       value instanceof ProjectsReloadRequiredError,
   );
+}
+
+/**
+ * A paired computer's advice on a failed call (CAN-8603): status and retry
+ * only. Its code and effects never cross, so effects read as unknown, and
+ * `after_refresh` advice, sent without its resource, fails validation and is
+ * dropped. A miss proves nothing.
+ */
+function remoteOperationFailure(
+  thrown: unknown,
+): IpcOperationFailure | undefined {
+  if (!(thrown instanceof RpcRemoteError) || !thrown.operationFailure)
+    return undefined;
+  const parsed = IpcOperationFailureSchema.safeParse({
+    status: thrown.operationFailure.status,
+    retry: thrown.operationFailure.retry,
+    effects: 'unknown',
+  });
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** Rejection conversion must never replace an application failure with a
@@ -173,7 +194,8 @@ export function toIpcRejection(
     if (synchronous && !(thrown instanceof Error))
       legacy = `Error: ${originalText}`;
     if (thrown instanceof IpcAppErrorRejection) return thrown;
-    operationFailure = readIpcOperationFailure(thrown);
+    operationFailure =
+      readIpcOperationFailure(thrown) ?? remoteOperationFailure(thrown);
     const missingFolder = readCoworkFolderMissing(thrown);
     if (missingFolder)
       return new IpcAppErrorRejection(
@@ -250,12 +272,18 @@ export function toIpcRejection(
         thrown,
         operationFailure,
       );
-    // CAN-4405 owns mapping daemon failures to catalog codes. Until then no
-    // nested transport evidence may present one as a generic Try again.
+    // A daemon failure presents by its operation code, status, retry and
+    // effects (CAN-8603), never its message or kind alone. A miss stays
+    // `app.unexpected`, so no nested transport evidence can present it as a
+    // generic Try again.
     const overload = workspaceReadOverload(channel, thrown);
     const refusal = overload ? undefined : backgroundServiceRefusal(thrown);
     if (operationFailure && !overload && !refusal)
-      classifyError(thrown, 'app.unexpected');
+      classifyError(
+        thrown,
+        operationFailurePresentation(operationFailure)?.appErrorCode ??
+          'app.unexpected',
+      );
     // W5's error carries a `kind` and isn't an AppError payload. Project it
     // into the shared shape while retaining the original operation metadata.
     // A background-service refusal wins over any marker on the thrown value.

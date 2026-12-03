@@ -523,7 +523,12 @@ async function withController(
   });
   try {
     const hello = HelloResultSchema.parse(
-      await controller.request(REMOTE_METHODS.hello, { version }),
+      // Announces expiries, so a core call beyond updates passes the
+      // per-call gate (CAN-4182) and meets the served check.
+      await controller.request(REMOTE_METHODS.hello, {
+        version,
+        expiries: true,
+      }),
     );
     await run({
       controller,
@@ -823,11 +828,17 @@ describe('Remote Control matrix for plan sharing (CAN-4166 PR 3a)', () => {
             : {},
         ).filter((operation) => operation.startsWith('core.publication.')),
       ).toEqual([]);
+      const clock = must(HelloResultSchema.parse(session.hello).clock);
+      const expiry = {
+        at: clock.reading + 60_000,
+        generation: clock.generation,
+      };
       for (const operation of operations) {
         await expect(
           session.controller.request(REMOTE_METHODS.coreCall, {
             operation,
             version: 1,
+            expiry,
             params: {
               resource: { kind: 'plan', id: plan.id, scope },
               scope: 'team',

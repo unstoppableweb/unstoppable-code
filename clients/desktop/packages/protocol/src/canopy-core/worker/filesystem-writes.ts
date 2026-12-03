@@ -294,7 +294,7 @@ export const WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS =
     'worker.filesystem.file.write': defineCanopyInstruction({
       plane: 'worker',
       domain: 'filesystem',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: ['worker.filesystem.write'],
@@ -305,7 +305,7 @@ export const WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS =
     'worker.filesystem.directory.create': defineCanopyInstruction({
       plane: 'worker',
       domain: 'filesystem',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: ['worker.filesystem.write'],
@@ -324,7 +324,7 @@ export const WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS =
     'worker.filesystem.entry.delete': defineCanopyInstruction({
       plane: 'worker',
       domain: 'filesystem',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       abandonedRetry: 'same_idempotency_key',
@@ -336,7 +336,7 @@ export const WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS =
     'worker.filesystem.entry.copy': defineCanopyInstruction({
       plane: 'worker',
       domain: 'filesystem',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       abandonedRetry: 'same_idempotency_key',
@@ -348,7 +348,7 @@ export const WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS =
     'worker.filesystem.entry.move': defineCanopyInstruction({
       plane: 'worker',
       domain: 'filesystem',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       abandonedRetry: 'same_idempotency_key',

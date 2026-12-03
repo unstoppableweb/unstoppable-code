@@ -12,6 +12,7 @@ import {
 import { isRecord } from '../lib/type-guards';
 import { DiscoveryError } from '../project-discovery/errors';
 import { isSplitLocked } from '../services/split-lock-service';
+import { advisorChatActionError } from './advisor-chat-actions';
 import { presentAppAdvisorAction } from './presentation-tools';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
@@ -151,14 +152,7 @@ export async function dispatchLegacyChatCreation(
     return { requestId, ok: true, result: { chatId: address.chatId } };
   } catch (error) {
     if (isAgentChatSendError(error))
-      return failure(
-        error.code === 'owner_boundary'
-          ? 'not_found'
-          : error.code === 'target_not_ready'
-            ? 'invalid_target'
-            : error.code,
-        error.code === 'owner_boundary' ? 'Chat was not found.' : error.message,
-      );
+      return { requestId, ok: false, error: advisorChatActionError(error) };
     if (error instanceof DiscoveryError)
       return failure(error.code, error.message);
     return failure(

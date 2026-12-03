@@ -11,6 +11,7 @@ import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
+import { BotProposalAutoApplySetting } from '@canopy/ui-app/bots';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { DesktopBotSettingsModal } from '../DesktopBotSettingsModal';
 
@@ -161,5 +162,65 @@ describe('custom Bot settings offer Pinned projects (CAN-7405)', () => {
     });
     expect(await pinnedProjectsField()).toBe('1 of 3');
     expect(projectReads).toBe(0);
+  });
+});
+
+describe('Bot settings show the pin and sidebar choice and only turn it off (CAN-8702)', () => {
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  function show(enabled: boolean | null, onTurnOff: () => void): HTMLElement {
+    act(() => {
+      root.render(
+        <BotProposalAutoApplySetting
+          enabled={enabled}
+          saving={false}
+          failed={false}
+          onTurnOff={onTurnOff}
+        />,
+      );
+    });
+    const control = container.querySelector<HTMLElement>(
+      '[data-testid="bot-settings-proposal-auto-apply"]',
+    );
+    if (control === null) throw new Error('no switch');
+    return control;
+  }
+
+  it('on: the switch is on and turns it off; off: it says how to turn it on and can’t', () => {
+    const turnOff = jest.fn();
+    const on = show(true, turnOff);
+    expect(on.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain(
+      'Apply pin and sidebar changes without asking',
+    );
+    expect(container.textContent).toContain(
+      "Agents' proposals to change only this Bot's pinned projects",
+    );
+    act(() => {
+      on.click();
+    });
+    expect(turnOff).toHaveBeenCalledTimes(1);
+
+    const off = show(false, turnOff);
+    expect(off.getAttribute('aria-checked')).toBe('false');
+    expect(off.hasAttribute('disabled')).toBe(true);
+    expect(container.textContent).toContain(
+      "To stop asking, check Don't ask again on one of their proposals.",
+    );
+    act(() => {
+      off.click();
+    });
+    expect(turnOff).toHaveBeenCalledTimes(1);
   });
 });

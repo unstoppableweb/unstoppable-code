@@ -18,9 +18,16 @@ import {
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { checkBranchNameForRename } from './git';
-import { w5RecordReadPaths, getWorkspaceWorktreeRepoDir } from './paths';
+import {
+  isInsideAnotherCheckout,
+  MEMBER_CHECKOUT_UNAVAILABLE_MESSAGE,
+} from './member-checkout-identity';
+import { w5RecordReadPaths } from './paths';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
-import { resolveWorktreeCwd } from './resolve-worktree';
+import {
+  resolveWorkspaceMemberCheckoutDir,
+  resolveWorktreeCwd,
+} from './resolve-worktree';
 import { validateId } from './validation';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import { applyWorktreeBranchRenameDecision } from './worktree-branch-rename-decision-port';
@@ -77,6 +84,7 @@ export type WorktreeBranchRenameRefusal =
   | 'read-only-scope'
   | 'invalid-branch-name'
   | 'branch-unavailable'
+  | 'checkout-unavailable'
   | 'not-found';
 
 /**
@@ -101,12 +109,21 @@ function refuse(reason: WorktreeBranchRenameRefusal, message: string): never {
   throw new WorktreeBranchRenameRefusedError(reason, message);
 }
 
+function memberRepoId(
+  request: WorktreeBranchRenameRequest,
+): string | undefined {
+  return request.repoId && request.repoId !== WORKSPACE_ROOT_REPO_ID
+    ? request.repoId
+    : undefined;
+}
+
 function resolveRenameCheckout(request: WorktreeBranchRenameRequest): string {
-  if (request.repoId && request.repoId !== WORKSPACE_ROOT_REPO_ID) {
-    return getWorkspaceWorktreeRepoDir(
+  const repoId = memberRepoId(request);
+  if (repoId !== undefined) {
+    return resolveWorkspaceMemberCheckoutDir(
       request.workspaceId,
       request.worktreeId,
-      request.repoId,
+      repoId,
     );
   }
   return resolveWorktreeCwd(request.workspaceId, request.worktreeId);
@@ -163,6 +180,16 @@ export async function renameWorktreeBranch(
           expectedRevision,
         );
         const checkout = resolveRenameCheckout(request);
+        // The worker resolves the checkout again and guards its own answer.
+        // A remap in between (repair, publish) can only pick the folder
+        // readers now show for the same repository, which shares the refs
+        // the name check below reads.
+        if (
+          memberRepoId(request) !== undefined &&
+          (await isInsideAnotherCheckout(checkout))
+        ) {
+          refuse('checkout-unavailable', MEMBER_CHECKOUT_UNAVAILABLE_MESSAGE);
+        }
         const nameRefusal = await checkBranchNameForRename(
           checkout,
           newBranchName,

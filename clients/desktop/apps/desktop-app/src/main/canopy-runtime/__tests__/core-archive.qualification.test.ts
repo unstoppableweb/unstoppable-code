@@ -914,6 +914,92 @@ describe('core.archive on the desktop dispatcher (CAN-6007)', () => {
 });
 
 persistenceIt(
+  'recognizes an archived workflow author under either saved worktree reference',
+  async () => {
+    const previousData = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(root, 'workflow-author-data');
+    try {
+      const paths = await import('../../lib/paths');
+      const { revalidatePipelineAuthorTarget } =
+        await import('../../agent-messaging/sender-context');
+      const projectId = 'workflow-author-project';
+      const legacyId = 'legacy-author-worktree';
+      const createdAt = '2026-11-01T00:00:00.000Z';
+      const worktreeId = deriveWorktreeUuid(projectId, legacyId, createdAt);
+      await writeFixtureFile(
+        join(paths.getDataDir(), 'workspaces', 'index.json'),
+        JSON.stringify({
+          version: 1,
+          workspaces: [
+            { id: projectId, type: 'single-repo', name: 'Author project' },
+          ],
+        }),
+      );
+      await writeFixtureFile(
+        paths.getWorkspaceConfigPath(projectId),
+        JSON.stringify({
+          version: 1,
+          type: 'single-repo',
+          repoPath: root,
+          repos: [],
+        }),
+      );
+      await writeFixtureFile(
+        paths.getWorkspaceWorktreesFilePath(projectId),
+        JSON.stringify({ version: 1, worktrees: [] }),
+      );
+      const manifestPath = paths.getArchivedContainerManifestPath(
+        projectId,
+        worktreeId,
+      );
+      const manifest = JSON.stringify({
+        ...container(worktreeId, { projectId }),
+        workspaceType: 'single-repo',
+        originalWorktree: {
+          uuid: worktreeId,
+          displayName: 'author-worktree',
+          storageKey: legacyId,
+          branchName: 'feature/author',
+          createdAt,
+        },
+      });
+      const authorize = jest.fn(async () => {});
+      const chatId = 'author-chat';
+      for (const [authorTaskId, targetTaskId] of [
+        [legacyId, worktreeId],
+        [worktreeId, legacyId],
+      ]) {
+        const resolve = (): Promise<boolean> =>
+          revalidatePipelineAuthorTarget(
+            {
+              executionId: 'scheduled-run',
+              pipelineId: 'workflow',
+              stepId: 'send',
+              pipelineName: 'Workflow',
+              owner: { kind: 'personal' },
+              agentOrigin: { projectId, worktreeId: authorTaskId, chatId },
+            },
+            { projectId, taskId: targetTaskId, chatId },
+            authorize,
+          );
+        await writeFixtureFile(manifestPath, '{');
+        await expect(resolve()).rejects.toMatchObject({
+          code: 'owner_context_unavailable',
+        });
+        await writeFixtureFile(manifestPath, manifest);
+        await expect(resolve()).rejects.toMatchObject({
+          code: 'agent_origin_unavailable',
+        });
+      }
+      expect(authorize).toHaveBeenCalledTimes(4);
+    } finally {
+      if (previousData === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousData;
+    }
+  },
+);
+
+persistenceIt(
   'enumerates exact raw archive recovery operations through core without canonical rows',
   async () => {
     const previousData = process.env.CANOPY_DATA_DIR;

@@ -18,6 +18,7 @@ import {
   APP_ADVISOR_PROJECT_ID,
   botIdForProjectId,
   isBotProjectId,
+  projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
@@ -110,13 +111,14 @@ function customBotIdForProjectId(projectId: string): BotId | null {
 async function assertCustomBotActive(
   botId: BotId,
   allowArchived = false,
+  allowDeleted = false,
 ): Promise<BotRecord> {
   if (!isBotsExperimentEnabled())
     throw new BotHomeUnavailableError('experiment_off');
   const store = getBotRegistryStore();
   await store.loadForRead();
   const record = store.snapshot().find((entry) => entry.botId === botId);
-  if (record?.kind !== 'custom' || record.deletedAt !== null)
+  if (record?.kind !== 'custom' || (record.deletedAt !== null && !allowDeleted))
     throw new BotHomeUnavailableError('unknown_bot');
   // BOTS-56: from the moment an archive starts, the Bot starts nothing new.
   if (record.archive !== undefined && !allowArchived)
@@ -279,19 +281,40 @@ export async function readBotInstructions(
   });
 }
 
-/** Save a Bot's instructions; the request's revision must match the last read. */
+/**
+ * Save a Bot's instructions; the request's revision must match the last
+ * read. The Bot's live chat sessions then restart at their next turn, so
+ * that turn follows the saved text (CAN-8696).
+ */
 export async function saveBotInstructions(
   botId: BotId,
   request: AppAdvisorClaudeMdSaveRequest,
 ): Promise<AppAdvisorClaudeMdSaveResponse> {
-  if (botId === APP_ADVISOR_BOT_ID) return saveAppAdvisorClaudeMd(request);
-  return customHomeQueue(botId)(async () =>
-    saveManagedInstructionPair(
-      (await scaffoldCustomBotHome(botId)).home,
-      request,
-      getCustomBotInstructionSaveFilePath(botId),
-    ),
-  );
+  const revision =
+    botId === APP_ADVISOR_BOT_ID
+      ? await saveAppAdvisorClaudeMd(request)
+      : await customHomeQueue(botId)(async () =>
+          saveManagedInstructionPair(
+            (await scaffoldCustomBotHome(botId)).home,
+            request,
+            getCustomBotInstructionSaveFilePath(botId),
+          ),
+        );
+  await reloadBotSessions(botId);
+  return revision;
+}
+
+/** Deferred: the session manager loads the provider runtimes. */
+async function reloadBotSessions(botId: BotId): Promise<void> {
+  try {
+    const { markBotSessionsForInstructionsChange } =
+      await import('../agents/session-manager');
+    markBotSessionsForInstructionsChange(projectIdForBotId(botId));
+  } catch (error) {
+    logMainProcessWarn(
+      `[bots] Saved instructions reach running chats at their next session: ${error instanceof Error ? error.name : 'unknown error'}.`,
+    );
+  }
 }
 
 /** The custom Bot's folder, `app-workspaces/bot--<ulid>`, around its home. */
@@ -343,8 +366,10 @@ export async function guardCustomBotProjectEntry(
  * chat state, the Work Entry registry, approvals and per-entry data. Like
  * {@link guardCustomBotProjectEntry}, except that an archived Bot passes:
  * its chats stay readable, and the archive's own stops still commit what
- * the running turns leave. Starting anything new is refused at the entries
- * that start it. The default Bot, and every other project, returns at once.
+ * the running turns leave. A deleted Bot (BOTS-27, D6) passes too: its
+ * archived entries stay listed, restorable and purgeable until the purge
+ * removes its folder. Starting anything new is refused at the entries that
+ * start it. The default Bot, and every other project, returns at once.
  */
 export async function guardCustomBotStorage(
   projectId: string,
@@ -352,7 +377,7 @@ export async function guardCustomBotStorage(
 ): Promise<void> {
   const botId = botIdForProjectId(projectId);
   if (botId === null || botId === APP_ADVISOR_BOT_ID) return;
-  await assertCustomBotActive(botId, true);
+  await assertCustomBotActive(botId, true, true);
   await assertCustomBotFolderLinkFree(botId);
   const folder = customBotFolder(botId);
   for (const target of targets)
@@ -385,6 +410,41 @@ async function realLocationOf(path: string): Promise<string> {
       rest.unshift(basename(existing));
       existing = parent;
     }
+  }
+}
+
+/**
+ * BOTS-27 (D6): the guard of an archive capture out of a custom Bot's
+ * folder into its own archive. Like {@link guardBotEntryPaths}, except
+ * that an archived Bot passes, so a delete can move the Tasks of the Bot it
+ * archived into the normal archive; a deleted Bot does not. A path in
+ * another Bot's folder, or one that reaches a Bot folder through a link, is
+ * refused; a path outside every Bot folder is unchanged.
+ */
+export async function guardCustomBotArchiveCapture(
+  projectId: string,
+  paths: readonly string[],
+): Promise<void> {
+  const botId = botIdForProjectId(projectId);
+  if (botId === null || botId === APP_ADVISOR_BOT_ID) return;
+  await assertCustomBotActive(botId, true);
+  await assertCustomBotFolderLinkFree(botId);
+  const folder = customBotFolder(botId);
+  const root = getAppWorkspacesRootDir();
+  for (const path of paths) {
+    const absolutePath = resolve(path);
+    const named = customBotFolderProjectOf(root, absolutePath);
+    if (named !== null) {
+      if (named !== projectId)
+        throw new BotHomeUnavailableError('not_contained');
+      await assertBotFolderPathContained(folder, absolutePath);
+      continue;
+    }
+    const reached = customBotFolderProjectOf(
+      await realLocationOf(root),
+      await realLocationOf(absolutePath),
+    );
+    if (reached !== null) throw new BotHomeUnavailableError('not_contained');
   }
 }
 

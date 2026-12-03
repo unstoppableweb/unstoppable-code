@@ -69,6 +69,11 @@ import {
 import { publishedCoreDaemonPid } from '../canopy-runtime/electron-daemon-access';
 import { getFeatureFlagService } from '../feature-flags';
 import { webPreviewFlagOn } from './host/web-preview-flag';
+import { noteSystemResume } from './host/session-clock';
+import type {
+  WebPreviewPartition,
+  WebPreviewProxy,
+} from './client/web-preview/web-previews';
 import { RemoteWebPreviewStore } from './remote-web-preview-store';
 import {
   notifyRemoteUpdatePolicyChanged,
@@ -163,6 +168,7 @@ import {
   resolveRemoteBridgeSender,
   type HostBridge,
 } from './host/bridge-window';
+import { setRemoteControllerNameResolver } from './host/remote-sender-label';
 import { RemoteAppAdvisorSurface } from './host/app-advisor-surface';
 import { chatDriver } from './host/chat-drivers';
 import { accountProxyRemoteSignInTarget } from './host/account-proxy-sign-in-target';
@@ -532,6 +538,29 @@ export function initializeRemoteControl(options: {
           getFeatureFlagService().onSnapshotChanged(() => listener()),
       },
     },
+    // Loaded on first use: nothing previews until a window opens one.
+    webPreviewController: {
+      startProxy: async (_deviceId, hostName): Promise<WebPreviewProxy> => {
+        const [{ RemotePreviewProxy }, { previewDestinationDeps }] =
+          await Promise.all([
+            import('./client/web-preview/preview-proxy'),
+            import('./client/web-preview/destination'),
+          ]);
+        return RemotePreviewProxy.start({
+          hostName,
+          destinations: previewDestinationDeps(),
+          log: (message, fields) => logMainProcessInfo(message, fields),
+        });
+      },
+      preparePartition: async (
+        deviceId,
+        proxy,
+      ): Promise<WebPreviewPartition> => {
+        const { PreviewPartition } =
+          await import('./client/web-preview/preview-session');
+        return PreviewPartition.prepare(deviceId, proxy);
+      },
+    },
     version,
     release: localRelease(app.getVersion()),
     createBridge: async (
@@ -541,6 +570,7 @@ export function initializeRemoteControl(options: {
       isAuthorized,
       oneWindow,
       readsSendRefusal,
+      holdOwner,
     ): Promise<HostBridge> => {
       // The first session's projections already know which providers this
       // computer can't run (CAN-6718). Waits only for the pinned-runtime
@@ -555,7 +585,13 @@ export function initializeRemoteControl(options: {
         isAuthorized,
         oneWindow,
         readsSendRefusal,
+        holdOwner,
       });
+    },
+    releaseRemoteHolds: async (holdOwner): Promise<void> => {
+      const { getChatQueueService } =
+        await import('../services/chat-queue-service');
+      await getChatQueueService().releaseRemoteHolds(holdOwner);
     },
     createAppAdvisorSurface: (session): RemoteAppAdvisorSurface =>
       new RemoteAppAdvisorSurface({
@@ -667,6 +703,7 @@ export function initializeRemoteControl(options: {
     logMainProcessError('Remote control could not update', error);
   };
   powerMonitor.on('resume', () => {
+    noteSystemResume();
     activeService.handleSystemResume();
   });
   // Windows close as the app quits, which closes their sessions; the ones
@@ -705,6 +742,9 @@ export function initializeRemoteControl(options: {
       ? activeService.appAdvisorSurfaceForController(controllerDeviceId)
       : null;
   });
+  setRemoteControllerNameResolver((deviceId) =>
+    activeService.controllerName(deviceId),
+  );
   setRemoteUpdatePolicy({
     allowed: () => activeService.remoteUpdatesAllowed(),
     nameOf: (principalId) =>

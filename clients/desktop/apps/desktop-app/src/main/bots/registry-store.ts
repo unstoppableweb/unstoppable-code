@@ -12,6 +12,7 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import {
+  BOT_NAME_MAX_LENGTH,
   BotDescriptionSchema,
   BotGlyphSchema,
   BotNameSchema,
@@ -31,7 +32,13 @@ const MAX_RECEIPTS = 256;
 const RECEIPT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type BotRegistryOperation = 'create' | 'update' | 'pins.set' | 'delete';
-type BotRegistryMutation = BotRegistryOperation | 'primary.set' | 'archive.set';
+type BotRegistryMutation =
+  | BotRegistryOperation
+  | 'primary.set'
+  | 'archive.set'
+  | 'delete.restore'
+  | 'delete.revert'
+  | 'delete.purge';
 
 /** BOTS-56: a Bot's archive lifecycle; `active` is a record with no `archive`. */
 export type BotArchiveLifecycle = 'active' | BotArchiveState['state'];
@@ -172,11 +179,38 @@ export interface BotRegistryStore {
     to: BotArchiveLifecycle,
   ): Promise<BotRecord>;
   /**
+   * Main-internal (BOTS-27, D6, no protocol operation): bring a deleted
+   * custom Bot back, through the Bot deletion owner only. Clears the
+   * tombstone and the archive lifecycle (the Bot is active again) and its
+   * pins; name, glyph, description and Primary are kept. A name another Bot
+   * took meanwhile gets a " (restored)" suffix. A live Bot is returned as is;
+   * a Bot with no record is `unknown_bot`.
+   */
+  restoreDeleted(botId: string): Promise<BotRecord>;
+  /**
+   * Main-internal (BOTS-27, D6): undo a `restoreDeleted` whose entry restore
+   * then failed. `tombstone` is the deleted record as it was before the
+   * restore. Writes it back (its `deletedAt`, archive state, name and pins,
+   * at a later revision) only while the stored record is still exactly the
+   * restored one (live, at `tombstone.revision + 1`); a Bot edited, deleted
+   * or restored again meanwhile is left as it is. Returns the stored record.
+   */
+  revertRestoreDeleted(tombstone: BotRecord): Promise<BotRecord>;
+  /**
+   * Main-internal (BOTS-27, D6): remove a deleted custom Bot's record once
+   * the archive purge removed everything else of it. Refused with
+   * `unknown_bot` unless the stored record is a tombstone whose `deletedAt`
+   * equals `expectedDeletedAt`, so a restore that won the race keeps its
+   * Bot. Resolves without a write when the record is already gone.
+   */
+  purgeDeleted(botId: string, expectedDeletedAt: string): Promise<void>;
+  /**
    * Called after each durable commit (create, update, pins.set, delete,
-   * setPrimary, setArchiveState) with every stored record, deleted ones included; never before
-   * the write is durable, and not for a keyed replay that writes nothing. A
-   * listener error is logged and never changes the commit's outcome. Returns
-   * an unsubscribe function.
+   * setPrimary, setArchiveState, restoreDeleted, purgeDeleted) with every
+   * stored record, deleted ones included; never before the write is
+   * durable, and not for a keyed replay that writes nothing. A listener
+   * error is logged and never changes the commit's outcome. Returns an
+   * unsubscribe function.
    */
   onCommitted(listener: BotRegistryCommitListener): () => void;
 }
@@ -576,21 +610,49 @@ interface BotRegistryLoadRead {
 
 const registryLoadReaders = new WeakMap<
   BotRegistryStore,
-  (botId: BotId) => Promise<BotRegistryLoadRead>
+  (botId: BotId, readOnly: boolean) => Promise<BotRegistryLoadRead>
 >();
 
 export function readBotRegistryLoadState(
   store: BotRegistryStore,
   botId: BotId,
+  options?: { readOnly: true },
 ): Promise<BotRegistryLoadRead> {
   return (
-    registryLoadReaders.get(store)?.(botId) ??
+    registryLoadReaders.get(store)?.(botId, options?.readOnly === true) ??
     Promise.resolve({ status: 'unreadable', record: null })
   );
 }
 
 function cloneRecord(record: BotRecord): BotRecord {
   return structuredClone(record);
+}
+
+/**
+ * The name a restored Bot takes (BOTS-27): its own, or with a " (restored)"
+ * suffix (numbered from 2) when a live Bot took it while it was deleted.
+ */
+function restoredBotName(
+  records: readonly BotRecord[],
+  restored: BotRecord,
+): string {
+  const taken = new Set(
+    records
+      .filter(
+        (record) =>
+          record.deletedAt === null && record.botId !== restored.botId,
+      )
+      .map((record) => record.name.toLowerCase()),
+  );
+  if (!taken.has(restored.name.toLowerCase())) return restored.name;
+  for (let attempt = 1; attempt < 1000; attempt += 1) {
+    const suffix = attempt === 1 ? ' (restored)' : ` (restored ${attempt})`;
+    const name = `${restored.name
+      .slice(0, BOT_NAME_MAX_LENGTH - suffix.length)
+      .trimEnd()}${suffix}`;
+    if (!taken.has(name.toLowerCase())) return name;
+  }
+  throw new BotRegistryError('name_conflict');
 }
 
 export function createBotRegistryStore(
@@ -1351,10 +1413,109 @@ export function createBotRegistryStore(
           return cloneRecord(parsedRecord.data);
         },
       ),
+    restoreDeleted: (botId: string): Promise<BotRecord> =>
+      mutate(
+        'delete.restore',
+        undefined,
+        (): void => {
+          if (botId === APP_ADVISOR_BOT_ID) {
+            throw new BotRegistryError('default_bot_protected');
+          }
+          if (!isBotId(botId)) throw new BotRegistryError('invalid_input');
+        },
+        async (): Promise<BotRecord> => {
+          const record = records.find((candidate) => candidate.botId === botId);
+          if (record === undefined || record.kind !== 'custom')
+            throw new BotRegistryError('unknown_bot');
+          if (record.deletedAt === null) return cloneRecord(record);
+          const timestamp = currentTime();
+          const candidate: Record<string, unknown> = {
+            ...record,
+            name: restoredBotName(records, record),
+            pins: [],
+            deletedAt: null,
+            updatedAt: updatedTimestamp(record, timestamp),
+            revision: record.revision + 1,
+          };
+          delete candidate.archive;
+          const parsedRecord = BotRecordSchema.safeParse(candidate);
+          if (!parsedRecord.success)
+            throw new BotRegistryError('storage_failed');
+          await persist(
+            records.map((existing) =>
+              existing.botId === botId
+                ? parsedRecord.data
+                : cloneRecord(existing),
+            ),
+          );
+          return cloneRecord(parsedRecord.data);
+        },
+      ),
+    revertRestoreDeleted: (tombstone: BotRecord): Promise<BotRecord> =>
+      mutate(
+        'delete.revert',
+        undefined,
+        (): void => {
+          if (tombstone.botId === APP_ADVISOR_BOT_ID) {
+            throw new BotRegistryError('default_bot_protected');
+          }
+          if (tombstone.kind !== 'custom' || tombstone.deletedAt === null)
+            throw new BotRegistryError('invalid_input');
+        },
+        async (): Promise<BotRecord> => {
+          const record = records.find(
+            (candidate) => candidate.botId === tombstone.botId,
+          );
+          if (record === undefined) throw new BotRegistryError('unknown_bot');
+          if (
+            record.deletedAt !== null ||
+            record.revision !== tombstone.revision + 1
+          )
+            return cloneRecord(record);
+          const parsedRecord = BotRecordSchema.safeParse({
+            ...tombstone,
+            updatedAt: updatedTimestamp(record, currentTime()),
+            revision: record.revision + 1,
+          });
+          if (!parsedRecord.success)
+            throw new BotRegistryError('storage_failed');
+          await persist(
+            records.map((existing) =>
+              existing.botId === tombstone.botId
+                ? parsedRecord.data
+                : cloneRecord(existing),
+            ),
+          );
+          return cloneRecord(parsedRecord.data);
+        },
+      ),
+    purgeDeleted: async (
+      botId: string,
+      expectedDeletedAt: string,
+    ): Promise<void> => {
+      await serialize(async () => {
+        requireExperimentEnabled();
+        await loadIfNeeded();
+        requireExperimentEnabled();
+        requireStorageWritable();
+        if (botId === APP_ADVISOR_BOT_ID)
+          throw new BotRegistryError('default_bot_protected');
+        const record = records.find((candidate) => candidate.botId === botId);
+        if (record === undefined) return;
+        if (record.deletedAt === null || record.deletedAt !== expectedDeletedAt)
+          throw new BotRegistryError('unknown_bot');
+        await persist(
+          records
+            .filter((existing) => existing.botId !== botId)
+            .map(cloneRecord),
+        );
+      });
+    },
   };
-  registryLoadReaders.set(store, (botId) =>
+  registryLoadReaders.set(store, (botId, readOnly) =>
     serialize(async () => {
-      await loadIfNeeded();
+      if (readOnly) await loadForReadIfNeeded();
+      else await loadIfNeeded();
       const { status } = loadState;
       if (status === 'unreadable' || status === 'unsupported') {
         return { status, record: null };

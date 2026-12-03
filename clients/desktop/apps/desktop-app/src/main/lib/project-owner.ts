@@ -122,7 +122,7 @@ export function isSameProjectOwner(
  * Whether a target names no workspace at all, as opposed to one whose owner
  * cannot be read. A missing target must look exactly like another owner's.
  */
-async function isMissingProjectTarget(
+export async function isMissingProjectTarget(
   target: ProjectOwnerTarget,
 ): Promise<boolean> {
   try {

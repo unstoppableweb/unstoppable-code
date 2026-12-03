@@ -44,6 +44,11 @@ const DAEMON_VAULT_FAMILIES = Object.freeze({
     owner: 'CAN-6997',
     instructionWriter: null,
   },
+  'remote-control-device-key': {
+    state: 'reserved',
+    owner: 'CAN-8407',
+    instructionWriter: null,
+  },
 } as const);
 
 export interface DaemonVault {

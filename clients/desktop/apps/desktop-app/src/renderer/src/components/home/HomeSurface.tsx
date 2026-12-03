@@ -214,6 +214,7 @@ import { HomeBranchPicker } from './HomeBranchPicker';
 import { HomeBaseBranchPicker } from './HomeBaseBranchPicker';
 import {
   HomeComposerControls,
+  type HomeSendAttempt,
   type HomeSpeechModelPrompt,
 } from './HomeComposerControls';
 import { SpeechModelDownloadPrompt } from '@/components/chat/SpeechModelDownloadPrompt';
@@ -699,9 +700,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   // only the instance on the active page is visible to the user.
   const activePage = useNavigationStore((s) => s.activePage);
   function isSurfaceVisible(page: NavigationPage): boolean {
-    return variant === 'page'
-      ? page === 'home'
-      : page === 'main' || page === 'kanban';
+    return variant === 'page' ? page === 'home' : page === 'main';
   }
   const surfaceVisible = isSurfaceVisible(activePage);
   useEffect(() => {
@@ -1506,7 +1505,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
     }
 
     e.preventDefault();
-    handleSend();
+    void handleSend();
   }
 
   /**
@@ -1596,7 +1595,10 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
     });
   }
 
-  function handleSend(origin: 'user' | 'github-connect-resume' = 'user'): void {
+  /** Starts a Home send; see {@link HomeSendAttempt} for what it returns. */
+  function handleSend(
+    origin: 'user' | 'github-connect-resume' = 'user',
+  ): HomeSendAttempt {
     const sendAccountEpoch = useWorkspaceContextStore.getState().accountEpoch;
     const {
       mode,
@@ -1617,11 +1619,12 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
       submittedStore.model,
       submittedStore.executionHarness,
     );
-    if (!draftWorkspaceId) return;
-    if (pendingAttachmentImportIds.length > 0) return;
+    if (!draftWorkspaceId) return null;
+    if (pendingAttachmentImportIds.length > 0) return null;
     // Billing dead end: keep the draft and open the model picker rather than
     // start a chat whose first turn main would refuse.
-    if (origin === 'user' && billingSendGuardRef.current?.() === true) return;
+    if (origin === 'user' && billingSendGuardRef.current?.() === true)
+      return null;
     // Use the controls' resolver against live state for Enter and click alike.
     const currentScope = getHomeScope();
     if (
@@ -1636,7 +1639,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
           !orgProjectsEnabled || useWorkspaceContextStore.getState().hydrated,
       }) !== 'ready'
     ) {
-      return;
+      return null;
     }
 
     if (mode === 'pipeline' && !isHomeCloudTarget(draftWorkspaceId)) {
@@ -1647,7 +1650,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
         homeWorktreeBaseMissing(base, branchTargets, branchTargetsStatus)
       ) {
         setSendError(MISSING_HOME_WORKTREE_BASE_MESSAGE);
-        return;
+        return null;
       }
       const target = resolveTaskReadyLaunchTarget(
         workspace,
@@ -1661,11 +1664,12 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
       // opens the dialog to choose.
       const attached = useHomeComposerStore.getState().selectedWorkflow;
       if (attached === null) {
+        // The person chooses in the dialog: nothing is sent yet.
         void pipelineLauncher.open(draftWorkspaceId, taskText, target);
-        return;
+        return null;
       }
-      if (pipelineLauncher.running) return;
-      void pipelineLauncher
+      if (pipelineLauncher.running) return null;
+      return pipelineLauncher
         .launch(
           draftWorkspaceId,
           taskText,
@@ -1677,8 +1681,8 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
         .then((outcome) => {
           // The workflow was inserted into this send.
           if (outcome === 'dispatched') detachIfStillAttached(attached);
+          return outcome === 'dispatched';
         });
-      return;
     }
 
     // Captured before dispatch resets the draft.
@@ -1689,7 +1693,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
     // Recorded at submit so a send that fails before its turn starts is
     // still counted (CAN-4630).
     if (origin === 'user') trackHomeChatSend();
-    void (async (): Promise<void> => {
+    return (async (): Promise<boolean> => {
       const sent = await dispatchHomeSend();
       if (
         sent &&
@@ -1722,6 +1726,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
         });
         void maybeOfferRepeatTaskAutomation(submittedTask);
       }
+      return sent;
     })();
   }
 
@@ -1741,7 +1746,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
       store.consumeGitHubConnectResume();
       return;
     }
-    handleSend('github-connect-resume');
+    void handleSend('github-connect-resume');
     useHomeComposerStore.getState().consumeGitHubConnectResume();
     // handleSend is a plain function over current store state; the nonce is
     // the effect's real trigger.
@@ -2148,7 +2153,10 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
                   disabled={composerDisabled}
                   targetPending={targetReadiness === 'pending'}
                   shortcutEnabled={variant === 'page'}
-                  onSend={() => handleSend()}
+                  onSend={() => {
+                    void handleSend();
+                  }}
+                  sendSpokenTurn={() => handleSend()}
                   billingSendGuardRef={billingSendGuardRef}
                   onEditorExternallyChanged={handleEditorExternallyChanged}
                   commands={composerCommands}

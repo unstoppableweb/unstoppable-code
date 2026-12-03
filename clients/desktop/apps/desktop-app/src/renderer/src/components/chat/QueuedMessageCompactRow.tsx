@@ -2,6 +2,8 @@ import { memo, useMemo, type JSX } from 'react';
 import {
   AgentSentTitle,
   useAgentSentReceivingContext,
+  queuedMessageHeldElsewhereReason,
+  type QueuedMessageHeldOn,
 } from '@canopy/ui-shared';
 import {
   QUEUED_MESSAGE_BUSY_TOOLTIP,
@@ -91,6 +93,8 @@ interface QueuedMessageCompactRowProps {
    * as the arrow-up icon button.
    */
   readonly surface?: 'tray' | 'drawer';
+  /** This desktop controls the computer holding the row (CAN-7947). */
+  readonly heldOn?: QueuedMessageHeldOn;
 }
 
 /**
@@ -112,7 +116,14 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
   anyEditing = false,
   reorder,
   surface = 'tray',
+  heldOn,
 }: QueuedMessageCompactRowProps): JSX.Element {
+  // Only the computer holding the row can send it (CAN-7947).
+  const heldElsewhere = queuedMessageHeldElsewhereReason(
+    message.waitingReason,
+    heldOn,
+    surface,
+  );
   const receivingContext = useAgentSentReceivingContext();
   const attachments = useQueuedAttachments(message.attachmentPaths);
   const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
@@ -136,6 +147,10 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
     (message.waitingReason !== undefined ? (
       <QueuedMessageReason
         waitingReason={message.waitingReason}
+        {...(message.heldRemoteSenderLabel
+          ? { senderLabel: message.heldRemoteSenderLabel }
+          : {})}
+        {...(heldOn ? { heldOn } : {})}
         layout="inline"
       />
     ) : undefined);
@@ -162,7 +177,10 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
       ? (waitReason ?? QUEUED_MESSAGE_BUSY_TOOLTIP)
       : undefined;
   const interruptReady =
-    canForce && Boolean(onForce) && waitReason === undefined;
+    canForce &&
+    Boolean(onForce) &&
+    waitReason === undefined &&
+    heldElsewhere === undefined;
   return (
     <Stack gap="tight">
       <QueuedMessageRow
@@ -193,11 +211,12 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
             ? (): void => onForce?.(index)
             : undefined
         }
-        forceKind={forceKind}
+        forceKind={heldElsewhere ? 'run-now' : forceKind}
         interruptUnavailableReason={
-          onForce && !interruptReady
+          heldElsewhere ??
+          (onForce && !interruptReady
             ? (waitReason ?? QUEUED_MESSAGE_BUSY_TOOLTIP)
-            : undefined
+            : undefined)
         }
         sendBlockedReason={
           canForce && !anyEditing && !message.editLocked

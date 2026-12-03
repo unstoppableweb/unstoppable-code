@@ -13,6 +13,8 @@ import type {
   WorktreeActivityWatermarkDecision,
   WorktreeAutoDeleteBaselineDecision,
   WorktreeBaseRetargetOutcome,
+  WorktreeChatBadgesBackfillDecision,
+  WorktreeChatBadgesBackfillOutcome,
   WorktreeChatBadgesDecision,
   WorktreeChatBadgesRecordOutcome,
   WorktreeListDecision,
@@ -136,6 +138,10 @@ export async function applyWorktreeListDecision(
 ): Promise<WorktreeBaseRetargetOutcome>;
 export async function applyWorktreeListDecision(
   workspaceId: string,
+  decision: WorktreeChatBadgesBackfillDecision,
+): Promise<WorktreeChatBadgesBackfillOutcome>;
+export async function applyWorktreeListDecision(
+  workspaceId: string,
   decision: WorktreeListDecision,
 ): Promise<WorktreeListDecisionOutcome>;
 export async function applyWorktreeListDecision(
@@ -166,6 +172,17 @@ async function applyListDecision(
       status: updates.length > 0 ? 'recorded' : 'unchanged',
       updates,
     };
+  }
+  if (decision.kind === 'chatBadges.backfill') {
+    let recordedWorktreeIds: string[] = [];
+    await updateWorkspaceWorktrees(workspaceId, (current) => {
+      const next = applyWorktreeListDecisionTo(current, decision);
+      recordedWorktreeIds = next
+        .filter((worktree, index) => worktree !== current[index])
+        .map((worktree) => worktree.uuid);
+      return next;
+    });
+    return { recordedWorktreeIds };
   }
   let changed = false;
   const worktrees = await updateWorkspaceWorktrees(workspaceId, (current) => {

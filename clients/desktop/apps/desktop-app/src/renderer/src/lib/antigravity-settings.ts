@@ -62,14 +62,13 @@ export function isAntigravityHarnessReleased(state: FlagReader): boolean {
 }
 
 /**
- * Operating systems that pin an Antigravity CLI for some architecture: macOS
- * and Linux. Windows never asks main. The architecture is main's to judge,
- * through readAntigravityHostSupport.
+ * Desktop operating systems with a pinned CLI on at least one architecture.
+ * Main checks the host architecture against the release manifest.
  */
 export function isAntigravityPlatform(
   platform: NodeJS.Platform = window.platform,
 ): boolean {
-  return platform === 'darwin' || platform === 'linux';
+  return platform === 'darwin' || platform === 'linux' || platform === 'win32';
 }
 
 /** The host-support IPC channel, named in an older host's refusal. */
@@ -80,9 +79,7 @@ const hostSupport = new WeakMap<object, Promise<boolean>>();
 
 /**
  * Whether main pins an Antigravity CLI for this host. It asks host support,
- * which reads only the manifest's pinned artifacts (macOS and Linux on arm64
- * and x64), so a Linux architecture without a pin hides Google chats without
- * main resolving or hashing the CLI. A controlled computer older than that
+ * which reads the pinned artifacts without resolving or hashing the CLI. A controlled computer older than that
  * channel refuses it, so this falls back to its runtime status's `supported`.
  * The answer can't change while the app runs, so each window reads it once;
  * a failed read reports unsupported and the next caller reads again.

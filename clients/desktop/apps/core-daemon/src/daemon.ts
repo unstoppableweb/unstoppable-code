@@ -103,6 +103,12 @@ import {
 import type { W5CommitLogHostPort } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import { createWorktreeResidueModule } from '@canopy/core-runtime/node/worktree/residue';
 import {
+  CORE_PLAN_DETECTED_CALLER_GRANTS,
+  createCorePlanDetectedModule,
+  createDaemonDetectedPlansPathResolver,
+  installDetectedPlansPathResolver,
+} from '@canopy/core-runtime/node/plans';
+import {
   CORE_WORKSPACE_READ_OPERATIONS,
   createCoreWorkspaceReadModule,
 } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
@@ -321,8 +327,12 @@ function connectionCaller(
       // q-20: every daemon token holder may save integration credentials.
       'core.integration.write',
       'worker.filesystem.read',
+      // CAN-4730 E2-4: writes still pass the owner's mutation fence first.
+      'worker.filesystem.write',
       // CAN-4729: Git reads only, lease-bound like the filesystem reads.
       WORKER_GIT_GRANTS.read,
+      // Detected-plan list reads, served from this root's files.
+      ...CORE_PLAN_DETECTED_CALLER_GRANTS,
       ...terminalGrants,
       ...codeGraphGrants,
       ...scriptGrants,
@@ -1076,6 +1086,11 @@ async function startOwnedDaemon(
     // Worktree key seams read this root's lists until this daemon stops.
     const uninstallRowSource = installDaemonWorktreeRowSource(options.dataRoot);
     undo.push(() => Promise.resolve(uninstallRowSource()));
+    // Detected-plan lists read this root's files, as Electron main resolves them.
+    const uninstallDetectedPlans = installDetectedPlansPathResolver(
+      createDaemonDetectedPlansPathResolver(options.dataRoot),
+    );
+    undo.push(() => Promise.resolve(uninstallDetectedPlans()));
     const resolveScope = await createFilesystemScopeResolver({
       canonicalDataRoot,
       authorityId,
@@ -1232,6 +1247,12 @@ async function startOwnedDaemon(
           return { kind: 'alive', startIdentity: found.startIdentity };
         return { kind: found.state === 'absent' ? 'dead' : 'unknown' };
       },
+      // CAN-8679: no PostHog in the daemon; the reclaim shows in its log.
+      onGuardRecovered: (recovery) => {
+        process.stderr.write(
+          `${JSON.stringify({ level: 'warn', message: 'Removed a startup guard left by a stopped process', details: recovery })}\n`,
+        );
+      },
     });
     claimPort.current = claims;
 
@@ -1347,6 +1368,9 @@ async function startOwnedDaemon(
         instructionGuard,
         streamGuard: windowAdmission.streamGuard,
         ...(cloudAccountModule && { cloudAccount: cloudAccountModule }),
+        planDetected: createCorePlanDetectedModule({
+          dataRoot: options.dataRoot,
+        }),
         services: [...services, supervisor.service],
       });
     } else {
@@ -1633,6 +1657,9 @@ async function startOwnedDaemon(
         ...(execution && { execution }),
         ...(operations && { operations }),
         ...(pipelineDefinitions && { pipelineDefinitions }),
+        planDetected: createCorePlanDetectedModule({
+          dataRoot: options.dataRoot,
+        }),
         ...(preferenceDocument && {
           preferences: [
             preferenceDocument.module,
@@ -1793,6 +1820,7 @@ async function startOwnedDaemon(
           ({ plane, name }) =>
             plane === 'worker' ||
             name === 'core.worktree.residue.get' ||
+            name === 'core.plan.detected.list' ||
             W5_RECORD_PORT_OPERATIONS.includes(name) ||
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
             CORE_WORKSPACE_READ_OPERATIONS.includes(name) ||
@@ -1863,6 +1891,7 @@ async function startOwnedDaemon(
         throw new Error('The preferences activation has not settled.');
       await closePublication();
       uninstallRowSource();
+      uninstallDetectedPlans();
       rootPresence?.close();
       return report;
     };

@@ -37,7 +37,6 @@ import {
   getModelPreferenceThinkingLevels,
   thinkingLevelForChosenModel,
 } from '@canopy/desktop-shared/lib/model-thinking-preference';
-import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import { isModelBlocked } from '@canopy/desktop-shared/lib/model-policy';
 import { isGatewayRoutableModel } from '@canopy/execution-engine/lib/gateway-model-availability';
 import {
@@ -66,6 +65,11 @@ import {
   type ModelReplacedNoticeScope,
 } from '@canopy/ui-shared/components';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
+import {
+  groupsOffer,
+  modelGroup,
+  modelGroups,
+} from '@/lib/settings-model-groups';
 import { useCursorChatAvailable } from '@/hooks/useCursorChatAvailable';
 import { useCursorModels } from '@/hooks/useCursorModels';
 import { useProviderAvailability } from '@/hooks/useProviderAvailability';
@@ -147,29 +151,6 @@ const SOL_LOW_MODEL = 'gpt-6.2-sol';
 // credits).
 const ANTIGRAVITY_DEFAULT_ON_HOLD = `Gemini is saved. New chats use a model that supports ${brandText.appName} write approvals.`;
 
-interface ModelOptionsInput {
-  readonly includeOllama: boolean;
-  /** Cursor models, for Orchestrator only: its runs execute on Cursor. */
-  readonly cursorModels?: readonly { id: string; label: string }[];
-  /** Names a provider group the person is not signed in to. */
-  readonly signedOut?: ReadonlySet<'claude' | 'codex'>;
-  /** For the default model only: no task runs on an Antigravity model. */
-  readonly antigravity?: SettingsSelectGroup;
-}
-
-function modelGroup(
-  label: string,
-  models: readonly string[],
-): SettingsSelectGroup {
-  return {
-    label,
-    options: models.map((model) => ({
-      value: model,
-      label: getModelDisplayName(model),
-    })),
-  };
-}
-
 /**
  * The default model's Antigravity group: the Gemini models the connected
  * Google account offers. While the account is disconnected there is no model
@@ -196,39 +177,6 @@ function antigravityGroup(
   return models.length > 0 ? modelGroup('Antigravity', models) : undefined;
 }
 
-/** The models a row offers, grouped by provider. */
-function modelGroups({
-  includeOllama,
-  cursorModels = [],
-  signedOut,
-  antigravity,
-}: ModelOptionsInput): SettingsSelectGroup[] {
-  const groups = [
-    modelGroup(
-      signedOut?.has('claude') ? 'Claude (not signed in)' : 'Claude',
-      CLAUDE_MODELS,
-    ),
-    modelGroup(
-      signedOut?.has('codex') ? 'Codex (not signed in)' : 'Codex',
-      CODEX_MODELS,
-    ),
-  ];
-  if (antigravity) groups.push(antigravity);
-  if (includeOllama && isOllamaSupportedOnPlatform() && OLLAMA_MODELS.length) {
-    groups.push(modelGroup('Ollama', OLLAMA_MODELS));
-  }
-  if (cursorModels.length > 0) {
-    groups.push({
-      label: 'Cursor',
-      options: cursorModels.map((entry) => ({
-        value: entry.id,
-        label: entry.label,
-      })),
-    });
-  }
-  return groups;
-}
-
 /** A saved model no group offers any more still shows, as unavailable. */
 function withSavedModel(
   items: SettingsSelectItem[],
@@ -238,7 +186,7 @@ function withSavedModel(
   if (
     model === FOLLOW ||
     model === SAME_AS_DEFAULT_TASK_MODEL ||
-    groups.some((group) => group.options.some((o) => o.value === model))
+    groupsOffer(groups, model)
   ) {
     return items;
   }

@@ -45,8 +45,11 @@ export class ScriptActionsError extends Error {
   }
 }
 export interface ScriptActionCheckout {
+  /** The configured member that runs this checkout's actions. */
   repoId: string;
   repoName: string;
+  /** The physical checkout's identity, embedded in detected action ids. */
+  checkoutId: string;
   root: string;
 }
 export interface ScriptActionsServicePorts {

@@ -1,8 +1,9 @@
 import { useMemo, useState, type JSX } from 'react';
-import { isLocalMemoryWorkspaceId } from '@canopy/desktop-shared/lib/local-memory-scope';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import { CognitionIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   MemoryPanel,
+  useMemoryScopeBotsState,
   type MemoryPanelScope,
   type MemorySyncPanelUiState,
 } from '@canopy/ui-app/local-memory';
@@ -22,6 +23,11 @@ import {
 } from '@/lib/current-ui-state/memory-sync-ui-state';
 import { useProjectsStore } from '@/stores/projectsStore';
 import type { ActivitySectionRenderProps } from './activity-sections';
+import {
+  memorySectionBotName,
+  memorySectionKey,
+  memorySectionScopes,
+} from './memory-section-scopes';
 
 export function MemorySection({
   projectId,
@@ -43,15 +49,25 @@ export function MemorySection({
   // Private memory keeps this project's chats away from memories saved for
   // every project, so its panel lists only the project's own.
   const privateMemory = project?.privateMemory === true;
-  const scopes = useMemo<MemoryPanelScope[]>(() => {
-    if (!isLocalMemoryWorkspaceId(projectId)) return [USER_MEMORY_SCOPE];
-    const workspace: MemoryPanelScope = {
-      scope: { scope: 'workspace', workspaceId: projectId },
-      label: projectName,
-      savedFor: projectName,
-    };
-    return privateMemory ? [workspace] : [USER_MEMORY_SCOPE, workspace];
-  }, [projectId, projectName, privateMemory]);
+  // A Bot's page lists the Bot's own memory once main lists it (Bots on in
+  // Labs, core.memory.scopes.list), or keeps it when that list cannot be
+  // read; other pages read no Bot list at all.
+  const scopeBots = useMemoryScopeBotsState(
+    botIdForProjectId(projectId) === null ? null : client,
+  );
+  // By name, so a registry read that changes nothing keeps the same list.
+  const botName = memorySectionBotName(scopeBots, projectId);
+  const scopes = useMemo<MemoryPanelScope[]>(
+    () =>
+      memorySectionScopes({
+        projectId,
+        projectName,
+        privateMemory,
+        userScope: USER_MEMORY_SCOPE,
+        botName,
+      }),
+    [projectId, projectName, privateMemory, botName],
+  );
   return (
     <PanelSection icon={<CognitionIcon />} title="Memory" framelessBody="flex">
       <div
@@ -63,8 +79,8 @@ export function MemorySection({
         }
       >
         <MemoryPanel
-          // A different project is a different list: start it fresh.
-          key={scopes.length === 2 ? `user+${projectId}` : String(projectId)}
+          // A different project or Bot is a different list: start it fresh.
+          key={memorySectionKey(scopes)}
           client={client}
           notify={notifyLocalMemory}
           scopes={scopes}

@@ -37,13 +37,14 @@ import {
   type BotRecord,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { registerIpcHandler } from './register';
 
 /** Longest instructions the dialog may send, in characters. */
-export const BOT_CREATE_MAX_INSTRUCTIONS_LENGTH = 200_000;
+export const BOT_CREATE_MAX_INSTRUCTIONS_LENGTH = BOT_INSTRUCTIONS_MAX_LENGTH;
 
 /**
  * The person at this computer, as for the proposal card's accept: the

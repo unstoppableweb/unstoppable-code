@@ -467,6 +467,7 @@ describe('daemon branch lists under the background-service rule (CAN-4729)', () 
           worktreeHealth: (_requested, _context, _request, direct) => direct(),
           changeSet: (_requested, _repoPath, _context, _request, direct) =>
             direct(),
+          remoteGet: (_requested, _context, _request, direct) => direct(),
           ownerFor: (sender) => lifetime.ownerFor(sender),
           dispose: (): void => undefined,
         };

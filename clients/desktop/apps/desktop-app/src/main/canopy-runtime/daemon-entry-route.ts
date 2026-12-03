@@ -43,6 +43,11 @@ export interface DaemonEntryRouteOptions extends Pick<
       >;
     }>;
   };
+  /** Sees a failed mutation's typed error before it becomes the legacy error. */
+  readonly onFailure?: (
+    error: CanopyOperationError,
+    request: EntryRequest,
+  ) => void;
 }
 
 export interface DaemonEntryRequest {
@@ -70,7 +75,11 @@ function refused(message: string): CanopyOperationError {
   });
 }
 
-/** Unselected: constructing this route neither attaches nor changes any production caller. */
+/**
+ * The daemon route for a file-tree delete, copy or move. Production builds
+ * it per mutation (`getDesktopDaemonEntryRoute`) for the operations
+ * `routedEntryMutation` selects; constructing it attaches nothing.
+ */
 export function createDaemonEntryRoute(
   options: DaemonEntryRouteOptions,
 ): DaemonEntryRoute {
@@ -236,6 +245,8 @@ export function createDaemonEntryRoute(
           error instanceof CanopyClientError
             ? new CanopyOperationError(error.payload)
             : error;
+        if (normalized instanceof CanopyOperationError)
+          options.onFailure?.(normalized, request);
         throw toLegacyFileTreeMutationError(normalized);
       }
     },

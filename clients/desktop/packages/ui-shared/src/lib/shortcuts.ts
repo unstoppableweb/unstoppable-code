@@ -93,7 +93,6 @@ const SHORTCUT_REGISTRY = {
   'open-settings': primary(','),
   'open-shortcuts-settings': primaryShift('K'),
   'open-current-pr': primaryShift('G'),
-  'navigate-overview': primary('1'),
   'navigate-worktrees': primary('2'),
   'navigate-chat': primary('3'),
   'navigate-pipelines': primary('4'),

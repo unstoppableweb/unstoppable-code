@@ -21,8 +21,9 @@ import { expect, test } from '@playwright/test';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { closeCanopy, killRetainedDaemons } from './launchCanopy.mjs';
 import {
-  expectPipelineRunPanel,
   closePipelineRunPanels,
+  expectPipelineRunPanel,
+  pipelineRunsSection,
   reopenCompletedStep,
   showPipelineJobList,
 } from './pipelineUi.mjs';
@@ -247,7 +248,7 @@ test.describe('daemon workflows', () => {
         typescriptStep.getByTestId('pipeline-step-log-output-typescript'),
       ).toContainText('typescript-ran tsx', { timeout: 30_000 });
 
-      const daemonCard = window.getByTestId(
+      const daemonCard = (await pipelineRunsSection(window)).getByTestId(
         `pipeline-run-card-${daemonRun.executionId}`,
       );
       await expect(daemonCard).toContainText('success', { timeout: 30_000 });
@@ -297,7 +298,7 @@ test.describe('daemon workflows', () => {
 
       const second = await launch(userDataDir);
       electronApp = second.electronApp;
-      const card = second.window.getByTestId(
+      const card = (await pipelineRunsSection(second.window)).getByTestId(
         `pipeline-run-card-${executionId}`,
       );
       await expect(card).toContainText('success', { timeout: 30_000 });
@@ -538,7 +539,7 @@ for (const dependency of [
         .length;
       const second = await launch(userDataDir, options);
       electronApp = second.electronApp;
-      const card = second.window.getByTestId(
+      const card = (await pipelineRunsSection(second.window)).getByTestId(
         `pipeline-run-card-${run.executionId}`,
       );
       await expect(card).toContainText('paused', { timeout: 30_000 });

@@ -694,8 +694,18 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
   });
   const ownerOf = (id: string): string | null =>
     readPipelineLocalMetadata(locator(id)).owner ?? null;
+  const recordedOf = (
+    id: string,
+  ): { owner: string | null; author: unknown; pending: boolean } => {
+    const recorded = readPipelineLocalMetadata(locator(id));
+    return {
+      owner: recorded.owner ?? null,
+      author: recorded.agentAuthor ?? null,
+      pending: recorded.markerWritePending ?? false,
+    };
+  };
 
-  it('records the owner and agent author a routed create, import or copy registered', async () => {
+  it("records the owner a routed create, import or copy registered, and marks an agent's pending until it answers", async () => {
     for (const op of ['upsert', 'import', 'duplicate'] as const) {
       const id = randomUUID();
       const ownerKey = pipelineDefinitionOwnerKey('owner-client', `key-${op}`);
@@ -707,11 +717,12 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
         APPLIED,
       );
       release('settled');
-      expect({
+      expect({ op, ...recordedOf(id) }).toEqual({
         op,
-        owner: ownerOf(id),
-        author: readPipelineLocalMetadata(locator(id)).agentAuthor ?? null,
-      }).toEqual({ op, owner: 'org:golden', author: AUTHOR });
+        owner: 'org:golden',
+        author: null,
+        pending: true,
+      });
       deleteUserPipelineLocalMetadata(id);
     }
   });
@@ -782,7 +793,7 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
     code: 'core.pipeline.sourceUnavailable',
   };
 
-  it('refuses a routed write whose owner write fails, records nothing, and records both on the same-key resend', async () => {
+  it('refuses a routed write whose owner write fails, records nothing, and records its owner and pending mark on the same-key resend', async () => {
     const id = randomUUID();
     const ownerKey = pipelineDefinitionOwnerKey('owner-client', 'disk-full');
     const release = registerPendingDefinitionOwner(ownerKey, {
@@ -806,10 +817,11 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
       APPLIED,
     );
     release('settled');
-    expect({
-      owner: ownerOf(id),
-      author: readPipelineLocalMetadata(locator(id)).agentAuthor ?? null,
-    }).toEqual({ owner: 'org:golden', author: AUTHOR });
+    expect(recordedOf(id)).toEqual({
+      owner: 'org:golden',
+      author: null,
+      pending: true,
+    });
     deleteUserPipelineLocalMetadata(id);
   });
 
@@ -880,10 +892,11 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
       answer(beforeCommit('upsert', late, lateKey)),
     ).resolves.toEqual(APPLIED);
     other('settled');
-    expect({
-      owner: ownerOf(late),
-      author: readPipelineLocalMetadata(locator(late)).agentAuthor ?? null,
-    }).toEqual({ owner: lateOwner, author: AUTHOR });
+    expect(recordedOf(late)).toEqual({
+      owner: lateOwner,
+      author: null,
+      pending: true,
+    });
     deleteUserPipelineLocalMetadata(late);
 
     const settled = randomUUID();
@@ -894,5 +907,116 @@ describe('the owner of a routed write, recorded before its commit (CAN-7507)', (
     })('settled');
     await answer(beforeCommit('upsert', settled, settledKey));
     expect(ownerOf(settled)).toBeNull();
+  });
+
+  it('marks a routed agent edit pending before its commit, keeps the stored owner, and leaves its author to the answer (CAN-7507)', async () => {
+    const id = randomUUID();
+    const stored = `org:${randomUUID()}`;
+    recordUserPipelineOwner(id, stored);
+    const ownerKey = pipelineDefinitionOwnerKey('owner-client', 'agent-edit');
+    const release = registerPendingDefinitionOwner(ownerKey, {
+      agentAuthor: AUTHOR,
+    });
+    await expect(answer(beforeCommit('upsert', id, ownerKey))).resolves.toEqual(
+      APPLIED,
+    );
+    release('settled');
+    expect(recordedOf(id)).toEqual({
+      owner: stored,
+      author: null,
+      pending: true,
+    });
+    deleteUserPipelineLocalMetadata(id);
+  });
+
+  /**
+   * A definition whose metadata still marks an agent write as pending, as an
+   * interrupted in-process write leaves it, with that agent as its author.
+   */
+  function withPendingAgentWrite(id: string, owner: string): void {
+    recordUserPipelineOwner(id, owner);
+    const file = getPipelineLocalMetadataFilePath();
+    const metadata = JSON.parse(readFileSync(file, 'utf8')) as {
+      entries: Record<
+        string,
+        { owner?: string; agentAuthor?: unknown; markerWritePending?: true }
+      >;
+    };
+    const key = Object.keys(metadata.entries).find(
+      (entry) => metadata.entries[entry]?.owner === owner,
+    );
+    if (key === undefined) throw new Error('The owner was not recorded.');
+    metadata.entries[key] = {
+      ...metadata.entries[key],
+      agentAuthor: AUTHOR,
+      markerWritePending: true,
+    };
+    writeFileSync(file, JSON.stringify(metadata));
+    expect(readPipelineLocalMetadata(locator(id)).markerWritePending).toBe(
+      true,
+    );
+  }
+
+  it("keeps a pending agent write and its author before a routed agent write's commit, for the answer to confirm (CAN-7507)", async () => {
+    const id = randomUUID();
+    const stored = `org:${randomUUID()}`;
+    withPendingAgentWrite(id, stored);
+    const ownerKey = pipelineDefinitionOwnerKey('owner-client', 'keeps');
+    const release = registerPendingDefinitionOwner(ownerKey, {
+      agentAuthor: { ...AUTHOR, recordedAt: '2026-12-01T00:00:00.000Z' },
+    });
+    await expect(answer(beforeCommit('upsert', id, ownerKey))).resolves.toEqual(
+      APPLIED,
+    );
+    release('settled');
+    expect(recordedOf(id)).toEqual({
+      owner: stored,
+      author: AUTHOR,
+      pending: true,
+    });
+    deleteUserPipelineLocalMetadata(id);
+  });
+
+  it("marks an agent's routed restore pending before its commit, as an in-process restore does (CAN-7507)", async () => {
+    const id = randomUUID();
+    const stored = `org:${randomUUID()}`;
+    recordUserPipelineOwner(id, stored);
+    const ownerKey = pipelineDefinitionOwnerKey('owner-client', 'restore');
+    const release = registerPendingDefinitionOwner(ownerKey, {
+      owner: stored,
+      agentAuthor: AUTHOR,
+    });
+    await expect(answer(beforeCommit('upsert', id, ownerKey))).resolves.toEqual(
+      APPLIED,
+    );
+    release('settled');
+    expect(recordedOf(id)).toEqual({
+      owner: stored,
+      author: null,
+      pending: true,
+    });
+    deleteUserPipelineLocalMetadata(id);
+  });
+
+  it("leaves the agent author and a pending agent write as they are for a person's routed edit until it answers (CAN-7507)", async () => {
+    const id = randomUUID();
+    const stored = `org:${randomUUID()}`;
+    withPendingAgentWrite(id, stored);
+    const ownerKey = pipelineDefinitionOwnerKey('owner-client', 'person');
+    const release = registerPendingDefinitionOwner(ownerKey, {
+      owner: stored,
+      agentAuthor: null,
+    });
+    await expect(answer(beforeCommit('upsert', id, ownerKey))).resolves.toEqual(
+      APPLIED,
+    );
+    const recorded = readPipelineLocalMetadata(locator(id));
+    expect({
+      owner: recorded.owner,
+      author: recorded.agentAuthor ?? null,
+      pending: recorded.markerWritePending ?? false,
+    }).toEqual({ owner: stored, author: AUTHOR, pending: true });
+    release('settled');
+    deleteUserPipelineLocalMetadata(id);
   });
 });

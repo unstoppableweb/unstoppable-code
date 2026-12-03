@@ -267,12 +267,6 @@ const MemoryReportOverlay = lazy(() =>
   ),
 );
 
-const OverviewPage = lazy(() =>
-  import('./components/pages/OverviewPage').then((m) => ({
-    default: m.OverviewPage,
-  })),
-);
-
 const HomePage = lazy(() =>
   import('./components/pages/HomePage').then((m) => ({
     default: m.HomePage,
@@ -1056,7 +1050,7 @@ function App(): JSX.Element {
   }, []);
 
   // Preferences choose the real startup page asynchronously. Starting history
-  // before that restore would seed the store's invisible `overview` default
+  // before that restore would seed the store's invisible `home` default
   // and make Back available on every launch. WorktreeManager re-seeds once its
   // later worktree restore has also settled.
   useEffect(() => {
@@ -1734,10 +1728,7 @@ function App(): JSX.Element {
   // card the panel grid under it. Every other page is one card that keeps the
   // same top bar row, empty, so it starts where a worktree's grid does.
   const mainFrame =
-    appAdvisorDocked ||
-    visiblePage === 'main' ||
-    visiblePage === 'kanban' ||
-    visiblePage === 'chat'
+    appAdvisorDocked || visiblePage === 'main' || visiblePage === 'chat'
       ? 'split'
       : visiblePage === 'home'
         ? 'card-below-bar'
@@ -1899,14 +1890,12 @@ function App(): JSX.Element {
               <WorktreeErrorNotice />
               <div
                 className={
-                  !appAdvisorDocked &&
-                  (visiblePage === 'main' || visiblePage === 'kanban')
+                  !appAdvisorDocked && visiblePage === 'main'
                     ? 'h-full w-full'
                     : 'hidden'
                 }
                 data-main-page-hidden={
-                  !appAdvisorDocked &&
-                  (visiblePage === 'main' || visiblePage === 'kanban')
+                  !appAdvisorDocked && visiblePage === 'main'
                     ? undefined
                     : 'true'
                 }
@@ -1929,7 +1918,6 @@ function App(): JSX.Element {
                 data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
               >
                 <Fragment key={sectionRootRequest}>
-                  {visiblePage === 'overview' && <OverviewPage />}
                   {visiblePage === 'home' && <HomePage />}
                   {visiblePage === 'chat' && <StandaloneChatPage />}
                   {visiblePage !== null && isWorkflowsTabId(visiblePage) && (

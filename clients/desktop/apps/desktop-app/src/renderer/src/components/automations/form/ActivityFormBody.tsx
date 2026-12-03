@@ -233,6 +233,8 @@ export interface ActivityFormBodyProps {
    * `trigger` body has no such checks and always reports true.
    */
   onSubmitAvailabilityChange?: (canSubmit: boolean) => void;
+  /** Whether the visible composer contains a change it couldn't serialize. */
+  onUncommittedPromptChange?: (hasUncommittedEdit: boolean) => void;
   /**
    * Draws the host's frame around the fields and notices. Without it they
    * render in a root that carries `data-testid="automations-form-body"`. The
@@ -399,6 +401,7 @@ export function ActivityFormBody({
   showEnabledField = true,
   handleRef,
   onSubmitAvailabilityChange,
+  onUncommittedPromptChange,
   renderFrame,
   hideNextRun = false,
 }: ActivityFormBodyProps): JSX.Element {
@@ -584,15 +587,25 @@ export function ActivityFormBody({
     string | null
   >(null);
   const [composerPending, setComposerPending] = useState(false);
-  const [composerInvalid, setComposerInvalid] = useState(false);
+  const [composerValidity, setComposerValidity] = useState({
+    valid: true,
+    hasUncommittedEdit: false,
+  });
+  const showPrompt =
+    showDefinition &&
+    (state.actionType === 'app_advisor_prompt' ||
+      ((state.actionType === 'worktree_prompt' ||
+        state.actionType === 'standalone_prompt') &&
+        selectedProject !== undefined) ||
+      state.actionType === 'worktree_session_prompt');
   const composerBlocked =
     (state.actionType === 'app_advisor_prompt' ||
       workspaceActionMode === 'chat') &&
-    (composerPending || composerInvalid);
-  const onComposerValidityChange = useCallback(
-    (result: { valid: boolean }): void => setComposerInvalid(!result.valid),
-    [],
-  );
+    (composerPending || !composerValidity.valid);
+  const uncommittedPrompt = showPrompt && composerValidity.hasUncommittedEdit;
+  useEffect(() => {
+    onUncommittedPromptChange?.(uncommittedPrompt);
+  }, [onUncommittedPromptChange, uncommittedPrompt]);
   const [sessionPreview, setSessionPreview] = useState<{
     key: string;
     tab: PersistedChatTab;
@@ -1723,11 +1736,7 @@ export function ActivityFormBody({
                   />
                 </Field>
               )}
-            {(state.actionType === 'app_advisor_prompt' ||
-              ((state.actionType === 'worktree_prompt' ||
-                state.actionType === 'standalone_prompt') &&
-                selectedProject) ||
-              isWorktreeSessionPrompt) && (
+            {showPrompt && (
               <Field label="Prompt">
                 {/* The composite field's six-pixel child rhythm previously
                     added to the note/mode margin. Keep those control-internal
@@ -1810,7 +1819,7 @@ export function ActivityFormBody({
                       })
                     }
                     onPendingChange={setComposerPending}
-                    onValidityChange={onComposerValidityChange}
+                    onValidityChange={setComposerValidity}
                     variables={promptVariableItems.map((variable) => ({
                       ...variable,
                       token: createAutomationPromptVariableToken(variable.name),

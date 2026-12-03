@@ -13,5 +13,4 @@ export {
   type PanelHostState,
   type PanelPlacement,
   type PanelWorktreeSelection,
-  type WorktreeViewMode,
 } from './code/panels/panel-contexts';

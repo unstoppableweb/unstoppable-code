@@ -29,6 +29,7 @@ import {
   REMOTE_EVENTS,
   REMOTE_METHODS,
   REMOTE_TRANSPORT_RESUME_VERSION,
+  REMOTE_TUNNEL_VERSION,
   SessionEndedParamsSchema,
   UnknownRemoteMethodError,
   UploadPutResultSchema,
@@ -46,6 +47,7 @@ import {
   type RemoteSessionEndReason,
 } from '../remote-protocol';
 import { RpcClosedError, RpcPeer, RpcRemoteError } from '../transport/rpc-peer';
+import { TunnelStreamMux } from '../tunnel/stream-mux';
 import {
   RemoteHostUpdateTracker,
   servesHostUpdates,
@@ -110,6 +112,19 @@ export interface HostConnectionOptions {
    * released (`released`).
    */
   onSessionEnded?: (reason: SessionCloseReason | 'released') => void;
+  /**
+   * Whether to offer web preview in the next hello (CAN-8742): the
+   * `canopy-remote-web-preview` flag. A host that accepts it answers
+   * `features.webPreview`, and the session then carries tunnel streams.
+   * Without it the hello never offers web preview.
+   */
+  webPreview?: () => boolean;
+  /**
+   * The open session's tunnel streams (`tunnels`) may have changed: a
+   * session finished its hello, with or without web preview, or the one
+   * carrying streams closed.
+   */
+  onTunnelsChange?: () => void;
   minRetryDelayMs?: number;
   maxRetryDelayMs?: number;
 }
@@ -176,6 +191,8 @@ export class RemoteHostConnection {
   private mismatchMessage: string | null = null;
   /** An update this computer can't drive over a session, such as its own. */
   private staticUpdate: RemoteHostUpdateStatus | null = null;
+  /** The open session's tunnel streams, when its hello negotiated them. */
+  private tunnelMux: { rpc: RpcPeer; mux: TunnelStreamMux } | null = null;
 
   constructor(private readonly options: HostConnectionOptions) {}
 
@@ -207,6 +224,16 @@ export class RemoteHostConnection {
    */
   get hasOpenSession(): boolean {
     return this.rpc !== null && !this.rpc.isClosed;
+  }
+
+  /**
+   * The open session's tunnel streams, for web preview. Null unless this
+   * computer offered web preview and the host accepted it in the hello of
+   * the session open now; a session that resumes after a relay drop keeps
+   * them, a replacement negotiates again.
+   */
+  get tunnels(): TunnelStreamMux | null {
+    return this.tunnelMux?.mux ?? null;
   }
 
   /** One of the two computers needs an update before they can connect. */
@@ -288,6 +315,7 @@ export class RemoteHostConnection {
     this.retryTimer = null;
     const rpc = this.rpc;
     this.rpc = null;
+    this.dropTunnels();
     rpc?.close('closed');
     this.pendingRpc?.close('closed');
     this.pendingRpc = null;
@@ -546,6 +574,12 @@ export class RemoteHostConnection {
           }
           return;
         }
+        if (name.startsWith('tunnel.')) {
+          // Only the session whose hello negotiated streams carries them.
+          if (this.tunnelMux?.rpc === rpc)
+            this.tunnelMux.mux.handleEvent(name, payload);
+          return;
+        }
         if (name === REMOTE_EVENTS.coreEvent) {
           if (this.updateRpc === rpc) this.updateTracker?.handleEvent(payload);
           return;
@@ -587,6 +621,9 @@ export class RemoteHostConnection {
         ...(controller ? { controller } : {}),
         exactWorktreeBaseBranch: true,
         transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION },
+        ...(this.options.webPreview?.() === true
+          ? { webPreview: { version: REMOTE_TUNNEL_VERSION } }
+          : {}),
       };
       hello = HelloResultSchema.parse(
         await rpc
@@ -646,6 +683,7 @@ export class RemoteHostConnection {
     this.incompatibleHelloValue = null;
     this.rpc = rpc;
     this.attempt = 0;
+    this.installTunnels(rpc, session, hello);
     // A host that came back compatible after an update shows a window that
     // could not load, so it reloads as after any reconnect.
     const updated = this.updateTracker !== null || this.staticUpdate !== null;
@@ -738,6 +776,54 @@ export class RemoteHostConnection {
     rpc?.close('closed');
   }
 
+  /**
+   * Starts carrying tunnel streams on a session whose hello negotiated web
+   * preview, with the stream limit and window the host advertised. Every
+   * stream closes with the session.
+   */
+  private installTunnels(
+    rpc: RpcPeer,
+    session: SecureSession,
+    hello: HelloResult,
+  ): void {
+    this.dropTunnels();
+    const feature = hello.features?.webPreview;
+    if (
+      this.options.webPreview === undefined ||
+      feature === undefined ||
+      feature.version < REMOTE_TUNNEL_VERSION
+    ) {
+      // Said even when nothing changed here: a session that opened without
+      // web preview closes a preview the last one carried.
+      this.options.onTunnelsChange?.();
+      return;
+    }
+    const mux = new TunnelStreamMux({
+      role: 'controller',
+      transport: {
+        notify: (name, payload, options): boolean =>
+          rpc.notify(name, payload, options),
+        request: (method, params, options): Promise<unknown> =>
+          rpc.request(method, params, options),
+        heldBytes: (): number => session.heldBytes,
+        onHeldBytesReleased: (listener): (() => void) =>
+          session.onHeldBytesReleased(listener),
+      },
+      initialWindowBytes: feature.initialWindowBytes,
+      maxStreams: feature.maxStreams,
+    });
+    this.tunnelMux = { rpc, mux };
+    this.options.onTunnelsChange?.();
+  }
+
+  private dropTunnels(): void {
+    const entry = this.tunnelMux;
+    if (!entry) return;
+    this.tunnelMux = null;
+    entry.mux.close();
+    this.options.onTunnelsChange?.();
+  }
+
   private handleDropped(rpc: RpcPeer, reason: SessionCloseReason): void {
     if (this.updateRpc === rpc) {
       this.handleUpdateSessionDropped(reason);
@@ -745,6 +831,7 @@ export class RemoteHostConnection {
     }
     if (this.rpc !== rpc) return;
     this.rpc = null;
+    this.dropTunnels();
     this.options.onSessionEnded?.(reason);
     if (!this.wanted) {
       this.setStatus('idle', null);

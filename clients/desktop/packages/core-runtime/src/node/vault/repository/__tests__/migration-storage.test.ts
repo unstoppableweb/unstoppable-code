@@ -19,12 +19,20 @@ import {
   VAULT_TOMBSTONE_RETENTION_MS,
 } from '../reconciliation';
 import type { VaultStore, VaultStoreFaults } from '../store';
+import type { VaultIntentDraft } from '../store-records';
+import type { MigrationImportOutcome } from '../migration-storage';
+import type { VaultPutRequest } from '../../../../vault/contracts';
 import {
   storeFolder,
   writeTestHeader,
   type StoreFolder,
 } from './store-fixtures';
 import {
+  COPY_SLOT,
+  copyIdentity,
+  copyImportRequest,
+  copySlotFixture,
+  type CopySlotFixture,
   importRequest,
   migrationFixture,
   type MigrationFixture,
@@ -1405,6 +1413,674 @@ describe('Copilot P1 durable migration persistence contract (inert)', () => {
     expect(await dir.open()).toEqual({
       kind: 'store_unavailable',
       step: 'schema',
+    });
+  });
+});
+
+describe('Per-slot migration journals and copy-slot replace (CAN-8407, inert)', () => {
+  const COPY_ROW = `slot_migration_v1:${COPY_SLOT.id}`;
+  const COPY_MARKER = `slot_migration_format:${COPY_SLOT.id}`;
+  /** Raw vault_meta values, read with the store closed, then reopened. */
+  async function rawMeta(): Promise<Record<string, string>> {
+    const rows: Record<string, string> = {};
+    editDatabase((db) => {
+      for (const row of db
+        .prepare('SELECT key, value FROM vault_meta ORDER BY key')
+        .all()) {
+        rows[String(row.key)] = String(row.value);
+      }
+    });
+    store = await dir.opened();
+    return rows;
+  }
+  /** The copy slot opens an attempt in its own journal, beside Copilot's. */
+  function prepareCopy(
+    storage: ReturnType<typeof copySlotFixture>['copy'],
+    identity:
+      | typeof copyIdentity
+      | { readonly generation: string } = copyIdentity,
+  ): MigrationAttempt {
+    let attempt: MigrationAttempt | undefined;
+    expect(() => {
+      attempt = storage.prepare({ ...copyIdentity, ...identity }, 1);
+    }).not.toThrow();
+    if (!attempt) throw new Error('unreachable');
+    return attempt;
+  }
+  function draft(
+    family: string,
+    key: string,
+    expectedRevision: number | null,
+    entryId = 'entry',
+  ): VaultIntentDraft {
+    return {
+      kind: 'put',
+      family,
+      idempotencyKey: key,
+      entryId,
+      expectedRevision,
+      receipt: new Uint8Array(32),
+    } as const;
+  }
+
+  it("keeps Copilot's journal row byte for byte while a copy slot migrates", async () => {
+    const { attempt } = await imported();
+    const before = await rawMeta();
+    const f = copySlotFixture(store);
+    const copyAttempt = prepareCopy(f.copy);
+    const put = await f.copyWriter.put(
+      copyImportRequest(f.copy.importKey(copyAttempt.id), 'key-generation-1'),
+    );
+    expect(put.kind).toBe('committed');
+    expect(f.copy.reconcile(copyAttempt.id, 1).kind).toBe('committed');
+    const after = await rawMeta();
+    expect(after.copilot_migration_v1).toBe(before.copilot_migration_v1);
+    expect(after.copilot_migration_format).toBe(
+      before.copilot_migration_format,
+    );
+    expect(
+      Object.keys(after).filter((key) => key.includes(COPY_SLOT.id)),
+    ).toEqual([COPY_MARKER, COPY_ROW]);
+    expect(after[COPY_ROW]).not.toContain('key-generation-1');
+    const reopened = copySlotFixture(store);
+    expect(reopened.copilot.read().attempts.map((a) => a.id)).toEqual([
+      attempt.id,
+    ]);
+    expect(reopened.copy.read().attempts.map((a) => a.id)).toEqual([
+      copyAttempt.id,
+    ]);
+  });
+
+  it('refuses a replace intent on Copilot', () => {
+    const f = copySlotFixture(store);
+    const attempt = f.copilot.prepare(migrationIdentity, 1);
+    expect(() =>
+      f.copilot.bindIntent(
+        draft('copilot-account', f.copilot.importKey(attempt.id), 0),
+      ),
+    ).toThrow('Migration import is not admissible.');
+    expect(f.copilot.read().attempts[0]?.disposition).toBe('prepared');
+  });
+
+  it("binds only its own family's intents and ignores another family's use of its prefix", async () => {
+    const f = copySlotFixture(store);
+    const copilotAttempt = f.copilot.prepare(migrationIdentity, 1);
+    const copyAttempt = prepareCopy(f.copy);
+    expect(f.copilot.importKey('x')).toBe('copilot-migration:x');
+    expect(f.copy.importKey('x')).not.toBe('copilot-migration:x');
+    expect(
+      f.copy.bindIntent(
+        draft('copilot-account', f.copilot.importKey(copilotAttempt.id), null),
+      ),
+    ).toBeUndefined();
+    expect(
+      f.copilot.bindIntent(
+        draft(COPY_SLOT.id, f.copy.importKey(copyAttempt.id), null),
+      ),
+    ).toBeUndefined();
+    // An ordinary put in another family may use this slot's key prefix.
+    const foreign = await f.copilotWriter.put({
+      ...importRequest(f.copy.importKey(copyAttempt.id)),
+      label: 'Ordinary Copilot entry',
+    });
+    if (foreign.kind !== 'committed') throw new Error('No ordinary put.');
+    store.close();
+    store = await dir.opened();
+    const g = copySlotFixture(store);
+    expect(g.copy.read().attempts.map((a) => a.id)).toEqual([copyAttempt.id]);
+    expect(
+      (
+        await g.copyWriter.put(
+          copyImportRequest(g.copy.importKey(copyAttempt.id), 'key-1'),
+        )
+      ).kind,
+    ).toBe('committed');
+    const landed = g.copy.reconcile(copyAttempt.id, 1);
+    if (landed.kind !== 'committed') throw new Error('Import not resolved.');
+    // The slot bound its own family's import, never the foreign intent.
+    expect(landed.pin.ref.entryId).not.toBe(foreign.pin.ref.entryId);
+    expect(store.readEntry(foreign.pin.ref.entryId)?.family).toBe(
+      'copilot-account',
+    );
+  });
+
+  it("keeps Copilot's journal MAC domain and binds every other slot's MAC to its slot", async () => {
+    const f = copySlotFixture(store);
+    const empty = {
+      version: 1,
+      vaultId: f.keys.vaultId,
+      revision: 0,
+      head: { epoch: 0, attemptId: null, authority: 'cleared' },
+      attempts: [],
+    } as const;
+    const macOf = (domain: string, payload: string): string =>
+      withVaultSubkey(f.keys, 'receipt', (key) =>
+        createHmac('sha256', key)
+          .update(domain)
+          .update(payload, 'utf8')
+          .digest('hex'),
+      );
+    const envelope = (stored: string): { payload: string; mac: string } => {
+      const value: unknown = JSON.parse(stored);
+      if (
+        typeof value !== 'object' ||
+        value === null ||
+        !('payload' in value) ||
+        !('mac' in value) ||
+        typeof value.payload !== 'string' ||
+        typeof value.mac !== 'string'
+      )
+        throw new Error('Not a journal envelope.');
+      return { payload: value.payload, mac: value.mac };
+    };
+    const copilotRow = envelope(encodeMigrationJournal(f.keys, empty));
+    expect(copilotRow.mac).toBe(
+      macOf('canopy/vault/copilot-migration/v1\0', copilotRow.payload),
+    );
+    const slotEncoded = encodeMigrationJournal(f.keys, empty, COPY_SLOT.id);
+    const slotRow = envelope(slotEncoded);
+    expect(slotRow.mac).toBe(
+      macOf(
+        `canopy/vault/slot-migration/v1\0${COPY_SLOT.id}\0`,
+        slotRow.payload,
+      ),
+    );
+    // Same payload bytes, so only the slot-bound domain tells them apart.
+    expect(slotRow.payload).toBe(copilotRow.payload);
+    expect(() => decodeMigrationJournal(f.keys, slotEncoded)).toThrow();
+    expect(() =>
+      decodeMigrationJournal(
+        f.keys,
+        encodeMigrationJournal(f.keys, empty),
+        COPY_SLOT.id,
+      ),
+    ).toThrow();
+    // A copy-slot row moved into Copilot's key does not authenticate there.
+    prepareCopy(f.copy);
+    const copied = (await rawMeta())[COPY_ROW];
+    editDatabase((db) => {
+      db.prepare('INSERT INTO vault_meta (key, value) VALUES (?, ?)').run(
+        'copilot_migration_v1',
+        copied,
+      );
+      db.prepare('INSERT INTO vault_meta (key, value) VALUES (?, ?)').run(
+        'copilot_migration_format',
+        '1',
+      );
+    });
+    store = await dir.opened();
+    expect(() => copySlotFixture(store).copilot.read()).toThrow(
+      'Migration metadata is unavailable.',
+    );
+  });
+
+  it("fails closed when a copy-slot journal's import revision disagrees with its intent", async () => {
+    const { attempt } = await imported();
+    const f = copySlotFixture(store);
+    const copyAttempt = prepareCopy(f.copy);
+    const put = await f.copyWriter.put(
+      copyImportRequest(f.copy.importKey(copyAttempt.id), 'key-generation-1'),
+    );
+    expect(put.kind).toBe('committed');
+    expect(f.copy.reconcile(copyAttempt.id, 1).kind).toBe('committed');
+    // A validly authenticated journal that claims the import landed at revision 1.
+    const journal = decodeMigrationJournal(
+      f.keys,
+      (await rawMeta())[COPY_ROW] ?? '',
+      COPY_SLOT.id,
+    );
+    const tampered = encodeMigrationJournal(
+      f.keys,
+      {
+        ...journal,
+        attempts: journal.attempts.map((item) =>
+          item.destination
+            ? {
+                ...item,
+                destination: { ...item.destination, importRevision: 1 },
+              }
+            : item,
+        ),
+      },
+      COPY_SLOT.id,
+    );
+    editDatabase((db) =>
+      db
+        .prepare('UPDATE vault_meta SET value = ? WHERE key = ?')
+        .run(tampered, COPY_ROW),
+    );
+    store = await dir.opened();
+    const reopened = copySlotFixture(store);
+    expect(() => reopened.copy.read()).toThrow(
+      'Migration metadata is unavailable.',
+    );
+    expect(reopened.copilot.read().attempts.map((a) => a.id)).toEqual([
+      attempt.id,
+    ]);
+  });
+
+  it('refuses to initialize a header over a store holding only a copy-slot journal', async () => {
+    editDatabase((db) => db.exec('DELETE FROM vault_header'));
+    store = await dir.opened();
+    editDatabase((db) =>
+      db
+        .prepare('INSERT INTO vault_meta (key, value) VALUES (?, ?)')
+        .run(COPY_MARKER, '1'),
+    );
+    expect(await dir.open()).toEqual({
+      kind: 'store_unavailable',
+      step: 'init_state',
+    });
+  });
+
+  // Each case starts from a valid journal and marker and breaks only one.
+  it.each([
+    [
+      'payload',
+      (db: DatabaseSync): void => {
+        db.prepare('UPDATE vault_meta SET value = ? WHERE key = ?').run(
+          'not-a-journal',
+          COPY_ROW,
+        );
+      },
+    ],
+    [
+      'format marker',
+      (db: DatabaseSync): void => {
+        db.prepare('DELETE FROM vault_meta WHERE key = ?').run(COPY_MARKER);
+      },
+    ],
+  ])(
+    "fails closed on a corrupt copy-slot %s without touching Copilot's",
+    async (_case, corrupt) => {
+      const { attempt } = await imported();
+      prepareCopy(copySlotFixture(store).copy);
+      const before = await rawMeta();
+      editDatabase(corrupt);
+      store = await dir.opened();
+      const f = copySlotFixture(store);
+      expect(() => f.copy.read()).toThrow();
+      expect(() => f.copy.prepare(copyIdentity, 1)).toThrow();
+      expect(f.copilot.read().attempts.map((a) => a.id)).toEqual([attempt.id]);
+      const after = await rawMeta();
+      expect(after.copilot_migration_v1).toBe(before.copilot_migration_v1);
+      expect(after.copilot_migration_format).toBe(
+        before.copilot_migration_format,
+      );
+    },
+  );
+
+  it('replaces a copy-slot generation only at its expected revision, and never deletes', async () => {
+    const f = copySlotFixture(store);
+    const first = prepareCopy(f.copy);
+    const created = await f.copyWriter.put(
+      copyImportRequest(f.copy.importKey(first.id), 'key-generation-1'),
+    );
+    expect(created.kind).toBe('committed');
+    const one = f.copy.reconcile(first.id, 1);
+    if (one.kind !== 'committed') throw new Error('Import not resolved.');
+    f.copy.select(first.id, 1);
+    f.copy.recordUse(first.id, 1, {
+      id: 'use-1',
+      pin: one.pin,
+      successorKeys: [],
+    });
+    expect(f.copy.read().attempts[0]?.state).toBe('verified');
+    expect(() => f.copy.authorizeDeletion(first.id, 1, 'delete')).toThrow();
+    // The same generation never opens a second attempt.
+    expect(() => f.copy.prepare(copyIdentity, 1)).toThrow();
+    // A new generation supersedes the verified one in the same epoch.
+    const second = prepareCopy(f.copy, { generation: 'device-id-2' });
+    expect(
+      f.copy.read().attempts.find((a) => a.id === first.id)?.disposition,
+    ).toBe('cancelled');
+    expect(() =>
+      f.copy.bindIntent(
+        // The entry matches, so the stale revision is the only bad input.
+        draft(
+          COPY_SLOT.id,
+          f.copy.importKey(second.id),
+          one.pin.revision + 5,
+          one.pin.ref.entryId,
+        ),
+      ),
+    ).toThrow('Migration import is not admissible.');
+    const replaced = await f.copyWriter.put(
+      copyImportRequest(f.copy.importKey(second.id), 'key-generation-2', {
+        ref: one.pin.ref,
+        expectedRevision: one.pin.revision,
+      }),
+    );
+    expect(replaced.kind).toBe('committed');
+    expect(f.copy.reconcile(second.id, 1)).toMatchObject({
+      kind: 'committed',
+      pin: { ref: one.pin.ref, revision: one.pin.revision + 1 },
+    });
+    store.close();
+    store = await dir.opened();
+    expect(
+      copySlotFixture(store)
+        .copy.read()
+        .attempts.map((a) => [a.id, a.state, a.disposition]),
+    ).toEqual([
+      [first.id, 'verified', 'cancelled'],
+      [second.id, 'imported_unverified', 'committed'],
+    ]);
+  });
+
+  it('lets a new generation replace the entry after a superseded one never imported', async () => {
+    // Provenance bound: an entry no attempt in this slot committed is refused.
+    const other = storeFolder();
+    const otherStore = await other.opened();
+    try {
+      writeTestHeader(otherStore);
+      const g = copySlotFixture(otherStore);
+      prepareCopy(g.copy);
+      expect(
+        (
+          await g.copyWriter.put(
+            copyImportRequest('user-entry-1', 'user-bytes'),
+          )
+        ).kind,
+      ).toBe('committed');
+      expect(() =>
+        g.copy.prepare({ ...copyIdentity, generation: 'device-id-2' }, 1),
+      ).toThrow('Migration destination is not empty.');
+    } finally {
+      otherStore.close();
+      other.remove();
+    }
+    const f = copySlotFixture(store);
+    const first = prepareCopy(f.copy);
+    expect(
+      (
+        await f.copyWriter.put(
+          copyImportRequest(f.copy.importKey(first.id), 'key-generation-1'),
+        )
+      ).kind,
+    ).toBe('committed');
+    const one = f.copy.reconcile(first.id, 1);
+    if (one.kind !== 'committed') throw new Error('Import not resolved.');
+    // The launcher restarts after preparing generation 2, before its put.
+    prepareCopy(f.copy, { generation: 'device-id-2' });
+    const third = prepareCopy(f.copy, { generation: 'device-id-3' });
+    const replaced = await f.copyWriter.put(
+      copyImportRequest(f.copy.importKey(third.id), 'key-generation-3', {
+        ref: one.pin.ref,
+        expectedRevision: one.pin.revision,
+      }),
+    );
+    expect(replaced.kind).toBe('committed');
+    expect(f.copy.reconcile(third.id, 1)).toMatchObject({
+      kind: 'committed',
+      pin: { ref: one.pin.ref, revision: one.pin.revision + 1 },
+    });
+  });
+
+  it("leaves a pre-3a reader's records check and Copilot key set unchanged", async () => {
+    const { attempt } = await imported();
+    const before = await rawMeta();
+    const f = copySlotFixture(store);
+    const copyAttempt = prepareCopy(f.copy);
+    expect(
+      (
+        await f.copyWriter.put(
+          copyImportRequest(f.copy.importKey(copyAttempt.id), 'key-gen-1'),
+        )
+      ).kind,
+    ).toBe('committed');
+    // develop 486d941fd1c's hasRecords() and journal read, verbatim.
+    const PRE_3A_HAS_RECORDS = `SELECT (EXISTS (SELECT 1 FROM vault_entries)
+        OR EXISTS (SELECT 1 FROM vault_intents)
+        OR EXISTS (SELECT 1 FROM vault_tombstones)
+        OR EXISTS (SELECT 1 FROM vault_meta WHERE key IN ('copilot_migration_v1', 'copilot_migration_format', 'copilot_authority_v1', 'copilot_authority_format'))
+        OR EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'vault_intents')) AS n`;
+    const PRE_3A_JOURNAL =
+      'SELECT key, value FROM vault_meta WHERE key IN (?, ?)';
+    let records: unknown;
+    let journal: unknown;
+    editDatabase((db) => {
+      records = db.prepare(PRE_3A_HAS_RECORDS).get()?.n;
+      journal = db
+        .prepare(PRE_3A_JOURNAL)
+        .all('copilot_migration_v1', 'copilot_migration_format');
+    });
+    store = await dir.opened();
+    expect(records).toBe(1);
+    expect(journal).toEqual([
+      {
+        key: 'copilot_migration_format',
+        value: before.copilot_migration_format,
+      },
+      { key: 'copilot_migration_v1', value: before.copilot_migration_v1 },
+    ]);
+    expect(store.header).not.toBeNull();
+    expect(
+      migrationFixture(store)
+        .migration.read()
+        .attempts.map((a) => [a.id, a.state]),
+    ).toEqual([[attempt.id, 'imported_unverified']]);
+  });
+
+  /** Commits generation 1, so the next generation's import is a replace. */
+  async function committedCopy(
+    f: CopySlotFixture,
+  ): Promise<Extract<MigrationImportOutcome, { kind: 'committed' }>> {
+    const first = prepareCopy(f.copy);
+    expect(
+      (
+        await f.copyWriter.put(
+          copyImportRequest(f.copy.importKey(first.id), 'key-generation-1'),
+        )
+      ).kind,
+    ).toBe('committed');
+    const one = f.copy.reconcile(first.id, 1);
+    if (one.kind !== 'committed') throw new Error('Import not resolved.');
+    return one;
+  }
+
+  it('recovers a copy replace whose commit failed: the same generation re-sends, then a new one imports', async () => {
+    let interrupted = false;
+    const f = copySlotFixture(store, {
+      holdPut: () =>
+        interrupted
+          ? Promise.reject(new Error('interrupted replace'))
+          : Promise.resolve(),
+    });
+    const one = await committedCopy(f);
+    const second = prepareCopy(f.copy, { generation: 'device-id-2' });
+    const resend = (): VaultPutRequest =>
+      copyImportRequest(f.copy.importKey(second.id), 'key-generation-2', {
+        ref: one.pin.ref,
+        expectedRevision: one.pin.revision,
+      });
+    interrupted = true;
+    expect((await f.copyWriter.put(resend())).kind).toBe('unavailable');
+    interrupted = false;
+    store.close();
+    store = await dir.opened();
+    const g = copySlotFixture(store);
+    // The entry still sits at the replace's base revision: not committed.
+    expect(g.copy.reconcile(second.id, 1)).toEqual({
+      kind: 'not_committed',
+      entryId: one.pin.ref.entryId,
+    });
+    expect((await g.copyWriter.put(resend())).kind).toBe('committed');
+    const two = g.copy.reconcile(second.id, 1);
+    expect(two).toMatchObject({
+      kind: 'committed',
+      pin: { ref: one.pin.ref, revision: one.pin.revision + 1 },
+    });
+    if (two.kind !== 'committed') throw new Error('Replace not resolved.');
+    const third = prepareCopy(g.copy, { generation: 'device-id-3' });
+    expect(
+      (
+        await g.copyWriter.put(
+          copyImportRequest(g.copy.importKey(third.id), 'key-generation-3', {
+            ref: two.pin.ref,
+            expectedRevision: two.pin.revision,
+          }),
+        )
+      ).kind,
+    ).toBe('committed');
+    expect(g.copy.reconcile(third.id, 1)).toMatchObject({
+      kind: 'committed',
+      pin: { ref: one.pin.ref, revision: one.pin.revision + 2 },
+    });
+  });
+
+  it.each(['create', 'replace'] as const)(
+    'retires a failed %s when a new generation supersedes it, so it never replays',
+    async (operation) => {
+      let interrupted = false;
+      const f = copySlotFixture(store, {
+        holdPut: () =>
+          interrupted
+            ? Promise.reject(new Error('interrupted import'))
+            : Promise.resolve(),
+      });
+      const base = operation === 'replace' ? await committedCopy(f) : null;
+      const stale = prepareCopy(f.copy, { generation: 'device-id-2' });
+      const staleRequest = (): VaultPutRequest =>
+        copyImportRequest(
+          f.copy.importKey(stale.id),
+          'stale-key',
+          base
+            ? { ref: base.pin.ref, expectedRevision: base.pin.revision }
+            : undefined,
+        );
+      interrupted = true;
+      expect((await f.copyWriter.put(staleRequest())).kind).toBe('unavailable');
+      interrupted = false;
+      expect(f.copy.reconcile(stale.id, 1).kind).toBe('not_committed');
+      const next = prepareCopy(f.copy, { generation: 'device-id-3' });
+      expect(store.findIntent(COPY_SLOT.id, f.copy.importKey(stale.id))).toBe(
+        null,
+      );
+      expect(
+        (
+          await f.copyWriter.put(
+            copyImportRequest(
+              f.copy.importKey(next.id),
+              'key-generation-3',
+              base
+                ? { ref: base.pin.ref, expectedRevision: base.pin.revision }
+                : undefined,
+            ),
+          )
+        ).kind,
+      ).toBe('committed');
+      const landed = f.copy.reconcile(next.id, 1);
+      if (landed.kind !== 'committed') throw new Error('Import not resolved.');
+      // This process's readers see only the new generation's entry, open.
+      const live = [...f.view.entries.values()].filter(
+        (entry) => entry.family === COPY_SLOT.id,
+      );
+      expect(live.map((entry) => [entry.entryId, entry.closure])).toEqual([
+        [landed.pin.ref.entryId, 'open'],
+      ]);
+      // The retired generation never lands: not in this process, not after a reopen.
+      expect((await f.copyWriter.put(staleRequest())).kind).not.toBe(
+        'committed',
+      );
+      store.close();
+      store = await dir.opened();
+      const g = copySlotFixture(store);
+      expect((await g.copyWriter.put(staleRequest())).kind).not.toBe(
+        'committed',
+      );
+      expect(
+        store.listEntries().filter((e) => e.family === COPY_SLOT.id),
+      ).toHaveLength(1);
+      expect(g.copy.resolve(stale.id)).toEqual({ kind: 'retired' });
+      expect(g.copy.reconcile(next.id, 1)).toEqual(landed);
+    },
+  );
+
+  it('never replaces family bytes the slot did not write, even on a same-generation retry', async () => {
+    const f = copySlotFixture(store);
+    const one = await committedCopy(f);
+    const second = prepareCopy(f.copy, { generation: 'device-id-2' });
+    // An ordinary put lands after prepare, before the generation's import.
+    const foreign = await f.copyWriter.put(
+      copyImportRequest('ordinary-replace', 'foreign-bytes', {
+        ref: one.pin.ref,
+        expectedRevision: one.pin.revision,
+      }),
+    );
+    if (foreign.kind !== 'committed') throw new Error('No ordinary put.');
+    expect(() =>
+      f.copy.bindIntent(
+        draft(
+          COPY_SLOT.id,
+          f.copy.importKey(second.id),
+          foreign.pin.revision,
+          one.pin.ref.entryId,
+        ),
+      ),
+    ).toThrow('Migration import is not admissible.');
+    expect(
+      (
+        await f.copyWriter.put(
+          copyImportRequest(f.copy.importKey(second.id), 'key-generation-2', {
+            ref: foreign.pin.ref,
+            expectedRevision: foreign.pin.revision,
+          }),
+        )
+      ).kind,
+    ).not.toBe('committed');
+    expect(store.readEntry(one.pin.ref.entryId)?.revision).toBe(
+      foreign.pin.revision,
+    );
+    expect(() =>
+      f.copy.prepare({ ...copyIdentity, generation: 'device-id-3' }, 1),
+    ).toThrow('Migration destination is not empty.');
+  });
+
+  it('forgets a retired replace whose commit was uncertain, so the next one lands in the same process', async () => {
+    // Counts the commits to let through; at 0 the next commit's sync fails.
+    let commitsBeforeFault = -1;
+    store.close();
+    store = await dir.opened({
+      sync: (commit) => {
+        if (commitsBeforeFault === 0) {
+          commitsBeforeFault = -1;
+          throw new Error('sync fault');
+        }
+        if (commitsBeforeFault > 0) commitsBeforeFault -= 1;
+        commit();
+      },
+    });
+    const f = copySlotFixture(store);
+    const one = await committedCopy(f);
+    const replace = (key: string, bytes: string): VaultPutRequest =>
+      copyImportRequest(key, bytes, {
+        ref: one.pin.ref,
+        expectedRevision: one.pin.revision,
+      });
+    const stale = prepareCopy(f.copy, { generation: 'device-id-2' });
+    // The intent lands; the entry commit after it is uncertain.
+    commitsBeforeFault = 1;
+    expect(
+      (await f.copyWriter.put(replace(f.copy.importKey(stale.id), 'stale')))
+        .kind,
+    ).toBe('outcome_unknown');
+    expect(store.reopen()).toBe(true);
+    expect(f.copy.reconcile(stale.id, 1)).toEqual({
+      kind: 'not_committed',
+      entryId: one.pin.ref.entryId,
+    });
+    const next = prepareCopy(f.copy, { generation: 'device-id-3' });
+    expect(
+      (
+        await f.copyWriter.put(
+          replace(f.copy.importKey(next.id), 'key-generation-3'),
+        )
+      ).kind,
+    ).toBe('committed');
+    expect(f.copy.reconcile(next.id, 1)).toMatchObject({
+      kind: 'committed',
+      pin: { ref: one.pin.ref, revision: one.pin.revision + 1 },
     });
   });
 });

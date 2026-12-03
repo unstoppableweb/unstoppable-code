@@ -221,21 +221,15 @@ export async function requireOrgDefaultChatsEligibility(
 }
 
 /**
- * Nothing listed to open (CAN-8420): refuse, classified, before any Work
- * Entry request. An organization's Chats may still be provisioning, so its
- * not-ready notice shows; when main's provisioning publishes it, the projects
- * reload it sends shows it in Home, and the page opens it on Try again or its
- * next initialize. Personal's is missing only while its read or provisioning
- * is refused, which the background-service notice covers. Nothing here waits,
- * so a refusal never acts after a context switch.
+ * An organization's Chats default is not listed (CAN-8420): refuse,
+ * classified, before any Work Entry request. It may still be provisioning, so
+ * its not-ready notice shows; when main's provisioning publishes it, the
+ * projects reload it sends shows it in Home, and the page opens it on Try
+ * again or its next initialize. Nothing here waits, so a refusal never acts
+ * after a context switch. Personal's default is never refused here
+ * (CAN-8687): initialize opens it unlisted.
  */
 function refuseUnlistedContextDefault(contextDefaultId: string): Error {
-  if (!isOrgDefaultCoworkWorkspaceId(contextDefaultId)) {
-    return classifyError(
-      new CoworkProjectNotListedError(contextDefaultId),
-      'external.service_unavailable',
-    );
-  }
   const unavailable = new OrgDefaultChatsUnavailableError(contextDefaultId);
   // As in createWorkEntryInProject: the organization's Chats is the active
   // destination, so its notice and Try again show instead of Personal's.
@@ -622,7 +616,8 @@ interface StandaloneChatState {
   /**
    * New chat tab within the ACTIVE Work Entry. Reuses the entry's empty
    * active tab instead of creating a duplicate. CoworkTopBar's New-chat
-   * button routes here.
+   * button routes here. A Bot's Primary scope holds only its Primary, so
+   * there the new chat is a new Task (CAN-8682).
    */
   startNewChat: () => Promise<void>;
   dismissColdStart: () => void;
@@ -815,6 +810,23 @@ export function getSidebarProjectEntries(
     return state.workEntries;
   }
   return state.sidebarEntriesByProject[projectId] ?? [];
+}
+
+/**
+ * Whether the shown Work Entry still loads its tabs for the first time. A
+ * page shows it loading instead of its grid (CAN-6754): a grid that mounts
+ * first hydrates the default layout, and the entry's tabs then land in it as
+ * a change the layout records as the person's own. That marks an untouched
+ * new entry customized, so main never reuses it for the next New chat
+ * (CAN-8689).
+ */
+export function selectActiveWorkEntryLoading(
+  state: Pick<StandaloneChatState, 'activeWorkEntryId' | 'loadingWorkEntryId'>,
+): boolean {
+  return (
+    state.loadingWorkEntryId !== null &&
+    state.loadingWorkEntryId === state.activeWorkEntryId
+  );
 }
 
 let switchChatProjectRequestId = 0;
@@ -1103,8 +1115,18 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           // left active by its refusal before a context switch is not this
           // context's to open.
           const contextDefaultId = currentDefaultCoworkWorkspaceId();
+          // Personal's default opens even unlisted, as before CAN-8420: during
+          // an outage main may still hold it from an earlier read, and a Home
+          // send must reach it (CAN-7258, CAN-8687). When main has not
+          // registered it, its classified refusal answers instead.
+          const opensUnlisted = (projectId: string): boolean =>
+            projectId === DEFAULT_COWORK_WORKSPACE_ID &&
+            contextDefaultId === DEFAULT_COWORK_WORKSPACE_ID;
+          const opens = (projectId: string): boolean =>
+            isListedChatProject(get().chatProjects, projectId) ||
+            opensUnlisted(projectId);
           if (
-            !isListedChatProject(get().chatProjects, activeProjectId) ||
+            !opens(activeProjectId) ||
             (preferredProject === undefined &&
               get().orgDefaultChatsError?.projectId === activeProjectId &&
               activeProjectId !== contextDefaultId)
@@ -1112,7 +1134,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             // As loadChatProjects falls back, so no other context's project
             // or notice stays active.
             set({ activeChatProjectId: contextDefaultId });
-            if (!isListedChatProject(get().chatProjects, contextDefaultId))
+            if (!opens(contextDefaultId))
               throw refuseUnlistedContextDefault(contextDefaultId);
             continue;
           }
@@ -1200,8 +1222,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // Fall back to the context's catch-all only when it is listed: main
       // refuses Work Entry reads for an id no read registered (CAN-8420).
       // With neither listed (a degraded startup handoff on a fresh root, or
-      // an organization's Chats still provisioning) the id stays, and
-      // initialize opens nothing until a list delivers one.
+      // an organization's Chats still provisioning) the id stays; initialize
+      // then opens Personal's default anyway (CAN-8687) or refuses an
+      // organization's until a list delivers it.
       const contextDefaultId = currentDefaultCoworkWorkspaceId();
       const activeChatProjectId =
         !isListedChatProject(chatProjects, currentActiveId) &&
@@ -2329,7 +2352,13 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       await chatStore.ensureModelDefaultsLoaded();
 
       const entryId = get().activeWorkEntryId;
-      if (entryId === null) {
+      // A Bot's Primary scope holds only its Primary: main refuses any other
+      // tab there for every Bot (`assertBotChatScope`), so a draft would show
+      // "Chat not created" and then vanish on click (CAN-8682). The Bot's new
+      // chat is a new Task instead, as its New chat and New work entry make.
+      const inBotPrimaryScope =
+        entryId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(activeProjectId);
+      if (entryId === null || inBotPrimaryScope) {
         // No entry selected yet — creating one yields a fresh empty tab,
         // which IS the new chat.
         await get().createWorkEntry();

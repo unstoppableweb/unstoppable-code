@@ -4,8 +4,11 @@ import type {
   RemoteControlAskUserQuestion,
   RemoteControlAskUserQuestionAnswer,
 } from '@canopy/protocol/remote-control/shell';
+import type { CanopyCapabilities } from '@canopy/app-core';
 import { useChatSurfaceScope } from '@/stores/chat/surface-store';
 import { useChatStore } from '@/stores/chatStore';
+import { PairedQuestionAnswerRefusedError } from '@/stores/chat/paired-computer';
+import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import {
   useQuestionPrompt,
   type QuestionPromptState,
@@ -35,6 +38,12 @@ export interface ComposerQuestionPrompt {
   readonly errorKind: 'submit' | 'dismiss' | null;
   readonly disconnected: boolean;
   readonly plainTextQuestion: boolean;
+  /**
+   * Why this question can't be answered here, shown in place of its
+   * answers: no answers in this scope, a secret this scope can't enter, or
+   * the paired computer's refusal (CAN-8566).
+   */
+  readonly readOnlyHint: string | undefined;
   readonly skip: () => void;
   /** Re-sends the last answers or skip after a delivery failure. */
   readonly retry: () => void;
@@ -85,7 +94,11 @@ interface FailedDelivery {
   readonly requestId: string;
   readonly kind: 'submit' | 'dismiss';
   readonly send: () => Promise<unknown>;
+  /** The paired computer's reason for refusing it; no retry is offered. */
+  readonly refusal?: string | undefined;
 }
+
+const ANSWER_ELSEWHERE_HINT = 'Answer on the paired computer.';
 
 /**
  * Connects a pending question to the composer's question prompt: the
@@ -101,11 +114,14 @@ export function useComposerQuestionPrompt(
   onDeliveryChange: (requestId: string, retained: boolean) => void,
   delivery: ComposerQuestionDelivery | undefined,
   liveRequestIds: ReadonlySet<string>,
-  projectId?: string,
+  projectId: string | undefined,
+  capabilities: Pick<
+    CanopyCapabilities,
+    'chatQuestionAnswer' | 'chatSecretAnswers'
+  >,
 ): ComposerQuestionPrompt {
   const answerChatQuestion = useChatStore((s) => s.answerMcpQuestionAndWait);
   const dismissChatQuestion = useChatStore((s) => s.dismissMcpQuestionAndWait);
-  const answerQuestion = delivery?.answer ?? answerChatQuestion;
   const dismissQuestion = delivery?.dismiss ?? dismissChatQuestion;
   const disconnected = useChatSurfaceScope()?.disconnected === true;
   const [busy, setBusy] = useState<'answer' | 'dismiss' | null>(null);
@@ -133,12 +149,12 @@ export function useComposerQuestionPrompt(
 
   const deliver = useCallback(
     (attempt: FailedDelivery): void => {
-      const record = (failed: boolean): void =>
+      const record = (failed: boolean, refusal?: string): void =>
         setFailures((previous) => {
           const keep = failed && live.current.has(attempt.requestId);
           if (!keep && !previous.has(attempt.requestId)) return previous;
           const next = new Map(previous);
-          if (keep) next.set(attempt.requestId, attempt);
+          if (keep) next.set(attempt.requestId, { ...attempt, refusal });
           else next.delete(attempt.requestId);
           return next;
         });
@@ -148,7 +164,14 @@ export function useComposerQuestionPrompt(
       void attempt
         .send()
         .then(() => onDeliveryChange(attempt.requestId, false))
-        .catch(() => record(true))
+        .catch((error: unknown) =>
+          record(
+            true,
+            error instanceof PairedQuestionAnswerRefusedError
+              ? error.message
+              : undefined,
+          ),
+        )
         .finally(() => setBusy(null));
     },
     [onDeliveryChange],
@@ -160,10 +183,21 @@ export function useComposerQuestionPrompt(
       deliver({
         requestId,
         kind: 'submit',
-        send: () => answerQuestion(requestId, answers),
+        // Sent at the press (and its retry's), under the fence it mints: a
+        // paired computer's answer is held to the pairing (CAN-8566).
+        send: () =>
+          delivery !== undefined
+            ? delivery.answer(requestId, answers)
+            : answerChatQuestion(
+                requestId,
+                answers,
+                projectId === undefined
+                  ? undefined
+                  : mintFenceTokenFor(projectId),
+              ),
       });
     },
-    [answerQuestion, deliver, requestId],
+    [answerChatQuestion, deliver, delivery, projectId, requestId],
   );
 
   const prompt = useQuestionPrompt({
@@ -195,12 +229,19 @@ export function useComposerQuestionPrompt(
     projectId,
     pending?.requestId,
   );
+  const readOnlyHint =
+    capabilities.chatQuestionAnswer !== true ||
+    (capabilities.chatSecretAnswers !== true &&
+      pending?.questions.some((question) => question.secret === true) === true)
+      ? ANSWER_ELSEWHERE_HINT
+      : activeFailure?.refusal;
   return {
     prompt,
     busy,
     errorKind,
     disconnected,
     plainTextQuestion,
+    readOnlyHint,
     skip,
     retry,
   };

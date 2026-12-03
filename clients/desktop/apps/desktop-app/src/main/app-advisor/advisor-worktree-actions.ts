@@ -16,6 +16,7 @@ import type {
   WorktreeData,
   WorktreeEffectiveOverrides,
 } from '@canopy/desktop-shared/types';
+import type { TaskMonitoringReceipt } from '@canopy/agent-actions/families/projects/receipts';
 import type { AgentChatWorktreeResult } from '../lib/agent-chat-worktree';
 
 /*
@@ -88,7 +89,14 @@ export interface AdvisorWorktreeActionHost {
     baseWorktreeId?: string;
     baseBranch?: string;
     idempotencyKey: string;
-  }): Promise<AgentChatWorktreeResult>;
+  }): Promise<
+    | AgentChatWorktreeResult
+    | {
+        status: 'created';
+        worktreeId: string;
+        monitoring: TaskMonitoringReceipt;
+      }
+  >;
   isSplitLocked(projectId: string, worktreeId: string): boolean;
   /** The fix-chat launchers show the new chat in the main window and need it. */
   hasMainWindow(): boolean;
@@ -301,7 +309,12 @@ async function createWorktree(
     await host.selectWorktree(action.workspaceId, created.worktreeId);
   return {
     ok: true,
-    result: { workspaceId: action.workspaceId, worktreeId: created.worktreeId },
+    result: {
+      workspaceId: action.workspaceId,
+      worktreeId: created.worktreeId,
+      // CAN-8697: a Bot's worktree carries its creator mark and monitor.
+      ...('monitoring' in created ? { monitoring: created.monitoring } : {}),
+    },
   };
 }
 

@@ -32,6 +32,7 @@ export interface WorkflowEditGuard {
   readonly prompt: WorkflowEditUnsavedPrompt | null;
   /** Why the last save from the prompt failed. */
   readonly error: string | null;
+  readonly clearError: () => void;
   /** Navigates without asking: Delete and post-save navigations. */
   readonly runWithoutNavigationGuard: <T>(fn: () => T) => T;
 }
@@ -175,6 +176,7 @@ export function useWorkflowEditGuard({
     canLeaveNow,
     prompt,
     error: guard.error,
+    clearError: guard.clearError,
     runWithoutNavigationGuard,
   };
 }

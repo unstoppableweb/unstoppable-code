@@ -514,6 +514,17 @@ describe('handshake interop with the desktop', () => {
       if (method === 'legacy-refusal') {
         return Promise.reject(new RpcPublicError('Legacy refusal.'));
       }
+      if (method === 'never-refusal') {
+        return Promise.reject(
+          Object.assign(new RpcPublicError('Never refusal.'), {
+            operationFailure: {
+              status: 'unavailable',
+              code: 'private-provider-detail',
+              retry: { kind: 'never' },
+            },
+          }),
+        );
+      }
       return Promise.resolve({ method, params });
     };
     const desktopEvents: unknown[] = [];
@@ -593,7 +604,24 @@ describe('handshake interop with the desktop', () => {
       const rejection = await shown(method);
       expect(rejection).toMatchObject({ legacy: `RpcRemoteError: ${legacy}` });
       expect(rejection).not.toHaveProperty('appError');
+      expect(rejection).not.toHaveProperty('operationFailure');
     }
+    // The controller carries the host's status and retry advice (CAN-8603)
+    // with unknown effects, since effects and codes never cross. After-refresh
+    // advice arrives without its resource, so it is dropped.
+    expect(await shown('never-refusal')).toEqual({
+      v: 1,
+      legacy: 'RpcRemoteError: Never refusal.',
+      operationFailure: {
+        status: 'unavailable',
+        retry: { kind: 'never' },
+        effects: 'unknown',
+      },
+    });
+    expect(await shown('typed-refusal')).toEqual({
+      v: 1,
+      legacy: 'RpcRemoteError: Safe refusal.',
+    });
     // One main record per catalog code: the editor and restart refusals.
     expect(report).toHaveBeenCalledTimes(2);
     report.mockRestore();
@@ -1957,6 +1985,7 @@ it("carries a bridged failure's app error code over remote-bridge:result", async
       isAuthorized: () => true,
       oneWindow: false,
       readsSendRefusal: true,
+      holdOwner: 'remote-session:test',
     });
     await expect(bridge.invoke('pipelines:send', [])).rejects.toMatchObject({
       name: 'RpcPublicError',

@@ -157,7 +157,9 @@ export class ReadAloudService {
 
   /** The window played the session's last sentence. */
   played(owner: ReadAloudOwner, sessionId: string): void {
-    this.stop(owner, sessionId);
+    const session = this.session;
+    if (session?.owner.id === owner.id && session.sessionId === sessionId)
+      this.end(session, { state: 'finished' });
   }
 
   /**
@@ -274,6 +276,10 @@ export class ReadAloudService {
       (started) => {
         started.onEvent((event) => {
           if (event.type !== 'error') return;
+          // The worker still sends the window an empty `end` for a sentence
+          // it couldn't synthesize, so the reply skips it and keeps going.
+          // Only the engine exiting or failing to load ends a reply.
+          if (event.code === 'synthesis_failed') return;
           const session = this.session;
           // A sentence of an earlier session failing doesn't end this one.
           if (event.epoch !== undefined && event.epoch !== session?.epoch)

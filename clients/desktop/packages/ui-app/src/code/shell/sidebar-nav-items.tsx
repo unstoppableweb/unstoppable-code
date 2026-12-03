@@ -11,8 +11,6 @@ import {
   CustomizeIcon,
   FeedIcon,
   HistoryIcon,
-  KanbanIcon,
-  LayoutDashboardIcon,
   RemoteControlIcon,
   ShareIcon,
   WorkflowsIcon,
@@ -75,16 +73,6 @@ export function getSidebarNavItemDefs(
       key: 'feed',
       label: 'Feed',
       icon: <FeedIcon size={iconSize} />,
-    },
-    overview: {
-      key: 'overview',
-      label: 'Overview',
-      icon: <LayoutDashboardIcon size={iconSize} />,
-    },
-    kanban: {
-      key: 'kanban',
-      label: 'Kanban',
-      icon: <KanbanIcon size={iconSize} />,
     },
     statistics: {
       key: 'statistics',

@@ -420,7 +420,13 @@ const navigationPageSchema = z.enum(NAVIGATION_PAGE_MAP);
  * the only page the dispatcher accepts a `tab` on.
  */
 const GO_TO_PAGE_LEGACY_TAB_ALIAS = 'workflows';
-const goToPageSchema = navigationPageSchema;
+// The retired Overview and Kanban pages open their nearest successors, so
+// stored prompts keep working; the advertised enum leaves them out.
+const goToPageSchema = z.preprocess(
+  (value) =>
+    value === 'overview' ? 'home' : value === 'kanban' ? 'main' : value,
+  navigationPageSchema,
+);
 
 const settingsSectionSchema = z.enum([
   'canopy',
@@ -1365,6 +1371,11 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('workspace.create_multi_repo'),
     name: z.string().trim().min(1).max(ORG_PROJECT_LIMITS.nameLength),
+  }),
+  z.object({
+    type: z.literal('workspace.create_code_project'),
+    name: z.string().trim().min(1).max(ORG_PROJECT_LIMITS.nameLength),
+    folderPath: z.string().trim().min(1).optional(),
   }),
   z.object({
     type: z.literal('workspace.add_repo'),

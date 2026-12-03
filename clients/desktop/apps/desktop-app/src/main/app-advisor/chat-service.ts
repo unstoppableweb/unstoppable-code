@@ -862,6 +862,11 @@ export async function dispatchAppAdvisorChatMessage(
     >();
     let codexRootThreadId = request.sdkSessionId;
     let eventCommitTail = Promise.resolve();
+    // Commits this send's `:accepted` receipt and its chat start.
+    let commitAcceptance: (() => Promise<void>) | undefined;
+    // Set once a remote send is handed off: its acceptance, retried before
+    // each provider event until it lands, so it precedes the turn's output.
+    let acceptanceAfterHandoff: (() => Promise<void>) | undefined;
     const retainedObservation = advisorChatObservations.get(request.chatId);
     let observation =
       isDeferredToolsReloadContinuation &&
@@ -1087,6 +1092,12 @@ export async function dispatchAppAdvisorChatMessage(
             eventSequence += 1;
             eventCommitTail = eventCommitTail
               .then(async () => {
+                await acceptanceAfterHandoff?.().catch((error: unknown) =>
+                  logMainProcessError(
+                    'Failed to commit a remote Bot acceptance before a provider event',
+                    error,
+                  ),
+                );
                 const providerRunClassification = classifyProviderRunEvent(
                   providerEvent,
                   {
@@ -1622,27 +1633,26 @@ export async function dispatchAppAdvisorChatMessage(
         request.userMessageId,
         occurredAt,
       );
-      const accepted = await chatStateService.ingestProviderEvent({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-        data: {
-          type: 'canopy_user_prompt_accepted',
-          canopy_turn_user_message_id: request.userMessageId,
-        },
-        mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
-        providerType,
-        turnUserMessageId: request.userMessageId,
-        // A send refused here leaves no receipt, so a replay is not taken as
-        // accepted; the queue's refusal then settles its prompt.
-        ...pairingCheckAtPublish(options.canCommit),
-      });
-      if (accepted && observation) {
+      const acceptedObservation = observation;
+      commitAcceptance = async (): Promise<void> => {
+        const accepted = await chatStateService.ingestProviderEvent({
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+          data: {
+            type: 'canopy_user_prompt_accepted',
+            canopy_turn_user_message_id: request.userMessageId,
+          },
+          mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
+          providerType,
+          turnUserMessageId: request.userMessageId,
+        });
+        if (!accepted || !acceptedObservation) return;
         inputObservations.set(
-          observation.sourceInputId,
-          Promise.resolve(observation),
+          acceptedObservation.sourceInputId,
+          Promise.resolve(acceptedObservation),
         );
-        advisorChatObservations.set(request.chatId, observation);
+        advisorChatObservations.set(request.chatId, acceptedObservation);
         try {
           if (
             await chatStateService.claimNewChatStarted({
@@ -1650,17 +1660,17 @@ export async function dispatchAppAdvisorChatMessage(
               worktreeId: request.worktreeId,
               chatId: request.chatId,
               sourceInputId: request.userMessageId,
-              occurredAt: observation.sourceInputAcceptedAt,
+              occurredAt: acceptedObservation.sourceInputAcceptedAt,
             })
           ) {
             await getAppAdvisorWatcherService().handleCanonicalChatStartedEvent(
               {
                 kind: 'started',
-                eventId: `canonical-chat:${stableHash(observation.address)}:${request.userMessageId}:started`,
-                address: observation.address,
-                evidence: observation.evidence,
-                sourceInputId: observation.sourceInputId,
-                occurredAt: observation.sourceInputAcceptedAt,
+                eventId: `canonical-chat:${stableHash(acceptedObservation.address)}:${request.userMessageId}:started`,
+                address: acceptedObservation.address,
+                evidence: acceptedObservation.evidence,
+                sourceInputId: acceptedObservation.sourceInputId,
+                occurredAt: acceptedObservation.sourceInputAcceptedAt,
                 observedAt: new Date(Date.now()).toISOString(),
               },
             );
@@ -1671,7 +1681,11 @@ export async function dispatchAppAdvisorChatMessage(
             error,
           );
         }
-      }
+      };
+      // A remote send is accepted only once its handoff passes the pairing
+      // check (CAN-8594): a refused handoff leaves no receipt, so a same-id
+      // retry is delivered. A local send is accepted here, as before.
+      if (options.canCommit === undefined) await commitAcceptance();
     }
     const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
       request,
@@ -1746,6 +1760,30 @@ export async function dispatchAppAdvisorChatMessage(
         );
       });
       turnRun.accepted();
+      const remoteAcceptance =
+        options.canCommit === undefined ? undefined : commitAcceptance;
+      if (remoteAcceptance) {
+        // Handed off, so it is committed with no further check. A crash
+        // before it lands leaves a retry that sends the prompt again, the
+        // same tradeoff as the worktree and cowork sends.
+        let landed: Promise<void> | undefined;
+        acceptanceAfterHandoff = (): Promise<void> => {
+          if (!landed) {
+            const attempt = remoteAcceptance();
+            landed = attempt;
+            void attempt.catch(() => {
+              if (landed === attempt) landed = undefined;
+            });
+          }
+          return landed;
+        };
+        void acceptanceAfterHandoff().catch((error: unknown) =>
+          logMainProcessError(
+            'Failed to commit a remote Bot acceptance',
+            error,
+          ),
+        );
+      }
     } catch (error) {
       clearPresentationTurn(
         presentationChatKey(presentationOrigin),

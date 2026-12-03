@@ -15,6 +15,8 @@ import {
   revalidateAgentSenderRequest,
   revalidateAgentSteeringActor,
   isAgentSenderContextError,
+  isWorkflowAuthorLookupUnavailable,
+  workflowSteerPendingError,
   AgentSenderContextError,
   agentSendTargetReadiness,
 } from '../agent-messaging/sender-context';
@@ -54,7 +56,7 @@ import type {
   PersistedPendingQuestion,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import type { ChatScopeKey } from './chat-state-contracts';
+import type { ChatMutationOptions, ChatScopeKey } from './chat-state-contracts';
 import type { CanonicalChatState } from './chat-state-reducer';
 import type { AgentSession, SteeringTarget } from '../agents/types';
 import {
@@ -74,6 +76,7 @@ import {
 import { buildAutomationInfoMessage } from './automation-info-message';
 import { reopenAsyncQuestionMutations } from './async-question-reopen';
 import { isGeneratedInputRequest } from './chat-input-request-kind';
+import { isChatScopeDeletingError } from './chat-scope-lifecycle';
 import {
   readSteeringApproval,
   steeringTurnApproval,
@@ -100,9 +103,12 @@ import {
   inputSettingsKey,
   isInputLedger,
   isHistoryCandidate,
+  isSteerRestoreIntent,
   observeInputDelivery,
   restoreInputLedger,
   resolveInputHistoryNotDelivered,
+  STEER_REQUEUE_INTENT,
+  STEER_RESTORE_INTENT,
   type ChatPickupVerdict,
   type InputDeliveryObservation,
   type InputHistoryVerdict,
@@ -120,6 +126,20 @@ type Receipt = {
     ChatCommandEnvelope['command'],
     { type: 'chat.steer_queued_message' }
   >['agentSteeringActor'];
+};
+
+type SteerClaim = Receipt & {
+  commandAttempt?: number;
+  queuedMessageId?: string;
+  queueRevision?: number;
+  precedingQueueIds?: string[];
+};
+type CommandReceipt = NonNullable<ChatMutationOptions['commandResult']>;
+
+type SteerRefusalReceipt = Pick<Receipt, 'commandId'> & {
+  outcome: 'not_found';
+  reason: string;
+  workflowSteerRefusal: 'agent_origin_unavailable';
 };
 
 /** How a settled attempt is recorded: the outcome plus its refusal or failure. */
@@ -144,6 +164,8 @@ interface HistoryResolutionFence {
   currentAttemptId: string;
   epoch: number;
   matched: boolean;
+  /** The pairing check of the remote action that triggered it (CAN-8712). */
+  canCommit?: ChatPairingCheck;
 }
 
 interface HistoryReadResults {
@@ -156,6 +178,13 @@ interface HistoryReadResults {
 const MAX_RECORDED_OUTCOMES = 4096;
 const MAX_HISTORY_ATTEMPTS_PER_PASS = 50;
 const PROCESS_STARTED_AT = Date.now();
+/** How a queue intent's restore ended; 'held' means the queue retries it. */
+type QueueRestore = 'restored' | 'revoked' | 'held';
+/** A refused steer's restore the queue still owes: it can still deliver (CAN-8517). */
+const heldSteerRestore = (row: InputRow | undefined): boolean =>
+  row?.state === 'cancelled' &&
+  row.queueIntent !== undefined &&
+  isSteerRestoreIntent(row.queueIntent.commandId);
 
 /**
  * An attempt whose row already reflects a settlement. A later pickup or
@@ -179,6 +208,7 @@ export interface SteerPairing {
 export const STEER_RESTORE_SITES = [
   'watcher-held',
   'steering-actor',
+  'workflow-author',
   'approval-mismatch',
   'pairing-revoked',
   'not-steerable',
@@ -225,7 +255,7 @@ function attemptWasSettled(row: InputRow, attempt: InputAttempt): boolean {
 type SessionLookup = (target: Target) => Promise<AgentSession | undefined>;
 type InputDeliveryRepository = Pick<
   ChatStateV2Repository,
-  'getRevision' | 'getState' | 'transactWith'
+  'getReceipt' | 'getRevision' | 'getState' | 'transactWith'
 >;
 
 interface OrdinaryInputContinuation {
@@ -459,7 +489,7 @@ export class ChatInputDeliveryCoordinator {
   private readonly handoffsByAttempt = new Map<string, string[]>();
   private readonly suspended = new Map<string, number>();
   private readonly activeActions = new Set<string>();
-  private readonly queueRestorations = new Map<string, Promise<void>>();
+  private readonly queueRestorations = new Map<string, Promise<QueueRestore>>();
   /** Rows a refused steer is handing back to the queue right now (CAN-8550). */
   private readonly steerRestorations = new Set<string>();
   /**
@@ -468,6 +498,10 @@ export class ChatInputDeliveryCoordinator {
    * acknowledgment) re-checks the sender (CAN-8457).
    */
   private readonly queueIntentChecks = new Map<string, ChatPairingCheck>();
+  /** A workflow steer's command, by attempt, for its refusal (CAN-8517). */
+  private readonly workflowSteerCommands = new Map<string, string>();
+  /** Steer restore intents this process made under its own authority (CAN-8517). */
+  private readonly localSteerRestores = new Set<string>();
   private readonly historyResolutionRuns = new Map<
     string,
     { rerun: boolean }
@@ -585,17 +619,14 @@ export class ChatInputDeliveryCoordinator {
     epoch: number,
     /** The acting remote controller's pairing check (CAN-8457). */
     canCommit?: ChatPairingCheck,
-  ): Promise<void> {
+  ): Promise<QueueRestore> {
     const queueIntent = row.queueIntent;
-    if (!queueIntent) return;
+    if (!queueIntent) return 'restored';
     const restorationKey = `${this.key(target)}:${row.id}:${queueIntent.commandId}`;
     const check = canCommit ?? this.queueIntentChecks.get(restorationKey);
     const existing = this.queueRestorations.get(restorationKey);
-    if (existing) {
-      await existing;
-      return;
-    }
-    const restoration = (async (): Promise<void> => {
+    if (existing) return await existing;
+    const restoration = (async (): Promise<QueueRestore> => {
       const currentLedger = (await this.tab(target)).inputDelivery;
       if (!isInputLedger(currentLedger) || currentLedger.epoch !== epoch) {
         throw new Error('Stop or Interrupt superseded this message action');
@@ -603,7 +634,8 @@ export class ChatInputDeliveryCoordinator {
       const currentRow = currentLedger.rows.find(
         (candidate) => candidate.id === row.id,
       );
-      if (currentRow?.state === 'queued' && !currentRow.queueIntent) return;
+      if (currentRow?.state === 'queued' && !currentRow.queueIntent)
+        return 'restored';
       if (
         currentRow?.state !== 'cancelled' ||
         currentRow.queueIntent?.commandId !== queueIntent.commandId
@@ -613,7 +645,8 @@ export class ChatInputDeliveryCoordinator {
       // Lazy by design: the queue service constructs this coordinator, so a
       // static reverse import would create an initialization cycle. The
       // packaged Electron main build exercises this local import path.
-      const { getChatQueueService } = await import('./chat-queue-service');
+      const { getChatQueueService, QUEUE_BUSY_MESSAGE } =
+        await import('./chat-queue-service');
       const queue = getChatQueueService();
       const restored = {
         commandId: queueIntent.commandId,
@@ -621,32 +654,73 @@ export class ChatInputDeliveryCoordinator {
         entityId: currentRow.id,
       };
       const { payload, id, origin } = currentRow;
-      // Its sender's check did not survive a restart, or now refuses it: it
-      // stays here as not sent, for Resend or Delete on this computer.
-      if (!check && (queueIntent.remote ?? payload.remoteInput === true)) {
+      const steer = isSteerRestoreIntent(queueIntent.commandId);
+      const unchecked =
+        !check &&
+        !this.localSteerRestores.has(restorationKey) &&
+        (queueIntent.remote ?? payload.remoteInput === true);
+      // Its sender's check did not survive a restart, or now refuses it: a
+      // Queue stays here as not sent, for Resend or Delete on this computer.
+      // A refused steer goes back held, for a person to send (CAN-8517).
+      if (unchecked && !steer) {
         await this.settleRevokedQueueIntent(target, id, queueIntent.commandId);
-        return;
+        return 'revoked';
       }
+      const continuation = currentRow.ordinaryContinuation;
       try {
-        await (check
-          ? queue.restoreWithdrawnInput(
-              payload,
-              id,
-              restored,
-              epoch,
-              origin,
-              undefined,
-              { canCommit: check },
-            )
-          : queue.restoreWithdrawnInput(payload, id, restored, epoch, origin));
+        await queue.restoreWithdrawnInput(
+          payload,
+          id,
+          steer ? undefined : restored,
+          epoch,
+          origin,
+          undefined,
+          {
+            ...(check ? { canCommit: check } : {}),
+            ...(steer
+              ? {
+                  // A steer restore runs after its claim released the queue.
+                  waitForQueue: true,
+                  intent: queueIntent.commandId,
+                  ...(unchecked ? { held: true as const } : {}),
+                  ...(continuation ? { continuation } : {}),
+                  ...(continuation ||
+                  queueIntent.commandId.startsWith(STEER_REQUEUE_INTENT)
+                    ? { ordinaryOnly: true }
+                    : {}),
+                }
+              : {}),
+          },
+        );
       } catch (error) {
+        // Held past the wait, or refused while its worktree may be deleted:
+        // the intent stays, and the queue retries it once it frees (CAN-8517).
+        // A deletion fence can outlast any queue hold, so its refusal waits
+        // for the rollback or the next queue event instead of retrying now.
+        const deleting =
+          isChatScopeDeletingError(error) ||
+          // The repository's fence throws it untyped; remove with CAN-8736.
+          (error instanceof Error &&
+            error.message === 'Chat scope is being deleted');
+        if (
+          steer &&
+          error instanceof Error &&
+          (error.message === QUEUE_BUSY_MESSAGE ||
+            error.message === 'Chat is closing' ||
+            deleting)
+        ) {
+          queue.noteHeldSteerRestore(target, deleting);
+          return 'held';
+        }
         if (!(error instanceof ChatSendAuthorizationRevokedError)) throw error;
         await this.settleRevokedQueueIntent(target, id, queueIntent.commandId);
+        return 'revoked';
       }
+      return 'restored';
     })();
     this.queueRestorations.set(restorationKey, restoration);
     try {
-      await restoration;
+      return await restoration;
     } finally {
       if (this.queueRestorations.get(restorationKey) === restoration) {
         this.queueRestorations.delete(restorationKey);
@@ -670,13 +744,16 @@ export class ChatInputDeliveryCoordinator {
     commandId: string,
   ): Promise<void> {
     const key = `${this.key(target)}:${rowId}:${commandId}`;
-    if (!this.queueIntentChecks.has(key)) return;
+    if (!this.queueIntentChecks.has(key) && !this.localSteerRestores.has(key))
+      return;
     const ledger = (await this.tab(target)).inputDelivery;
     const row = isInputLedger(ledger)
       ? ledger.rows.find((candidate) => candidate.id === rowId)
       : undefined;
-    if (row?.queueIntent?.commandId !== commandId)
+    if (row?.queueIntent?.commandId !== commandId) {
       this.queueIntentChecks.delete(key);
+      this.localSteerRestores.delete(key);
+    }
   }
 
   /** True while this process holds the sender check for a remote Queue intent. */
@@ -712,9 +789,12 @@ export class ChatInputDeliveryCoordinator {
     await this.update(target, (ledger) => ({
       ...ledger,
       rows: ledger.rows.map((candidate) =>
-        candidate.id === rowId && candidate.queueIntent?.commandId === commandId
+        candidate.id === rowId &&
+        candidate.queueIntent?.commandId === commandId &&
+        (!isSteerRestoreIntent(commandId) ||
+          commandId.endsWith(`:${candidate.currentAttemptId}`))
           ? {
-              ...candidate,
+              ...withoutContinuation(candidate),
               revision: candidate.revision + 1,
               state:
                 candidate.state === 'cancelling'
@@ -823,6 +903,7 @@ export class ChatInputDeliveryCoordinator {
     attempt: InputAttempt,
     epoch: number,
     currentAttemptId: string,
+    canCommit?: ChatPairingCheck,
   ): Promise<boolean> {
     if (attempt.pickedUpAt !== undefined)
       return this.historySnapshotMatches(target, row, epoch, currentAttemptId);
@@ -832,6 +913,7 @@ export class ChatInputDeliveryCoordinator {
       currentAttemptId,
       epoch,
       matched: false,
+      ...(canCommit ? { canCommit } : {}),
     };
     await this.observeWithResult(
       target,
@@ -983,6 +1065,7 @@ export class ChatInputDeliveryCoordinator {
     row: InputRow,
     tab: PersistedChatTab,
     epoch: number,
+    canCommit?: ChatPairingCheck,
   ): Promise<boolean> {
     const capabilities = await this.capabilities(target).catch(() => undefined);
     const liveGeneration = capabilities?.generation;
@@ -1031,6 +1114,7 @@ export class ChatInputDeliveryCoordinator {
           attempt,
           epoch,
           currentAttemptId,
+          canCommit,
         ))
       ) {
         matched = false;
@@ -1152,11 +1236,12 @@ export class ChatInputDeliveryCoordinator {
       tab: PersistedChatTab,
       rootUserMessageId: string | undefined,
     ) => InputLedger,
-    receipt?: Receipt,
+    receipt?: CommandReceipt,
     extra:
       | ChatCoreMutation[]
       | ((current: CanonicalChatState) => ChatCoreMutation[]) = [],
     beforePublish?: () => void,
+    mutationId?: string,
   ): Promise<void> {
     await this.repository.transactWith(
       target,
@@ -1206,7 +1291,11 @@ export class ChatInputDeliveryCoordinator {
       },
       {
         source: receipt ? 'renderer-command' : 'provider',
-        mutationId: receipt?.commandId ?? randomUUID(),
+        mutationId:
+          mutationId ??
+          (receipt?.outcome === 'not_found'
+            ? `${receipt.commandId}:steer-author-unavailable`
+            : (receipt?.commandId ?? randomUUID())),
         ...(receipt ? { commandResult: receipt } : {}),
         chatIds: [target.chatId],
         ...(beforePublish ? { beforePublish } : {}),
@@ -1472,7 +1561,7 @@ export class ChatInputDeliveryCoordinator {
   async steerQueued(
     request: ChatSendMessageRequest,
     queuedIds: () => string[],
-    receipt: Receipt,
+    receipt: SteerClaim,
     claimed: () => void,
     origin: 'desktop' | 'portal' = 'desktop',
     ordinaryFallback: 'restore' | 'requeue' = 'restore',
@@ -1495,7 +1584,7 @@ export class ChatInputDeliveryCoordinator {
   private async steerQueuedInternal(
     request: ChatSendMessageRequest,
     queuedIds: () => string[],
-    receipt: Receipt,
+    claim: SteerClaim,
     claimed: () => void,
     origin: 'desktop' | 'portal',
     ordinaryFallback: 'restore' | 'requeue',
@@ -1504,6 +1593,22 @@ export class ChatInputDeliveryCoordinator {
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
     pairing?: SteerPairing,
   ): Promise<boolean> {
+    const {
+      commandAttempt = 0,
+      queuedMessageId,
+      queueRevision = 1,
+      precedingQueueIds,
+      ...receipt
+    } = claim;
+    const provenance = request.agentSenderProvenance;
+    const workflowSteer =
+      queuedMessageId !== undefined &&
+      provenance !== undefined &&
+      'agentOrigin' in provenance &&
+      provenance.agentOrigin !== undefined;
+    const mutationId = commandAttempt
+      ? `${receipt.commandId}:retry-${commandAttempt}`
+      : receipt.commandId;
     const canCommit = steerPairingCheck(pairing);
     assertChatPairingAuthorized(canCommit);
     const handoffsAtSend = browserHandoffs.captureOrigin({
@@ -1578,6 +1683,25 @@ export class ChatInputDeliveryCoordinator {
         : await this.prepare(request, session);
     assertEligible();
     const attemptId = randomUUID();
+    if (workflowSteer)
+      this.workflowSteerCommands.set(attemptId, receipt.commandId);
+    const workflowReceipt: CommandReceipt | undefined =
+      workflowSteer && queuedMessageId !== undefined
+        ? {
+            ...receipt,
+            messageId: request.userMessageId,
+            outcome: 'rejected',
+            workflowSteerPending: true,
+            retryAttempt: commandAttempt + 1,
+            workflowSteerRestore: {
+              attemptId,
+              epoch: initialEpoch,
+              queuedMessageId,
+              queueRevision,
+              precedingQueueIds,
+            },
+          }
+        : undefined;
     const now = Date.now();
     const steeringTarget: SteeringTarget | undefined =
       session.getSteeringTarget?.();
@@ -1730,8 +1854,8 @@ export class ChatInputDeliveryCoordinator {
         },
         {
           source: 'renderer-command',
-          mutationId: receipt.commandId,
-          commandResult: receipt,
+          mutationId,
+          commandResult: workflowReceipt ?? receipt,
           chatIds: [request.chatId],
           beforePublish: () => {
             // Unpaired before the claim: the queue keeps the row (CAN-7947).
@@ -1770,7 +1894,7 @@ export class ChatInputDeliveryCoordinator {
       throw error;
     }
     try {
-      return await this.submit(
+      const submitted = await this.submit(
         request,
         session,
         request.userMessageId,
@@ -1782,14 +1906,49 @@ export class ChatInputDeliveryCoordinator {
         canSteerNow,
         checkLiveEligibility,
         deliveryOwner,
-        receipt.agentSteeringActor,
+        claim,
         handoffsAtSend,
         onWatcherHeld,
         pairing,
+        workflowReceipt,
       );
+      if (workflowSteer) {
+        const row = submitted
+          ? undefined
+          : (await this.tab(request)).inputDelivery?.rows.find(
+              (candidate) => candidate.id === request.userMessageId,
+            );
+        // The held restore can still deliver it, as an ordinary turn: its
+        // replay settles it, from a receipt that says it was refused.
+        if (heldSteerRestore(row)) throw workflowSteerPendingError();
+        const settledReceipt: CommandReceipt = submitted
+          ? receipt
+          : {
+              ...receipt,
+              outcome: row?.state === 'queued' ? 'rejected' : 'not_found',
+            };
+        await this.update(
+          request,
+          (ledger) => ledger,
+          settledReceipt,
+          [],
+          undefined,
+          `${mutationId}:steer-settled`,
+        );
+        if (settledReceipt.outcome === 'not_found')
+          throw new AgentSenderContextError(
+            'not_found',
+            'The queued input was no longer available to steer.',
+          );
+      }
+      return submitted;
     } catch (error) {
       deliveryOwner?.retire();
+      if (workflowSteer && !isAgentSenderContextError(error))
+        throw workflowSteerPendingError();
       throw error;
+    } finally {
+      this.workflowSteerCommands.delete(attemptId);
     }
   }
 
@@ -1805,10 +1964,11 @@ export class ChatInputDeliveryCoordinator {
     canSteerNow: () => boolean = () => true,
     checkLiveEligibility = false,
     deliveryOwner?: DelegationDeliveryOwnership,
-    steeringActor?: Receipt['agentSteeringActor'],
+    claim?: SteerClaim,
     capturedHandoffs?: string[],
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
     pairing?: SteerPairing,
+    workflowReceipt?: CommandReceipt,
   ): Promise<boolean> {
     const canCommit = steerPairingCheck(pairing);
     const presentationOrigin = {
@@ -1825,6 +1985,7 @@ export class ChatInputDeliveryCoordinator {
     const markNeverSentAndRelease = async (
       reason: string,
       refusal: ChatInputRefusal | undefined,
+      receipt?: SteerRefusalReceipt,
     ): Promise<void> => {
       try {
         await this.markNeverSent(
@@ -1834,6 +1995,7 @@ export class ChatInputDeliveryCoordinator {
           undefined,
           reason,
           refusal,
+          receipt,
         );
       } catch (error) {
         deliveryOwner?.retire();
@@ -1841,6 +2003,20 @@ export class ChatInputDeliveryCoordinator {
       }
       deliveryOwner?.release();
     };
+    const settleUnavailableAuthor = (
+      commandId: string,
+      message: string,
+    ): Promise<void> =>
+      markNeverSentAndRelease(
+        'agent_send:agent_origin_unavailable',
+        undefined,
+        {
+          commandId,
+          outcome: 'not_found',
+          reason: message,
+          workflowSteerRefusal: 'agent_origin_unavailable',
+        },
+      );
     const notSteerable = chatInputRefusal('session-not-steerable');
     // Preparation, durable admission and the final snapshot can all outlive
     // watcher authority. Revalidate at the last awaited provider boundary.
@@ -1892,6 +2068,7 @@ export class ChatInputDeliveryCoordinator {
       }
     }
     // The steering agent may have lost access while delivery was prepared.
+    const steeringActor = claim?.agentSteeringActor;
     if (steeringActor) {
       const authority = watcherDeliveryAuthorityGeneration();
       let allowed = true;
@@ -1943,9 +2120,11 @@ export class ChatInputDeliveryCoordinator {
       }
     }
     if (row?.payload.agentSenderProvenance) {
+      const claimedRow = row;
+      const payload = row.payload;
       try {
         const authority = watcherDeliveryAuthorityGeneration();
-        await revalidateAgentSenderRequest(row.payload);
+        await revalidateAgentSenderRequest(payload);
         tab = await this.tab(target);
         row = tab.inputDelivery?.rows.find(
           (candidate) => candidate.id === rowId,
@@ -1957,7 +2136,58 @@ export class ChatInputDeliveryCoordinator {
           );
       } catch (error) {
         if (!isAgentSenderContextError(error)) throw error;
-        await markNeverSentAndRelease(`agent_send:${error.code}`, undefined);
+        const reason = `agent_send:${error.code}`;
+        if (
+          claim?.agentSteeringActor?.kind === 'pipeline' &&
+          error.code === 'agent_origin_unavailable'
+        ) {
+          await settleUnavailableAuthor(claim.commandId, error.message);
+          throw error;
+        }
+        if (isWorkflowAuthorLookupUnavailable(error, payload)) {
+          if (workflowReceipt) {
+            try {
+              await this.restoreWorkflowSteer(
+                target,
+                { ...workflowReceipt, reason: error.message },
+                pairing?.row,
+              );
+            } catch (settlementError) {
+              deliveryOwner?.retire();
+              throw new RefusedSteerSettlementError(settlementError);
+            }
+            this.recordRowOutcome(
+              target,
+              claimedRow,
+              attemptId,
+              'rejected-requeued',
+              {},
+            );
+            deliveryOwner?.release();
+            throw error;
+          }
+          try {
+            if (
+              await this.restoreRejectedAsOrdinary(
+                target,
+                rowId,
+                attemptId,
+                epoch,
+                reason,
+                ordinaryFallback,
+                undefined,
+                { site: 'workflow-author', rowCanCommit: pairing?.row },
+              )
+            ) {
+              deliveryOwner?.release();
+              return false;
+            }
+          } catch (settlementError) {
+            deliveryOwner?.retire();
+            throw new RefusedSteerSettlementError(settlementError);
+          }
+        }
+        await markNeverSentAndRelease(reason, undefined);
         return false;
       }
     }
@@ -2061,14 +2291,17 @@ export class ChatInputDeliveryCoordinator {
       return false;
     };
     if (canCommit && !canCommit()) return settleRevokedSteer();
-    // A remote steer that Claude buffers is checked again when the SDK takes
-    // it; without a turn to fence it falls back to the queue (CAN-7947).
+    // Buffered workflow and remote steers stay bound to the captured turn.
+    const needsTurnFence = Boolean(workflowReceipt || canCommit);
     const handoff =
-      canCommit && attempt.rootUserMessageId !== undefined
-        ? { expectedTurnId: attempt.rootUserMessageId, canHandoff: canCommit }
+      needsTurnFence && attempt.rootUserMessageId !== undefined
+        ? {
+            expectedTurnId: attempt.rootUserMessageId,
+            canHandoff: canCommit ?? ((): boolean => true),
+          }
         : undefined;
     const steerable =
-      (!canCommit || handoff !== undefined) &&
+      (!needsTurnFence || handoff !== undefined) &&
       caps.steer &&
       attempt.generation === caps.generation &&
       attempt.provider === caps.provider &&
@@ -2105,6 +2338,119 @@ export class ChatInputDeliveryCoordinator {
       await markNeverSentAndRelease(reason, refusal);
       return false;
     }
+    if (workflowReceipt) {
+      const authority = watcherDeliveryAuthorityGeneration();
+      const checkClaim = (
+        ledger: InputLedger | undefined,
+        currentTab: PersistedChatTab,
+        rootUserMessageId: string | undefined,
+      ): void => {
+        const current = ledger?.rows.find(
+          (candidate) => candidate.id === rowId,
+        );
+        if (
+          ledger?.epoch !== epoch ||
+          rootUserMessageId !== attempt.rootUserMessageId ||
+          current?.state !== 'sending' ||
+          current.currentAttemptId !== attemptId ||
+          !inputSettingsKeyMatchesNonApproval(currentTab, current.settingsKey)
+        )
+          throw workflowSteerPendingError();
+        const currentTurn =
+          read && steeringTurnApproval(current.payload, currentTab, read);
+        if (
+          !currentTurn ||
+          !sessionApprovalWithinTurn(
+            session.getAppliedApprovalMode?.(),
+            session.getAppliedApprovalRules?.(),
+            currentTurn,
+            currentTab.sessionApprovalRules ?? [],
+          )
+        )
+          throw workflowSteerPendingError();
+      };
+      const checkHandoff = (): void => {
+        const current = session.getSteeringCapabilities?.();
+        assertChatPairingAuthorized(canCommit);
+        if (
+          this.isSuspended(target) ||
+          watcherDeliveryAuthorityGeneration() !== authority ||
+          !current?.steer ||
+          current.generation !== caps.generation ||
+          current.provider !== caps.provider ||
+          session.isDisposed?.()
+        )
+          throw workflowSteerPendingError();
+      };
+      try {
+        const {
+          workflowSteerRestore: restore,
+          retryAttempt: _retry,
+          ...handoffReceipt
+        } = workflowReceipt;
+        void _retry;
+        if (!restore) throw workflowSteerPendingError();
+        // Once the provider might receive this input, replay can no longer
+        // prove that it is safe to put back in the queue.
+        await this.update(
+          target,
+          (ledger, currentTab, rootUserMessageId) => {
+            checkClaim(ledger, currentTab, rootUserMessageId);
+            return ledger;
+          },
+          {
+            ...handoffReceipt,
+            workflowSteerAttempt: {
+              attemptId,
+              epoch,
+              queuedMessageId: restore.queuedMessageId,
+            },
+          },
+          [],
+          checkHandoff,
+          `${workflowReceipt.commandId}:steer-handoff-${attemptId}`,
+        );
+        // The author chat can be archived while the handoff receipt is written.
+        await revalidateAgentSenderRequest(row.payload);
+        const marked = await this.repository.getState(target);
+        const markedTab = marked.tabsFile.tabs.find(
+          (candidate) =>
+            candidate.id === target.chatId && candidate.kind !== 'file',
+        );
+        if (!markedTab) throw workflowSteerPendingError();
+        checkClaim(
+          markedTab.inputDelivery,
+          markedTab,
+          marked.runtimeByChatId[target.chatId]?.activeTurn?.userMessageId,
+        );
+        checkHandoff();
+      } catch (error) {
+        releaseTurnBindingSlot(target, rowId);
+        if (
+          isAgentSenderContextError(error) &&
+          error.code === 'agent_origin_unavailable'
+        ) {
+          await settleUnavailableAuthor(
+            workflowReceipt.commandId,
+            error.message,
+          ).catch(async (settlementError: unknown) => {
+            await this.abortWorkflowSteerHandoff(
+              target,
+              workflowReceipt,
+              pairing?.row,
+            );
+            throw settlementError;
+          });
+          throw error;
+        }
+        await this.abortWorkflowSteerHandoff(
+          target,
+          workflowReceipt,
+          pairing?.row,
+        );
+        throw error;
+      }
+    }
     // No await between final epoch/capability check and provider handoff.
     let result: Awaited<
       ReturnType<NonNullable<AgentSession['submitSteeringInput']>>
@@ -2119,14 +2465,27 @@ export class ChatInputDeliveryCoordinator {
       origin: row.origin,
     });
     const submit = session.submitSteeringInput.bind(session);
+    let invoked = false;
     try {
-      result = await handOffWithPairingCheck(canCommit, () =>
-        submit(text, attemptId, rowId, attempt.target, handoff),
-      );
+      result = await handOffWithPairingCheck(canCommit, () => {
+        invoked = true;
+        return submit(text, attemptId, rowId, attempt.target, handoff);
+      });
     } catch (error) {
-      if (error instanceof ChatSendAuthorizationRevokedError) {
+      if (
+        error instanceof ChatSendAuthorizationRevokedError &&
+        (!workflowReceipt || !invoked)
+      ) {
         // Refused before the provider saw it, so it was never sent.
         releaseTurnBindingSlot(target, rowId);
+        if (workflowReceipt) {
+          await this.abortWorkflowSteerHandoff(
+            target,
+            workflowReceipt,
+            pairing?.row,
+          );
+          throw workflowSteerPendingError();
+        }
         return settleRevokedSteer();
       }
       // The error is not kept: its message can quote the submitted input.
@@ -2146,6 +2505,16 @@ export class ChatInputDeliveryCoordinator {
       // A proven refusal frees the slot; an uncertain outcome keeps it.
       releaseTurnBindingSlot(target, rowId);
       this.handoffsByAttempt.delete(attemptId);
+      // Codex's pre-write pairing guard refuses with an interrupted handoff
+      // and an ordinary fallback: settle that as revoked (CAN-8518). Every
+      // other refusal keeps its own cause and fallback.
+      if (
+        result.fallback === 'ordinary' &&
+        result.refusal?.code === 'handoff-interrupted' &&
+        canCommit &&
+        !canCommit()
+      )
+        return settleRevokedSteer();
       try {
         if (result.fallback === 'ordinary') {
           const restored = await this.restoreRejectedAsOrdinary(
@@ -2498,140 +2867,350 @@ export class ChatInputDeliveryCoordinator {
     { rowCanCommit, lateSettlement = false }: SteerRestore,
   ): Promise<boolean> {
     if (rowCanCommit && !rowCanCommit()) return false;
+    // This method restores the row on 'restore' and on a late settlement. Its
+    // intent stays on the row until that restore lands (CAN-8517).
+    const commandId =
+      ordinaryFallback === 'restore'
+        ? `${STEER_RESTORE_INTENT}${attemptId}`
+        : lateSettlement
+          ? `${STEER_REQUEUE_INTENT}${attemptId}`
+          : undefined;
+    const intentKey = `${this.key(target)}:${rowId}:${commandId}`;
+    // A workflow steer's refusal is recorded with the cancellation and its
+    // restore intent, so no restart can separate them.
+    const workflowCommandId = this.workflowSteerCommands.get(attemptId);
+    this.workflowSteerCommands.delete(attemptId);
+    const pending = workflowCommandId
+      ? await this.repository.getReceipt(target, workflowCommandId)
+      : undefined;
+    const refused = pending?.workflowSteerPending
+      ? { ...pending, workflowSteerRefused: true as const }
+      : undefined;
+    if (commandId && rowCanCommit)
+      this.queueIntentChecks.set(intentKey, rowCanCommit);
+    else if (commandId) this.localSteerRestores.add(intentKey);
     const fallback: { row?: InputRow } = {};
-    await this.update(target, (ledger, tab) => {
-      fallback.row = undefined;
-      const row = ledger.rows.find((candidate) => candidate.id === rowId);
-      if (
-        !row ||
-        ledger.epoch !== epoch ||
-        this.isSuspended(target) ||
-        // Ordinary delivery re-reads approval authority when its turn starts,
-        // so a message narrower than the chat still goes that way.
-        !inputRequestMatchesNonApprovalSettings(row.payload, tab)
-      ) {
-        return ledger;
-      }
-      if (
-        row.currentAttemptId !== attemptId ||
-        !['sending', 'pending'].includes(row.state)
-      ) {
-        return ledger;
-      }
-      const {
-        ordinaryContinuation: _previousContinuation,
-        ...rowWithoutContinuation
-      } = row;
-      void _previousContinuation;
-      const cancelled: InputRow = {
-        ...rowWithoutContinuation,
-        revision: row.revision + 1,
-        state: 'cancelled',
-        reason: `${reason}. Falling back to ordinary delivery.`,
-        ...(isGeneratedInputRequest(row.payload)
-          ? { ordinaryContinuation: { attemptId, epoch: ledger.epoch } }
-          : {}),
-      };
-      fallback.row = cancelled;
-      return {
-        ...ledger,
-        rows: ledger.rows.map((candidate) =>
-          candidate.id === rowId ? cancelled : candidate,
-        ),
-      };
-    });
-    const cancelled = fallback.row;
-    if (!cancelled) return false;
-    // Carry the captured intent even if evidence already invalidates it. The
-    // queue transaction must reject that intent, not fall back to an unfenced
-    // typed restore that could overwrite a pickup or an explicit user action.
-    const continuation = cancelled.ordinaryContinuation;
-    // The requeue caller hands the cancelled row back to its queue.
-    if (ordinaryFallback === 'requeue') {
-      if (lateSettlement) {
-        const { getChatQueueService } = await import('./chat-queue-service');
-        try {
-          await getChatQueueService().restoreWithdrawnInput(
-            cancelled.payload,
-            cancelled.id,
-            undefined,
-            epoch,
-            cancelled.origin,
-            undefined,
-            {
-              ordinaryOnly: true,
-              waitForQueue: true,
-              ...(continuation ? { continuation } : {}),
-            },
-          );
-        } catch (error) {
-          this.recordRowOutcome(
-            target,
-            cancelled,
-            attemptId,
-            'rejected-final',
-            {
-              refusal,
-            },
-          );
-          throw error;
+    await this.update(
+      target,
+      (ledger, tab) => {
+        fallback.row = undefined;
+        const row = ledger.rows.find((candidate) => candidate.id === rowId);
+        if (
+          !row ||
+          ledger.epoch !== epoch ||
+          this.isSuspended(target) ||
+          // Ordinary delivery re-reads approval authority when its turn starts,
+          // so a message narrower than the chat still goes that way.
+          !inputRequestMatchesNonApprovalSettings(row.payload, tab)
+        ) {
+          return ledger;
         }
-      }
-      this.recordRowOutcome(target, cancelled, attemptId, 'rejected-requeued', {
-        refusal,
-      });
-      return true;
+        if (
+          row.currentAttemptId !== attemptId ||
+          !['sending', 'pending'].includes(row.state)
+        ) {
+          return ledger;
+        }
+        const {
+          ordinaryContinuation: _previousContinuation,
+          ...rowWithoutContinuation
+        } = row;
+        void _previousContinuation;
+        const cancelled: InputRow = {
+          ...rowWithoutContinuation,
+          revision: row.revision + 1,
+          state: 'cancelled',
+          reason: `${reason.replace(/\.$/, '')}. Falling back to ordinary delivery.`,
+          ...(isGeneratedInputRequest(row.payload)
+            ? { ordinaryContinuation: { attemptId, epoch: ledger.epoch } }
+            : {}),
+          ...(commandId
+            ? {
+                queueIntent: {
+                  commandId,
+                  epoch: ledger.epoch,
+                  remote:
+                    rowCanCommit !== undefined ||
+                    row.payload.remoteInput === true,
+                },
+              }
+            : {}),
+        };
+        fallback.row = cancelled;
+        return {
+          ...ledger,
+          rows: ledger.rows.map((candidate) =>
+            candidate.id === rowId ? cancelled : candidate,
+          ),
+        };
+      },
+      refused,
+      [],
+      undefined,
+      // Its own mutation id: the workflow's command id already committed.
+      refused ? `${refused.commandId}:steer-refused-${attemptId}` : undefined,
+    );
+    const cancelled = fallback.row;
+    if (!cancelled) {
+      this.queueIntentChecks.delete(intentKey);
+      this.localSteerRestores.delete(intentKey);
+      return false;
     }
-    const { getChatQueueService } = await import('./chat-queue-service');
+    // On a plain 'requeue', the caller hands the row back to its queue.
+    let restored: QueueRestore = 'restored';
     try {
-      await getChatQueueService().restoreWithdrawnInput(
-        cancelled.payload,
-        cancelled.id,
-        undefined,
-        epoch,
-        cancelled.origin,
-        undefined,
-        // Every steer restore runs after its claim released the queue, so it
-        // waits out a queue operation in progress instead of losing the row.
-        {
-          ...(continuation ? { ordinaryOnly: true, continuation } : {}),
-          waitForQueue: true,
-          ...(rowCanCommit ? { canCommit: rowCanCommit } : {}),
-        },
-      );
+      if (cancelled.queueIntent)
+        restored = await this.restoreQueueContinuation(
+          target,
+          cancelled,
+          epoch,
+          rowCanCommit,
+        );
     } catch (error) {
+      if (cancelled.queueIntent)
+        await this.dropSteerIntent(
+          target,
+          rowId,
+          cancelled.queueIntent.commandId,
+        );
       this.recordRowOutcome(target, cancelled, attemptId, 'rejected-final', {
         refusal,
       });
-      // Its sender was unpaired while the restore waited: never sent, and
-      // the row says so instead of the fallback it didn't get. Only this
-      // restore's own cancellation is relabeled, never a newer attempt's.
-      if (error instanceof ChatSendAuthorizationRevokedError) {
-        await this.update(target, (ledger) => ({
-          ...ledger,
-          rows: ledger.rows.map((candidate) =>
-            ledger.epoch === epoch &&
-            candidate.id === rowId &&
-            candidate.state === 'cancelled' &&
-            candidate.currentAttemptId === cancelled.currentAttemptId &&
-            candidate.revision === cancelled.revision
-              ? // Its continuation goes too, so recovery never requeues it.
-                {
-                  ...withoutContinuation(candidate),
-                  revision: candidate.revision + 1,
-                  reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
-                }
-              : candidate,
-          ),
-        }));
-        return false;
-      }
       throw error;
     }
-    this.recordRowOutcome(target, cancelled, attemptId, 'rejected-requeued', {
-      refusal,
-    });
-    return true;
+    // Its sender was unpaired while the restore waited: never sent, and the
+    // row says so instead of the fallback it didn't get.
+    this.recordRowOutcome(
+      target,
+      cancelled,
+      attemptId,
+      restored === 'revoked' ? 'rejected-final' : 'rejected-requeued',
+      { refusal },
+    );
+    return restored !== 'revoked';
+  }
+
+  /**
+   * A refused steer's restore that failed for good: its intent and
+   * continuation go, so no retry or recovery sends it later (CAN-8517).
+   */
+  private async dropSteerIntent(
+    target: Target,
+    rowId: string,
+    commandId: string,
+  ): Promise<void> {
+    await this.update(target, (ledger) => ({
+      ...ledger,
+      rows: ledger.rows.map((candidate) =>
+        candidate.id === rowId && candidate.queueIntent?.commandId === commandId
+          ? {
+              ...withoutContinuation(candidate),
+              revision: candidate.revision + 1,
+              queueIntent: undefined,
+            }
+          : candidate,
+      ),
+    }));
+    await this.releaseQueueCheckIfSettled(target, rowId, commandId);
+  }
+
+  /**
+   * Retries refused steers' restores that found the queue held, or that a
+   * restart interrupted, in this epoch (CAN-8517).
+   */
+  async retryHeldSteerRestores(target: Target): Promise<void> {
+    const ledger = (await this.tab(target)).inputDelivery;
+    if (!isInputLedger(ledger)) return;
+    for (const row of ledger.rows) {
+      const intent = row.queueIntent;
+      if (
+        row.state !== 'cancelled' ||
+        !intent ||
+        !isSteerRestoreIntent(intent.commandId) ||
+        intent.epoch !== ledger.epoch
+      )
+        continue;
+      let restored: QueueRestore;
+      try {
+        restored = await this.restoreQueueContinuation(
+          target,
+          row,
+          ledger.epoch,
+        );
+      } catch (error) {
+        // Superseded (sent, edited or stopped meanwhile): the rest still go.
+        logMainProcessWarn('Skipped a refused steer restore', error);
+        await this.dropSteerIntent(target, row.id, intent.commandId);
+        continue;
+      }
+      // Held again: the queue retries the rest once it frees.
+      if (restored === 'held') return;
+    }
+  }
+
+  private async abortWorkflowSteerHandoff(
+    target: Target,
+    receipt: CommandReceipt,
+    canCommit?: ChatPairingCheck,
+  ): Promise<void> {
+    const intent = receipt.workflowSteerRestore;
+    if (!intent) throw workflowSteerPendingError();
+    // Persist proof of the abort before the separate queue write. A replay can
+    // restore the input if that write fails or the app closes in between.
+    await this.update(
+      target,
+      (ledger) => ledger,
+      receipt,
+      [],
+      undefined,
+      `${receipt.commandId}:steer-abort-${intent.attemptId}`,
+    );
+    await this.restoreWorkflowSteer(target, receipt, canCommit);
+  }
+
+  async restoreWorkflowSteer(
+    target: Target,
+    receipt: CommandReceipt,
+    canCommit?: ChatPairingCheck,
+  ): Promise<'applied' | 'rejected' | 'not_found' | void> {
+    const intent = receipt.workflowSteerRestore;
+    if (!intent || !receipt.messageId) throw workflowSteerPendingError();
+    const { inputDelivery: ledger } = await this.tab(target);
+    const row = ledger?.rows.find(
+      (candidate) => candidate.id === receipt.messageId,
+    );
+    if (
+      ledger?.epoch !== intent.epoch ||
+      row?.currentAttemptId !== intent.attemptId
+    ) {
+      const reason = 'The queued input was no longer available to steer.';
+      await this.update(
+        target,
+        (current) => {
+          if (current.epoch === intent.epoch) return current;
+          return {
+            ...current,
+            rows: current.rows.map((candidate) =>
+              candidate.id === receipt.messageId &&
+              candidate.currentAttemptId === intent.attemptId &&
+              (candidate.state === 'sending' || candidate.state === 'uncertain')
+                ? {
+                    ...candidate,
+                    state: 'cancelled',
+                    revision: candidate.revision + 1,
+                    reason,
+                  }
+                : candidate,
+            ),
+          };
+        },
+        { commandId: receipt.commandId, outcome: 'not_found', reason },
+        [],
+        undefined,
+        `${receipt.commandId}:steer-restore-superseded-${intent.attemptId}`,
+      );
+      throw new AgentSenderContextError('not_found', reason);
+    }
+    if (heldSteerRestore(row)) throw workflowSteerPendingError();
+    if (
+      row.state === 'queued' ||
+      row.state === 'picked-up' ||
+      row.state === 'editing' ||
+      (row.state === 'cancelled' && !row.ordinaryContinuation)
+    )
+      return this.settlePendingWorkflowSteer(target, receipt);
+    const { getChatQueueService } = await import('./chat-queue-service');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await getChatQueueService().restoreWithdrawnInput(
+          row.payload,
+          row.id,
+          {
+            commandId: receipt.commandId,
+            outcome: 'rejected',
+            reason: receipt.reason,
+            retryAttempt: receipt.retryAttempt,
+          },
+          intent.epoch,
+          row.origin,
+          undefined,
+          {
+            waitForQueue: true,
+            steerRetry: {
+              attemptId: intent.attemptId,
+              queuedMessageId: intent.queuedMessageId,
+              revision: intent.queueRevision,
+              precedingQueueIds: intent.precedingQueueIds,
+            },
+            ...(canCommit ? { canCommit } : {}),
+          },
+        );
+        return;
+      } catch (error) {
+        if (
+          attempt >= 2 ||
+          error instanceof ChatSendAuthorizationRevokedError ||
+          this.isSuspended(target)
+        )
+          throw workflowSteerPendingError();
+      }
+    }
+  }
+
+  async settlePendingWorkflowSteer(
+    target: Target,
+    receipt: CommandReceipt,
+  ): Promise<'applied' | 'rejected' | 'not_found'> {
+    const { inputDelivery: ledger } = await this.tab(target);
+    const row = ledger?.rows.find(
+      (candidate) => candidate.id === receipt.messageId,
+    );
+    const intent = receipt.workflowSteerRestore ?? receipt.workflowSteerAttempt;
+    const currentAttempt =
+      intent &&
+      ledger?.epoch === intent.epoch &&
+      row?.currentAttemptId === intent.attemptId
+        ? row
+        : undefined;
+    if (heldSteerRestore(currentAttempt)) throw workflowSteerPendingError();
+    const outcome =
+      !currentAttempt ||
+      currentAttempt.state === 'cancelled' ||
+      currentAttempt.state === 'editing'
+        ? 'not_found'
+        : currentAttempt.state === 'queued'
+          ? 'rejected'
+          : currentAttempt.state === 'picked-up'
+            ? receipt.workflowSteerRefused
+              ? 'rejected'
+              : 'applied'
+            : undefined;
+    if (!outcome) throw workflowSteerPendingError();
+    await this.update(
+      target,
+      (current) => {
+        const latest = current.rows.find(
+          (candidate) => candidate.id === receipt.messageId,
+        );
+        if (
+          current.epoch !== (ledger?.epoch ?? 0) ||
+          latest?.currentAttemptId !== row?.currentAttemptId ||
+          latest?.state !== row?.state
+        )
+          throw workflowSteerPendingError();
+        return current;
+      },
+      {
+        commandId: receipt.commandId,
+        entityId: target.chatId,
+        outcome,
+        agentSteeringActor: receipt.agentSteeringActor,
+      },
+      [],
+      undefined,
+      `${receipt.commandId}:steer-recovered-${intent?.attemptId ?? 'unverified'}`,
+    );
+    return outcome;
   }
 
   private async markNeverSent(
@@ -2641,36 +3220,41 @@ export class ChatInputDeliveryCoordinator {
     epoch: number | undefined,
     reason: string,
     refusal: ChatInputRefusal | undefined,
+    receipt?: SteerRefusalReceipt,
   ): Promise<boolean> {
     this.handoffsByAttempt.delete(attemptId);
     const settled: { row?: InputRow } = {};
-    await this.update(target, (ledger) => {
-      settled.row = undefined;
-      if (
-        epoch !== undefined &&
-        (ledger.epoch !== epoch || this.isSuspended(target))
-      )
-        return ledger;
-      return {
-        ...ledger,
-        rows: ledger.rows.map((row) => {
-          if (
-            row.id !== rowId ||
-            row.currentAttemptId !== attemptId ||
-            !['sending', 'pending'].includes(row.state)
-          )
-            return row;
-          const cancelled: InputRow = {
-            ...row,
-            revision: row.revision + 1,
-            state: 'cancelled',
-            reason,
-          };
-          settled.row = cancelled;
-          return cancelled;
-        }),
-      };
-    });
+    await this.update(
+      target,
+      (ledger) => {
+        settled.row = undefined;
+        if (
+          epoch !== undefined &&
+          (ledger.epoch !== epoch || this.isSuspended(target))
+        )
+          return ledger;
+        return {
+          ...ledger,
+          rows: ledger.rows.map((row) => {
+            if (
+              row.id !== rowId ||
+              row.currentAttemptId !== attemptId ||
+              !['sending', 'pending'].includes(row.state)
+            )
+              return row;
+            const cancelled: InputRow = {
+              ...row,
+              revision: row.revision + 1,
+              state: 'cancelled',
+              reason,
+            };
+            settled.row = cancelled;
+            return cancelled;
+          }),
+        };
+      },
+      receipt,
+    );
     if (settled.row)
       this.recordRowOutcome(target, settled.row, attemptId, 'rejected-final', {
         refusal,
@@ -2710,6 +3294,7 @@ export class ChatInputDeliveryCoordinator {
     const liveGeneration =
       live?.provider === event.provider ? live.generation : undefined;
     let committedEvent = event;
+    const historyPairing = historyFence?.canCommit;
     const commit = await this.repository.transactWith(
       target,
       (current) => {
@@ -2995,6 +3580,13 @@ export class ChatInputDeliveryCoordinator {
         source: 'provider',
         mutationId: `input:${event.generation}:${event.attemptId}:${event.phase}`,
         chatIds: [target.chatId],
+        // A remote resend's history reconciliation holds to its pairing.
+        ...(historyPairing
+          ? {
+              beforePublish: (): void =>
+                assertChatPairingAuthorized(historyPairing),
+            }
+          : {}),
       },
     );
     if (commit.applied && settlement.value)
@@ -3198,6 +3790,16 @@ export class ChatInputDeliveryCoordinator {
                     });
                   return uncertain;
                 }
+                if (
+                  row.queueIntent &&
+                  isSteerRestoreIntent(row.queueIntent.commandId)
+                )
+                  // A refused steer's restore goes with the epoch (CAN-8517).
+                  return {
+                    ...row,
+                    revision: row.revision + 1,
+                    queueIntent: undefined,
+                  };
                 return row.state === 'editing'
                   ? {
                       ...row,
@@ -3297,6 +3899,30 @@ export class ChatInputDeliveryCoordinator {
         row.payload.userMessageId !== row.id
       )
         throw new Error('This message belongs to another chat');
+      // Another computer never resends, edits, re-queues or writes a draft
+      // into a message an agent, automation or watcher here sent, or one
+      // carrying this computer's hidden context: it would run again with this
+      // computer's trust (CAN-8710). It may still dismiss or cancel one.
+      if (
+        canCommit &&
+        command.action !== 'dismiss' &&
+        command.action !== 'cancel' &&
+        (row.payload.agentSenderProvenance !== undefined ||
+          row.payload.nativeAutomationRunInputId !== undefined ||
+          row.payload.watcherFired !== undefined ||
+          row.payload.hiddenContext !== undefined)
+      )
+        throw classifyError(
+          new Error('Change this message on the computer running the chat.'),
+          'input.remote_delivery_change_refused',
+        );
+      // Another computer never edits a message on its way to the provider:
+      // editing would withdraw it, which only this computer may do (CAN-8532).
+      if (canCommit && command.action === 'edit' && row.state === 'pending')
+        throw classifyError(
+          new Error('Change this message on the computer running the chat.'),
+          'external.state_changed',
+        );
       const session =
         command.action === 'dismiss'
           ? undefined
@@ -3359,8 +3985,16 @@ export class ChatInputDeliveryCoordinator {
       if (
         command.action === 'resend' &&
         row.state === 'uncertain' &&
-        (await this.checkHistoryBeforeResend(target, row, tab, epoch))
+        (await this.checkHistoryBeforeResend(
+          target,
+          row,
+          tab,
+          epoch,
+          canCommit,
+        ))
       ) {
+        // Nor does it answer applied for a controller unpaired meanwhile.
+        assertChatPairingAuthorized(canCommit);
         return {
           commandId: envelope.commandId,
           revision: await this.repository.getRevision(target),
@@ -3559,6 +4193,10 @@ export class ChatInputDeliveryCoordinator {
             state: 'editing',
             draft: r.draft ?? r.text,
             editResubmits: false,
+            // The edit takes the row from a refused steer's restore (CAN-8517).
+            ...(r.queueIntent && isSteerRestoreIntent(r.queueIntent.commandId)
+              ? { queueIntent: undefined }
+              : {}),
           }),
           receipt,
         );
@@ -3568,13 +4206,20 @@ export class ChatInputDeliveryCoordinator {
             ...r,
             state: 'cancelled',
             draft: command.text ?? r.draft,
+            // Another computer's draft stays its input on a later resend or
+            // queue from here (CAN-8532).
+            payload: markRemote(r.payload),
             editResubmits: false,
           }),
           receipt,
         );
       } else if (command.action === 'save-draft' && row.state === 'editing') {
         await replace(
-          (r) => ({ ...r, draft: command.text ?? r.draft }),
+          (r) => ({
+            ...r,
+            draft: command.text ?? r.draft,
+            payload: markRemote(r.payload),
+          }),
           receipt,
         );
       } else if (
@@ -3591,7 +4236,9 @@ export class ChatInputDeliveryCoordinator {
             ...r,
             state: 'cancelled',
             text: saved.request.text,
-            payload: saved.request,
+            // Another computer's text stays its input on a later resend
+            // from here (CAN-8712).
+            payload: markRemote(saved.request),
             draft: undefined,
           }),
           receipt,

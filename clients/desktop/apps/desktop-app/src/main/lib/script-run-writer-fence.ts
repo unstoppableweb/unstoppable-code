@@ -5,9 +5,11 @@ import {
 } from '@canopy/core-platform';
 import {
   forceStopScriptRunGroup,
+  identifyScriptRunChild,
   listScriptRunGroup,
-  scriptRunGroupRemains,
+  reapScriptRunChild,
   stopScriptRunChild,
+  type ScriptRunChild,
   type ScriptRunChildReap,
   type ScriptRunChildStop,
   type ScriptRunGroupListing,
@@ -37,6 +39,8 @@ function getSupervision(): PlatformSupervisionServices {
 /** Electron main's run-log writer fence, over the host's process inspector (as `pipelines/pipeline-owner-fence.ts`). */
 export const desktopScriptRunWriterFence: ScriptRunWriterFence = {
   spawner: 'electron',
+  // A record without a spawner came from a daemon, which reaps it (CAN-6485).
+  signalOnlySpawner: 'electron',
   // Where Stop routes to the daemon, main never ends a daemon-started run.
   get stopOwnership(): ScriptRunStopOwnership | undefined {
     let platform: ReturnType<typeof hostPlatformOperatingSystem> | null = null;
@@ -65,33 +69,13 @@ export const desktopScriptRunWriterFence: ScriptRunWriterFence = {
       return 'unverifiable';
     }
   },
-  /**
-   * Never kills (CAN-6485 brings the proven reap to Electron main): it only
-   * notices a recorded process the daemon left that has since exited, so its
-   * orphaned run then reads lost (CAN-6482).
-   */
-  async reapChild(child): Promise<ScriptRunChildReap> {
-    try {
-      const found = await getSupervision().inspectProcess({ pid: child.pid });
-      // Another start identity holds the PID: the recorded process ended.
-      if (
-        found.state === 'running' &&
-        child.startIdentity !== undefined &&
-        found.startIdentity !== child.startIdentity
-      )
-        return child.processGroupId !== undefined &&
-          scriptRunGroupRemains(child.processGroupId)
-          ? 'unproven'
-          : 'gone';
-      // A leader that exited while its recorded group lives on stays orphaned.
-      return found.state === 'absent' &&
-        (child.processGroupId === undefined ||
-          !scriptRunGroupRemains(child.processGroupId))
-        ? 'gone'
-        : 'unproven';
-    } catch {
-      return 'unproven';
-    }
+  /** A script process's identity as it starts, read as the daemon reads it (CAN-6485). */
+  identifyChild(pid): Promise<ScriptRunChild | null> {
+    return identifyScriptRunChild(pid, getSupervision());
+  },
+  /** The proven reap after an app crash (CAN-6485), as the daemon reaps (CAN-6482). */
+  reapChild(child, options): Promise<ScriptRunChildReap> {
+    return reapScriptRunChild(child, options, getSupervision());
   },
   /** A user's Stop of an orphaned run (CAN-6482 part 2), proven as the daemon proves it. */
   stopChild(child, mode): Promise<ScriptRunChildStop> {

@@ -78,6 +78,8 @@ const REFUSALS = {
   'worktrees-unavailable': STALE_STATE,
   'has-worktrees': STALE_STATE,
   'branch-unavailable': STALE_STATE,
+  // A member folder Git resolves to another checkout (CAN-8357).
+  'checkout-unavailable': STALE_STATE,
   'source-unavailable': STALE_STATE,
   'destination-unavailable': STALE_STATE,
   temporary: STATE,

@@ -188,6 +188,7 @@ import {
 } from '../bot-effect-admission';
 import { ensureBotPrimaryReady } from '../primary-provisioning';
 import { getBotRegistryStore } from '../registry-store';
+import { revalidatePipelineAgentOrigin } from '../../agent-messaging/sender-context';
 import { getChatStateService } from '../../services/chat-state-service';
 import { createWorkEntry } from '../../lib/cowork-work-entries';
 import {
@@ -760,5 +761,45 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       taskId: 'entry-recent',
       chatId: 'chat-recent',
     });
+  });
+
+  it('settles a workflow authored by a replaced Orchestrator Primary permanently', async () => {
+    gate.enabled = true;
+    const origin = {
+      projectId: APP_ADVISOR_PROJECT_ID,
+      worktreeId: BOT_PRIMARY_SCOPE_ID,
+      chatId: primaryChatId,
+    };
+    const revalidate = (): Promise<void> =>
+      revalidatePipelineAgentOrigin(
+        origin,
+        { kind: 'personal' },
+        APP_ADVISOR_PROJECT_ID,
+      );
+    await expect(revalidate()).resolves.toBeUndefined();
+    const store = getBotRegistryStore();
+    const record = store
+      .snapshot()
+      .find((candidate) => candidate.botId === APP_ADVISOR_BOT_ID);
+    if (!record) throw new Error('No Orchestrator record.');
+    await store.setPrimary(
+      APP_ADVISOR_BOT_ID,
+      record.primaryRevision,
+      'home-stray',
+    );
+    const entries = await import('../../lib/cowork-work-entries');
+    const lookup = jest
+      .spyOn(entries, 'resolveWorkEntryForChat')
+      .mockRejectedValueOnce(new Error('The Work Entry registry is missing.'));
+    try {
+      await expect(revalidate()).rejects.toMatchObject({
+        code: 'agent_origin_unavailable',
+        message:
+          "The Orchestrator chat that set up this workflow was archived or removed, so its runs can't act for it any more. Duplicate the workflow to run it as yours.",
+      });
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
   });
 });

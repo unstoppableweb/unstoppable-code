@@ -14,6 +14,11 @@ import { chatScopeKey } from './revisioned-sync';
 import { registerStaleChatCatchUpResetHandler } from './stale-catch-up-reset';
 import { chatStoreApi } from './store-ref';
 import {
+  isPairedSessionOver,
+  pairedComputerConnectionForProject,
+  usePairedComputerConnectionStore,
+} from './paired-computer/connection-store';
+import {
   installTranscriptPage,
   loadChatTranscriptPage,
   TRANSCRIPT_PAGE_LOAD_ERROR,
@@ -174,13 +179,37 @@ export function invalidateStaleChatCatchUpScope(
 
 class RestartCatchUp extends Error {}
 
-/** Keep cached rows until one newest page plus its live overlap installs atomically. */
+/**
+ * Keep cached rows until one newest page plus its live overlap installs
+ * atomically. On a paired computer that ended the session, only the person
+ * (`userAsked`, as Retry does) reads again: anything else would open a fresh
+ * session the host ended (CAN-8698).
+ */
 export async function catchUpStaleChat(
   target: ChatInterestChatRef,
   flushInterest: () => Promise<void>,
+  options?: { readonly userAsked?: boolean },
 ): Promise<void> {
   const key = chatInterestRefKey(target);
   if (recordings.has(key)) return;
+  /**
+   * Checked right before each automatic read, not once: the session can end
+   * during any await, and every paired read takes a new hold. When it has
+   * ended, the catch-up stops with nothing shown.
+   */
+  const endedBeforeRead = (): boolean => {
+    const paired = pairedComputerConnectionForProject(
+      usePairedComputerConnectionStore.getState(),
+      target.projectId,
+    );
+    const ended =
+      options?.userAsked !== true &&
+      paired !== undefined &&
+      isPairedSessionOver(paired.state);
+    if (ended && recordings.has(key)) publish(target, idle);
+    return ended;
+  };
+  if (endedBeforeRead()) return;
   const api = chatStoreApi();
   const scopeKey = chatScopeKey(target.projectId, target.worktreeId);
   const recording: Recording = {
@@ -203,6 +232,7 @@ export async function catchUpStaleChat(
     // after applying focus but before the invoke reply reaches this window.
     await flushInterest();
     if (api.getState().chatStateSync[scopeKey]?.phase !== 'live') {
+      if (endedBeforeRead()) return;
       const result = await api
         .getState()
         .hydrateChatScopeRevisioned(target.projectId, target.worktreeId);
@@ -210,6 +240,7 @@ export async function catchUpStaleChat(
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (recording.cancelled) return;
+      if (endedBeforeRead()) return;
       recording.changes = [];
       const generation = recording.generation;
       try {

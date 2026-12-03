@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   legacyAccountMcpConnectionId,
@@ -17,6 +17,7 @@ import type {
   PipelinePluginCollectionPreference,
   PipelinePluginDefaultPreviewItem,
   PipelinePreferenceLocator,
+  ResolvePluginCollectionsRequest,
 } from '@canopy/execution-engine/types/pipeline';
 import {
   withAutomationSendAs,
@@ -24,6 +25,7 @@ import {
 } from '@canopy/ui-app/capability';
 import type { UsePipelineEditorReturn } from '@/hooks/usePipelineEditor';
 import { derivePipelinePreferenceLocator } from '@/lib/pipelinePluginCollections';
+import { useAutomationsStore } from '@/stores/automationsStore';
 import {
   emptyCollectionPreference,
   matchedDefaultPlugins,
@@ -38,6 +40,7 @@ import {
   type StepSendAsSource,
   type StepSendAsTarget,
 } from '@/lib/pipelineStepSendAs';
+import type { PreparedPipelineDiscard } from '../../pipeline/usePipelineEditorSession';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { isClaudeTerminalBackedChatTab } from '@/stores/chat/tab-utils';
 import {
@@ -84,6 +87,16 @@ export interface WorkflowSendAs {
     info: PipelineInfo | null,
   ) => Promise<WorkflowSendAsSaveResult>;
   readonly discard: () => void;
+  readonly captureDiscardCheck: () => () => boolean;
+  readonly prepareDiscard: (
+    pipeline: Pipeline,
+    info: PipelineInfo,
+    inputValues: Readonly<Record<string, string>> | undefined,
+    schedules: NonNullable<
+      ResolvePluginCollectionsRequest['expectedSavedWorkflow']
+    >['schedules'],
+    retainedScheduleInputs?: Readonly<Record<string, string>>,
+  ) => Promise<PreparedPipelineDiscard>;
 }
 
 interface SendStep extends SendStepLocation {
@@ -206,6 +219,24 @@ function sendSteps(
  * per send step's `plugins` input, so main matches those plugins in the
  * catalog the way it matches a collection's defaults.
  */
+function collectionResolutionKey(
+  pipeline: Pipeline | null,
+  steps: readonly SendStep[],
+  locator: PipelinePreferenceLocator | undefined,
+  inputValues: Readonly<Record<string, string>> | undefined,
+): string {
+  return JSON.stringify([
+    locator ?? null,
+    pipeline?.plugin_collections ?? [],
+    steps.map((entry) => {
+      const written = pipeline?.jobs[entry.jobId]?.steps[entry.stepIndex];
+      return entry.pluginsCollectionId !== undefined && written
+        ? stepSendAsPlugins(written, inputValues)
+        : null;
+    }),
+  ]);
+}
+
 function resolvablePipeline(
   pipeline: Pipeline,
   steps: readonly SendStep[],
@@ -332,16 +363,12 @@ export function useWorkflowSendAs({
       entry.source.kind !== 'selections' ||
       entry.pluginsCollectionId !== undefined,
   );
-  const resolveKey = JSON.stringify([
-    locator ?? null,
-    pipeline?.plugin_collections ?? [],
-    steps.map((entry) => {
-      const written = pipeline?.jobs[entry.jobId]?.steps[entry.stepIndex];
-      return entry.pluginsCollectionId !== undefined && written
-        ? stepSendAsPlugins(written, inputValues)
-        : null;
-    }),
-  ]);
+  const resolveKey = collectionResolutionKey(
+    pipeline,
+    steps,
+    locator,
+    inputValues,
+  );
   const [resolveInput, setResolveInput] = useState({
     key: resolveKey,
     pipeline,
@@ -368,7 +395,8 @@ export function useWorkflowSendAs({
     setResolveInput({ key: resolveKey, pipeline, steps, locator, inputValues });
   }, [resolveKey, pipeline, steps, locator, inputValues]);
   useEffect(() => {
-    if (!live || !needsResolve || !resolveInput.pipeline) return;
+    if (!live || !needsResolve || !resolveInput.pipeline || resolution !== null)
+      return;
     let isCurrent = true;
     const failed = (): void => {
       if (isCurrent)
@@ -413,7 +441,7 @@ export function useWorkflowSendAs({
     return (): void => {
       isCurrent = false;
     };
-  }, [live, needsResolve, resolveInput]);
+  }, [live, needsResolve, resolveInput, resolution]);
   const resolving = needsResolve && resolution === null;
   // Stored preferences are known only once read; a draft has none to read.
   const storedKnown = locator !== undefined && resolution?.status === 'ready';
@@ -426,6 +454,7 @@ export function useWorkflowSendAs({
     [resolution],
   );
   const [draft, setDraft] = useState<Choices>({});
+  const editRevision = useRef(0);
   // A write in flight: a choice made meanwhile would race it.
   const [writing, setWriting] = useState(false);
 
@@ -632,7 +661,8 @@ export function useWorkflowSendAs({
           ]),
         ),
       };
-      const choose = (collectionId: string, fresh = false): void =>
+      const choose = (collectionId: string, fresh = false): void => {
+        editRevision.current += 1;
         setDraft((drafts) => ({
           ...drafts,
           [collectionId]: {
@@ -640,6 +670,7 @@ export function useWorkflowSendAs({
             [connector.serverKey]: choice,
           },
         }));
+      };
       const { source } = entry;
       if (source.kind === 'collection') {
         choose(source.collectionId);
@@ -819,7 +850,89 @@ export function useWorkflowSendAs({
     [draft, pipeline, steps],
   );
 
-  const discard = useCallback((): void => setDraft({}), []);
+  const discard = useCallback((): void => {
+    editRevision.current += 1;
+    setDraft({});
+  }, []);
+  const captureDiscardCheck = useCallback((): (() => boolean) => {
+    const revision = editRevision.current;
+    return (): boolean => editRevision.current === revision;
+  }, []);
+  const prepareDiscard = useCallback<WorkflowSendAs['prepareDiscard']>(
+    async (
+      saved,
+      savedInfo,
+      savedInputs,
+      schedules,
+      retainedScheduleInputs,
+    ) => {
+      const savedSteps = sendSteps(saved, savedInputs);
+      const resolveSendAs = savedSteps.some(
+        (entry) =>
+          entry.source.kind !== 'selections' ||
+          entry.pluginsCollectionId !== undefined,
+      );
+      if (!resolveSendAs && savedInfo.source !== 'user')
+        return { apply: (): void => undefined };
+      const savedLocator = derivePipelinePreferenceLocator(savedInfo);
+      const result = await window.pipelines.resolvePluginCollections({
+        pipeline: resolvablePipeline(saved, savedSteps, savedInputs),
+        pipelinePreferenceLocator: savedLocator,
+        requireReadablePreferences: true,
+        expectedSavedWorkflow: {
+          content: saved,
+          ...(!resolveSendAs ? { resolveSendAs: false } : {}),
+          schedules,
+          retainedScheduleInputs,
+          info: {
+            id: savedInfo.id,
+            source: savedInfo.source,
+            remoteId: savedInfo.remoteId,
+            revision: savedInfo.revision,
+            readonly: savedInfo.readonly,
+            canUpdate: savedInfo.canUpdate,
+          },
+        },
+      });
+      if (!result.success || !result.data?.verifiedSavedWorkflow) {
+        if (savedInfo.source === 'user')
+          void useAutomationsStore.getState().hydrate();
+        throw new Error(
+          resolveSendAs
+            ? "Couldn't reload the saved Send as accounts. Try discarding again."
+            : "Couldn't reload the saved workflow or schedule. Try discarding again.",
+        );
+      }
+      if (!resolveSendAs)
+        return { verifiedDefinition: true, apply: (): void => undefined };
+      const input = {
+        key: collectionResolutionKey(
+          saved,
+          savedSteps,
+          savedLocator,
+          savedInputs,
+        ),
+        pipeline: saved,
+        steps: savedSteps,
+        locator: savedLocator,
+        inputValues: savedInputs,
+      };
+      const { effectivePreferences, previewItems } = result.data;
+      return {
+        verifiedDefinition: true,
+        apply: (): void => {
+          setResolveInput(input);
+          setResolved({
+            input,
+            status: 'ready',
+            stored: effectivePreferences,
+            previewItems,
+          });
+        },
+      };
+    },
+    [],
+  );
 
   return {
     step,
@@ -830,5 +943,7 @@ export function useWorkflowSendAs({
     dirty: Object.keys(draft).length > 0,
     save,
     discard,
+    captureDiscardCheck,
+    prepareDiscard,
   };
 }

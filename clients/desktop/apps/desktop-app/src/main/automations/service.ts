@@ -1,3 +1,4 @@
+import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { workflowProvenanceLogReader } from '../lib/workflow-provenance-references';
 import {
@@ -61,7 +62,7 @@ import {
 import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipelineInputs } from '@canopy/pipeline-interop/normalize-pipeline';
-import { readStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store';
+import { readStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
 import { isUuid } from '@canopy/protocol/uuid';
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -137,6 +138,7 @@ import {
   type AutomationIfCommandIdempotencyScope,
   type AutomationCloudScheduleStub,
   type AutomationMutationResponse,
+  type AutomationArtifactRepublishFailure,
   type AutomationScheduleMoveModels,
   type AutomationScheduleMoveRequest,
   type AutomationScheduleMoveResponse,
@@ -550,6 +552,11 @@ function committedScheduleProvenance(
   };
 }
 
+const ARTIFACT_REPUBLISH_SUPERSEDED = {
+  kind: 'failed_precondition',
+  code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+} satisfies AutomationArtifactRepublishFailure;
+
 /** A11: only a person's editor may set or clear the republish binding. */
 export const ARTIFACT_REPUBLISH_EDITOR_ONLY =
   'Keeping an artifact updated can only be set up in the automation editor.';
@@ -717,6 +724,8 @@ export interface AutomationsServiceSurfaces {
 
 const TICK_INTERVAL_MS = 30_000;
 const RECENT_RUN_LIMIT = 100;
+/** BOTS-27: the longest reason main stores for a schedule it turned off. */
+const MAX_DISABLED_REASON_LENGTH = 500;
 const MAX_MISSED_BACKFILL_RUNS = 50;
 const MISSED_BACKFILL_TIME_BUDGET_MS = 50;
 const IF_COMMAND_OUTPUT_MAX_CHARS = 4_000;
@@ -852,6 +861,8 @@ function scheduleInputsOf(
 
 /** Facts main records from a trusted caller, never from a request body. */
 export interface AutomationTrustedWrite {
+  /** Captures the schedule write and any uninterrupted grant writes by this save. */
+  onScheduleCommitted?: (activity: ScheduledActivity) => void;
   provenance?: WorkflowProvenanceAuthor | null;
   agentAuthor?: PipelineAgentAuthor | null;
   /**
@@ -910,6 +921,27 @@ export interface AutomationTrustedUpdate extends AutomationTrustedWrite {
    */
   releasesOwnedPipeline?: OwnedPipelineRelease;
 }
+
+type AutomationScheduleCommit = AutomationMutationResponse & {
+  grantContext?: {
+    nameBefore: string | undefined;
+    grantGeneration: symbol | undefined;
+    workflowContentHash: string | undefined;
+  };
+};
+
+type BindingWriteOptions = {
+  retainReselectionOnFailure?: boolean;
+  onCommitted?: (previousRevision: string, activity: ScheduledActivity) => void;
+};
+
+type ArtifactRepublishTarget = {
+  readonly grantId: string | undefined;
+  readonly action: string;
+  readonly renameOnly: boolean;
+  readonly grantGeneration: symbol | undefined;
+  readonly workflowContentHash: string | undefined;
+};
 
 /** A trusted create:the write's facts, an agent sender and its guard. */
 export interface AutomationTrustedCreate extends AutomationTrustedWrite {
@@ -1238,6 +1270,12 @@ function cloneActivity(activity: ScheduledActivity): ScheduledActivity {
   const { workflowProvenance, ...projected } = activity;
   void workflowProvenance;
   return cloneStoredActivity(projected);
+}
+
+function nextActivityUpdateTime(updatedAt: string): string {
+  const previous = Date.parse(updatedAt);
+  const now = Date.now();
+  return new Date(previous >= now ? previous + 1 : now).toISOString();
 }
 
 function cloneRun(run: ScheduledActivityRun): ScheduledActivityRun {
@@ -1604,12 +1642,6 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
   if (!isRecord(value)) return false;
   // CAN-6183: an unknown location is kept and never fired here.
   normalizePersistedLocation(value);
-  // CAN-8019: a malformed republish binding is dropped, as the marker is.
-  if (
-    value.artifactRepublish !== undefined &&
-    !isArtifactRepublishBinding(value.artifactRepublish)
-  )
-    delete value.artifactRepublish;
   // A malformed agent marker is dropped; the automation itself stays valid.
   if (
     value.agentAuthor !== undefined &&
@@ -1653,6 +1685,17 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
     return false;
   if (!isValidIsoString(value.createdAt)) return false;
   if (!isValidIsoString(value.updatedAt)) return false;
+  const binding = value.artifactRepublish;
+  // A build that cleared the refusal after publishing may have kept the
+  // reselection marker. Keep that grant tracked for an explicit turn-off.
+  if (
+    isRecord(binding) &&
+    binding.reselectionRequired === true &&
+    binding.refusedAt === undefined
+  )
+    binding.refusedAt = value.updatedAt;
+  if (binding !== undefined && !isArtifactRepublishBinding(binding))
+    delete value.artifactRepublish;
   if (value.lastRunAt !== undefined && !isValidIsoString(value.lastRunAt)) {
     return false;
   }
@@ -1676,6 +1719,13 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
   if (
     value.targetRequirementCleared !== undefined &&
     value.targetRequirementCleared !== true
+  )
+    return false;
+  if (
+    value.disabledReason !== undefined &&
+    (typeof value.disabledReason !== 'string' ||
+      value.disabledReason.length === 0 ||
+      value.disabledReason.length > MAX_DISABLED_REASON_LENGTH)
   )
     return false;
   // A malformed dependency list is dropped; the automation itself stays valid.
@@ -2502,12 +2552,23 @@ export class AutomationsService {
   private committedProvenance: CommittedScheduleProvenance | null = null;
   /** Committed writes so far; a read that overlaps one keeps its snapshot. */
   private committedWrites = 0;
+  private readonly committedActivityReaders = new Set<{
+    activities: readonly ScheduledActivity[];
+  }>();
   private writeQueue: Promise<unknown> = Promise.resolve();
   /** CAN-8019: the grants the last read or write bound, by grant id. */
   private persistedGrants: Map<string, PendingGrantRevocation> | null = null;
   private grantDeps: ArtifactRepublishGrantDeps =
     DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS;
   private grantRevocationSweep: Promise<void> | null = null;
+  /** Each in-flight issue records grant ids a sweep may retire before binding. */
+  private readonly grantIssueRevocations = new Set<Set<string>>();
+  private readonly grantWrites = new Map<
+    string,
+    Promise<AutomationMutationResponse>
+  >();
+  /** Turn-off invalidates pending requests, including a first grant with no binding yet. */
+  private readonly grantGenerations = new Map<string, symbol>();
   private grantRevocationSweptAt = 0;
   private grantRevocationTimer: ReturnType<typeof setTimeout> | null = null;
   private accountChangeUnsubscribe: (() => void) | null = null;
@@ -3092,6 +3153,28 @@ export class AutomationsService {
     return file.activities.map(cloneActivity);
   }
 
+  /** Verify committed state before and after a hosted read without holding the write queue. */
+  async verifyCommittedActivities(
+    verify: (activities: readonly ScheduledActivity[]) => boolean,
+    verifyHosted: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const snapshot: { activities: readonly ScheduledActivity[] } = {
+      activities: [],
+    };
+    try {
+      const local = await this.enqueueMutation(async () => {
+        const file = await this.ensureFile();
+        if (!verify(file.activities)) return false;
+        snapshot.activities = file.activities.map(cloneStoredActivity);
+        this.committedActivityReaders.add(snapshot);
+        return true;
+      });
+      return local && (await verifyHosted()) && verify(snapshot.activities);
+    } finally {
+      this.committedActivityReaders.delete(snapshot);
+    }
+  }
+
   /**
    * {@link allActivities} without waiting, or `undefined` before the file is
    * first read.
@@ -3148,7 +3231,6 @@ export class AutomationsService {
         activities: current.activities.map(cloneStoredActivity),
       };
       const rebound: string[] = [];
-      const updatedAt = new Date().toISOString();
       for (const activity of file.activities) {
         const destination = automationActionDestination(activity.action);
         if (
@@ -3162,7 +3244,7 @@ export class AutomationsService {
         )
           continue;
         activity.executionContext = input.nextContext;
-        activity.updatedAt = updatedAt;
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         rebound.push(activity.id);
       }
       if (rebound.length > 0) {
@@ -4272,10 +4354,13 @@ export class AutomationsService {
       : undefined;
     if (artifactRequest !== undefined && trusted.personEditor !== true)
       return { ok: false, error: ARTIFACT_REPUBLISH_EDITOR_ONLY };
-    const created = await this.createUnbound(
+    const { grantContext, ...created } = await this.createUnbound(
       withoutArtifactRepublish(request),
       trusted,
+      artifactRequest != null,
     );
+    if (created.ok && created.activity)
+      trusted.onScheduleCommitted?.(created.activity);
     if (
       !created.ok ||
       !created.activity ||
@@ -4288,14 +4373,16 @@ export class AutomationsService {
       created,
       created.activity.id,
       artifactRequest,
-      undefined,
+      grantContext,
+      trusted.onScheduleCommitted,
     );
   }
 
   private async createUnbound(
     request: AutomationCreateRequest,
     trusted: AutomationTrustedCreate = {},
-  ): Promise<AutomationMutationResponse> {
+    captureArtifactContent = false,
+  ): Promise<AutomationScheduleCommit> {
     const validationError = validateAutomationCreateRequest(request);
     if (validationError) return { ok: false, error: validationError };
 
@@ -4551,6 +4638,11 @@ export class AutomationsService {
             )
               return { ok: false, error: AGENT_SCHEDULE_AUTHOR_UNRECORDED };
             activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
+            const workflowContentHash =
+              captureArtifactContent &&
+              activity.action.type === 'worktree_pipeline'
+                ? await this.grantDeps.workflowContentHash(activity)
+                : undefined;
             const storedActivities = file.activities;
             file.activities = [...storedActivities, activity];
             // CAN-7285: an install owns the bundled pipeline it saved.
@@ -4571,6 +4663,11 @@ export class AutomationsService {
               ok: true,
               activity: cloneActivity(activity),
               created: true,
+              grantContext: {
+                nameBefore: undefined,
+                grantGeneration: undefined,
+                workflowContentHash,
+              },
             };
           } finally {
             releaseTarget();
@@ -4600,33 +4697,29 @@ export class AutomationsService {
       const error = validateAutomationArtifactRepublishRequest(artifactRequest);
       if (error) return { ok: false, error };
     }
-    // CAN-8019: the name before the write, to reissue the grant on a rename.
-    const before =
-      isRecord(request) && typeof request.id === 'string'
-        ? (await this.ensureFile()).activities.find(
-            (activity) => activity.id === request.id,
-          )
-        : undefined;
-    // A snapshot: the write below updates the stored record in place.
-    const nameBefore = before?.name;
-    const updated = await this.updateUnguarded(
+    const { grantContext, ...updated } = await this.updateUnguarded(
       withoutArtifactRepublish(request),
       authorize,
       callerContext,
       trusted,
+      artifactRequest === null,
+      artifactRequest != null,
     );
     if (!updated.ok || !updated.activity) return updated;
+    trusted.onScheduleCommitted?.(updated.activity);
     // A11: only a person's editor manages the grant. A write from anyone
     // else (an agent, the CLI, Remote Control) never reissues it; one that
     // changes what a bound automation does already dropped the binding in
     // its own write (see `updateUnguarded`). Name, enabled and schedule
     // changes keep it.
-    if (trusted.personEditor !== true) return updated;
+    if (trusted.personEditor !== true || artifactRequest === null)
+      return updated;
     return this.applyArtifactRepublishRequest(
       updated,
       updated.activity.id,
       artifactRequest,
-      nameBefore,
+      grantContext,
+      trusted.onScheduleCommitted,
     );
   }
 
@@ -4636,7 +4729,6 @@ export class AutomationsService {
    * queue; each binding change is one queued file write, and a binding it
    * drops is owed a revocation in that same write (see `writeFile`).
    *
-   * - `null` turns the option off: the binding is cleared.
    * - A new artifact, or the same one while refused, creates a grant and
    *   binds it; a failure keeps the old binding (marked refused when it is
    *   the same artifact and the server was reached).
@@ -4649,19 +4741,85 @@ export class AutomationsService {
   private async applyArtifactRepublishRequest(
     response: Extract<AutomationMutationResponse, { ok: true }>,
     id: string,
-    requested: AutomationArtifactRepublishRequest | null | undefined,
-    nameBefore: string | undefined,
+    requested: AutomationArtifactRepublishRequest | undefined,
+    grantContext: AutomationScheduleCommit['grantContext'],
+    onScheduleCommitted: AutomationTrustedWrite['onScheduleCommitted'],
   ): Promise<AutomationMutationResponse> {
-    const current = (await this.ensureFile()).activities.find(
-      (activity) => activity.id === id,
-    );
-    if (!current) return response;
-    const binding = current.artifactRepublish;
-    if (requested === null) {
-      if (!binding) return response;
-      const cleared = await this.writeArtifactRepublishBinding(id, () => null);
-      return cleared ? { ...response, activity: cleared } : response;
+    const { nameBefore, grantGeneration, workflowContentHash } =
+      grantContext ?? {};
+    if (
+      !response.activity ||
+      (requested === undefined && nameBefore === undefined)
+    )
+      return response;
+    const savedAction = boundActionKey(response.activity.action);
+    let conversionRevision = response.activity.updatedAt;
+    const onCommitted: BindingWriteOptions['onCommitted'] =
+      onScheduleCommitted &&
+      ((previousRevision, activity): void => {
+        if (conversionRevision !== previousRevision) return;
+        conversionRevision = activity.updatedAt;
+        onScheduleCommitted(activity);
+      });
+    const account = this.grantAccountId();
+    // A later rename must see the refusal left by the previous grant write.
+    const previous = this.grantWrites.get(id);
+    const pending = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () =>
+        this.writeArtifactRepublishRequest(
+          response,
+          id,
+          requested,
+          nameBefore,
+          savedAction,
+          await account,
+          grantGeneration,
+          workflowContentHash,
+          onCommitted,
+        ),
+      );
+    this.grantWrites.set(id, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.grantWrites.get(id) === pending) this.grantWrites.delete(id);
     }
+  }
+
+  private async writeArtifactRepublishRequest(
+    response: Extract<AutomationMutationResponse, { ok: true }>,
+    id: string,
+    requested: AutomationArtifactRepublishRequest | undefined,
+    nameBefore: string | undefined,
+    savedAction: string,
+    accountId: string | null,
+    grantGeneration: symbol | undefined,
+    savedContentHash: string | undefined,
+    onCommitted: BindingWriteOptions['onCommitted'],
+  ): Promise<AutomationMutationResponse> {
+    // A schedule mutation can stage values in memory before it commits.
+    const current = await this.enqueueMutation(() =>
+      this.findActivityForBackgroundAuthorization(id),
+    );
+    if (!current)
+      return {
+        ...response,
+        activity: undefined,
+        artifactRepublishFailure: ARTIFACT_REPUBLISH_SUPERSEDED,
+      };
+    response = { ...response, activity: current };
+    const binding = current.artifactRepublish;
+    if (
+      this.grantGenerations.get(id) !== grantGeneration ||
+      boundActionKey(current.action) !== savedAction
+    )
+      return requested !== undefined
+        ? {
+            ...response,
+            artifactRepublishFailure: ARTIFACT_REPUBLISH_SUPERSEDED,
+          }
+        : response;
     const renamed =
       binding !== undefined &&
       nameBefore !== undefined &&
@@ -4673,66 +4831,172 @@ export class AutomationsService {
     const chosen =
       requested !== undefined &&
       (!sameArtifact || binding?.refusedAt !== undefined);
-    const reissue = !chosen && renamed && sameArtifact;
+    const reissue =
+      !chosen && sameArtifact && renamed && binding?.refusedAt === undefined;
     if (!chosen && !reissue) return response;
     if (!isArtifactRepublishEligible(current))
       return {
         ...response,
-        artifactRepublishFailure: { kind: 'failed_precondition' },
+        artifactRepublishFailure: ARTIFACT_REPUBLISH_SUPERSEDED,
       };
     // A rename alone never moves the grant to another account, and a closed
     // gate leaves the binding as it is, unmarked: nothing was revoked.
-    if (reissue && (await this.grantAccountId()) !== binding?.accountId)
-      return response;
+    if (reissue && accountId !== binding?.accountId) return response;
+    if (accountId === null)
+      return {
+        ...response,
+        artifactRepublishFailure: { kind: 'capability_unavailable' },
+      };
+    const target: ArtifactRepublishTarget = {
+      grantId: binding?.grantId,
+      action: savedAction,
+      renameOnly: reissue,
+      grantGeneration,
+      workflowContentHash: reissue
+        ? binding?.workflowContentHash
+        : savedContentHash,
+    };
+    const startGrantId = target.grantId;
+    const revokedDuringIssue = new Set<string>();
+    const readTarget = (
+      phase: 'receipt' | 'issue',
+    ): Promise<{ activity: ScheduledActivity | undefined; valid: boolean }> =>
+      this.enqueueMutation(async () => {
+        const file = await this.ensureFile();
+        const activity = file.activities.find((entry) => entry.id === id);
+        const valid =
+          (phase === 'receipt' ||
+            !target.renameOnly ||
+            activity?.artifactRepublish?.refusedAt === undefined) &&
+          (await this.isArtifactRepublishTargetCurrent(activity, target));
+        if (valid && phase === 'issue') {
+          for (const { grantId } of file.pendingGrantRevocations ?? [])
+            revokedDuringIssue.add(grantId);
+          this.grantIssueRevocations.add(revokedDuringIssue);
+        }
+        return {
+          activity: activity && cloneActivity(activity),
+          valid,
+        };
+      });
     // A workflow an agent last wrote, or one whose authorship can't be
     // read, isn't known to be the person's setup, so it gets no grant until
     // the person saves it themselves. A rename alone chose nothing: the
     // binding keeps its grant and label, unmarked, and the port still
     // refuses its runs.
     const refusal = await this.grantDeps.workflowAuthorshipRefusal(current);
-    if (refusal !== null)
-      return reissue
-        ? response
-        : {
-            ...response,
-            artifactRepublishFailure: {
-              kind: 'failed_precondition',
-              code: refusal,
-            },
-          };
-    const startGrantId = binding?.grantId;
-    // CAN-8220: what the person bound, read before the call. A rename keeps
-    // the workflow content the person bound before; it chose nothing new.
-    const startAction = boundActionKey(current.action);
-    const workflowContentHash = reissue
-      ? binding?.workflowContentHash
-      : await this.grantDeps.workflowContentHash(current);
-    const outcome = await issueArtifactRepublishGrant(this.grantDeps, {
-      activityId: id,
-      name: current.name,
-      artifactId,
-      nonce: randomUUID(),
-      ...(workflowContentHash === undefined ? {} : { workflowContentHash }),
-    });
-    if (outcome.ok) {
-      const bound = await this.bindIssuedGrant(
-        id,
-        { grantId: startGrantId, action: startAction },
-        outcome.binding,
-      );
-      return bound ? { ...response, activity: bound } : response;
+    if (refusal !== null) {
+      const { activity, valid } = await readTarget('receipt');
+      if (reissue && valid) return { ...response, activity };
+      return {
+        ...response,
+        activity,
+        artifactRepublishFailure: {
+          kind: 'failed_precondition',
+          code: valid ? refusal : ARTIFACT_REPUBLISH_SUPERSEDED.code,
+        },
+      };
     }
-    // A failed reissue for the bound artifact keeps the binding, marked so
-    // the editor shows it and saving again retries (A5). A closed gate or a
-    // server without the operations reached nothing, so nothing is marked.
-    if (sameArtifact && outcome.failure.kind !== 'capability_unavailable') {
-      const refusedAt = new Date().toISOString();
-      const marked = await this.writeArtifactRepublishBinding(id, (existing) =>
-        existing ? { ...existing, refusedAt } : null,
-      );
-      if (marked) response = { ...response, activity: marked };
+    const issuance = await readTarget('issue');
+    if (!issuance.valid || !issuance.activity)
+      return {
+        ...response,
+        activity: issuance.activity,
+        artifactRepublishFailure: ARTIFACT_REPUBLISH_SUPERSEDED,
+      };
+    let replacementRefusedAt: string | undefined;
+    try {
+      const outcome = await issueArtifactRepublishGrant(this.grantDeps, {
+        activityId: id,
+        name: issuance.activity.name,
+        artifactId,
+        accountId,
+        nonce: randomUUID(),
+        workflowContentHash: target.workflowContentHash,
+        prepareGrantReplacement: (previous) =>
+          this.enqueueMutation(async () => {
+            const file = await this.ensureFile();
+            const activity = file.activities.find((entry) => entry.id === id);
+            const binding = activity?.artifactRepublish;
+            if (
+              !activity ||
+              (target.renameOnly && binding?.refusedAt !== undefined) ||
+              !(await this.isArtifactRepublishTargetCurrent(activity, target))
+            )
+              return false;
+            if (
+              binding?.grantId === previous.id &&
+              binding.accountId === previous.accountId &&
+              binding.reselectionRequired !== true
+            ) {
+              const refusedAt = new Date().toISOString();
+              await this.persistArtifactRepublishBinding(
+                file,
+                activity,
+                { ...binding, refusedAt, reselectionRequired: true },
+                { onCommitted },
+              );
+              replacementRefusedAt = refusedAt;
+            }
+            return true;
+          }),
+      });
+      const attemptedPreviousRevocation =
+        outcome.revocation !== undefined &&
+        outcome.revocation.id === startGrantId &&
+        outcome.revocation.accountId === binding?.accountId;
+      if (outcome.ok) {
+        const bound = await this.bindIssuedGrant(
+          id,
+          target,
+          outcome.binding,
+          revokedDuringIssue,
+          replacementRefusedAt,
+          onCommitted,
+        );
+        return {
+          ...response,
+          activity: bound.activity,
+          ...(bound.failure ? { artifactRepublishFailure: bound.failure } : {}),
+        };
+      }
+      if (
+        sameArtifact &&
+        outcome.preparationFailed !== true &&
+        outcome.failure.code !== SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED &&
+        (attemptedPreviousRevocation ||
+          outcome.failure.kind !== 'capability_unavailable')
+      ) {
+        const refusedAt = new Date().toISOString();
+        await this.writeArtifactRepublishBinding(
+          id,
+          (existing) =>
+            existing && existing.grantId === startGrantId
+              ? {
+                  ...existing,
+                  refusedAt,
+                  ...(attemptedPreviousRevocation
+                    ? { reselectionRequired: true }
+                    : {}),
+                }
+              : (existing ?? null),
+          {
+            retainReselectionOnFailure: attemptedPreviousRevocation,
+            onCommitted,
+          },
+        );
+      }
+      const { activity, valid } = await readTarget('receipt');
+      return {
+        ...response,
+        activity,
+        artifactRepublishFailure: valid
+          ? outcome.failure
+          : ARTIFACT_REPUBLISH_SUPERSEDED,
+      };
+    } finally {
+      this.grantIssueRevocations.delete(revokedDuringIssue);
     }
-    return { ...response, artifactRepublishFailure: outcome.failure };
   }
 
   /** The account the grant calls would run as, or null while the gate is closed. */
@@ -4744,49 +5008,163 @@ export class AutomationsService {
     }
   }
 
+  private async isArtifactRepublishTargetCurrent(
+    activity: ScheduledActivity | undefined,
+    target: ArtifactRepublishTarget,
+  ): Promise<boolean> {
+    if (
+      activity === undefined ||
+      this.grantGenerations.get(activity.id) !== target.grantGeneration ||
+      activity.artifactRepublish?.grantId !== target.grantId ||
+      boundActionKey(activity.action) !== target.action ||
+      !isArtifactRepublishEligible(activity)
+    )
+      return false;
+    if (target.renameOnly || activity.action.type !== 'worktree_pipeline')
+      return true;
+    try {
+      return (
+        (await this.grantDeps.workflowContentHash(activity)) ===
+        target.workflowContentHash
+      );
+    } catch (error) {
+      logMainProcessError(
+        'Could not verify the workflow for artifact publishing',
+        error,
+      );
+      return false;
+    }
+  }
+
   /**
    * Binds a freshly issued grant, but only while the binding still names the
    * grant the save started from and the automation still does what it did
    * then (`start.action`, its normalized action). When the automation was
    * deleted, turned off, rebound or given another action while the call ran,
-   * the new grant is owed a revocation instead, in this same write, so it is
-   * never left live and unbound. The action check matters on a first bind
-   * (CAN-8220): with no binding yet, a write that changed the action dropped
-   * nothing, so the grant id alone can't tell.
+   * or when the binding write fails, the new grant is owed a revocation.
+   * Checking the action also covers a first bind (CAN-8220), when an action
+   * change leaves the grant id unchanged.
    */
   private bindIssuedGrant(
     id: string,
-    start: { readonly grantId: string | undefined; readonly action: string },
+    target: ArtifactRepublishTarget,
     issued: AutomationArtifactRepublishBinding,
-  ): Promise<ScheduledActivity | undefined> {
+    revokedDuringIssue: ReadonlySet<string>,
+    replacementRefusedAt: string | undefined,
+    onCommitted: BindingWriteOptions['onCommitted'],
+  ): Promise<{
+    activity: ScheduledActivity | undefined;
+    failure?: AutomationArtifactRepublishFailure;
+  }> {
     return this.enqueueMutation(async () => {
       const file = await this.ensureFile();
       const activity = file.activities.find((entry) => entry.id === id);
+      const canBind =
+        activity !== undefined &&
+        (!target.renameOnly ||
+          activity.artifactRepublish?.refusedAt === replacementRefusedAt) &&
+        (await this.isArtifactRepublishTargetCurrent(activity, target));
       if (
-        activity &&
-        activity.artifactRepublish?.grantId === start.grantId &&
-        boundActionKey(activity.action) === start.action &&
-        isArtifactRepublishEligible(activity)
+        revokedDuringIssue.has(issued.grantId) ||
+        file.pendingGrantRevocations?.some(
+          (entry) => entry.grantId === issued.grantId,
+        )
       ) {
-        activity.artifactRepublish = issued;
-        await this.persistAndNotify(file);
-        return cloneActivity(activity);
+        void this.retryGrantRevocations({ force: true });
+        return {
+          activity: activity && cloneActivity(activity),
+          failure: canBind
+            ? { kind: 'unavailable' }
+            : ARTIFACT_REPUBLISH_SUPERSEDED,
+        };
       }
-      const bound = grantsOf(file.activities).has(issued.grantId);
-      const owed = file.pendingGrantRevocations ?? [];
-      if (!bound && !owed.some((entry) => entry.grantId === issued.grantId)) {
-        file.pendingGrantRevocations = [
-          ...owed,
-          {
-            accountId: issued.accountId,
-            artifactId: issued.artifactId,
-            grantId: issued.grantId,
-          },
-        ];
-        await this.persistAndNotify(file);
+      if (canBind) {
+        try {
+          return {
+            activity: await this.persistArtifactRepublishBinding(
+              file,
+              activity,
+              issued,
+              { onCommitted },
+            ),
+          };
+        } catch (error) {
+          const previous = activity.artifactRepublish;
+          if (
+            previous?.artifactId === issued.artifactId &&
+            previous.accountId === issued.accountId &&
+            previous.grantId !== issued.grantId
+          ) {
+            activity.artifactRepublish = {
+              ...previous,
+              refusedAt: new Date().toISOString(),
+              reselectionRequired: true,
+            };
+            activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+          }
+          await this.oweIssuedGrantRevocation(file, issued).catch(
+            (cleanupError: unknown) => {
+              logMainProcessError(
+                'Failed to persist an unbound republish grant for revocation',
+                cleanupError,
+              );
+            },
+          );
+          throw error;
+        }
       }
-      return activity ? cloneActivity(activity) : undefined;
+      const previous = activity?.artifactRepublish;
+      const refusedReplacement =
+        previous !== undefined &&
+        previous.grantId === target.grantId &&
+        previous.grantId !== issued.grantId &&
+        previous.artifactId === issued.artifactId &&
+        previous.accountId === issued.accountId;
+      try {
+        if (activity && previous && refusedReplacement)
+          await this.persistArtifactRepublishBinding(
+            file,
+            activity,
+            {
+              ...previous,
+              refusedAt: previous.refusedAt ?? new Date().toISOString(),
+              reselectionRequired: true,
+            },
+            { retainReselectionOnFailure: true },
+          );
+      } finally {
+        if (previous?.grantId !== issued.grantId)
+          await this.oweIssuedGrantRevocation(file, issued);
+      }
+      return {
+        activity: activity ? cloneActivity(activity) : undefined,
+        failure: ARTIFACT_REPUBLISH_SUPERSEDED,
+      };
     });
+  }
+
+  private async oweIssuedGrantRevocation(
+    file: AutomationsFile,
+    { accountId, artifactId, grantId }: PendingGrantRevocation,
+  ): Promise<void> {
+    const owed = file.pendingGrantRevocations ?? [];
+    if (
+      file.activities.some(
+        (activity) => activity.artifactRepublish?.grantId === grantId,
+      ) ||
+      owed.some((entry) => entry.grantId === grantId)
+    )
+      return;
+    file.pendingGrantRevocations = [
+      ...owed,
+      { accountId, artifactId, grantId },
+    ];
+    try {
+      await this.persistAndNotify(file);
+    } finally {
+      // A failed write still leaves the debt in memory for this sweep.
+      void this.retryGrantRevocations({ force: true });
+    }
   }
 
   /**
@@ -4799,17 +5177,51 @@ export class AutomationsService {
     next: (
       existing: AutomationArtifactRepublishBinding | undefined,
     ) => AutomationArtifactRepublishBinding | null,
+    options?: BindingWriteOptions,
   ): Promise<ScheduledActivity | undefined> {
     return this.enqueueMutation(async () => {
       const file = await this.ensureFile();
       const activity = file.activities.find((entry) => entry.id === id);
       if (!activity) return undefined;
-      const value = next(activity.artifactRepublish);
-      if (value === null) delete activity.artifactRepublish;
-      else activity.artifactRepublish = value;
-      await this.persistAndNotify(file);
-      return cloneActivity(activity);
+      return this.persistArtifactRepublishBinding(
+        file,
+        activity,
+        next(activity.artifactRepublish) ?? undefined,
+        options,
+      );
     });
+  }
+
+  private async persistArtifactRepublishBinding(
+    file: AutomationsFile,
+    activity: ScheduledActivity,
+    binding: AutomationArtifactRepublishBinding | undefined,
+    options?: BindingWriteOptions,
+  ): Promise<ScheduledActivity> {
+    const { artifactRepublish, updatedAt } = activity;
+    if (isDeepStrictEqual(binding, artifactRepublish))
+      return cloneActivity(activity);
+    if (binding === undefined) delete activity.artifactRepublish;
+    else activity.artifactRepublish = binding;
+    activity.updatedAt = nextActivityUpdateTime(updatedAt);
+    try {
+      await this.persistAndNotify(file);
+    } catch (error) {
+      // A failed write cannot undo a hosted revocation or make reissue safe.
+      if (
+        !options?.retainReselectionOnFailure ||
+        binding?.reselectionRequired !== true ||
+        binding.grantId !== artifactRepublish?.grantId
+      ) {
+        if (artifactRepublish === undefined) delete activity.artifactRepublish;
+        else activity.artifactRepublish = artifactRepublish;
+        activity.updatedAt = updatedAt;
+      }
+      throw error;
+    }
+    const saved = cloneActivity(activity);
+    options?.onCommitted?.(updatedAt, saved);
+    return saved;
   }
 
   /**
@@ -4822,7 +5234,12 @@ export class AutomationsService {
     return this.writeArtifactRepublishBinding(id, (existing) => {
       if (!existing) return null;
       if (existing.grantId !== grantId) return existing;
-      return { ...existing, refusedAt: new Date().toISOString() };
+      return {
+        ...existing,
+        refusedAt: existing.refusedAt
+          ? nextActivityUpdateTime(existing.refusedAt)
+          : new Date().toISOString(),
+      };
     }).then(() => undefined);
   }
 
@@ -4834,7 +5251,8 @@ export class AutomationsService {
   ): Promise<void> {
     return this.writeArtifactRepublishBinding(id, (existing) => {
       if (!existing) return null;
-      if (existing.grantId !== grantId) return existing;
+      if (existing.grantId !== grantId || existing.reselectionRequired === true)
+        return existing;
       const next = { ...existing, artifactTitle };
       delete next.refusedAt;
       return next;
@@ -4876,8 +5294,11 @@ export class AutomationsService {
       for (const entry of pending)
         if (
           (await revokeArtifactRepublishGrant(this.grantDeps, entry)) === 'done'
-        )
+        ) {
           done.add(entry.grantId);
+          for (const issue of this.grantIssueRevocations)
+            issue.add(entry.grantId);
+        }
       if (done.size === 0) return;
       await this.enqueueMutation(async () => {
         const file = await this.ensureFile();
@@ -4902,7 +5323,9 @@ export class AutomationsService {
     authorize?: (activity: ScheduledActivity) => Promise<boolean>,
     callerContext?: WorkspaceContext,
     trusted: AutomationTrustedUpdate = {},
-  ): Promise<AutomationMutationResponse> {
+    clearArtifactRepublish = false,
+    captureArtifactContent = false,
+  ): Promise<AutomationScheduleCommit> {
     if (!isRecord(request) || typeof request.id !== 'string') {
       return { ok: false, error: 'Automation id is required.' };
     }
@@ -4965,7 +5388,7 @@ export class AutomationsService {
       regeneration.saved && !regeneration.written
         ? rollBackOwnedPipeline(regeneration.saved)
         : Promise.resolve(true);
-    const mutate = async (): Promise<AutomationMutationResponse> => {
+    const mutate = async (): Promise<AutomationScheduleCommit> => {
       const file = await this.ensureFile();
       const activity = file.activities.find((entry) => entry.id === request.id);
       if (!activity) return { ok: false, error: 'Activity not found.' };
@@ -5321,6 +5744,9 @@ export class AutomationsService {
         if (request.name !== undefined) activity.name = request.name.trim();
         if (request.enabled !== undefined || sharedUpdateRebinds) {
           activity.enabled = effectiveEnabled;
+          // BOTS-27: a schedule the person turns on again drops the reason
+          // main turned it off for.
+          if (effectiveEnabled) delete activity.disabledReason;
           this.enabledIntentRevisions.set(
             activity.id,
             (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1,
@@ -5333,6 +5759,18 @@ export class AutomationsService {
                 Date.parse(activity.createdAt),
               )
             : request.schedule;
+        const grantActionChanged =
+          normalizedRequestedAction !== undefined &&
+          !isDeepStrictEqual(
+            normalizeAutomationAction(
+              automationActionWithCurrentWorktreeReferences(activity.action),
+            ),
+            normalizeAutomationAction(
+              automationActionWithCurrentWorktreeReferences(
+                normalizedRequestedAction,
+              ),
+            ),
+          );
         if (normalizedRequestedAction !== undefined) {
           const clearsSharedPipelineReview = sharedPipelineBindingChanged(
             activity.action,
@@ -5346,16 +5784,7 @@ export class AutomationsService {
           if (
             trusted.personEditor !== true &&
             activity.artifactRepublish !== undefined &&
-            !isDeepStrictEqual(
-              normalizeAutomationAction(
-                automationActionWithCurrentWorktreeReferences(activity.action),
-              ),
-              normalizeAutomationAction(
-                automationActionWithCurrentWorktreeReferences(
-                  normalizedRequestedAction,
-                ),
-              ),
-            )
+            grantActionChanged
           )
             delete activity.artifactRepublish;
           activity.action = normalizedRequestedAction;
@@ -5378,6 +5807,7 @@ export class AutomationsService {
             delete activity.ifCommand;
           }
         }
+        if (clearArtifactRepublish) delete activity.artifactRepublish;
         if (request.dependencies !== undefined) {
           const dependencies =
             request.dependencies === null
@@ -5395,7 +5825,7 @@ export class AutomationsService {
         if (trusted.agentAuthor === null) delete activity.agentAuthor;
         else if (trusted.agentAuthor)
           activity.agentAuthor = trusted.agentAuthor;
-        activity.updatedAt = new Date().toISOString();
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         recordScheduleWrite(
           stored,
           activity,
@@ -5423,12 +5853,19 @@ export class AutomationsService {
           editedPipeline === undefined
             ? undefined
             : userPipelinePersonAuthorship(editedPipeline);
+        let workflowContentHash: string | undefined;
         try {
           if (
             editedPipeline !== undefined &&
             !clearUserPipelinePersonAuthored(editedPipeline)
           )
             throw new Error(AGENT_SCHEDULE_AUTHOR_UNRECORDED);
+          if (
+            captureArtifactContent &&
+            activity.action.type === 'worktree_pipeline'
+          )
+            workflowContentHash =
+              await this.grantDeps.workflowContentHash(activity);
           await this.writeFile(file);
         } catch (error) {
           // Unwritten, the update isn't the activity: the cache keeps the
@@ -5442,6 +5879,9 @@ export class AutomationsService {
           throw error;
         }
         regeneration.written = true;
+        // Invalidate queued grants even if a later save restores this action.
+        if (clearArtifactRepublish || grantActionChanged)
+          this.grantGenerations.set(activity.id, Symbol());
         if (usageResumeAction) this.usageResumeEditTokens.set(activity, {});
         if (startsTargeting !== undefined)
           markSharedWorkflowPage(file.activities, startsTargeting);
@@ -5461,7 +5901,18 @@ export class AutomationsService {
             unregisterAutomationInstall(activity.id, previousInstalledFrom);
           registerAutomationInstall(activity);
         }
-        return { ok: true, activity: cloneActivity(activity) };
+        const renamed =
+          artifactRepublishGrantLabel(stored.name) !==
+          artifactRepublishGrantLabel(activity.name);
+        return {
+          ok: true,
+          activity: cloneActivity(activity),
+          grantContext: {
+            nameBefore: renamed ? stored.name : undefined,
+            grantGeneration: this.grantGenerations.get(activity.id),
+            workflowContentHash,
+          },
+        };
       } finally {
         releaseTarget();
       }
@@ -5624,7 +6075,7 @@ export class AutomationsService {
         // that omits it would hand nothing on when it is removed in turn.
         if (successor.action.type === 'worktree_pipeline')
           successor.action = { ...successor.action, pipelineSource: 'user' };
-        successor.updatedAt = new Date().toISOString();
+        successor.updatedAt = nextActivityUpdateTime(successor.updatedAt);
       }
       const [activity] = file.activities.splice(index, 1);
       if (provenance)
@@ -5649,6 +6100,7 @@ export class AutomationsService {
         throw error;
       }
       this.enabledIntentRevisions.delete(activity.id);
+      this.grantGenerations.delete(activity.id);
       // The install's subscription names the schedule that holds it first,
       // so it never reads as uninstalled in between.
       if (successor !== undefined) registerAutomationInstall(successor);
@@ -5769,7 +6221,10 @@ export class AutomationsService {
       file.removedScheduleHistory = removedScheduleHistory;
       throw error;
     }
-    for (const id of ids) this.enabledIntentRevisions.delete(id);
+    for (const id of ids) {
+      this.enabledIntentRevisions.delete(id);
+      this.grantGenerations.delete(id);
+    }
     for (const schedule of schedules)
       await this.cleanUpDeletedActivity(schedule);
     return { ok: true, activity: cloneActivity(requested) };
@@ -5840,7 +6295,7 @@ export class AutomationsService {
         action: replacement.action,
         executionContext:
           activity.executionContext ?? replacement.executionContext,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nextActivityUpdateTime(activity.updatedAt),
       };
       // A global pipeline takes no run restriction; `save` checked it is the
       // one the chat action implies, which converting back restores.
@@ -6056,7 +6511,7 @@ export class AutomationsService {
       ) {
         activity.enabled = false;
       }
-      activity.updatedAt = approvalTime.toISOString();
+      activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
       recordScheduleEdit(
         stored,
         activity,
@@ -6349,7 +6804,7 @@ export class AutomationsService {
         if (!activity.enabled) continue;
         activity.enabled = false;
         delete activity.nextRunAt;
-        activity.updatedAt = new Date().toISOString();
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         const enabledIntentRevision =
           (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1;
         this.enabledIntentRevisions.set(activity.id, enabledIntentRevision);
@@ -6390,6 +6845,64 @@ export class AutomationsService {
   }
 
   /**
+   * BOTS-27 (D6), when `botId` is deleted: every schedule it made or that
+   * targets it is off (turned off now if the archive left one on) and shows
+   * `reason`. Returns the names of the schedules it marked, for the
+   * deletion's outcome.
+   */
+  async markBotSchedulesDeleted(
+    botId: string,
+    reason: string,
+  ): Promise<string[]> {
+    const disabledReason = reason.slice(0, MAX_DISABLED_REASON_LENGTH);
+    return this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const names: string[] = [];
+      let changed = false;
+      const now = new Date().toISOString();
+      for (const activity of file.activities) {
+        if (!(await this.belongsToBot(activity, botId))) continue;
+        names.push(activity.name);
+        if (!activity.enabled && activity.disabledReason === disabledReason)
+          continue;
+        if (activity.enabled) {
+          activity.enabled = false;
+          delete activity.nextRunAt;
+          this.enabledIntentRevisions.set(
+            activity.id,
+            (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1,
+          );
+        }
+        activity.disabledReason = disabledReason;
+        activity.updatedAt = now;
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
+      return names;
+    });
+  }
+
+  /**
+   * BOTS-27 (D6), when a deleted `botId` is restored: its schedules drop
+   * the deletion reason and stay off; the person turns them back on.
+   */
+  async clearBotSchedulesDeletedReason(botId: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      let changed = false;
+      const now = new Date().toISOString();
+      for (const activity of file.activities) {
+        if (activity.disabledReason === undefined) continue;
+        if (!(await this.belongsToBot(activity, botId))) continue;
+        delete activity.disabledReason;
+        activity.updatedAt = now;
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
+    });
+  }
+
+  /**
    * BOTS-56, after a failed archive: turn back on each schedule
    * {@link turnOffBotSchedules} turned off in `attempt`, unless it was
    * changed since (its enabled intent moved) or removed. Queued after every
@@ -6414,7 +6927,7 @@ export class AutomationsService {
         activity.enabled = true;
         activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
         if (!activity.enabled) delete activity.nextRunAt;
-        activity.updatedAt = now.toISOString();
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         this.enabledIntentRevisions.set(id, enabledIntentRevision + 1);
         changed = true;
       }
@@ -6682,7 +7195,7 @@ export class AutomationsService {
               runAt: decision.runAt,
             };
             candidate.nextRunAt = decision.runAt;
-            candidate.updatedAt = now.toISOString();
+            candidate.updatedAt = nextActivityUpdateTime(candidate.updatedAt);
           } else {
             const trigger = triggerForScheduledOccurrence(
               activity,
@@ -7379,7 +7892,7 @@ export class AutomationsService {
     } else if (run.status === 'failure') {
       activity.failureCount += 1;
     }
-    activity.updatedAt = new Date().toISOString();
+    activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
   }
 
   private async executeAction(
@@ -9682,6 +10195,11 @@ export class AutomationsService {
         void this.retryGrantRevocations({ force: added });
       this.persistedScheduledMessageContributors = nextContributors;
       this.committedWrites += 1;
+      if (this.committedActivityReaders.size > 0) {
+        const activities = payload.activities.map(cloneStoredActivity);
+        for (const reader of this.committedActivityReaders)
+          reader.activities = activities;
+      }
       this.committedProvenance = committedScheduleProvenance(payload);
       notifyScheduledMessageChanges(
         changedScheduledMessageTargets(previousContributors, nextContributors),
@@ -9721,6 +10239,34 @@ export class AutomationsService {
     this.cloudRemote = remote;
     this.cloudRecords.clear();
     this.cloudRecordsReadAt = 0;
+  }
+
+  /** Checks the displayed hosted revisions against the authenticated service. */
+  async verifyCloudScheduleRevisions(
+    pipelineId: string,
+    activities: readonly ScheduledActivity[],
+  ): Promise<boolean> {
+    const expected = new Map<string, number>();
+    for (const {
+      executionLocation,
+      cloudSchedule,
+      cloudRecord,
+    } of activities) {
+      if (executionLocation !== 'cloud') continue;
+      const scheduleId = cloudSchedule?.scheduleId;
+      if (scheduleId === undefined || cloudRecord?.scheduleId !== scheduleId) {
+        this.cloudRecordsReadAt = 0;
+        return false;
+      }
+      expected.set(scheduleId, cloudRecord.revision);
+    }
+    if (expected.size === 0) return true;
+    const match = await this.cloudRemote.verifyWorkflowRevisions(
+      pipelineId,
+      expected,
+    );
+    if (!match) this.cloudRecordsReadAt = 0;
+    return match;
   }
 
   /** The server record of a cloud stub, as main last read it. */
@@ -9914,7 +10460,7 @@ export class AutomationsService {
         scheduleId: record.scheduleId,
         enabling: true,
       };
-      activity.updatedAt = new Date().toISOString();
+      activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
       this.cloudRecords.set(record.scheduleId, record);
       await this.persistAndNotify(file);
       return this.finishCloudMove(file, activity, options.models);
@@ -10114,7 +10660,7 @@ export class AutomationsService {
     const finished: AutomationCloudScheduleStub = { ...stub };
     delete finished.enabling;
     activity.cloudSchedule = finished;
-    activity.updatedAt = new Date().toISOString();
+    activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
     this.cloudRecords.set(record.scheduleId, record);
     await this.persistAndNotify(file);
     return { ok: true, activity: cloneActivity(activity) };
@@ -10231,7 +10777,7 @@ export class AutomationsService {
       if (stub.enabling === true || stub.scheduleId === undefined)
         local.enabled = stub.localEnabled;
       keepCloudFiredThrough(local, record);
-      local.updatedAt = new Date().toISOString();
+      local.updatedAt = nextActivityUpdateTime(local.updatedAt);
       local.nextRunAt = nextRunForEnabledActivity(local, file, new Date(), {
         preserveExistingCronNextRun: false,
       });
@@ -10313,7 +10859,7 @@ export class AutomationsService {
       this.cloudRecords.set(record.scheduleId, record);
       if (activity.name !== record.name) {
         activity.name = record.name;
-        activity.updatedAt = new Date().toISOString();
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
       }
       await this.persistAndNotify(file);
       return { ok: true, activity: cloneActivity(activity) };

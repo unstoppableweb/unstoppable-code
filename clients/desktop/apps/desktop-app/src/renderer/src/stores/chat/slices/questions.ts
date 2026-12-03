@@ -36,6 +36,8 @@ import { localChatBackend } from '../backend';
 import { CHAT_QUESTION_DISMISS_FAILED_TITLE } from '../revisioned-copy';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { dispatchPairedQuestionAnswer } from '../paired-computer';
+import type { PairedFenceToken } from '../paired-computer/account-generation';
 
 interface WorktreeTarget {
   projectId: string;
@@ -142,8 +144,42 @@ export const createQuestionsSlice: StateCreator<
   const applyAnswer = async (
     requestId: string,
     answers: McpQuestionAnswer[],
+    pairedFence?: PairedFenceToken,
   ): Promise<WorktreeTarget | undefined> => {
     const pending = get().pendingQuestions[requestId];
+    if (pending !== undefined && isPairedComputerId(pending.projectId)) {
+      // Answered only by a press, under the fence it minted, and never a
+      // secret: that is entered on the paired computer (CAN-8566).
+      if (
+        pairedFence === undefined ||
+        pending.questions.some(
+          (question) =>
+            question.secret === true || question.secretRequest !== undefined,
+        )
+      )
+        throw new Error('Question answer was not accepted');
+      try {
+        await dispatchPairedQuestionAnswer(pairedFence, {
+          projectId: pending.projectId,
+          worktreeId: pending.worktreeId,
+          chatId: pending.chatId,
+          questionId: requestId,
+          answers,
+        });
+      } catch (error) {
+        // An answer its computer didn't answer in time may have settled
+        // there: the view is read again under the unconfirmed notice, and
+        // the card keeps the answer for a retry. Loaded here, since the
+        // module reads the store this slice is part of.
+        void import('../paired-call-timeout').then((timeouts) =>
+          timeouts.isPairedCallTimeout(error)
+            ? timeouts.showUnconfirmedPairedChange(pairedFence, pending)
+            : undefined,
+        );
+        throw error;
+      }
+      return { projectId: pending.projectId, worktreeId: pending.worktreeId };
+    }
     if (answersByCommand(pending)) {
       const target = {
         projectId: pending.projectId,
@@ -531,7 +567,11 @@ export const createQuestionsSlice: StateCreator<
       );
     },
 
-    answerMcpQuestionAndWait: async (requestId, answers): Promise<void> => {
+    answerMcpQuestionAndWait: async (
+      requestId,
+      answers,
+      pairedFence,
+    ): Promise<void> => {
       // Hydrated/already-answered records resolve as an idempotent success and
       // never re-invoke the provider waiter — this backs duplicate-answer safety
       // after a restart and portal command retries.
@@ -542,7 +582,7 @@ export const createQuestionsSlice: StateCreator<
       // A rejected IPC here propagates, leaving the question actionable. The
       // answered record is committed by main before the IPC resolves, so no
       // renderer-side flush is needed for durability.
-      await applyAnswer(requestId, answers);
+      await applyAnswer(requestId, answers, pairedFence);
       scheduleIdleChatUnload();
     },
 

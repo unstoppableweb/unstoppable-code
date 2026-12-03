@@ -24,8 +24,6 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { resolvePipelineStatus } from './resolvePipelineStatus';
 
-type WorktreeItemDisplayMode = 'list' | 'kanban';
-
 type WorktreeRepoMutation = (
   workspaceId: string,
   worktreeId: string,
@@ -123,7 +121,6 @@ interface WorktreeItemAdapterProps extends WorktreeItemAdapterBaseProps {
   project: SidebarItem;
   worktree: WorktreeData;
   worktreeKey: string;
-  displayMode?: WorktreeItemDisplayMode;
   /**
    * Branch-grouping context-menu item for this worktree, fully described by the
    * host. Present only when grouping is meaningful for the worktree.
@@ -179,7 +176,6 @@ export function WorktreeItemAdapter({
   project,
   worktree,
   worktreeKey,
-  displayMode = 'list',
   worktreeDiffStatsStyle = 'short',
   diffStats,
   uncommittedChanges,
@@ -283,7 +279,6 @@ export function WorktreeItemAdapter({
       worktree={worktree}
       projectId={project.id}
       uiStatus={worktreeStatusMap.get(worktreeKey) ?? 'idle'}
-      displayMode={displayMode}
       worktreeDiffStatsStyle={worktreeDiffStatsStyle}
       depthBadge={depthBadge}
       nested={nested}

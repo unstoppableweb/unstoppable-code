@@ -5,6 +5,7 @@ import type {
   ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
 import { PRIMARY_CHAT_PROTECTED_CODE } from '@canopy/protocol/chat-targets';
+import { hasPendingInputWork } from './chat-input-delivery-state';
 import type {
   ChatTurnStateCommit,
   ChatTurnStateScope,
@@ -95,7 +96,7 @@ function applied(result: ChatCommandResult): boolean {
  * the session kept, once its root terminal is reduced (so an empty completion
  * is classified first), the chat is idle with a completed runtime, and
  * nothing holds it: queued input, a pending question or plan exit, a send in
- * flight, a Split PR lock, close-blocking work or an active watcher that
+ * flight or a refused steer's restore, a Split PR lock, close-blocking work or an active watcher that
  * notifies the chat. Otherwise the next committed idle, a dismissed question
  * or the terminal's reduction re-evaluates it. A watcher's notification
  * starts a newer turn, which drops the marker, so a held chat stays open. A
@@ -193,6 +194,7 @@ export class ChatAutoArchiver {
     return (
       (runtime?.queuedMessageIds?.length ?? 0) > 0 ||
       (queue?.queue.length ?? 0) > 0 ||
+      hasPendingInputWork(tab.inputDelivery) ||
       (snapshot.tabsFile.pendingQuestions ?? []).some(
         (question) =>
           question.chatId === target.chatId &&

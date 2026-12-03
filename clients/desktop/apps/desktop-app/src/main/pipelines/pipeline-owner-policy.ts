@@ -7,7 +7,7 @@ import type { PipelineHostActionCaller } from '@canopy/execution-engine/node/pip
 import { PipelineHostRefusal } from '@canopy/execution-engine/pipelines/host-actions';
 import { isTopLevelGlobalRun } from '@canopy/execution-engine/node/pipelines/executor';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
-import { getStoredPipelinePathWithSource } from '@canopy/execution-engine/pipelines/store';
+import { getStoredPipelinePathWithSource } from '@canopy/execution-engine/pipelines/store-read';
 import {
   PIPELINE_NOW_OWNED_ERROR_CODE,
   PIPELINE_NOW_OWNED_MESSAGE,

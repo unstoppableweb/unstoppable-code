@@ -655,6 +655,29 @@ function reconcilePlanExitRequests(
 }
 
 /**
+ * A body-less snapshot keeps a loaded chat's rows and moves its revision on.
+ * Rows behind it may lack a commit it covers: one a catch-up that cleared the
+ * stale mark during the read missed, or one pushed while a failed read
+ * dropped pushes. Such a chat is read again page by page (CAN-8693).
+ */
+function rowsBehindBodylessSnapshot(
+  previous: ChatTab | undefined,
+  incoming: ChatTab,
+): boolean {
+  if (
+    previous === undefined ||
+    previous.transcriptLoaded === false ||
+    incoming.transcriptLoaded !== false
+  )
+    return false;
+  const rows =
+    previous.transcriptWindow?.transcriptRevision ??
+    previous.transcript?.transcriptRevision;
+  const snapshot = incoming.transcript?.transcriptRevision;
+  return rows !== undefined && snapshot !== undefined && rows < snapshot;
+}
+
+/**
  * Install a canonical snapshot as the scope's client projection. On
  * Renderer-only presentation state (composer attachments, local queue rows,
  * live editing state) is preserved per tab whenever a scope already exists.
@@ -713,12 +736,13 @@ function installSnapshotIntoStore(
     optimisticClosedTabsByScope.delete(key);
   }
   if (previous) {
-    chatState.tabs = chatState.tabs.map((tab) =>
-      preserveRendererOnlyTabFields(
-        previous.tabs.find((prev) => prev.id === tab.id),
-        tab,
-      ),
-    );
+    chatState.tabs = chatState.tabs.map((tab) => {
+      const prev = previous.tabs.find((candidate) => candidate.id === tab.id);
+      const next = preserveRendererOnlyTabFields(prev, tab);
+      return rowsBehindBodylessSnapshot(prev, tab)
+        ? { ...next, transcriptStale: true as const }
+        : next;
+    });
     // Re-derive status from canonical runtime after preserving transient
     // fields (preserve keeps the previous status by default).
     chatState.tabs = applyRuntimeStatusesToTabs(

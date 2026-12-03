@@ -9,7 +9,10 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import type * as AppAdvisorIpcModule from '../../ipc/app-advisor';
-import type { AdvisorWorkspaceActionHost } from '../advisor-workspace-actions';
+import type {
+  AdvisorWorkspaceActionHost,
+  CodeProjectFolderInspection,
+} from '../advisor-workspace-actions';
 
 jest.mock('electron', () => ({
   app: { isPackaged: false },
@@ -83,6 +86,8 @@ const MOVED_WRITES = [
   'sidebar.item_groups.move_group',
   'sidebar.item_groups.ungroup',
 ] as const;
+// CAN-8697: the same core write, tested on its own below.
+const CREATE_WRITES = ['workspace.create_code_project'] as const;
 
 const BASE = {
   uuid: 'wt',
@@ -167,6 +172,18 @@ let contextKind: 'personal' | 'organization';
 let startPageEnabled: boolean;
 let describeFails: boolean;
 let createFails: boolean;
+let folderInspection: CodeProjectFolderInspection;
+let accountEpochs: number[];
+let callerInactive: boolean;
+let createProjectFails: boolean;
+let onInspect: () => void;
+const CREATED = {
+  id: 'acme',
+  type: 'single-repo',
+  name: 'Acme',
+  repoPath: '/projects/acme',
+  worktrees: [],
+} as unknown as SidebarItem;
 
 function recordingHost(): AdvisorWorkspaceActionHost {
   const record =
@@ -286,6 +303,34 @@ function recordingHost(): AdvisorWorkspaceActionHost {
       ungroup: record('ungroup', undefined),
       moveItem: record('moveItem', undefined),
       moveGroup: record('moveGroup', undefined),
+    },
+    codeProjects: {
+      // The first read is the admission's, every later one the write's.
+      accountEpoch: () =>
+        accountEpochs.length > 1
+          ? (accountEpochs.shift() ?? 0)
+          : accountEpochs[0],
+      assertCallerActive: () => {
+        (calls.assertCallerActive ??= []).push(true);
+        return callerInactive
+          ? Promise.reject(new Error('This Bot is archived.'))
+          : Promise.resolve();
+      },
+      inspectFolder: (folderPath) => {
+        (calls.inspectFolder ??= []).push(folderPath);
+        onInspect();
+        return Promise.resolve(folderInspection);
+      },
+      createEmpty: (name) => {
+        (calls.createEmpty ??= []).push(name);
+        return createProjectFails
+          ? Promise.reject(new Error('git was not found'))
+          : Promise.resolve(CREATED);
+      },
+      importFolder: (folderPath) => {
+        (calls.importFolder ??= []).push(folderPath);
+        return Promise.resolve({ ...CREATED, repoPath: folderPath });
+      },
     },
   };
 }
@@ -446,6 +491,11 @@ beforeEach(() => {
   startPageEnabled = true;
   describeFails = false;
   createFails = false;
+  folderInspection = { kind: 'new', folderPath: '/projects/acme' };
+  accountEpochs = [1];
+  callerInactive = false;
+  createProjectFails = false;
+  onInspect = (): void => undefined;
   mockHost = recordingHost();
   mockHostOptions.length = 0;
   mockRequestRendererTool.mockClear();
@@ -458,7 +508,7 @@ afterEach(() => {
 describe('App Advisor workspace family in main (CAN-5998)', () => {
   it('the moved rows are core worktree-actions; the writes keep core.workspace.write', () => {
     expect([...ADVISOR_WORKSPACE_ACTION_TYPES].sort()).toEqual(
-      [...MOVED_READS, ...MOVED_WRITES].sort(),
+      [...MOVED_READS, ...MOVED_WRITES, ...CREATE_WRITES].sort(),
     );
     for (const type of MOVED_READS)
       expect(appAdvisorActionDisposition(type)).toEqual({
@@ -466,7 +516,7 @@ describe('App Advisor workspace family in main (CAN-5998)', () => {
         access: 'read',
         executor: 'worktree-actions',
       });
-    for (const type of MOVED_WRITES)
+    for (const type of [...MOVED_WRITES, ...CREATE_WRITES])
       expect(appAdvisorActionDisposition(type)).toEqual({
         kind: 'core',
         access: 'write',
@@ -490,7 +540,10 @@ describe('App Advisor workspace family in main (CAN-5998)', () => {
     expect(mockRequestRendererTool).not.toHaveBeenCalled();
     expect(h.surfaces.ensureAppAdvisorWindow).not.toHaveBeenCalled();
     expect(h.surfaces.openAppAdvisorWindow).not.toHaveBeenCalled();
-    expect(mockHostOptions).toContainEqual({ chatId: 'advisor-chat' });
+    expect(mockHostOptions).toContainEqual({
+      chatId: 'advisor-chat',
+      projectId: APP_ADVISOR_PROJECT_ID,
+    });
   });
 
   it('workspace.list lists what the sidebar shows, leaving out retired temporary projects', async () => {
@@ -884,6 +937,153 @@ describe('App Advisor workspace family in main (CAN-5998)', () => {
         code: 'not_found',
         message: 'Tracked plan plan-gone was not found.',
       },
+    });
+  });
+
+  describe('workspace.create_code_project (CAN-8697)', () => {
+    const create = (input: Record<string, unknown> = {}): unknown => ({
+      type: 'workspace.create_code_project',
+      name: '  Acme ',
+      ...input,
+    });
+
+    it('starts a new empty Personal repository in main, with no window, and reloads the windows', async () => {
+      contextKind = 'personal';
+      const h = setup();
+      const result = await h.route(create());
+      expect(result).toMatchObject({
+        ok: true,
+        result: {
+          workspaceId: 'acme',
+          name: 'Acme',
+          type: 'single-repo',
+          alreadyAdded: false,
+          message: 'Created the Personal project Acme.',
+        },
+      });
+      expect(calls.createEmpty).toEqual(['Acme']);
+      expect(calls.importFolder).toBeUndefined();
+      expect(calls.assertCallerActive).toEqual([true]);
+      expect(calls.announceWorktrees).toEqual(['acme']);
+      expect(mockRequestRendererTool).not.toHaveBeenCalled();
+      expect(h.surfaces.ensureAppAdvisorWindow).not.toHaveBeenCalled();
+    });
+
+    it('refuses in an organization and points at org_project.create_code, creating nothing', async () => {
+      const result = await setup().route(create());
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: 'surface_unavailable' },
+      });
+      expect(JSON.stringify(result)).toContain('org_project.create_code');
+      expect(calls.createEmpty).toBeUndefined();
+      expect(calls.assertCallerActive).toBeUndefined();
+    });
+
+    it('uses only a named git repository top folder, in place, and never adds one twice', async () => {
+      contextKind = 'personal';
+      const h = setup();
+      let call = 0;
+      const route = (
+        input: Record<string, unknown>,
+      ): Promise<AppAdvisorActionResponse> =>
+        h.route(create(input), { toolUseId: `toolu_folder_${++call}` });
+
+      expect(await route({ folderPath: 'relative/acme' })).toMatchObject({
+        ok: false,
+        error: { code: 'invalid_payload' },
+      });
+      for (const kind of ['missing', 'not-git', 'not-top-level'] as const) {
+        folderInspection = { kind };
+        expect(await route({ folderPath: '/code/acme' })).toMatchObject({
+          ok: false,
+          error: { code: 'execution_failed' },
+        });
+      }
+      folderInspection = {
+        kind: 'tracked',
+        workspaceId: 'proj',
+        personal: false,
+      };
+      expect(await route({ folderPath: '/code/acme' })).toMatchObject({
+        ok: false,
+        error: { code: 'execution_failed' },
+      });
+      expect(calls.importFolder).toBeUndefined();
+
+      folderInspection = {
+        kind: 'tracked',
+        workspaceId: 'proj',
+        personal: true,
+      };
+      expect(await route({ folderPath: '/code/acme' })).toMatchObject({
+        ok: true,
+        result: { workspaceId: 'proj', name: 'Project', alreadyAdded: true },
+      });
+      expect(calls.importFolder).toBeUndefined();
+
+      // The import takes the inspected real path, never the typed alias.
+      folderInspection = { kind: 'new', folderPath: '/code/acme' };
+      // CAN-8697: the import may add canopy.json, so the answer never says
+      // the folder was left unchanged.
+      expect(await route({ folderPath: ' /code/x/../acme/ ' })).toMatchObject({
+        ok: true,
+        result: {
+          workspaceId: 'acme',
+          alreadyAdded: false,
+          message:
+            'Added the folder as the Personal project Acme. It is used in place: nothing was copied or overwritten, and the app added its project file canopy.json if the folder had none.',
+        },
+      });
+      expect(calls.inspectFolder?.at(-1)).toBe('/code/x/../acme/');
+      expect(calls.importFolder).toEqual(['/code/acme']);
+      expect(calls.createEmpty).toBeUndefined();
+    });
+
+    it('checks the Bot, the account and Personal again at the write, and a failed create says why', async () => {
+      contextKind = 'personal';
+      const h = setup();
+      let call = 0;
+      const route = (
+        input: Record<string, unknown> = {},
+      ): Promise<AppAdvisorActionResponse> =>
+        h.route(create(input), { toolUseId: `toolu_admit_${++call}` });
+
+      callerInactive = true;
+      expect(await route()).toMatchObject({
+        ok: false,
+        error: { code: 'execution_failed', message: 'This Bot is archived.' },
+      });
+      callerInactive = false;
+
+      accountEpochs = [1, 2];
+      expect(await route()).toMatchObject({
+        ok: false,
+        error: { code: 'surface_unavailable' },
+      });
+      accountEpochs = [2];
+
+      onInspect = (): void => {
+        contextKind = 'organization';
+      };
+      expect(await route({ folderPath: '/code/acme' })).toMatchObject({
+        ok: false,
+        error: { code: 'surface_unavailable' },
+      });
+      expect(calls.createEmpty).toBeUndefined();
+      expect(calls.importFolder).toBeUndefined();
+      expect(calls.announceWorktrees).toBeUndefined();
+
+      contextKind = 'personal';
+      createProjectFails = true;
+      expect(await route()).toMatchObject({
+        ok: false,
+        error: {
+          code: 'execution_failed',
+          message: "Couldn't create Acme: git was not found",
+        },
+      });
+      expect(calls.announceWorktrees).toBeUndefined();
     });
   });
 });

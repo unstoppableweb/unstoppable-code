@@ -1,8 +1,21 @@
-import { AttachedNotice } from '@canopy/ui-shared/components';
-import { type JSX, useCallback } from 'react';
+import { AttachedNotice, LoadingRegion } from '@canopy/ui-shared/components';
+import { type JSX, lazy, Suspense, useId } from 'react';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
+// The file tabs' editor (line numbers, find and replace, YAML highlighting).
+// Lazy so Monaco loads only when someone opens the YAML tab.
+const MonacoFileEditor = lazy(() =>
+  import('../chat/MonacoFileEditor').then((module) => ({
+    default: module.MonacoFileEditor,
+  })),
+);
+
 interface RawYamlViewProps {
+  /**
+   * What the editor session is editing (its `targetKey`), distinct for each
+   * unsaved draft. Keys the remembered scroll position.
+   */
+  scrollKey: string;
   value: string;
   onChange: (value: string) => void;
   error: string | null;
@@ -10,43 +23,21 @@ interface RawYamlViewProps {
 }
 
 export function RawYamlView({
+  scrollKey,
   value,
   onChange,
   error,
   readonly,
 }: RawYamlViewProps): JSX.Element {
-  const handleChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>): void => {
-      onChange(e.target.value);
-    },
-    [onChange],
-  );
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
-      // Insert two spaces on Tab instead of moving focus (skip in readonly mode)
-      if (e.key === 'Tab' && !readonly) {
-        e.preventDefault();
-        const target = e.currentTarget;
-        const start = target.selectionStart;
-        const end = target.selectionEnd;
-        const newValue =
-          value.substring(0, start) + '  ' + value.substring(end);
-        onChange(newValue);
-        // Restore cursor position after React re-render
-        requestAnimationFrame((): void => {
-          target.selectionStart = start + 2;
-          target.selectionEnd = start + 2;
-        });
-      }
-    },
-    [value, onChange, readonly],
-  );
+  // Monaco keys models by path. A per-mount path keeps two open editors of
+  // the same workflow from sharing one model; it is never a file on disk.
+  const instanceId = useId();
+  const modelPath = `canopy-workflow:/${encodeURIComponent(instanceId)}/workflow.yaml`;
 
   return (
-    // Blocked from session replay: the YAML and its parse error. The block
-    // class carries no style, so the sizing note above still holds.
+    // Blocked from session replay: the YAML and its parse error.
     <div
+      data-testid="pipeline-raw-yaml-editor"
       className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex-1 flex flex-col overflow-hidden`}
     >
       {error && (
@@ -57,18 +48,21 @@ export function RawYamlView({
           {error}
         </AttachedNotice>
       )}
-      <textarea
-        data-testid="pipeline-raw-yaml-textarea"
-        value={value}
-        onChange={handleChange}
-        onKeyDown={handleKeyDown}
-        readOnly={readonly}
-        spellCheck={false}
-        className="flex-1 w-full resize-none bg-base p-4 font-mono text-xs leading-5 fg-primary
-          outline-none border-none focus:ring-0 placeholder:fg-secondary
-          disabled:opacity-50 disabled:cursor-not-allowed"
-        placeholder="# Workflow YAML"
-      />
+      <Suspense fallback={<LoadingRegion layout="fill" />}>
+        <MonacoFileEditor
+          // Scroll position is remembered per workflow or draft across view
+          // switches.
+          tabId={`workflow-yaml:${scrollKey}`}
+          filePath={modelPath}
+          language="yaml"
+          value={value}
+          onChange={onChange}
+          readOnly={readonly}
+          // Workflow YAML is serialized with 2-space indents. A shell block
+          // indented by 4 must not make Tab insert 4 at the YAML level.
+          fixedIndentSize={2}
+        />
+      </Suspense>
     </div>
   );
 }

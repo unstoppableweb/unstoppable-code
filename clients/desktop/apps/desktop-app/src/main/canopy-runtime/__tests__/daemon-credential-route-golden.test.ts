@@ -4,6 +4,8 @@ import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+  CORE_INTEGRATION_INSTRUCTIONS,
+  CORE_INTEGRATION_QUERIES,
   CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CloudAccountCustodyViewSchema,
   CloudAccountEntryJsonSchema,
@@ -17,7 +19,10 @@ import {
   type CoreIntegrationCredentialResult,
   type CanopySchemaOutput,
 } from '@canopy/protocol/canopy-core';
-import { createRuntimeProfileGraph } from '@canopy/core-runtime';
+import {
+  createCanopyDispatcher,
+  createRuntimeProfileGraph,
+} from '@canopy/core-runtime';
 import { createMemoryVaultRepository } from '@canopy/core-runtime/vault/testing';
 import {
   CLOUD_ACCOUNT_VAULT_FAMILY,
@@ -32,6 +37,7 @@ import { mkdtemp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type * as NodeOs from 'node:os';
 import type * as LegacyPaths from '../../lib/paths';
+import type * as AtomicFile from '../../lib/atomic-file';
 import { compiledBuildIdentity } from '@canopy/core-runtime/node/build-identity';
 import { join, dirname } from 'node:path';
 import canopyBrand from '../../../../../../brands/canopy/brand.json';
@@ -56,7 +62,13 @@ import {
   type DaemonCloudAccountRoute,
   type DaemonCloudAccountSession,
 } from '../../canopy-cloud/daemon-account-route';
-import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
+import {
+  SecureStorageOperationError,
+  type SecretStoragePolicy,
+} from '../../lib/secure-storage-policy';
+import { ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { registerIpcHandler } from '../../ipc/register';
 import {
   beginCanopyCloudSessionProbe,
   isCanopyCloudSessionExpired,
@@ -66,23 +78,126 @@ import {
 } from '../../canopy-cloud/session-status';
 import type { CanopyCloudAccountEntry } from '../../lib/canopy-cloud-account-store';
 import { saveGitHubPat } from '../../lib/github-pat-save';
+import type * as CredentialSaveOutcome from '../../lib/credential-save-outcome';
+import type * as ResetOutcome from '../../lib/github-credential-state-reset-outcome';
+import type * as GitHubPatEnv from '../../lib/github-pat-env';
+import type * as FeatureFlags from '../../feature-flags';
+import type * as SecureStoragePolicy from '../../lib/secure-storage-policy';
+import type * as Instrumentation from '@canopy/desktop-instrumentation/electron/main';
+
+// CAN-8795: the retained GitHub settings handlers run for real. These observe
+// their typed outcomes, stages, token-file writes and error reports. Besides
+// the cipher below, only the flag service, token resolution and the chat
+// resume are fakes.
+const mockOrder: string[] = [];
+let mockResetThrows: Error | null = null;
+let mockFlagRefresh = (): Promise<unknown> => Promise.resolve({});
+let mockResolvedToken = '';
+let mockResume = (): Promise<unknown> => Promise.resolve([]);
+let mockEncryptError: Error | null = null;
+const mockSaveOutcomes: CredentialSaveOutcome.CredentialSaveOutcome[] = [];
+const mockResetOutcomes: ResetOutcome.GitHubCredentialStateResetOutcome[] = [];
+const mockErrorReports: Array<
+  Parameters<typeof Instrumentation.reportMainAppError>
+> = [];
+const mockAtomicWrites: string[] = [];
+jest.mock('../../feature-flags', () => ({
+  ...jest.requireActual<typeof FeatureFlags>('../../feature-flags'),
+  getFeatureFlagService: (): { refreshContext: () => Promise<unknown> } => ({
+    refreshContext: (): Promise<unknown> => {
+      mockOrder.push('flags');
+      return mockFlagRefresh();
+    },
+  }),
+}));
+jest.mock('../../lib/auth-failure-resume', () => ({
+  resumeChatsAfterGitHubLogin: (): Promise<unknown> => {
+    mockOrder.push('resume');
+    return mockResume();
+  },
+}));
+jest.mock('../../lib/github-pat-env', () => ({
+  ...jest.requireActual<typeof GitHubPatEnv>('../../lib/github-pat-env'),
+  initializeGitHubPatEnvRuntime: (): void => undefined,
+}));
+jest.mock('../../lib/credential-save-outcome', () => {
+  const actual = jest.requireActual<typeof CredentialSaveOutcome>(
+    '../../lib/credential-save-outcome',
+  );
+  return {
+    ...actual,
+    captureGitHubPatSave: async (
+      ...args: Parameters<typeof actual.captureGitHubPatSave>
+    ): ReturnType<typeof actual.captureGitHubPatSave> => {
+      const outcome = await actual.captureGitHubPatSave(...args);
+      mockSaveOutcomes.push(outcome);
+      return outcome;
+    },
+  };
+});
+jest.mock('../../lib/github-credential-state-reset-outcome', () => {
+  const actual = jest.requireActual<typeof ResetOutcome>(
+    '../../lib/github-credential-state-reset-outcome',
+  );
+  return {
+    ...actual,
+    captureGitHubCredentialStateReset: async (
+      ...args: Parameters<typeof actual.captureGitHubCredentialStateReset>
+    ): ReturnType<typeof actual.captureGitHubCredentialStateReset> => {
+      const outcome = await actual.captureGitHubCredentialStateReset(...args);
+      mockResetOutcomes.push(outcome);
+      return outcome;
+    },
+  };
+});
+jest.mock('@canopy/desktop-instrumentation/electron/main', () => {
+  const actual = jest.requireActual<typeof Instrumentation>(
+    '@canopy/desktop-instrumentation/electron/main',
+  );
+  return {
+    ...actual,
+    reportMainAppError: (
+      ...args: Parameters<typeof actual.reportMainAppError>
+    ): ReturnType<typeof actual.reportMainAppError> => {
+      mockErrorReports.push(args);
+      return actual.reportMainAppError(...args);
+    },
+  };
+});
+// Counts token-file writes; every write still runs for real.
+jest.mock('../../lib/atomic-file', () => {
+  const actual = jest.requireActual<typeof AtomicFile>('../../lib/atomic-file');
+  return {
+    ...actual,
+    writeFileAtomically: (
+      ...args: Parameters<typeof actual.writeFileAtomically>
+    ): ReturnType<typeof actual.writeFileAtomically> => {
+      mockAtomicWrites.push(String(args[0]));
+      return actual.writeFileAtomically(...args);
+    },
+  };
+});
 
 jest.mock('node:os', () => ({
   ...jest.requireActual<typeof NodeOs>('node:os'),
   homedir: (): string => root,
 }));
 jest.mock('../../lib/paths', () => ({
+  ...jest.requireActual<typeof LegacyPaths>('../../lib/paths'),
   getGitHubPatFilePath: (): string => join(root, 'github-pat.enc'),
   getLegacyGitHubPatFilePath: (): string => join(root, 'legacy.enc'),
 }));
 jest.mock('../../lib/secure-storage-policy', () => ({
-  getSecureStorageFailure: (): null => null,
+  ...jest.requireActual<typeof SecureStoragePolicy>(
+    '../../lib/secure-storage-policy',
+  ),
   getSecretStoragePolicy: (): Pick<
     SecretStoragePolicy,
     'encrypt' | 'decrypt' | 'assertCanWrite'
   > => ({
     decrypt: (value: Buffer): string => value.toString(),
     encrypt: (value: string): Buffer => {
+      if (mockEncryptError) throw mockEncryptError;
       if (storageFails) throw new Error('storage unavailable');
       return Buffer.from(`encrypted:${value}`);
     },
@@ -592,6 +707,441 @@ it('bounds a mirror attempt and ignores cancellation without retrying', async ()
     deadline.abort();
     timeout.mockRestore();
   }
+});
+
+// CAN-8795: the typed core.integration.credential.set/clear and
+// core.integration.github.credentialState.reset outcomes behind the retained
+// settings:save-github-pat and settings:refresh-github-credentials handlers
+// (IPC_CHANNELS.settingsSaveGitHubPat, settingsRefreshGitHubCredentials),
+// driven through the registered handlers, the real legacy-first writer, the
+// secure-storage classifier and the daemon mirror.
+describe('typed GitHub credential outcomes behind the retained settings handlers', () => {
+  const SECRET = 'ghp_synthetic_8795';
+  type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
+  type Settled = { resolved: unknown } | { rejected: unknown };
+  const handlers = new Map<string, Handler>();
+  const event = {
+    sender: { isDestroyed: (): boolean => false, send: (): void => undefined },
+  } as unknown as IpcMainInvokeEvent;
+  const STORAGE_ENV = ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR'] as const;
+  const inheritedStorageEnv = STORAGE_ENV.map((name) => process.env[name]);
+  let dataRoot: string;
+  let spies: jest.SpyInstance[] = [];
+  let stderr: jest.SpyInstance;
+
+  const run = async (
+    handler: Handler | undefined,
+    ...args: unknown[]
+  ): Promise<Settled> => {
+    if (!handler) throw new Error('No handler');
+    try {
+      return { resolved: await handler(event, ...args) };
+    } catch (error) {
+      return { rejected: error };
+    }
+  };
+  const invoke = (channel: string, ...args: unknown[]): Promise<Settled> =>
+    run(handlers.get(channel), ...args);
+  // What the channel rejects with when its handler body throws `error`
+  // itself, as the handlers before the typed outcomes did.
+  const directRejection = async (
+    channel: string,
+    error: Error,
+  ): Promise<Settled> => {
+    const registered = handlers.get(channel);
+    registerIpcHandler(channel, () => Promise.reject(error));
+    const direct = handlers.get(channel);
+    if (registered) handlers.set(channel, registered);
+    return run(direct);
+  };
+  // Without the per-call reference id, time and stack.
+  const perCall = (key: string, value: unknown): unknown =>
+    key === 'referenceId' || key === 'occurredAt' || key === 'stack'
+      ? undefined
+      : value;
+  // The rejection and the wrapper's report of it, as the renderer and
+  // instrumentation receive them.
+  const legacyRejection = async (
+    settling: Promise<Settled>,
+  ): Promise<unknown> => {
+    mockErrorReports.length = 0;
+    const settled = await settling;
+    const rejected: unknown =
+      'rejected' in settled && settled.rejected instanceof Error
+        ? JSON.parse(settled.rejected.message)
+        : settled;
+    const normalized: unknown = JSON.parse(
+      JSON.stringify({ rejected, reports: mockErrorReports }),
+      perCall,
+    );
+    return normalized;
+  };
+  const typedPart = (
+    outcome:
+      | CredentialSaveOutcome.CredentialSaveOutcome
+      | ResetOutcome.GitHubCredentialStateResetOutcome
+      | undefined,
+  ): string =>
+    JSON.stringify(
+      outcome === undefined
+        ? null
+        : 'error' in outcome
+          ? [outcome.error, 'value' in outcome ? outcome.value : null]
+          : outcome.value,
+    );
+  const flush = (): Promise<void> =>
+    new Promise<void>((resolve) => setImmediate(resolve));
+
+  beforeAll(async () => {
+    dataRoot = await mkdtemp(join(tmpdir(), 'credential-handlers-'));
+    process.env.CANOPY_DATA_DIR = join(dataRoot, 'data');
+    process.env.CANOPY_SECURE_DATA_DIR = join(dataRoot, 'secure');
+    spies = [
+      jest.spyOn(ipcMain, 'removeHandler').mockImplementation(() => undefined),
+      jest.spyOn(ipcMain, 'handle').mockImplementation((channel, handler) => {
+        handlers.set(channel, handler as Handler);
+      }),
+    ];
+    // Spies, not a module mock: the legacy path cases load this module in
+    // their own isolated registry.
+    const auth = await import('../../lib/github-auth');
+    const invalidateTokenCache = auth.invalidateTokenCache;
+    spies.push(
+      // The reset stage's first invalidation.
+      jest.spyOn(auth, 'invalidateTokenCache').mockImplementation(() => {
+        // The broker's reset invalidates it again within the same stage.
+        if (mockOrder.at(-1) !== 'reset') mockOrder.push('reset');
+        if (mockResetThrows) throw mockResetThrows;
+        invalidateTokenCache();
+      }),
+      jest.spyOn(auth, 'resolveGitHubToken').mockImplementation(() => {
+        mockOrder.push('tokenResolution');
+        return Promise.resolve(mockResolvedToken);
+      }),
+    );
+    const { registerSettingsHandlers } = await import('../../ipc/settings');
+    const { createCoreIntegrationAdapter } =
+      await import('../core-integration-adapter');
+    const integration = createCoreIntegrationAdapter();
+    registerSettingsHandlers({
+      dispatcher: createCanopyDispatcher({
+        profile: 'core+worker',
+        definitions: {
+          queries: CORE_INTEGRATION_QUERIES,
+          instructions: CORE_INTEGRATION_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: integration.queries,
+          instructions: integration.instructions,
+          streams: {},
+        },
+      }),
+      resolveCaller: (): CanopyCallerDescriptor => ({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [],
+      }),
+    });
+  });
+  afterAll(async () => {
+    spies.forEach((spy) => spy.mockRestore());
+    STORAGE_ENV.forEach((name, index) => {
+      const value = inheritedStorageEnv[index];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    });
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  beforeEach(() => {
+    mockOrder.length = 0;
+    mockSaveOutcomes.length = 0;
+    mockResetOutcomes.length = 0;
+    mockErrorReports.length = 0;
+    mockAtomicWrites.length = 0;
+    mockResetThrows = null;
+    mockEncryptError = null;
+    mockFlagRefresh = (): Promise<unknown> => Promise.resolve({});
+    mockResolvedToken = '';
+    mockResume = (): Promise<unknown> => Promise.resolve([]);
+    stderr = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+  });
+  afterEach(() => stderr.mockRestore());
+
+  it('sets as entered and clears when falsy; each typed result matches its legacy value, with one write and one mirror per save', async () => {
+    daemonCredentialRoute.observe({
+      signal: lifetime.signal,
+      lease: { state: 'active' },
+      client: client(() => Promise.resolve()),
+    });
+    const seen: unknown[] = [];
+    for (const token of [' ', undefined, '']) {
+      mockOrder.length = 0;
+      mockSaveOutcomes.length = 0;
+      mockAtomicWrites.length = 0;
+      const legacy = await invoke(IPC_CHANNELS.settingsSaveGitHubPat, token);
+      await flush();
+      seen.push({
+        token,
+        legacy,
+        typed: [...mockSaveOutcomes],
+        order: [...mockOrder],
+        writes: mockAtomicWrites.length,
+        stored: await readFile(join(root, 'github-pat.enc'), 'utf8').catch(
+          () => null,
+        ),
+      });
+    }
+    const saved = (configured: boolean): object => ({
+      legacy: { resolved: { success: true } },
+      typed: [
+        { ok: true, value: { credentialKind: 'github.pat', configured } },
+      ],
+      order: ['reset', 'flags'],
+    });
+    expect(seen).toEqual([
+      { token: ' ', ...saved(true), writes: 1, stored: 'encrypted: ' },
+      { token: undefined, ...saved(false), writes: 0, stored: null },
+      { token: '', ...saved(false), writes: 0, stored: null },
+    ]);
+    expect(calls.map(({ name, params }) => [name, params])).toEqual([
+      [
+        'core.integration.credential.set',
+        {
+          credentialKind: 'github.pat',
+          secret: ' ',
+          expectedLegacyGeneration: createHash('sha256')
+            .update('encrypted: ')
+            .digest('hex'),
+        },
+      ],
+      ['core.integration.credential.clear', { credentialKind: 'github.pat' }],
+      ['core.integration.credential.clear', { credentialKind: 'github.pat' }],
+    ]);
+    expect(mockErrorReports).toEqual([]);
+  });
+
+  it('runs the reset after a replaced token commits and before the outcome settles', async () => {
+    daemonCredentialRoute.observe({
+      signal: lifetime.signal,
+      lease: { state: 'active' },
+      client: client(() => Promise.resolve()),
+    });
+    await invoke(IPC_CHANNELS.settingsSaveGitHubPat, 'ghp_account_one');
+    mockOrder.length = 0;
+    mockSaveOutcomes.length = 0;
+    const legacy = await invoke(
+      IPC_CHANNELS.settingsSaveGitHubPat,
+      'ghp_account_two',
+    );
+    mockOrder.push('settled');
+    expect(legacy).toEqual({ resolved: { success: true } });
+    expect(mockOrder).toEqual(['reset', 'flags', 'settled']);
+    expect(mockSaveOutcomes).toEqual([
+      { ok: true, value: { credentialKind: 'github.pat', configured: true } },
+    ]);
+    expect(await readFile(join(root, 'github-pat.enc'), 'utf8')).toBe(
+      'encrypted:ghp_account_two',
+    );
+    await flush();
+    expect(calls.map(({ params }) => params)).toEqual([
+      expect.objectContaining({ secret: 'ghp_account_one' }),
+      expect.objectContaining({ secret: 'ghp_account_two' }),
+    ]);
+  });
+
+  it('keeps a committed save configured when the flag refresh rejects or the daemon mirror fails', async () => {
+    mockFlagRefresh = (): Promise<unknown> =>
+      Promise.reject(new Error('flags unavailable'));
+    daemonCredentialRoute.observe({
+      signal: lifetime.signal,
+      lease: { state: 'active' },
+      client: client(() => Promise.reject(new Error('daemon refused'))),
+    });
+    const legacy = await invoke(IPC_CHANNELS.settingsSaveGitHubPat, SECRET);
+    await flush();
+    expect(legacy).toEqual({ resolved: { success: true } });
+    expect(mockSaveOutcomes).toEqual([
+      { ok: true, value: { credentialKind: 'github.pat', configured: true } },
+    ]);
+    expect(stderr).toHaveBeenCalledWith(
+      expect.stringContaining('after GitHub token save: flags unavailable'),
+    );
+    expect(calls).toHaveLength(1);
+    expect(mockAtomicWrites).toEqual([join(root, 'github-pat.enc')]);
+    expect(mockErrorReports).toEqual([]);
+  });
+
+  it('reports a reset that throws after the commit beside the committed value, and the channel rejects as before', async () => {
+    const thrown = new Error(`reset saw ${SECRET}`);
+    mockResetThrows = thrown;
+    const legacy = await legacyRejection(
+      invoke(IPC_CHANNELS.settingsSaveGitHubPat, SECRET),
+    );
+    mockResetThrows = null;
+    expect(mockSaveOutcomes).toEqual([
+      {
+        ok: false,
+        committed: true,
+        value: { credentialKind: 'github.pat', configured: true },
+        cause: thrown,
+        error: {
+          kind: 'unavailable',
+          message: "Couldn't reset the GitHub credential state.",
+          code: 'core.integration.github.resetFailed',
+          details: { committed: true, effects: 'unknown' },
+          retry: { kind: 'never' },
+        },
+      },
+    ]);
+    expect(typedPart(mockSaveOutcomes[0])).not.toContain(SECRET);
+    expect(legacy).toMatchObject({ rejected: { v: 1 } });
+    expect(legacy).toEqual(
+      await legacyRejection(
+        directRejection(IPC_CHANNELS.settingsSaveGitHubPat, thrown),
+      ),
+    );
+    // The commit stands; the flag refresh after the reset never ran.
+    expect(await readFile(join(root, 'github-pat.enc'), 'utf8')).toBe(
+      `encrypted:${SECRET}`,
+    );
+    expect(mockOrder).toEqual(['reset']);
+  });
+
+  it('classifies a failed write by the secure-storage record and the action, never by message, and keeps the secret out', async () => {
+    daemonCredentialRoute.observe({
+      signal: lifetime.signal,
+      lease: { state: 'active' },
+      client: client(() => Promise.resolve()),
+    });
+    const settle = async (token: string): Promise<unknown> => {
+      mockSaveOutcomes.length = 0;
+      mockErrorReports.length = 0;
+      const legacy = await invoke(IPC_CHANNELS.settingsSaveGitHubPat, token);
+      const [outcome] = mockSaveOutcomes;
+      expect(typedPart(outcome)).not.toContain(SECRET);
+      expect(JSON.stringify(legacy)).not.toContain(SECRET);
+      expect(JSON.stringify(mockErrorReports)).not.toContain(SECRET);
+      return {
+        legacy,
+        typed: outcome && 'error' in outcome ? outcome.error : outcome,
+        reportSources: mockErrorReports.map((args) => args[1]),
+      };
+    };
+    const storageRecord = {
+      version: 1,
+      code: 'SECURE_STORAGE_WRITE_REFUSED',
+      operation: 'write',
+      state: 'unavailable',
+      backend: null,
+      retryable: true,
+    } as const;
+    mockEncryptError = new SecureStorageOperationError(storageRecord);
+    const storage = await settle(SECRET);
+    mockEncryptError = new Error(`cipher refused ${SECRET}`);
+    const write = await settle(SECRET);
+    mockEncryptError = null;
+    // A directory where the token file belongs fails its removal.
+    await mkdir(join(root, 'github-pat.enc'));
+    const remove = await settle('');
+    const failure = (code: string): object => ({
+      kind: 'unavailable',
+      message: expect.any(String) as unknown,
+      code,
+      details: { effects: 'unknown' },
+      retry: { kind: 'never' },
+    });
+    const generic = {
+      resolved: { success: false, error: "Couldn't save credentials." },
+    };
+    const reported = [{ source: 'settings.github-pat.save' }];
+    expect([storage, write, remove]).toEqual([
+      {
+        legacy: {
+          resolved: {
+            success: false,
+            error: 'Secure storage unavailable',
+            secureStorageFailure: storageRecord,
+          },
+        },
+        typed: failure('core.integration.credential.storageUnavailable'),
+        reportSources: expect.any(Array) as unknown,
+      },
+      {
+        legacy: generic,
+        typed: failure('core.integration.credential.writeFailed'),
+        reportSources: reported,
+      },
+      {
+        legacy: generic,
+        typed: failure('core.integration.credential.removeFailed'),
+        reportSources: reported,
+      },
+    ]);
+    // Nothing committed, so nothing was reset, refreshed or mirrored.
+    expect(mockOrder).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(mockAtomicWrites).toEqual([]);
+  });
+
+  it('resets, resolves and resumes in order; a resume that throws reports its completed stages and rejects as before', async () => {
+    const thrown = new Error(`resume failed for ${SECRET}`);
+    mockResolvedToken = SECRET;
+    mockResume = (): Promise<unknown> => Promise.reject(thrown);
+    const failed = await legacyRejection(
+      invoke(IPC_CHANNELS.settingsRefreshGitHubCredentials),
+    );
+    expect(mockOrder).toEqual(['reset', 'tokenResolution', 'resume']);
+    expect(mockResetOutcomes).toEqual([
+      {
+        ok: false,
+        legacyError: thrown,
+        error: {
+          kind: 'unavailable',
+          message:
+            "The GitHub credential state was reset, but chats waiting on GitHub couldn't all resume.",
+          code: 'core.integration.github.resumeFailed',
+          details: {
+            completedStages: ['reset', 'tokenResolution'],
+            effects: 'unknown',
+          },
+          retry: { kind: 'never' },
+        },
+      },
+    ]);
+    expect(typedPart(mockResetOutcomes[0])).not.toContain(SECRET);
+    expect(failed).toMatchObject({ rejected: { v: 1 } });
+    expect(failed).toEqual(
+      await legacyRejection(
+        directRejection(IPC_CHANNELS.settingsRefreshGitHubCredentials, thrown),
+      ),
+    );
+    mockOrder.length = 0;
+    mockResetOutcomes.length = 0;
+    mockResume = (): Promise<unknown> => Promise.resolve([]);
+    const resumed = await invoke(IPC_CHANNELS.settingsRefreshGitHubCredentials);
+    mockResolvedToken = '';
+    const signedOut = await invoke(
+      IPC_CHANNELS.settingsRefreshGitHubCredentials,
+    );
+    expect([resumed, signedOut]).toEqual([
+      { resolved: undefined },
+      { resolved: undefined },
+    ]);
+    expect(mockOrder).toEqual([
+      'reset',
+      'tokenResolution',
+      'resume',
+      'reset',
+      'tokenResolution',
+    ]);
+    expect(mockResetOutcomes).toEqual([
+      { ok: true, value: { reset: true } },
+      { ok: true, value: { reset: true } },
+    ]);
+  });
 });
 
 // Each case walks two test-build modes and five override environments, with a

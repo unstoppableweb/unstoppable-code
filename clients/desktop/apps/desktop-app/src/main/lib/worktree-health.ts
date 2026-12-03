@@ -144,12 +144,12 @@ export function desktopWorktreeHealthSources(
     },
     listRepositoryEntries: () =>
       listWorkspaceWorktreeRepoEntries(projectId, worktreePath, signal),
-    readIncludedRepoIds: async () =>
+    readWorktreeRow: async () =>
       (
         await readWorkspaceWorktrees(projectId, {
           persistRemovalCleanup: false,
         })
-      ).find((worktree) => worktree.uuid === worktreeId)?.includedRepoIds,
+      ).find((worktree) => worktree.uuid === worktreeId),
     stat: (path) => stat(path),
     lstat: (path) => lstat(path),
     readText: (path) => readFile(path, 'utf8'),
@@ -328,10 +328,10 @@ async function validateWorktreeHealthForStatsInContext(
         );
         return listWorkspaceWorktreeRepoEntriesFromConfig(worktreePath, config);
       },
-      readIncludedRepoIds: async () =>
+      readWorktreeRow: async () =>
         (await consumeW5Metadata(metadata.worktrees(projectId))).worktrees.find(
           (row) => row.uuid === worktreeId,
-        )?.includedRepoIds,
+        ),
     });
   } finally {
     await metadata.join();

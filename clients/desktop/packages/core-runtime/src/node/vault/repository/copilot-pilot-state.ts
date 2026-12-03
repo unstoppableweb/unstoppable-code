@@ -288,6 +288,7 @@ export function createCopilotPilotComposition(options: {
     },
     resolve: (id) => currentMigration().resolve(id),
     resolveExact: (id) => currentMigration().resolveExact(id),
+    entryPin: () => currentMigration().entryPin(),
     reconcile: (id, epoch) => currentMigration().reconcile(id, epoch),
     select: (id, epoch) => currentMigration().select(id, epoch),
     recordUse: (id, epoch, receipt) =>

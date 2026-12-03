@@ -11,6 +11,8 @@ import {
   readBotRegistryLoadState,
   type BotRegistryStore,
 } from '../../bots/registry-store';
+import { createBotArchiveService } from '../../bots/archive';
+import { createBotDeletionService } from '../../bots/deletion';
 import { createBotMonitorStore } from '../../bots/monitor-store';
 import { createBotMonitorService } from '../../bots/monitors';
 import { createBotVisibility } from '../../bots/visibility';
@@ -123,7 +125,34 @@ function createFixture(
       isEnabled: (): boolean => experiment.enabled,
       projectExists,
     });
-    return { store, visibility, postCreate: [] };
+    // BOTS-27: `core.bots.delete` runs the delete owner. These Bots have no
+    // activity, Tasks or schedules, so a delete archives, then tombstones.
+    const archive = createBotArchiveService({
+      store,
+      isEnabled: (): boolean => experiment.enabled,
+      log: (): void => undefined,
+      beginStops: () => [],
+    });
+    const deletion = createBotDeletionService({
+      store,
+      archive,
+      isEnabled: (): boolean => experiment.enabled,
+      log: (): void => undefined,
+      hasRunningTurns: () => Promise.resolve(false),
+      listTasks: () => Promise.resolve([]),
+      archiveTask: () => Promise.resolve(),
+      tombstone: (botId, revision) =>
+        store.delete(botId, revision, {
+          scope: 'd'.repeat(64),
+          fingerprint: String(revision).padStart(64, '0'),
+        }),
+      markSchedulesDeleted: () => Promise.resolve([]),
+      clearSchedulesDeletedReason: () => Promise.resolve(),
+      countArchivedEntries: () => Promise.resolve(0),
+      retentionDays: () => Promise.resolve(30),
+      removeBotFiles: () => Promise.resolve(),
+    });
+    return { store, visibility, postCreate: [], archive, deletion };
   };
   return {
     host: createHost(),
@@ -660,7 +689,8 @@ describe('core.bots on the desktop dispatcher (BOTS-02)', () => {
         { caller: both, metadata: deleteMetadata },
       );
       expect(deleted.bot.deletedAt).not.toBeNull();
-      expect(fixture.writeCount()).toBe(4);
+      // Archiving, archived, then the tombstone.
+      expect(fixture.writeCount()).toBe(6);
       await expect(
         runtime.query(
           'core.bots.get',

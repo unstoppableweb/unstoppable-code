@@ -26,6 +26,36 @@ jest.mock('../code-graph-eager-seed', () => ({
   eagerSeedNewWorktreeCodeGraph: jest.fn(() => Promise.resolve()),
 }));
 
+// CAN-8697: the Labs Bots toggle and a Bot with a Primary chat, the inputs the
+// real Bot monitor service reads; off and empty except in that case.
+let mockBotsEnabled = false;
+const mockBotRecords: Array<{
+  botId: string;
+  deletedAt: null;
+  primaryChatId: string;
+  primaryRevision: number;
+}> = [];
+jest.mock('../../bots/gate', () => ({
+  ...jest.requireActual<object>('../../bots/gate'),
+  isBotsExperimentEnabled: (): boolean => mockBotsEnabled,
+}));
+jest.mock('../../bots/registry-store', () => {
+  const actual = jest.requireActual<{ getBotRegistryStore: () => unknown }>(
+    '../../bots/registry-store',
+  );
+  return {
+    ...actual,
+    getBotRegistryStore: (): unknown =>
+      mockBotsEnabled
+        ? { snapshot: () => mockBotRecords }
+        : actual.getBotRegistryStore(),
+  };
+});
+jest.mock('../../project-discovery/bots/registry', () => ({
+  ...jest.requireActual<object>('../../project-discovery/bots/registry'),
+  ensureBotRegistryLoaded: (): Promise<void> => Promise.resolve(),
+}));
+
 // The post-create setup starters every desktop create path passes. Each start
 // is recorded; it succeeds at once unless a case holds it to settle itself.
 // Detached-work settling waits for a held start, so hold only where settled.
@@ -115,6 +145,11 @@ import {
   type AdvisorWorktreeActionCall,
 } from '../../app-advisor/advisor-worktree-actions';
 import { mainAdvisorWorktreeActionHost } from '../../app-advisor/advisor-worktree-action-host';
+import { getBotMonitorService } from '../../bots/monitors-host';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 
 const TEST_TIMEOUT_MS = 60_000;
 const SINGLE = 'single';
@@ -1733,6 +1768,136 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         );
         expect(other).toMatchObject({ ok: true });
         expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(2);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "CAN-8697: a custom Bot's worktree records the Bot from the chat's trusted project and gets its default monitor; the Orchestrator's and a forged creator get neither",
+      async () => {
+        const botId = 'bot_01m8tdffjbbnz65jchh8st2gth';
+        const hostFor = (
+          chatProjectId: string,
+        ): ReturnType<typeof mainAdvisorWorktreeActionHost> =>
+          mainAdvisorWorktreeActionHost({
+            chatProjectId,
+            getMainWindow: () => null,
+            selectWorktree: () => Promise.resolve(),
+          });
+        const rowOf = async (outcome: {
+          ok: boolean;
+          result?: unknown;
+        }): Promise<WorktreeData | undefined> => {
+          const result = outcome.ok ? outcome.result : undefined;
+          const worktreeId =
+            typeof result === 'object' &&
+            result !== null &&
+            'worktreeId' in result
+              ? result.worktreeId
+              : undefined;
+          return (await readWorkspaceWorktrees(SINGLE)).find(
+            (row) => row.uuid === worktreeId,
+          );
+        };
+        mockBotsEnabled = true;
+        mockBotRecords.splice(0, mockBotRecords.length, {
+          botId,
+          deletedAt: null,
+          primaryChatId: 'bot-primary-chat',
+          primaryRevision: 1,
+        });
+        try {
+          const action = {
+            type: 'worktree.create',
+            workspaceId: SINGLE,
+            select: false,
+          } as const;
+          const byBot = await dispatchAdvisorWorktreeAction(
+            action,
+            hostFor(projectIdForBotId(botId)),
+            call('toolu_bot'),
+          );
+          expect(byBot).toEqual({
+            ok: true,
+            requestId: 'request-toolu_bot',
+            result: {
+              workspaceId: SINGLE,
+              worktreeId: expect.stringMatching(
+                WORKTREE_UUID_PATTERN,
+              ) as unknown,
+              monitoring: { state: 'started' },
+            },
+          });
+          await settleDetachedWork();
+          const botRow = await rowOf(byBot);
+          expect(botRow).toBeDefined();
+          expect(botRow?.createdBy).toEqual({ kind: 'bot', botId });
+          // A lost reply's retry answers the same worktree and one monitor.
+          const replay = await dispatchAdvisorWorktreeAction(
+            action,
+            hostFor(projectIdForBotId(botId)),
+            call('toolu_bot'),
+          );
+          expect(replay).toEqual(byBot);
+          expect(await getBotMonitorService().list(botId)).toEqual([
+            expect.objectContaining({
+              botId,
+              projectId: SINGLE,
+              taskId: botRow?.uuid,
+              startedBy: 'creation',
+            }),
+          ]);
+
+          // The Orchestrator's worktree keeps today's answer and row.
+          const byOrchestrator = await dispatchAdvisorWorktreeAction(
+            action,
+            hostFor(APP_ADVISOR_PROJECT_ID),
+            call('toolu_orchestrator'),
+          );
+          expect(byOrchestrator).toEqual({
+            ok: true,
+            requestId: 'request-toolu_orchestrator',
+            result: {
+              workspaceId: SINGLE,
+              worktreeId: expect.stringMatching(
+                WORKTREE_UUID_PATTERN,
+              ) as unknown,
+            },
+          });
+
+          // A creator in the payload is not read: a chat outside a Bot
+          // records none, whatever the action carries.
+          const forged = {
+            ...action,
+            createdBy: { kind: 'bot', botId },
+          } as const;
+          const byForger = await dispatchAdvisorWorktreeAction(
+            forged,
+            hostFor(SINGLE),
+            call('toolu_forged'),
+          );
+          expect(byForger).toEqual({
+            ok: true,
+            requestId: 'request-toolu_forged',
+            result: {
+              workspaceId: SINGLE,
+              worktreeId: expect.stringMatching(
+                WORKTREE_UUID_PATTERN,
+              ) as unknown,
+            },
+          });
+          await settleDetachedWork();
+          for (const outcome of [byOrchestrator, byForger]) {
+            const row = await rowOf(outcome);
+            expect(row).toBeDefined();
+            expect(row?.createdBy).toBeUndefined();
+          }
+          expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(3);
+          expect(await getBotMonitorService().list(botId)).toHaveLength(1);
+        } finally {
+          mockBotsEnabled = false;
+          mockBotRecords.splice(0);
+        }
       },
       TEST_TIMEOUT_MS,
     );

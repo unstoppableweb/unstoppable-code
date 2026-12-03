@@ -1,4 +1,56 @@
-import type { W5LifecycleDecisionPort } from '@canopy/core-runtime/node/w5/lifecycle-ports';
+import type {
+  CoreArchiveJournalDecision,
+  CoreArchiveRestoreRecordDecided,
+  CoreArchiveRestoreRecordDecision,
+  CoreArchiveRestoreRecordOutcome,
+  CoreArchiveRestoreRemovalDecision,
+  CoreCompositionJoinRecordDecision,
+  CoreCompositionJoinRecordOutcome,
+  CoreCompositionJoinRecorded,
+  CoreCompositionJoinUndoDecision,
+  CoreCompositionRepositoriesUndoDecision,
+  CoreCompositionRowRemoveDecision,
+  CoreCompositionRowsRestoreDecision,
+  CoreCompositionSourceRecordDecision,
+  CoreCompositionSourceRecordOutcome,
+  CoreCompositionSourceRecorded,
+  CoreCompositionSourceUndoDecision,
+  CoreTemporaryCompositionCreateDecision,
+  CoreTemporaryCompositionIndexDecision,
+  CoreTemporaryCompositionManifestDecision,
+  CoreWorkspaceIndexDecision,
+  CoreWorkspaceIndexRemovalDecision,
+  CoreWorkspaceManifestDecision,
+  CoreWorktreeActivityRecordOutcome,
+  CoreWorktreeBaseRetargetOutcome,
+  CoreWorktreeChatBadgesBackfillDecision,
+  CoreWorktreeChatBadgesDecision,
+  CoreWorktreeDiscoveryDecision,
+  CoreWorktreeGitRowDecision,
+  CoreWorktreeHealthDecision,
+  CoreWorktreeListDecision,
+  CoreWorktreeListDecisionOutcome,
+  CoreWorktreeListPreconditions,
+  CoreWorktreeListRemovalDecision,
+  CoreWorktreeListRemovalOutcome,
+  CoreWorktreeListUpdateDecision,
+  CoreWorktreeListUpdateOutcome,
+  CoreWorktreeRecordOutcome,
+  CoreWorktreeRecordRowDecision,
+  CoreWorktreeRowDecision,
+  CoreWorktreeRowDecisionOutcome,
+  ArchiveCleanupTombstoneDecision,
+  ArchiveRestoreRemovalOutcome,
+  ArchivedWorktreeRowRemovalDecision,
+  W5RecordReadAuthority,
+  WorktreeActivityWatermarkDecision,
+  WorktreeAutoDeleteBaselineDecision,
+  WorktreeChatBadgesBackfillOutcome,
+  WorktreeChatBadgesRecordOutcome,
+  WorktreeListRemovalPreconditions,
+  WorktreeMergedBaseRetargetDecision,
+  W5LifecycleDecisionPort,
+} from '@canopy/core-runtime/node/w5/lifecycle-ports';
 import type {
   DesktopW5LifecycleTypes,
   WorktreeRecordTarget,
@@ -6,29 +58,22 @@ import type {
 } from '@canopy/desktop-shared/node/worktree-record-decisions';
 
 import type {
-  AdhocMultiRepoTransitionSource,
   CanopyJsonRepoEntry,
   ChatTabPluginSelections,
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
-  DependentBaseBranchUpdate,
   SidebarItem,
   WorkspaceConfigFile,
-  WorkspaceIndexEntry,
   WorkspaceOwnerBinding,
   WorkspaceDetachedOwner,
   WorkspaceOwnershipTransfer,
-  WorkspaceRepoData,
-  WorktreeChatBadgesSummary,
-  WorktreeCompatibilitySymlink,
   WorktreeData,
-  WorktreeDiscovery,
   WorktreeHealthIssue,
-  WorktreePrStatus,
 } from '@canopy/desktop-shared/types';
 import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
 
 export type {
+  CompositionSourceFields,
   WorktreeRecordTarget,
   WorktreeIncarnation,
   WorkspaceAdditionDecision,
@@ -44,6 +89,27 @@ export type {
   WorktreeCreationSetupDecision,
   WorktreeCreationReservationRemovalDecision,
 } from '@canopy/desktop-shared/node/worktree-record-decisions';
+export type {
+  ArchiveCleanupTombstoneDecision,
+  ArchiveRestoreRemovalOutcome,
+  ArchivedWorktreeRowRemovalDecision,
+  CompositionDestinationCleanupDecision,
+  CompositionPromotionDecision,
+  CompositionPromotionIndexDecision,
+  W5RecordReadAuthority,
+  WorktreeActivityWatermarkDecision,
+  WorktreeAutoDeleteBaselineDecision,
+  WorktreeChatBadgesBackfillOutcome,
+  WorktreeChatBadgesRecordOutcome,
+  WorktreeChatBadgesSource,
+  WorktreeDecisionContext,
+  WorktreeGeneratedLabelDecision,
+  WorktreeHealthRecordSource,
+  WorktreeListRemovalPreconditions,
+  WorktreeMergedBaseRetargetDecision,
+  WorktreeRecordStatus,
+  WorktreeRecoveryDecision,
+} from '@canopy/core-runtime/node/w5/lifecycle-ports';
 
 /**
  * The decisions the W5 record functions (CAN-3820, CAN-3821, CAN-3822) apply
@@ -64,184 +130,56 @@ export type {
  */
 
 /**
- * The caller of a badge record, which decides the merge: a chat commit
- * replaces the summary with the one derived from the committed chats; the
- * launch backfill only fills a missing summary or adds `chatName` to an older
- * one, so it never replaces badges a live commit wrote after its read.
+ * The desktop's record decision vocabulary: the lifecycle types, with the
+ * decision kinds of the families still declared in this file in core's
+ * extension slots, so each union below is the one this file declared before.
  */
-export type WorktreeChatBadgesSource = 'chat_commit' | 'launch_backfill';
-
-/**
- * `health-check` is the user's explicit retry (`worktree:health-check`): a
- * broken result always refreshes the stored issue and its `checkedAt`.
- * `diff-stats` is the background check of `worktree:diff-stats-batch`: an
- * issue equal to the stored one keeps the stored `checkedAt` and writes
- * nothing.
- */
-export type WorktreeHealthRecordSource = 'health-check' | 'diff-stats';
-
-export interface WorktreeActivityWatermarkDecision {
-  kind: 'activity.watermark';
-  /** A normalized ISO timestamp. */
-  touchedAt: string;
+export interface DesktopW5RecordTypes extends DesktopW5LifecycleTypes {
+  readonly worktreeListUpdateExtension:
+    | SplitDestinationDecision
+    | SourceChangeTargetRecordDecision;
+  readonly worktreeListRemovalExtension:
+    | SplitDestinationRemovalDecision
+    | SourceChangeTargetRemovalDecision;
+  readonly workspaceManifestExtension:
+    | SharedContainerForkStartPageDecision
+    | SourceInitializationDecision
+    | WorkspaceConversionManifestDecision
+    | SourceChangeBindingsDecision;
+  readonly workspaceIndexExtension: WorkspaceConversionIndexDecision;
+  readonly workspaceIndexRemovalExtension:
+    | SharedContainerForkHideDecision
+    | SplitCreatedWorkspaceCleanupDecision
+    | WorkspaceDeletionIndexRemovalDecision;
 }
 
-export interface WorktreeChatBadgesDecision {
-  kind: 'chatBadges';
-  source: WorktreeChatBadgesSource;
-  summary: WorktreeChatBadgesSummary;
-}
-
-export type WorktreeGitRowDecision =
-  | {
-      kind: 'git.branch';
-      /** Trimmed. */
-      branchName: string;
-      /** A root or single-repository change also moves the sidebar branch. */
-      updatesSidebarBranch: boolean;
-    }
-  | { kind: 'git.pr-status'; status: WorktreePrStatus | null }
-  | { kind: 'git.split-child-grouping' }
-  | {
-      kind: 'git.split-original-retarget';
-      /** Trimmed. */
-      branchName: string;
-      /** Trimmed. */
-      trackedBaseBranch: string;
-    };
-
-export interface WorktreeHealthDecision {
-  kind: 'health';
-  source: WorktreeHealthRecordSource;
-  /** Null when the worktree validated healthy. Carries host paths. */
-  issue: WorktreeHealthIssue | null;
-}
-
-export type WorktreeDiscoveryDecision =
-  | { kind: 'discovery.environment'; discovery: WorktreeDiscovery }
-  | { kind: 'discovery.branch-prompt'; sent: boolean };
-
-/**
- * A display label the summary helper generated and validated. It applies only
- * while the row has no label or a provisional generated one, so a manual
- * label is never replaced.
- */
-export interface WorktreeGeneratedLabelDecision {
-  kind: 'label.generated';
-  /** Normalized by `normalizeGeneratedWorktreeLabel`. */
-  label: string;
-  provisional: boolean;
-}
-
-/**
- * Each names the row incarnation launch observed by its `createdAt`; a
- * different incarnation is `not-found`.
- */
-export type WorktreeRecoveryDecision =
-  | { kind: 'recovery.promote-pending'; createdAt: string; branchName: string }
-  | {
-      kind: 'recovery.complete-source-root-repair';
-      createdAt: string;
-      operationId: string;
-    }
-  | {
-      kind: 'recovery.expose-create-reservation';
-      createdAt: string;
-      operationId: string;
-      /** A host path. */
-      worktreePath: string;
-    }
-  | {
-      kind: 'recovery.expose-split-reservation';
-      createdAt: string;
-      /** A host path. */
-      worktreePath: string;
-    };
-
-/** The row decisions whose outcome is a `WorktreeRecordOutcome`. */
-export type WorktreeRecordRowDecision =
-  | WorktreeGitRowDecision
-  | WorktreeHealthDecision
-  | WorktreeDiscoveryDecision
-  | WorktreeGeneratedLabelDecision
-  | WorktreeRecoveryDecision;
-
-/** A decision that changes at most one row. */
-export type WorktreeRowDecision =
-  | WorktreeActivityWatermarkDecision
-  | WorktreeChatBadgesDecision
-  | WorktreeRecordRowDecision;
-
-export interface WorktreeAutoDeleteBaselineDecision {
-  kind: 'activity.auto-delete-baseline';
-  /** A normalized ISO timestamp. */
-  touchedAt: string;
-}
-
-export interface WorktreeMergedBaseRetargetDecision {
-  kind: 'git.merged-base-retarget';
-  /** `null` for a single-repository workspace's scalar base. */
-  repoIds: Array<string | null>;
-  /** Trimmed. */
-  mergedBranchName: string;
-  /** Trimmed. */
-  mergedIntoBranchName: string;
-  mergedWorktreeId?: string;
-}
-
-/** A decision over the whole worktree list of one workspace. */
+// W6-0: the row and list decisions, in core-runtime's `lifecycle-ports.ts`
+// since CAN-4098 L6a.
+export type WorktreeChatBadgesDecision =
+  CoreWorktreeChatBadgesDecision<DesktopW5RecordTypes>;
+export type WorktreeChatBadgesBackfillDecision =
+  CoreWorktreeChatBadgesBackfillDecision<DesktopW5RecordTypes>;
 export type WorktreeListDecision =
-  | WorktreeAutoDeleteBaselineDecision
-  | WorktreeMergedBaseRetargetDecision;
-
-export interface WorktreeDecisionContext {
-  /** The clock, read once per pass of the locked updater. */
-  now: Date;
-}
-
-/**
- * `recorded` wrote the row; `unchanged` found the row already in that state
- * and wrote nothing; `not-found` found no such row (or a different
- * incarnation of it) and wrote nothing.
- */
-export type WorktreeRecordStatus = 'recorded' | 'unchanged' | 'not-found';
-
-export interface WorktreeRecordOutcome {
-  status: WorktreeRecordStatus;
-  /** The persisted row after the record, or null when it was not found. */
-  worktree: WorktreeData | null;
-}
-
-export interface WorktreeActivityRecordOutcome {
-  /**
-   * The rows the record matched, as committed. A row whose watermark was
-   * already as recent is included unchanged; an unknown worktree matches none.
-   */
-  worktrees: WorktreeData[];
-  /** Whether a watermark advanced, so the list was written. */
-  changed: boolean;
-}
-
-export interface WorktreeChatBadgesRecordOutcome {
-  /** `unchanged`: the stored summary already matched, so nothing was written. */
-  status: 'recorded' | 'unchanged' | 'not-found';
-}
-
-export interface WorktreeBaseRetargetOutcome {
-  /** `unchanged` when no base tracked the merged branch; nothing was written. */
-  status: 'recorded' | 'unchanged';
-  /** Each base moved, in list order, for the renderer's event. */
-  updates: DependentBaseBranchUpdate[];
-}
-
+  CoreWorktreeListDecision<DesktopW5RecordTypes>;
+export type WorktreeGitRowDecision =
+  CoreWorktreeGitRowDecision<DesktopW5RecordTypes>;
+export type WorktreeHealthDecision =
+  CoreWorktreeHealthDecision<DesktopW5RecordTypes>;
+export type WorktreeDiscoveryDecision =
+  CoreWorktreeDiscoveryDecision<DesktopW5RecordTypes>;
+export type WorktreeRecordRowDecision =
+  CoreWorktreeRecordRowDecision<DesktopW5RecordTypes>;
+export type WorktreeRowDecision = CoreWorktreeRowDecision<DesktopW5RecordTypes>;
+export type WorktreeRecordOutcome =
+  CoreWorktreeRecordOutcome<DesktopW5RecordTypes>;
+export type WorktreeActivityRecordOutcome =
+  CoreWorktreeActivityRecordOutcome<DesktopW5RecordTypes>;
+export type WorktreeBaseRetargetOutcome =
+  CoreWorktreeBaseRetargetOutcome<DesktopW5RecordTypes>;
 export type WorktreeRowDecisionOutcome =
-  | WorktreeActivityRecordOutcome
-  | WorktreeChatBadgesRecordOutcome
-  | WorktreeRecordOutcome;
-
+  CoreWorktreeRowDecisionOutcome<DesktopW5RecordTypes>;
 export type WorktreeListDecisionOutcome =
-  | WorktreeActivityRecordOutcome
-  | WorktreeBaseRetargetOutcome;
+  CoreWorktreeListDecisionOutcome<DesktopW5RecordTypes>;
 
 /**
  * Applies record decisions to the worktree list, each under the list lock,
@@ -256,10 +194,12 @@ export type WorktreeListDecisionOutcome =
  * `archived-container-restore-decision-port.ts`, the worktree creation
  * members in `worktree-creation-decision-port.ts`, and the archive journal
  * and cleanup members in `worktree-archive-record-decision-port.ts`. The
- * workspace-service staging (W6a1) and worktree creation (W6b) members are
- * core-runtime's `W5LifecycleDecisionPort`.
+ * workspace-service staging (W6a1), worktree creation (W6b), row and list
+ * (W6-0), composition (W6d1), archive restore (W6e1) and archive journal
+ * (W6c1) members are core-runtime's `W5LifecycleDecisionPort`; the overloads
+ * below narrow its general W6-0 and W6d1 signatures, ending with them.
  */
-export interface W5RecordDecisionPort extends W5LifecycleDecisionPort<DesktopW5LifecycleTypes> {
+export interface W5RecordDecisionPort extends W5LifecycleDecisionPort<DesktopW5RecordTypes> {
   applyWorktreeRowDecision(
     target: WorktreeRecordTarget,
     decision: WorktreeActivityWatermarkDecision,
@@ -284,6 +224,10 @@ export interface W5RecordDecisionPort extends W5LifecycleDecisionPort<DesktopW5L
     workspaceId: string,
     decision: WorktreeMergedBaseRetargetDecision,
   ): Promise<WorktreeBaseRetargetOutcome>;
+  applyWorktreeListDecision(
+    workspaceId: string,
+    decision: WorktreeChatBadgesBackfillDecision,
+  ): Promise<WorktreeChatBadgesBackfillOutcome>;
   applyWorktreeListDecision(
     workspaceId: string,
     decision: WorktreeListDecision,
@@ -433,221 +377,55 @@ export interface W5RecordDecisionPort extends W5LifecycleDecisionPort<DesktopW5L
 }
 
 // ---------------------------------------------------------------------------
-// W6d1 (CAN-4410): the workspace composition records (CAN-3823)
-//
-// The committed composition records and their rollbacks. A rollback is
-// applied as an internal decision under the caller's ambient scope, as
-// before: it opens no boundary step, so outside one its writer commits it.
+// W6d1 (CAN-4410): the workspace composition records (CAN-3823), in
+// core-runtime's `lifecycle-ports.ts` since CAN-4098 L6a. Their unions end
+// with the kinds `DesktopW5RecordTypes` puts in the extension slots.
 // ---------------------------------------------------------------------------
 
-/** What a read of a list, manifest or index proved. */
-export type W5RecordReadAuthority = 'ok' | 'absent' | 'partial' | 'unreadable';
-
-/**
- * X1: what a list update requires of the list read under its lock. A list
- * that fails them is refused with `WorktreeRegistryUnreadableError` before
- * the decision applies.
- */
-export interface WorktreeListPreconditions {
-  /** Refuse an unreadable or partial list. */
-  requireAuthoritativeRead?: boolean;
-  /** Refuse an absent list. */
-  requireExistingList?: boolean;
-  /**
-   * Removed incarnations the update may add back despite their tombstones.
-   * A committed write clears the tombstone of each one it persists, and no
-   * other.
-   */
-  restoreWorktrees?: readonly Pick<WorktreeData, 'uuid' | 'createdAt'>[];
-}
-
-/** X2: what a list removal requires, and when it tombstones removed rows. */
-export interface WorktreeListRemovalPreconditions {
-  requireAuthoritativeRead?: boolean;
-  requireExistingList?: boolean;
-}
-
-/** The source row fields a composition join records and its undo restores. */
-export type CompositionSourceFields = Pick<
-  WorktreeData,
-  'trackedRepoBaseBranches' | 'compatibilitySymlinks' | 'adhocTransitionSource'
->;
-
-/** Records the joined destination row once; a retry keeps it. */
-export interface CompositionJoinRecordDecision {
-  kind: 'composition.join.record';
-  worktreeId: string;
-  displayName: string;
-  sourceWorktree: WorktreeData;
-  consumedWorktrees?: readonly WorktreeData[];
-  repoIdRewrites: Record<string, string>;
-  compatibilitySymlinks: WorktreeCompatibilitySymlink[];
-  transition: AdhocMultiRepoTransitionSource;
-  joinedTrackedBranches?: WorktreeData['trackedRepoBaseBranches'];
-}
-
-/** Undoes the fields a join wrote into an existing row, where still current. */
-export interface CompositionJoinUndoDecision {
-  kind: 'composition.join.undo';
-  worktree: WorktreeIncarnation;
-  before: WorktreeData;
-  written: WorktreeData;
-}
-
-/** Marks the source row's absorption of the joined worktree. */
-export interface CompositionSourceRecordDecision {
-  kind: 'composition.source.record';
-  worktree: WorktreeIncarnation;
-  trackedBranches?: WorktreeData['trackedRepoBaseBranches'];
-  compatibilitySymlinks: WorktreeCompatibilitySymlink[];
-  transition: AdhocMultiRepoTransitionSource;
-}
-
-/** Undoes the source fields a join wrote, where still current. */
-export interface CompositionSourceUndoDecision {
-  kind: 'composition.source.undo';
-  worktree: WorktreeIncarnation;
-  before: CompositionSourceFields;
-  written: CompositionSourceFields;
-}
-
-/**
- * Adds back only the removed rows that are missing, each before the next row
- * of `order` still present; current rows, fields and order are kept.
- */
-export interface CompositionRowsRestoreDecision {
-  kind: 'composition.rows.restore';
-  rows: readonly WorktreeData[];
-  /** Identity-only anchors read under the removal lock. */
-  order?: readonly string[];
-}
-
-/** Seeds a temporary project's empty list, and its manifest under that lock. */
-export interface TemporaryCompositionCreateDecision {
-  kind: 'composition.temporary.create';
-  /** Applied inside the list update, once the list read proved it absent. */
-  manifest: TemporaryCompositionManifestDecision;
-}
-
+export type WorktreeListPreconditions =
+  CoreWorktreeListPreconditions<DesktopW5RecordTypes>;
+export type CompositionJoinRecordDecision =
+  CoreCompositionJoinRecordDecision<DesktopW5RecordTypes>;
+export type CompositionJoinUndoDecision =
+  CoreCompositionJoinUndoDecision<DesktopW5RecordTypes>;
+export type CompositionSourceRecordDecision =
+  CoreCompositionSourceRecordDecision<DesktopW5RecordTypes>;
+export type CompositionSourceUndoDecision =
+  CoreCompositionSourceUndoDecision<DesktopW5RecordTypes>;
+export type CompositionRowsRestoreDecision =
+  CoreCompositionRowsRestoreDecision<DesktopW5RecordTypes>;
+export type TemporaryCompositionCreateDecision =
+  CoreTemporaryCompositionCreateDecision<DesktopW5RecordTypes>;
 export type WorktreeListUpdateDecision =
-  | CompositionJoinRecordDecision
-  | CompositionJoinUndoDecision
-  | CompositionSourceRecordDecision
-  | CompositionSourceUndoDecision
-  | CompositionRowsRestoreDecision
-  | TemporaryCompositionCreateDecision
-  | SplitDestinationDecision
-  | SourceChangeTargetRecordDecision;
-
-/** Removes only the named incarnation; another one at its id is refused. */
-export interface CompositionRowRemoveDecision {
-  kind: 'composition.row.remove';
-  worktree: WorktreeIncarnation;
-}
-
+  CoreWorktreeListUpdateDecision<DesktopW5RecordTypes>;
+export type CompositionRowRemoveDecision =
+  CoreCompositionRowRemoveDecision<DesktopW5RecordTypes>;
 export type WorktreeListRemovalDecision =
-  | CompositionRowRemoveDecision
-  | SplitDestinationRemovalDecision
-  | SourceChangeTargetRemovalDecision;
-
-/** Removes the repositories this composition added, by id and path. */
-export interface CompositionRepositoriesUndoDecision {
-  kind: 'composition.repositories.undo';
-  repositories: readonly WorkspaceRepoData[];
-}
-
-/** Creates an absent temporary project manifest. */
-export interface TemporaryCompositionManifestDecision {
-  kind: 'composition.temporary.manifest';
-  repos: WorkspaceRepoData[];
-  temporarySourceWorkspaceIds?: string[];
-  temporaryRepoIdentityKeys?: string[];
-}
-
-/** Promotes a temporary project, renaming its index entry under the lock. */
-export interface CompositionPromotionDecision {
-  kind: 'composition.promote';
-  sourceRepoPath: string;
-  /** Applied inside the manifest update, between its checks and its change. */
-  index: CompositionPromotionIndexDecision;
-}
-
+  CoreWorktreeListRemovalDecision<DesktopW5RecordTypes>;
+export type CompositionRepositoriesUndoDecision =
+  CoreCompositionRepositoriesUndoDecision<DesktopW5RecordTypes>;
+export type TemporaryCompositionManifestDecision =
+  CoreTemporaryCompositionManifestDecision<DesktopW5RecordTypes>;
 export type WorkspaceManifestDecision =
-  | CompositionRepositoriesUndoDecision
-  | TemporaryCompositionManifestDecision
-  | CompositionPromotionDecision
-  | SharedContainerForkStartPageDecision
-  | SourceInitializationDecision
-  | WorkspaceConversionManifestDecision
-  | SourceChangeBindingsDecision;
-
-/** Appends a temporary project's entry; an index that leaves entries out is refused. */
-export interface TemporaryCompositionIndexDecision {
-  kind: 'composition.temporary.index';
-  entry: Omit<WorkspaceIndexEntry, 'order'>;
-}
-
-/** Renames a multi-repo project's entry. */
-export interface CompositionPromotionIndexDecision {
-  kind: 'composition.promote.index';
-  workspaceId: string;
-  /** Trimmed. */
-  name: string;
-}
-
+  CoreWorkspaceManifestDecision<DesktopW5RecordTypes>;
+export type TemporaryCompositionIndexDecision =
+  CoreTemporaryCompositionIndexDecision<DesktopW5RecordTypes>;
 export type WorkspaceIndexDecision =
-  | TemporaryCompositionIndexDecision
-  | CompositionPromotionIndexDecision
-  | WorkspaceConversionIndexDecision;
-
-/**
- * A failed composition's targeted index removal (F8). It removes only this
- * project's entry; the remaining entries are renumbered and the post-commit
- * registry, remembered sidebar ids and Portal notification follow, as for
- * every index entry removal.
- */
-export interface CompositionDestinationCleanupDecision {
-  kind: 'composition.destination.cleanup';
-}
-
+  CoreWorkspaceIndexDecision<DesktopW5RecordTypes>;
 export type WorkspaceIndexRemovalDecision =
-  | CompositionDestinationCleanupDecision
-  | SharedContainerForkHideDecision
-  | SplitCreatedWorkspaceCleanupDecision
-  | WorkspaceDeletionIndexRemovalDecision;
-
-export interface WorktreeListUpdateOutcome {
-  /** The list as committed, or as read when nothing was written. */
-  worktrees: WorktreeData[];
-}
-
-/** What the last pass that wrote the joined row read and wrote. */
-export interface CompositionJoinRecorded {
-  /** Absent when the pass appended a new row. */
-  before?: WorktreeData;
-  written: WorktreeData;
-}
-
-export interface CompositionJoinRecordOutcome extends WorktreeListUpdateOutcome {
-  /** Absent when no pass wrote: a retry found the row recorded. */
-  recorded?: CompositionJoinRecorded;
-}
-
-export interface CompositionSourceRecorded {
-  before: CompositionSourceFields;
-  written: CompositionSourceFields;
-}
-
-export interface CompositionSourceRecordOutcome extends WorktreeListUpdateOutcome {
-  recorded?: CompositionSourceRecorded;
-}
-
-export interface WorktreeListRemovalOutcome {
-  /** Exactly the rows removed under the lock. */
-  rows: WorktreeData[];
-  /** The ids of every row the removal read under the lock, in list order. */
-  order: string[];
-}
+  CoreWorkspaceIndexRemovalDecision<DesktopW5RecordTypes>;
+export type WorktreeListUpdateOutcome =
+  CoreWorktreeListUpdateOutcome<DesktopW5RecordTypes>;
+export type CompositionJoinRecorded =
+  CoreCompositionJoinRecorded<DesktopW5RecordTypes>;
+export type CompositionJoinRecordOutcome =
+  CoreCompositionJoinRecordOutcome<DesktopW5RecordTypes>;
+export type CompositionSourceRecorded =
+  CoreCompositionSourceRecorded<DesktopW5RecordTypes>;
+export type CompositionSourceRecordOutcome =
+  CoreCompositionSourceRecordOutcome<DesktopW5RecordTypes>;
+export type WorktreeListRemovalOutcome =
+  CoreWorktreeListRemovalOutcome<DesktopW5RecordTypes>;
 
 // ---------------------------------------------------------------------------
 // W5c2 (CAN-4807): the ownership records (CAN-3819), the organization private
@@ -1068,57 +846,18 @@ export interface WorktreeBranchRenameDecision {
 }
 
 // ---------------------------------------------------------------------------
-// W6e1 (CAN-4917): the archive restore records (CAN-3824)
-//
-// The destination row of a files-only (version-3) restore of
-// `core.archive.container.restore`, after its staged files are copied, and
-// its removal when the restore rolls back. Not D9 decisions: the record
-// commits in the restore's boundary step under the list lock and the expected
-// worktree collection revision, so a keyed attempt saves its receipt after
-// it, and a failure after the files leaves the attempt recovery-required. The
-// removal keeps its original path, outside any boundary step. Admission, the
-// file, chat, Git and archive effects and the committed-list recheck stay
-// host steps.
+// W6e1 (CAN-4917): the archive restore records (CAN-3824), in core-runtime's
+// `lifecycle-ports.ts` since CAN-4098 L6a.
 // ---------------------------------------------------------------------------
 
-/**
- * Adds a restore's staged destination row after the rows the list holds, once:
- * a row of the same incarnation is the same destination, and a row of another
- * incarnation at its id is refused.
- */
-export interface ArchiveRestoreRecordDecision {
-  kind: 'archive.container.restore.record';
-  /** The staged row, naming its archive in `restoredFromFilesOnlyArchiveId`. */
-  worktree: WorktreeData;
-}
-
-/** Removes a restore's destination row only while that incarnation holds its id. */
-export interface ArchiveRestoreRemovalDecision {
-  kind: 'archive.container.restore.remove';
-  worktree: WorktreeIncarnation;
-}
-
-/**
- * What the locked pass decided: `recorded` added the row, `already-recorded`
- * found its incarnation, and `identity-changed` found another incarnation at
- * its id and wrote nothing. `worktree` is the row added or found.
- */
-export interface ArchiveRestoreRecordDecided {
-  status: 'recorded' | 'already-recorded' | 'identity-changed';
-  worktree: WorktreeData;
-}
-
-export interface ArchiveRestoreRecordOutcome {
-  /** Absent when no pass ran. */
-  decided?: ArchiveRestoreRecordDecided;
-  /** The list as committed, or as read when nothing was written. */
-  worktrees: WorktreeData[];
-}
-
-/** `not-found`: no row of that incarnation (removed, never recorded or replaced). */
-export interface ArchiveRestoreRemovalOutcome {
-  status: 'removed' | 'not-found';
-}
+export type ArchiveRestoreRecordDecision =
+  CoreArchiveRestoreRecordDecision<DesktopW5RecordTypes>;
+export type ArchiveRestoreRemovalDecision =
+  CoreArchiveRestoreRemovalDecision<DesktopW5RecordTypes>;
+export type ArchiveRestoreRecordDecided =
+  CoreArchiveRestoreRecordDecided<DesktopW5RecordTypes>;
+export type ArchiveRestoreRecordOutcome =
+  CoreArchiveRestoreRecordOutcome<DesktopW5RecordTypes>;
 
 // ---------------------------------------------------------------------------
 // W6e2 (CAN-4927): the shared-container fork metadata records (CAN-3824)
@@ -1229,51 +968,11 @@ export interface SourceChangeBindingsDecision {
 }
 
 // W6c1 (CAN-4952): archive journal, row removal and cleanup finalization
-// records (CAN-3811). A journal record commits as
-// `internal.worktree.archive.journal` under the archive's carried-forward
-// expected revisions when it has them, otherwise on its own, before Git
-// removal. The row removal and the tombstone belong to the archive's
-// canonical row removal step; a reserved incarnation is still removed through
-// W6b's `worktree.create.reservation.remove`. The host keeps admission, the
-// destructive lifecycle, the committed-cleanup retry (#5894) and its
-// refusals, revision carry-forward, Git and every receipt.
+// records (CAN-3811), in core-runtime's `lifecycle-ports.ts` since CAN-4098
+// L6a, with their co-location contract.
 
-/** Records or clears a row's compare-before-delete branch deletion guard. */
 export type ArchiveJournalDecision =
-  | {
-      kind: 'worktree.archive.journal.record';
-      workspaceKind: 'single-repo';
-      /** Carries a host repository path. */
-      pendingBranchDeletion: NonNullable<
-        WorktreeData['pendingArchiveBranchDeletion']
-      >;
-    }
-  | {
-      kind: 'worktree.archive.journal.record';
-      workspaceKind: 'multi-repo';
-      /** Carries host repository paths. */
-      pendingBranchDeletions: NonNullable<
-        WorktreeData['pendingArchiveBranchDeletions']
-      >;
-    }
-  | {
-      kind: 'worktree.archive.journal.clear';
-      workspaceKind: 'single-repo' | 'multi-repo';
-    };
-
-/** Removes the row at the id, whatever its incarnation, applying the order. */
-export interface ArchivedWorktreeRowRemovalDecision {
-  kind: 'worktree.archive.row.remove';
-  remainingWorktreeOrder?: readonly string[];
-  /** Applies the order only when the remaining rows still read in this order. */
-  expectedRemainingWorktreeOrder?: readonly string[];
-}
-
-/** Tombstones an archived incarnation the reserved row removal did not find. */
-export interface ArchiveCleanupTombstoneDecision {
-  kind: 'worktree.archive.cleanup.tombstone';
-  createdAt: string;
-}
+  CoreArchiveJournalDecision<DesktopW5RecordTypes>;
 
 // ---------------------------------------------------------------------------
 // W6c2 (CAN-4961): the workspace deletion index removal (CAN-3809)

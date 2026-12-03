@@ -112,10 +112,30 @@ export interface VaultStoreOpenOptions {
 export interface VaultMigrationUpdate {
   readonly expected: string | null;
   readonly next: string;
+  /** The journal's slot; absent is Copilot's original row. */
+  readonly slot?: string;
+  /**
+   * An ADR 7 copy slot: its import may replace the family's one entry at
+   * the previous generation's revision. Every other slot is create-only.
+   */
+  readonly copy?: true;
+  /**
+   * A copy slot's superseded generation: its pending, stopped import intent
+   * is removed with the journal write that cancels it, so it never lands.
+   */
+  readonly retire?: number;
 }
 
 const MIGRATION_KEY = 'copilot_migration_v1';
 const MIGRATION_MARKER = 'copilot_migration_format';
+const COPILOT_SLOT = 'copilot-account';
+const SLOT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** Copilot keeps its original two rows; every other slot gets its own pair. */
+function journalRows(slot = COPILOT_SLOT): readonly [string, string] {
+  if (slot === COPILOT_SLOT) return [MIGRATION_KEY, MIGRATION_MARKER];
+  if (!SLOT_ID.test(slot)) throw new TypeError('Invalid migration slot.');
+  return [`slot_migration_v1:${slot}`, `slot_migration_format:${slot}`];
+}
 const AUTHORITY_KEY = 'copilot_authority_v1';
 const AUTHORITY_MARKER = 'copilot_authority_format';
 
@@ -134,7 +154,7 @@ export interface VaultStore {
   isIntentRunning(sequence: number): boolean;
   readCopilotAuthority(): string | null;
   writeCopilotAuthority(update: VaultMigrationUpdate): VaultStoreWrite<void>;
-  readMigrationJournal(): string | null;
+  readMigrationJournal(slot?: string): string | null;
   writeMigrationJournal(update: VaultMigrationUpdate): VaultStoreWrite<void>;
   /** Writes the revision and settles its pending put intent. */
   commitEntry(
@@ -523,29 +543,51 @@ function createVaultStore(
     return payload;
   }
 
-  function readMigrationJournal(): string | null {
+  function readMigrationJournal(slot?: string): string | null {
+    const [key, markerKey] = journalRows(slot);
     const rows = readable()
       .prepare('SELECT key, value FROM vault_meta WHERE key IN (?, ?)')
-      .all(MIGRATION_KEY, MIGRATION_MARKER);
+      .all(key, markerKey);
     if (rows.length === 0) return null;
-    const journal = rows.find((row) => row.key === MIGRATION_KEY)?.value;
-    const marker = rows.find((row) => row.key === MIGRATION_MARKER)?.value;
+    const journal = rows.find((row) => row.key === key)?.value;
+    const marker = rows.find((row) => row.key === markerKey)?.value;
     if (rows.length !== 2 || marker !== '1' || typeof journal !== 'string')
       throw new Error('Migration metadata is unavailable.');
     return journal;
   }
 
   function updateMigration(update: VaultMigrationUpdate): boolean {
-    if (header === null || readMigrationJournal() !== update.expected)
+    const [key, markerKey] = journalRows(update.slot);
+    if (
+      header === null ||
+      readMigrationJournal(update.slot) !== update.expected
+    )
       return false;
     if (typeof update.next !== 'string' || update.next.length > 1_048_576)
       throw new TypeError('Invalid migration metadata.');
+    if (update.retire !== undefined) {
+      const intent = isRevision(update.retire)
+        ? pendingIntent(update.retire, 'put')
+        : null;
+      if (
+        update.copy !== true ||
+        update.slot === undefined ||
+        intent === null ||
+        intent.family !== update.slot ||
+        !intent.idempotencyKey.startsWith(`migration:${update.slot}:`) ||
+        runningIntents.has(intent.sequence)
+      )
+        return false;
+      db.prepare(
+        `DELETE FROM vault_intents WHERE sequence = ? AND state = 'pending'`,
+      ).run(intent.sequence);
+    }
     db.prepare(
       'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)',
-    ).run(MIGRATION_KEY, update.next);
+    ).run(key, update.next);
     db.prepare(
       'INSERT OR IGNORE INTO vault_meta (key, value) VALUES (?, ?)',
-    ).run(MIGRATION_MARKER, '1');
+    ).run(markerKey, '1');
     return true;
   }
 
@@ -630,17 +672,41 @@ function createVaultStore(
         if (header === null) return REFUSED;
         // A migration import binds its minted ID in the same intent transaction.
         if (migration !== undefined) {
+          const existing = db
+            .prepare('SELECT entry_id FROM vault_entries WHERE family = ?')
+            .all(intent.family);
+          // A copy slot's next generation replaces the family's one entry,
+          // only while the entry's current bytes are the slot's own import.
+          const current = db
+            .prepare(
+              'SELECT revision FROM vault_entries WHERE family = ? AND entry_id = ?',
+            )
+            .get(intent.family, entryId);
+          const latest = db
+            .prepare(
+              `SELECT * FROM vault_intents WHERE entry_id = ? AND kind = 'put'
+                AND state = 'committed' ORDER BY sequence DESC LIMIT 1`,
+            )
+            .get(entryId);
+          const writer = latest ? decodeIntent(latest) : null;
+          const replacesCopy =
+            migration.copy === true &&
+            intent.expectedRevision !== null &&
+            existing.length === 1 &&
+            current !== undefined &&
+            writer !== null &&
+            writer.family === intent.family &&
+            writer.idempotencyKey.startsWith(`migration:${intent.family}:`) &&
+            writer.outcomeRevision === current.revision;
           if (
             intent.kind !== 'put' ||
-            intent.family !== 'copilot-account' ||
-            intent.expectedRevision !== null ||
+            intent.family !== (migration.slot ?? COPILOT_SLOT) ||
+            (intent.expectedRevision !== null && !replacesCopy) ||
             !updateMigration(migration)
           )
             return REFUSED;
           if (
-            db
-              .prepare('SELECT 1 FROM vault_entries WHERE family = ?')
-              .get(intent.family) ||
+            (!replacesCopy && existing.length > 0) ||
             db
               .prepare('SELECT * FROM vault_intents ORDER BY sequence')
               .all()
@@ -656,9 +722,10 @@ function createVaultStore(
             return REFUSED;
         }
         if (
-          intent.family === 'copilot-account' &&
-          intent.idempotencyKey.startsWith('copilot-migration:') &&
-          migration === undefined
+          migration === undefined &&
+          ((intent.family === COPILOT_SLOT &&
+            intent.idempotencyKey.startsWith('copilot-migration:')) ||
+            intent.idempotencyKey.startsWith(`migration:${intent.family}:`))
         )
           return REFUSED;
         const recordedAt = now();

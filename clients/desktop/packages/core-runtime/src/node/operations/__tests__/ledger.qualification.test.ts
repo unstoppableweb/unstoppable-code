@@ -821,3 +821,134 @@ describe('operation ledger rollback and first-open backup (CAN-7655)', () => {
     ledger = open();
   }, 120_000);
 });
+
+describe('keyed admission attempt tokens in the stored ledger', () => {
+  type TokenedReceipt = NonNullable<OperationAcceptRequest['receipt']> & {
+    attemptToken: string;
+  };
+  const own: TokenedReceipt = { ...keyed, attemptToken: 'attempt-a' };
+  const other: TokenedReceipt = { ...keyed, attemptToken: 'attempt-b' };
+  const outside = (): boolean => true;
+  const backup = (backupPath: string): Promise<NamespaceBackupRecord> =>
+    backupOperationLedger(ledger, {
+      dataRoot: dir,
+      backupPath,
+      isOutsideCheckouts: outside,
+      clock: () => now,
+      syncDirectory: (): Promise<'flushed'> => Promise.resolve('flushed'),
+    });
+  const restore = (record: NamespaceBackupRecord): void => {
+    restoreOperationLedgerBackup(record, {
+      dataRoot: dir,
+      databasePath: dbPath,
+      isOutsideCheckouts: outside,
+    });
+  };
+  const columns = (db: DatabaseSync): string[] =>
+    db
+      .prepare('PRAGMA table_info(operations)')
+      .all()
+      .map((row) => String(row.name));
+  const storedToken = (operationId: string): unknown => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db
+        .prepare('SELECT attempt_token FROM operations WHERE operation_id = ?')
+        .get(operationId)?.attempt_token;
+    } finally {
+      db.close();
+    }
+  };
+  const dropTokenColumn = (path: string): void => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec('ALTER TABLE operations DROP COLUMN attempt_token');
+    } finally {
+      db.close();
+    }
+  };
+
+  it('keeps the token of the attempt that made the row in an additive column, at schema 3', () => {
+    const { operation } = ledger.accept(request({ receipt: own }));
+    ledger.close();
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(columns(db)).toContain('attempt_token');
+      expect(
+        db
+          .prepare(
+            `SELECT value FROM operation_meta WHERE key = 'schema_version'`,
+          )
+          .get()?.value,
+      ).toBe('3');
+    } finally {
+      db.close();
+    }
+    expect(OPERATION_LEDGER_SCHEMA_VERSION).toBe(3);
+    expect(storedToken(operation.operationId)).toBe('attempt-a');
+    ledger = open();
+  });
+
+  it('reports an unfinished keyed row as its own attempt only to the token that made it', () => {
+    const { operation } = ledger.accept(request({ receipt: own }));
+    expect(ledger.lookupReceipt('core.pipeline.run', own)).toMatchObject({
+      status: 'in-progress',
+      ownAttempt: true,
+      operation: { operationId: operation.operationId },
+    });
+    expect(ledger.lookupReceipt('core.pipeline.run', other)).toMatchObject({
+      status: 'in-progress',
+      ownAttempt: false,
+    });
+    expect(ledger.lookupReceipt('core.pipeline.run', keyed)).toMatchObject({
+      status: 'in-progress',
+      ownAttempt: false,
+    });
+  });
+
+  it('opens a ledger an older build wrote without the column, and never takes its rows for an own attempt', () => {
+    const { operation } = ledger.accept(request({ receipt: keyed }));
+    ledger.close();
+    dropTokenColumn(dbPath);
+    ledger = open();
+    expect(ledger.get(operation.operationId)).toEqual(operation);
+    expect(ledger.lookupReceipt('core.pipeline.run', own)).toMatchObject({
+      status: 'in-progress',
+      ownAttempt: false,
+    });
+    ledger.close();
+    expect(storedToken(operation.operationId)).toBeNull();
+    ledger = open();
+  });
+
+  it('backs up and restores the attempt token with its admission', async () => {
+    const kept = ledger.accept(request({ receipt: own })).operation;
+    const record = await backup('backups/operation-ledger-token-1.sqlite');
+    const later = ledger.accept(request()).operation;
+    ledger.close();
+    restore(record);
+    ledger = open();
+    expect(ledger.get(kept.operationId)).toEqual(kept);
+    expect(ledger.get(later.operationId)).toBeNull();
+    ledger.close();
+    expect(storedToken(kept.operationId)).toBe('attempt-a');
+    ledger = open();
+  });
+
+  it('restores a backup an older build took without the column into a ledger that has it', async () => {
+    const kept = ledger.accept(request({ receipt: keyed })).operation;
+    const record = await backup('backups/operation-ledger-token-2.sqlite');
+    ledger.close();
+    const copy = join(dir, ...record.backupPath.split('/'));
+    dropTokenColumn(copy);
+    const digest = createHash('sha256')
+      .update(readFileSync(copy))
+      .digest('hex');
+    restore({ ...record, verifiedBy: { algorithm: 'sha256', digest } });
+    ledger = open();
+    expect(ledger.get(kept.operationId)).toEqual(kept);
+    ledger.close();
+    expect(storedToken(kept.operationId)).toBeNull();
+    ledger = open();
+  });
+});

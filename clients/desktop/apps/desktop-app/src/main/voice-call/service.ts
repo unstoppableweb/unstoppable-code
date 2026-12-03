@@ -150,6 +150,9 @@ export class VoiceCallService {
       case 'retarget':
         this.owned(owner, request.callId).retarget(request.target);
         return { ok: true };
+      case 'home-send':
+        this.owned(owner, request.callId).homeSend(request.outcome);
+        return { ok: true };
       case 'stop': {
         const call = this.call;
         if (

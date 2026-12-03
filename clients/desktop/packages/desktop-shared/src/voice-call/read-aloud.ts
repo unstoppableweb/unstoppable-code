@@ -8,7 +8,8 @@ import { z } from 'zod';
  * text and control messages; the audio goes from the engine to the window.
  *
  * One session plays at a time across every window: a new start stops the
- * one before it, which hears `stopped`.
+ * one before it, which hears `stopped`. A session that reads to the end
+ * hears `finished`.
  */
 
 /** The most sentences one session reads. */
@@ -44,8 +45,10 @@ export type ReadAloudFailure = 'disabled' | 'download_failed' | 'engine_failed';
 /**
  * A session's state. `preparing`: the voices are downloading (`progress`
  * in bytes) or being checked. `loading`: the engine is starting.
- * `playing`: audio is on its way. `stopped`: the session ended, by itself,
- * by a stop, or because another started. `failed`: it could not play.
+ * `playing`: audio is on its way; a sentence the engine can't say is
+ * skipped. `finished`: the window played the last sentence. `stopped`: the
+ * session ended early, by a stop, because another started, or because its
+ * window went away. `failed`: it could not play, or the engine stopped.
  */
 export type ReadAloudState =
   | {
@@ -57,6 +60,7 @@ export type ReadAloudState =
     }
   | { readonly state: 'loading' }
   | { readonly state: 'playing' }
+  | { readonly state: 'finished' }
   | { readonly state: 'stopped' }
   | {
       readonly state: 'failed';
@@ -95,6 +99,7 @@ export function isReadAloudEvent(value: unknown): value is ReadAloudEvent {
       return isProgress(value.progress);
     case 'loading':
     case 'playing':
+    case 'finished':
     case 'stopped':
       return true;
     case 'failed':

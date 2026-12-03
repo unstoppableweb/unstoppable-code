@@ -17,6 +17,10 @@ import type {
   ProviderProcessSpawner,
 } from '../provider-process/spawn';
 
+import {
+  windowsPowerShellArguments,
+  windowsPowerShellExecutable,
+} from './windows-powershell';
 import { ANTIGRAVITY_RUNTIME_VERSION } from './runtime-metadata';
 import {
   antigravityExecutableIdentityForLaunch,
@@ -78,8 +82,7 @@ const MCP_SERVERS_ENV = brandEnvName('ANTIGRAVITY_MCP_SERVERS');
  * Only the tool-name extraction differs by platform: macOS reads it with
  * /usr/bin/plutil, and Linux, which has no plutil, with grep and awk from
  * fixed paths (see antigravityLinuxToolName and resolveAntigravityHookTools).
- * resolveAntigravityExecutable refuses other platforms before the profile is
- * prepared.
+ * Windows runs its own PowerShell hook through cmd.exe.
  */
 function antigravityToolGateHeader(bash: string): string[] {
   return [
@@ -306,6 +309,87 @@ export function antigravityToolGateScript(
   ].join('\n');
 }
 
+const TOOL_GATE_DENY =
+  '{"decision":"deny","reason":"This tool is unavailable in this app."}';
+
+/**
+ * The same gate for Windows, where the runtime runs hook commands through
+ * `cmd /c`. It makes the decisions of ANTIGRAVITY_TOOL_GATE_SCRIPT and
+ * likewise prints one decision or exits non-zero on every path.
+ * It calls .NET types only, never a cmdlet, so no module on PSModulePath can
+ * replace a step, and every comparison is ordinal: PowerShell's default
+ * operators ignore case. Windows.Data.Json reads the named string directly
+ * and treats keys in tool arguments as ordinary JSON fields.
+ * A payload that is not strict UTF-8, holds a NUL or does not parse is denied.
+ * One difference from bash remains: .NET reports a write to a pipe whose
+ * reader has gone as success, so that failure cannot become a non-zero exit.
+ * Having no standard output at all still exits non-zero.
+ */
+const ANTIGRAVITY_WINDOWS_TOOL_GATE_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  `$deny='${TOOL_GATE_DENY}'`,
+  '$out=$deny',
+  'try{',
+  '$stdin=[Console]::OpenStandardInput()',
+  '$buffer=[IO.MemoryStream]::new()',
+  '$stdin.CopyTo($buffer)',
+  '$text=[Text.UTF8Encoding]::new($false,$true).GetString($buffer.ToArray())',
+  'if($text.Length -gt 0 -and $text[0] -ne [char]0xfeff -and $text.IndexOf([char]0) -lt 0){',
+  '$root=[Windows.Data.Json.JsonObject,Windows.Data.Json,ContentType=WindowsRuntime]::Parse($text)',
+  "$name=$root.GetNamedObject('toolCall').GetNamedString('name')",
+  'if($name -is [string]){',
+  // No tool name may contain an ASCII control character or DEL.
+  '$clean=$true',
+  'foreach($c in $name.ToCharArray()){if([int]$c -lt 32 -or [int]$c -eq 127){$clean=$false}}',
+  'if($clean){',
+  '$ask=$false',
+  "if($name.Equals('read_file',[StringComparison]::Ordinal) -or $name.Equals('run_command',[StringComparison]::Ordinal)){$ask=$true}",
+  "elseif($name.StartsWith('mcp_',[StringComparison]::Ordinal)){",
+  // Only servers the host routed into this process qualify.
+  `$routed=[Environment]::GetEnvironmentVariable('${MCP_SERVERS_ENV}')`,
+  'if($routed){foreach($server in $routed.Split([char]10)){',
+  // A split value holds no newline, so `$` cannot match before one.
+  "if($server -cmatch '^[A-Za-z0-9_-]+$'){",
+  "$prefix='mcp_'+$server+'_'",
+  'if($name.Length -gt $prefix.Length -and $name.StartsWith($prefix,[StringComparison]::Ordinal)){$ask=$true}}}}}',
+  'if($ask){$out=\'{"decision":"force_ask"}\'}',
+  '}}}',
+  '}catch{$out=$deny}',
+  'try{',
+  '$bytes=[Text.Encoding]::ASCII.GetBytes($out+[char]10)',
+  '$stdout=[Console]::OpenStandardOutput()',
+  // Without a standard output there is nowhere to print the decision.
+  'if($stdout -eq [IO.Stream]::Null){exit 1}',
+  '$stdout.Write($bytes,0,$bytes.Length)',
+  '$stdout.Flush()',
+  '}catch{exit 1}',
+  'exit 0',
+].join('\n');
+
+/** cmd.exe refuses a line over 8191 characters; the rest is the runtime's. */
+const CMD_COMMAND_LINE_LIMIT = 8000;
+
+/**
+ * The hook command for Windows. It holds no quote, space-bearing path or
+ * cmd.exe metacharacter, so it reaches PowerShell unchanged however the
+ * runtime quotes its `cmd /c` argument, and it does not depend on the hook's
+ * working directory. PowerShell is named by its absolute system path, taken
+ * from this process and not from the launch environment, the way the macOS
+ * hook names /bin/bash.
+ */
+export function antigravityWindowsToolGateCommand(): string {
+  const command = [
+    windowsPowerShellExecutable(),
+    ...windowsPowerShellArguments(ANTIGRAVITY_WINDOWS_TOOL_GATE_SCRIPT),
+  ].join(' ');
+  if (
+    command.length > CMD_COMMAND_LINE_LIMIT ||
+    !/^[A-Za-z0-9 :\\_.+/=-]+$/.test(command)
+  )
+    throw new Error("Google chats can't start their approval check.");
+  return command;
+}
+
 export const ANTIGRAVITY_AGENT_NAME = 'canopy';
 
 /**
@@ -317,33 +401,43 @@ export const ANTIGRAVITY_AGENT_NAME = 'canopy';
  * session handshake does not name the active agent: change these values only
  * with a re-probe on the pinned runtime.
  */
-export const ANTIGRAVITY_AGENT_DEFINITION = [
-  '---',
-  `name: ${ANTIGRAVITY_AGENT_NAME}`,
-  'description: App session agent',
-  'mainAgent: true',
-  'subagent: false',
-  'inheritCustomizations: false',
-  'excludeDefaultComponents: true',
-  'tools: [read_file, write_file, run_command]',
-  '---',
-  '# Session agent',
-  '',
-  'You work for the user inside the app. Work only in the workspace roots this',
-  'session names, and keep every read, write and command inside them.',
-  '',
-  'Every file read, file write and command goes through the app for approval.',
-  'If a call is denied, tell the user it was denied and why, if a reason was',
-  'given. Do not retry it, and do not reach the same result another way.',
-  '',
-  "MCP tools this session provides are the app's own tools. Use them under",
-  'the same rules.',
-  '',
-  'In plan mode, make no edits and run no commands. Answer with the plan.',
-  '',
-  'If a tool you need is unavailable, say which one and stop.',
-  '',
-].join('\n');
+function antigravityAgentDefinition(tools: string): string {
+  return [
+    '---',
+    `name: ${ANTIGRAVITY_AGENT_NAME}`,
+    'description: App session agent',
+    'mainAgent: true',
+    'subagent: false',
+    'inheritCustomizations: false',
+    'excludeDefaultComponents: true',
+    `tools: [${tools}]`,
+    '---',
+    '# Session agent',
+    '',
+    'You work for the user inside the app. Work only in the workspace roots this',
+    'session names, and keep every read, write and command inside them.',
+    '',
+    'Every file read, file write and command goes through the app for approval.',
+    'If a call is denied, tell the user it was denied and why, if a reason was',
+    'given. Do not retry it, and do not reach the same result another way.',
+    '',
+    "MCP tools this session provides are the app's own tools. Use them under",
+    'the same rules.',
+    '',
+    'In plan mode, make no edits and run no commands. Answer with the plan.',
+    '',
+    'If a tool you need is unavailable, say which one and stop.',
+    '',
+  ].join('\n');
+}
+
+export const ANTIGRAVITY_AGENT_DEFINITION = antigravityAgentDefinition(
+  'read_file, write_file, run_command',
+);
+// Exclude native writes on Windows until the vendor enforces host approval.
+const WINDOWS_AGENT_DEFINITION = antigravityAgentDefinition(
+  'read_file, run_command',
+);
 
 /** Where the Canopy agent lives in the private profile. */
 export function antigravityAgentPath(profile: string): string {
@@ -398,11 +492,20 @@ export async function prepareAntigravityProfile(
   const tools = await resolveAntigravityHookTools(platform);
   const config = join(profile, 'config');
   await mkdir(config, { recursive: true, mode: 0o700 });
-  const script = join(profile, 'approval-hook.sh');
-  await replacePrivateFile(script, antigravityToolGateScript(platform, tools));
-  const quote = (value: string): string => {
-    return `'${value.replace(/'/g, `'"'"'`)}'`;
-  };
+  let hook: { command: string; timeout: number };
+  if (platform === 'win32') {
+    hook = { command: antigravityWindowsToolGateCommand(), timeout: 30 };
+  } else {
+    const script = join(profile, 'approval-hook.sh');
+    await replacePrivateFile(
+      script,
+      antigravityToolGateScript(platform, tools),
+    );
+    const quote = (value: string): string => {
+      return `'${value.replace(/'/g, `'"'"'`)}'`;
+    };
+    hook = { command: `${tools.bash} -p ${quote(script)}`, timeout: 10 };
+  }
   await replacePrivateFile(
     join(config, 'hooks.json'),
     JSON.stringify({
@@ -410,16 +513,7 @@ export async function prepareAntigravityProfile(
         PreToolUse: [
           {
             matcher: '.*',
-            hooks: [
-              {
-                type: 'command',
-                // -p (privileged mode): bash skips BASH_ENV and ENV and
-                // ignores inherited functions, SHELLOPTS and BASHOPTS, so no
-                // variable in the runtime's environment runs code first.
-                command: `${tools.bash} -p ${quote(script)}`,
-                timeout: 10,
-              },
-            ],
+            hooks: [{ type: 'command', ...hook }],
           },
         ],
       },
@@ -432,7 +526,12 @@ export async function prepareAntigravityProfile(
   );
   const agent = antigravityAgentPath(profile);
   await mkdir(dirname(agent), { recursive: true, mode: 0o700 });
-  await replacePrivateFile(agent, ANTIGRAVITY_AGENT_DEFINITION);
+  await replacePrivateFile(
+    agent,
+    platform === 'win32'
+      ? WINDOWS_AGENT_DEFINITION
+      : ANTIGRAVITY_AGENT_DEFINITION,
+  );
   return profile;
 }
 
@@ -507,8 +606,11 @@ export async function openAntigravityRuntime(input: {
   const profile = await prepareAntigravityProfile(input.profile);
   input.signal?.throwIfAborted();
   await input.assertEnabled();
-  const executableIdentity =
-    await antigravityExecutableIdentityForLaunch(executable);
+  const executableIdentity = await antigravityExecutableIdentityForLaunch(
+    executable,
+    input.signal,
+  );
+  input.signal?.throwIfAborted();
   const child = input.spawnProcess({
     command: executable,
     args: antigravityArguments(profile),
@@ -570,6 +672,8 @@ export async function openAntigravityRuntime(input: {
         if (
           request.signal.aborted ||
           !operation ||
+          (hostPlatformOperatingSystem() === 'win32' &&
+            operation.tool === 'Write') ||
           (await writesAntigravityProfile(operation, input.cwd, profile))
         )
           return 'deny';

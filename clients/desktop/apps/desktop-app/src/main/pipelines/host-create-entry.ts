@@ -263,6 +263,8 @@ function mapRefusal(
   error: { code: string; message: string },
 ): PipelineHostActionResult {
   switch (error.code) {
+    case 'agent_origin_unavailable':
+      return failure(target, 'not_found', error.message);
     case 'not_found':
       return failure(
         target,
@@ -343,6 +345,17 @@ async function dispatchCreation(
         write: async (): Promise<AgentActionToolResult> => {
           try {
             const response = await port.dispatch(action, call);
+            // The author or owner check stopped creation before any effects.
+            // Leave the attempt open so a resume can recheck it.
+            if (
+              !response.ok &&
+              response.error?.code === 'owner_context_unavailable'
+            ) {
+              throw new PipelineHostRefusal(
+                'owner_context_unavailable',
+                "Couldn't verify who this workflow runs as. Try again.",
+              );
+            }
             return {
               text: JSON.stringify(response),
               isError: response.ok !== true,

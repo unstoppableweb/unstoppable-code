@@ -5,7 +5,10 @@ import type {
   VoiceCallCapabilities,
   VoiceCallEvent,
 } from '@canopy/protocol/remote-control';
-import type { VoiceLocalStartResult } from './voice-call/local-call';
+import type {
+  VoiceHomeSendOutcome,
+  VoiceLocalStartResult,
+} from './voice-call/local-call';
 import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
 import type {
   VoiceMediaCommand,
@@ -4168,7 +4171,12 @@ export interface AdhocMultiRepoTransitionSource {
   createdAt: string;
 }
 
-/** Desktop-owned create identity. Never authorizes automatic compensation. */
+/**
+ * Desktop-owned create identity. Never authorizes automatic compensation.
+ * `checkouts` also tells readers which `repos/<id>` folder holds a shared
+ * member's checkout (`recordedMemberCheckoutDirName`); never project it into
+ * a portable result.
+ */
 export interface WorktreeCreationIdentity {
   operationId: string;
   state: 'pending' | 'complete' | 'recovery-required';
@@ -6295,7 +6303,15 @@ export interface OsNotificationShowRequest {
    * and `silent` is false, the OS default alert sound plays.
    */
   sound?: OsNotificationNamedSound;
+  /**
+   * Close this banner when a paired computer's access ends (CAN-8306): set on
+   * a paired computer's chat banners, never naming the computer.
+   */
+  closeOnTeardown?: true;
 }
+
+/** The most banner ids one `os-notification:close` takes (CAN-8306). */
+export const OS_NOTIFICATION_CLOSE_MAX_IDS = 256;
 
 export interface OsNotificationShowResponse {
   shown: boolean;
@@ -8589,6 +8605,13 @@ export interface ChatSendMessageRequest {
    */
   remoteInput?: true;
   /**
+   * Host-only (CAN-7947): the sending computer's name, taken at IPC entry
+   * from this computer's own pairing record, never from the payload. Bounded
+   * plain text for display on a held queued row only; never used for
+   * lookup, routing or any decision. Every ingress must reject it.
+   */
+  remoteSenderLabel?: string;
+  /**
    * Background send that must keep the scope's active chat. Carried on the
    * request so a queued send restored after a restart keeps it too.
    */
@@ -8980,6 +9003,12 @@ export interface HostQueuedMessageView {
   steerBlockedByCapabilityChange?: boolean;
   /** Transient, like `turnPhase`: why main is holding this row. */
   waitingReason?: QueuedMessageWaitingReason;
+  /**
+   * Transient, with `waitingReason: 'remote_held'`: the name of the computer
+   * that sent this held row, from this computer's pairing record. Display
+   * only (CAN-7947).
+   */
+  heldRemoteSenderLabel?: string;
   /** Transient host-owned send restriction; never persisted with the queue. */
   retryBlockedReason?: QueuedMessageRetryBlockedReason;
   /** A held row still requires explicit Retry after funding is confirmed. */
@@ -9038,6 +9067,18 @@ export interface ChatQueueEntryRequest extends ChatQueueTarget {
   entryId: string;
 }
 
+/** `chat:queue-force` (CAN-7947). */
+export interface ChatQueueForceRequest extends ChatQueueEntryRequest {
+  /**
+   * A person's Run now in this computer's window, which alone may release a
+   * held remote row, at {@link entryRevision}. A paired controller's request
+   * carrying it is refused.
+   */
+  releaseHold?: true;
+  /** The entry revision the person saw (CAN-4112). */
+  entryRevision?: number;
+}
+
 export interface ChatQueueEditRequest extends ChatQueueEntryRequest {
   text: string;
   fileReferences?: FileReference[];
@@ -9049,6 +9090,8 @@ export interface ChatQueueEditRequest extends ChatQueueEntryRequest {
    * row's request carries {@link ChatSendMessageRequest.remoteInput}.
    */
   remoteInput?: true;
+  /** Host-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
+  remoteSenderLabel?: string;
 }
 
 export interface ChatQueueSetEditLockRequest extends ChatQueueEntryRequest {
@@ -11085,6 +11128,29 @@ export interface PersistedCommandReceipt {
    * own sender provenance; this records only who steered it.
    */
   agentSteeringActor?: ChatAgentSentInfo['sender'];
+  /** Host-only: an agent-authored workflow claimed this steer before handoff. */
+  workflowSteerPending?: true;
+  /** Host-only claim identity after the durable handoff marker. */
+  workflowSteerAttempt?: {
+    attemptId: string;
+    epoch: number;
+    queuedMessageId: string;
+  };
+  /** Host-only queue position, present only while we know the input is unsent. */
+  workflowSteerRestore?: {
+    attemptId: string;
+    epoch: number;
+    queuedMessageId: string;
+    queueRevision: number;
+    precedingQueueIds?: string[];
+  };
+  /** Host-only: the archived author refusal to return on workflow replay. */
+  workflowSteerRefusal?: 'agent_origin_unavailable';
+  /**
+   * Host-only: the provider refused this workflow's steer and its restore is
+   * held, so the message can go out only as an ordinary turn (CAN-8517).
+   */
+  workflowSteerRefused?: true;
   /**
    * Host-only: set on a rejection whose rollback committed nothing (a
    * transient failure before handoff). It is not final: replaying the
@@ -11267,6 +11333,8 @@ export interface ChatSendMessageCommand {
   agentSent?: ChatSendMessageRequest['agentSent'];
   /** Main-only; see {@link ChatSendMessageRequest.remoteInput}. */
   remoteInput?: ChatSendMessageRequest['remoteInput'];
+  /** Main-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
+  remoteSenderLabel?: ChatSendMessageRequest['remoteSenderLabel'];
   agentSenderProvenance?: ChatSendMessageRequest['agentSenderProvenance'];
   hiddenContext?: ChatSendMessageRequest['hiddenContext'];
   agentSendSetup?: ChatSendMessageRequest['agentSendSetup'];
@@ -11876,6 +11944,11 @@ export interface ChatCommandExecutionOptions {
   verifyCanCommitCreate?: () => Promise<string | null | undefined>;
   canCommitSend?: () => boolean;
   /**
+   * Host-only: a one-window controller's queue action acts only on a live
+   * queued row, never a terminal's retained input (CAN-8532).
+   */
+  queueLiveRowsOnly?: true;
+  /**
    * Host-only: a remote controller's pairing for a settings patch or model
    * change, checked again as the write publishes, so one that waited for
    * admission while the pairing went changes nothing (CAN-7868).
@@ -11924,10 +11997,30 @@ export interface ChatCommandExecutionOptions {
    */
   remoteController?: true;
   /**
+   * Host-only: the remote controller is another desktop's one-window main
+   * window (CAN-8569), not a separate window or web Remote Control.
+   */
+  oneWindowController?: true;
+  /**
    * Host-only: this send or answer is another computer's input (CAN-8335).
    * The accepted message carries {@link ChatSendMessageRequest.remoteInput}.
    */
   remoteInput?: true;
+  /** Host-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
+  remoteSenderLabel?: string;
+  /**
+   * Host-only (CAN-8548): the remote controller session that owns the queued
+   * message edit holds this command takes. Another session can't edit or
+   * release them, and they are released when the session ends.
+   */
+  remoteHoldOwner?: string;
+  /**
+   * Host-only (CAN-7947): a Run now pressed in this computer's window, the
+   * only force that may release a held row. Set only by the
+   * `chat:queue-force` handler for this computer's own window; no request,
+   * command or core operation carries it.
+   */
+  releaseHold?: true;
 }
 
 export interface ChatStateLoadError {
@@ -12651,7 +12744,7 @@ export interface ChatApi {
   sendMessage(req: ChatSendMessageRequest): Promise<ChatSendMessageResult>;
   editQueuedMessage(req: ChatQueueEditRequest): Promise<void>;
   cancelQueuedMessage(req: ChatQueueEntryRequest): Promise<void>;
-  forceQueuedMessage(req: ChatQueueEntryRequest): Promise<void>;
+  forceQueuedMessage(req: ChatQueueForceRequest): Promise<void>;
   setQueuedMessageEditLock(req: ChatQueueSetEditLockRequest): Promise<void>;
   getChatQueueSnapshot(
     req: ChatQueueSnapshotRequest,
@@ -17667,6 +17760,8 @@ export interface AutomationArtifactRepublishBinding {
   artifactTitle: string;
   /** Set when the server last refused this grant; the editor shows it. */
   refusedAt?: string;
+  /** An interrupted grant replacement requires a fresh artifact selection. */
+  reselectionRequired?: true;
   /**
    * CAN-8220: for a workflow automation, the `nativeGrantContentHash` digest
    * of the workflow's stored content when the person bound it. A run holds
@@ -17704,6 +17799,12 @@ export interface ScheduledActivity {
   targetRequirement?: SharedAutomationTargetRequirement;
   /** Explicit local clearing takes precedence over a legacy remote declaration. */
   targetRequirementCleared?: true;
+  /**
+   * BOTS-27 (D6): why main turned this schedule off, shown with it: the Bot
+   * it belongs to was deleted. Written only by main; removed when the
+   * schedule is turned on again or the Bot is restored.
+   */
+  disabledReason?: string;
   /** Context captured by the host when enabled; never navigation at trigger time. */
   executionContext?: string;
   /**
@@ -19471,6 +19572,12 @@ export interface CanopyApi {
     request: OsNotificationShowRequest,
   ) => Promise<OsNotificationShowResponse>;
   /**
+   * Closes this window's banners shown with `closeOnTeardown`, by their ids,
+   * so a paired computer's leave the OS notification center when its access
+   * ends (CAN-8306). Takes at most OS_NOTIFICATION_CLOSE_MAX_IDS ids.
+   */
+  closeOsNotifications: (ids: readonly string[]) => Promise<void>;
+  /**
    * Turns notifications on and posts a confirmation notification, which is
    * also what makes the OS show its permission prompt (CAN-2793). The result
    * distinguishes an OS refusal from a successful opt-in.
@@ -21080,6 +21187,8 @@ export interface VoiceCallApi {
   start(target: VoiceChatTarget | null): Promise<VoiceLocalStartResult>;
   /** Moves voice mode to the chat Home's first turn opened. */
   retarget(callId: string, target: VoiceChatTarget): Promise<void>;
+  /** How Home's send of its first spoken turn went (CAN-8638). */
+  reportHomeSend(callId: string, outcome: VoiceHomeSendOutcome): Promise<void>;
   stop(callId: string): Promise<void>;
   control(
     callId: string,
@@ -21247,7 +21356,6 @@ export interface ChatProjectApi {
 export type NavigationPage =
   | 'mcp-account-connections'
   | 'main'
-  | 'overview'
   | 'home'
   | 'chat'
   /**
@@ -21278,7 +21386,6 @@ export type NavigationPage =
   | 'usage'
   | 'environments'
   | 'workers'
-  | 'kanban'
   /**
    * Shared artifacts the person created or can open (CAN-8018); reachable
    * only while `canopy-shared-artifacts` is on.
@@ -21318,7 +21425,6 @@ export type NavigationPage =
 export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
   {
     main: 'main',
-    overview: 'overview',
     home: 'home',
     chat: 'chat',
     'cloud-chat': 'cloud-chat',
@@ -21334,7 +21440,6 @@ export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
     usage: 'usage',
     environments: 'environments',
     workers: 'workers',
-    kanban: 'kanban',
     'shared-artifacts': 'shared-artifacts',
     bots: 'bots',
     feed: 'feed',
@@ -23080,7 +23185,7 @@ export interface AppAdvisorUiStateSnapshot {
    * stay behind the typed workspace readiness actions.
    */
   workspaceReadiness?: {
-    surface: 'overview' | 'settings' | 'home';
+    surface: 'settings' | 'home';
     workspaceId?: string;
     worktreeId?: string;
     status: 'loading' | 'ready' | 'error';
@@ -23173,7 +23278,7 @@ export interface AppAdvisorUiStateSnapshot {
    * Compact unified-left-sidebar state, sourced from `useSidebarStore`. Kept
    * intentionally small to respect the snapshot's
    * 16 KiB budget — it exists so App Advisor can tell whether the sidebar is
-   * hidden (e.g. after navigating to `kanban`) and whether its unified
+   * hidden and whether its unified
    * workspace-list section (git workspaces plus blended Cowork workspace
    * chat-list rows) is collapsed, without embedding row-level workspace or chat data
    * (that detail already lives in `selectedWorktree` / `activeChat` and the
@@ -23793,6 +23898,7 @@ export type AppAdvisorAction =
   | { type: 'workspace.open_add_dialog' }
   | { type: 'workspace.open_clone_progress' }
   | { type: 'workspace.create_multi_repo'; name: string }
+  | { type: 'workspace.create_code_project'; name: string; folderPath?: string }
   | { type: 'workspace.add_repo'; workspaceId: string; repoPath: string }
   | { type: 'workspace.remove_repo'; workspaceId: string; repoId: string }
   | { type: 'workspace.add_org_project'; projectId: string }
@@ -26551,6 +26657,11 @@ export interface AppAdvisorSelectEntryCommand {
   entryId: string;
 }
 
+/** Start a new Work Entry (the docked page's New chat). */
+export interface AppAdvisorNewEntryCommand {
+  type: 'new_entry';
+}
+
 export type AppAdvisorWindowCommand =
   | AppAdvisorSelectChatCommand
   | AppAdvisorSelectEntryCommand
@@ -26562,10 +26673,14 @@ export type AppAdvisorWindowCommand =
       contextProject?: AppAdvisorBotContextProject;
       /**
        * A custom Bot's own chat or Task to open instead of its Primary
-       * (CAN-8614). Main resolved it in that Bot's workspace. It rides on
-       * this command because a newer selection replaces every held one.
+       * (CAN-8614), or a new Task of that Bot (CAN-8682). Main resolved a
+       * chat or Task in that Bot's workspace. It rides on this command
+       * because a newer selection replaces every held one.
        */
-      select?: AppAdvisorSelectChatCommand | AppAdvisorSelectEntryCommand;
+      select?:
+        | AppAdvisorSelectChatCommand
+        | AppAdvisorSelectEntryCommand
+        | AppAdvisorNewEntryCommand;
     }
   | {
       type: 'open_archived_container';
@@ -26580,8 +26695,7 @@ export type AppAdvisorWindowCommand =
       requestId?: string;
     }
   | { type: 'focus_composer' }
-  /** Start a new Work Entry (the docked page's New chat). */
-  | { type: 'new_entry' }
+  | AppAdvisorNewEntryCommand
   /**
    * Open a Bot's settings: those of `botId` (main admitted it), or of the
    * Bot the window shows when absent. The window keeps the Bot it shows.
@@ -28309,6 +28423,7 @@ export const IPC_CHANNELS = {
   osNotificationOpenSystemSettings: 'os-notification:open-system-settings',
   osNotificationClicked: 'os-notification:clicked',
   osNotificationClosed: 'os-notification:closed',
+  osNotificationClose: 'os-notification:close',
   /**
    * Navigation payload from an activation campaign notification click
    * (CAN-1967). Buffered main-side until a renderer exists, because a

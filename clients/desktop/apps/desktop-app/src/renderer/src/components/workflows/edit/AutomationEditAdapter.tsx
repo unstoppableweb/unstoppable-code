@@ -44,11 +44,10 @@ import { FormStateScheduleSetup } from './FormStateScheduleSetup';
 import { AutomationDesignerSection } from './AutomationDesignerSection';
 import { AutomationRunsSection } from './AutomationRunsSection';
 import {
-  automationActionCard,
   automationAddedBy,
   automationTriggerTitle,
 } from './automationDesignerModel';
-import { replaceSavedDraft } from './replaceSavedDraft';
+import { useAutomationActionCard } from './useAutomationActionCard';
 import {
   useScheduleDrafts,
   type ScheduleDraftError,
@@ -65,8 +64,16 @@ export type AutomationEditAdapterProps = {
   readonly backLabel: string;
   readonly automations: AutomationsPageBodyApi;
 } & (
-  | { readonly kind: 'automation'; readonly activityId: string }
-  | { readonly kind: 'automation-draft'; readonly seed?: AutomationDraftSeed }
+  | {
+      readonly kind: 'automation';
+      readonly activityId: string;
+      readonly createError?: string;
+    }
+  | {
+      readonly kind: 'automation-draft';
+      readonly seed?: AutomationDraftSeed;
+      readonly onDraftCreated: (activityId: string, error?: string) => void;
+    }
 );
 
 function setSection(section: WorkflowEditSection): void {
@@ -137,6 +144,8 @@ interface AutomationEditorProps {
   /** Null for a new draft. */
   readonly activity: ScheduledActivity | null;
   readonly seed?: AutomationDraftSeed;
+  readonly createError?: string;
+  readonly onDraftCreated?: (activityId: string, error?: string) => void;
 }
 
 /** The single draft this editor holds. */
@@ -154,12 +163,15 @@ function AutomationEditor({
   automations,
   activity,
   seed,
+  createError,
+  onDraftCreated,
 }: AutomationEditorProps): JSX.Element {
   const capabilities = useCapabilities();
   const projects = useProjectsStore((s) => s.projects);
   const recentRuns = useAutomationsStore((s) => s.recentRuns);
 
   const [canSubmit, setCanSubmit] = useState(true);
+  const [uncommittedPrompt, setUncommittedPrompt] = useState(false);
   const canSubmitRef = useRef(canSubmit);
   canSubmitRef.current = canSubmit;
   const definitionRef = useRef<ActivityFormBodyHandle>(null);
@@ -167,8 +179,17 @@ function AutomationEditor({
   sectionRef.current = section;
 
   const sources = useMemo(
-    () => [{ key: DRAFT_KEY, activity, ...(seed ? { seed } : {}) }],
-    [activity, seed],
+    () => [
+      {
+        key: DRAFT_KEY,
+        activity,
+        ...(seed ? { seed } : {}),
+        ...(createError
+          ? { initialError: { message: createError, section: null } }
+          : {}),
+      },
+    ],
+    [activity, seed, createError],
   );
   const schedules = useScheduleDrafts({
     sources,
@@ -190,19 +211,15 @@ function AutomationEditor({
     onBlockedSection: (blocked) => {
       if (blocked !== sectionRef.current) setSection(blocked);
     },
-    onCreated: (_key, saved) => {
-      // The draft now has an id: same shell, no prompt, and the history
-      // entry is replaced rather than pushed.
-      replaceSavedDraft(targetKey, {
-        kind: 'automation',
-        activityId: saved.id,
-      });
+    onCreated: (_key, saved, _pending, message) => {
+      onDraftCreated?.(saved.id, message);
     },
   });
   const [schedule] = schedules.drafts;
   const state = schedule?.state ?? automationDraftFromSeed(seed);
   const error = schedule?.error ?? null;
-  const { saving, deleting, dirty } = schedules;
+  const { saving, deleting } = schedules;
+  const dirty = schedules.dirty || uncommittedPrompt;
   const { change, discard, remove, setError, toggle } = schedules;
   const saveDraft = schedules.save;
 
@@ -232,11 +249,16 @@ function AutomationEditor({
     (): Promise<UnsavedChangesSaveResult> => saveDraft(DRAFT_KEY),
     [saveDraft],
   );
+  const discardEdits = useCallback((): void => {
+    discard();
+    setUncommittedPrompt(false);
+    setConditionShown(false);
+  }, [discard]);
 
   const guard = useWorkflowEditGuard({
     isDirty: dirty,
     save,
-    discard,
+    discard: discardEdits,
     targetKey,
   });
 
@@ -264,6 +286,8 @@ function AutomationEditor({
   }, [guard, remove]);
 
   const chatTarget = useAutomationChatTargetAvailability(activity);
+  // Called here, not in renderSection: it reads the picked Bot's name.
+  const card = useAutomationActionCard(state, activity, projects);
   const runActive =
     activity !== null &&
     recentRuns.some(
@@ -278,7 +302,7 @@ function AutomationEditor({
     dirty,
     saving: saving || deleting,
     draft,
-    canSubmit,
+    canSubmit: canSubmit && schedule?.retired !== true,
     userOwned: true,
     shareable: activity?.action.type !== 'pipeline_execution_resume',
     capabilities,
@@ -311,7 +335,8 @@ function AutomationEditor({
   const shownError: ScheduleDraftError | null =
     error ?? (guard.error ? { message: guard.error, section: null } : null);
 
-  const renderSection = (id: WorkflowEditSection): JSX.Element => {
+  const renderSection = (id: WorkflowEditSection): JSX.Element | null => {
+    if (schedule?.retired) return null;
     if (id === 'runs') {
       if (activity === null) {
         return (
@@ -351,6 +376,7 @@ function AutomationEditor({
           ? {
               handleRef: definitionRef,
               onSubmitAvailabilityChange: setCanSubmit,
+              onUncommittedPromptChange: setUncommittedPrompt,
             }
           : {})}
       />
@@ -368,7 +394,6 @@ function AutomationEditor({
     }
     // Definition is the Designer: the trigger, the one action and its fields
     // (CAN-4224 phase 06). The trigger's fields stay in Trigger.
-    const card = automationActionCard(state, activity, projects);
     const { workflow, executionId } = card;
     return (
       <AutomationDesignerSection
@@ -480,6 +505,10 @@ function AutomationEditor({
       targetKey={targetKey}
       notices={notices}
       onSave={handleSave}
+      onDiscard={(): void => {
+        discardEdits();
+        guard.clearError();
+      }}
       // Run and Share stay in place on a draft, disabled until it is saved.
       onRun={(): void => {
         if (activity !== null) void automations.runNow(activity);

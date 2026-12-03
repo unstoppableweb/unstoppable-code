@@ -7,7 +7,10 @@ import {
   useSharedArtifactList,
 } from '@canopy/app-state/shared-artifacts';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
-import { SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES } from '@canopy/protocol/shared-artifacts';
+import {
+  SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES,
+  SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+} from '@canopy/protocol/shared-artifacts';
 import {
   Button,
   ChoiceField,
@@ -44,6 +47,8 @@ export interface SharedArtifactAutoUpdateFieldProps {
   readonly storedTitle?: string;
   /** The server last refused this automation's grant. */
   readonly refused?: boolean;
+  /** Replacement was interrupted and the previous grant may still work. */
+  readonly reselectionRequired?: boolean;
   /** The binding belongs to an account other than the signed-in one. */
   readonly otherAccount?: boolean;
   /**
@@ -65,7 +70,10 @@ function isPickable(artifact: SharedArtifact): boolean {
  */
 export function sharedArtifactAutoUpdateSaveFailureCopy(
   failure: SharedArtifactAutoUpdateSaveFailure,
+  reselectionRequired = false,
 ): string {
+  if (failure.code === SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED)
+    return SHARED_ARTIFACT_COPY.autoUpdateChoiceSuperseded;
   if (
     failure.code ===
     SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAgentWritten
@@ -75,11 +83,15 @@ export function sharedArtifactAutoUpdateSaveFailureCopy(
     failure.code ===
     SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES.workflowAuthorshipUnreadable
   )
-    return SHARED_ARTIFACT_COPY.autoUpdateWorkflowAuthorshipUnreadable;
+    return reselectionRequired
+      ? SHARED_ARTIFACT_COPY.autoUpdateWorkflowAuthorshipReselect
+      : SHARED_ARTIFACT_COPY.autoUpdateWorkflowAuthorshipUnreadable;
   if (failure.code === 'core.sharedArtifact.publicationDisabled')
     return SHARED_ARTIFACT_COPY.publicationDisabled;
   if (failure.kind === 'capability_unavailable')
     return SHARED_ARTIFACT_COPY.autoUpdateSignedOut;
+  if (reselectionRequired)
+    return SHARED_ARTIFACT_COPY.autoUpdateReselectAfterFailure;
   return SHARED_ARTIFACT_COPY.autoUpdateSaveFailed;
 }
 
@@ -97,6 +109,7 @@ export function SharedArtifactAutoUpdateField({
   onChange,
   storedTitle,
   refused = false,
+  reselectionRequired = false,
   otherAccount = false,
   unavailableReason,
   disabled = false,
@@ -148,6 +161,7 @@ export function SharedArtifactAutoUpdateField({
           artifactId={value.artifactId}
           storedTitle={storedTitle}
           refused={refused}
+          reselectionRequired={reselectionRequired}
           otherAccount={otherAccount}
           disabled={disabled}
           onOpen={host.openArtifact}
@@ -267,6 +281,7 @@ function SharedArtifactAutoUpdateChosen({
   artifactId,
   storedTitle,
   refused,
+  reselectionRequired,
   otherAccount,
   disabled,
   onOpen,
@@ -277,6 +292,7 @@ function SharedArtifactAutoUpdateChosen({
   readonly artifactId: string;
   readonly storedTitle: string | undefined;
   readonly refused: boolean;
+  readonly reselectionRequired: boolean;
   readonly otherAccount: boolean;
   readonly disabled: boolean;
   readonly onOpen: (artifactId: string) => void;
@@ -292,7 +308,7 @@ function SharedArtifactAutoUpdateChosen({
     (load.failure.kind === 'not_found' ||
       load.failure.kind === 'permission_denied');
   const stopped =
-    refused ||
+    (refused && !reselectionRequired) ||
     lostAccess ||
     (artifact !== null &&
       (!artifact.permissions.canEdit || artifact.takedown !== null));
@@ -308,7 +324,7 @@ function SharedArtifactAutoUpdateChosen({
         disabled={disabled}
         onClick={onChooseAnother}
       >
-        {SHARED_ARTIFACT_COPY.autoUpdateChooseAnother}
+        {SHARED_ARTIFACT_COPY.autoUpdateChooseArtifact}
       </NoticeButton>
     </>
   );
@@ -339,7 +355,7 @@ function SharedArtifactAutoUpdateChosen({
         )}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {!stopped && !otherAccount && (
+        {!stopped && !reselectionRequired && !otherAccount && (
           <Button
             type="button"
             variant="secondary"
@@ -376,6 +392,15 @@ function SharedArtifactAutoUpdateChosen({
           data-testid="shared-artifact-auto-update-stopped"
         >
           {SHARED_ARTIFACT_COPY.autoUpdateStoppedBody}
+        </Notice>
+      ) : reselectionRequired ? (
+        <Notice
+          intent="attention"
+          title={SHARED_ARTIFACT_COPY.autoUpdateReselectionTitle}
+          actions={ways}
+          data-testid="shared-artifact-auto-update-reselection"
+        >
+          {SHARED_ARTIFACT_COPY.autoUpdateReselectionBody}
         </Notice>
       ) : (
         artifact !== null &&

@@ -90,19 +90,6 @@ const CHANGED_FILES_QUALIFICATION_PENDING: ReadRouteDisposition = {
   reason:
     'Platform qualification has not been assessed for this reserved read.',
 };
-/**
- * CAN-4729's decision: both callers of the remote read, `repo:get-remote-url`
- * and the workspace reference repository health, answer with the origin URL
- * as Git printed it. The contract withholds a local remote's URL and strips a
- * network URL's userinfo, so a daemon answer could not serve them without
- * reading the configuration again in main. Reconsider when no caller needs
- * the unredacted URL.
- */
-const REMOTE_RETAINED: ReadRouteDisposition = {
-  kind: 'blocked',
-  until: 'CAN-4729',
-  reason: 'Stays in-process: callers need the origin URL the contract redacts.',
-};
 
 /**
  * Platform qualification only, not route selection or proof of serving.
@@ -113,7 +100,12 @@ const REMOTE_RETAINED: ReadRouteDisposition = {
  * Git, and the daemon answers with codes only. The diff read qualified there
  * in CAN-4729 too: revision 3 answers the reads the legacy changed-files
  * lists are rebuilt from, and a missing object fails as `objectMissing`
- * instead of fetching.
+ * instead of fetching. The remote read qualified there in CAN-4729 for the
+ * GitHub slug, which needs only the endpoint's host and path: it reads
+ * configuration and runs no network Git. Its other callers (`repo:get-remote-url`
+ * and the workspace reference repository health) answer with the origin URL
+ * as Git printed it, which the contract withholds or strips, so they never
+ * call the route.
  * Reserved cells stay blocked pending assessment even when prerequisites
  * are met.
  * A missing row or platform fails to compile.
@@ -130,11 +122,7 @@ export const READ_ROUTE_TABLE: Readonly<
   'files.search': ELIGIBLE_EXCEPT_WINDOWS,
   'files.link': ELIGIBLE_EXCEPT_WINDOWS,
   'git.branch.list': ELIGIBLE_EXCEPT_WINDOWS,
-  'git.remote.get': {
-    darwin: PROTOCOL_QUALIFICATION_PENDING,
-    win32: PROTOCOL_QUALIFICATION_PENDING,
-    linux: PROTOCOL_QUALIFICATION_PENDING,
-  },
+  'git.remote.get': ELIGIBLE_EXCEPT_WINDOWS,
   'git.worktree.health.get': ELIGIBLE_EXCEPT_WINDOWS,
   'git.executable.get': {
     darwin: PROTOCOL_QUALIFICATION_PENDING,
@@ -159,7 +147,7 @@ export const READ_ROUTE_PREREQUISITES: Readonly<
   'files.search': ELIGIBLE,
   'files.link': ELIGIBLE,
   'git.branch.list': ELIGIBLE,
-  'git.remote.get': REMOTE_RETAINED,
+  'git.remote.get': ELIGIBLE,
   'git.worktree.health.get': ELIGIBLE,
   'git.executable.get': EXECUTABLE_RETAINED,
   'git.status.get': CHANGED_FILES_PENDING,
@@ -295,7 +283,7 @@ export function evaluateReadRoute(
   });
 }
 
-/** Shared local caller/scope guard, also used by unselected mutation and watch routes. */
+/** Shared local caller/scope guard, also used by the entry mutation and watch routes. */
 export function evaluateLocalRouteTarget(
   input: Pick<ReadRouteInput, 'caller' | 'senderId' | 'scope' | 'lookups'> & {
     readonly shape: ReadRouteScopeShape;

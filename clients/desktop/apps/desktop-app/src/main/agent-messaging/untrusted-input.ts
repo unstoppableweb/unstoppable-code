@@ -5,8 +5,10 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   'resumesUserMessageId',
   'interruptedTurns',
   'agentSent',
-  // Main-owned (CAN-8335): only main marks another computer's input.
+  // Main-owned (CAN-8335): only main marks another computer's input, and
+  // names it only from this computer's own pairing record (CAN-7947).
   'remoteInput',
+  'remoteSenderLabel',
   'agentSenderProvenance',
   'agentSendSetup',
   'agentSteeringActor',

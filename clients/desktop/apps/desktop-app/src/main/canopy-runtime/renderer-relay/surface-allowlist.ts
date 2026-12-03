@@ -40,11 +40,14 @@ const SURFACE_NARROWING: Readonly<
   'app-advisor': {
     // The Bot registry reads name a Bot sender in agent-sent titles (BOTS-10).
     // A Bot's chats and its Workflows panel list that Bot's active monitors
-    // and the person's Stop monitoring (BOTS-21, CAN-8332).
+    // and the person's Stop monitoring (BOTS-21, CAN-8332). A Bot's activity
+    // Memory section asks which Bots main lists (CAN-8681); main refuses that
+    // read to agents and lists no Bot with Bots off in Labs.
     query: [
       'core.bots.get',
       'core.bots.list',
       'core.bots.monitors.list',
+      'core.memory.scopes.list',
       'core.runtime.health.get',
     ],
     instruction: [

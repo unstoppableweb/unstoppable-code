@@ -607,6 +607,16 @@ export const CORE_CHAT_EVENTS_INITIATED_REVISION = 4;
  */
 export const CORE_CHAT_EVENTS_AGENT_WORK_REVISION = 5;
 
+/**
+ * Revision 6 of `core.chat.events` (CAN-6924): revision 5's output, and a
+ * task scope may name `chatId` to narrow the stream to that one chat. A
+ * shared chat's recipient must name it: their stream carries that chat
+ * alone, and a change to another chat of the task arrives as an empty patch
+ * of theirs. A runtime before it rejects the field, so a client sends it only
+ * when the runtime advertises revision 6.
+ */
+export const CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION = 6;
+
 const tokenCount = z.number().min(0);
 /** A decimal USD amount as Core writes it, never converted to a number. */
 const usdAmount = z

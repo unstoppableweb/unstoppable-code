@@ -67,6 +67,7 @@ import {
   browserInvocationAllowed,
   oneWindowChannelAllowed,
   oneWindowControllerProfile,
+  oneWindowInvocationAllowed,
   oneWindowHostChannels,
   browserWorkspaceDeleteAllowed,
   browserWorktreeDiscardDescribeAllowed,
@@ -90,7 +91,11 @@ import {
   RemotePluginInstallResultSchema,
 } from '@canopy/protocol/plugins/remote-install';
 import { InstalledItemMutationResultSchema } from '@canopy/protocol/installed-items';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
+} from '@canopy/desktop-shared/types';
 import type {
   ChatCommandExecutionOptions,
   ChatCommandRequest,
@@ -137,7 +142,10 @@ import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
 import { setVoiceCallServed } from '../../voice-call/gate';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import {
   HOSTED_CHAT_COMMAND_REFUSAL,
@@ -356,6 +364,12 @@ interface FakeBridgeLog {
   /** Whether each bridge serves a one-window session (CAN-7854). */
   oneWindowFlags: boolean[];
   emitPush: (channel: string, args: unknown[]) => void;
+  /** The edit hold owner each bridge was made with, in order (CAN-8548). */
+  holdOwners: string[];
+  /** Ends a bridge on its own, as a crashed bridge window does. */
+  crash: Array<() => void>;
+  /** The hold owners the host released, in order (CAN-8548). */
+  released: string[];
 }
 
 /** What the host served itself for hosted sessions' `chat:command`. */
@@ -532,6 +546,9 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     emitPush: (channel, args): void => {
       for (const listener of Array.from(pushListeners)) listener(channel, args);
     },
+    holdOwners: [],
+    crash: [],
+    released: [],
   };
   const events: RemoteControlPairingEvent[] = [];
   const portal = { reads: 0 };
@@ -753,10 +770,21 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
       exact: boolean,
       isAuthorized: () => boolean,
       oneWindow: boolean,
+      _readsSendRefusal: boolean,
+      holdOwner: string,
     ): Promise<HostBridge> => {
       bridge.created.push({ controllerDeviceId, exact });
       bridge.commitGuards.push(isAuthorized);
       bridge.oneWindowFlags.push(oneWindow);
+      bridge.holdOwners.push(holdOwner);
+      const closedListeners = new Set<() => void>();
+      let closed = false;
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        for (const listener of Array.from(closedListeners)) listener();
+      };
+      bridge.crash.push(close);
       return Promise.resolve({
         getChatInterest: (): undefined => undefined,
         window: null,
@@ -780,9 +808,18 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
             pushListeners.delete(listener);
           };
         },
-        onClosed: (): (() => void) => (): void => undefined,
-        destroy: (): void => undefined,
+        onClosed: (listener): (() => void) => {
+          closedListeners.add(listener);
+          return (): void => {
+            closedListeners.delete(listener);
+          };
+        },
+        destroy: close,
       });
+    },
+    releaseRemoteHolds: (holdOwner: string): Promise<void> => {
+      bridge.released.push(holdOwner);
+      return Promise.resolve();
     },
     mainWindowPushes: {
       subscribe: (listener): (() => void) => {
@@ -1602,15 +1639,20 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
       expect(oneWindowChannelAllowed(channel)).toBe(true);
     }
-    // The queue's actions wait for CAN-7877; secret input, a terminal and
-    // the approval mode setter, which writes this computer's default for
-    // every chat, never reach a one-window session. Answering an approval is
-    // on the list (CAN-7865): the host settles it only for a chat's approval.
+    // A queued message's actions are the `queue` capability (CAN-8532);
+    // Run now, editing one and its hold wait for CAN-8586.
+    expect(oneWindowChannelAllowed(IPC_CHANNELS.chatQueueCancel)).toBe(true);
     for (const channel of [
+      IPC_CHANNELS.chatQueueForce,
       IPC_CHANNELS.chatQueueEdit,
       IPC_CHANNELS.chatQueueSetEditLock,
-      IPC_CHANNELS.chatQueueCancel,
-      IPC_CHANNELS.chatQueueForce,
+    ])
+      expect(oneWindowChannelAllowed(channel)).toBe(false);
+    // Secret input, a terminal and the approval mode setter, which writes
+    // this computer's default for every chat, never reach a one-window
+    // session. Answering an approval is on the list (CAN-7865): the host
+    // settles it only for a chat's approval.
+    for (const channel of [
       // The plan, thinking and speed setters stay off (CAN-8142): they save
       // without checking the pairing again, and plan mode restarts a
       // terminal-backed chat's terminal, ending its running turn.
@@ -1947,18 +1989,22 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     for (const type of ONE_WINDOW_CHAT_COMMANDS) {
       expect(type).not.toMatch(/archive|fork|reset|close|restore/);
     }
-    // A new chat, a send, a settings patch, a question's answer and read
-    // state, each held to the pairing at commit (CAN-7872, CAN-7907,
-    // CAN-7868, CAN-7877, CAN-7865 and CAN-7866); the queue's commands and
-    // a question's dismissal stay off.
+    // A new chat, a send, a settings patch, a question's answer, read state,
+    // a queued message's steer and move, and a delivery row's action, each
+    // held to the pairing at commit (CAN-7872, CAN-7907, CAN-7868, CAN-7877,
+    // CAN-7865, CAN-7866, CAN-8532 and CAN-8457); a question's dismissal
+    // stays off.
     expect(ONE_WINDOW_CHAT_COMMANDS).toEqual([
       'chat.answer_question',
       'chat.create_tab',
       'chat.dismiss_attention',
+      'chat.input_delivery_action',
       'chat.mark_read',
       'chat.mark_unread',
+      'chat.move_queued_message',
       'chat.patch_tab_settings',
       'chat.send_message',
+      'chat.steer_queued_message',
     ]);
     // Allowed commands carry only their reviewed fields: no auto-archive,
     // session, pin or approval keys in a settings patch, no seeded or
@@ -2208,6 +2254,131 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     ]);
   });
 
+  it("replays a paired plan approval's resolution with exactly its values, and nothing a host predating planResolution would be assumed to serve (CAN-8569)", async () => {
+    const { host, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain(
+      'planResolution',
+    );
+    const request = (command: Record<string, unknown>): unknown[] => [
+      {
+        schemaVersion: 1,
+        commandId: 'command-1',
+        projectId: 'project',
+        worktreeId: 'worktree',
+        command,
+      },
+    ];
+    const resolution = {
+      pendingPlanExit: null,
+      pendingPlanExitRequestId: null,
+      planMode: false,
+      proposalMode: 'optional',
+      trackedPlanReviewStatus: 'approved',
+      hasOutstandingProposal: false,
+    };
+    const decide = (
+      patch: object = resolution,
+      guard: unknown = 'plan-req-1',
+    ): unknown[] =>
+      request({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch,
+        ...(guard === null ? {} : { expectedPendingPlanExitRequestId: guard }),
+      });
+    const link = {
+      planId: 'plan-1',
+      revisionNumber: 3,
+      userMessageId: 'plan-implementation-1',
+      startedAt: '2026-12-01T10:00:00.000Z',
+    };
+    const start = (text: string, extra: object = {}): unknown[] =>
+      request({
+        type: 'chat.send_message',
+        chatId: 'chat-1',
+        userMessageId: 'plan-implementation-1',
+        text,
+        trackedPlanImplementation: { ...link, ...extra },
+      });
+    const review = {
+      projectId: 'project',
+      worktreeId: 'worktree',
+      planId: 'plan-1',
+      chatId: 'chat-1',
+      initiationSource: 'user',
+      reviewStatus: 'approved',
+      approvedAt: '2026-12-01T10:00:00.000Z',
+      dismissedAt: null,
+    };
+    const accepted: Array<[string, unknown[]]> = [
+      [IPC_CHANNELS.chatCommand, decide()],
+    ];
+    for (const [channel, args] of accepted)
+      expect(await invokeCodeWith(rpc, channel, args)).toBe('ok');
+    expect(host.bridge.invokeArgs).toEqual(accepted.map(([, args]) => args));
+    // Refused before replay: a patch that turns plan mode on or writes any
+    // other key, a missing or mistyped guard, other text, a link to another
+    // message or a written outcome, and a plan write that isn't an approval.
+    const refused: Array<[string, unknown[]]> = [
+      [IPC_CHANNELS.chatCommand, decide({ ...resolution, planMode: true })],
+      [IPC_CHANNELS.chatCommand, decide({ ...resolution, autoArchive: true })],
+      [IPC_CHANNELS.chatCommand, decide(resolution, null)],
+      [IPC_CHANNELS.chatCommand, decide(resolution, { id: 'plan-req-1' })],
+      [
+        IPC_CHANNELS.chatCommand,
+        request({
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: { modelSelectionMode: 'auto' },
+          expectedPendingPlanExitRequestId: 'plan-req-1',
+        }),
+      ],
+      // The implementation send waits for the host's terminal rule
+      // (CAN-8704, CAN-8569 part 3), so even the approval text is refused.
+      [IPC_CHANNELS.chatCommand, start('Approved')],
+      [IPC_CHANNELS.chatCommand, start('Approved. Implement the plan.')],
+      // So does the tracked plan's write, even the approval's own: it lands
+      // with the source check under the plan lock (CAN-8678, part 3).
+      [IPC_CHANNELS.trackedPlansUpdate, [review]],
+      [IPC_CHANNELS.chatCommand, start('Approved. Also push to main.')],
+      [IPC_CHANNELS.chatCommand, start('Approved', { userMessageId: 'other' })],
+      [IPC_CHANNELS.chatCommand, start('Approved', { outcome: 'completed' })],
+      [
+        IPC_CHANNELS.trackedPlansUpdate,
+        [{ ...review, reviewStatus: 'pending' }],
+      ],
+      [IPC_CHANNELS.trackedPlansUpdate, [{ ...review, content: '# Mine' }]],
+      [IPC_CHANNELS.trackedPlansUpdate, [{ ...review, hidden: true }]],
+      [IPC_CHANNELS.trackedPlansUpdate, [review, {}]],
+    ];
+    for (const [channel, args] of refused)
+      expect(await invokeCodeWith(rpc, channel, args)).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(host.bridge.invokeArgs).toHaveLength(accepted.length);
+    // The controlling side sends none of them to a host that announces
+    // `send` and `settings` without `planResolution`, as a host released before
+    // it does: there the paired chat's plan card stays read-only.
+    const policy = createOneWindowSessionPolicy(VERSION);
+    const olderHost: HelloResult = {
+      ...answer,
+      features: {
+        controllerProfiles: true,
+        pairingProof: true,
+        hostedDelegation: true,
+        oneWindow: {
+          capabilities: ONE_WINDOW_CAPABILITIES.filter(
+            (capability) => capability !== 'planResolution',
+          ),
+        },
+      },
+    };
+    for (const [channel, args] of accepted) {
+      expect(policy.allowsInvocation(channel, args, answer)).toBe(true);
+      expect(policy.allowsInvocation(channel, args, olderHost)).toBe(false);
+    }
+  });
+
   it('holds every call that changes something to its reviewed fields, one case per call', async () => {
     const { host, rpc } = await oneWindowSession({});
     const scope = {
@@ -2243,6 +2414,17 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       answers: [{ question: 'Which?', selectedOptions: ['A'] }],
     };
     const answer = { ...send, commandId: 'command-2', command: answerCommand };
+    const steerCommand = {
+      type: 'chat.steer_queued_message',
+      chatId: 'chat-1',
+      queuedMessageId: 'entry-1',
+    };
+    const moveCommand = {
+      type: 'chat.move_queued_message',
+      chatId: 'chat-1',
+      queuedMessageId: 'entry-1',
+      beforeQueuedMessageId: null,
+    };
     // Each call with the fields it may carry, and with one it may not.
     const cases: Array<
       [string, Record<string, unknown>, Record<string, unknown>[]]
@@ -2344,6 +2526,32 @@ describe('one-window desktop controllers (CAN-7758)', () => {
           command: { ...answerCommand, ...extra },
         })),
       ],
+      // A queued message (CAN-8532), by the entry id that computer gave it.
+      [IPC_CHANNELS.chatQueueCancel, entry, [scope, { ...entry, force: true }]],
+      [
+        IPC_CHANNELS.chatCommand,
+        { ...send, command: steerCommand },
+        [
+          { queuedMessageRevision: 1 },
+          { queuedMessageId: { id: 'entry-1' } },
+          { text: 'Steer this' },
+        ].map((extra) => ({
+          ...send,
+          command: { ...steerCommand, ...extra },
+        })),
+      ],
+      [
+        IPC_CHANNELS.chatCommand,
+        { ...send, command: moveCommand },
+        [
+          { beforeQueuedMessageId: 7 },
+          { position: 0 },
+          { beforeQueuedMessageId: undefined },
+        ].map((extra) => ({
+          ...send,
+          command: { ...moveCommand, ...extra },
+        })),
+      ],
     ];
     for (const [channel, allowed, refused] of cases) {
       for (const request of refused) {
@@ -2357,9 +2565,7 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       );
       expect(await invokeCodeWith(rpc, channel, [allowed])).toBe('ok');
     }
-    // The older send takes the session and settings from its caller, and
-    // editing a queued message waits until attachments join: an edit that
-    // omits them clears the entry's.
+    // The older send takes the session and settings from its caller.
     expect(
       await invokeCodeWith(rpc, IPC_CHANNELS.chatSendMessage, [
         { ...scope, userMessageId: 'message-1', text: 'Hello' },
@@ -2398,31 +2604,96 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         await invokeCodeWith(rpc, IPC_CHANNELS.chatModelChange, [request]),
       ).toBe('ok');
     }
-    for (const channel of [
-      IPC_CHANNELS.chatQueueEdit,
-      IPC_CHANNELS.chatQueueSetEditLock,
-    ]) {
-      expect(
-        await invokeCodeWith(rpc, channel, [{ ...entry, text: 'Edited' }]),
-      ).toBe('remote_channel_unavailable');
-    }
-    // The queue's actions stay off until CAN-7877 holds them to the pairing:
-    // cancelling drains the queue, which can dispatch the next message, and
-    // Run now and steer deliver a queued one.
-    for (const channel of [
-      IPC_CHANNELS.chatQueueCancel,
-      IPC_CHANNELS.chatQueueForce,
-    ]) {
-      expect(await invokeCodeWith(rpc, channel, [entry])).toBe(
-        'remote_channel_unavailable',
+    // A computer that doesn't announce `queue` gets none of these from a
+    // controller.
+    const others = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((capability) => capability !== 'queue'),
+    );
+    for (const [channel, allowed] of cases.slice(-3)) {
+      expect(oneWindowInvocationAllowed(channel, [allowed], others)).toBe(
+        false,
       );
+      expect(
+        oneWindowInvocationAllowed(
+          channel,
+          [allowed],
+          new Set([...others, 'queue']),
+        ),
+      ).toBe(true);
     }
-    for (const command of [
-      {
-        type: 'chat.steer_queued_message',
+    // Run now, editing a row and its hold wait for CAN-8586, and a delivery
+    // row's dismissal stays on that computer (CAN-8532).
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.chatQueueForce, [entry]),
+    ).toBe('remote_channel_unavailable');
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.chatQueueEdit, [
+        { ...entry, text: 'Edited' },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.chatQueueSetEditLock, [
+        { ...entry, locked: true },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, [
+        {
+          ...send,
+          command: {
+            type: 'chat.input_delivery_action',
+            chatId: 'chat-1',
+            rowId: 'row-1',
+            rowRevision: 3,
+            action: 'dismiss',
+          },
+        },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    // A delivery row's Resend and editor actions, under `deliveryActions`
+    // only, naming a row revision it saw (CAN-8532). Re-queueing, cancelling
+    // a steer on its way and dismissing stay on that computer.
+    const delivery = (fields: Record<string, unknown>): unknown => ({
+      ...send,
+      command: {
+        type: 'chat.input_delivery_action',
         chatId: 'chat-1',
-        queuedMessageId: 'entry-1',
+        rowId: 'row-1',
+        rowRevision: 3,
+        ...fields,
       },
+    });
+    const all = new Set<string>(ONE_WINDOW_CAPABILITIES);
+    const withoutDelivery = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((c) => c !== 'deliveryActions'),
+    );
+    for (const action of [
+      'resend',
+      'resend-original',
+      'edit',
+      'save-draft',
+      'save',
+      'close-editor',
+    ]) {
+      const call = [delivery({ action, text: '' })];
+      expect(oneWindowInvocationAllowed('chat:command', call, all)).toBe(true);
+      expect(
+        oneWindowInvocationAllowed('chat:command', call, withoutDelivery),
+      ).toBe(false);
+    }
+    for (const fields of [
+      { action: 'queue' },
+      { action: 'cancel' },
+      { action: 'dismiss' },
+      { action: 'resend', rowRevision: 0 },
+      { action: 'resend', text: 'x'.repeat(200_001) },
+      { action: 'resend', remoteInput: true },
+    ])
+      expect(
+        oneWindowInvocationAllowed('chat:command', [delivery(fields)], all),
+      ).toBe(false);
+    // Run now and cancel are their queue channels, not chat commands.
+    for (const command of [
       {
         type: 'chat.force_queued_message',
         chatId: 'chat-1',
@@ -2432,6 +2703,12 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         type: 'chat.cancel_queued_message',
         chatId: 'chat-1',
         queuedMessageId: 'entry-1',
+      },
+      {
+        type: 'chat.edit_queued_message',
+        chatId: 'chat-1',
+        queuedMessageId: 'entry-1',
+        text: 'Edited',
       },
     ]) {
       expect(
@@ -2519,6 +2796,103 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       IPC_CHANNELS.sidebarItemGroupsMoveItem,
       IPC_CHANNELS.sidebarItemGroupsUngroup,
     ]);
+  });
+
+  it("replays a paired task's summary, plans and live background work only for its own ids, and forwards their pushes (CAN-7777)", async () => {
+    const { host, desktop, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain('activityReads');
+    const task = { projectId: 'shop', worktreeId: 'release' };
+    // Outside its shape: another computer's ids, this computer's
+    // shared-container viewer, a Bot's home, an extra field; a push channel
+    // called as a read; and the writes and reads that stay off.
+    for (const [channel, args] of [
+      [
+        IPC_CHANNELS.worktreeSummaryLoad,
+        [{ ...task, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+      ],
+      [
+        IPC_CHANNELS.trackedPlansList,
+        [{ ...task, projectId: 'shared-container-viewer' }],
+      ],
+      [
+        IPC_CHANNELS.activityListLiveBgTasks,
+        [{ ...task, projectId: 'app-advisor' }],
+      ],
+      [IPC_CHANNELS.trackedPlansList, [{ ...task, planId: 'plan-1' }]],
+      [IPC_CHANNELS.worktreeSummaryLoad, [task, task]],
+      [IPC_CHANNELS.worktreeSummaryUpdated, [task]],
+      [IPC_CHANNELS.activityLiveBgTasksChanged, [task]],
+      [IPC_CHANNELS.worktreeSummaryRefresh, [task]],
+      [
+        IPC_CHANNELS.activityStopBgProcess,
+        [{ ...task, chatId: 'chat-1', taskId: 'bg-1' }],
+      ],
+      [IPC_CHANNELS.trackedPlansGet, [{ ...task, planId: 'plan-1' }]],
+      [IPC_CHANNELS.activityReadFullOutput, [{ outputFile: '/tmp/out' }]],
+    ] as const)
+      expect([channel, await invokeCodeWith(rpc, channel, [...args])]).toEqual([
+        channel,
+        'remote_channel_unavailable',
+      ]);
+    expect(host.bridge.invokes).toEqual([]);
+    // A send of a read would get no reply, so it is dropped.
+    rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: IPC_CHANNELS.worktreeSummaryLoad,
+      args: [task],
+    });
+    // In shape, each reaches the host with exactly its arguments, a real
+    // project named `pipeline-editor` included: only the Pipeline Editor's
+    // sentinel pair is refused (review 2).
+    const realProject = { projectId: 'pipeline-editor', worktreeId: 'release' };
+    const allowed = [
+      IPC_CHANNELS.worktreeSummaryLoad,
+      IPC_CHANNELS.trackedPlansList,
+      IPC_CHANNELS.activityListLiveBgTasks,
+    ];
+    for (const channel of allowed)
+      expect(await invokeCodeWith(rpc, channel, [task])).toBe('ok');
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.trackedPlansList, [realProject]),
+    ).toBe('ok');
+    // Their pushes reach the controller for a task's own ids only: a Bot's
+    // home or the Pipeline Editor's is withheld, as their reads are
+    // (review 1).
+    const pushes = [
+      IPC_CHANNELS.worktreeSummaryUpdated,
+      IPC_CHANNELS.worktreeSummaryGenerating,
+      IPC_CHANNELS.trackedPlansUpdated,
+      IPC_CHANNELS.activityLiveBgTasksChanged,
+    ];
+    // So is the legacy standalone alias, which reads a Cowork home's
+    // records (review 2).
+    for (const projectId of [
+      'app-advisor',
+      PIPELINE_EDITOR_PROJECT_ID,
+      STANDALONE_CHAT_PROJECT_ID,
+    ]) {
+      for (const channel of pushes)
+        host.mainPush(channel, [
+          { projectId, worktreeId: PIPELINE_EDITOR_WORKTREE_ID, chatId: 'c' },
+        ]);
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.worktreeSummaryLoad, [
+          { projectId, worktreeId: PIPELINE_EDITOR_WORKTREE_ID },
+        ]),
+      ).toBe('remote_channel_unavailable');
+    }
+    for (const channel of pushes) host.mainPush(channel, [task]);
+    await until(() => desktop.pushes.length >= pushes.length);
+    await settle(20);
+    expect(host.bridge.posts).toEqual([]);
+    expect(host.bridge.invokes).toEqual([
+      ...allowed,
+      IPC_CHANNELS.trackedPlansList,
+    ]);
+    expect(host.bridge.invokeArgs).toEqual([
+      ...allowed.map(() => [task]),
+      [realProject],
+    ]);
+    expect(desktop.pushes).toEqual(pushes);
   });
 
   it('refuses an incompatible second hello on an admitted session, which keeps serving its list', async () => {
@@ -2679,9 +3053,16 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       // editing its groups (CAN-8400).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.organize,
       ...ONE_WINDOW_CAPABILITY_CHANNELS.organizeGroups,
+      // A queued message's actions (CAN-8532).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.queue,
       // Read only, but only where a host announces it: a paired chat's
       // plugin catalog (CAN-8379).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.pluginCatalog,
+      // A paired chat's plan approval (CAN-8569).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.planResolution,
+      // Read only, but only where a host announces it: a paired task's
+      // summary, plans and live background work (CAN-7777).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.activityReads,
     ];
     expect(readOnly).toEqual(
       new Set(
@@ -9022,6 +9403,84 @@ describe('a closed controller session', () => {
     await hello(fromLaptop.rpc);
     expect(await invokeCode(fromLaptop.rpc, MOBILE_CHANNEL)).toBe('ok');
     expect(host.bridge.invokes).toEqual(['chat:command', MOBILE_CHANNEL]);
+  });
+});
+
+describe("a remote session's edit holds (CAN-8548)", () => {
+  // Each close path releases that session's holds, and only those; the chat
+  // state service golden shows a release sends a due row, and that a hold
+  // owner can't edit or release another owner's hold.
+  async function twoSessions(): Promise<{
+    host: Host;
+    laptop: Controller;
+    studio: Controller;
+    first: { session: SecureSession; rpc: RpcPeer };
+    second: { session: SecureSession; rpc: RpcPeer };
+  }> {
+    const hub = new Hub();
+    const laptop = addController(hub, 'desktop');
+    const studio = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(laptop), pinned(studio)] },
+    });
+    const first = await control(host, laptop);
+    await hello(first.rpc);
+    expect(await invokeCode(first.rpc, MOBILE_CHANNEL)).toBe('ok');
+    const second = await control(host, studio);
+    await hello(second.rpc);
+    expect(await invokeCode(second.rpc, MOBILE_CHANNEL)).toBe('ok');
+    const [firstOwner, secondOwner] = host.bridge.holdOwners;
+    expect(firstOwner).toBeDefined();
+    expect(secondOwner).not.toBe(firstOwner);
+    return { host, laptop, studio, first, second };
+  }
+  const onAppAdvisor = (rpc: RpcPeer): Promise<unknown> =>
+    rpc.request(REMOTE_METHODS.invoke, {
+      channel: MOBILE_CHANNEL,
+      args: [],
+      surface: 'app-advisor',
+    });
+
+  it("gives every window of a session that session's owner, and another session's windows another", async () => {
+    const { host, first, second } = await twoSessions();
+    await onAppAdvisor(first.rpc);
+    await onAppAdvisor(second.rpc);
+    const [firstMain, secondMain, firstAdvisor, secondAdvisor] =
+      host.bridge.holdOwners;
+    expect(host.bridge.holdOwners).toHaveLength(4);
+    expect(firstAdvisor).toBe(firstMain);
+    expect(secondAdvisor).toBe(secondMain);
+    expect(secondMain).not.toBe(firstMain);
+  });
+
+  it('releases them once when the controller disconnects', async () => {
+    const { host, first } = await twoSessions();
+    await onAppAdvisor(first.rpc);
+    first.session.close('closed');
+    await until(() => host.bridge.released.length > 0);
+    await settle(20);
+    expect(host.bridge.released).toEqual([host.bridge.holdOwners[0]]);
+  });
+
+  it("releases them when one of the session's windows crashes, which ends it", async () => {
+    const { host, second } = await twoSessions();
+    host.bridge.crash[1]?.();
+    await until(() => second.session.isClosed);
+    await until(() => host.bridge.released.length > 0);
+    await settle(20);
+    expect(host.bridge.released).toEqual([host.bridge.holdOwners[1]]);
+  });
+
+  it('releases them when the pairing is revoked, which ends the session', async () => {
+    const { host, laptop, first } = await twoSessions();
+    await host.service.forgetDevice({
+      deviceId: laptop.deviceId,
+      role: 'controller',
+    });
+    await until(() => first.session.isClosed);
+    await until(() => host.bridge.released.length > 0);
+    await settle(20);
+    expect(host.bridge.released).toEqual([host.bridge.holdOwners[0]]);
   });
 });
 

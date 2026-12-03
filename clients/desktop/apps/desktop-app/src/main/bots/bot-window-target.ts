@@ -17,17 +17,18 @@ import { validateId } from '../lib/validation';
 
 /**
  * Fields of a Bot window open request that name only the default Bot's
- * archives, new chats or prompts. A custom Bot request carrying any of them
- * is refused, so a selection never lands in the wrong Bot. `openSettings` is
- * not one: it opens the settings of the Bot the request names (CAN-7405).
- * Neither are `chatId` and `workEntryId` (with `delegationId` and
- * `userMessageId`): they name a chat or Task in the workspace of the Bot the
- * request names, the default Bot's when it names none (CAN-8614).
+ * archives or prompts. A custom Bot request carrying any of them is refused,
+ * so a selection never lands in the wrong Bot. `openSettings` is not one: it
+ * opens the settings of the Bot the request names (CAN-7405). Neither are
+ * `chatId` and `workEntryId` (with `delegationId` and `userMessageId`): they
+ * name a chat or Task in the workspace of the Bot the request names, the
+ * default Bot's when it names none (CAN-8614). Nor is `newWorkEntry`: the
+ * Bot page shows the named Bot first and makes the new Task in that Bot's
+ * own workspace, whose create main checks again (CAN-8682).
  */
 const DEFAULT_BOT_REQUEST_FIELDS = [
   'archivedContainer',
   'archivedOverview',
-  'newWorkEntry',
   'quickPrompt',
 ] as const satisfies readonly (keyof AppAdvisorWindowOpenRequest)[];
 
@@ -90,10 +91,12 @@ export async function admitBotWindowTarget(
     throw new Error('A custom Bot opens only its own chats.');
   const opensSettings = request?.openSettings === true;
   // Settings keep the Bot the window shows, so they cannot also open one of
-  // this Bot's chats or Tasks.
+  // this Bot's chats or Tasks, or a new one.
   if (
     opensSettings &&
-    (request?.chatId !== undefined || request?.workEntryId !== undefined)
+    (request?.chatId !== undefined ||
+      request?.workEntryId !== undefined ||
+      request?.newWorkEntry !== undefined)
   )
     throw new Error('Settings open without a chat.');
   if (contextProjectId !== undefined) {
@@ -113,6 +116,22 @@ export async function admitBotWindowTarget(
   return name === null
     ? { botId }
     : { botId, contextProject: { projectId: contextProjectId, name } };
+}
+
+/**
+ * How an open request's new Task reaches the Bot renderer: on a custom Bot's
+ * `select_bot` (`'select'`), so the renderer makes it in that Bot's workspace
+ * instead of showing the Orchestrator first; as a bare `new_entry` for the
+ * default Bot (`'command'`); or not at all (CAN-8682).
+ */
+export function botWindowNewEntryPlacement(
+  request: AppAdvisorWindowOpenRequest | undefined,
+  target: BotWindowTarget | null,
+): 'select' | 'command' | null {
+  if (request?.newWorkEntry !== true) return null;
+  return botWindowSelectionProjectId(target) === APP_ADVISOR_PROJECT_ID
+    ? 'command'
+    : 'select';
 }
 
 /** The Task (Work Entry) whose live tabs or archive hold a chat. */

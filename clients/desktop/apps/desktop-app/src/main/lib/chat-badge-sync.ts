@@ -12,7 +12,9 @@ import { IdentifierValidationError } from './validation';
 import {
   CHAT_BADGES_SUMMARY_VERSION,
   recordWorktreeChatBadges,
+  recordWorktreeChatBadgesBackfill,
   WorktreeObserverRecordRefusedError,
+  type WorktreeChatBadgesBackfillRequest,
   type WorktreeChatBadgesRecordOutcome,
 } from './worktree-observer-records';
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
@@ -109,6 +111,19 @@ export function deriveWorktreeChatBadgesSummary(
   };
 }
 
+/** Live badge records started per worktree, compared across a backfill read. */
+const liveBadgeRecordCounts = new Map<string, number>();
+
+function liveBadgeRecordKey(projectId: string, worktreeId: string): string {
+  return `${projectId}\0${worktreeId}`;
+}
+
+function liveBadgeRecordCount(projectId: string, worktreeId: string): number {
+  return (
+    liveBadgeRecordCounts.get(liveBadgeRecordKey(projectId, worktreeId)) ?? 0
+  );
+}
+
 /**
  * Chat-tabs write observer: keep the owning worktree's `chatBadges` summary in
  * `worktrees.json` in sync with every persisted chat write. The write starts
@@ -126,6 +141,10 @@ export function syncWorktreeChatBadgesFromWrite(
   if (isWorkEntryWorkspace(projectId)) {
     return Promise.resolve();
   }
+  liveBadgeRecordCounts.set(
+    liveBadgeRecordKey(projectId, worktreeId),
+    liveBadgeRecordCount(projectId, worktreeId) + 1,
+  );
   return new Promise<{ error: unknown } | undefined>((settle) => {
     trackDetachedWork(() =>
       // Async so a derivation error rejects instead of leaving this pending.
@@ -156,16 +175,23 @@ export function syncWorktreeChatBadgesFromWrite(
  * One-time (per launch) backfill: derive `chatBadges` for worktrees that
  * predate the field so the renderer can stop eagerly hydrating them at the
  * NEXT launch, and add `chatName` to summaries written before version 2.
- * Sequential on purpose — this reads every legacy worktree's chat file once
- * and must stay a background trickle, not an IO burst.
+ * Chat files are read one at a time, a background trickle rather than an IO
+ * burst, and each workspace's summaries commit in one list write: every
+ * commit restales the renderer's sidebar snapshot, so a commit per worktree
+ * kept main busy for minutes after a badge version bump (CAN-8677).
  */
 export async function backfillMissingWorktreeChatBadges(
   items: SidebarItem[],
 ): Promise<void> {
   for (const item of items) {
-    if (item.type === 'cowork') {
+    if (item.type === 'cowork' || isWorkEntryWorkspace(item.id)) {
       continue;
     }
+    const reads: Array<
+      WorktreeChatBadgesBackfillRequest['summaries'][number] & {
+        liveRecordsAtRead: number;
+      }
+    > = [];
     for (const worktree of item.worktrees) {
       if (
         worktree.chatBadges !== undefined &&
@@ -173,20 +199,40 @@ export async function backfillMissingWorktreeChatBadges(
       ) {
         continue;
       }
+      const liveRecordsAtRead = liveBadgeRecordCount(item.id, worktree.uuid);
       try {
         const file = await readChatTabsFile(item.id, worktree.uuid);
-        // A concurrent live commit may have written newer badges than this
-        // read saw; the backfill record keeps them and adds only the name.
-        await recordWorktreeChatBadges({
-          source: 'launch_backfill',
-          workspaceId: item.id,
+        reads.push({
           worktreeId: worktree.uuid,
           summary: deriveWorktreeChatBadgesSummary(file),
+          liveRecordsAtRead,
         });
       } catch {
         // Missing/corrupt chat file or IO failure: leave the field as it is
         // (absent keeps the renderer's legacy eager hydration).
       }
+    }
+    // A live record since a row's read may have cleared it to absent, which
+    // the merge cannot tell from never-written, so leave that row for the
+    // next launch rather than restore its stale badges.
+    const summaries = reads
+      .filter(
+        (read) =>
+          liveBadgeRecordCount(item.id, read.worktreeId) ===
+          read.liveRecordsAtRead,
+      )
+      .map(({ worktreeId, summary }) => ({ worktreeId, summary }));
+    if (summaries.length === 0) continue;
+    try {
+      // Keep this call in the check's tick: it claims the FIFO list lock now,
+      // so a live record started after the check queues behind it and wins.
+      await recordWorktreeChatBadgesBackfill({
+        workspaceId: item.id,
+        summaries,
+      });
+    } catch {
+      // This workspace's rows stay unbackfilled until the next launch; the
+      // other workspaces still commit.
     }
   }
 }

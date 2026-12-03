@@ -443,11 +443,14 @@ async function create(
     codeTask = createTaskAction !== undefined && project.type !== 'cowork';
     // Only a root project agent creates a code task: a pipeline has its own
     // create-worktree step, and App Advisor's legacy standalone-chat creation
-    // is Cowork-only.
+    // is Cowork-only. A Bot starts code work with worktree.create, which
+    // records it as the creator and monitors the work (CAN-8697).
     if (codeTask && trusted.kind !== 'project_root')
       throw new AgentChatSendError(
         'unsupported_action',
-        'Code tasks are created with projects.create_task from a project chat.',
+        trusted.kind === 'app_advisor'
+          ? 'Nothing was created: from this chat, start work in a code project with worktree.create, then start its chat with projects.create_task_chat.'
+          : 'Code tasks are created with projects.create_task from a project chat.',
       );
     if (
       createTaskAction &&

@@ -44,6 +44,27 @@ export interface VoiceChoiceOption {
   readonly label: string;
 }
 
+/** Choices under one heading in a Settings picker. */
+export interface VoiceChoiceGroup {
+  readonly label: string;
+  readonly options: readonly VoiceChoiceOption[];
+}
+
+/**
+ * The voice agent model picker's choices (CAN-8635): the models the host's
+ * Small tasks model picker offers, by provider.
+ */
+export interface VoiceAgentModelChoices {
+  readonly groups: readonly VoiceChoiceGroup[];
+  /**
+   * The saved model when no group offers it any more, so voice mode can't
+   * answer with it. `localModel`: an Ollama model, back once Ollama runs.
+   */
+  readonly unavailable:
+    | (VoiceChoiceOption & { readonly localModel: boolean })
+    | null;
+}
+
 /**
  * Where voice mode stands in its composer (CAN-8468). `preparing`: the
  * speech models are downloading (`percent`, or null before progress).
@@ -132,18 +153,28 @@ export interface VoiceFeaturesClient {
     /** Stops the voice agent's reply; listening goes on. */
     interrupt(): void;
     /**
-     * Home only: each finished turn before a chat exists. Home sends the
-     * first one as it sends typed text, then calls
-     * {@link continueInNextChat}.
+     * Home only: each finished turn before a chat exists. Home calls
+     * {@link continueInNextChat}, sends the first one as it sends typed
+     * text, then reports how that went with {@link reportHomeSend}.
      */
     onHomeTurn(listener: (text: string) => void): Unsubscribe;
     /** The next chat composer that shows takes over Home's session. */
     continueInNextChat(): void;
+    /**
+     * Home only: whether Home's send of that turn started, or was blocked
+     * (refused, or failed before a chat opened). The voice agent waits for
+     * this before it promises an answer, and a blocked send hears the next
+     * turn as Home's first again.
+     */
+    reportHomeSend(outcome: 'started' | 'blocked'): void;
   };
   /** This computer's microphones, for Settings. */
   microphones(): Promise<readonly VoiceChoiceOption[]>;
-  /** Models the voice agent can use, for Settings. */
-  agentModels(): Promise<readonly VoiceChoiceOption[]>;
+  /**
+   * Models the voice agent can use, for Settings, and whether `saved` (the
+   * saved voice agent model, null for the Small tasks model) is one of them.
+   */
+  agentModels(saved: string | null): Promise<VoiceAgentModelChoices>;
   /** The voices' download, as Settings shows it (`core.voice.model.*`). */
   readonly model: {
     status(): Promise<VoiceModelStatus>;

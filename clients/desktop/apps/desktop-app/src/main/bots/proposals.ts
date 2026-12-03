@@ -6,6 +6,7 @@ import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
 import {
   BOT_GRANTS,
   type BotRecord,
@@ -14,15 +15,24 @@ import {
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
+  applyBotInstructionsEdit,
+  BotInstructionsChangeError,
+  saveBotInstructionsEdit,
+  type BotInstructionsIo,
+  type BotInstructionsWritePlan,
+} from './instructions-change';
+import {
   BOT_PROPOSAL_MAX_NOTICES,
   BOT_PROPOSAL_REFUSAL_REASONS,
   BotProposalError,
+  type BotProposalAutoApply,
   type BotProposalChange,
   type BotProposalFailure,
   type BotProposalNotice,
   type BotProposalRecord,
   type BotProposalRefusalReason,
   type BotProposalStore,
+  type BotProposalTransaction,
   type BotProposer,
 } from './proposal-store';
 
@@ -72,12 +82,91 @@ export interface BotProposalServiceDependencies {
   runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
   /** IDs for outcome notices owed to the chat (CAN-8133). */
   newNoticeId?: () => string;
+  /**
+   * The Bot instructions I/O of the settings editor (CAN-8696). Absent,
+   * proposals that change instructions are refused.
+   */
+  instructions?: BotInstructionsIo;
 }
 
 export interface BotProposalAcceptResult {
   proposalId: string;
   botId: BotRecord['botId'];
   revision: number;
+}
+
+/**
+ * Whether a change only moves an existing Bot: its pins or its sidebar
+ * placement (CAN-8702). Such a change applies over the Bot as it is when
+ * the person clicks Apply, may apply without a card once the person chose
+ * so, and needs no revision match. Any other field, including one added
+ * later, keeps the revision check and the card.
+ */
+export function isBotPlacementChange(change: BotProposalChange): boolean {
+  if (change.kind !== 'update') return false;
+  const { pins, showInSidebar, pinnedToTop, ...others } = change.patch;
+  return (
+    Object.values(others).every((value) => value === undefined) &&
+    (pins !== undefined ||
+      showInSidebar !== undefined ||
+      pinnedToTop !== undefined)
+  );
+}
+
+/**
+ * The one rule for "Don't ask again" (CAN-8702): the default Bot never takes
+ * a standing choice. Its settings can't turn one off and it is never
+ * recreated, so a choice for it could never be taken back. Every save and
+ * every lookup of the choice goes through this.
+ */
+export function botMayHoldStandingChoice(botId: string): boolean {
+  return botId !== APP_ADVISOR_BOT_ID;
+}
+
+/** The pins and sidebar change's Bot, when it may hold a standing choice. */
+function standingChoiceTarget(change: BotProposalChange): string | null {
+  return isBotPlacementChange(change) &&
+    change.kind === 'update' &&
+    botMayHoldStandingChoice(change.botId)
+    ? change.botId
+    : null;
+}
+
+/** The person's choice for this Bot, when it is still the Bot it was for. */
+function standingChoiceFor(
+  autoApply: readonly BotProposalAutoApply[],
+  bot: BotRecord | undefined,
+): BotProposalAutoApply | undefined {
+  if (bot === undefined || !botMayHoldStandingChoice(bot.botId))
+    return undefined;
+  return autoApply.find(
+    (entry) =>
+      entry.botId === bot.botId && entry.botCreatedAt === bot.createdAt,
+  );
+}
+
+/** The standing choice no longer covers this proposal; its card waits. */
+class StandingChoiceUnavailable extends Error {
+  constructor() {
+    super('standing_choice_unavailable');
+    this.name = 'StandingChoiceUnavailable';
+  }
+}
+
+/** How an accept was asked for. */
+type AcceptMode =
+  /** The person's Apply; `dontAskAgain` only with a pins and sidebar change. */
+  | { by: 'person'; dontAskAgain: boolean }
+  /** At once, under the person's standing choice for this Bot (CAN-8702). */
+  | { by: 'standing_choice'; assertCurrent?: () => true };
+
+export interface BotProposalProposeResult {
+  proposalId: string;
+  /**
+   * Set when the proposal applied at once under the person's standing
+   * choice for this Bot (CAN-8702); null when its card waits for them.
+   */
+  applied: BotProposalAcceptResult | null;
 }
 
 export interface BotProposalService {
@@ -89,12 +178,27 @@ export interface BotProposalService {
     requestKey?: string;
     /** The caller's Bot-effect admission, re-checked just before the write. */
     assertCurrent?: () => true;
-  }): Promise<{ proposalId: string }>;
+  }): Promise<BotProposalProposeResult>;
   get(proposalId: string): Promise<BotProposalRecord | undefined>;
-  /** The person's Create or Apply. Never reachable by an agent. */
-  accept(proposalId: string): Promise<BotProposalAcceptResult>;
+  /**
+   * The person's Create or Apply. Never reachable by an agent.
+   * `dontAskAgain` (CAN-8702): the card's checkbox, allowed only for a pins
+   * and sidebar change; once the change applies, later such proposals for
+   * this Bot apply without a card.
+   */
+  accept(
+    proposalId: string,
+    options?: { dontAskAgain?: boolean },
+  ): Promise<BotProposalAcceptResult>;
   /** The person's Not now. Never reachable by an agent. */
   decline(proposalId: string): Promise<void>;
+  /** Whether this Bot's pin and sidebar proposals apply without a card. */
+  readAutoApply(botId: BotRecord['botId']): Promise<boolean>;
+  /**
+   * Bot settings' Ask again: later proposals for this Bot get a card. Takes
+   * effect for every proposal not yet applied. Never reachable by an agent.
+   */
+  revokeAutoApply(botId: BotRecord['botId']): Promise<void>;
 }
 
 function refusalReason(
@@ -148,9 +252,22 @@ function replaced(
   );
 }
 
+/** An instructions edit that can't apply as written is a definite refusal. */
+function instructionsFailure(
+  error: BotInstructionsChangeError,
+): BotProposalError {
+  return new BotProposalError(
+    error.reason === 'too_long'
+      ? 'instructions_too_long'
+      : 'instructions_changed',
+  );
+}
+
 /** A core refusal is definite; anything else may have written. */
 function coreFailure(error: unknown): BotProposalError {
   if (error instanceof BotProposalError) return error;
+  if (error instanceof BotInstructionsChangeError)
+    return instructionsFailure(error);
   if (!(error instanceof CanopyOperationError))
     return new BotProposalError('storage_failed', { outcomeUnknown: true });
   const details: unknown = error.payload.details;
@@ -196,28 +313,68 @@ export function createBotProposalService(
     record: BotProposalRecord,
     failure: BotProposalError,
     now: Date,
+    /** False when no person answered: the agent hears it from its call. */
+    tell = true,
   ): BotProposalRecord {
     const reason = refusalReason(failure);
-    const reopened = { ...record, acceptStartedAt: null };
+    const reopened = {
+      ...record,
+      acceptStartedAt: null,
+      acceptWrite: null,
+      acceptBase: null,
+    };
     if (reason === null) return reopened;
-    return withNotice(
-      { ...reopened, lastRefusal: { reason, at: now.toISOString() } },
-      notice('refused', reason, now),
-    );
+    const kept = {
+      ...reopened,
+      lastRefusal: { reason, at: now.toISOString() },
+    };
+    return tell ? withNotice(kept, notice('refused', reason, now)) : kept;
   }
 
-  /** Checks a change against the registry now, as its proposer sees it. */
+  function requireInstructions(): BotInstructionsIo {
+    if (dependencies.instructions === undefined)
+      throw new BotProposalError('invalid_input');
+    return dependencies.instructions;
+  }
+
+  /**
+   * Checks a change against the registry now, as its proposer sees it, and
+   * returns the Bot it changes (undefined for a create). It reads live Bot
+   * state, so it runs only for fresh work: a retried propose or accept is
+   * decided from what was stored first (CAN-8702).
+   */
   async function validate(
     change: BotProposalChange,
     proposer: BotProposer,
-  ): Promise<void> {
+  ): Promise<BotRecord | undefined> {
     const bots = await dependencies.readVisibleBots();
     const target =
-      change.kind === 'update'
-        ? bots.find((bot) => bot.botId === change.botId)
-        : undefined;
-    if (change.kind === 'update' && target === undefined)
+      change.kind === 'create'
+        ? undefined
+        : bots.find((bot) => bot.botId === change.botId);
+    if (change.kind !== 'create' && target === undefined)
       throw new BotProposalError('unknown_bot');
+    if (change.kind === 'instructions') {
+      // The edit must apply to the instructions as they are now.
+      let current: string;
+      try {
+        current = (await requireInstructions().read(change.botId)).content;
+      } catch (error) {
+        if (error instanceof BotProposalError) throw error;
+        throw new BotProposalError('storage_failed');
+      }
+      let next: string;
+      try {
+        next = applyBotInstructionsEdit(current, change.edit);
+      } catch (error) {
+        if (error instanceof BotInstructionsChangeError)
+          throw instructionsFailure(error);
+        throw error;
+      }
+      if (next.length > BOT_INSTRUCTIONS_MAX_LENGTH)
+        throw new BotProposalError('instructions_too_long');
+      return target;
+    }
     const name =
       change.kind === 'create' ? change.draft.name : change.patch.name;
     if (name !== undefined) {
@@ -240,7 +397,7 @@ export function createBotProposalService(
             ...(change.patch.pins?.add ?? []),
             ...(change.patch.pins?.remove ?? []),
           ];
-    if (pins.length === 0) return;
+    if (pins.length === 0) return target;
     let visible: ReadonlySet<string>;
     try {
       visible = await dependencies.proposerProjectIds(proposer);
@@ -255,23 +412,50 @@ export function createBotProposalService(
       )
         throw new BotProposalError('unknown_project');
     }
+    return target;
   }
 
-  /** The person's save, keyed by the proposal so a retry finds its Bot. */
+  /**
+   * The person's save, keyed by the proposal so a retry finds its Bot.
+   * `resumed`: an earlier accept of this proposal may have saved already.
+   * `keepWrite` stores an instructions write's plan before it is made, so a
+   * resumed accept compares the saved text with that plan.
+   */
   async function apply(
     record: BotProposalRecord,
+    resumed: boolean,
+    keepWrite: (plan: BotInstructionsWritePlan) => Promise<void>,
   ): Promise<BotProposalAcceptResult> {
     const runtime = dependencies.runtime();
-    const key = (step: string): { idempotencyKey: string } => ({
-      idempotencyKey: `bots.proposal:${record.proposalId}:${step}`,
+    // CAN-8702: a step's key covers every parameter it sends, so an attempt
+    // that asks for something else (a newer base revision, a pin list over
+    // pins changed meanwhile) never meets an earlier attempt's receipt and
+    // its key_reused refusal. Each keyed write also checks a revision or has
+    // fixed parameters, so a new key never writes twice.
+    const key = (
+      step: string,
+      parameters: object,
+    ): { idempotencyKey: string } => ({
+      idempotencyKey: `bots.proposal:${record.proposalId}:${step}:${sha256(
+        stableStringify(parameters) ?? 'null',
+      )}`,
     });
     const change = record.change;
-    if (change.kind === 'create') {
-      const metadata = key('create');
-      const { bot } = await runtime.instruction(
-        'core.bots.create',
-        { ...change.draft, _meta: metadata },
-        { caller: PERSON_CALLER, metadata },
+    if (change.kind === 'instructions') {
+      await saveBotInstructionsEdit(
+        requireInstructions(),
+        change.botId,
+        change.edit,
+        {
+          beforeWrite: keepWrite,
+          // No kept plan: the earlier attempt stopped before any write.
+          interrupted: resumed ? (record.acceptWrite ?? null) : null,
+        },
+      );
+      const { bot } = await runtime.query(
+        'core.bots.get',
+        { botId: change.botId },
+        { caller: PERSON_CALLER },
       );
       return {
         proposalId: record.proposalId,
@@ -279,18 +463,57 @@ export function createBotProposalService(
         revision: bot.revision,
       };
     }
+    if (change.kind === 'create') {
+      const { instructions, ...draft } = change.draft;
+      const metadata = key('create', draft);
+      const { bot } = await runtime.instruction(
+        'core.bots.create',
+        { ...draft, _meta: metadata },
+        { caller: PERSON_CALLER, metadata },
+      );
+      if (instructions !== undefined) {
+        // The New Bot dialog's write: the create above replays by its key,
+        // and instructions already saved are not written again.
+        const io = requireInstructions();
+        const current = await io.read(bot.botId);
+        if (current.content !== instructions)
+          await io.save(bot.botId, {
+            content: instructions,
+            revision: current.revision,
+          });
+      }
+      return {
+        proposalId: record.proposalId,
+        botId: bot.botId,
+        revision: bot.revision,
+      };
+    }
     const { pins, ...fields } = change.patch;
+    // CAN-8702: a pins and sidebar change writes over the revision read when
+    // the accept started, kept on the record so a resumed accept replays the
+    // same writes; any other change writes only over the revision proposed.
+    const acceptBase =
+      isBotPlacementChange(change) &&
+      record.acceptBase !== undefined &&
+      record.acceptBase !== null
+        ? record.acceptBase
+        : null;
+    const baseRevision = acceptBase ?? change.expectedRevision;
     let bot: BotRecord | undefined;
     if (Object.values(fields).some((value) => value !== undefined)) {
-      const metadata = key('update');
+      // A later accept of a pins and sidebar change, after this write landed
+      // and the pins write was refused, starts over a newer revision, so its
+      // key differs and it writes again. The write sets absolute sidebar
+      // values, so applying it again is safe.
+      const update = {
+        botId: change.botId,
+        expectedRevision: baseRevision,
+        patch: fields,
+      };
+      const metadata = key('update', update);
       ({ bot } = await runtime.instruction(
         'core.bots.update',
-        {
-          botId: change.botId,
-          expectedRevision: change.expectedRevision,
-          patch: fields,
-          _meta: metadata,
-        },
+        { ...update, _meta: metadata },
         { caller: PERSON_CALLER, metadata },
       ));
     }
@@ -313,15 +536,15 @@ export function createBotProposalService(
         ...base,
         ...(pins.add ?? []).filter((projectId) => !base.includes(projectId)),
       ];
-      const metadata = key('pins');
+      const pinsSet = {
+        botId: change.botId,
+        expectedRevision: bot?.revision ?? baseRevision,
+        projectIds,
+      };
+      const metadata = key('pins', pinsSet);
       ({ bot } = await runtime.instruction(
         'core.bots.pins.set',
-        {
-          botId: change.botId,
-          expectedRevision: bot?.revision ?? change.expectedRevision,
-          projectIds,
-          _meta: metadata,
-        },
+        { ...pinsSet, _meta: metadata },
         { caller: PERSON_CALLER, metadata },
       ));
     }
@@ -345,10 +568,152 @@ export function createBotProposalService(
     return record;
   }
 
+  /**
+   * Accepts one open proposal inside the store's transaction, so no other
+   * answer, accept or Bot settings change to the standing choice interleaves.
+   */
+  async function acceptInTx(
+    tx: BotProposalTransaction,
+    initial: BotProposalRecord,
+    mode: AcceptMode,
+  ): Promise<BotProposalAcceptResult> {
+    let record = initial;
+    const resumed = record.acceptStartedAt !== null;
+    const placement = isBotPlacementChange(record.change);
+    // Refused before anything is read or written: the checkbox covers only
+    // a pins and sidebar change of a Bot other than the default one, and the
+    // standing choice nothing else.
+    if (
+      mode.by === 'person' &&
+      mode.dontAskAgain &&
+      standingChoiceTarget(record.change) === null
+    )
+      throw new BotProposalError('invalid_input');
+    if (mode.by === 'standing_choice' && (resumed || !placement))
+      throw new StandingChoiceUnavailable();
+    const tell = mode.by === 'person';
+    // A started accept skips admission: it only finishes that attempt.
+    if (!resumed) {
+      const archived = await dependencies.readChatArchived(record.proposer);
+      if (archived === null)
+        throw new BotProposalError('chat_state_unavailable');
+      if (archived) {
+        const at = tx.now.toISOString();
+        // No notice: nobody reads an archived chat (CAN-8133).
+        await tx.write(
+          replaced(tx.records, {
+            ...record,
+            state: 'expired',
+            closedAt: at,
+            lastRefusal: { reason: 'chat_archived', at },
+          }),
+        );
+        throw new BotProposalError('expired');
+      }
+      let target: BotRecord | undefined;
+      try {
+        target = await validate(record.change, record.proposer);
+      } catch (error) {
+        if (error instanceof BotProposalError && refusalReason(error) !== null)
+          await tx
+            .write(replaced(tx.records, refused(record, error, tx.now, tell)))
+            .catch(() => undefined);
+        throw error;
+      }
+      if (mode.by === 'standing_choice') {
+        // CAN-8702: checked again just before the first write, inside the
+        // transaction that Bot settings' Ask again also runs in, against
+        // the Bot as it is now: a choice turned off, or one for an earlier
+        // Bot under this ID, leaves the card for the person.
+        if (standingChoiceFor(tx.autoApply, target) === undefined)
+          throw new StandingChoiceUnavailable();
+        mode.assertCurrent?.();
+      }
+      record = {
+        ...record,
+        acceptStartedAt: tx.now.toISOString(),
+        acceptBase: placement && target !== undefined ? target.revision : null,
+      };
+      await tx.write(replaced(tx.records, record));
+    }
+    let result: BotProposalAcceptResult;
+    try {
+      result = await apply(record, resumed, async (plan) => {
+        record = { ...record, acceptWrite: plan };
+        await tx.write(replaced(tx.records, record));
+      });
+    } catch (error) {
+      const failure = coreFailure(error);
+      // A definite refusal: the proposal is open again. An update that
+      // also changes pins may have applied its first write. Apply again is
+      // fresh work but checks no revision of its own: a name, description
+      // or avatar change replays that write by its key (the same base
+      // revision), and the registry checks each write's revision, so only a
+      // Bot changed by someone else refuses it. A pins and sidebar change
+      // starts over the live revision instead. Each step's key covers its
+      // parameters, so no attempt meets another's receipt.
+      if (!failure.outcomeUnknown) {
+        await tx
+          .write(replaced(tx.records, refused(record, failure, tx.now, tell)))
+          .catch(() => undefined);
+      }
+      throw failure;
+    }
+    const accepted: BotProposalRecord = {
+      ...record,
+      state: 'accepted',
+      closedAt: tx.now.toISOString(),
+      acceptWrite: null,
+      acceptBase: null,
+      result: { botId: result.botId, revision: result.revision },
+      lastRefusal: null,
+      acceptedBy: mode.by,
+    };
+    let autoApply: BotProposalAutoApply[] | undefined;
+    if (mode.by === 'person' && mode.dontAskAgain) {
+      // The choice is for the Bot just changed, as it is now; a Bot deleted
+      // meanwhile gets none. Entries for Bots gone are dropped with it.
+      let bots: BotRecord[] = [];
+      try {
+        bots = await dependencies.readVisibleBots();
+      } catch {
+        bots = [];
+      }
+      const bot = bots.find((candidate) => candidate.botId === result.botId);
+      // Entries no lookup honors (the default Bot's) are dropped as well.
+      if (bot !== undefined && botMayHoldStandingChoice(bot.botId))
+        autoApply = [
+          ...tx.autoApply.filter(
+            (entry) =>
+              entry.botId !== bot.botId &&
+              botMayHoldStandingChoice(entry.botId) &&
+              bots.some((candidate) => candidate.botId === entry.botId),
+          ),
+          {
+            botId: bot.botId,
+            botCreatedAt: bot.createdAt,
+            grantedAt: tx.now.toISOString(),
+            proposalId: record.proposalId,
+          },
+        ];
+    }
+    // The person's answer is told to the chat; one applied under their
+    // standing choice returns to the proposing call instead.
+    await tx.write(
+      replaced(
+        tx.records,
+        tell
+          ? withNotice(accepted, notice('accepted', null, tx.now))
+          : accepted,
+      ),
+      autoApply,
+    );
+    return result;
+  }
+
   return {
     async propose({ proposer, change, requestKey, assertCurrent }) {
       requireEnabled();
-      await validate(change, proposer);
       const fingerprint = sha256(stableStringify(change) ?? 'null');
       const scopedKey =
         requestKey === undefined
@@ -364,9 +729,47 @@ export function createBotProposalService(
           if (earlier !== undefined) {
             if (earlier.fingerprint !== fingerprint)
               throw new BotProposalError('idempotency_conflict');
-            return { proposalId: earlier.proposalId };
+            // A retried call hears what happened to its proposal.
+            return {
+              proposalId: earlier.proposalId,
+              applied:
+                earlier.state === 'accepted' &&
+                earlier.acceptedBy === 'standing_choice' &&
+                earlier.result !== null
+                  ? {
+                      proposalId: earlier.proposalId,
+                      botId: earlier.result.botId,
+                      revision: earlier.result.revision,
+                    }
+                  : null,
+            };
           }
         }
+        // CAN-8702: only fresh work is checked against the Bots as they are
+        // now, at the write: a Bot deleted, Bots turned off or the caller's
+        // access lost since the call began stores nothing.
+        let target: BotRecord | undefined;
+        try {
+          target = await validate(change, proposer);
+        } catch (error) {
+          // Bots turned off during the reads hide every Bot: say so instead.
+          requireEnabled();
+          throw error;
+        }
+        requireEnabled();
+        // A name, description or avatar change applies only to the Bot its
+        // proposer read; a stale revision is refused now, with the current
+        // one, so the agent can read the Bot again and propose in the same
+        // turn. A pins and sidebar change applies over the Bot as it is.
+        if (
+          change.kind === 'update' &&
+          target !== undefined &&
+          !isBotPlacementChange(change) &&
+          target.revision !== change.expectedRevision
+        )
+          throw new BotProposalError('revision_conflict', {
+            currentRevision: target.revision,
+          });
         const open = tx.records.filter((record) => record.state === 'open');
         if (
           open.length >= BOT_PROPOSAL_MAX_OPEN ||
@@ -374,15 +777,6 @@ export function createBotProposalService(
             BOT_PROPOSAL_MAX_OPEN_PER_CHAT
         )
           throw new BotProposalError('quota_exceeded');
-        // Checked again at the write: a Bot deleted, Bots turned off or the
-        // caller's access lost since the checks above stores nothing and gets
-        // the same answer as those checks.
-        if (change.kind === 'update') {
-          const bots = await dependencies.readVisibleBots();
-          requireEnabled();
-          if (!bots.some((bot) => bot.botId === change.botId))
-            throw new BotProposalError('unknown_bot');
-        }
         assertCurrent?.();
         const record: BotProposalRecord = {
           proposalId: dependencies.newProposalId(),
@@ -400,7 +794,23 @@ export function createBotProposalService(
           result: null,
         };
         await tx.write([...tx.records, record]);
-        return { proposalId: record.proposalId };
+        // CAN-8702: a pins and sidebar change for a Bot the person chose not
+        // to be asked about applies now, through the same accept as their
+        // Apply; anything that stops it leaves the card for them.
+        if (
+          !isBotPlacementChange(change) ||
+          standingChoiceFor(tx.autoApply, target) === undefined
+        )
+          return { proposalId: record.proposalId, applied: null };
+        try {
+          const applied = await acceptInTx(tx, record, {
+            by: 'standing_choice',
+            ...(assertCurrent === undefined ? {} : { assertCurrent }),
+          });
+          return { proposalId: record.proposalId, applied };
+        } catch {
+          return { proposalId: record.proposalId, applied: null };
+        }
       });
     },
 
@@ -412,76 +822,15 @@ export function createBotProposalService(
       );
     },
 
-    async accept(proposalId) {
+    async accept(proposalId, options = {}) {
       requireEnabled();
       // Serialized with every other answer, so two accepts never race.
-      return dependencies.store.run(async (tx) => {
-        let record = requireOpen(tx.records, proposalId);
-        // A started accept skips admission: it only finishes that attempt.
-        if (record.acceptStartedAt === null) {
-          const archived = await dependencies.readChatArchived(record.proposer);
-          if (archived === null)
-            throw new BotProposalError('chat_state_unavailable');
-          if (archived) {
-            const at = tx.now.toISOString();
-            // No notice: nobody reads an archived chat (CAN-8133).
-            await tx.write(
-              replaced(tx.records, {
-                ...record,
-                state: 'expired',
-                closedAt: at,
-                lastRefusal: { reason: 'chat_archived', at },
-              }),
-            );
-            throw new BotProposalError('expired');
-          }
-          try {
-            await validate(record.change, record.proposer);
-          } catch (error) {
-            if (
-              error instanceof BotProposalError &&
-              refusalReason(error) !== null
-            )
-              await tx
-                .write(replaced(tx.records, refused(record, error, tx.now)))
-                .catch(() => undefined);
-            throw error;
-          }
-          record = { ...record, acceptStartedAt: tx.now.toISOString() };
-          await tx.write(replaced(tx.records, record));
-        }
-        let result: BotProposalAcceptResult;
-        try {
-          result = await apply(record);
-        } catch (error) {
-          const failure = coreFailure(error);
-          // A definite refusal: the proposal is open again. An update that
-          // also changes pins may have applied its first write; a retry
-          // replays that write by its key and asks again for the pins.
-          if (!failure.outcomeUnknown) {
-            await tx
-              .write(replaced(tx.records, refused(record, failure, tx.now)))
-              .catch(() => undefined);
-          }
-          throw failure;
-        }
-        await tx.write(
-          replaced(
-            tx.records,
-            withNotice(
-              {
-                ...record,
-                state: 'accepted',
-                closedAt: tx.now.toISOString(),
-                result: { botId: result.botId, revision: result.revision },
-                lastRefusal: null,
-              },
-              notice('accepted', null, tx.now),
-            ),
-          ),
-        );
-        return result;
-      });
+      return dependencies.store.run((tx) =>
+        acceptInTx(tx, requireOpen(tx.records, proposalId), {
+          by: 'person',
+          dontAskAgain: options.dontAskAgain === true,
+        }),
+      );
     },
 
     async decline(proposalId) {
@@ -502,6 +851,29 @@ export function createBotProposalService(
               notice('declined', null, tx.now),
             ),
           ),
+        );
+      });
+    },
+
+    async readAutoApply(botId) {
+      requireEnabled();
+      const entries = await dependencies.store.run((tx) =>
+        Promise.resolve(tx.autoApply.filter((entry) => entry.botId === botId)),
+      );
+      if (entries.length === 0) return false;
+      const bot = (await dependencies.readVisibleBots()).find(
+        (candidate) => candidate.botId === botId,
+      );
+      return standingChoiceFor(entries, bot) !== undefined;
+    },
+
+    async revokeAutoApply(botId) {
+      requireEnabled();
+      await dependencies.store.run(async (tx) => {
+        if (!tx.autoApply.some((entry) => entry.botId === botId)) return;
+        await tx.write(
+          tx.records,
+          tx.autoApply.filter((entry) => entry.botId !== botId),
         );
       });
     },

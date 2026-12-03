@@ -34,7 +34,10 @@ function claimReceipt(request: HookChatClaimRequest): OperationReceiptInput {
 }
 
 function existingClaim(
-  result: Extract<OperationReceiptLookup, { operation: unknown }>,
+  result: Pick<
+    Extract<OperationReceiptLookup, { operation: unknown }>,
+    'status' | 'operation'
+  >,
 ): ExistingHookChatClaim {
   let state: HookChatClaimState;
   if (result.status === 'in-progress') state = 'pending';

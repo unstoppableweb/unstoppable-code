@@ -193,6 +193,36 @@ describe('core.chat.events desktop stream', () => {
     }
   });
 
+  it("refuses revision 6 and a scope that names one chat, a cloud recipient's stream, before subscribing (CAN-6924)", async () => {
+    const { runtime, subscribe } = makeHarness();
+    const task = { projectId: 'project-1', worktreeId: 'worktree-1' };
+    try {
+      for (const params of [
+        { scope: 'all' as const, revision: 6 as const },
+        { scope: task, revision: 6 as const },
+        { scope: { ...task, chatId: 'chat-1' } },
+        { scope: { ...task, chatId: 'chat-1' }, revision: 4 as const },
+      ]) {
+        const stream = await runtime.openStream('core.chat.events', params, {
+          caller,
+        });
+        try {
+          expect(
+            await nextFrame(stream.frames[Symbol.asyncIterator]()),
+          ).toMatchObject({
+            kind: 'end',
+            error: { kind: 'capability_unavailable' },
+          });
+        } finally {
+          stream.close();
+        }
+      }
+      expect(subscribe).not.toHaveBeenCalled();
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it('gives subscriptions before revision 4 an empty patch in place of chat.initiated (CAN-4174)', async () => {
     const { runtime, listeners } = makeHarness();
     const legacy = await runtime.openChatEventsForLegacyIpc(

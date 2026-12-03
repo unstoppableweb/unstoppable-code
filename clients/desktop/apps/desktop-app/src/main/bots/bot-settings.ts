@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import type {
   ChatTabPluginSelections,
   PreferencesData,
@@ -10,7 +14,11 @@ import type {
 import { normalizeSettings } from '../lib/app-advisor-workspace';
 import { getCustomBotSettingsFilePath } from '../lib/paths';
 import { isErrnoException, isRecord } from '../lib/type-guards';
-import { assertCustomBotHomeAvailable, customHomeQueue } from './bot-home';
+import {
+  assertCustomBotHomeAvailable,
+  customHomeQueue,
+  guardCustomBotStorage,
+} from './bot-home';
 
 /**
  * A custom Bot's `settings.json` (BOTS-03), beside its home in
@@ -87,7 +95,10 @@ export function normalizeBotSettings(value: unknown): BotSettingsFile {
   };
 }
 
-async function readStoredBotSettings(botId: BotId): Promise<BotSettingsFile> {
+async function readStoredBotSettings(
+  botId: BotId,
+  strict = false,
+): Promise<BotSettingsFile> {
   let raw: string;
   try {
     raw = await readFile(getCustomBotSettingsFilePath(botId), 'utf8');
@@ -99,8 +110,10 @@ async function readStoredBotSettings(botId: BotId): Promise<BotSettingsFile> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
-    // As the Orchestrator's settings: an unreadable file reads as defaults.
+  } catch (error) {
+    // As the Orchestrator's settings: an unreadable file reads as defaults,
+    // except for a strict read (the purge of a deleted Bot).
+    if (strict) throw error;
     parsed = undefined;
   }
   return normalizeBotSettings(parsed);
@@ -110,6 +123,23 @@ async function readStoredBotSettings(botId: BotId): Promise<BotSettingsFile> {
 export async function readBotSettings(botId: BotId): Promise<BotSettingsFile> {
   await assertCustomBotHomeAvailable(botId);
   return customHomeQueue(botId)(() => readStoredBotSettings(botId));
+}
+
+/**
+ * BOTS-27 (D6): a custom Bot's settings for its archive (retention), read
+ * only. Unlike {@link readBotSettings}, an archived or deleted Bot passes,
+ * so a delete can archive its Tasks and the purge can time it out.
+ */
+export async function readBotSettingsForArchive(
+  botId: BotId,
+  options?: { readonly strictRead?: boolean },
+): Promise<BotSettingsFile> {
+  await guardCustomBotStorage(projectIdForBotId(botId), [
+    getCustomBotSettingsFilePath(botId),
+  ]);
+  return customHomeQueue(botId)(() =>
+    readStoredBotSettings(botId, options?.strictRead === true),
+  );
 }
 
 /**

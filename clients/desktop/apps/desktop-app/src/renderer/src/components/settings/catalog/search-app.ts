@@ -8,7 +8,6 @@ import type { DesktopSettingsSearchEntry } from './types';
  * their page is on, so search leaves them out.
  */
 const LABS_PAGE_COMMAND_IDS: ReadonlySet<CommandId> = new Set<CommandId>([
-  'navigate-overview',
   'navigate-audit',
   'navigate-statistics',
 ]);

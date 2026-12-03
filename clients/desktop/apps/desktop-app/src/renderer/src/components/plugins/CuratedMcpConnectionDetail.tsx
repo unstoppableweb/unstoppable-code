@@ -35,6 +35,7 @@ import {
   DetailPageActions,
   PluginConfigurationButton,
   ErrorBanner,
+  MCP_SIGN_IN_CANCEL_LABEL,
   Notice,
 } from '@canopy/ui-shared/components';
 import { McpWorkspaceDefaultsSection } from '@canopy/ui-app';
@@ -94,7 +95,6 @@ import {
   useFoldedPluginInstall,
   type FoldedPluginInstallState,
 } from './useFoldedPluginInstall';
-import { McpOAuthBrowser } from './McpOAuthBrowser';
 import { brandText } from '@/lib/brand';
 
 type McpConnectionSource =
@@ -102,8 +102,6 @@ type McpConnectionSource =
   | { entry?: undefined; localServer: McpServerIndexEntry };
 
 type CuratedMcpConnectionDetailProps = McpConnectionSource & {
-  /** Tells the page when the sign-in browser opens, so it can widen. */
-  onSignInBrowserChange?: (open: boolean) => void;
   installedServerId: string | null;
   autoConnect?: boolean;
   /**
@@ -415,7 +413,6 @@ function AppMcpConnectionDetail({
   onEditorOpenChange,
   onBusyChange,
   onDeleted,
-  onSignInBrowserChange,
   statusContent,
   otherVersions,
   identity,
@@ -512,14 +509,7 @@ function AppMcpConnectionDetail({
   const statusGeneration = useRef(0);
   const [toolsRevision, setToolsRevision] = useState(0);
   const oauth = useMarketplaceOAuth();
-  const signInBrowserOpen = Boolean(oauth.url);
-  useEffect(() => {
-    if (!signInBrowserOpen) return undefined;
-    onSignInBrowserChange?.(true);
-    // Leaving this view with the browser open must not leave the page wide.
-    return (): void => onSignInBrowserChange?.(false);
-  }, [onSignInBrowserChange, signInBrowserOpen]);
-  const { pending, finish, start, url: authorizationUrl } = oauth;
+  const { pending, finish, start, waiting } = oauth;
   const detailBusy =
     saving ||
     managementBusy ||
@@ -697,12 +687,11 @@ function AppMcpConnectionDetail({
     ? accountConnection.status === 'CONNECTED'
     : auth?.authStatus === 'connected';
   useEffect(() => {
-    if (pending && connected) finish();
-  }, [connected, pending, finish]);
+    if (waiting && connected) finish();
+  }, [connected, waiting, finish]);
   useEffect(() => {
     if (
-      pending &&
-      authorizationUrl &&
+      waiting &&
       auth?.authStatus === 'error' &&
       // Only a matching revision proves this is the previous attempt's error.
       (auth.authErrorRevision === undefined ||
@@ -711,8 +700,7 @@ function AppMcpConnectionDetail({
       finish(auth.lastError ?? 'Sign-in failed. Connect again to retry.');
     }
   }, [
-    pending,
-    authorizationUrl,
+    waiting,
     auth?.authStatus,
     auth?.lastError,
     auth?.authErrorRevision,
@@ -1030,21 +1018,30 @@ function AppMcpConnectionDetail({
       if (!mounted.current) return;
       // Read persisted status before starting. The initial render may still be
       // loading an old error when Add automatically begins a retry.
-      const fresh = (await window.mcpServers.listStatus())
-        .find((item) => item.serverId === current.definition.id)
-        ?.configs.find((item) => item.configId === config.id);
+      const freshStatus = (await window.mcpServers.listStatus()).find(
+        (item) => item.serverId === current.definition.id,
+      );
+      const fresh = freshStatus?.configs.find(
+        (item) => item.configId === config.id,
+      );
       if (!mounted.current) return;
       startingErrorRevision.current = fresh?.authErrorRevision;
       statusGeneration.current += 1;
       setStatus(undefined);
       // Explicit Connect also discovers an unknown HTTP requirement. The
       // handler ends no-auth discovery without claiming a healthy connection.
+      // Until CAN-7863 replaces grants after successful sign-in, health alone
+      // must not force deletion of a connected grant that can still refresh.
       await start({
         serverId: current.definition.id,
         configId: config.id,
         force:
           fresh?.authStatus === 'error' ||
-          (fresh?.authStatus === 'expired' && fresh.canRefresh !== true),
+          (fresh?.authStatus === 'expired'
+            ? fresh.canRefresh !== true
+            : current.configs.length === 1 &&
+              freshStatus?.connectionStatus === 'auth_required' &&
+              fresh?.canRefresh !== true),
       });
       await refresh();
     } catch (cause) {
@@ -1136,9 +1133,9 @@ function AppMcpConnectionDetail({
     accountActionError &&
     (accountErrorOperation === 'disconnect' ||
       accountErrorOperation === 'promote');
+  const actionError = error || oauth.error;
   const connectionError =
-    error ||
-    oauth.error ||
+    actionError ||
     accountActionError ||
     refreshError ||
     (!pending && auth?.authStatus === 'error' ? auth.lastError : undefined);
@@ -1158,6 +1155,8 @@ function AppMcpConnectionDetail({
       Boolean(
         server &&
         !server.definition.oauth &&
+        !oauth.pending &&
+        !actionError &&
         (!auth || auth.authStatus === 'not_configured'),
       ));
   const installed =
@@ -1297,7 +1296,7 @@ function AppMcpConnectionDetail({
         : undefined;
   useCurrentUiStateReporter('plugins.connection', {
     pending: oauth.pending,
-    browserOpen: Boolean(oauth.url),
+    browserOpen: false,
     connected: statusConnected,
     authRequired: connection !== 'Not required',
     errorVisible: Boolean(connectionError),
@@ -1318,6 +1317,21 @@ function AppMcpConnectionDetail({
               }}
               disabled={saving || accountPending || managementBusy}
             />
+            {waiting && (
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={(): void => {
+                  // Keep cancellation and its next action visible beside Connect.
+                  const message =
+                    'Sign-in was cancelled. Connect again to retry.';
+                  setGuidance(message);
+                  finish(message);
+                }}
+              >
+                {MCP_SIGN_IN_CANCEL_LABEL}
+              </Button>
+            )}
             {foldedPlugin && pluginInstall.status !== 'installed' && (
               <InstallSkillsButton
                 pluginInstall={pluginInstall}
@@ -1329,11 +1343,19 @@ function AppMcpConnectionDetail({
         }
         primary={primaryAction}
       />
-      <div
-        className={
-          oauth.url ? 'grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-2' : ''
-        }
-      >
+      <div>
+        {actionError && (
+          <PluginConnectionNotice
+            error={actionError}
+            guidance={
+              guidance ??
+              (error.includes('Advanced configuration') ||
+              error.includes('Choose Edit')
+                ? error
+                : undefined)
+            }
+          />
+        )}
         <CuratedDetail
           flush
           entry={
@@ -1520,21 +1542,12 @@ function AppMcpConnectionDetail({
                     blockMessageFromReplay
                   />
                 ) : (
+                  !actionError &&
                   connectionError && (
                     <PluginConnectionNotice
                       error={connectionError}
-                      checkingStatus={
-                        Boolean(refreshError) && !error && !oauth.error
-                      }
-                      guidance={
-                        guidance ??
-                        // Either name, so copy set before a Labs change
-                        // still reads as guidance.
-                        (error.includes('Advanced configuration') ||
-                        error.includes('Choose Edit')
-                          ? error
-                          : undefined)
-                      }
+                      checkingStatus={Boolean(refreshError)}
+                      guidance={guidance}
                     />
                   )
                 )}
@@ -1542,16 +1555,6 @@ function AppMcpConnectionDetail({
             </div>
           }
         />
-        {oauth.url && (
-          <McpOAuthBrowser
-            key={oauth.url}
-            url={oauth.url}
-            onClose={(): void => {
-              clearErrors();
-              oauth.closeBrowser();
-            }}
-          />
-        )}
       </div>
       {editorOpen && accountConnection && (
         <AccountMcpDetails

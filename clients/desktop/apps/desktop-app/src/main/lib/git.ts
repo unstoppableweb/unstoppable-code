@@ -39,9 +39,11 @@ import {
   isAbsolute,
   join,
   posix,
+  relative,
   resolve,
   sep,
 } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { promisify } from 'node:util';
 import {
   hostPlatformOperatingSystem,
@@ -263,14 +265,65 @@ function gitCancelledError(signal: AbortSignal): Error {
   });
 }
 
-function gitTreeCancel(signal: AbortSignal | undefined): {
+/** Node's `timeout` shape (`killed`, SIGTERM, `code: null`), which callers read, even when Git exited during the helper walk. */
+function gitTimedOutError(error: unknown): Error {
+  return Object.assign(
+    error instanceof Error ? error : new Error('Git timed out'),
+    { killed: true, signal: 'SIGTERM', code: null },
+  );
+}
+
+/**
+ * Awaits a Git launched under `cancel`. A cancelled call reports the cancel
+ * and a timed-out one Node's timeout shape, even if Git exited 0 while its
+ * helpers were being ended; other failures go to `fail`. A cancel wins over
+ * an earlier timeout: the caller that aborted gets its own reason back.
+ */
+async function settleGit<T>(
+  pending: Promise<T> & { child: ChildProcess },
+  cancel: ReturnType<typeof gitTreeCancel>,
+  signal: AbortSignal | undefined,
+  fail: (error: unknown) => Promise<never>,
+): Promise<T> {
+  cancel.track(pending.child);
+  const result = await pending
+    .finally(() => cancel.done())
+    .catch((error: unknown) => {
+      if (signal?.aborted) throw gitCancelledError(signal);
+      return fail(cancel.timedOut() ? gitTimedOutError(error) : error);
+    });
+  if (signal?.aborted) throw gitCancelledError(signal);
+  if (cancel.timedOut()) return fail(gitTimedOutError(undefined));
+  return result;
+}
+
+/**
+ * Ends Git and the processes it started when `signal` aborts or `timeoutMs`
+ * passes, whichever comes first; the other is then a no-op. Replaces Node's
+ * own `timeout`, which ends only Git.
+ */
+function gitTreeCancel(
+  signal: AbortSignal | undefined,
+  timeoutMs?: number,
+): {
   readonly signal?: AbortSignal;
   track(child: ChildProcess): void;
   done(): void;
+  timedOut(): boolean;
 } {
-  if (!signal) return { track: () => undefined, done: () => undefined };
+  const timeout = timeoutMs !== undefined && timeoutMs > 0;
+  if (!signal && !timeout)
+    return {
+      track: () => undefined,
+      done: () => undefined,
+      timedOut: () => false,
+    };
   const endGit = new AbortController();
   let git: ChildProcess | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ending = false;
+  let walked = false;
+  let timedOut = false;
   // A helper Git left behind can hold Git's output pipes open; once a
   // cancelled Git has exited, the call settles without waiting for it.
   const release = (): void => {
@@ -278,7 +331,23 @@ function gitTreeCancel(signal: AbortSignal | undefined): {
     git?.stderr?.destroy();
   };
   const onAbort = (): void => {
-    const end = (): void => endGit.abort(signal.reason);
+    // A cancel during the timeout's helper walk settles when the walk ends, within the listing's 5 s, so the helpers are always signalled first.
+    if (ending) {
+      if (walked) endGit.abort(signal?.reason);
+      return;
+    }
+    ending = true;
+    clearTimeout(timer);
+    if (!timedOut) signal?.removeEventListener('abort', onAbort);
+    // A timeout ends Git as Node's `timeout` did; a cancel, even one during the timeout's walk, aborts it.
+    const end = (): void => {
+      walked = true;
+      if (timedOut && !signal?.aborted) {
+        // The streams close before the kill, as Node's execFile timeout does.
+        release();
+        git?.kill('SIGTERM');
+      } else endGit.abort(signal?.reason);
+    };
     if (git && (git.exitCode !== null || git.signalCode !== null))
       return release();
     const pid = git?.pid;
@@ -289,77 +358,112 @@ function gitTreeCancel(signal: AbortSignal | undefined): {
       (hostPlatformOperatingSystem() === 'win32' && !taskkill)
     )
       return end();
-    if (taskkill) {
-      // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
+    // A launch can throw (spawn EPERM); that must not escape a timer or listener, and Git still ends.
+    try {
+      if (taskkill) {
+        // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
+        execFile(
+          taskkill,
+          ['/PID', String(pid), '/T', '/F'],
+          { windowsHide: true, timeout: 5_000 },
+          end,
+        );
+        return;
+      }
+      // execFile drops `detached`, so Git has no process group to signal.
+      // shortcut: a helper that detached before the cancel (watchman, fsmonitor--daemon) is left running, which is intended for shared daemons.
+      const root = pid;
       execFile(
-        taskkill,
-        ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true, timeout: 5_000 },
-        end,
+        '/bin/ps',
+        ['-A', '-o', PS_COLUMNS],
+        { timeout: 5_000 },
+        (error, stdout) => {
+          // Git exited during the listing: its PID may name another process now.
+          if (git && (git.exitCode !== null || git.signalCode !== null))
+            return end();
+          if (error)
+            // eslint-disable-next-line no-console
+            console.warn(
+              "[git] Could not list a cancelled Git call's helpers",
+              {
+                error,
+              },
+            );
+          else {
+            const helpers = descendantPidsOf(root, stdout);
+            const started = psStartTimes(stdout);
+            signalGitHelpers(helpers, 'SIGTERM');
+            // As the clone path does: SIGKILL whatever ignored SIGTERM, but only
+            // a PID whose start time is unchanged, never a reused one.
+            if (helpers.length > 0)
+              setTimeout(() => {
+                // A re-read that can't launch sends no SIGKILL, the safe side.
+                try {
+                  execFile(
+                    '/bin/ps',
+                    ['-o', PS_COLUMNS, '-p', helpers.join(',')],
+                    { timeout: 5_000 },
+                    (_error, again) => {
+                      const now = psStartTimes(again);
+                      // shortcut: a PID reused within the same second, or between this read and the kill, is still signalled; use process handles (pidfd) if Node exposes them.
+                      signalGitHelpers(
+                        helpers.filter(
+                          (pid) =>
+                            now.get(pid) !== undefined &&
+                            now.get(pid) === started.get(pid),
+                        ),
+                        'SIGKILL',
+                      );
+                    },
+                  );
+                } catch (error) {
+                  warnHelperLaunchFailed(error);
+                }
+              }, GIT_HELPER_TERMINATE_GRACE_MS).unref();
+          }
+          end();
+        },
       );
-      return;
+    } catch (error) {
+      warnHelperLaunchFailed(error);
+      end();
     }
-    // execFile drops `detached`, so Git has no process group to signal.
-    // shortcut: a helper that detached before the cancel (watchman, fsmonitor--daemon) is left running, which is intended for shared daemons.
-    const root = pid;
-    execFile(
-      '/bin/ps',
-      ['-A', '-o', PS_COLUMNS],
-      { timeout: 5_000 },
-      (error, stdout) => {
-        // Git exited during the listing: its PID may name another process now.
-        if (git && (git.exitCode !== null || git.signalCode !== null))
-          return end();
-        if (error)
-          // eslint-disable-next-line no-console
-          console.warn("[git] Could not list a cancelled Git call's helpers", {
-            error,
-          });
-        else {
-          const helpers = descendantPidsOf(root, stdout);
-          const started = psStartTimes(stdout);
-          signalGitHelpers(helpers, 'SIGTERM');
-          // As the clone path does: SIGKILL whatever ignored SIGTERM, but only
-          // a PID whose start time is unchanged, never a reused one.
-          if (helpers.length > 0)
-            setTimeout(
-              () =>
-                execFile(
-                  '/bin/ps',
-                  ['-o', PS_COLUMNS, '-p', helpers.join(',')],
-                  { timeout: 5_000 },
-                  (_error, again) => {
-                    const now = psStartTimes(again);
-                    // shortcut: a PID reused within the same second, or between this read and the kill, is still signalled; use process handles (pidfd) if Node exposes them.
-                    signalGitHelpers(
-                      helpers.filter(
-                        (pid) =>
-                          now.get(pid) !== undefined &&
-                          now.get(pid) === started.get(pid),
-                      ),
-                      'SIGKILL',
-                    );
-                  },
-                ),
-              GIT_HELPER_TERMINATE_GRACE_MS,
-            ).unref();
-        }
-        end();
-      },
-    );
   };
-  if (signal.aborted) endGit.abort(signal.reason);
-  else signal.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) {
+    ending = true;
+    endGit.abort(signal.reason);
+  } else signal?.addEventListener('abort', onAbort, { once: true });
   return {
     signal: endGit.signal,
     track: (child): void => {
       git = child;
       child.once('exit', () => {
-        if (signal.aborted) release();
+        if (ending) release();
       });
+      if (timeout && !ending)
+        timer = setTimeout(() => {
+          if (ending) return;
+          timedOut = true;
+          onAbort();
+        }, timeoutMs);
     },
-    done: (): void => signal.removeEventListener('abort', onAbort),
+    done: (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    },
+    timedOut: () => timedOut,
   };
+}
+
+/** Logs a helper launch that threw, by error name and code only: its arguments name PIDs and paths. */
+function warnHelperLaunchFailed(error: unknown): void {
+  const name: unknown = Reflect.get(Object(error), 'name');
+  const code: unknown = Reflect.get(Object(error), 'code');
+  // eslint-disable-next-line no-console
+  console.warn('[git] Could not launch the helper walk for a Git call', {
+    name,
+    code,
+  });
 }
 
 function signalGitHelpers(pids: number[], signal: NodeJS.Signals): void {
@@ -433,7 +537,7 @@ async function runGit(
     options?.backgroundPriority === true,
   );
   options?.beforeLaunch?.throwIfAborted();
-  const cancel = gitTreeCancel(options?.signal);
+  const cancel = gitTreeCancel(options?.signal, options?.timeoutMs);
   if (options?.stdin !== undefined) {
     const stdinInput = options.stdin;
     return new Promise((resolvePromise, reject) => {
@@ -459,11 +563,10 @@ async function runGit(
             ...(options?.untranslated ? { LC_ALL: 'C' } : {}),
           }),
           maxBuffer: 1024 * 1024 * 8,
-          timeout: options?.timeoutMs,
           signal: cancel.signal,
           windowsHide: process.platform === 'win32',
         },
-        (error, stdout, stderr) => {
+        (failure, stdout, stderr) => {
           cancel.done();
           // A cancelled call reports the cancel, even if Git exited (0 or not)
           // while its helpers were being ended.
@@ -471,6 +574,8 @@ async function runGit(
             reject(gitCancelledError(options.signal));
             return;
           }
+          const timedOut = cancel.timedOut();
+          const error = timedOut ? gitTimedOutError(failure) : failure;
           if (error) {
             const trimmedStderr = stderr?.trim();
             const baseMessage =
@@ -480,19 +585,21 @@ async function runGit(
             const messageIncludesStderr = Boolean(
               trimmedStderr && baseMessage.includes(trimmedStderr),
             );
-            void workingDirectoryLaunchError(error, cwd).then((launchError) =>
+            void workingDirectoryLaunchError(error, cwd).then((launchError) => {
+              const wrapped = new Error(
+                launchError !== error && launchError instanceof Error
+                  ? launchError.message
+                  : trimmedStderr && !messageIncludesStderr
+                    ? `${baseMessage}\n${trimmedStderr}`
+                    : baseMessage,
+              );
+              // The rewrap keeps only the message, so a timeout's killed and signal are carried over.
               reject(
                 classifyGitError(
-                  new Error(
-                    launchError !== error && launchError instanceof Error
-                      ? launchError.message
-                      : trimmedStderr && !messageIncludesStderr
-                        ? `${baseMessage}\n${trimmedStderr}`
-                        : baseMessage,
-                  ),
+                  timedOut ? gitTimedOutError(wrapped) : wrapped,
                 ),
-              ),
-            );
+              );
+            });
             return;
           }
           resolvePromise(stdout.trim());
@@ -504,6 +611,7 @@ async function runGit(
       }
       // ChildProcess errors do not cover errors emitted by its stdin stream.
       // After a cancel, the callback above settles the call with the cancel.
+      // The timer stays armed: a Git that outlives this rejection still ends at its deadline, as Node's timeout did.
       child.stdin?.on('error', (error) => {
         if (!options.signal?.aborted) reject(error);
       });
@@ -530,25 +638,19 @@ async function runGit(
       ...(options?.untranslated ? { LC_ALL: 'C' } : {}),
     }),
     maxBuffer: options?.maxBuffer ?? 1024 * 1024 * 8,
-    timeout: options?.timeoutMs,
     signal: cancel.signal,
     windowsHide: process.platform === 'win32',
   });
-  cancel.track(pending.child);
   if (launch.lowerPriorityAfterSpawn && typeof pending.child.pid === 'number') {
     lowerSpawnedProcessPriority(pending.child.pid);
   }
-  const { stdout } = await pending
-    .finally(() => cancel.done())
-    .catch(async (error: unknown) => {
-      if (options?.signal?.aborted) throw gitCancelledError(options.signal);
-      return rethrowClassifiedGitError(
-        await workingDirectoryLaunchError(error, cwd),
-      );
-    });
-  // A cancelled call reports the cancel, even if Git exited 0 while its
-  // helpers were being ended.
-  if (options?.signal?.aborted) throw gitCancelledError(options.signal);
+  const { stdout } = await settleGit(
+    pending,
+    cancel,
+    options?.signal,
+    async (error) =>
+      rethrowClassifiedGitError(await workingDirectoryLaunchError(error, cwd)),
+  );
 
   return options?.preserveWhitespace ? stdout : stdout.trim();
 }
@@ -614,17 +716,22 @@ async function runGitUntrimmedBuffer(
     false,
   );
   await assertWorkingDirectoryAvailable(cwd);
-  const { stdout } = await execFileAsync(launch.command, launch.args, {
-    cwd,
-    env: withGitRequestContextEnv(
-      getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
-    ),
-    encoding: 'buffer',
-    maxBuffer: 1024 * 1024 * 64,
-    timeout: options.timeoutMs,
-    signal: options.signal,
-    windowsHide: process.platform === 'win32',
-  }).catch(rethrowClassifiedGitError);
+  const cancel = gitTreeCancel(options.signal, options.timeoutMs);
+  const { stdout } = await settleGit(
+    execFileAsync(launch.command, launch.args, {
+      cwd,
+      env: withGitRequestContextEnv(
+        getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
+      ),
+      encoding: 'buffer',
+      maxBuffer: 1024 * 1024 * 64,
+      signal: cancel.signal,
+      windowsHide: process.platform === 'win32',
+    }),
+    cancel,
+    options.signal,
+    rethrowClassifiedGitError,
+  );
   return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
 }
 
@@ -1138,53 +1245,6 @@ export async function getHeadCommitShaStrict(
       throw error;
     }
   }
-}
-
-export async function countTrackedFiles(
-  repoPath: string,
-  options: StrictWorkingTreeGitOptions,
-): Promise<number> {
-  const launch = prepareBackgroundProcessLaunch(
-    await getResolvedGitExecutableForSpawn(),
-    ['ls-files', '-z'],
-    false,
-  );
-  return new Promise<number>((resolveCount, rejectCount) => {
-    const child = spawn(launch.command, launch.args, {
-      cwd: repoPath,
-      env: withGitRequestContextEnv(
-        getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
-      ),
-      signal: options.signal,
-      timeout: options.timeoutMs,
-      windowsHide: process.platform === 'win32',
-    });
-    if (launch.lowerPriorityAfterSpawn && typeof child.pid === 'number') {
-      lowerSpawnedProcessPriority(child.pid);
-    }
-    let count = 0;
-    let stderr = '';
-    child.stdout.on('data', (value: unknown) => {
-      if (!Buffer.isBuffer(value)) {
-        child.kill();
-        rejectCount(new Error('Git returned non-binary tracked paths'));
-        return;
-      }
-      for (let index = 0; index < value.length; index += 1) {
-        if (value[index] === 0) count += 1;
-      }
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      if (stderr.length < 64 * 1024) stderr += chunk;
-    });
-    child.once('error', rejectCount);
-    child.once('close', (exitCode) => {
-      if (exitCode === 0) resolveCount(count);
-      else
-        rejectCount(new Error(stderr.trim() || 'Unable to list tracked files'));
-    });
-  });
 }
 
 export async function repositoryUsesGitLfs(
@@ -1870,6 +1930,7 @@ function normalizeRejectedError(error: unknown): Error {
 async function checkIgnoredPathChunk(
   cwd: string,
   relativePaths: string[],
+  noIndex: boolean,
 ): Promise<Set<string>> {
   if (relativePaths.length === 0) {
     return new Set();
@@ -1880,7 +1941,7 @@ async function checkIgnoredPathChunk(
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
       executable,
-      ['check-ignore', '-z', '--stdin'],
+      ['check-ignore', ...(noIndex ? ['--no-index'] : []), '-z', '--stdin'],
       {
         cwd,
         maxBuffer: 1024 * 1024 * 8,
@@ -1908,16 +1969,41 @@ async function checkIgnoredPathChunk(
 export async function checkIgnoredPaths(
   cwd: string,
   relativePaths: string[],
+  { noIndex = false } = {},
 ): Promise<Set<string>> {
   const ignoredPaths = new Set<string>();
   for (let i = 0; i < relativePaths.length; i += CHECK_IGNORE_CHUNK_SIZE) {
     const chunk = relativePaths.slice(i, i + CHECK_IGNORE_CHUNK_SIZE);
-    const ignoredChunk = await checkIgnoredPathChunk(cwd, chunk);
+    const ignoredChunk = await checkIgnoredPathChunk(cwd, chunk, noIndex);
     ignoredChunk.forEach((relativePath) => {
       ignoredPaths.add(relativePath);
     });
   }
   return ignoredPaths;
+}
+
+/**
+ * Whether a remote caller may see `filePath`'s working-tree side (CAN-8685):
+ * `withheld` for an untracked file Git ignores, otherwise `readable`. Git
+ * matches the name literally:
+ * `--no-index` keeps a glob in the name from matching another, tracked file,
+ * and the file counts as tracked only if `ls-files` names exactly it.
+ * Rejects if a Git call fails.
+ */
+export async function workingTreeIgnoreState(
+  cwd: string,
+  filePath: string,
+): Promise<'readable' | 'withheld'> {
+  const ignored = await checkIgnoredPaths(cwd, [`./${filePath}`], {
+    noIndex: true,
+  });
+  if (ignored.size === 0) return 'readable';
+  const tracked = await runGit(
+    ['ls-files', '-z', '--', `:(literal)${filePath}`],
+    cwd,
+    { preserveWhitespace: true },
+  );
+  return tracked.split('\0').includes(filePath) ? 'readable' : 'withheld';
 }
 
 /**
@@ -4046,6 +4132,139 @@ export async function createWorktreeForExistingBranch(
   throw new Error(`Branch "${branchName}" was not found`);
 }
 
+/** The path a linked checkout's `.git` file names, as written (absolute, or relative to the checkout). */
+async function readGitPointer(checkoutPath: string): Promise<string | null> {
+  // Non-blocking open, then read only a regular file through the same handle: a FIFO `.git` must not hang the caller.
+  const file = await open(
+    join(checkoutPath, '.git'),
+    fsConstants.O_RDONLY | fsConstants.O_NONBLOCK,
+  ).catch(() => null);
+  if (!file) return null;
+  const pointer = await file
+    .stat()
+    .then((entry) => (entry.isFile() ? file.readFile('utf8') : null))
+    .catch(() => null)
+    .finally(() => file.close().catch(() => undefined));
+  if (!pointer?.startsWith('gitdir: ')) return null;
+  return pointer.slice('gitdir: '.length).replace(/\r?\n$/, '');
+}
+
+/**
+ * The admin directory a linked checkout's `.git` file names; read directly, since `worktree list` splits on newlines.
+ * A relative pointer resolves against `base` (the checkout itself, or where it was before a move Git did not
+ * finish) as Git does: from its real path, so `..` is taken physically.
+ */
+async function worktreeAdminDir(
+  checkoutPath: string,
+  base = checkoutPath,
+): Promise<string | null> {
+  const pointer = await readGitPointer(checkoutPath);
+  return pointer === null ? null : resolve(await realOrSame(base), pointer);
+}
+
+/** `path` with symlinks resolved; for a path that no longer exists, its parent's real path plus its name. */
+async function realOrSame(path: string): Promise<string> {
+  return realpath(path).catch(async () =>
+    join(
+      await realpath(dirname(path)).catch(() => resolve(dirname(path))),
+      basename(path),
+    ),
+  );
+}
+
+/** Replaces `file` by renaming a fresh sibling over it, so a symlink at `file` is replaced, never followed. */
+async function replaceFile(file: string, text: string): Promise<void> {
+  const temporary = `${file}.canopy-${process.pid}-${Date.now()}`;
+  try {
+    await writeFile(temporary, text, { flag: 'wx' });
+    await rename(temporary, file);
+  } catch (error) {
+    // A failed write can still leave the temp behind, and in the checkout it would show as untracked.
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
+/** Whether `checkoutPath/.git`, resolved against `base`, names the admin entry `admin`. */
+async function pointerNamesAdmin(
+  checkoutPath: string,
+  admin: string,
+  base = checkoutPath,
+): Promise<boolean> {
+  const named = await worktreeAdminDir(checkoutPath, base);
+  return (
+    named !== null && (await realOrSame(named)) === (await realOrSame(admin))
+  );
+}
+
+/**
+ * Links a moved checkout and its admin entry again when Git stopped before rewriting either side. It writes
+ * the two link files itself, in the style the checkout had (`relativeLinks`), because `git worktree repair`
+ * also rewrites every other registration of the repository, including another repository's checkout at a
+ * stale registration's path.
+ */
+async function repairWorktreeBacklink(
+  repoPath: string,
+  admin: string,
+  checkoutPath: string,
+  relativeLinks: boolean,
+): Promise<void> {
+  const realAdmin = await realOrSame(admin);
+  const dotGit = join(await realOrSame(checkoutPath), '.git');
+  const linked = async (): Promise<boolean> => {
+    // A relative backlink is relative to the admin entry's real path, as Git reads it.
+    const backlink = await readFile(join(realAdmin, 'gitdir'), 'utf8').catch(
+      () => null,
+    );
+    return (
+      backlink !== null &&
+      (await realOrSame(resolve(realAdmin, backlink.replace(/\r?\n$/, '')))) ===
+        (await realOrSame(dotGit)) &&
+      (await pointerNamesAdmin(checkoutPath, admin))
+    );
+  };
+  if (await linked()) return;
+  // Only an entry of this repository's own `worktrees/` is ever rewritten.
+  const commonDir = await runGit(
+    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    repoPath,
+    { timeoutMs: WORKTREE_GIT_TIMEOUT_MS },
+  ).catch(() => null);
+  const ours =
+    commonDir !== null &&
+    dirname(realAdmin) === (await realOrSame(join(commonDir, 'worktrees')));
+  // Git computes relative links between real paths and writes them with forward slashes.
+  const written = (from: string, to: string): string =>
+    (relativeLinks ? relative(from, to) : to).split(sep).join('/');
+  if (ours) {
+    await replaceFile(
+      dotGit,
+      `gitdir: ${written(dirname(dotGit), realAdmin)}\n`,
+    )
+      .then(() =>
+        replaceFile(
+          join(realAdmin, 'gitdir'),
+          `${written(realAdmin, dotGit)}\n`,
+        ),
+      )
+      .catch(() => undefined);
+  }
+  if (!(await linked())) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      'A moved worktree and its Git admin entry still do not name each other; `git worktree repair` can fix it.',
+      { checkoutPath },
+    );
+  }
+}
+
+async function isMissingPath(path: string): Promise<boolean> {
+  return lstat(path).then(
+    () => false,
+    (error: unknown) => Reflect.get(Object(error), 'code') === 'ENOENT',
+  );
+}
+
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
@@ -4082,13 +4301,27 @@ async function removeWorktreeWithoutLock(
   );
   const removeCheckout = async (): Promise<void> => {
     await removeWindowsWorktreeReparsePoints(worktreePath);
+    // Git resolves a relative path against repoPath, its working directory.
+    const checkoutPath = resolve(repoPath, worktreePath);
+    const admin = await worktreeAdminDir(checkoutPath);
     await runGit(
       ['worktree', 'remove', '--force', '--', worktreePath],
       repoPath,
       {
         timeoutMs: getWorktreeDeleteTimeoutMs(),
       },
-    );
+    ).catch(async (error: unknown) => {
+      // A Git that removed the checkout during a timeout's helper walk still reports the timeout.
+      // Git deletes the checkout, then its admin entry: both gone means it finished.
+      const removed =
+        Reflect.get(Object(error), 'killed') === true &&
+        admin !== null &&
+        (await isMissingPath(checkoutPath)) &&
+        (await isMissingPath(admin));
+      if (!removed) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    });
   };
   if (hostOperatingSystem() !== 'linux') {
     await removeCheckout();
@@ -4131,9 +4364,11 @@ export async function withWorktreeRemovalLock<T>(
 
 export async function getWorktreeTopLevel(
   worktreePath: string,
+  options: { signal?: AbortSignal } = {},
 ): Promise<string> {
   return runGit(['rev-parse', '--show-toplevel'], worktreePath, {
     timeoutMs: WORKTREE_GIT_TIMEOUT_MS,
+    ...(options.signal && { signal: options.signal }),
   });
 }
 
@@ -4142,12 +4377,49 @@ export async function moveWorktree(
   oldPath: string,
   newPath: string,
 ): Promise<void> {
+  // Git resolves relative paths against repoPath, its working directory; the checks below must too.
+  const from = resolve(repoPath, oldPath);
+  const to = resolve(repoPath, newPath);
+  // The admin entry names this checkout, so a failed move's outcome can be judged without `worktree list`.
+  const pointer = await readGitPointer(from);
+  const admin =
+    pointer === null ? null : resolve(await realOrSame(from), pointer);
+  const relativeLinks = pointer !== null && !isAbsolute(pointer);
+  // A checkout with its own `.git` directory takes the unregistered rename below; anything else is refused unmoved.
+  if (
+    admin === null &&
+    !(await stat(join(from, '.git')).then(
+      (entry) => entry.isDirectory(),
+      () => false,
+    ))
+  ) {
+    throw new Error(
+      `Cannot move ${oldPath}: its .git pointer could not be read.`,
+    );
+  }
+  // Git moves into an existing directory (as newPath/<name>), never onto it: a checkout found at a
+  // destination that existed before Git ran was not put there by this move.
+  const destinationExisted = !(await isMissingPath(to));
   try {
     await runGit(['worktree', 'move', '--', oldPath, newPath], repoPath, {
       timeoutMs: WORKTREE_GIT_TIMEOUT_MS,
     });
     return;
   } catch (error) {
+    // Git renames the checkout, then rewrites its backlink and `.git` pointer; a timeout's walk or a failed
+    // write can end it in between. The rename is atomic: this checkout at newPath, and no longer at oldPath
+    // (which something may have recreated since), means it moved. A relative pointer Git has not rewritten
+    // yet still resolves from the old location; one naming another entry, or both paths naming it, never counts.
+    if (
+      admin !== null &&
+      !destinationExisted &&
+      ((await pointerNamesAdmin(to, admin)) ||
+        (await pointerNamesAdmin(to, admin, from))) &&
+      !(await pointerNamesAdmin(from, admin))
+    ) {
+      await repairWorktreeBacklink(repoPath, admin, to, relativeLinks);
+      return;
+    }
     const gitStillRecognizesOldPath = await isRegisteredWorktreePath(
       repoPath,
       oldPath,
@@ -4468,6 +4740,47 @@ export async function buildChangedFilesList(
   return Array.from(changedFiles.values()).sort((left, right) =>
     left.path.localeCompare(right.path),
   );
+}
+
+/**
+ * The paths Changed Files lists, without counting lines or reading untracked
+ * files: a remote diff's first gate (CAN-8720). `committed` adds the paths
+ * committed since the merge base with that base branch.
+ */
+export async function listedChangePaths(
+  worktreePath: string,
+  committed: { baseBranch: string | undefined } | null,
+): Promise<Set<string>> {
+  const git = (args: string[]): Promise<string> =>
+    runGit(['-c', 'core.quotePath=false', ...args], worktreePath).catch(
+      () => '',
+    );
+  const renames = ['--name-status', '--find-renames', '--find-copies'];
+  const [statusOutput, untrackedOutput, unmergedOutput, mergeBase] =
+    await Promise.all([
+      git(['diff', 'HEAD', ...renames]),
+      git(['ls-files', '--others', '--exclude-standard']),
+      git(['ls-files', '--unmerged']),
+      committed && getMergeBaseForBranch(worktreePath, committed.baseBranch),
+    ]);
+  const files = await buildChangedFilesList(
+    worktreePath,
+    { statusOutput, numstatOutput: '', untrackedOutput, unmergedOutput },
+    () => Promise.resolve([]),
+  );
+  if (mergeBase)
+    files.push(
+      ...buildCommittedFilesList(
+        await git([
+          'diff',
+          ...renames,
+          '--end-of-options',
+          `${mergeBase}..HEAD`,
+        ]),
+        '',
+      ),
+    );
+  return new Set(files.map((file) => file.path));
 }
 
 export async function getCommittedFilesList(
@@ -4891,6 +5204,9 @@ async function readWorkingTreeEntry(
   filePath: string,
   { maxBytes = Number.POSITIVE_INFINITY, prefixBytes = 0 } = {},
 ): Promise<{ link: string } | { data: Buffer } | null> {
+  const pin = workingTreePin.getStore();
+  if (pin === 'absent') return null;
+  if (pin && filePath.split(/[\\/]/).some(isGitName)) return null;
   const fullPath = join(worktreePath, filePath);
   const [root, parent] = await Promise.all([
     realpath(worktreePath),
@@ -4898,7 +5214,12 @@ async function readWorkingTreeEntry(
   ]);
   if (parent !== root && !parent.startsWith(root + sep)) return null;
   const resolved = join(parent, basename(fullPath));
+  // A pinned read checks again the folder it opens from (CAN-8720).
+  if (pin && (await outsideOrGitMetadata(root, resolved).catch(() => true)))
+    return null;
   const entry = await lstat(resolved);
+  // The opened file must also be the one a pin names (below, `unchanged`).
+  if (pin && (entry.dev !== pin.dev || entry.ino !== pin.ino)) return null;
   // Read only what was checked: the same entry, its folder resolving to the
   // same place.
   const unchanged = async (now: {
@@ -4926,6 +5247,110 @@ async function readWorkingTreeEntry(
     return { data: prefix.subarray(0, bytesRead) };
   } finally {
     await file.close();
+  }
+}
+
+/** The entry a remote diff may read (`remoteReadPin`), or none at all. */
+export type WorkingTreePin = { dev: number; ino: number } | 'absent';
+const workingTreePin = new AsyncLocalStorage<WorkingTreePin>();
+
+/** Runs `read` so its working-tree reads open only the pinned entry. */
+export function withWorkingTreePin<T>(
+  pin: WorkingTreePin,
+  read: () => Promise<T>,
+): Promise<T> {
+  return workingTreePin.run(pin, read);
+}
+
+const isGitName = (name: string): boolean => name.toLowerCase() === '.git';
+const escapes = (rel: string): boolean =>
+  rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+const missingOrNull = (error: unknown): null => {
+  const code: unknown =
+    typeof error === 'object' && error ? Reflect.get(error, 'code') : '';
+  if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+  throw error;
+};
+
+/**
+ * Whether resolved `path` is outside `root` or reaches Git metadata below
+ * it: a segment named `.git`, or the same file as its folder's `.git`.
+ */
+/**
+ * Whether `dir` is laid out as a Git folder, whatever its name: a `HEAD`
+ * entry plus `objects`, `commondir` or `refs`, each of any type and links
+ * not followed. That covers every folder Git itself accepts (review 6).
+ */
+async function isGitFolder(dir: string): Promise<boolean> {
+  const present = await Promise.all(
+    ['HEAD', 'objects', 'commondir', 'refs'].map((name) =>
+      lstat(join(dir, name)).then(
+        () => true,
+        () => false,
+      ),
+    ),
+  );
+  return present[0] === true && present.slice(1).includes(true);
+}
+
+async function outsideOrGitMetadata(
+  root: string,
+  path: string,
+): Promise<boolean> {
+  const inside = relative(root, path);
+  if (escapes(inside) || (await isGitFolder(root))) return true;
+  let dir = root;
+  for (const name of inside === '' ? [] : inside.split(sep)) {
+    const [here, git] = await Promise.all([
+      stat(join(dir, name)),
+      stat(join(dir, '.git')).catch(() => null),
+    ]);
+    if (
+      isGitName(name) ||
+      (git && here.ino !== 0 && here.ino === git.ino && here.dev === git.dev)
+    )
+      return true;
+    dir = join(dir, name);
+    if (await isGitFolder(dir)) return true;
+  }
+  return false;
+}
+
+/**
+ * For a remote diff (CAN-8720): 'refused' when the resolved path is outside
+ * the repository, reaches Git metadata or can't be checked; else the entry
+ * to read, or 'absent' when nothing is there, checking the deepest existing
+ * folder and the missing names.
+ */
+export async function remoteReadPin(
+  repoPath: string,
+  filePath: string,
+): Promise<WorkingTreePin | 'refused'> {
+  const names = filePath.split(/[\\/]/);
+  const full = join(repoPath, filePath);
+  // No name on the typed or the resolved path may be `.git` (review 3).
+  if (names.length > 256 || names.some(isGitName)) return 'refused';
+  try {
+    const entry = await lstat(full).catch(missingOrNull);
+    let target = full;
+    if (entry === null) {
+      if (names.some((name) => name === '' || name === '..')) return 'refused';
+      while ((await lstat(target).catch(missingOrNull)) === null) {
+        target = dirname(target);
+        if (escapes(relative(repoPath, target))) return 'refused';
+      }
+    }
+    const root = await realpath(repoPath);
+    if (await outsideOrGitMetadata(root, await realpath(target)))
+      return 'refused';
+    if (entry === null) return 'absent';
+    // The typed path must still name the entry seen before the check.
+    const again = await lstat(full);
+    return again.dev === entry.dev && again.ino === entry.ino
+      ? { dev: entry.dev, ino: entry.ino }
+      : 'refused';
+  } catch {
+    return 'refused';
   }
 }
 

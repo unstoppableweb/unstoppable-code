@@ -9,6 +9,10 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { requestChatInterestRedeclare } from '@/lib/chat-interest/redeclare';
 import {
+  notePairedUnreadReconnect,
+  takePairedUnreadAwaitingAccount,
+} from '../paired-unread-holds';
+import {
   getPairedComputersApi,
   isOneWindowEnabled,
   subscribeOneWindowEnabled,
@@ -63,6 +67,9 @@ import {
 import {
   createPairedComputerChatBackendCore,
   type PairedApprovalResponse,
+  type PairedQuestionAnswer,
+  type PairedQueueActionRequest,
+  type PairedChatCreate,
   type PairedChatModelChange,
   type PairedChatModelSelectionMode,
   type PairedChatModeChange,
@@ -70,6 +77,8 @@ import {
   type PairedComputerChatBackendCore,
   type PairedReadStateOutcome,
   type PairedReadStateRequest,
+  type PairedMarkUnreadRequest,
+  type PairedReadStateResult,
 } from './paired-computer-chat-backend';
 import type {
   RemoteControlChatTabPluginSelections,
@@ -141,46 +150,55 @@ function reconcileDevicePendingApprovals(
   });
 }
 
+/**
+ * Reads a paired scope again past any read already out, as a reconnect
+ * does. Its loaded chats are marked stale once the read is under way, so a
+ * body-less snapshot starts paged catch-up instead of skipping their
+ * commits, and catch-up, which waits while the scope refreshes, can't run
+ * first and clear the mark (CAN-8698).
+ */
+export function recoverPairedChatScope(
+  projectId: string,
+  worktreeId: string,
+): void {
+  const api = tryChatStoreApi();
+  if (!api) return;
+  const key = chatScopeKey(projectId, worktreeId);
+  api.getState().recoverChatScopeAfterReconnect(projectId, worktreeId);
+  api.setState((state) => {
+    const wc = state.worktreeChats[key];
+    if (!wc) return state;
+    let tabsChanged = false;
+    const tabs = wc.tabs.map((tab) => {
+      if (tab.transcriptLoaded === false || tab.transcriptStale === true) {
+        return tab;
+      }
+      tabsChanged = true;
+      return { ...tab, transcriptStale: true as const };
+    });
+    if (!tabsChanged) return state;
+    return {
+      worktreeChats: { ...state.worktreeChats, [key]: { ...wc, tabs } },
+    };
+  });
+  // Clear prior failed catch-up entries for already-stale tabs so focused
+  // chats retry transcript catch-up once the scope refresh settles.
+  clearFailedStaleChatCatchUpForScope(projectId, worktreeId);
+}
+
 function handleDeviceReconnectedInStore(
   deviceId: string,
   scopes: readonly ChatGetStateRequest[],
 ): void {
   clearDeviceApprovalDefaultsCache(deviceId);
-  const api = tryChatStoreApi();
-  if (!api) return;
-  // Mark loaded tabs on this computer stale before refreshing so body-less
-  // snapshots trigger paged catch-up without losing or duplicating messages.
-  api.setState((state) => {
-    let nextWorktreeChats: typeof state.worktreeChats | null = null;
-    for (const scope of scopes) {
-      const key = chatScopeKey(scope.projectId, scope.worktreeId);
-      const wc = state.worktreeChats[key];
-      if (!wc) continue;
-      let tabsChanged = false;
-      const tabs = wc.tabs.map((tab) => {
-        if (tab.transcriptLoaded === false || tab.transcriptStale === true) {
-          return tab;
-        }
-        tabsChanged = true;
-        return { ...tab, transcriptStale: true as const };
-      });
-      if (!tabsChanged) continue;
-      nextWorktreeChats ??= { ...state.worktreeChats };
-      nextWorktreeChats[key] = { ...wc, tabs };
-    }
-    return nextWorktreeChats ? { worktreeChats: nextWorktreeChats } : state;
-  });
-
+  if (!tryChatStoreApi()) return;
   for (const scope of scopes) {
     const parsed = pairedComputerAddress(scope.projectId);
     if (parsed === null || parsed.deviceId !== deviceId) continue;
-    api
-      .getState()
-      .recoverChatScopeAfterReconnect(scope.projectId, scope.worktreeId);
-    // Clear prior failed catch-up entries for already-stale tabs so focused
-    // chats retry transcript catch-up once the reconnect scope refresh settles.
-    clearFailedStaleChatCatchUpForScope(scope.projectId, scope.worktreeId);
+    recoverPairedChatScope(scope.projectId, scope.worktreeId);
   }
+  // A Mark as unread the dropped session lost waits for this resync.
+  notePairedUnreadReconnect(deviceId);
 }
 
 /** A rehydrate skipped while the account was unconfirmed, owed on confirmation. */
@@ -303,8 +321,10 @@ function closeOpenPairedChat(
   if (dropFrom !== 'none') {
     // An unpaired computer's reads already on their way install nothing,
     // their failures included.
-    if (typeof dropFrom !== 'string')
+    if (typeof dropFrom !== 'string') {
       advancePairedDeviceReadFence(dropFrom.deviceId);
+      core?.forgetDevice(dropFrom.deviceId);
+    }
     if (dropFrom === 'every-computer') {
       // History, links and reads from the old account open and install
       // nothing (this advances the read fence too).
@@ -468,6 +488,9 @@ function ensureLifecycleSubscriptions(): void {
   // The same account confirmed: pushes held meanwhile replay in order.
   subscribePairedAccountConfirmed(() => {
     core?.releaseHeldUpdates();
+    // A Mark as unread whose read waited out the account check (CAN-8662).
+    for (const scope of takePairedUnreadAwaitingAccount())
+      recoverPairedChatScope(scope.projectId, scope.worktreeId);
     // One Window came back on while the account was being checked.
     if (rehydrateDeferred && isOneWindowEnabled())
       rehydrateTrackedPairedScopes();
@@ -608,6 +631,7 @@ const PAIRED_ACCOUNT_SETTLE_TIMEOUT_MS = 10_000;
 
 export {
   PairedAccountCheckTimeoutError,
+  PairedQuestionAnswerRefusedError,
   PairedSendStoppedError,
 } from './paired-computer-chat-backend';
 
@@ -633,6 +657,14 @@ export function dispatchPairedReadState(
   return getCore().dispatch.acknowledgeReadState(fence, req);
 }
 
+/** Marks a paired chat unread there, under the fence of the click (CAN-8515). */
+export function dispatchPairedMarkUnread(
+  fence: PairedFenceToken,
+  req: PairedMarkUnreadRequest,
+): Promise<PairedReadStateResult> {
+  return getCore().dispatch.markUnread(fence, req);
+}
+
 /**
  * Answers a paired computer's tool approval (CAN-8566), under the fence of
  * the person's press. Resolves whether that computer settled it.
@@ -642,6 +674,29 @@ export function dispatchPairedApprovalResponse(
   req: PairedApprovalResponse,
 ): Promise<boolean> {
   return getCore().dispatch.respondApproval(fence, req);
+}
+
+/**
+ * Answers a paired computer's question (CAN-8566), under the fence of the
+ * person's press. Rejects with that computer's reason when it refuses.
+ */
+export function dispatchPairedQuestionAnswer(
+  fence: PairedFenceToken,
+  req: PairedQuestionAnswer,
+): Promise<void> {
+  return getCore().dispatch.answerQuestion(fence, req);
+}
+
+/**
+ * Cancels, steers or moves a paired computer's queued row (CAN-8532), under
+ * the fence of the person's press. Rejects with that computer's reason when
+ * it refuses.
+ */
+export function dispatchPairedQueueAction(
+  fence: PairedFenceToken,
+  req: PairedQueueActionRequest,
+): Promise<void> {
+  return getCore().dispatch.queueAction(fence, req);
 }
 
 /** Stops a paired computer's turn, under the fence of the Stop press. */
@@ -713,6 +768,17 @@ export function readPairedComputerPluginCatalog(
 }
 
 /**
+ * Starts a new chat on a paired computer (CAN-8567), under the fence of the
+ * person's New chat.
+ */
+export function createPairedComputerChat(
+  fence: PairedFenceToken,
+  req: PairedChatCreate,
+): Promise<ChatCommandResult> {
+  return getCore().dispatch.createChat(fence, req);
+}
+
+/**
  * Waits, while this window is confirming the signed-in account, until the
  * check settles (CAN-8345); `false` if it doesn't within the bound.
  */
@@ -723,6 +789,12 @@ export function waitForPairedAccountConfirmation(): Promise<boolean> {
 /** The singleton paired-computer chat backend for the main renderer window. */
 export function pairedComputerChatBackend(): ChatBackend {
   return getCore().backend;
+}
+
+/** Only the person's open or Retry calls this, never a background read. */
+export function reopenPairedSession(projectId: string): void {
+  const deviceId = pairedComputerAddress(projectId)?.deviceId;
+  if (deviceId !== undefined) core?.reopenEndedDevice(deviceId);
 }
 
 /** Declares focused/warm chat interest for paired computers (one-window mode). */

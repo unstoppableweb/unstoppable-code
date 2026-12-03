@@ -43,10 +43,11 @@ import {
   type ScriptRunGroupStop,
   type ScriptRunWriterFence,
   type ScriptRunWriterState,
-  scriptRunGroupRemains,
   stopScriptRunChild,
   listScriptRunGroup,
   forceStopScriptRunGroup,
+  identifyScriptRunChild,
+  reapScriptRunChild,
 } from '@canopy/core-runtime/node/script/execution';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
@@ -189,77 +190,10 @@ export function daemonScriptRunWriterFence(
         return 'unverifiable';
       }
     },
-    identifyChild: async (pid): Promise<ScriptRunChild | null> => {
-      let found = await supervision.identifyProcess?.({ pid });
-      // A child read between fork and exec still runs this executable; read
-      // it again once it runs its own, for at most a second.
-      for (
-        let attempt = 0;
-        attempt < 10 &&
-        found?.state === 'running' &&
-        found.executablePath === process.execPath;
-        attempt += 1
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        found = await supervision.identifyProcess?.({ pid });
-      }
-      if (found?.state === 'running')
-        return {
-          pid,
-          processGroupId: found.processGroupId,
-          startIdentity: found.startIdentity,
-          executablePath: found.executablePath,
-        };
-      // An unreadable identity still records the PID: a restart then reports
-      // the run orphaned while it runs, and never reaps it.
-      return found?.state === 'absent' ? null : { pid };
-    },
-    reapChild: async (child, options): Promise<ScriptRunChildReap> => {
-      if (!supervision.identifyProcess) {
-        const seen = await supervision.inspectProcess({ pid: child.pid });
-        return seen.state === 'absent' ? 'gone' : 'unproven';
-      }
-      const found = await supervision.identifyProcess({ pid: child.pid });
-      // A recorded leader that exited while its group lives on leaves the
-      // run orphaned: those processes may be the run's, and are not proven.
-      if (found.state === 'absent')
-        return child.processGroupId !== undefined &&
-          scriptRunGroupRemains(child.processGroupId)
-          ? 'unproven'
-          : 'gone';
-      // Another start identity holds the PID: the recorded process ended,
-      // so the run is lost, with nothing signalled.
-      if (
-        found.state === 'running' &&
-        child.startIdentity !== undefined &&
-        found.startIdentity !== child.startIdentity
-      )
-        return child.processGroupId !== undefined &&
-          scriptRunGroupRemains(child.processGroupId)
-          ? 'unproven'
-          : 'gone';
-      if (
-        found.state !== 'running' ||
-        child.startIdentity === undefined ||
-        child.processGroupId === undefined ||
-        child.executablePath === undefined ||
-        found.processGroupId !== child.processGroupId ||
-        found.executablePath !== child.executablePath
-      )
-        return 'unproven';
-      // A proven run another host started is left running (CAN-7517).
-      if (options?.signal === false) return 'unproven';
-      try {
-        process.kill(-child.processGroupId, 'SIGKILL');
-      } catch (error) {
-        const code: unknown =
-          typeof error === 'object' && error !== null
-            ? Reflect.get(error, 'code')
-            : undefined;
-        return code === 'ESRCH' ? 'gone' : 'unproven';
-      }
-      return 'reaped';
-    },
+    identifyChild: (pid): Promise<ScriptRunChild | null> =>
+      identifyScriptRunChild(pid, supervision),
+    reapChild: (child, options): Promise<ScriptRunChildReap> =>
+      reapScriptRunChild(child, options, supervision),
     // Never a signal by PID alone (CAN-7520).
     refusesUnidentifiedStop: true,
     // A Stop ends only a run the daemon started.

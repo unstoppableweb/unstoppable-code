@@ -197,7 +197,7 @@ import {
   noteCodeReviewTurnEnd,
   noteCodeReviewTurnStart,
   noteWorktreeActivityForCodeReview,
-} from './code-review-scheduler';
+} from '../canopy-runtime/core-review-scheduler';
 import {
   captureTurnEndAndDiffs,
   captureTurnStart,

@@ -13,6 +13,8 @@ import {
   QueuedMessageActions,
   QueuedMessageContent,
   QueuedWatcherRow,
+  queuedMessageHeldElsewhereReason,
+  type QueuedMessageHeldOn,
 } from '@canopy/ui-shared';
 import { ScheduleIcon } from '@canopy/ui-shared/icons';
 import {
@@ -97,6 +99,8 @@ interface QueuedMessageBubbleProps {
    * route actions to the automation handlers instead of the chat queue.
    */
   scheduled?: ScheduledMessageBubbleDescriptor;
+  /** This desktop controls the computer holding the row (CAN-7947). */
+  heldOn?: QueuedMessageHeldOn;
 }
 
 export const QueuedMessageBubble = memo(function QueuedMessageBubble({
@@ -115,6 +119,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   turnPhase,
   anyEditing = false,
   scheduled,
+  heldOn,
 }: QueuedMessageBubbleProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
   const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
@@ -204,12 +209,17 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
       Boolean(onEdit) &&
       message.queuedHookQueueId === undefined &&
       !anyEditing;
+  // Only the computer holding the row can send it (CAN-7947).
+  const heldElsewhere = isScheduled
+    ? undefined
+    : queuedMessageHeldElsewhereReason(message.waitingReason, heldOn);
+  const canSendHere = canForce && heldElsewhere === undefined;
   const showInterrupt = isScheduled
     ? true
-    : !message.pendingSend && Boolean(canForce && onForce) && !anyEditing;
+    : !message.pendingSend && Boolean(canSendHere && onForce) && !anyEditing;
   // The scheduled variant keeps its own Interrupt (run now) action.
-  const showRetry = !isScheduled && canForce && Boolean(onRetry);
-  const showRunNow = !isScheduled && canForce && Boolean(onRunNow);
+  const showRetry = !isScheduled && canSendHere && Boolean(onRetry);
+  const showRunNow = !isScheduled && canSendHere && Boolean(onRunNow);
 
   const footer = (
     <QueuedMessageActions
@@ -220,6 +230,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
       onInterrupt={showInterrupt ? handleForce : undefined}
       onRetry={showRetry ? handleRetry : undefined}
       onRunNow={showRunNow ? handleRunNow : undefined}
+      runNowUnavailableReason={heldElsewhere}
       // Like Retry, only the head row explains a hold.
       retryBlockedReason={
         !isScheduled && canForce ? message.retryBlockedReason : undefined
@@ -344,6 +355,10 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
               }
               reason={isScheduled ? undefined : message.reason}
               waitingReason={isScheduled ? undefined : message.waitingReason}
+              {...(!isScheduled && message.heldRemoteSenderLabel
+                ? { senderLabel: message.heldRemoteSenderLabel }
+                : {})}
+              {...(!isScheduled && heldOn ? { heldOn } : {})}
             >
               {isScheduled ? (
                 // Keep the sent bubble's clamp for long scheduled prompts.

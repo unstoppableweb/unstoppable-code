@@ -29,7 +29,7 @@ export function asWriteScopeError(error: unknown): unknown {
   );
 }
 
-/** Trusted roots; admission stays closed until split locks and holds are shared. */
+/** Trusted roots; the core's mutation fence admits each write before it reaches here. */
 export function createDaemonFilesystemWriteHost(
   resolveScope: FilesystemScopeResolver,
 ): FilesystemEntryMutationHost {
@@ -55,13 +55,8 @@ export function createDaemonFilesystemWriteHost(
     os: hostPlatformOperatingSystem(),
     roots,
     assertMutable: async (scope) => {
+      // Admission is the core's mutation fence (CAN-4730 E2-G); this checks the root.
       await roots(scope);
-      // Split locks, Auto Delete reservations and activity still live in Electron.
-      throw new CanopyOperationError({
-        kind: 'failed_precondition',
-        message: 'Filesystem write admission is not available in this host.',
-        retry: { kind: 'never' },
-      });
     },
   };
 }

@@ -153,6 +153,11 @@ export interface AppAdvisorStore {
       readonly chatId?: string;
       /** One of this Bot's Tasks to open instead of its Primary. */
       readonly workEntryId?: string;
+      /**
+       * Opens this Bot's settings, as the Bot page header's gear does
+       * (CAN-7405); the window keeps the Bot it shows.
+       */
+      readonly openSettings?: boolean;
     },
   ) => void;
   /** Turns the floating chat into the Orchestrator page in the main window. */
@@ -227,12 +232,26 @@ function rememberCachedQuestionAnswer(
 }
 
 /**
- * Clears App Advisor unread across every hydrated `app-advisor/<worktreeId>`
- * chat slice when the App Advisor window is focused. The chat-store helper's
- * `__chatStoreSurface` guard decides whether each clear is durable: the App
- * Advisor renderer issues the canonical read command; the main renderer only
- * updates its in-memory mirror so the Sidebar amber treatment drops
- * immediately.
+ * The Bots whose chats a focused App Advisor window has in view: the
+ * Orchestrator always, and the custom Bot this renderer shows (CAN-8640).
+ * The main renderer shows no custom Bot, so there it is the Orchestrator.
+ */
+function botProjectIdsReadOnFocus(): readonly string[] {
+  const shown = activeBotProjectId();
+  return shown === APP_ADVISOR_PROJECT_ID
+    ? [APP_ADVISOR_PROJECT_ID]
+    : [APP_ADVISOR_PROJECT_ID, shown];
+}
+
+/**
+ * Clears unread across every hydrated `<bot project>/<worktreeId>` chat slice
+ * of {@link botProjectIdsReadOnFocus} when the App Advisor window is focused.
+ * A Bot chat's canonical unread clears only by this read command, never by a
+ * new turn, so without it a chat stays unread and its next replies raise no
+ * alert. The chat-store helper's `__chatStoreSurface` guard decides whether
+ * each clear is durable: the App Advisor renderer issues the canonical read
+ * command; the main renderer only updates its in-memory mirror so the
+ * Sidebar amber treatment drops immediately.
  */
 function markAppAdvisorReadIfFocused(focused: boolean): void {
   if (!focused && !useNavigationStore.getState().appAdvisorFocused) {
@@ -240,15 +259,24 @@ function markAppAdvisorReadIfFocused(focused: boolean): void {
   }
 
   const chatStore = useChatStore.getState();
-  // Default Bot only: the Orchestrator popout clears its own hydrated chat keys.
-  const prefix = `${APP_ADVISOR_PROJECT_ID}/`;
-  for (const key of Object.keys(chatStore.worktreeChats)) {
-    if (!key.startsWith(prefix)) continue;
-    const worktreeId = key.slice(prefix.length);
-    chatStore.markTargetRead(APP_ADVISOR_PROJECT_ID, worktreeId, {
-      allTabs: true,
-    });
+  for (const projectId of botProjectIdsReadOnFocus()) {
+    const prefix = `${projectId}/`;
+    for (const key of Object.keys(chatStore.worktreeChats)) {
+      if (!key.startsWith(prefix)) continue;
+      chatStore.markTargetRead(projectId, key.slice(prefix.length), {
+        allTabs: true,
+      });
+    }
   }
+}
+
+/**
+ * Re-applies the focus read for chats that arrive while the window already
+ * has focus: a Bot the window switches to, or a Bot chat that loads after
+ * the focus (`useShownBotReadWhileFocused`).
+ */
+export function markShownBotReadIfFocused(): void {
+  markAppAdvisorReadIfFocused(false);
 }
 
 /**
@@ -346,6 +374,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       appAdvisorOpen: state.open,
       appAdvisorFocused: state.open && state.focused,
       appAdvisorMainWindowOpen: mainWindowOpen,
+      appAdvisorLayout: layout,
       appAdvisorMainWindowDownCount: mainWindowOpen
         ? nav.appAdvisorMainWindowDownCount
         : nav.appAdvisorMainWindowDownCount + 1,
@@ -544,6 +573,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       ...(options.workEntryId === undefined
         ? {}
         : { workEntryId: options.workEntryId }),
+      ...(options.openSettings === true ? { openSettings: true } : {}),
     };
     if (options.docked) {
       get().openDocked({ botId, ...context, ...selection });
@@ -551,7 +581,9 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     }
     // Opening the Bot alone focuses its composer, as a bare open does.
     const opensBotOnly =
-      options.chatId === undefined && options.workEntryId === undefined;
+      options.chatId === undefined &&
+      options.workEntryId === undefined &&
+      options.openSettings !== true;
     void window.api.appAdvisor
       .openWindow({
         botId,

@@ -1,6 +1,10 @@
 import { isUtf8 } from 'node:buffer';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import {
+  installDetectedPlansPathResolver,
+  parseDetectedPlansFile,
+} from '@canopy/core-runtime/node/plans';
 import type {
   DetectedPlanEntry,
   DetectedPlanStatus,
@@ -8,7 +12,11 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { writeFileAtomically } from './atomic-file';
 import { resolveDetectedPlansFilePath } from './resolve-worktree';
-import { isErrnoException, isRecord } from './type-guards';
+import { isErrnoException } from './type-guards';
+
+export { readDetectedPlans } from '@canopy/core-runtime/node/plans';
+
+installDetectedPlansPathResolver(resolveDetectedPlansFilePath);
 
 /**
  * Per-file write queue that serializes read-modify-write operations on the same
@@ -32,48 +40,6 @@ async function withFileLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
       writeLocks.delete(key);
     }
   }
-}
-
-function isDetectedPlanStatus(value: unknown): value is DetectedPlanStatus {
-  return value === 'detected' || value === 'dismissed' || value === 'imported';
-}
-
-function isDetectedPlanEntry(value: unknown): value is DetectedPlanEntry {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    typeof value.id === 'string' &&
-    typeof value.sourceRepoId === 'string' &&
-    typeof value.sourceFilePath === 'string' &&
-    isDetectedPlanStatus(value.status) &&
-    typeof value.bannerSeen === 'boolean' &&
-    typeof value.detectedInChatId === 'string' &&
-    typeof value.detectedAt === 'string' &&
-    (value.importedPlanId === undefined ||
-      typeof value.importedPlanId === 'string')
-  );
-}
-
-function isDetectedPlansFile(value: unknown): value is DetectedPlansFile {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    value.version === 1 &&
-    Array.isArray(value.entries) &&
-    value.entries.every((entry) => isDetectedPlanEntry(entry))
-  );
-}
-
-function parseDetectedPlansFile(raw: string): DetectedPlansFile {
-  const parsed: unknown = JSON.parse(raw);
-  if (!isDetectedPlansFile(parsed)) {
-    throw new Error('Invalid or unsupported detected-plan state');
-  }
-  return parsed;
 }
 
 async function readDetectedPlansFileForMutation(
@@ -115,23 +81,6 @@ async function writeDetectedPlansFile(
     encoding: 'utf8',
     mode: 0o600,
   });
-}
-
-export async function readDetectedPlans(
-  projectId: string,
-  worktreeId: string,
-): Promise<DetectedPlanEntry[]> {
-  try {
-    const raw = await readFile(
-      resolveDetectedPlansFilePath(projectId, worktreeId),
-      'utf8',
-    );
-    const file = parseDetectedPlansFile(raw);
-    return file.entries;
-  } catch {
-    // Display fallback must never become the basis for a mutation.
-    return [];
-  }
 }
 
 /**

@@ -88,8 +88,10 @@ import {
 } from '../canopy-runtime/core-chat-command-adapter';
 import {
   remoteBridgeCommitGuard,
+  remoteBridgeHoldOwner,
   remoteBridgeIsOneWindow,
 } from '../remote-control/host/bridge-window';
+import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
 import {
   isOneWindowCreateTargetActive,
   isOneWindowCreateTargetRegistered,
@@ -3676,6 +3678,13 @@ export function registerChatStateHandlers(
       // (`remoteController`, CAN-7865).
       const oneWindow = remoteBridgeIsOneWindow(event.sender);
       const canCommit = remoteBridgeCommitGuard(event.sender);
+      const remoteSenderLabel = canCommit
+        ? remoteBridgeSenderLabel(event.sender)
+        : undefined;
+      // Its session owns the edit holds it takes (CAN-8548).
+      const remoteHoldOwner = canCommit
+        ? remoteBridgeHoldOwner(event.sender)
+        : undefined;
       // A new tab in a Bot project needs an active Bot and a Work Entry of
       // its own (CAN-7400 F1, F2), for this computer's windows and Remote
       // Control alike. The Primary scope's one tab is provisioned by the host.
@@ -3728,9 +3737,13 @@ export function registerChatStateHandlers(
               : {
                   executionOptions: {
                     remoteController: true,
+                    oneWindowController: true,
                     // A send or answer here is that computer's input
-                    // (CAN-8335).
+                    // (CAN-8335), named from this computer's pairing record
+                    // (CAN-7947).
                     remoteInput: true,
+                    ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
+                    ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
                     canCommitSend: canCommit,
                     canCommitSettings: canCommit,
                     canCommitCreate: isCreate
@@ -3782,6 +3795,8 @@ export function registerChatStateHandlers(
                     : {
                         remoteController: true,
                         remoteInput: true,
+                        ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
+                        ...(remoteHoldOwner ? { remoteHoldOwner } : {}),
                         canCommitSend: canCommit,
                         canCommitCreate: canCommit,
                         canCommitSettings: canCommit,

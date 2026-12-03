@@ -1,4 +1,23 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  CORE_VAULT_QUERY_DEFINITIONS,
+  VaultEntryListResultSchema,
+  VaultEntryMetadataSchema,
+} from '@canopy/protocol/canopy-core';
+import type { VaultRepository } from '../../../vault/contracts';
+import { createMemoryVaultRepository } from '../../../vault/testing';
+import { createFakeSecretProtection } from '../../../platform/testing/fake-secret-protection';
+import { createDaemonVault } from '../daemon-vault';
+import {
+  createRemoteControlDeviceKeyPorts,
+  readRemoteControlDeviceKey,
+  REMOTE_CONTROL_DEVICE_KEY_FAMILY,
+  REMOTE_CONTROL_DEVICE_KEY_SLOT,
+} from '../remote-control-device-key';
 import {
   createResumableMigrationModule,
   type MigrationModuleOptions,
@@ -26,12 +45,18 @@ import {
   parseMigrationLauncherFrame,
 } from '../migration-protocol';
 import {
+  COPY_SLOT,
+  copyImportRequest,
+  copySlotFixture,
+  type CopySlotFixture,
+  deviceKey,
   migrationFixture,
   importRequest,
   migrationIdentity,
   type MigrationFixture,
 } from '../repository/__tests__/migration-fixtures';
 import {
+  recordingSecureFiles,
   storeFolder,
   writeTestHeader,
   type StoreFolder,
@@ -610,6 +635,25 @@ describe('P2 resumable protocol over P1 durable storage (inert)', () => {
       issued: false,
       reason: 'slot-unavailable',
     });
+  });
+  it('catalogs the Remote Control device key on every host and never offers it (CAN-8407)', async () => {
+    expect(
+      MIGRATION_SLOTS_AT_PIN.find(
+        (slot) => slot.id === 'remote-control-device-key',
+      ),
+    ).toEqual({
+      id: 'remote-control-device-key',
+      platforms: ['darwin', 'win32', 'linux'],
+      copy: true,
+    });
+    const f = moduleFixture();
+    for (const os of ['darwin', 'win32', 'linux'] as const) {
+      const module = createResumableMigrationModule({ ...f.options, os });
+      expect(
+        await module.issue(f.channel, 'remote-control-device-key'),
+      ).toMatchObject({ issued: false });
+    }
+    expect(f.fixture.migration.read().attempts).toHaveLength(0);
   });
   it('never offers any allowlisted family on Linux', async () => {
     const f = moduleFixture();
@@ -1429,4 +1473,607 @@ it('P7 preflight shares presentation/expiry/reentrancy admission without consumi
   f.reenter(() => f.registry.reportAmbiguity('preflight-reentrancy'));
   expect(f.registry.preflight(f.offer.sessionId, p).accepted).toBe(false);
   expect(f.registry.get(f.offer.sessionId)?.released).toBe(false);
+});
+
+const DEVICE_KEY = Buffer.from('test-only-remote-control-device-key-pkcs8');
+
+async function seedDeviceKey(
+  memory: ReturnType<typeof createMemoryVaultRepository>,
+  family: string,
+  key: string,
+  material: Uint8Array = DEVICE_KEY,
+): Promise<void> {
+  const outcome = await memory.writer(family).put({
+    entryId: null,
+    expectedRevision: null,
+    family,
+    label: 'Remote Control device key',
+    material,
+    expiresAt: null,
+    idempotencyKey: key,
+  });
+  expect(outcome).toMatchObject({ kind: 'committed' });
+}
+
+/** A repository whose reads report what a locked or uncertain vault would. */
+function withGet(
+  repository: VaultRepository,
+  get: VaultRepository['get'],
+): VaultRepository {
+  return {
+    get,
+    list: () => repository.list(),
+    admit: (pin) => repository.admit(pin),
+    status: () => repository.status(),
+  };
+}
+
+describe('Remote Control device key custody (CAN-8407)', () => {
+  it('reads the one entry of its family, as a fresh copy', async () => {
+    const memory = createMemoryVaultRepository();
+    await seedDeviceKey(
+      memory,
+      'github-pat',
+      'other-family',
+      Buffer.from('not-it'),
+    );
+    await seedDeviceKey(memory, REMOTE_CONTROL_DEVICE_KEY_FAMILY, 'first');
+    const read = await readRemoteControlDeviceKey(memory.repository);
+    if (read.kind !== 'available') throw new Error(`read ${read.kind}`);
+    expect(Buffer.from(read.key)).toEqual(DEVICE_KEY);
+    const listed = (await memory.repository.list()).find(
+      (entry) => entry.family === REMOTE_CONTROL_DEVICE_KEY_FAMILY,
+    );
+    expect(read.pin).toEqual({
+      ref: listed?.ref,
+      revision: listed?.revision,
+    });
+    read.key.fill(0);
+    const again = await readRemoteControlDeviceKey(memory.repository);
+    if (again.kind !== 'available') throw new Error(`read ${again.kind}`);
+    expect(Buffer.from(again.key)).toEqual(DEVICE_KEY);
+  });
+
+  it('reports absence, and fails closed on two entries', async () => {
+    const memory = createMemoryVaultRepository();
+    await seedDeviceKey(memory, 'github-pat', 'other-family');
+    expect(await readRemoteControlDeviceKey(memory.repository)).toEqual({
+      kind: 'absent',
+    });
+    await seedDeviceKey(memory, REMOTE_CONTROL_DEVICE_KEY_FAMILY, 'first');
+    await seedDeviceKey(memory, REMOTE_CONTROL_DEVICE_KEY_FAMILY, 'second');
+    expect(await readRemoteControlDeviceKey(memory.repository)).toEqual({
+      kind: 'ambiguous',
+    });
+  });
+
+  it('passes a blocked read through and never treats an uncertain one as a key', async () => {
+    const memory = createMemoryVaultRepository();
+    await seedDeviceKey(memory, REMOTE_CONTROL_DEVICE_KEY_FAMILY, 'first');
+    const blocked = withGet(memory.repository, () =>
+      Promise.resolve({ kind: 'blocked', reason: 'locked' }),
+    );
+    expect(await readRemoteControlDeviceKey(blocked)).toEqual({
+      kind: 'blocked',
+      reason: 'locked',
+    });
+    const uncertain = withGet(memory.repository, () =>
+      Promise.resolve({ kind: 'unconfirmed', state: 'unconfirmed' }),
+    );
+    expect(await readRemoteControlDeviceKey(uncertain)).toEqual({
+      kind: 'unavailable',
+    });
+    const vanished = withGet(memory.repository, () =>
+      Promise.resolve({ kind: 'not_found', reason: 'deleted' }),
+    );
+    expect(await readRemoteControlDeviceKey(vanished)).toEqual({
+      kind: 'absent',
+    });
+  });
+
+  it('returns only metadata from the core.vault reads, even for this family', async () => {
+    const memory = createMemoryVaultRepository();
+    await seedDeviceKey(memory, REMOTE_CONTROL_DEVICE_KEY_FAMILY, 'first');
+    const [entry] = await memory.repository.list();
+    if (!entry) throw new Error('entry missing');
+    const read = await memory.repository.get(entry.ref);
+    // What core.vault.entry.get and .list may carry: the dispatcher validates
+    // their results against these schemas, which have no material field.
+    expect(CORE_VAULT_QUERY_DEFINITIONS['core.vault.entry.get'].result).toBe(
+      VaultEntryMetadataSchema,
+    );
+    expect(CORE_VAULT_QUERY_DEFINITIONS['core.vault.entry.list'].result).toBe(
+      VaultEntryListResultSchema,
+    );
+    const wire = JSON.stringify([
+      VaultEntryMetadataSchema.parse({ ...entry, ...read }),
+      VaultEntryListResultSchema.parse({
+        items: [{ ...entry, ...read }],
+        nextCursor: null,
+      }),
+    ]);
+    expect(wire).toContain(REMOTE_CONTROL_DEVICE_KEY_FAMILY);
+    for (const encoding of ['utf8', 'base64', 'base64url', 'hex'] as const)
+      expect(wire).not.toContain(DEVICE_KEY.toString(encoding));
+    expect(wire).not.toContain('material');
+  });
+
+  it('keeps the family reserved: the daemon vault issues no writer for it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rc-device-key-'));
+    const vault = createDaemonVault({
+      secureDataRoot: root,
+      platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+    });
+    try {
+      await expect(
+        vault.writer(REMOTE_CONTROL_DEVICE_KEY_FAMILY),
+      ).rejects.toMatchObject({
+        payload: {
+          code: 'core.vault.entry.writerRefused',
+          details: { reason: 'managed_family' },
+        },
+      });
+      expect(await vault.list()).toEqual([]);
+    } finally {
+      await vault.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ADR 7 copy slot over per-slot storage (CAN-8407, inert)', () => {
+  const COPY_DEFINITION = {
+    id: COPY_SLOT.id,
+    platforms: ['darwin'],
+    copy: true,
+  } as const;
+  interface CopyModuleFixture {
+    readonly f: CopySlotFixture;
+    readonly family: MigrationFamilyPorts;
+    readonly options: MigrationModuleOptions;
+    readonly module: ResumableMigrationModule;
+    readonly imports: jest.Mock;
+    readonly replaces: unknown[];
+    observe(generation: string): void;
+    send(
+      bytes: string,
+    ): Promise<MigrationSessionOutcome<MigrationImportResult>>;
+  }
+  type ImportRequest = Parameters<
+    NonNullable<MigrationFamilyPorts['importer']>['import']
+  >[0];
+  function copyModuleFixture(
+    useResult?: () => UseResult,
+    hooks: VaultPutHooks = {},
+  ): CopyModuleFixture {
+    const channel = {};
+    let observed: MigrationObservation = {
+      kind: 'present',
+      generation: 'device-id-1',
+    };
+    const f = copySlotFixture(store, hooks);
+    const replaces: unknown[] = [];
+    const imports = jest.fn(async (request: ImportRequest): Promise<void> => {
+      replaces.push(request.replace);
+      const result = await f.copyWriter.put({
+        ...copyImportRequest(
+          request.idempotencyKey,
+          'unused',
+          request.replace ?? undefined,
+        ),
+        material: request.value,
+      });
+      if (result.kind !== 'committed') throw new Error('Import failed');
+    });
+    const family: MigrationFamilyPorts = {
+      slot: COPY_SLOT.id,
+      snapshot: {
+        observe: jest.fn(() => Promise.resolve(observed)),
+        withGeneration: jest.fn(async (_source, run) => run(observed)),
+      },
+      importer: { import: imports },
+      use: {
+        use: jest.fn((request) =>
+          Promise.resolve(
+            useResult?.() ?? {
+              kind: 'used' as const,
+              receipt: {
+                id: `use-${request.generation}`,
+                pin: request.pin,
+                successorKeys: request.successorKeys,
+              },
+            },
+          ),
+        ),
+      },
+    };
+    const options: MigrationModuleOptions = {
+      admission: {
+        channel: (handle) => (handle === channel ? facts : null),
+        host: () => host,
+      },
+      storage: f.copy,
+      brand: 'canopy',
+      build: 'internal',
+      source,
+      os: 'darwin',
+      epoch: () => 1,
+      families: [family],
+      slots: [COPY_DEFINITION],
+    };
+    const module = createResumableMigrationModule(options);
+    return {
+      f,
+      family,
+      options,
+      module,
+      imports,
+      replaces,
+      observe: (generation: string): void => {
+        observed = { kind: 'present', generation };
+      },
+      async send(
+        bytes: string,
+      ): Promise<MigrationSessionOutcome<MigrationImportResult>> {
+        const issued = await module.issue(channel, COPY_SLOT.id);
+        // The enabled copy slot is offered.
+        expect(issued).toMatchObject({ issued: true });
+        if (!issued.issued) throw new Error('unreachable');
+        const value = Buffer.from(bytes);
+        const result = module.importSlot(
+          issued.offer.sessionId,
+          presentation(issued.offer, channel),
+          value,
+        );
+        if (!result.accepted) throw new Error('Not admitted');
+        const outcome = await result.outcome;
+        expect(value.every((byte) => byte === 0)).toBe(true);
+        return outcome;
+      },
+    };
+  }
+  function copyEntries(): ReturnType<VaultStore['listEntries']> {
+    return store.listEntries().filter((entry) => entry.family === COPY_SLOT.id);
+  }
+
+  it('ends at verified and never deletes the legacy source', async () => {
+    const c = copyModuleFixture();
+    expect(await c.send('key-generation-1')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    expect(await c.module.verify()).toMatchObject({ state: 'verified' });
+    expect(await c.module.deleteLegacy()).toEqual({ kind: 'unavailable' });
+    expect(c.f.copy.read().attempts[0]?.deletion).toBeNull();
+  });
+
+  it('answers a re-sent verified generation from the record and writes nothing', async () => {
+    const c = copyModuleFixture();
+    await c.send('key-generation-1');
+    await c.module.verify();
+    const [entry] = copyEntries();
+    expect(await c.send('key-generation-1')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'exists' },
+    });
+    expect(c.imports).toHaveBeenCalledTimes(1);
+    expect(copyEntries()).toEqual([entry]);
+    expect(c.f.copy.read().attempts).toHaveLength(1);
+  });
+
+  it('answers a lost reply before verification from the record and writes nothing', async () => {
+    const c = copyModuleFixture();
+    await c.send('key-generation-1');
+    expect(await c.send('key-generation-1')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'exists' },
+    });
+    expect(c.imports).toHaveBeenCalledTimes(1);
+    expect(c.f.copy.read().attempts[0]?.state).toBe('imported_unverified');
+  });
+
+  it.each(['re-minted', 'lost the bytes and re-minted'])(
+    'supersedes the old generation through a generation-checked replace when the launcher %s',
+    async () => {
+      const c = copyModuleFixture();
+      await c.send('key-generation-1');
+      await c.module.verify();
+      const [first] = copyEntries();
+      c.observe('device-id-2');
+      expect(await c.send('key-generation-2')).toMatchObject({
+        state: 'completed',
+        value: { kind: 'created' },
+      });
+      // The create carries no replace target; the new generation replaces
+      // the old entry at its committed revision.
+      expect(c.replaces).toEqual([
+        null,
+        {
+          ref: { vaultId: c.f.keys.vaultId, entryId: first?.entryId },
+          expectedRevision: first?.revision,
+        },
+      ]);
+      expect(copyEntries()).toMatchObject([
+        { entryId: first?.entryId, revision: (first?.revision ?? 0) + 1 },
+      ]);
+      expect(await c.module.verify()).toMatchObject({ state: 'verified' });
+      expect(
+        c.f.copy
+          .read()
+          .attempts.map((a) => [a.identity.generation, a.state, a.disposition]),
+      ).toEqual([
+        ['device-id-1', 'verified', 'cancelled'],
+        ['device-id-2', 'verified', 'committed'],
+      ]);
+    },
+  );
+
+  it('stays imported_unverified when the use check fails', async () => {
+    const c = copyModuleFixture(() => ({ kind: 'unavailable' }));
+    await c.send('key-generation-1');
+    expect(await c.module.verify()).toEqual({ kind: 'unresolved' });
+    expect(c.f.copy.read().attempts[0]?.state).toBe('imported_unverified');
+  });
+
+  /** The copy put's commit fails while `interrupted` says so. */
+  function interruptible(): { hooks: VaultPutHooks; resume(): void } {
+    let interrupted = true;
+    return {
+      hooks: {
+        holdPut: () =>
+          interrupted
+            ? Promise.reject(new Error('interrupted import'))
+            : Promise.resolve(),
+      },
+      resume: (): void => {
+        interrupted = false;
+      },
+    };
+  }
+
+  it('re-sends the same generation after a failed import and a restart, with no explicit reconcile', async () => {
+    const fault = interruptible();
+    const c = copyModuleFixture(undefined, fault.hooks);
+    expect(await c.send('key-generation-1')).not.toMatchObject({
+      state: 'completed',
+    });
+    // An uncertain session fences its generation for this process's life
+    // (migration-sessions), so the re-send comes from a restarted module.
+    expect(c.f.copy.read().attempts[0]?.disposition).toBe('accepted');
+    store.close();
+    store = await dir.opened();
+    const restarted = copyModuleFixture();
+    expect(await restarted.send('key-generation-1')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    expect(copyEntries()).toHaveLength(1);
+    expect(restarted.f.copy.read().attempts).toHaveLength(1);
+  });
+
+  it('imports a new generation after a failed import, with no explicit reconcile', async () => {
+    const fault = interruptible();
+    const c = copyModuleFixture(undefined, fault.hooks);
+    await c.send('key-generation-1');
+    fault.resume();
+    c.observe('device-id-2');
+    expect(await c.send('key-generation-2')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    expect(copyEntries()).toHaveLength(1);
+    expect(
+      c.f.copy
+        .read()
+        .attempts.map((a) => [a.identity.generation, a.disposition]),
+    ).toEqual([
+      ['device-id-1', 'cancelled'],
+      ['device-id-2', 'committed'],
+    ]);
+  });
+
+  it('answers a re-send from the record after a restart between the put and its reconcile', async () => {
+    const c = copyModuleFixture();
+    c.imports.mockImplementationOnce(
+      async (request: ImportRequest): Promise<void> => {
+        const put = await c.f.copyWriter.put({
+          ...copyImportRequest(request.idempotencyKey, 'unused'),
+          material: request.value,
+        });
+        expect(put.kind).toBe('committed');
+        throw new Error('stopped before reconcile');
+      },
+    );
+    await c.send('key-generation-1');
+    expect(c.f.copy.read().attempts[0]?.disposition).toBe('accepted');
+    const [entry] = copyEntries();
+    store.close();
+    store = await dir.opened();
+    const restarted = copyModuleFixture();
+    expect(await restarted.send('key-generation-1')).toMatchObject({
+      state: 'completed',
+      value: { kind: 'exists' },
+    });
+    expect(restarted.imports).not.toHaveBeenCalled();
+    expect(copyEntries()).toEqual([entry]);
+  });
+
+  it('serves only an enabled, complete slot', async () => {
+    const c = copyModuleFixture();
+    expect(() =>
+      createResumableMigrationModule({
+        ...c.options,
+        families: [
+          {
+            ...c.family,
+            deletion: {
+              remove: (): Promise<never> => Promise.reject(new Error('never')),
+              reconcile: (): Promise<never> =>
+                Promise.reject(new Error('never')),
+            },
+          },
+        ],
+      }),
+    ).toThrow('A copy slot has no deletion port.');
+    const { slots, ...compiled } = c.options;
+    expect(slots).toEqual([COPY_DEFINITION]);
+    const off = createResumableMigrationModule(compiled);
+    expect(await off.issue({}, COPY_SLOT.id)).toMatchObject({
+      issued: false,
+      reason: 'slot-unavailable',
+    });
+    expect(copyEntries()).toHaveLength(0);
+  });
+});
+
+describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
+  /** `readAs` stands in for the stored copy at its real pin, as a seeded mismatch. */
+  function deviceFixture(readAs?: Uint8Array): {
+    f: CopySlotFixture;
+    module: ResumableMigrationModule;
+    observe(generation: string): void;
+    send(
+      bytes: Uint8Array,
+    ): Promise<MigrationSessionOutcome<MigrationImportResult>>;
+  } {
+    const channel = {};
+    let observed: MigrationObservation = { kind: 'absent' };
+    const f = copySlotFixture(
+      store,
+      {},
+      {
+        id: REMOTE_CONTROL_DEVICE_KEY_FAMILY,
+        copy: true,
+      },
+    );
+    const module = createResumableMigrationModule({
+      admission: {
+        channel: (handle) => (handle === channel ? facts : null),
+        host: () => host,
+      },
+      storage: f.copy,
+      brand: 'canopy',
+      build: 'internal',
+      source,
+      os: 'darwin',
+      epoch: () => 1,
+      families: [
+        createRemoteControlDeviceKeyPorts({
+          writer: f.copyWriter,
+          repository: readAs
+            ? {
+                list: f.repository.list,
+                get: async (ref): ReturnType<VaultRepository['get']> => {
+                  const read = await f.repository.get(ref);
+                  return read.kind === 'available'
+                    ? { ...read, material: Uint8Array.from(readAs) }
+                    : read;
+                },
+              }
+            : f.repository,
+          snapshot: {
+            observe: () => Promise.resolve(observed),
+            withGeneration: async (_source, run) => run(observed),
+          },
+        }),
+      ],
+      slots: [REMOTE_CONTROL_DEVICE_KEY_SLOT],
+    });
+    return {
+      f,
+      module,
+      observe: (generation: string): void => {
+        observed = { kind: 'present', generation };
+      },
+      async send(bytes) {
+        const issued = await module.issue(
+          channel,
+          REMOTE_CONTROL_DEVICE_KEY_FAMILY,
+        );
+        if (!issued.issued) throw new Error('Not offered');
+        const value = Buffer.from(bytes);
+        const result = module.importSlot(
+          issued.offer.sessionId,
+          presentation(issued.offer, channel),
+          value,
+        );
+        if (!result.accepted) throw new Error('Not admitted');
+        const outcome = await result.outcome;
+        expect(value.every((byte) => byte === 0)).toBe(true);
+        return outcome;
+      },
+    };
+  }
+  function deviceEntries(): ReturnType<VaultStore['listEntries']> {
+    return store
+      .listEntries()
+      .filter((entry) => entry.family === REMOTE_CONTROL_DEVICE_KEY_FAMILY);
+  }
+  async function storedKey(f: CopySlotFixture): Promise<Buffer | null> {
+    const read = await readRemoteControlDeviceKey(f.repository);
+    return read.kind === 'available' ? Buffer.from(read.key) : null;
+  }
+
+  it('imports the key, then verifies it by its device ID', async () => {
+    const d = deviceFixture();
+    const key = deviceKey();
+    d.observe(key.id);
+    expect(await d.send(key.pkcs8)).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    // key.id comes from Electron's SPKI rule, so verified requires derive to match it.
+    expect(await d.module.verify()).toMatchObject({ state: 'verified' });
+    expect(await storedKey(d.f)).toEqual(key.pkcs8);
+  });
+
+  it('stays imported_unverified when the stored copy does not derive the recorded device ID', async () => {
+    const key = deviceKey();
+    const d = deviceFixture(deviceKey().pkcs8);
+    d.observe(key.id);
+    expect(await d.send(key.pkcs8)).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    expect(await d.module.verify()).toEqual({ kind: 'unresolved' });
+    expect(d.f.copy.read().attempts[0]?.state).toBe('imported_unverified');
+  });
+
+  it.each([
+    ['a key that does not derive the observed device ID', deviceKey().pkcs8],
+    ['garbage', Buffer.from('not a key')],
+    [
+      'a P-256 key',
+      generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({
+        format: 'der',
+        type: 'pkcs8',
+      }),
+    ],
+  ])('fails the import of %s and writes nothing', async (_name, bytes) => {
+    const d = deviceFixture();
+    d.observe(deviceKey().id);
+    expect(await d.send(bytes)).not.toMatchObject({ state: 'completed' });
+    expect(deviceEntries()).toEqual([]);
+  });
+
+  it('replaces the entry at its pin with a new generation, then verifies it', async () => {
+    const d = deviceFixture();
+    const first = deviceKey();
+    d.observe(first.id);
+    await d.send(first.pkcs8);
+    await d.module.verify();
+    const [entry] = deviceEntries();
+    const second = deviceKey();
+    d.observe(second.id);
+    expect(await d.send(second.pkcs8)).toMatchObject({
+      state: 'completed',
+      value: { kind: 'created' },
+    });
+    expect(deviceEntries()).toMatchObject([
+      { entryId: entry?.entryId, revision: (entry?.revision ?? 0) + 1 },
+    ]);
+    expect(await d.module.verify()).toMatchObject({ state: 'verified' });
+    expect(await storedKey(d.f)).toEqual(second.pkcs8);
+  });
 });

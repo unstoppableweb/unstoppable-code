@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import type {
   SidebarItemGroup,
@@ -55,6 +56,7 @@ export const ADVISOR_WORKSPACE_ACTION_TYPES = [
   'workspace.list_join_options',
   'workspace.list_existing_worktree_join_options',
   'workspace.read_readiness',
+  'workspace.create_code_project',
   'org_project.list',
   'sidebar.item_groups.list',
   'sidebar.item_groups.list_items',
@@ -94,6 +96,15 @@ export function isAdvisorWorkspaceAction(action: {
   return ADVISOR_WORKSPACE_ACTION_TYPES.some((type) => type === action.type);
 }
 
+/** What a named folder is, read before a Personal Code project uses it. */
+export type CodeProjectFolderInspection =
+  | { kind: 'missing' }
+  | { kind: 'not-git' }
+  | { kind: 'not-top-level' }
+  /** `folderPath` is the folder's real path, which the import uses. */
+  | { kind: 'new'; folderPath: string }
+  | { kind: 'tracked'; workspaceId: string; personal: boolean };
+
 /** The main owners these actions use; tests replace them. */
 export interface AdvisorWorkspaceActionHost {
   readItems(): Promise<SidebarItem[]>;
@@ -127,6 +138,19 @@ export interface AdvisorWorkspaceActionHost {
   listOrgProjects(
     context: WorkspaceContextState['context'],
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
+  /**
+   * CAN-8697: a Personal Code project through the same core create and
+   * import the Add project dialog uses.
+   */
+  codeProjects: {
+    /** Changes on sign-out or an account switch. */
+    accountEpoch(): number;
+    /** Refuses when the calling custom Bot is no longer active. */
+    assertCallerActive(): Promise<void>;
+    inspectFolder(folderPath: string): Promise<CodeProjectFolderInspection>;
+    createEmpty(name: string): Promise<SidebarItem>;
+    importFolder(folderPath: string): Promise<SidebarItem>;
+  };
   listTrackedPlans(request: {
     projectId: string;
     worktreeId: string;
@@ -626,6 +650,120 @@ async function listOrgProjects(
   };
 }
 
+const PERSONAL_CONTEXT_REQUIRED: AppAdvisorActionError = {
+  code: 'surface_unavailable',
+  message:
+    'Personal projects are created while Personal is selected. In an organization, use org_project.create_code, or switch to Personal first with workspace_context.switch.',
+};
+
+const FOLDER_REFUSALS: Record<'missing' | 'not-git' | 'not-top-level', string> =
+  {
+    missing: "That folder doesn't exist.",
+    'not-git':
+      "That folder isn't a git repository, so it can't be a Code project. Name a git repository folder, or omit folderPath to start a new empty repository.",
+    'not-top-level':
+      "That folder is inside a git repository. Name the repository's top folder.",
+  };
+
+/**
+ * CAN-8697: a Personal Code project without the Add project dialog, through
+ * the dialog's own core create and import. A new repository always takes a
+ * fresh folder; an existing folder is used only when named, in place. The
+ * caller, account and Personal context are checked again just before the
+ * write, so a late call after a sign-out, a context switch or a Bot's archive
+ * creates nothing.
+ */
+async function createCodeProject(
+  action: Extract<
+    AdvisorWorkspaceAction,
+    { type: 'workspace.create_code_project' }
+  >,
+  host: AdvisorWorkspaceActionHost,
+): Promise<Outcome> {
+  const { codeProjects } = host;
+  const accountEpoch = codeProjects.accountEpoch();
+  if ((await host.readWorkspaceContext()).context.kind !== 'personal')
+    return failure(PERSONAL_CONTEXT_REQUIRED);
+  const name = action.name.trim();
+  const requestedFolder = action.folderPath?.trim();
+  if (requestedFolder !== undefined && !isAbsolute(requestedFolder))
+    return failure({
+      code: 'invalid_payload',
+      message: 'folderPath must be an absolute path.',
+    });
+  let folderPath: string | undefined;
+  if (requestedFolder !== undefined) {
+    const inspection = await codeProjects.inspectFolder(requestedFolder);
+    if (inspection.kind === 'tracked') {
+      if (!inspection.personal)
+        return failure({
+          code: 'execution_failed',
+          message:
+            'That folder is already a project in an organization. Switch to that organization to use it.',
+        });
+      // A retried call, or a folder added earlier: never a second project.
+      const existing = (await host.readItems()).find(
+        (item) => item.id === inspection.workspaceId,
+      );
+      return {
+        ok: true,
+        result: {
+          workspaceId: inspection.workspaceId,
+          name: existing?.name ?? null,
+          alreadyAdded: true,
+          message: `That folder is already the Personal project ${existing?.name ?? inspection.workspaceId}.`,
+        },
+      };
+    }
+    if (inspection.kind !== 'new')
+      return failure({
+        code: 'execution_failed',
+        message: FOLDER_REFUSALS[inspection.kind],
+      });
+    folderPath = inspection.folderPath;
+  }
+  // Admission again at the write.
+  await codeProjects.assertCallerActive();
+  if (
+    codeProjects.accountEpoch() !== accountEpoch ||
+    (await host.readWorkspaceContext()).context.kind !== 'personal'
+  )
+    return failure({
+      code: 'surface_unavailable',
+      message:
+        'The account or the selected context changed, so nothing was created.',
+    });
+  let workspace: SidebarItem;
+  try {
+    workspace =
+      folderPath === undefined
+        ? await codeProjects.createEmpty(name)
+        : await codeProjects.importFolder(folderPath);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return failure({
+      code: 'execution_failed',
+      message: `Couldn't create ${name}: ${reason}`,
+    });
+  }
+  host.announceWorktrees(workspace.id);
+  return {
+    ok: true,
+    result: {
+      workspaceId: workspace.id,
+      name: workspace.name,
+      type: workspace.type,
+      alreadyAdded: false,
+      message:
+        folderPath === undefined
+          ? `Created the Personal project ${workspace.name}.`
+          : // CAN-8697: the shared import adds canopy.json, as the Add project
+            // dialog does; the Bot must not report the folder as unchanged.
+            `Added the folder as the Personal project ${workspace.name}. It is used in place: nothing was copied or overwritten, and the app added its project file canopy.json if the folder had none.`,
+    },
+  };
+}
+
 async function sidebarGroupAction(
   action: SidebarGroupAction,
   host: AdvisorWorkspaceActionHost,
@@ -853,6 +991,8 @@ async function run(
       return listExistingWorktreeJoinOptions(action, host);
     case 'workspace.read_readiness':
       return readReadiness(action, host);
+    case 'workspace.create_code_project':
+      return createCodeProject(action, host);
     case 'org_project.list':
       return listOrgProjects(host);
     case 'tracked-plan.list':

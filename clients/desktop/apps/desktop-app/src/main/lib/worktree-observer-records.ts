@@ -7,6 +7,7 @@ import {
 } from './worktree-record-decision-port';
 import type {
   WorktreeActivityRecordOutcome,
+  WorktreeChatBadgesBackfillOutcome,
   WorktreeChatBadgesRecordOutcome,
   WorktreeChatBadgesSource,
 } from './worktree-record-decisions';
@@ -136,4 +137,31 @@ export async function recordWorktreeChatBadges(
     { workspaceId: request.workspaceId, worktreeId: request.worktreeId },
     { kind: 'chatBadges', source: request.source, summary: request.summary },
   );
+}
+
+export interface WorktreeChatBadgesBackfillRequest {
+  workspaceId: string;
+  summaries: Array<{ worktreeId: string; summary: WorktreeChatBadgesSummary }>;
+}
+
+/**
+ * The launch backfill's batch of `internal.worktree.chatBadges.record`: each
+ * summary is merged as a `launch_backfill` record, all in one locked read and
+ * at most one write of the workspace's list, so a badge version bump costs
+ * one commit per workspace instead of one per worktree. Unknown worktree ids
+ * are skipped, never created.
+ */
+export async function recordWorktreeChatBadgesBackfill(
+  request: WorktreeChatBadgesBackfillRequest,
+): Promise<WorktreeChatBadgesBackfillOutcome> {
+  admitWorkspace(request.workspaceId);
+  for (const { worktreeId } of request.summaries) {
+    validateId(worktreeId, 'worktreeId');
+  }
+  if (request.summaries.length === 0) return { recordedWorktreeIds: [] };
+
+  return applyWorktreeListDecision(request.workspaceId, {
+    kind: 'chatBadges.backfill',
+    summaries: request.summaries,
+  });
 }

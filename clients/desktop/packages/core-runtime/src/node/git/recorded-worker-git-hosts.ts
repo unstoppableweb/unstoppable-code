@@ -6,7 +6,7 @@ import type { WorkerGitWorktreeWriteHost } from './worker-git-worktree-writes';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
 import type {
   CanopyWorkspaceScope,
@@ -31,6 +31,7 @@ import {
   readWorkspaceManifest,
   readWorktreeList,
   type WorkspaceFileRead,
+  type WorkspaceWorktreeReadRow,
 } from '../workspace/read-formats';
 import { parseGitWorktreeListPorcelain } from './branch-list';
 import {
@@ -76,11 +77,16 @@ import {
   worktreeCheckoutNameOfRow,
 } from '../w5/worktree-storage-keys';
 import type { WorkerGitDiffHost } from './worker-git-diff';
+import {
+  presentMemberCheckoutDirName,
+  readRecordedCheckouts,
+} from '../workspace/member-checkouts';
 import type { WorkerGitRemoteHost } from './worker-git-remote-get';
 import type { WorkerGitWorktreeHealthHost } from './worker-git-worktree-health';
 import type {
   WorktreeHealthPathKind,
   WorktreeHealthRepoEntry,
+  WorktreeHealthRow,
   WorktreeHealthSources,
 } from './worktree-health';
 
@@ -122,6 +128,8 @@ export interface RecordedWorkerGitHostsOptions {
 export interface RecordedGitRepository {
   readonly path: string;
   readonly recorded: readonly string[];
+  /** A multi-repo member's checkout under `repos/`. */
+  readonly member?: true;
 }
 
 export interface RecordedGitWorktree {
@@ -441,11 +449,11 @@ export function createRecordedWorkerGitHosts(
     }
   }
 
-  /** A worktree a tracked code workspace lists. */
+  /** A worktree a tracked code workspace lists: its checkout and its row. */
   async function readWorktree(
     record: RecordedGitWorkspace,
     worktreeId: string,
-  ): Promise<string> {
+  ): Promise<{ home: string; row: WorkspaceWorktreeReadRow }> {
     if (record.type === 'cowork') throw unresolved();
     const list = readWorktreeList(
       await files.readRecord(join(record.base, 'worktrees.json')),
@@ -462,7 +470,10 @@ export function createRecordedWorkerGitHosts(
     )
       throw unresolved();
     // The row read from this record's base names the checkout.
-    return join(record.base, 'worktrees', worktreeCheckoutNameOfRow(row));
+    return {
+      home: join(record.base, 'worktrees', worktreeCheckoutNameOfRow(row)),
+      row,
+    };
   }
 
   const read = (
@@ -510,12 +521,17 @@ export function createRecordedWorkerGitHosts(
     };
   }
 
-  /** The checkout a listed worktree, or its member `repoId`, names. */
+  /**
+   * The checkout a listed worktree, or its member `repoId`, names. `own`
+   * keeps develop's `repos/<repoId>` for fetch, pull, merge, commit and push
+   * (CAN-8383).
+   */
   async function recordedCheckout(
     record: RecordedGitWorkspace,
     scope: CanopyWorkspaceScope,
+    memberFolder: 'recorded' | 'own' = 'recorded',
   ): Promise<RecordedGitRepository> {
-    const home = await readWorktree(record, scope.worktreeId ?? '');
+    const { home, row } = await readWorktree(record, scope.worktreeId ?? '');
     if (scope.repoId === undefined || scope.repoId === WORKSPACE_ROOT_REPO_ID)
       return {
         path: home,
@@ -528,10 +544,60 @@ export function createRecordedWorkerGitHosts(
         ? record.repos.find(({ id }) => id === scope.repoId)
         : undefined;
     if (!member) throw unresolved();
+    // Desktop `resolveWorktreeRepoPath` / `resolveWorktreeOwnRepoPath`, in
+    // lockstep.
+    const dirName =
+      memberFolder === 'own'
+        ? member.id
+        : await presentMemberCheckoutDirName(
+            record.repos,
+            member.id,
+            readRecordedCheckouts(row.creation),
+            (name) =>
+              files.lstat(join(home, 'repos', name)).then(
+                () => true,
+                () => false,
+              ),
+          );
     return {
-      path: join(home, 'repos', member.id),
+      path: join(home, 'repos', dirName),
       recorded: member.repoPath === null ? [] : [member.repoPath],
+      member: true,
     };
+  }
+
+  /**
+   * Whether Git finds the same repository from `checkout` as from its real
+   * parent folder: a member folder that lost its Git metadata, inside another
+   * checkout. The read host runs no `--show-toplevel`, so `--git-dir` stands
+   * in. Every member-scoped write's checkout resolution refuses when it does,
+   * as does a branch list redirected to another member's folder.
+   */
+  async function isInsideAnotherCheckout(
+    checkout: string,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<boolean> {
+    const gitDirFrom = async (cwd: string): Promise<string | null> => {
+      try {
+        return resolve(
+          cwd,
+          firstLine(await git.read({ kind: 'git-dir' }, cwd, invocation)),
+        );
+      } catch {
+        invocation.signal.throwIfAborted();
+        // Probe failure falls through: the guard refuses only a proven wrong
+        // checkout, never what develop completes. A missing folder fails in Git.
+        return null;
+      }
+    };
+    const own = await gitDirFrom(checkout);
+    if (own === null) return false;
+    // Locations only: any Git root passes, including another repository's
+    // (a symlink to its root, say). Checking repository identity is CAN-8525.
+    // A symlinked member folder: the folder its target sits in.
+    const real = await files.realpath(checkout).catch(() => checkout);
+    const enclosing = await gitDirFrom(dirname(real));
+    return enclosing !== null && (await sameLocation(own, enclosing));
   }
 
   /** `worktree list --porcelain` in the recorded main root of `path`. */
@@ -566,7 +632,18 @@ export function createRecordedWorkerGitHosts(
         );
         return { path, recorded: [path] };
       }
-      return recordedCheckout(record, scope);
+      const checkout = await recordedCheckout(record, scope);
+      // A read redirected to another member's folder is guarded as writes
+      // are, so a folder that lost `.git` never lists the enclosing
+      // workspace's branches; a failed probe still lists. A member's own
+      // folder stays unprobed, as on develop.
+      if (
+        checkout.member === true &&
+        basename(checkout.path) !== scope.repoId &&
+        (await isInsideAnotherCheckout(checkout.path, invocationOf(context)))
+      )
+        throw unresolved();
+      return checkout;
     },
     reads: (checkout, context) => {
       const invocation = invocationOf(context);
@@ -817,10 +894,29 @@ export function createRecordedWorkerGitHosts(
     return location;
   }
 
+  /** A member-scoped write refuses a folder Git resolves to another checkout. */
+  async function writeCheckout(
+    scope: CanopyWorkspaceScope,
+    context: CanopyHandlerContext,
+    memberFolder: 'recorded' | 'own',
+  ): Promise<RecordedGitRepository> {
+    const checkout = await recordedCheckout(
+      await readWorkspace(scope),
+      scope,
+      memberFolder,
+    );
+    if (
+      checkout.member === true &&
+      (await isInsideAnotherCheckout(checkout.path, invocationOf(context)))
+    )
+      throw unresolved();
+    return checkout;
+  }
+
   const branchWrite: WorkerGitBranchWriteHost<RecordedGitRepository, string> = {
     authorityId,
-    resolveCheckout: async (scope) =>
-      recordedCheckout(await readWorkspace(scope), scope),
+    resolveCheckout: (scope, context) =>
+      writeCheckout(scope, context, 'recorded'),
     port: (checkout, context) =>
       branchWritePort(checkout, invocationOf(context)),
     resolveRepository: async (scope) =>
@@ -1008,18 +1104,15 @@ export function createRecordedWorkerGitHosts(
         }
         return entries;
       },
-      readIncludedRepoIds: async (): Promise<string[] | undefined> => {
+      readWorktreeRow: async (): Promise<WorktreeHealthRow | undefined> => {
         const list = readWorktreeList(
           await files.readRecord(join(record.base, 'worktrees.json')),
           record.workspaceId,
         );
         if (list.authority !== 'ok') return undefined;
-        const included = list.worktrees.find(
-          (row) => row.uuid === worktreeId,
-        )?.includedRepoIds;
-        return Array.isArray(included) &&
-          included.every((id) => typeof id === 'string')
-          ? included
+        const row = list.worktrees.find(({ uuid }) => uuid === worktreeId);
+        return row
+          ? { includedRepoIds: row.includedRepoIds, creation: row.creation }
           : undefined;
       },
       stat: (path) => files.stat(path),
@@ -1125,7 +1218,7 @@ export function createRecordedWorkerGitHosts(
       if (scope.worktreeId === undefined)
         throw invalid('The worktree id is invalid.');
       const record = await readWorkspace(scope);
-      const home = await readWorktree(record, scope.worktreeId);
+      const { home } = await readWorktree(record, scope.worktreeId);
       if (repoId === WORKSPACE_ROOT_REPO_ID) return home;
       if (record.type !== 'multi-repo' || !safeId(repoId)) return null;
       const path = join(home, 'repos', repoId);
@@ -1144,10 +1237,11 @@ export function createRecordedWorkerGitHosts(
     },
   };
 
+  // Merge, fetch, pull, commit and push keep develop's `repos/<repoId>`, as
+  // the desktop's `resolveSyncWriteCheckout` does.
   const mergeWrite: WorkerGitMergeHost<RecordedGitRepository> = {
     authorityId,
-    resolveCheckout: (scope, context) =>
-      branchWrite.resolveCheckout(scope, context),
+    resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
     port: (checkout, context) => {
       const invocation = invocationOf(context);
       const commands = (cwd: string): ReturnType<typeof writeCommands> =>
@@ -1210,8 +1304,7 @@ export function createRecordedWorkerGitHosts(
 
   const syncWrite = createRecordedWorkerGitSyncHost({
     authorityId,
-    resolveCheckout: (scope, context) =>
-      branchWrite.resolveCheckout(scope, context),
+    resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
     writes,
     stat: (absolutePath) => files.stat(absolutePath),
   });
@@ -1224,8 +1317,7 @@ export function createRecordedWorkerGitHosts(
     commitPush: createRecordedWorkerGitCommitPushHost({
       authorityId,
       writes,
-      resolveCheckout: (scope, context) =>
-        branchWrite.resolveCheckout(scope, context),
+      resolveCheckout: (scope, context) => writeCheckout(scope, context, 'own'),
     }),
     mergeWrite,
     remote,

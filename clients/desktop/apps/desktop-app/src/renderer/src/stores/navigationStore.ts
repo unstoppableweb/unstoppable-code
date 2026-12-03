@@ -22,6 +22,7 @@ import type { InstalledStatusFilterValue } from '@canopy/ui-shared/lib/installed
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useFeatureFlagsStore } from './featureFlagsStore';
 import type {
+  AppAdvisorWindowLayout,
   ArchivedContainerViewerTab,
   DataSharingOptInRequest,
   DeepLinkShareOpenEvent,
@@ -553,6 +554,12 @@ interface NavigationState {
    * Without one, App Advisor raises its own chat notifications.
    */
   appAdvisorMainWindowOpen: boolean;
+  /**
+   * Mirror of the App Advisor window's layout, from its window state. With
+   * `appAdvisorOpen`, it decides which window raises Bot chat alerts
+   * (`mainWindowRaisesBotAlerts`).
+   */
+  appAdvisorLayout: AppAdvisorWindowLayout;
   /**
    * Counts reports of the main window being unable to notify, so a delayed
    * App Advisor notification can tell its page went down and came back.
@@ -1191,6 +1198,7 @@ export const useNavigationStore = create<NavigationState>(
     appAdvisorOpen: false,
     appAdvisorFocused: false,
     appAdvisorMainWindowOpen: true,
+    appAdvisorLayout: 'full',
     appAdvisorMainWindowDownCount: 0,
     workspaceSettingsModalOpen: false,
     addWorkspaceModalOpen: false,

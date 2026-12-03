@@ -334,7 +334,7 @@ export function VoiceModeControlsSheet(): JSX.Element {
         <SpecimenCell label="Row, downloading 40%">
           {row('preparing', '', 40)}
         </SpecimenCell>
-        <SpecimenCell label="Row, starting">{row('starting')}</SpecimenCell>
+        <SpecimenCell label="Row, connecting">{row('starting')}</SpecimenCell>
         <SpecimenCell label="Row, listening">{row('listening')}</SpecimenCell>
         <SpecimenCell label="Row, live words">
           {row('listening', "Wow, that's really, really amazing.")}

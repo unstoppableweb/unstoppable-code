@@ -423,9 +423,11 @@ export function registerFileTreeHandlers(
         validateId(request.worktreeId, 'worktreeId');
         try {
           const caller = resolveCaller(event);
-          return await dispatcher.transferFileTreeEntryForLegacyIpc(request, {
-            caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] },
-          });
+          return await dispatcher.transferFileTreeEntryForLegacyIpc(
+            request,
+            { caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] } },
+            { sender: event.sender },
+          );
         } catch (error) {
           throw toLegacyFileTreeMutationError(error);
         }
@@ -451,9 +453,11 @@ export function registerFileTreeHandlers(
       validateId(request.worktreeId, 'worktreeId');
       try {
         const caller = resolveCaller(event);
-        return await dispatcher.deleteFileTreeEntryForLegacyIpc(request, {
-          caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] },
-        });
+        return await dispatcher.deleteFileTreeEntryForLegacyIpc(
+          request,
+          { caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] } },
+          { sender: event.sender },
+        );
       } catch (error) {
         throw toLegacyFileTreeMutationError(error);
       }

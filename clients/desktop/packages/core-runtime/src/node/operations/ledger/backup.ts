@@ -33,6 +33,7 @@ import {
 } from '../../storage-records';
 import {
   OPERATION_LEDGER_SCHEMA_VERSION,
+  hasAttemptTokenColumn,
   openOperationLedgerDatabase,
   openOperationLedgerDatabaseReadOnly,
 } from './database';
@@ -260,18 +261,27 @@ export const RESTORED_TABLES = [
 function migrateStagedCopy(db: DatabaseSync, staging: string): void {
   db.prepare('ATTACH DATABASE ? AS staged').run(staging);
   let version: unknown;
+  let tokens = true;
   try {
     version = db
       .prepare(
         `SELECT value FROM staged.operation_meta WHERE key = 'schema_version'`,
       )
       .get()?.value;
+    tokens = db
+      .prepare('PRAGMA staged.table_info(operations)')
+      .all()
+      .some((column) => column.name === 'attempt_token');
   } catch {
     version = undefined;
   } finally {
     db.exec('DETACH DATABASE staged');
   }
-  if (version === '1' || version === '2')
+  if (
+    version === '1' ||
+    version === '2' ||
+    (version === String(OPERATION_LEDGER_SCHEMA_VERSION) && !tokens)
+  )
     openOperationLedgerDatabase(staging, 0).close();
 }
 
@@ -345,10 +355,18 @@ export function restoreOperationLedgerBackup(
         db.exec('PRAGMA defer_foreign_keys = ON');
         for (const table of RESTORED_TABLES)
           db.exec(`DELETE FROM main.${table}`);
-        for (const table of [...RESTORED_TABLES].reverse())
+        // By name: a column this build added after the copy was written,
+        // such as attempt_token, would otherwise shift every value after it.
+        for (const table of [...RESTORED_TABLES].reverse()) {
+          const columns = db
+            .prepare(`PRAGMA main.table_info(${table})`)
+            .all()
+            .map((column) => `"${String(column.name)}"`)
+            .join(', ');
           db.exec(
-            `INSERT INTO main.${table} SELECT * FROM backup.${table} ORDER BY rowid`,
+            `INSERT INTO main.${table} (${columns}) SELECT ${columns} FROM backup.${table} ORDER BY rowid`,
           );
+        }
         // The restored event log rewinds, so the ledger takes a new cursor
         // identity: every cursor issued before the restore needs a snapshot.
         db.prepare(
@@ -467,7 +485,12 @@ async function sameContents(
           `SELECT value FROM operation_meta WHERE key = 'schema_version'`,
         )
         .get()?.value;
-      if (version === '1' || version === '2') {
+      if (
+        version === '1' ||
+        version === '2' ||
+        (version === String(OPERATION_LEDGER_SCHEMA_VERSION) &&
+          !hasAttemptTokenColumn(live))
+      ) {
         live.prepare('VACUUM INTO ?').run(staged);
         live.close();
         live = openOperationLedgerDatabase(staged, 0);

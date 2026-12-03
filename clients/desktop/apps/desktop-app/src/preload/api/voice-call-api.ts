@@ -66,6 +66,9 @@ export function createVoiceCallApi(
     async retarget(callId, target) {
       await request({ op: 'retarget', callId, target });
     },
+    async reportHomeSend(callId, outcome) {
+      await request({ op: 'home-send', callId, outcome });
+    },
     async stop(callId) {
       await request({ op: 'stop', callId });
     },

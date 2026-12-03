@@ -996,6 +996,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     osNotificationClicked: 'local',
     // OS notification display/permission on this machine
     osNotificationClosed: 'local',
+    // Closes banners this machine showed (CAN-8306)
+    osNotificationClose: 'local',
     // OS notification click navigation push to main window
     activationCampaignNavigate: 'local',
     // voice dictation/microphone on this machine

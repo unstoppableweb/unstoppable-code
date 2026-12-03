@@ -2,6 +2,11 @@ import type { PanelKind } from '@canopy/protocol/panels';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { CommandId } from '@/lib/keyboardShortcuts';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import {
+  pairedComputerHasCapability,
+  usePairedComputerConnectionStore,
+} from '@/stores/chat/paired-computer/connection-store';
+import { isOneWindowEnabled } from '@/stores/oneWindowStore';
 import type { ChatState } from '@/stores/chat/state';
 
 /**
@@ -20,6 +25,7 @@ export type PairedComputerFeature =
   | 'terminal'
   | 'scripts'
   | 'browser'
+  | 'newChat'
   | 'chatTabs'
   | 'worktrees'
   | 'ledger'
@@ -35,6 +41,11 @@ export interface PairedComputerFeatureSupport {
   readonly commands: readonly CommandId[];
   /** The stage-2 ticket that turns it on, when there is one. */
   readonly ticket?: string;
+  /**
+   * The one-window capability that turns the row on for a computer that
+   * announces it. Only `newChat` has one.
+   */
+  readonly servedWhenAnnounced?: string;
 }
 
 export const PAIRED_COMPUTER_FEATURES: Readonly<
@@ -89,14 +100,23 @@ export const PAIRED_COMPUTER_FEATURES: Readonly<
       'browser-history-forward',
     ],
   },
-  // A chat tab is created and archived by the computer that runs it. The
-  // panel tab strip's own close (and ⌘/Ctrl+W) only closes this window's
-  // view of it.
+  // The table's one capability-conditional row: New chat. The computer that
+  // runs the task creates the chat (CAN-8567, over CAN-7907's `createChat`),
+  // so ⌘/Ctrl+T and the palette's New chat work for a task whose computer
+  // announces `createChat`. An older computer doesn't, and keeps the row off.
+  newChat: {
+    supported: false,
+    panelKinds: [],
+    commands: ['new-chat-tab'],
+    ticket: 'CAN-8567',
+    servedWhenAnnounced: 'createChat',
+  },
+  // A chat tab is archived by the computer that runs it. The panel tab
+  // strip's own close (and ⌘/Ctrl+W) only closes this window's view of it.
   chatTabs: {
     supported: false,
     panelKinds: [],
-    commands: ['new-chat-tab', 'close-chat-tab'],
-    ticket: 'CAN-8567',
+    commands: ['close-chat-tab'],
   },
   // Worktrees are created on the computer that owns the project.
   worktrees: {
@@ -131,10 +151,23 @@ const unsupported = Object.values(PAIRED_COMPUTER_FEATURES).filter(
 export const PAIRED_COMPUTER_HIDDEN_PANEL_KINDS: ReadonlySet<PanelKind> =
   new Set(unsupported.flatMap((feature) => feature.panelKinds));
 
-/** Commands that do nothing for a task on another computer yet. */
+/**
+ * Commands that do nothing for a task on another computer yet, unless that
+ * computer announces the capability in {@link PAIRED_COMPUTER_COMMAND_CAPABILITY}.
+ */
 export const PAIRED_COMPUTER_BLOCKED_COMMANDS: ReadonlySet<CommandId> = new Set(
   unsupported.flatMap((feature) => feature.commands),
 );
+
+/** The capability that serves each capability-conditional command. */
+const PAIRED_COMPUTER_COMMAND_CAPABILITY = new Map<CommandId, string>();
+for (const feature of unsupported)
+  if (feature.servedWhenAnnounced !== undefined)
+    for (const command of feature.commands)
+      PAIRED_COMPUTER_COMMAND_CAPABILITY.set(
+        command,
+        feature.servedWhenAnnounced,
+      );
 
 /** Whether a task's project id names another computer. */
 export function isPairedComputerTask(
@@ -157,15 +190,28 @@ export function pairedTaskHidesPanelKind(
 
 /**
  * Whether `command` does nothing for the task the window shows: it opens or
- * drives a feature a task on another computer doesn't support yet.
+ * drives a feature a task on another computer doesn't support yet, or one
+ * that computer serves only when it announces it and hasn't.
  */
 export function pairedTaskBlocksCommand(
   command: CommandId,
   projectId: string | null | undefined,
 ): boolean {
+  if (
+    !isPairedComputerTask(projectId) ||
+    !PAIRED_COMPUTER_BLOCKED_COMMANDS.has(command)
+  )
+    return false;
+  const capability = PAIRED_COMPUTER_COMMAND_CAPABILITY.get(command);
   return (
-    isPairedComputerTask(projectId) &&
-    PAIRED_COMPUTER_BLOCKED_COMMANDS.has(command)
+    capability === undefined ||
+    typeof projectId !== 'string' ||
+    !isOneWindowEnabled() ||
+    !pairedComputerHasCapability(
+      usePairedComputerConnectionStore.getState(),
+      projectId,
+      capability,
+    )
   );
 }
 

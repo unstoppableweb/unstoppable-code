@@ -230,7 +230,11 @@ import { brandText, getBrandSourceRepository } from '@/lib/brand';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { localComposerPluginControls } from '@/lib/paired-computer-scope-capabilities';
+import {
+  localComposerPluginControls,
+  pairedPlanCard,
+  readOnlyPlanHoldsComposer,
+} from '@/lib/paired-computer-scope-capabilities';
 import { isWebCoreScope, webCoreLocalId } from '@/lib/chat-authority';
 import {
   readPairedAvailabilityAgain,
@@ -3336,15 +3340,32 @@ function ChatInputContent({
     void setSpeed(nextSpeed, targetOverride);
   }, [setSpeed, nextSpeed, targetOverride]);
   // Live session pending exit (from global store) or restored from persistence
-  const pendingExit: PendingPlanExit | null = useMemo(() => {
-    if (scopeCapabilities.chatWorkflows?.planReview !== true) return null;
+  // A paired chat's plan shows on its card, read-only from this window
+  // (CAN-8569).
+  // Canonical runtime decides whether a turn is running (a pending sending
+  // lease counts until main acknowledges it), never the tab's local status.
+  // Awaiting plan approval is treated as turn-ended (no cancel button, no
+  // spinner).
+  const composerTurn = useComposerTurnActivity(composerChatTarget, tab?.status);
+  const planReviewHere = scopeCapabilities.chatWorkflows?.planReview === true;
+  const resolvedExit: PendingPlanExit | null = useMemo(() => {
+    if (!planReviewHere && pairedComputerProjectId === undefined) return null;
     return resolveComposerPendingPlanExit(tab, composerScope, pendingPlanExits);
   }, [
     pendingPlanExits,
     composerScope,
-    scopeCapabilities.chatWorkflows?.planReview,
+    planReviewHere,
+    pairedComputerProjectId,
     tab,
   ]);
+  // A paired chat's revise turn leaves the exit on the tab until it commits:
+  // the card waits, so Stop stays (CAN-8569).
+  const pairedPlan = pairedPlanCard({
+    paired: pairedComputerProjectId !== undefined,
+    turnActive: composerTurn.activity !== 'idle',
+  });
+  const pendingExit = pairedPlan.hidden ? null : resolvedExit;
+  const planReadOnlyHint = pairedPlan.readOnlyHint;
 
   // The waiting plan whose unsent comments the prompt warns about. The exit
   // must be in this composer's own scope; identifiers from another scope
@@ -3496,6 +3517,7 @@ function ChatInputContent({
     activeQuestionDelivery,
     liveQuestionIds,
     composerProjectId,
+    scopeCapabilities,
   );
   const questionPromptClosed = useQuestionPromptClosed(
     activeQuestion?.requestId,
@@ -3505,15 +3527,15 @@ function ChatInputContent({
   const questionReady = activeQuestion !== undefined && !questionPromptOpen;
   /** The composer box is asking something: a question or a plan. */
   const promptOpen = questionPromptOpen || planCardOpen;
+  const readOnlyPlanHolds = readOnlyPlanHoldsComposer({
+    planCardOpen,
+    questionPromptOpen,
+    planReadOnlyHint,
+  });
   const questionPlaceholder = questionPromptPlaceholder(
     questionPrompt.prompt.question,
   );
 
-  // Canonical runtime decides whether a turn is running (a pending sending
-  // lease counts until main acknowledges it), never the tab's local status.
-  // Awaiting plan approval is treated as turn-ended (no cancel button, no
-  // spinner).
-  const composerTurn = useComposerTurnActivity(composerChatTarget, tab?.status);
   // A cloud chat's sent turn runs before Core names it: Stop stays in place
   // from Send until the turn ends, and cancels it by its receipt (CAN-6592).
   const cloudTurnStarting = useWebCoreStartingTurnStore(
@@ -6763,8 +6785,10 @@ function ChatInputContent({
       : mergedFileReferences;
     const trimmed = text.trim();
     if (chatSendDisabled && !editingState) return;
+    // A read-only plan card takes no note either (CAN-8569).
+    if (readOnlyPlanHolds && !editingState) return;
     if (questionPromptOpen && !editingState) {
-      if (scopeCapabilities.chatQuestionAnswer !== true) return;
+      if (questionPrompt.readOnlyHint !== undefined) return;
       if (questionPrompt.prompt.sendAnswers(text)) {
         if (
           !questionPrompt.prompt.canSend(text) ||
@@ -7304,8 +7328,9 @@ function ChatInputContent({
     cloudUploading,
     cloudChatDeleted,
     chatSendDisabled,
-    scopeCapabilities.chatQuestionAnswer,
+    questionPrompt.readOnlyHint,
     questionPromptOpen,
+    readOnlyPlanHolds,
     questionPrompt.busy,
     questionPrompt.disconnected,
     questionPrompt.prompt,
@@ -8103,6 +8128,8 @@ function ChatInputContent({
       !promptOpen &&
       // A take shows its words above the recording row.
       !voiceRecording &&
+      // Voice mode's row spans the box and its live words wrap.
+      !voiceModeActive &&
       pendingSelections.length === 0 &&
       pendingAttachments.length === 0 &&
       // Catalog selections awaiting setup get their own row above the text.
@@ -8156,10 +8183,10 @@ function ChatInputContent({
   }, [readOnly, tab?.id]);
 
   const handleApprove = useCallback(() => {
-    if (pendingExit) {
+    if (pendingExit && planReadOnlyHint === undefined) {
       void approvePlanExit(pendingExit.requestId);
     }
-  }, [pendingExit, approvePlanExit]);
+  }, [pendingExit, approvePlanExit, planReadOnlyHint]);
 
   // Open the pending plan's Plan panel beside this chat. The plan is created
   // from the pending text when its tracked id was never persisted (seeded tab
@@ -9356,9 +9383,9 @@ function ChatInputContent({
               disabled={!terminalCommand}
               failed={terminalModeError !== null}
             />
-          ) : questionPromptOpen &&
-            scopeCapabilities.chatQuestionAnswer !==
-              true ? null : questionPromptOpen &&
+          ) : (questionPromptOpen &&
+              questionPrompt.readOnlyHint !== undefined) ||
+            readOnlyPlanHolds ? null : questionPromptOpen &&
             (questionPrompt.prompt.skips(serializedDraft.text) ||
               questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
             // An open question owns the trailing action, even mid-turn: stop
@@ -10459,18 +10486,25 @@ function ChatInputContent({
             onClose={closeQuestionPrompt}
             takeText={takeQuestionText}
             plainTextQuestion={questionPrompt.plainTextQuestion}
-            {...(scopeCapabilities.chatQuestionAnswer !== true
-              ? { readOnlyHint: 'Answer on the paired computer.' }
+            {...(questionPrompt.readOnlyHint !== undefined
+              ? { readOnlyHint: questionPrompt.readOnlyHint }
               : {})}
           >
             {promptTextRow}
           </QuestionPrompt>
         ) : planCardOpen ? (
           <PlanApprovalPromptWithComments
-            target={planCommentsTarget}
-            options={planApprovalOptions}
+            // Unsent comments and Open plan read this computer's plans
+            // (CAN-8569).
+            target={
+              pairedComputerProjectId === undefined ? planCommentsTarget : null
+            }
+            options={planReadOnlyHint === undefined ? planApprovalOptions : []}
             revised={planRevised}
-            {...(trackedPlanId
+            {...(planReadOnlyHint === undefined
+              ? {}
+              : { readOnlyHint: planReadOnlyHint })}
+            {...(trackedPlanId && pairedPlan.openPlan
               ? { onOpenPlan: (): void => void handleExplorePlan() }
               : {})}
             {...(pendingPlanCopy ? { planCopy: pendingPlanCopy } : {})}

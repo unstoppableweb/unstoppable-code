@@ -1114,8 +1114,23 @@ export function createCoreChatCommandAdapter(
       },
       'core.chat.archive': (params: unknown) =>
         execute('core.chat.archive', CoreChatArchiveParamsSchema.parse(params)),
-      'core.chat.delete': (params: unknown) =>
-        execute('core.chat.delete', CoreChatDeleteParamsSchema.parse(params)),
+      'core.chat.delete': (params: unknown) => {
+        const remove = CoreChatDeleteParamsSchema.parse(params);
+        // The web core's tab-scoped close (CAN-6924); desktop advertises none.
+        if (remove.revision !== undefined)
+          return Promise.reject(
+            new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Desktop chats do not serve this revision.',
+              details: { unsupported: ['revision'], reason: 'unserved' },
+              retry: {
+                kind: 'after_refresh',
+                resource: 'core.runtime.manifest.get',
+              },
+            }),
+          );
+        return execute('core.chat.delete', remove);
+      },
       'core.chat.fork': async (params: unknown) => {
         const fork = CoreChatForkParamsSchema.parse(params);
         // A cloud chat's in-place continue, and the web core's revision 2

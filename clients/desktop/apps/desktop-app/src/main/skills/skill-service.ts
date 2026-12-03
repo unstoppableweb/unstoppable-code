@@ -1585,6 +1585,9 @@ async function isSafeRecoveryPath(target: string): Promise<boolean> {
  * time tells a folder made later apart, as Linux reuses a freed inode at
  * once. A file system that reports none (0) compares by device and inode:
  * failing closed there would refuse every rename and restore.
+ * shortcut: a folder made on the freed inode within the same coarse clock
+ * tick (up to ~10 ms on Linux) still matches; add an in-folder marker if a
+ * real writer can race that close.
  */
 async function folderIdentity(target: string): Promise<string | null> {
   const stats = await fsp

@@ -7,6 +7,7 @@ import {
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
+import { basename } from 'node:path';
 import type {
   ScriptAction,
   ScriptActionsContext,
@@ -76,18 +77,40 @@ async function resolveCheckouts(
       {
         repoId: SINGLE_REPO_USAGE_REPO_ID,
         repoName: context.projectId,
+        checkoutId: SINGLE_REPO_USAGE_REPO_ID,
         root: resolveWorktreeCwd(context.projectId, context.worktreeId),
       },
     ];
-  const checkouts = config.repos.map((repo) => ({
-    repoId: repo.id,
-    repoName: repo.name,
-    root: resolveWorktreeCwd(context.projectId, context.worktreeId, repo.id),
-  }));
+  // Members sharing a repository share one checkout: scan it once. Action ids
+  // embed its `repos/<x>` folder (the member id unless it ever shared), so
+  // reviews survive a reorder and removal of the folder's namesake member.
+  // A member resolving to that folder runs them, its namesake when present.
+  const members = new Map<string, typeof config.repos>();
+  for (const repo of config.repos) {
+    const root = resolveWorktreeCwd(
+      context.projectId,
+      context.worktreeId,
+      repo.id,
+    );
+    members.set(root, [...(members.get(root) ?? []), repo]);
+  }
+  const checkouts: ScriptActionCheckout[] = [];
+  for (const [root, group] of members) {
+    const checkoutId = basename(root);
+    const holder = group.find((member) => member.id === checkoutId) ?? group[0];
+    if (!holder) continue;
+    checkouts.push({
+      repoId: holder.id,
+      repoName: holder.name,
+      checkoutId,
+      root,
+    });
+  }
   if (config.sourceRepoPath)
     checkouts.unshift({
       repoId: WORKSPACE_ROOT_REPO_ID,
       repoName: context.projectId,
+      checkoutId: WORKSPACE_ROOT_REPO_ID,
       root: resolveWorktreeCwd(context.projectId, context.worktreeId),
     });
   return checkouts;
@@ -118,18 +141,21 @@ async function resolveRepositorySources(
       {
         repoId: SINGLE_REPO_USAGE_REPO_ID,
         repoName: projectId,
+        checkoutId: SINGLE_REPO_USAGE_REPO_ID,
         root: config.repoPath,
       },
     ];
   const repos = config.repos.map((repo) => ({
     repoId: repo.id,
     repoName: repo.name,
+    checkoutId: repo.id,
     root: repo.repoPath,
   }));
   if (config.sourceRepoPath)
     repos.unshift({
       repoId: WORKSPACE_ROOT_REPO_ID,
       repoName: projectId,
+      checkoutId: WORKSPACE_ROOT_REPO_ID,
       root: config.sourceRepoPath,
     });
   return repos;

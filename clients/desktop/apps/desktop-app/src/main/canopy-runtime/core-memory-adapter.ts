@@ -17,6 +17,10 @@ import {
   BotMemoryUnavailableError,
   type LocalMemoryPolicy,
 } from '../memory/local/policy';
+import {
+  desktopBotPinnedMemoryAccess,
+  type BotPinnedMemoryAccess,
+} from '../memory/local/bot-pinned-memory';
 import type { LocalMemoryStore } from '../memory/local/memory-store';
 import { LocalMemoryScopeReadOnlyError } from '../memory/local/scope-manifest';
 import type { DesktopDomainAdapter } from './desktop-runtime';
@@ -50,6 +54,18 @@ export interface CoreMemoryHost {
    * (phase 02c).
    */
   isLocalPersonBotTurn?(turn: BotMemoryTurn): Promise<boolean>;
+  /**
+   * The memory of the projects a Bot is pinned to, read-only (BOTS-25 phase
+   * 03, D29). Checked before and after each pinned read; without it a Bot
+   * reads no project memory.
+   */
+  pinnedMemory?: BotPinnedMemoryAccess;
+  /**
+   * The Bots whose memory the person can browse on this computer: each Bot
+   * the registry lists while the `bots` experiment is on, none while it is
+   * off. Without it the list is empty.
+   */
+  memoryBots?(): Promise<readonly BotId[]>;
   store: Pick<
     LocalMemoryStore,
     'saveNote' | 'search' | 'readFile' | 'recordUsage' | 'seedUsage'
@@ -76,6 +92,9 @@ const desktopMemoryHost: CoreMemoryHost = {
   // the origin of its current turn (BOTS-25 phase 02c).
   isLocalPersonBotTurn: async (turn) =>
     (await import('../bots/memory-session')).isLocalPersonBotMemoryTurn(turn),
+  pinnedMemory: desktopBotPinnedMemoryAccess(),
+  memoryBots: async () =>
+    (await import('../bots/visibility')).readMemoryBotIds(),
   store: {
     saveNote: async (...args) =>
       (await import('../memory/local/memory-store')).localMemoryStore.saveNote(
@@ -258,6 +277,54 @@ function scopeFor(
   return { scope: 'workspace', workspaceId: policy.workspaceId };
 }
 
+/**
+ * One answer for every pinned-project refusal: not pinned, private memory on,
+ * access to the project lost, the project gone, or the caller not a Bot. It
+ * does not say which.
+ */
+const PINNED_PROJECT_UNAVAILABLE = (): CanopyOperationError =>
+  refused(
+    'core.memory.scopeUnavailable',
+    'This project’s memory is not available here.',
+  );
+
+/**
+ * Searches each project the Bot is pinned to, read-only, and labels each hit
+ * with its project (BOTS-25 phase 03). Access is checked before each project
+ * is searched and again before its hits are returned, so a pin removed,
+ * private memory turned on or access lost meanwhile returns nothing from
+ * that project. A project whose memory cannot be read is skipped. Records no
+ * usage in the project's folder.
+ */
+async function pinnedSearch(
+  host: CoreMemoryHost,
+  botId: BotId,
+  query: string,
+): Promise<MemorySearchResult['hits']> {
+  const access = host.pinnedMemory;
+  if (access === undefined) return [];
+  const results: MemorySearchResult['hits'] = [];
+  for (const projectId of await access.pinnedProjects(botId)) {
+    const before = await access.access(botId, projectId);
+    if (before === null) continue;
+    let found: SearchHit[];
+    try {
+      found = await host.store.search(
+        [{ scope: 'workspace', workspaceId: before.workspaceId }],
+        query,
+      );
+    } catch {
+      continue;
+    }
+    const after = await access.access(botId, projectId);
+    if (after === null || after.workspaceId !== before.workspaceId) continue;
+    for (const entry of found)
+      if (entry.scope === 'workspace')
+        results.push({ ...hit(entry), projectId });
+  }
+  return results;
+}
+
 /** The store's Bot refusal (CAN-8146) as the wire's one Bot refusal. */
 async function botChecked<T>(run: () => Promise<T>): Promise<T> {
   try {
@@ -348,10 +415,44 @@ export function createCoreMemoryAdapter(
             ? [host.store.recordUsage(ownScope, ownKeys)]
             : []),
         ]);
-        return { hits: hits.map(hit) };
+        // Then the projects the Bot is pinned to, after its own memory.
+        const pinned =
+          policy.kind === 'bot'
+            ? await pinnedSearch(host, policy.botId, params.query)
+            : [];
+        return { hits: [...hits.map(hit), ...pinned] };
       },
       'core.memory.entry.get': async (params, context) => {
         const policy = await admittedPolicy(host, params.scope, context.caller);
+        if (params.projectId !== undefined) {
+          // A pinned project's memory: a Bot only, project memory only, and
+          // read-only. Access is checked before the read and again before
+          // the content is returned; the read records no usage.
+          const access = host.pinnedMemory;
+          if (
+            policy.kind !== 'bot' ||
+            params.memory !== 'workspace' ||
+            access === undefined
+          )
+            throw PINNED_PROJECT_UNAVAILABLE();
+          const before = await access.access(policy.botId, params.projectId);
+          if (before === null) throw PINNED_PROJECT_UNAVAILABLE();
+          const content = await host.store.readFile(
+            { scope: 'workspace', workspaceId: before.workspaceId },
+            params.fileKey,
+          );
+          const after = await access.access(policy.botId, params.projectId);
+          if (after === null || after.workspaceId !== before.workspaceId)
+            throw PINNED_PROJECT_UNAVAILABLE();
+          if (content === undefined)
+            throw new CanopyOperationError({
+              kind: 'not_found',
+              code: 'core.memory.entry.notFound',
+              message: `Local memory file not found: [project ${params.projectId}] ${params.fileKey}.`,
+              retry: { kind: 'never' },
+            });
+          return { memory: 'workspace', fileKey: params.fileKey, content };
+        }
         const scope = scopeFor(
           policy,
           params.memory,
@@ -370,6 +471,21 @@ export function createCoreMemoryAdapter(
           });
         await host.store.recordUsage(scope, [params.fileKey]);
         return { memory: params.memory, fileKey: params.fileKey, content };
+      },
+      'core.memory.scopes.list': async (_params, context) => {
+        // For the memory Explorer, never an agent tool.
+        if (executorChatId(context.caller) !== null)
+          throw new CanopyOperationError({
+            kind: 'permission_denied',
+            message: 'The memory scope list is not available to agents.',
+            retry: { kind: 'never' },
+          });
+        if (host.memoryBots === undefined) return { botIds: [] };
+        try {
+          return { botIds: [...(await host.memoryBots())] };
+        } catch {
+          throw POLICY_UNAVAILABLE();
+        }
       },
     },
     instructions: {

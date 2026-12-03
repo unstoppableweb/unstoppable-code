@@ -23,6 +23,7 @@ export const WORKFLOW_EDIT_SECTION_LABELS: Readonly<
 /** The header's actions. `toggle` is the enable switch. */
 export type WorkflowEditActionId =
   | 'save'
+  | 'discard'
   | 'run'
   | 'share'
   | 'duplicate'
@@ -154,7 +155,7 @@ function resolveSaveState(input: WorkflowEditPlanInput): WorkflowEditSaveState {
  * The shell renders exactly this; it never branches on the host.
  *
  * Capabilities gate Run only. A host that cannot edit an item passes
- * `readOnly`, which is what hides Save, Delete and the toggle.
+ * `readOnly`, which is what hides Save, Discard, Delete and the toggle.
  */
 export function resolveWorkflowEditPlan(
   input: WorkflowEditPlanInput,
@@ -169,6 +170,9 @@ export function resolveWorkflowEditPlan(
         visible: true,
         disabled: input.saving || !input.canSubmit || (!draft && !input.dirty),
       };
+  const discard: WorkflowEditActionState = readOnly
+    ? HIDDEN
+    : { visible: true, disabled: input.saving || !input.dirty };
 
   const duplicateVisible = readOnly
     ? true
@@ -211,6 +215,6 @@ export function resolveWorkflowEditPlan(
     primary: readOnly ? 'duplicate' : 'save',
     saveState: resolveSaveState(input),
     dirty: !readOnly && input.dirty,
-    actions: { save, run, share, duplicate, delete: remove, toggle },
+    actions: { save, discard, run, share, duplicate, delete: remove, toggle },
   };
 }

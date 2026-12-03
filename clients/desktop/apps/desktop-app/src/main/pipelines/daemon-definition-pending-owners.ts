@@ -13,13 +13,20 @@ import type { PipelineAgentAuthor } from '@canopy/execution-engine/types/pipelin
  * until it expires, for an effect that arrives late. Keys are never logged.
  */
 
-/** What main records for a definition it creates. */
+/**
+ * What main records for a definition it writes: a new one's owner, and the
+ * agent author of an agent's write. An edit has no owner here, so the
+ * stored one is kept.
+ */
 export interface PendingDefinitionOwner {
-  readonly owner: string;
+  readonly owner?: string;
   readonly agentAuthor: PipelineAgentAuthor | null;
 }
 
-/** How the write a registration was made for ended. */
+/**
+ * How the write a registration was made for ended: settled, or unknown (it
+ * may still commit, and its effect may still arrive).
+ */
 export type PendingDefinitionOwnerRelease = (
   outcome: 'settled' | 'unknown',
 ) => void;
@@ -33,10 +40,73 @@ interface Entry {
   readonly expiresAt: number;
 }
 
-const pending = new Map<
-  string,
-  Entry & { readonly owner: PendingDefinitionOwner }
->();
+/**
+ * What an agent write's record before its commit did: the definition it
+ * marked pending, and whether that definition was pending already.
+ */
+export interface PendingDefinitionClaim {
+  readonly definitionId: string;
+  readonly markedPending: boolean;
+}
+
+type PendingEntry = Entry & {
+  readonly owner: PendingDefinitionOwner;
+  /** The definition this write marked or found marked before its commit. */
+  claimed?: string;
+  unknown?: boolean;
+};
+
+/**
+ * Why a definition's pending mark stays (CAN-7507). The mark is on disk;
+ * this records which of this session's writes need it, so a refusal or a
+ * superseded answer takes it back only when none does.
+ */
+interface DefinitionMark {
+  /** A write in this session set the mark; one from before it is never taken back by a refusal. */
+  owned: boolean;
+  /** The owner keys of writes out that marked the definition or found it marked. */
+  readonly holders: Set<string>;
+  /**
+   * Writes whose outcome is unknown, until they can no longer commit. Each
+   * holds the mark through a later confirmed save; once it expires, the
+   * mark stays held, because it may have committed unconfirmed content.
+   */
+  readonly unknown: Map<string, number>;
+  /**
+   * A committed write whose author isn't confirmed, or a rollback that keeps
+   * the mark, needs it until a later save is confirmed.
+   */
+  held: boolean;
+}
+
+function expireUnknown(mark: DefinitionMark): void {
+  const now = Date.now();
+  for (const [key, expiresAt] of mark.unknown)
+    if (expiresAt <= now) {
+      mark.unknown.delete(key);
+      mark.held = true;
+    }
+}
+
+/**
+ * How a claiming write ended, for its definition's mark: confirmed (its
+ * record cleared the mark, or kept it only for other writes still out),
+ * kept (its record kept the mark on purpose), unconfirmed (it committed but
+ * its author isn't recorded), unknown (it may still commit), refused (it
+ * committed nothing), superseded (a newer revision was recorded first), or
+ * answered (it committed and records nothing about the mark).
+ */
+export type PendingDefinitionMarkOutcome =
+  | 'confirmed'
+  | 'kept'
+  | 'unconfirmed'
+  | 'unknown'
+  | 'refused'
+  | 'superseded'
+  | 'answered';
+
+const pending = new Map<string, PendingEntry>();
+const marks = new Map<string, DefinitionMark>();
 const inFlight = new Map<string, Entry>();
 
 function live(entry: Entry | undefined): boolean {
@@ -68,11 +138,12 @@ export function registerPendingDefinitionOwner(
       'core.pipeline.sourceUnavailable',
       'Too many workflow changes are waiting to be saved. Try again in a moment.',
     );
-  const registered = { ...entry(), owner };
+  const registered: PendingEntry = { ...entry(), owner };
   pending.set(ownerKey, registered);
   return (outcome) => {
-    if (outcome === 'settled' && pending.get(ownerKey) === registered)
-      pending.delete(ownerKey);
+    if (pending.get(ownerKey) !== registered) return;
+    if (outcome === 'settled') pending.delete(ownerKey);
+    else registered.unknown = true;
   };
 }
 
@@ -82,6 +153,86 @@ export function pendingDefinitionOwner(
 ): PendingDefinitionOwner | undefined {
   const registered = pending.get(ownerKey);
   return live(registered) ? registered?.owner : undefined;
+}
+
+/**
+ * Notes that the agent write registered under this key marked the
+ * definition pending before its commit, or found it pending, so the mark
+ * stays while that write is out. An effect that arrives after its write
+ * ended unknown keeps the mark until a later save is confirmed.
+ */
+export function claimPendingDefinitionOwner(
+  ownerKey: string,
+  claim: PendingDefinitionClaim,
+): void {
+  const registered = pending.get(ownerKey);
+  if (!registered || !live(registered)) return;
+  registered.claimed = claim.definitionId;
+  let mark = marks.get(claim.definitionId);
+  if (!mark) {
+    mark = {
+      owned: claim.markedPending,
+      holders: new Set(),
+      unknown: new Map(),
+      held: false,
+    };
+    marks.set(claim.definitionId, mark);
+  } else if (claim.markedPending) {
+    // The mark was off, so whatever needed it before was confirmed.
+    mark.owned = true;
+    mark.held = false;
+  }
+  if (registered.unknown) mark.unknown.set(ownerKey, registered.expiresAt);
+  else mark.holders.add(ownerKey);
+}
+
+/**
+ * Whether a write other than the one under this key is out and holds the
+ * definition's mark, so a confirmed record keeps the mark for it.
+ */
+export function pendingDefinitionMarkHeldByOther(
+  ownerKey: string,
+  definitionId: string,
+): boolean {
+  const mark = marks.get(definitionId);
+  if (!mark) return false;
+  expireUnknown(mark);
+  for (const key of mark.holders) if (key !== ownerKey) return true;
+  for (const key of mark.unknown.keys()) if (key !== ownerKey) return true;
+  return false;
+}
+
+/**
+ * Records how the write under this key ended for its definition's mark, and
+ * answers the definition whose mark can go now: only after a refusal or a
+ * superseded answer, when no write out holds the mark, nothing committed
+ * still needs it, and a write in this session set it.
+ */
+export function settlePendingDefinitionMark(
+  ownerKey: string,
+  outcome: PendingDefinitionMarkOutcome,
+  definitionId?: string,
+): string | undefined {
+  const id = pending.get(ownerKey)?.claimed ?? definitionId;
+  if (id === undefined) return undefined;
+  const mark = marks.get(id);
+  if (!mark) return undefined;
+  expireUnknown(mark);
+  mark.holders.delete(ownerKey);
+  if (outcome === 'unknown')
+    mark.unknown.set(ownerKey, Date.now() + PENDING_TTL_MS);
+  else mark.unknown.delete(ownerKey);
+  if (outcome === 'confirmed') mark.held = false;
+  else if (outcome === 'kept' || outcome === 'unconfirmed') mark.held = true;
+  if (mark.holders.size > 0 || mark.unknown.size > 0 || mark.held) {
+    // A confirmed record kept the mark only for the writes still out.
+    if (outcome === 'confirmed') mark.owned = true;
+    return undefined;
+  }
+  marks.delete(id);
+  return (outcome === 'refused' || outcome === 'superseded') && mark.owned
+    ? id
+    : undefined;
 }
 
 /**

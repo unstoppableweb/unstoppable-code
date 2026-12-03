@@ -114,6 +114,25 @@ export type BotsArchiveResult =
     };
 
 /**
+ * BOTS-27: why the person's delete was refused. Beyond a write failure: the
+ * Bot has a running chat (nothing changed), or it is archived but some of
+ * its Tasks are not archived yet (deleting again finishes the job).
+ */
+export type BotsDeleteFailureReason =
+  | BotsWriteFailureReason
+  | 'turns_running'
+  | 'tasks_incomplete';
+
+/** A delete (BOTS-27); a failure may carry the host's own sentence. */
+export type BotsDeleteResult =
+  | { readonly ok: true; readonly bot: BotRecord }
+  | {
+      readonly ok: false;
+      readonly reason: BotsDeleteFailureReason;
+      readonly message: string | null;
+    };
+
+/**
  * The running archive of one Bot: its steps in order (`running`), none
  * running (`idle`), or the read failed (`unavailable`).
  */
@@ -176,12 +195,13 @@ export interface BotsClient {
    */
   readonly editBot?: (request: BotsEditRequest) => Promise<BotsWriteResult>;
   /**
-   * The person's Delete in Bot settings (BOTS-26): stops everything the Bot
-   * is doing first, as Archive does, and deletes it only when all of it
-   * stopped. Never the default Bot. Absent where the host has no route for
-   * the person's own delete.
+   * The person's Delete in Bot settings (BOTS-26, BOTS-27): refused while
+   * the Bot has a running chat; otherwise stops everything else it is doing
+   * first, as Archive does, moves its Tasks to Archived and deleted and
+   * deletes it. Never the default Bot. Absent where the host has no route
+   * for the person's own delete.
    */
-  readonly deleteBot?: (botId: string) => Promise<BotsArchiveResult>;
+  readonly deleteBot?: (botId: string) => Promise<BotsDeleteResult>;
   /**
    * A custom Bot's instructions and chat retention, read and saved as the
    * Orchestrator's are (BOTS-26). Absent where the host cannot read them.

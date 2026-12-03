@@ -1,6 +1,7 @@
-import { BrowserWindow, Notification, shell } from 'electron';
+import { BrowserWindow, Notification, shell, type WebContents } from 'electron';
 import {
   IPC_CHANNELS,
+  OS_NOTIFICATION_CLOSE_MAX_IDS,
   type OsNotificationClickEvent,
   type OsNotificationCloseEvent,
   type OsNotificationOptInResponse,
@@ -25,6 +26,7 @@ import {
 } from '../notifications/campaigns/click-router';
 import { sendToWindow } from '../lib/window-send';
 import { noteUserActivation } from '../lib/main-window-focus';
+import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
 const NOTIFICATION_BODY_MAX_LENGTH = 240;
@@ -32,8 +34,55 @@ const NOTIFICATION_BODY_MAX_LENGTH = 240;
 // Retain notification references until the OS signals 'close' (or we time
 // out). Without this, V8 can GC the Notification instance before macOS
 // finishes displaying the alert, causing the notification to silently vanish.
+// Keyed by the showing window and its id: two windows can reuse an id.
 const activeNotifications = new Map<string, Notification>();
 const NOTIFICATION_RETENTION_MS = 10 * 60 * 1000;
+
+/**
+ * Banners a window asked to close on paired teardown, by that window and its
+ * banner id (CAN-8306). Kept, like a local banner in the OS notification
+ * center, until teardown, the window's reload or destruction, or an
+ * intentional close: not dropped at retention, nor at a Windows toast
+ * timeout's `close`, since the banner stays in Action Center. At most
+ * OS_NOTIFICATION_CLOSE_MAX_IDS per window, the most one close names; past
+ * that the oldest is closed.
+ */
+const teardownBanners = new Map<number, Map<string, Notification>>();
+
+/** Closes a window's teardown banners: those named, or all of them. */
+function closeTeardownBanners(senderId: number, ids?: readonly string[]): void {
+  const banners = teardownBanners.get(senderId);
+  if (!banners) return;
+  for (const id of ids ?? [...banners.keys()]) {
+    banners.get(id)?.close();
+    banners.delete(id);
+  }
+}
+
+/** A window that reloads or goes loses its map, so main closes its banners. */
+function holdTeardownBanner(
+  sender: WebContents,
+  id: string,
+  notification: Notification,
+): void {
+  const senderId = sender.id;
+  let banners = teardownBanners.get(senderId);
+  if (!banners) {
+    banners = new Map();
+    teardownBanners.set(senderId, banners);
+    sender.once('destroyed', () => {
+      closeTeardownBanners(senderId);
+      teardownBanners.delete(senderId);
+    });
+    // At the commit: main-frame and cross-document only, so a show the
+    // outgoing document sent before it closes too.
+    sender.on('did-navigate', () => closeTeardownBanners(senderId));
+  }
+  banners.set(id, notification);
+  const oldest = banners.keys().next().value;
+  if (banners.size > OS_NOTIFICATION_CLOSE_MAX_IDS && oldest !== undefined)
+    closeTeardownBanners(senderId, [oldest]);
+}
 
 /**
  * Activation campaigns are the one caller whose click genuinely arrives long
@@ -150,12 +199,37 @@ export function registerOsNotificationHandlers(
   registerIpcHandler<[OsNotificationShowRequest], OsNotificationShowResponse>(
     IPC_CHANNELS.osNotificationShow,
     (event, request) => {
+      // A document that has navigated away can't name it at teardown.
+      if (request.closeOnTeardown === true && event.senderFrame === null)
+        return { shown: false, reason: 'unsupported' };
       const senderWindow = BrowserWindow.fromWebContents(event.sender);
-      return showOsNotification(request, () =>
-        senderWindow && !senderWindow.isDestroyed()
-          ? senderWindow
-          : getWindow(),
+      return showOsNotification(
+        request,
+        () =>
+          senderWindow && !senderWindow.isDestroyed()
+            ? senderWindow
+            : getWindow(),
+        undefined,
+        event.sender,
       );
+    },
+  );
+
+  // Closes only the sending window's own teardown banners (CAN-8306).
+  registerIpcHandler<[unknown], void>(
+    IPC_CHANNELS.osNotificationClose,
+    (event, ids) => {
+      if (!Array.isArray(ids) || ids.length > OS_NOTIFICATION_CLOSE_MAX_IDS)
+        throw new Error(
+          `Invalid notification ids: a list of at most ${OS_NOTIFICATION_CLOSE_MAX_IDS}`,
+        );
+      const listed: unknown[] = ids;
+      const valid: string[] = [];
+      for (const id of listed) {
+        validateId(id, 'notification id');
+        valid.push(id);
+      }
+      closeTeardownBanners(event.sender.id, valid);
     },
   );
 
@@ -334,6 +408,8 @@ export function showOsNotification(
   request: OsNotificationShowRequest,
   getWindow: () => BrowserWindow | null,
   onFailed?: (error: Error) => void,
+  /** The window that asked, for its own teardown banners (CAN-8306). */
+  sender?: WebContents,
 ): OsNotificationShowResponse {
   if (!Notification.isSupported()) {
     // eslint-disable-next-line no-console
@@ -354,9 +430,14 @@ export function showOsNotification(
       ...platformSoundOptions(request, body),
     });
 
-    activeNotifications.set(request.id, notification);
+    const key = `${sender?.id ?? 'main'}:${request.id}`;
+    activeNotifications.set(key, notification);
+    const teardown = request.closeOnTeardown === true && sender !== undefined;
+    if (teardown) holdTeardownBanner(sender, request.id, notification);
     const retentionTimer = setTimeout(() => {
-      activeNotifications.delete(request.id);
+      // Only its own banner: a reloaded window can reuse the id.
+      if (activeNotifications.get(key) === notification)
+        activeNotifications.delete(key);
     }, retentionMsFor(request.id));
 
     notification.on('click', () => {
@@ -379,14 +460,18 @@ export function showOsNotification(
 
     notification.on('close', () => {
       clearTimeout(retentionTimer);
-      activeNotifications.delete(request.id);
+      if (activeNotifications.get(key) === notification)
+        activeNotifications.delete(key);
       const payload: OsNotificationCloseEvent = { id: request.id };
       sendToWindow(getWindow(), IPC_CHANNELS.osNotificationClosed, payload);
     });
 
     notification.on('failed', (_event, error) => {
       clearTimeout(retentionTimer);
-      activeNotifications.delete(request.id);
+      if (activeNotifications.get(key) === notification)
+        activeNotifications.delete(key);
+      const banners = teardown ? teardownBanners.get(sender.id) : undefined;
+      if (banners?.get(request.id) === notification) banners.delete(request.id);
       // eslint-disable-next-line no-console
       console.error('[os-notifications] failed to display', error);
       // Electron types this as a string, not an Error.

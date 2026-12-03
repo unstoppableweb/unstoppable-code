@@ -10,7 +10,7 @@ import {
   type WorkerGitMergeHandlers,
 } from '@canopy/core-runtime/node/git';
 import { gitMergeWritePort } from '../lib/git';
-import { desktopWorkerGitBranchWriteHost } from './worker-git-adapter';
+import { resolveSyncWriteCheckout } from './worker-git-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 export interface WorkerGitMergeDispatcher {
@@ -26,8 +26,7 @@ interface MergeCapture {
 const capture = new AsyncLocalStorage<MergeCapture>();
 export const desktopWorkerGitMergeHost: WorkerGitMergeHost<string> = {
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  resolveCheckout: (scope, context) =>
-    desktopWorkerGitBranchWriteHost.resolveCheckout(scope, context),
+  resolveCheckout: (scope) => resolveSyncWriteCheckout(scope),
   port: (path) =>
     gitMergeWritePort(path, (error) => {
       const store = capture.getStore();

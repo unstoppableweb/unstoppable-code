@@ -5,6 +5,7 @@ import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/post
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useChatStore } from '@/stores/chatStore';
+import { reopenPairedSession } from '@/stores/chat/paired-computer';
 import { chatStateNoticeShowsInChat } from '@/stores/chat/chat-state-notices';
 import {
   pairedComputerConnectionForProject,
@@ -173,6 +174,12 @@ export function ChatStateNotices({
         }
       : null,
   );
+  // The person's own click, the only way back into a paired session its
+  // computer ended (CAN-8711): it reads the scope again, tracked or not.
+  const reconnectAndRetry = (): void => {
+    reopenPairedSession(projectId);
+    retryChatStateRefresh(projectId, worktreeId);
+  };
   const dismissNotice = (): void => {
     dismissChatStateNotice(projectId, worktreeId, chatId);
   };
@@ -189,6 +196,18 @@ export function ChatStateNotices({
               : 'paired-connection-info'
           }
           data-testid="paired-computer-connection-banner"
+          actions={
+            pairedConnection?.state.status === 'unavailable' &&
+            pairedConnection.state.reason === 'ended' ? (
+              <NoticeButton
+                variant="primary"
+                data-testid="paired-computer-reconnect"
+                onClick={reconnectAndRetry}
+              >
+                Reconnect
+              </NoticeButton>
+            ) : undefined
+          }
         >
           {pairedBanner.message}
         </Notice>
@@ -217,9 +236,7 @@ export function ChatStateNotices({
             <NoticeButton
               variant="primary"
               data-testid="chat-state-refresh-retry"
-              onClick={(): void => {
-                retryChatStateRefresh(projectId, worktreeId);
-              }}
+              onClick={reconnectAndRetry}
             >
               {CHAT_STATE_REFRESH_RETRY_LABEL}
             </NoticeButton>

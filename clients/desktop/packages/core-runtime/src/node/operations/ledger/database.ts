@@ -49,6 +49,7 @@ const SCHEMA = [
     error_json TEXT,
     cancellation_json TEXT,
     restart_json TEXT,
+    attempt_token TEXT,
     CHECK ((caller IS NULL) = (idempotency_key IS NULL)),
     CHECK ((idempotency_key IS NULL) = (fingerprint IS NULL))
   ) STRICT`,
@@ -186,10 +187,33 @@ function readMeta(db: DatabaseSync, key: string): string | null {
   return typeof value === 'string' ? value : null;
 }
 
+/**
+ * Whether the operations table keeps each keyed admission's attempt token
+ * (CAN-8006). The column is additive, like the retention indexes: a schema-3
+ * build without it still opens the file, since its inserts name their
+ * columns and its reads go by name, and the rows it writes carry no token.
+ */
+export function hasAttemptTokenColumn(db: DatabaseSync): boolean {
+  return db
+    .prepare('PRAGMA table_info(operations)')
+    .all()
+    .some((column) => column.name === 'attempt_token');
+}
+
+function addAttemptTokenColumn(db: DatabaseSync): void {
+  if (!hasAttemptTokenColumn(db))
+    upgrade(db, () => {
+      db.exec('ALTER TABLE operations ADD COLUMN attempt_token TEXT');
+    });
+}
+
 function migrate(db: DatabaseSync): void {
   const stored = readMeta(db, 'schema_version');
   if (stored !== null) {
-    if (Number(stored) === OPERATION_LEDGER_SCHEMA_VERSION) return;
+    if (Number(stored) === OPERATION_LEDGER_SCHEMA_VERSION) {
+      addAttemptTokenColumn(db);
+      return;
+    }
     if (Number(stored) === 1 || Number(stored) === 2) {
       upgrade(db, () => {
         const statements =
@@ -199,6 +223,7 @@ function migrate(db: DatabaseSync): void {
           `UPDATE operation_meta SET value = ? WHERE key = 'schema_version'`,
         ).run(String(OPERATION_LEDGER_SCHEMA_VERSION));
       });
+      addAttemptTokenColumn(db);
       return;
     }
     throw new OperationLedgerError(

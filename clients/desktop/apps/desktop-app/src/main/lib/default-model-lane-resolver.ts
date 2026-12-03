@@ -26,6 +26,7 @@ import {
   hasHydratedGatewayCatalog,
   hasHydratedModelRegistry,
   getExecutionHarnessForModel,
+  getProviderForModel,
   isAgentModel,
   isInheritingAgentModel,
   isSelectableOllamaModel,
@@ -1299,7 +1300,8 @@ export async function resolveAppAdvisorDefaultModel(
 /**
  * The lane-aware start model for a configured Bot model, judged in
  * `workspaceId`. The shipped default model is an untouched seed; any other
- * model is an explicit choice.
+ * model is an explicit choice, kept unless this account confirmed it can't
+ * bill it.
  */
 async function resolveBotStartModel(
   preferences: PreferencesData,
@@ -1307,10 +1309,33 @@ async function resolveBotStartModel(
   workspaceId: string,
   persistLane?: boolean,
 ): Promise<ChatModel> {
-  // An explicit choice only changes when a Personal gateway could carry it,
-  // so everyone else skips the lane resolution, as before.
+  const explicit = configured !== DEFAULT_APP_ADVISOR_MODEL;
+  // An explicit choice changes only when a Personal gateway could carry it,
+  // or when this account confirmed it can't bill it (its sign-in is missing
+  // and AI Credits can't pay), which would open every new chat on a model
+  // that refuses to run. The saved choice is never rewritten, so a later
+  // sign-in brings it back.
+  //
+  // The same scope as the renderer seed's `unbillableBuiltInProvider`: a
+  // built-in Claude or Codex model (not a gateway route) whose sign-in the
+  // cached probe already confirms missing. Everyone else answers from that
+  // synchronous read, so an explicit start probes nothing new. Main stays the
+  // more conservative side where the two read credits differently: an unknown
+  // or failed credits read keeps the model here, while the renderer moves it
+  // once both sign-ins are confirmed missing.
+  const builtInProvider = getProviderForModel(configured);
+  const explicitUnbillable =
+    explicit &&
+    !isAgentModel(configured) &&
+    !isGatewayOnlyModel(configured) &&
+    resolveOrgGatewayOrganizationId(configured) === undefined &&
+    (builtInProvider === 'claude' || builtInProvider === 'codex') &&
+    peekProviderNativeAuthAvailability()[builtInProvider] === false &&
+    (await resolveConcreteModelDispatchability(configured, { workspaceId })) ===
+      'no-billing-lane';
   if (
-    configured !== DEFAULT_APP_ADVISOR_MODEL &&
+    explicit &&
+    !explicitUnbillable &&
     listPersonalGatewayDefaultModels(
       getCurrentModelGatewayIndex(),
       AI_GATEWAY_MODELS,
@@ -1344,7 +1369,9 @@ async function resolveBotStartModel(
       })
     : undefined;
   if (gatewayRoute) return gatewayRoute;
-  if (configured !== DEFAULT_APP_ADVISOR_MODEL) return configured;
+  if (explicit) {
+    return explicitUnbillable ? resolution.selection.model : configured;
+  }
   return personalGateway !== undefined ||
     !isModelRunnableOnLane(resolution.lane, configured)
     ? resolution.selection.model
@@ -1389,13 +1416,12 @@ export async function resolveDefaultBotModelSelection(
     readonly persistLane?: boolean;
   },
 ): Promise<ProviderModelSelection> {
-  const legacy = async (): Promise<ProviderModelSelection> => ({
-    model: await resolveAppAdvisorDefaultModel(
-      preferences,
-      options.persistLane,
-    ),
-    thinkingLevel: preferences.appAdvisorThinkingLevel,
-  });
+  const legacy = async (): Promise<ProviderModelSelection> =>
+    withStartThinkingLevel(
+      preferences.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL,
+      await resolveAppAdvisorDefaultModel(preferences, options.persistLane),
+      preferences.appAdvisorThinkingLevel,
+    );
   if (!options.botsEnabled) return legacy();
   let current = preferences;
   if (seedDefaultBotModelPreferences(preferences) !== null) {
@@ -1409,8 +1435,9 @@ export async function resolveDefaultBotModelSelection(
   }
   const selection = readSeededDefaultBotSelection(current);
   if (selection === undefined) return legacy();
-  return {
-    model: await resolveBotStartModel(
+  return withStartThinkingLevel(
+    selection.model,
+    await resolveBotStartModel(
       current,
       selection.model,
       options.projectId,
@@ -1420,7 +1447,25 @@ export async function resolveDefaultBotModelSelection(
         ? options.persistLane
         : false,
     ),
-    thinkingLevel: selection.thinkingLevel,
+    selection.thinkingLevel,
+  );
+}
+
+/**
+ * The saved thinking level for a Bot start, clamped to the model the start
+ * moved to when it isn't the configured one, as the renderer seed clamps it.
+ */
+function withStartThinkingLevel(
+  configured: ChatModel,
+  model: ChatModel,
+  thinkingLevel: ProviderModelSelection['thinkingLevel'],
+): ProviderModelSelection {
+  return {
+    model,
+    thinkingLevel:
+      model === configured
+        ? thinkingLevel
+        : clampThinkingLevelForModel(thinkingLevel, model),
   };
 }
 

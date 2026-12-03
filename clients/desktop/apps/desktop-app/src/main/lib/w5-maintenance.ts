@@ -24,6 +24,7 @@ import {
 } from '@canopy/core-runtime/node/w5/cold-authority';
 import { withStorageAdmission } from './w5-storage';
 import { createCanopyStartupClaimPort } from '@canopy/core-transport/node';
+import { reportStartupGuardRecoveredLazily } from '../canopy-runtime/daemon-startup-guard-report';
 import {
   acquireW5MaintenanceExclusion,
   W5HostCohortRefusedError,
@@ -269,6 +270,7 @@ export async function runW5Maintenance(
         return { kind: 'alive', startIdentity: found.startIdentity };
       return { kind: found.state === 'absent' ? 'dead' : 'unknown' };
     },
+    onGuardRecovered: reportStartupGuardRecoveredLazily,
   });
   // Structural compatibility with the same Phase 1 runtime contract.
   const claimPort: DaemonStartupClaimPort = claims;

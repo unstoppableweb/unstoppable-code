@@ -21,7 +21,7 @@ import {
   launchCanopy,
   removeTestDataDir,
 } from './launchCanopy.mjs';
-import { reopenCompletedStep } from './pipelineUi.mjs';
+import { pipelineRunsSection, reopenCompletedStep } from './pipelineUi.mjs';
 import { injectChatEvent } from './seeders/injectChatEvent.mjs';
 import { publishTurnLifecycle } from './seeders/publishTurnLifecycle.mjs';
 import { seedStoredPipeline } from './seeders/seedStoredPipeline.mjs';
@@ -210,7 +210,8 @@ async function cleanup(userDataDir) {
 }
 
 async function dispatch(window, name) {
-  const cards = window
+  const runsSection = await pipelineRunsSection(window);
+  const cards = runsSection
     .locator('[data-testid^="pipeline-run-card-"]')
     .filter({ hasText: name });
   const before = new Set(
@@ -237,7 +238,7 @@ async function dispatch(window, name) {
     .toBe(true);
   return {
     executionId: testId.slice('pipeline-run-card-'.length),
-    runCard: window.getByTestId(testId),
+    runCard: runsSection.getByTestId(testId),
   };
 }
 
@@ -352,7 +353,9 @@ test.describe('daemon workflows with host steps', () => {
       const second = await launch(userDataDir);
       electronApp = second.electronApp;
       const { window } = second;
-      const card = window.getByTestId(`pipeline-run-card-${run.executionId}`);
+      const card = (await pipelineRunsSection(window)).getByTestId(
+        `pipeline-run-card-${run.executionId}`,
+      );
       await expect(card).toContainText('paused', { timeout: 60_000 });
       // The quit interrupted the watched turn, so the relaunch records it as
       // awaiting a resume, and only a resume settles it. Resume it, and the

@@ -2,7 +2,8 @@ import { verifyCommittedReceipt } from './committed-receipt';
 import { randomUUID } from 'node:crypto';
 import type { VaultSecretPin } from '../../../vault/contracts';
 import {
-  MIGRATION_IMPORT_PREFIX,
+  COPILOT_MIGRATION_SLOT,
+  migrationImportPrefix,
   decodeMigrationJournal,
   encodeMigrationJournal,
   invalidMigration,
@@ -61,20 +62,42 @@ export interface MigrationStorage {
     completionId: string,
   ): void;
   supersede(epoch: number, reason: string): void;
+  /** The slot family's committed entry, which a copy slot's next generation replaces. */
+  entryPin(): VaultSecretPin | null;
 }
+
+/** The slot a storage journals; `copy` marks an ADR 7 copy slot. */
+export interface MigrationStorageSlot {
+  readonly id: string;
+  readonly copy: boolean;
+  /** Refreshes the live write path after a copy slot retires a stopped import. */
+  readonly reconcile?: () => void;
+}
+const COPILOT: MigrationStorageSlot = {
+  id: COPILOT_MIGRATION_SLOT,
+  copy: false,
+};
 
 /** Inert trusted repository seam. No session, recipient, source writer or production composition. */
 export function createMigrationStorage(
   store: VaultStore,
   keys: VaultSubkeys,
+  slot: MigrationStorageSlot = COPILOT,
 ): MigrationStorage {
+  const family = slot.id;
+  const copilot = family === COPILOT_MIGRATION_SLOT;
+  if (copilot && slot.copy) throw new Error('Copilot is not a copy slot.');
+  const prefix = migrationImportPrefix(family);
+  // Copilot's journal row and update shape stay exactly as before.
+  const row = copilot ? undefined : family;
+  const copyFlag = slot.copy ? ({ copy: true } as const) : {};
   function load(): {
     readonly stored: string | null;
     readonly journal: MigrationJournal;
   } {
     assertVaultSubkeysHeld(keys);
     if (store.header?.vaultId !== keys.vaultId) return invalidMigration();
-    const stored = store.readMigrationJournal();
+    const stored = store.readMigrationJournal(row);
     const journal: MigrationJournal =
       stored === null
         ? {
@@ -84,22 +107,20 @@ export function createMigrationStorage(
             head: { epoch: 0, attemptId: null, authority: 'cleared' },
             attempts: [],
           }
-        : decodeMigrationJournal(keys, stored);
+        : decodeMigrationJournal(keys, stored, family);
     const intents = store.listIntents();
     for (const intent of intents) {
-      if (
-        intent.family !== 'copilot-account' ||
-        !intent.idempotencyKey.startsWith(MIGRATION_IMPORT_PREFIX)
-      )
+      // The store reserves an import prefix only within its own family, so
+      // another family's ordinary put may reuse it; it never binds here.
+      if (intent.family !== family || !intent.idempotencyKey.startsWith(prefix))
         continue;
       const attempt = journal.attempts.find(
         (item) => importKey(item.id) === intent.idempotencyKey,
       );
       if (
         !attempt ||
-        intent.family !== 'copilot-account' ||
         intent.kind !== 'put' ||
-        intent.expectedRevision !== null ||
+        (intent.expectedRevision !== null && !slot.copy) ||
         intent.entryId !== attempt.destination?.entryId
       )
         return invalidMigration();
@@ -108,35 +129,61 @@ export function createMigrationStorage(
       if (attempt.destination === null) continue;
       const intent = intents.find(
         (item) =>
-          item.family === 'copilot-account' &&
+          item.family === family &&
           item.idempotencyKey === importKey(attempt.id),
       );
       if (
-        !intent ||
-        (attempt.destination.importRevision !== null &&
-          (intent.state !== 'committed' || intent.outcomeRevision !== 0))
+        (!intent && !retiredCopy(attempt)) ||
+        (intent &&
+          attempt.destination.importRevision !== null &&
+          (intent.state !== 'committed' ||
+            intent.outcomeRevision !== attempt.destination.importRevision ||
+            attempt.destination.importRevision !== importRevision(intent)))
       )
         return invalidMigration();
     }
     return { stored, journal };
   }
   function importKey(id: string): string {
-    return `${MIGRATION_IMPORT_PREFIX}${id}`;
+    return `${prefix}${id}`;
+  }
+  /** The revision an import commits at: a create at 0, a copy replace one past its base. */
+  function importRevision(intent: {
+    readonly expectedRevision: number | null;
+  }): number {
+    return intent.expectedRevision === null ? 0 : intent.expectedRevision + 1;
+  }
+  /** A copy generation superseded before its import landed; prepare removed its intent. */
+  function retiredCopy(attempt: MigrationAttempt): boolean {
+    return (
+      slot.copy &&
+      attempt.disposition === 'cancelled' &&
+      attempt.destination?.importRevision === null
+    );
   }
   function update(
     stored: string | null,
     journal: MigrationJournal,
+    retire?: number,
   ): VaultMigrationUpdate {
     return {
       expected: stored,
-      next: encodeMigrationJournal(keys, {
-        ...journal,
-        revision: journal.revision + 1,
-      }),
+      next: encodeMigrationJournal(
+        keys,
+        { ...journal, revision: journal.revision + 1 },
+        family,
+      ),
+      ...(row === undefined ? {} : { slot: row }),
+      ...copyFlag,
+      ...(retire === undefined ? {} : { retire }),
     };
   }
-  function write(stored: string | null, journal: MigrationJournal): void {
-    const result = store.writeMigrationJournal(update(stored, journal));
+  function write(
+    stored: string | null,
+    journal: MigrationJournal,
+    retire?: number,
+  ): void {
+    const result = store.writeMigrationJournal(update(stored, journal, retire));
     if (result.kind !== 'written')
       throw new Error(`Migration write ${result.kind}. Reopen and reconcile.`);
   }
@@ -174,7 +221,8 @@ export function createMigrationStorage(
     if (!exact && attempt.disposition === 'cancelled')
       return { kind: 'retired' };
     if (attempt.destination === null) return { kind: 'not_accepted' };
-    const intent = store.findIntent('copilot-account', importKey(attempt.id));
+    const intent = store.findIntent(family, importKey(attempt.id));
+    if (!intent && retiredCopy(attempt)) return { kind: 'retired' };
     if (!intent || intent.entryId !== attempt.destination.entryId)
       return invalidMigration();
     if (store.isIntentRunning(intent.sequence)) return { kind: 'unresolved' };
@@ -184,18 +232,27 @@ export function createMigrationStorage(
     if (lineage.some((item) => item.kind === 'delete'))
       return { kind: 'retired' };
     if (intent.state === 'pending') {
-      if (store.readEntry(intent.entryId) !== null) return invalidMigration();
+      const entry = store.readEntry(intent.entryId);
+      // A copy replace that never landed leaves the entry at its base revision.
+      if (
+        entry !== null &&
+        (intent.expectedRevision === null ||
+          entry.family !== family ||
+          entry.revision !== intent.expectedRevision)
+      )
+        return invalidMigration();
       return { kind: 'not_committed', entryId: intent.entryId };
     }
-    if (intent.outcomeRevision !== 0) return invalidMigration();
+    const imported = importRevision(intent);
+    if (intent.outcomeRevision !== imported) return invalidMigration();
     if (lineage.some((item) => store.isIntentRunning(item.sequence)))
       return { kind: 'unresolved' };
-    const family = store
+    const entries = store
       .listEntries()
-      .filter((item) => item.family === 'copilot-account');
-    if (family.length !== 1 || family[0]?.entryId !== intent.entryId)
+      .filter((item) => item.family === family);
+    if (entries.length !== 1 || entries[0]?.entryId !== intent.entryId)
       return invalidMigration();
-    const entry = family[0];
+    const entry = entries[0];
     const pin = {
       ref: { vaultId: keys.vaultId, entryId: entry.entryId },
       revision: entry.revision,
@@ -210,10 +267,10 @@ export function createMigrationStorage(
         (item) => item.state === 'committed' && item.sequence > intent.sequence,
       )
       .sort((a, b) => a.sequence - b.sequence);
-    let revision = 0;
+    let revision = imported;
     for (const successor of successors) {
       if (
-        successor.family !== 'copilot-account' ||
+        successor.family !== family ||
         successor.kind !== 'put' ||
         successor.expectedRevision !== revision ||
         successor.outcomeRevision !== revision + 1
@@ -252,30 +309,104 @@ export function createMigrationStorage(
       successorKeys: successors.map((item) => item.idempotencyKey),
     };
   }
+  function entryPin(): VaultSecretPin | null {
+    const entries = store
+      .listEntries()
+      .filter((item) => item.family === family);
+    if (entries.length > 1) return invalidMigration();
+    const entry = entries[0];
+    return entry
+      ? {
+          ref: { vaultId: keys.vaultId, entryId: entry.entryId },
+          revision: entry.revision,
+        }
+      : null;
+  }
+  /** The entry's current bytes are this slot's own committed import or replace. */
+  function ownsCurrent(
+    journal: MigrationJournal,
+    entry: { readonly entryId: string; readonly revision: number },
+  ): boolean {
+    const latest = store
+      .listIntents()
+      .filter(
+        (item) =>
+          item.entryId === entry.entryId &&
+          item.kind === 'put' &&
+          item.state === 'committed',
+      )
+      .sort((a, b) => b.sequence - a.sequence)[0];
+    return (
+      latest !== undefined &&
+      latest.family === family &&
+      latest.outcomeRevision === entry.revision &&
+      journal.attempts.some(
+        (item) =>
+          importKey(item.id) === latest.idempotencyKey &&
+          item.destination?.entryId === entry.entryId,
+      )
+    );
+  }
+  function committedImportRevision(attempt: MigrationAttempt): number {
+    const intent = store.findIntent(family, importKey(attempt.id));
+    if (!intent) return invalidMigration();
+    return importRevision(intent);
+  }
   return {
     read(): MigrationJournal {
       return load().journal;
     },
     importKey,
     prepare(identityInput: MigrationIdentity, epoch: number): MigrationAttempt {
-      const identity = migrationIdentity(identityInput);
+      const identity = migrationIdentity(identityInput, family);
       const { stored, journal } = load();
+      // A copy slot's new source generation supersedes the current attempt in
+      // the same epoch, once that attempt has settled (ADR 7).
+      const previous = journal.attempts.find(
+        (item) => item.id === journal.head.attemptId,
+      );
+      const supersedes =
+        slot.copy &&
+        previous !== undefined &&
+        previous.epoch === epoch &&
+        previous.disposition !== 'accepted';
       if (
         !Number.isSafeInteger(epoch) ||
         epoch < journal.head.epoch ||
-        journal.head.attemptId !== null ||
+        (journal.head.attemptId !== null && !supersedes) ||
         journal.attempts.some(
           (item) => JSON.stringify(item.identity) === JSON.stringify(identity),
         )
       )
         throw new Error('Migration generation is not eligible.');
+      const entries = store
+        .listEntries()
+        .filter((item) => item.family === family);
+      // Only an entry whose current bytes this slot wrote may stay behind,
+      // even when the latest superseded generation never imported.
+      const replaceable =
+        supersedes &&
+        entries.length === 1 &&
+        entries[0] !== undefined &&
+        ownsCurrent(journal, entries[0]);
+      // The superseded generation's stopped import is removed in the same
+      // write, so it can never land over this one.
+      const stopped =
+        supersedes && previous?.destination
+          ? store.findIntent(family, importKey(previous.id))
+          : null;
+      const retire =
+        stopped?.state === 'pending' && !store.isIntentRunning(stopped.sequence)
+          ? stopped.sequence
+          : undefined;
       if (
-        store.listEntries().some((item) => item.family === 'copilot-account') ||
+        (entries.length > 0 && !replaceable) ||
         store
           .listIntents()
           .some(
             (item, _index, intents) =>
-              item.family === 'copilot-account' &&
+              item.family === family &&
+              item.sequence !== retire &&
               isLiveMigrationIntent(item, intents, (sequence) =>
                 store.isIntentRunning(sequence),
               ),
@@ -293,30 +424,56 @@ export function createMigrationStorage(
         deletion: null,
         cancellationReason: null,
       };
-      write(stored, {
-        ...journal,
-        head: { epoch, attemptId: attempt.id, authority: 'fenced' },
-        attempts: [...journal.attempts, attempt],
-      });
+      write(
+        stored,
+        {
+          ...journal,
+          head: { epoch, attemptId: attempt.id, authority: 'fenced' },
+          attempts: [
+            ...journal.attempts.map((item) =>
+              supersedes && item.id === previous?.id
+                ? {
+                    ...item,
+                    disposition: 'cancelled' as const,
+                    cancellationReason: 'generation-superseded',
+                  }
+                : item,
+            ),
+            attempt,
+          ],
+        },
+        retire,
+      );
+      if (retire !== undefined) slot.reconcile?.();
       return attempt;
     },
     /** Called only at the repository's mint/intent seam, before any await. */
     bindIntent(draft: VaultIntentDraft): VaultMigrationUpdate | undefined {
-      if (
-        draft.family !== 'copilot-account' ||
-        !draft.idempotencyKey.startsWith(MIGRATION_IMPORT_PREFIX)
-      )
+      if (draft.family !== family || !draft.idempotencyKey.startsWith(prefix))
         return undefined;
       const { stored, journal } = load();
       const attempt = current(
         journal,
-        draft.idempotencyKey.slice(MIGRATION_IMPORT_PREFIX.length),
+        draft.idempotencyKey.slice(prefix.length),
         journal.head.epoch,
       );
+      // A copy replace names the family's one entry at its current revision,
+      // and only when this slot wrote that revision's bytes.
+      const pin = slot.copy ? entryPin() : null;
+      const admissible =
+        draft.expectedRevision === null
+          ? pin === null
+          : pin !== null &&
+            draft.entryId === pin.ref.entryId &&
+            draft.expectedRevision === pin.revision &&
+            ownsCurrent(journal, {
+              entryId: pin.ref.entryId,
+              revision: pin.revision,
+            });
       if (
         draft.kind !== 'put' ||
-        draft.family !== 'copilot-account' ||
-        draft.expectedRevision !== null ||
+        draft.family !== family ||
+        !admissible ||
         attempt.disposition !== 'prepared' ||
         journal.head.authority !== 'fenced'
       )
@@ -350,7 +507,10 @@ export function createMigrationStorage(
             ...attempt,
             disposition: 'committed',
             state: 'imported_unverified',
-            destination: { entryId: result.pin.ref.entryId, importRevision: 0 },
+            destination: {
+              entryId: result.pin.ref.entryId,
+              importRevision: committedImportRevision(attempt),
+            },
           }),
         );
       } else if (
@@ -397,6 +557,8 @@ export function createMigrationStorage(
       );
     },
     authorizeDeletion(id: string, epoch: number, operationId: string): void {
+      // A copy slot's legacy source stays in use; it is never deleted (ADR 7).
+      if (slot.copy) throw new Error('Migration deletion is not authorized.');
       const { stored, journal } = load();
       const attempt = current(journal, id, epoch);
       if (
@@ -483,6 +645,7 @@ export function createMigrationStorage(
         }),
       );
     },
+    entryPin,
     supersede(epoch: number, reason: string): void {
       const { stored, journal } = load();
       if (!Number.isSafeInteger(epoch) || epoch <= journal.head.epoch)

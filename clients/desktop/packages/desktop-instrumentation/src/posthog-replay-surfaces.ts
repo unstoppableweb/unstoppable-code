@@ -82,7 +82,6 @@ export const PANEL_KIND_REPLAY_PRIVACY = Object.freeze({
 export const NAVIGATION_PAGE_REPLAY_PRIVACY = Object.freeze({
   'mcp-account-connections': 'reviewed',
   main: 'reviewed',
-  overview: 'reviewed',
   home: 'reviewed',
   chat: 'reviewed',
   // Legacy id; `navigate` opens the cowork page instead (CAN-6175).
@@ -99,7 +98,6 @@ export const NAVIGATION_PAGE_REPLAY_PRIVACY = Object.freeze({
   usage: 'reviewed',
   environments: 'reviewed',
   workers: 'reviewed',
-  kanban: 'reviewed',
   // Artifact titles and owner names are blocked on the list's own root.
   'shared-artifacts': 'reviewed',
   // Bot names and descriptions carry the mask class; the rest is fixed copy.

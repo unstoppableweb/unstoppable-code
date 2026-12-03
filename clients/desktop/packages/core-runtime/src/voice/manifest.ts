@@ -14,7 +14,8 @@ import type { SpeechModelFile, StoredSpeechModel } from '../dictation/ports';
  * keeps them, because the speech engine reads `kokoro/…` and `en_us/…`.
  * Moonshine's `tts/` paths carry no version, so a change upstream fails
  * the checksum instead of installing something unpinned. The sizes and
- * checksums were taken from that location on 2026-11-30.
+ * checksums were taken from that location on 2026-11-30, and for the
+ * voices added in `kokoro-en-us-26_12_01` on 2026-12-01.
  */
 
 const file = (
@@ -23,13 +24,24 @@ const file = (
   sha256: string,
 ): SpeechModelFile => ({ path, sizeBytes, sha256 });
 
-/** The voices Settings offers, the default first. */
+/**
+ * The voices Settings offers, the default first, then by the grade Kokoro's
+ * voice list (`VOICES.md` in hexgrad/Kokoro-82M) gives each: Heart A,
+ * Bella A-, Nicole B-, the C+ voices, then Adam (F+) and Liam (D), which
+ * stay so a saved choice keeps working. British voices need the `en_gb`
+ * pronunciation data, which this model doesn't install.
+ */
 export const VOICE_CHOICES: readonly VoiceChoice[] = [
   { id: 'af_heart', label: 'Heart' },
   { id: 'af_bella', label: 'Bella' },
+  { id: 'af_nicole', label: 'Nicole' },
+  { id: 'af_aoede', label: 'Aoede' },
+  { id: 'af_kore', label: 'Kore' },
   { id: 'af_sarah', label: 'Sarah' },
-  { id: 'am_adam', label: 'Adam' },
   { id: 'am_michael', label: 'Michael' },
+  { id: 'am_fenrir', label: 'Fenrir' },
+  { id: 'am_puck', label: 'Puck' },
+  { id: 'am_adam', label: 'Adam' },
   { id: 'am_liam', label: 'Liam' },
 ];
 
@@ -46,6 +58,21 @@ const VOICE_FILES: Readonly<Record<string, SpeechModelFile>> = {
     522252,
     '2adf09d23249eb9bb9be45e1c9ef65f7f292240e90ad7ec4dc7887481b21e216',
   ),
+  af_nicole: file(
+    'kokoro/voices/af_nicole.kokorovoice',
+    522252,
+    '3a1fa3a798870036af991dd5818380f3996dc8ed1478e5bfa0f4ac319bcfceba',
+  ),
+  af_aoede: file(
+    'kokoro/voices/af_aoede.kokorovoice',
+    522252,
+    'f43fce0480d47b9af884594eaae2bacb12310ec81b4ba98403e7cb3f35a07467',
+  ),
+  af_kore: file(
+    'kokoro/voices/af_kore.kokorovoice',
+    522252,
+    '9cdd710e0b636b9eac35d394b5f398f53a3f0d604e0b2d25022b6deacf3b9a15',
+  ),
   af_sarah: file(
     'kokoro/voices/af_sarah.kokorovoice',
     522252,
@@ -60,6 +87,16 @@ const VOICE_FILES: Readonly<Record<string, SpeechModelFile>> = {
     'kokoro/voices/am_michael.kokorovoice',
     522252,
     '5656ad6770d9cce2bddf6c0d0446569151555a7d284971fe3cd763f4f74f726f',
+  ),
+  am_fenrir: file(
+    'kokoro/voices/am_fenrir.kokorovoice',
+    522252,
+    '57e0509083844601a51b5f2d511a6c4b8d73299767621841ff559a0ad8307f96',
+  ),
+  am_puck: file(
+    'kokoro/voices/am_puck.kokorovoice',
+    522252,
+    'afb24c8b7ca685bd0fe60bc2e10fd3b943165f329fb2c70d61418fb9f043b09f',
   ),
   am_liam: file(
     'kokoro/voices/am_liam.kokorovoice',
@@ -132,7 +169,7 @@ const files = [
 ];
 
 export const KOKORO_EN_US_VOICES: VoiceModelManifestEntry = {
-  id: 'kokoro-en-us-26_08_01',
+  id: 'kokoro-en-us-26_12_01',
   displayName: 'English voices',
   language: 'en-US',
   // Kokoro-82M and its voices are Apache-2.0; the pronunciation dictionary

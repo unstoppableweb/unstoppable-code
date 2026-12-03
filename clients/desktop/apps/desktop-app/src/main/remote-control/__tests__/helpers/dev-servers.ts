@@ -15,7 +15,12 @@ import { z } from 'zod';
  *   byte budgets the limit tests set.
  * - `/redirect`: 302 to `http://localhost:<port>/next`.
  * - `/next`: a page that sets two cookies.
- * - `/ws`: a WebSocket that echoes every message.
+ * - `/ws`: a WebSocket that echoes every message. A socket that sends
+ *   `HMR_SUBSCRIBE` also gets `HMR_UPDATE` whenever `/hmr-update` is
+ *   posted, as a dev server pushes a hot update.
+ * - `/hmr-update` (POST): pushes `HMR_UPDATE` to those sockets; answers
+ *   with how many got it.
+ * - `/echo`: answers the request's method and body, as `<method> <body>`.
  * `v6Port` serves `v6 only` on `::1` alone, or is null without IPv6
  * loopback.
  */
@@ -30,6 +35,11 @@ export const NEXT_COOKIES = [
   'theme=dark; Path=/',
 ];
 export const V6_PAGE = 'v6 only';
+export const HMR_SUBSCRIBE = 'hmr:subscribe';
+export const HMR_UPDATE = JSON.stringify({
+  type: 'update',
+  path: '/src/App.tsx',
+});
 
 const ReadySchema = z.object({
   port: z.number().int().positive(),
@@ -81,6 +91,22 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (req.url === '/hmr-update' && req.method === 'POST') {
+    req.resume();
+    for (const socket of hmr) socket.send(process.env.HMR_UPDATE);
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(String(hmr.size));
+    return;
+  }
+  if (req.url === '/echo') {
+    const body = [];
+    req.on('data', (part) => body.push(part));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(req.method + ' ' + Buffer.concat(body).toString());
+    });
+    return;
+  }
   if (req.url === '/next') {
     res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': cookies });
     res.end(process.env.NEXT_PAGE);
@@ -89,9 +115,14 @@ const server = http.createServer((req, res) => {
   res.writeHead(404);
   res.end();
 });
+const hmr = new Set();
 const wss = new WebSocketServer({ server, path: '/ws' });
 wss.on('connection', (socket) => {
-  socket.on('message', (data, isBinary) => socket.send(data, { binary: isBinary }));
+  socket.on('message', (data, isBinary) => {
+    if (!isBinary && data.toString() === process.env.HMR_SUBSCRIBE) hmr.add(socket);
+    socket.send(data, { binary: isBinary });
+  });
+  socket.on('close', () => hmr.delete(socket));
 });
 server.listen(0, '127.0.0.1', () => {
   port = server.address().port;
@@ -124,6 +155,8 @@ export async function startDevServers(
       NEXT_PAGE,
       NEXT_COOKIES: JSON.stringify(NEXT_COOKIES),
       V6_PAGE,
+      HMR_SUBSCRIBE,
+      HMR_UPDATE,
     },
     stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
   });

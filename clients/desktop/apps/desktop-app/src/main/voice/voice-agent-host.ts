@@ -20,7 +20,6 @@ import type {
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
   createChatCommandDispatchOptions,
   dispatchTrustedChatCommand,
@@ -89,6 +88,46 @@ export function voiceContextMessages(
   return context.reverse();
 }
 
+/** Whitespace-insensitive, so the composer's spacing doesn't matter. */
+function normalized(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+/** A turn shorter than this matches only exactly ("yes" is in everything). */
+const PARTIAL_MATCH_MIN_CHARS = 12;
+
+/**
+ * Home's first spoken turn, sent as typed text into the chat it opened:
+ * among the messages the person sent at or after `sentAfter`, the newest
+ * whose text is `text`, else the newest that ends with it (Home sent it
+ * after a draft) or starts with it (the spoken turn was clipped). Null when
+ * the page doesn't show it yet. An older message with the same words is
+ * never picked, and a short turn matches only exactly.
+ */
+export function sentMessageIdIn(
+  messages: readonly PersistedChatMessage[],
+  text: string,
+  sentAfter: number,
+): string | null {
+  const wanted = normalized(text);
+  if (wanted.length === 0) return null;
+  const partial = wanted.length >= PARTIAL_MATCH_MIN_CHARS;
+  let partialMatch: string | null = null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== 'user' || message.timestamp < sentAfter) continue;
+    const sent = normalized(visibleMessageRawText(message));
+    if (sent === wanted) return message.id;
+    if (
+      partial &&
+      partialMatch === null &&
+      (sent.endsWith(wanted) || sent.startsWith(wanted))
+    )
+      partialMatch = message.id;
+  }
+  return partialMatch;
+}
+
 /**
  * The desktop's side of voice mode's conversation (CAN-8468): the effects
  * `core.voice.agent.*` and `core.voice.handoff.*` need, over this
@@ -125,7 +164,7 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
       const saved = await getChatStateService().commitVoiceTurn(target, turn);
       if (!saved) throw new VoiceChatUnavailableError();
     },
-    async sendHandoff(target, message) {
+    async sendHandoff(target, message, sender) {
       const port = getChatStateCommandPort();
       if (!port) throw new Error('Chat command dispatch is unavailable.');
       const envelope: ChatCommandEnvelope = {
@@ -141,19 +180,16 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
           inputMode: 'voice',
         },
       };
-      // As this computer's person, like the composer's own send: voice mode
-      // runs only in this computer's windows (`voice-call:local` is never
-      // tunneled to a paired device), and the target is a chat that
-      // chatContext already found open and writable for this session.
+      // As the caller of the voice operation that sends it (CAN-8638),
+      // never widened to this computer's person: the chat command path
+      // checks that caller's own chat write access, as for a typed send.
       const result = await dispatchTrustedChatCommand(
         envelope,
-        createChatCommandDispatchOptions(port, getActiveDesktopRuntime(), {
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'voice-mode',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.chat.write'],
-        }),
+        createChatCommandDispatchOptions(
+          port,
+          getActiveDesktopRuntime(),
+          sender,
+        ),
       );
       if (
         result.outcome !== 'applied' &&
@@ -172,6 +208,14 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
       readChatTurnStatus(reads, { ...target, userMessageId: messageId }),
     handoffReply: (target, messageId) =>
       readHandoffReply(reads, { ...target, userMessageId: messageId }),
+    async sentMessageId(target, text, sentAfter) {
+      const page = await reads.transcriptPage({
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+      });
+      return sentMessageIdIn(page.messages, text, sentAfter);
+    },
     async runModel<T>(request: VoiceModelRequest<T>): Promise<T> {
       const choice = await resolveReplyModel('voice-mode');
       if (choice === null)

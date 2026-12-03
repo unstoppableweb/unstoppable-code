@@ -1,6 +1,9 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { inspectWorktreeCreationRecovery } from './worktree-create-recovery';
-import { resolveMemberCheckoutPath } from './member-checkout-path';
+import {
+  memberCheckoutRowReader,
+  resolveMemberCheckoutPath,
+} from './member-checkout-path';
 import { isProjectInstructionFileReadable } from '@canopy/desktop-shared/node/lib/project-instruction-files';
 import { getEnhancedEnv } from '../pipelines/config-paths';
 import { access } from 'node:fs/promises';
@@ -12,6 +15,7 @@ import {
   type ReadWorkspaceReadinessResponse,
   type WorkspaceReadinessIssue,
   type WorkspaceRepoData,
+  type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import {
   getResolvedScriptDefinition,
@@ -321,16 +325,22 @@ async function inspectWorkspaceRepo(
   workspaceId: string,
   repo: WorkspaceRepoData,
   workspaceRootPath: string | undefined,
-  worktreeId: string | undefined,
+  worktree:
+    | { id: string; readRow: () => Promise<WorktreeData | undefined> }
+    | undefined,
   platform: NodeJS.Platform,
   completeness: { complete: boolean },
 ): Promise<WorkspaceReadinessIssue[]> {
   // A member sharing a repository checks its owner's checkout.
   const repoPath = await resolveTargetPath(
     repo.repoPath,
-    worktreeId
-      ? await resolveMemberCheckoutPath(workspaceId, worktreeId, repo.id, () =>
-          Promise.resolve(config.repos),
+    worktree
+      ? await resolveMemberCheckoutPath(
+          workspaceId,
+          worktree.id,
+          repo.id,
+          () => Promise.resolve(config.repos),
+          worktree.readRow,
         )
       : undefined,
   );
@@ -432,6 +442,12 @@ export async function computeWorkspaceReadinessAudit(
     !(await pathExists(workspaceRootPath))
   )
     completeness.complete = false;
+  const worktree = worktreeId
+    ? {
+        id: worktreeId,
+        readRow: memberCheckoutRowReader(workspaceId, worktreeId),
+      }
+    : undefined;
   const reports = await Promise.all([
     ...(config.sourceRepoPath && workspaceRootPath
       ? [inspectWorkspaceRoot(config, workspaceId, workspaceRootPath, platform)]
@@ -442,7 +458,7 @@ export async function computeWorkspaceReadinessAudit(
         workspaceId,
         repo,
         workspaceRootPath,
-        worktreeId,
+        worktree,
         platform,
         completeness,
       ),

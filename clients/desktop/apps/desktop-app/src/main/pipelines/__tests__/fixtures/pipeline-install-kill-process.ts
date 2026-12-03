@@ -13,6 +13,7 @@ import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
 import type { InstallReceipt } from '@canopy/execution-engine/lib/resource-context-policy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { saveStoredPipeline } from '@canopy/execution-engine/pipelines/store';
+import { seedAsDefinitionsWriter } from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-seed';
 import type { PipelinePackageInstallRecordV1 } from '@canopy/execution-engine/types/pipeline';
 import {
   getDataDir,
@@ -324,16 +325,18 @@ async function install(
     change,
     contentHash: hashPipelinePackageYaml(text),
   });
-  const saved = saveStoredPipeline(
-    {
-      id,
-      name: 'Installed',
-      description: '',
-      icon: '',
-      content: parsePipelineText(text),
-      rawContent: text,
-    },
-    change === 'created' ? { id } : undefined,
+  const saved = seedAsDefinitionsWriter(() =>
+    saveStoredPipeline(
+      {
+        id,
+        name: 'Installed',
+        description: '',
+        icon: '',
+        content: parsePipelineText(text),
+        rawContent: text,
+      },
+      change === 'created' ? { id } : undefined,
+    ),
   );
   if (!saved.success) throw new Error(saved.error);
   await intent.noteReceipt(id, {

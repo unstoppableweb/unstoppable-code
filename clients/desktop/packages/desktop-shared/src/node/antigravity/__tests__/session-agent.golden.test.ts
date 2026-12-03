@@ -66,28 +66,27 @@ describe('Antigravity sessions run as the Canopy agent', () => {
     expect(args).toContain('--process-per-session');
   });
 
-  posixIt(
-    'the profile carries the agent file with the pinned frontmatter',
-    async () => {
-      await prepareAntigravityProfile(profile);
-      const file = antigravityAgentPath(profile);
-      expect(file).toBe(join(profile, 'config', 'agents', 'canopy.md'));
-      const { frontmatter, body } = splitAgentFile(
-        await readFile(file, 'utf8'),
-      );
-      expect(frontmatter).toEqual({
-        name: 'canopy',
-        description: 'App session agent',
-        mainAgent: 'true',
-        subagent: 'false',
-        inheritCustomizations: 'false',
-        excludeDefaultComponents: 'true',
-        tools: '[read_file, write_file, run_command]',
-      });
-      expect(body.startsWith('# Session agent')).toBe(true);
+  it('the profile carries the agent file with the pinned frontmatter', async () => {
+    await prepareAntigravityProfile(profile);
+    const file = antigravityAgentPath(profile);
+    expect(file).toBe(join(profile, 'config', 'agents', 'canopy.md'));
+    const { frontmatter, body } = splitAgentFile(await readFile(file, 'utf8'));
+    expect(frontmatter).toEqual({
+      name: 'canopy',
+      description: 'App session agent',
+      mainAgent: 'true',
+      subagent: 'false',
+      inheritCustomizations: 'false',
+      excludeDefaultComponents: 'true',
+      tools:
+        process.platform === 'win32'
+          ? '[read_file, run_command]'
+          : '[read_file, write_file, run_command]',
+    });
+    expect(body.startsWith('# Session agent')).toBe(true);
+    if (process.platform !== 'win32')
       expect((await stat(file)).mode & 0o777).toBe(0o600);
-    },
-  );
+  });
 
   it('the body is brand-neutral, app-authored and bounded', () => {
     const { body } = splitAgentFile(ANTIGRAVITY_AGENT_DEFINITION);

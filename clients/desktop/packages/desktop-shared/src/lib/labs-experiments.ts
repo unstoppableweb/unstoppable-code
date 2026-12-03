@@ -97,24 +97,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
   },
 
   {
-    id: 'overview-page',
-    name: 'Overview',
-    description: 'Every project and worktree at a glance.',
-    pages: ['overview'],
-    sidebarKeys: ['overview'],
-    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsOverviewPage.key,
-    requiresEarlyAccess: false,
-  },
-  {
-    id: 'kanban-page',
-    name: 'Kanban',
-    description: 'A board of your worktrees.',
-    pages: ['kanban'],
-    sidebarKeys: ['kanban'],
-    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsKanbanPage.key,
-    requiresEarlyAccess: false,
-  },
-  {
     id: 'statistics-page',
     name: 'Statistics',
     description: 'Token, cost and tool charts from this computer.',

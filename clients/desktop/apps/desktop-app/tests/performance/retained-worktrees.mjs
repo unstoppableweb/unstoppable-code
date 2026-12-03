@@ -217,12 +217,168 @@ export function retainedActiveChatWatchersAfterRun(summaries, seeded) {
 }
 
 /**
- * Stored bytes a seeded row is padded to. Launch adds about 1.1 KB to each row
- * (PR status from the mock server), so rows measure about 3 KB at the start of
- * the idle window, as on the reporting machine (321 KB / 107 rows). The run
- * records the measured size in `retained.rowsMeasured`.
+ * Stored bytes a settled row is padded to: rows on the reporting machine
+ * measure about 3 KB (321 KB / 107 rows). The run records the size at the
+ * start of the idle window in `retained.rowsMeasured`.
  */
-export const RETAINED_ROW_BYTES = 1_900;
+export const RETAINED_ROW_BYTES = 3_000;
+
+/**
+ * Main's count of worktree list writes (CAN-5532 counters), one per
+ * `worktrees.json` commit whichever store commits it.
+ */
+export const WORKTREE_LIST_WRITE = 'replace.worktrees';
+
+/**
+ * `read()`'s value as `{ value }`, or `{ missed: true }` once `deadline` on
+ * `now`'s clock passes first. A missed read is abandoned, never awaited; a
+ * rejection before the deadline is thrown.
+ */
+async function readBy(read, deadline, now) {
+  const pending = Promise.resolve()
+    .then(read)
+    .then((value) => ({ value }));
+  // An abandoned read that rejects later is not an unhandled rejection.
+  pending.catch(() => {});
+  for (;;) {
+    const left = deadline - now();
+    if (left <= 0) return { missed: true };
+    let timer;
+    const settled = await Promise.race([
+      pending,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.ceil(left));
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (settled) return settled;
+    // The timer fired; it can fire just short of the deadline on `now`'s clock.
+  }
+}
+
+/**
+ * Waits until main's worktree list write count has stayed unchanged for
+ * `quietMs`, reading it every `intervalMs`, until `timeoutMs` after
+ * `startedAt` (by default, now). Startup work a launch drains once (CAN-8628)
+ * then stays out of the idle window. `listWrites` is the count the quiet
+ * period held at. A build without work counters reads `null` and is not
+ * waited on. Every read is bounded by the deadline: one main has not answered
+ * by then times out with `readPending`.
+ */
+export async function waitForQuietListWrites({
+  readCount,
+  sleep,
+  now,
+  quietMs,
+  intervalMs,
+  timeoutMs,
+  startedAt = now(),
+}) {
+  if (!(timeoutMs > quietMs))
+    throw new Error('The list-quiet timeout must exceed its quiet period');
+  const deadline = startedAt + timeoutMs;
+  const result = (fields) => ({
+    quietMs,
+    timeoutMs,
+    waitedMs: Math.round(now() - startedAt),
+    ...fields,
+  });
+  if (now() >= deadline) return result({ measured: true, timedOut: true });
+  const first = await readBy(readCount, deadline, now);
+  if (first.missed)
+    return result({ measured: true, timedOut: true, readPending: true });
+  let count = first.value;
+  if (count === null) return result({ measured: false, timedOut: false });
+  let unchangedSince = now();
+  for (;;) {
+    const at = now();
+    // Checked first, so a read that returned past the deadline never
+    // counts as quiet.
+    if (at >= deadline)
+      return result({ measured: true, timedOut: true, listWrites: count });
+    if (at - unchangedSince >= quietMs)
+      return result({ measured: true, timedOut: false, listWrites: count });
+    await sleep(Math.min(intervalMs, deadline - at));
+    if (now() >= deadline) continue;
+    const read = await readBy(readCount, deadline, now);
+    if (read.missed)
+      return result({
+        measured: true,
+        timedOut: true,
+        readPending: true,
+        listWrites: count,
+      });
+    const next = read.value;
+    if (next === null) return result({ measured: false, timedOut: false });
+    if (next !== count) {
+      count = next;
+      unchangedSince = now();
+    }
+  }
+}
+
+/**
+ * How long a baseline read outside the list-quiet deadline may take: after a
+ * timeout, or on a build without work counters. Main answers one in
+ * milliseconds; one it has not answered by then is abandoned, so the sample
+ * fails instead of hanging.
+ */
+export const FALLBACK_BASELINE_READ_MS = 10_000;
+
+/**
+ * Reads the idle window's baseline once `listQuiet`, a quiet wait's result,
+ * holds. A list write that landed after the wait's last read resumes the wait
+ * with `wait`, against the same deadline, so it is never taken for startup
+ * work and subtracted out of the idle window. While the list is quiet, the
+ * baseline read is bounded by the deadline too: one that starts or settles
+ * past it times out with `baselineLate`. After a timeout, the baseline is
+ * still read, so the window measures the writes that never went quiet, but
+ * within `fallbackReadMs`. A read main has not answered in time leaves no
+ * `baseline` (`readPending`), as does a wait whose own read went unanswered.
+ */
+export async function quietIdleBaseline({
+  listQuiet: waited,
+  wait,
+  readBaseline,
+  listWritesOf,
+  now,
+  startedAt,
+  fallbackReadMs = FALLBACK_BASELINE_READ_MS,
+}) {
+  let listQuiet = waited;
+  let restarts = 0;
+  const timedOut = (fields = {}) => ({
+    ...listQuiet,
+    timedOut: true,
+    waitedMs: Math.round(now() - startedAt),
+    ...fields,
+  });
+  for (;;) {
+    if (listQuiet.readPending) return { listQuiet, restarts };
+    const deadline = startedAt + listQuiet.timeoutMs;
+    if (listQuiet.measured && !listQuiet.timedOut && now() >= deadline)
+      listQuiet = timedOut({ baselineLate: true });
+    if (!listQuiet.measured || listQuiet.timedOut) {
+      const read = await readBy(readBaseline, now() + fallbackReadMs, now);
+      return read.missed
+        ? { listQuiet: timedOut({ readPending: true }), restarts }
+        : { listQuiet, baseline: read.value, restarts };
+    }
+    const read = await readBy(readBaseline, deadline, now);
+    if (read.missed)
+      return { listQuiet: timedOut({ readPending: true }), restarts };
+    const baseline = read.value;
+    if (now() >= deadline)
+      return {
+        listQuiet: timedOut({ baselineLate: true }),
+        baseline,
+        restarts,
+      };
+    if (listWritesOf(baseline) === listQuiet.listWrites)
+      return { listQuiet, baseline, restarts };
+    restarts += 1;
+    listQuiet = await wait();
+  }
+}
 
 /** A row's bytes as a worktree list stores it: indented, inside the array. */
 function storedRowBytes(row) {
@@ -465,6 +621,11 @@ export function retainedEventWork({ idle, stale, focus, chat }) {
   add('idle.metadataReads', total(idle.metadataReadsPerSecond));
   add('idle.metadataCaptures', total(idle.metadataCapturesPerSecond));
   add('idle.configReads', total(idle.configReadsPerSecond));
+  // CAN-8628: the fixture is settled and the window opens once list writes
+  // are quiet, so any idle list write is steady idle work. Null metadata
+  // rates mean a build without work counters, which counted nothing.
+  if (idle.w5PerSecond && idle.metadataPerSecond)
+    add('idle.listCommits', total(idle.w5PerSecond[WORKTREE_LIST_WRITE] ?? 0));
   addStaleWork(
     add,
     'idle.',

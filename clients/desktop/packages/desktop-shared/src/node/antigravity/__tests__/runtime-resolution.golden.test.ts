@@ -39,9 +39,8 @@ jest.mock('../runtime-artifacts', () => {
   const actual = jest.requireActual<typeof RuntimeArtifacts>(
     '../runtime-artifacts',
   );
-  // Like the manifest, only macOS and Linux have pins.
   const artifact = (): AntigravityRuntimeArtifact | undefined =>
-    ['darwin', 'linux'].includes(mockOperatingSystem)
+    ['darwin', 'linux', 'win32'].includes(mockOperatingSystem)
       ? mockArtifact
       : undefined;
   return {
@@ -69,8 +68,7 @@ jest.mock('../../managed-runtime/verification', () => {
   };
 });
 
-// Resolution runs on every CI host; only macOS and Linux reach it in
-// production. Each case may name the host operating system.
+// Each case names the host operating system.
 let mockOperatingSystem = 'darwin';
 jest.mock('@canopy/core-platform', () => ({
   ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
@@ -168,6 +166,16 @@ describe('Antigravity executable resolution', () => {
     },
   );
 
+  it('uses a mixed-case Windows executable override before searching PATH', async () => {
+    mockOperatingSystem = 'win32';
+    const override = executable(join(root, 'selected-agy.exe'), 'selected CLI');
+    process.env.Antigravity_Executable = override;
+    executable(join(pathDir, 'agy.exe'), 'PATH CLI');
+    await expect(
+      resolveAntigravityExecutable({ managedRootDir: managedRoot }),
+    ).resolves.toBe(override);
+  });
+
   posixIt('uses PATH when no managed copy is installed', async () => {
     const onPath = executable(join(pathDir, 'antigravity'), '#!/bin/sh\n');
     await expect(
@@ -175,7 +183,7 @@ describe('Antigravity executable resolution', () => {
     ).resolves.toBe(onPath);
   });
 
-  it.each(['darwin', 'linux'])(
+  it.each(['darwin', 'linux', 'win32'])(
     'refuses a %s host with no pinned artifact before any lookup',
     async (operatingSystem) => {
       mockOperatingSystem = operatingSystem;
@@ -185,7 +193,7 @@ describe('Antigravity executable resolution', () => {
       await expect(
         resolveAntigravityExecutable({ managedRootDir: managedRoot }),
       ).rejects.toThrow(
-        'Google subscription chats are currently available on macOS and Linux (x64 and arm64).',
+        'Google subscription chats are available on macOS and Linux (x64 and arm64) and Windows x64.',
       );
     },
   );
@@ -234,8 +242,8 @@ describe('Antigravity executable resolution', () => {
     },
   );
 
-  it('refuses Windows before looking up any executable', async () => {
-    mockOperatingSystem = 'win32';
+  it('refuses an unsupported OS before looking up any executable', async () => {
+    mockOperatingSystem = 'freebsd';
     managedCopy();
     executable(join(pathDir, 'agy'), '#!/bin/sh\n');
     process.env.ANTIGRAVITY_EXECUTABLE = executable(
@@ -245,7 +253,7 @@ describe('Antigravity executable resolution', () => {
     await expect(
       resolveAntigravityExecutable({ managedRootDir: managedRoot }),
     ).rejects.toThrow(
-      'Google subscription chats are currently available on macOS and Linux (x64 and arm64).',
+      'Google subscription chats are available on macOS and Linux (x64 and arm64) and Windows x64.',
     );
   });
 

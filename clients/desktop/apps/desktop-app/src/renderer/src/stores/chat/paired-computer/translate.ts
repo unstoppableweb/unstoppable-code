@@ -3,6 +3,7 @@ import {
   qualifyId,
 } from '@canopy/protocol/authority-qualified-id';
 import {
+  isHostedAnswers,
   isHostedId,
   isHostedPluginSelections,
 } from '@canopy/protocol/remote-control/channels';
@@ -34,6 +35,7 @@ import type {
   ChatTabsFile,
   ChatTranscriptPageRequest,
   HostQueuedMessageView,
+  McpQuestionAnswer,
   PersistedChatMessage,
   PersistedChatTab,
   PersistedHostQueuedMessage,
@@ -87,6 +89,22 @@ export type PairedReadStateCommandEnvelope = ChatCommandEnvelope<{
   chatId: string;
   attentionVersion: number;
   transcriptRevision: number;
+}>;
+
+/** A paired chat's Mark as unread, the person's own mark (CAN-8515). */
+export type PairedMarkUnreadCommandEnvelope = ChatCommandEnvelope<{
+  type: 'chat.mark_unread';
+  chatId: string;
+  manual: true;
+}>;
+
+/**
+ * A new chat on the paired computer (CAN-8567): only its id, so that
+ * computer gives it its own defaults, as for a chat started there.
+ */
+export type PairedCreateChatCommandEnvelope = ChatCommandEnvelope<{
+  type: 'chat.create_tab';
+  tabId: string;
 }>;
 
 const MAX_ONE_WINDOW_SEND_TEXT_LENGTH = 200_000;
@@ -509,6 +527,7 @@ const PAIRED_QUEUED_MESSAGE_OPTIONAL_KEYS = [
   'canSteer',
   'steerBlockedByCapabilityChange',
   'waitingReason',
+  'heldRemoteSenderLabel',
   'retryBlockedReason',
   'retryable',
   'blockedByBackgroundWork',
@@ -1020,6 +1039,100 @@ function copyOwnPatchField<K extends keyof ChatTabMetadataPatch>(
 }
 
 /**
+ * The plan card's fields from another computer (CAN-8569), each parsed: a
+ * waiting plan's text, source and review mode only, its request, the
+ * tracked plan's id, source and review, and whether a proposal is
+ * outstanding. With them the chat's `interfaceMode`, which says whether that
+ * computer runs it in a Claude Code terminal.
+ */
+type PairedPlanFields = Pick<
+  PersistedChatTab,
+  | 'pendingPlanExit'
+  | 'pendingPlanExitRequestId'
+  | 'trackedPlanId'
+  | 'trackedPlanSource'
+  | 'trackedPlanReviewStatus'
+  | 'hasOutstandingProposal'
+  | 'interfaceMode'
+>;
+
+const PAIRED_PLAN_KEYS = [
+  'pendingPlanExit',
+  'pendingPlanExitRequestId',
+  'trackedPlanId',
+  'trackedPlanSource',
+  'trackedPlanReviewStatus',
+  'hasOutstandingProposal',
+  'interfaceMode',
+] as const satisfies readonly (keyof PairedPlanFields)[];
+
+const PAIRED_PLAN_PROVIDERS = [
+  'claude',
+  'codex',
+  'ollama',
+  'cursor',
+  'opencode',
+  'copilot',
+  'antigravity',
+] as const;
+const PAIRED_TRACKED_PLAN_SOURCES = [
+  ...PAIRED_PLAN_PROVIDERS,
+  'pipeline',
+  'imported',
+  'detected',
+] as const;
+const PAIRED_PLAN_REVIEW_STATUSES = [
+  'pending',
+  'approved',
+  'dismissed',
+] as const;
+const PAIRED_INTERFACE_MODES = ['canopy', 'claude-code', 'auto'] as const;
+/** The longest waiting plan text this window keeps from another computer. */
+const PAIRED_PLAN_TEXT_LIMIT = 1_000_000;
+
+function oneOf<T>(values: readonly T[], value: unknown): T | undefined {
+  return values.find((entry) => entry === value);
+}
+
+function isPairedIdText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256;
+}
+
+function pairedPlanFields(value: Record<string, unknown>): PairedPlanFields {
+  const fields: PairedPlanFields = {};
+  const exit = value.pendingPlanExit;
+  if (isPlainRecord(exit)) {
+    const plan: Record<string, unknown> = {};
+    if (
+      typeof exit.plan === 'string' &&
+      exit.plan.length <= PAIRED_PLAN_TEXT_LIMIT
+    )
+      plan.plan = exit.plan;
+    const provider = oneOf(PAIRED_PLAN_PROVIDERS, exit.source);
+    if (provider !== undefined) plan.source = provider;
+    if (exit.reviewMode === 'proposal' || exit.reviewMode === 'manual')
+      plan.reviewMode = exit.reviewMode;
+    fields.pendingPlanExit = plan;
+  }
+  if (isPairedIdText(value.pendingPlanExitRequestId))
+    fields.pendingPlanExitRequestId = value.pendingPlanExitRequestId;
+  if (isPairedIdText(value.trackedPlanId))
+    fields.trackedPlanId = value.trackedPlanId;
+  const source = oneOf(PAIRED_TRACKED_PLAN_SOURCES, value.trackedPlanSource);
+  if (source !== undefined) fields.trackedPlanSource = source;
+  const review = oneOf(
+    PAIRED_PLAN_REVIEW_STATUSES,
+    value.trackedPlanReviewStatus,
+  );
+  if (review !== undefined) fields.trackedPlanReviewStatus = review;
+  if (typeof value.hasOutstandingProposal === 'boolean')
+    fields.hasOutstandingProposal = value.hasOutstandingProposal;
+  const mode = oneOf(PAIRED_INTERFACE_MODES, value.interfaceMode);
+  if (mode !== undefined) fields.interfaceMode = mode;
+  return fields;
+}
+
+/**
  * Rebuilds a peer-supplied tab.metadata_patched payload from an explicit
  * allowlist of mutable tab fields so identity keys like `id` and host-only
  * fields can never overwrite local tab state.
@@ -1072,6 +1185,12 @@ function sanitizePairedTabMetadataPatch(
   copyOwnPatchField(patch, sanitized, 'interruptedTurns');
   copyOwnPatchField(patch, sanitized, 'lastAcceptedUserMessageId');
   copyOwnPatchField(patch, sanitized, 'latestRevisionNumber');
+  if (isPlainRecord(patch)) {
+    Object.assign(sanitized, pairedPlanFields(patch));
+    // A cleared field stays cleared, so a resolved plan's card goes away.
+    for (const key of PAIRED_PLAN_KEYS)
+      if (patch[key] === null) sanitized[key] = null;
+  }
   return sanitized;
 }
 
@@ -1140,6 +1259,7 @@ export function qualifyPersistedTab(
   for (const key of PAIRED_TAB_PASSTHROUGH_KEYS) {
     copyOwnTabField(tab, qualified, key);
   }
+  if (isPlainRecord(tab)) Object.assign(qualified, pairedPlanFields(tab));
   return qualified;
 }
 
@@ -2012,7 +2132,7 @@ export function buildPairedTranscriptPageRequest(
   return stripped;
 }
 
-function generateOneWindowId(): string {
+export function generateOneWindowId(): string {
   if (
     typeof crypto !== 'undefined' &&
     typeof crypto.randomUUID === 'function'
@@ -2058,6 +2178,19 @@ export function buildOneWindowSendCommandEnvelope(input: {
   };
 }
 
+/** The exact `chat.create_tab` the one-window allowlist takes (CAN-8567). */
+export function buildOneWindowCreateChatEnvelope(
+  target: PairedDeviceTarget,
+): PairedCreateChatCommandEnvelope {
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    command: { type: 'chat.create_tab', tabId: target.chatId },
+  };
+}
+
 /**
  * Builds the exact read or attention acknowledgement allowed by
  * `ONE_WINDOW_CHAT_COMMAND_FIELDS` (CAN-7866): the chat, and the marker and
@@ -2086,6 +2219,22 @@ export function buildOneWindowReadStateCommandEnvelope(input: {
       attentionVersion: input.attentionVersion,
       transcriptRevision: input.transcriptRevision,
     },
+  };
+}
+
+/**
+ * Builds the exact Mark as unread allowed by `ONE_WINDOW_CHAT_COMMAND_FIELDS`
+ * (CAN-8515): the chat, as the person's own mark.
+ */
+export function buildOneWindowMarkUnreadCommandEnvelope(
+  target: PairedDeviceTarget,
+): PairedMarkUnreadCommandEnvelope {
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    command: { type: 'chat.mark_unread', chatId: target.chatId, manual: true },
   };
 }
 
@@ -2204,6 +2353,45 @@ export function buildOneWindowApprovalResponse(input: {
     ...(input.policyRevision === undefined
       ? {}
       : { policyRevision: input.policyRevision }),
+  };
+}
+
+/**
+ * A paired question's answer (CAN-8566) in that computer's ids, with only the
+ * fields a hosted answer allows: never who answered, which that computer
+ * stamps itself.
+ */
+export function buildOneWindowAnswerQuestionEnvelope(input: {
+  readonly target: PairedDeviceTarget;
+  readonly questionId: string;
+  readonly answers: readonly McpQuestionAnswer[];
+}): ChatCommandEnvelope {
+  const question = pairedComputerAddress(input.questionId);
+  if (question === null || question.deviceId !== input.target.deviceId)
+    throw new Error(
+      'Expected a paired-computer question id for the same device.',
+    );
+  const answers = input.answers.map(
+    ({ questionId, question: text, selectedOptions, freeformText }) => ({
+      ...(questionId === undefined ? {} : { questionId }),
+      question: text,
+      selectedOptions: [...selectedOptions],
+      ...(freeformText === undefined ? {} : { freeformText }),
+    }),
+  );
+  if (!isHostedAnswers(answers))
+    throw new Error('These answers cannot be sent to the paired computer.');
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    command: {
+      type: 'chat.answer_question',
+      chatId: input.target.chatId,
+      questionId: question.localId,
+      answers,
+    },
   };
 }
 

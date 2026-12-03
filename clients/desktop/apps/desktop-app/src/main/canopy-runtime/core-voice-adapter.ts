@@ -94,6 +94,11 @@ export function createCoreVoiceAdapter(
           params,
           context,
         ),
+      'core.voice.handoff.follow': async (params, context) =>
+        (await conversation()).instructions['core.voice.handoff.follow'](
+          params,
+          context,
+        ),
       'core.voice.handoff.report': async (params, context) =>
         (await conversation()).instructions['core.voice.handoff.report'](
           params,

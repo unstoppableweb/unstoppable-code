@@ -14,6 +14,11 @@ import {
   getStaleChatCatchUpState,
   subscribeStaleChatCatchUp,
 } from '@/stores/chat/stale-catch-up';
+import { reopenPairedSession } from '@/stores/chat/paired-computer';
+import {
+  pairedSessionOverForProject,
+  usePairedComputerConnectionStore,
+} from '@/stores/chat/paired-computer/connection-store';
 
 /** The existing paging treatment, owned by catch-up only while rows are stale. */
 export function StaleTranscriptCatchUpControls({
@@ -37,6 +42,11 @@ export function StaleTranscriptCatchUpControls({
   });
   const stale = staleRows !== 'fresh';
   const cached = staleRows === 'cached';
+  // A session its computer ended reads nothing until the person reopens it;
+  // the chat's ended notice says so, so no load is promised here (CAN-8711).
+  const ended = usePairedComputerConnectionStore(
+    () => projectId !== undefined && pairedSessionOverForProject(projectId),
+  );
   const readState = useCallback(
     () => (target ? getStaleChatCatchUpState(target) : null),
     [target],
@@ -47,8 +57,11 @@ export function StaleTranscriptCatchUpControls({
     readState,
   );
   const retry = (): void => {
-    if (target)
-      void catchUpStaleChat(target, flushChatInterest).catch(() => undefined);
+    if (!target) return;
+    reopenPairedSession(target.projectId);
+    void catchUpStaleChat(target, flushChatInterest, {
+      userAsked: true,
+    }).catch(() => undefined);
   };
   return stale ? (
     <TranscriptPagingControls
@@ -56,7 +69,7 @@ export function StaleTranscriptCatchUpControls({
       suspended
       error={state?.error ?? null}
       hasEarlier={false}
-      needsLoad={!cached}
+      needsLoad={!cached && !ended}
       onReload={retry}
       onLoadEarlier={retry}
     />

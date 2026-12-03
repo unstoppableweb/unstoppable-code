@@ -306,6 +306,7 @@ export type SessionRecreateReason =
   | 'claude_mods'
   | 'account'
   | 'organization'
+  | 'bot_instructions'
   | 'unspecified';
 
 export type SessionTurnSettings = Pick<
@@ -4191,6 +4192,18 @@ export function markClaudeSessionsForModAdmissionChange(
     if (entry.executionHarness !== 'claude') continue;
     if (!shouldReloadForClaudeModChange(key, scope)) continue;
     markSessionEntryForNextTurnRecreation(key, entry, 'claude_mods');
+  }
+}
+
+/**
+ * A Bot's instructions were saved (CAN-8696): its live chat sessions read
+ * the old file when they started, so each restarts at its next turn and
+ * reads the new one. A running turn finishes undisturbed.
+ */
+export function markBotSessionsForInstructionsChange(projectId: string): void {
+  for (const [key, entry] of Array.from(sessions.entries())) {
+    if (parseSessionKey(key).projectId !== projectId) continue;
+    markSessionEntryForNextTurnRecreation(key, entry, 'bot_instructions');
   }
 }
 

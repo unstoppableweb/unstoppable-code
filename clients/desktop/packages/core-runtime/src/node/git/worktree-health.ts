@@ -5,7 +5,11 @@ import {
   WORKSPACE_ROOT_REPO_NAME,
 } from '@canopy/protocol/ui-labels';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
-import { memberCheckoutDirName } from '../workspace/member-checkouts';
+import {
+  memberCheckoutDirName,
+  presentMemberCheckoutDirName,
+  readRecordedCheckouts,
+} from '../workspace/member-checkouts';
 
 /** A broken repository of a multi-repository worktree, as the host reports it. */
 export interface WorktreeHealthRepoIssue {
@@ -67,14 +71,20 @@ export interface WorktreeHealthSources {
   readWorkspace(): Promise<WorktreeHealthWorkspace>;
   /** The worktree root (when it is a checkout) and each directory under `repos/`. */
   listRepositoryEntries(): Promise<readonly WorktreeHealthRepoEntry[]>;
-  /** The worktree row's `includedRepoIds`; rejects or resolves undefined without a row. */
-  readIncludedRepoIds(): Promise<readonly string[] | undefined>;
+  /** The worktree's row; rejects or resolves undefined without one. */
+  readWorktreeRow(): Promise<WorktreeHealthRow | undefined>;
   stat(path: string): Promise<WorktreeHealthPathKind>;
   lstat(path: string): Promise<WorktreeHealthPathKind>;
   readText(path: string): Promise<string>;
   /** `git rev-parse --is-inside-work-tree` in `path`: stdout, or the Git failure. */
   confirmWorkTree(path: string): Promise<string>;
   now(): Date;
+}
+
+/** The worktree row fields the check reads, as stored. */
+export interface WorktreeHealthRow {
+  readonly includedRepoIds?: unknown;
+  readonly creation?: unknown;
 }
 
 interface RepoHealthFailure {
@@ -255,32 +265,63 @@ async function collectRepoIssues(
     listingUnreadable = true;
   }
   const presentRepoIds = new Set(entries.map((entry) => entry.repoId));
-  const includedRepoIds = await sources
-    .readIncludedRepoIds()
-    .catch(() => undefined);
-  const expectedRepoIds =
-    includedRepoIds === undefined ? null : new Set(includedRepoIds);
+  const row = await sources.readWorktreeRow().catch(() => undefined);
+  const includedRepoIds =
+    Array.isArray(row?.includedRepoIds) &&
+    row.includedRepoIds.every((id) => typeof id === 'string')
+      ? new Set<string>(row.includedRepoIds)
+      : null;
   const isExpected = (repoId: string): boolean =>
-    !expectedRepoIds || expectedRepoIds.has(repoId);
-  // Members sharing a repository share its checkout at the owner's folder; a
-  // row created before grouping may hold the member's own folder instead.
+    !includedRepoIds || includedRepoIds.has(repoId);
+  const recorded = readRecordedCheckouts(row?.creation);
+  // A row with no record keeps develop's rule: the group owner's folder (raw
+  // order), with the member's own folder also counting as present. A recorded
+  // row: the folder every reader resolves (`presentMemberCheckoutDirName`).
   const groupable = workspace.repos.flatMap(({ id, repoPath }) =>
     repoPath === null ? [] : [{ id, repoPath }],
   );
+  const recordedDirs = new Map<string, string>();
+  if (recorded !== undefined) {
+    const found = new Map<string, Promise<boolean>>();
+    const exists = (dirName: string): Promise<boolean> => {
+      let present = found.get(dirName);
+      if (present === undefined) {
+        present = sources.lstat(join(worktreePath, 'repos', dirName)).then(
+          () => true,
+          () => false,
+        );
+        found.set(dirName, present);
+      }
+      return present;
+    };
+    for (const { id } of workspace.repos)
+      recordedDirs.set(
+        id,
+        await presentMemberCheckoutDirName(
+          workspace.repos,
+          id,
+          recorded,
+          exists,
+        ),
+      );
+  }
   const checkoutDirOf = (repoId: string): string =>
-    memberCheckoutDirName(groupable, repoId);
+    recordedDirs.get(repoId) ?? memberCheckoutDirName(groupable, repoId);
+  const acceptedDirsOf = (repoId: string): string[] =>
+    recorded === undefined
+      ? [repoId, checkoutDirOf(repoId)]
+      : [checkoutDirOf(repoId)];
   const expectedCheckoutDirs = new Set(
     workspace.repos
       .filter((configured) => isExpected(configured.id))
-      .map((configured) => checkoutDirOf(configured.id)),
+      .flatMap((configured) => acceptedDirsOf(configured.id)),
   );
 
   for (const configured of workspace.repos) {
     const checkoutDir = checkoutDirOf(configured.id);
     if (
       isExpected(configured.id) &&
-      !presentRepoIds.has(checkoutDir) &&
-      !presentRepoIds.has(configured.id)
+      !acceptedDirsOf(configured.id).some((dir) => presentRepoIds.has(dir))
     )
       repoIssues.push({
         repoId: configured.id,

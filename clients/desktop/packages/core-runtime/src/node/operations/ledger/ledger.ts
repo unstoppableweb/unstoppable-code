@@ -87,6 +87,8 @@ export interface OperationReceiptInput {
   idempotencyKey: string;
   /** A digest of the request parameters the key is bound to. */
   fingerprint: string;
+  /** The admission attempt's own token, kept with the row it makes. */
+  attemptToken?: string;
 }
 
 export interface OperationAcceptRequest {
@@ -121,7 +123,15 @@ export type OperationReceiptLookup =
   | { status: 'none' }
   | { status: 'key-reused' }
   | {
-      status: 'in-progress' | 'replay' | 'replay-expired';
+      status: 'in-progress';
+      operation: OperationRecord;
+      /** Whether the lookup's attempt token made the row. */
+      ownAttempt: boolean;
+      /** For its own attempt, the event that admitted the row, while kept. */
+      event?: OperationLedgerEvent;
+    }
+  | {
+      status: 'replay' | 'replay-expired';
       operation: OperationRecord;
     };
 
@@ -505,8 +515,29 @@ export class OperationLedger {
     if (asText(row.fingerprint) !== receipt.fingerprint)
       return { status: 'key-reused' };
     let operation = toRecord(row);
-    if (!isTerminalOperationStatus(operation.status))
-      return { status: 'in-progress', operation };
+    if (!isTerminalOperationStatus(operation.status)) {
+      // A row written without a token, as an older build writes it, is never
+      // taken for anyone's own attempt.
+      const ownAttempt =
+        receipt.attemptToken !== undefined &&
+        row.attempt_token === receipt.attemptToken;
+      if (!ownAttempt)
+        return { status: 'in-progress', operation, ownAttempt: false };
+      const admitted = this.db
+        .prepare(
+          `SELECT * FROM operation_events WHERE operation_id = ?
+            ORDER BY sequence LIMIT 1`,
+        )
+        .get(operation.operationId);
+      return admitted
+        ? {
+            status: 'in-progress',
+            operation,
+            ownAttempt,
+            event: toEvent(admitted),
+          }
+        : { status: 'in-progress', operation, ownAttempt };
+    }
     // Compaction runs in batches; a receipt past its window is expired here
     // too, so an idle ledger never replays an outcome it should have dropped.
     if (
@@ -540,7 +571,8 @@ export class OperationLedger {
             'key-reused',
             'This request was already made with different details.',
           );
-        if (lookup.status !== 'none') return lookup;
+        if (lookup.status !== 'none')
+          return { status: lookup.status, operation: lookup.operation };
       }
       let rootOperationId: string | null = null;
       if (request.parentOperationId !== undefined) {
@@ -586,6 +618,7 @@ export class OperationLedger {
         caller: request.receipt?.caller ?? null,
         idempotency_key: request.receipt?.idempotencyKey ?? null,
         fingerprint: request.receipt?.fingerprint ?? null,
+        attempt_token: request.receipt?.attemptToken ?? null,
         run_epoch: this.runEpoch,
         created_at: now,
         updated_at: now,

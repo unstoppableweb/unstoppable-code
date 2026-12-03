@@ -144,25 +144,31 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   }
                 />
               )}
-              {/* A custom Bot starts new chats from its tab strip's +.
-                  Its own Archived and deleted view is not built yet, and
-                  these open the Orchestrator's, so they stay hidden for it
-                  rather than switching Bots. */}
+              {/* New chat makes a new Task of the Bot this header shows:
+                  the request names a custom Bot, so the Bot page makes it in
+                  that Bot's workspace (CAN-8682). */}
+              <TitlebarIconButton
+                icon={EditBigIcon}
+                aria-label="New chat"
+                data-testid="app-advisor-dock-new-chat"
+                onClick={(): void =>
+                  openDocked(
+                    customBot === null
+                      ? { newWorkEntry: true }
+                      : { botId: customBot.botId, newWorkEntry: true },
+                  )
+                }
+              />
+              {/* A custom Bot's own Archived and deleted view is not built
+                  yet, and this opens the Orchestrator's, so it stays hidden
+                  for it rather than switching Bots. */}
               {customBot === null && (
-                <>
-                  <TitlebarIconButton
-                    icon={EditBigIcon}
-                    aria-label="New chat"
-                    data-testid="app-advisor-dock-new-chat"
-                    onClick={(): void => openDocked({ newWorkEntry: true })}
-                  />
-                  <TitlebarIconButton
-                    icon={ArchiveBoxIcon}
-                    aria-label="Archived and deleted"
-                    data-testid="app-advisor-dock-archived"
-                    onClick={(): void => openDocked({ archivedOverview: {} })}
-                  />
-                </>
+                <TitlebarIconButton
+                  icon={ArchiveBoxIcon}
+                  aria-label="Archived and deleted"
+                  data-testid="app-advisor-dock-archived"
+                  onClick={(): void => openDocked({ archivedOverview: {} })}
+                />
               )}
               {/* Names the Bot this header shows, a custom Bot (BOTS-26) or
                   the Orchestrator: the Bot page opens that Bot's settings

@@ -238,6 +238,12 @@ export interface PipelineDefinitionOwnerReplay {
   readonly ownerKey?: string;
 }
 
+function isCreateReplay(
+  replay: PipelineDefinitionOwnerReplay | undefined,
+): replay is PipelineDefinitionCreateReplay {
+  return replay !== undefined && 'createId' in replay;
+}
+
 /** A copy for the writable source to create under the id core assigned. */
 export interface PipelineDefinitionCopy extends Omit<
   PipelineDefinitionWrite,
@@ -670,8 +676,11 @@ export interface PipelineDefinitionService {
   upsert(
     params: Omit<PipelineDefinitionUpsertParams, '_meta'>,
     signal: AbortSignal,
-    /** Used only when `params.definitionId` is `null`. */
-    replay?: PipelineDefinitionCreateReplay,
+    /**
+     * A create's id and owner key; an edit's owner key alone, under which
+     * an agent edit's author is registered.
+     */
+    replay?: PipelineDefinitionCreateReplay | PipelineDefinitionOwnerReplay,
   ): Promise<PipelineDefinition>;
   delete(
     params: Omit<PipelineDefinitionDeleteParams, '_meta'>,
@@ -1125,7 +1134,10 @@ export function createPipelineDefinitionService(
           'The workflow document is larger than 1 MiB.',
         );
       const context = { scope: params.scope, signal };
-      const create = params.definitionId === null ? replay : undefined;
+      const create =
+        params.definitionId === null && isCreateReplay(replay)
+          ? replay
+          : undefined;
       const lockId = params.definitionId ?? create?.createId ?? null;
       return withWriteLock(lockId, async () => {
         const fields = {
@@ -1145,7 +1157,14 @@ export function createPipelineDefinitionService(
             op: 'upsert',
             definitionId: params.definitionId,
           } as const;
-          await beforeOwnerCommit(edit, edit, params.scope, signal);
+          await beforeOwnerCommit(
+            edit,
+            replay?.ownerKey !== undefined && ownerKeyed()
+              ? { ...edit, ownerKey: replay.ownerKey }
+              : edit,
+            params.scope,
+            signal,
+          );
         } else if (create?.ownerKey !== undefined && !replayed)
           await beforeOwnerRecord(
             {

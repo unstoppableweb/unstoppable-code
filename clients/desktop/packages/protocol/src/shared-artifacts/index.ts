@@ -162,6 +162,10 @@ export const SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES = {
 export type SharedArtifactAutoUpdateFailureCode =
   (typeof SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES)[keyof typeof SHARED_ARTIFACT_AUTO_UPDATE_FAILURE_CODES];
 
+/** A newer save superseded the editor's pending publishing request. */
+export const SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED =
+  'publishingRequestSuperseded';
+
 /**
  * Site guidance for agents (CAN-8079, replacing CAN-8019's single-file rule),
  * written once for every agent-facing description that needs it: ShowVisual,

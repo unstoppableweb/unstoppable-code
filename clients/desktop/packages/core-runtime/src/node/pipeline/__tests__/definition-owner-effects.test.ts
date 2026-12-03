@@ -21,7 +21,10 @@ import type { Pipeline } from '@canopy/pipeline-interop';
 import { createCanopyDispatcher } from '../../../runtime/dispatcher';
 import { CanopyOperationError } from '../../../runtime/errors';
 import { STORAGE_OWNERSHIP, type StorageOwnershipRow } from '../../../storage';
-import { pipelineDefinitionOwnerKey } from '../core-pipeline-definitions';
+import {
+  createCorePipelineDefinitionHandlers,
+  pipelineDefinitionOwnerKey,
+} from '../core-pipeline-definitions';
 import {
   createDaemonDefinitionOwnerEffects,
   createDaemonPipelineDefinitionHost,
@@ -842,5 +845,50 @@ describe('the owner of a routed write before its commit (CAN-7507)', () => {
     expect(log.indexOf('store install imported-1')).toBeLessThan(
       log.findIndex((line) => line.includes('reconcile')),
     );
+  });
+
+  it("a keyed edit's effects carry its key before the commit, after its check, and a revision-1 owner is sent none (CAN-7507)", async () => {
+    const { log, requests, service } = keyedService(2);
+    await service.upsert(edit(), signal, { ownerKey: OWNER_KEY });
+    expect(log).toEqual([
+      'owner precheck upsert definition-1',
+      'owner beforeCommit upsert definition-1',
+      'store upsert definition-1',
+      'owner afterCommit upsert definition-1',
+    ]);
+    expect(requests.map(keyed)).toEqual([undefined, OWNER_KEY, undefined]);
+    const old = keyedService(1);
+    await old.service.upsert(edit(), signal, { ownerKey: OWNER_KEY });
+    expect(old.requests.map(keyed)).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("the upsert handler sends a keyed edit's sender-bound key and no other new field before the commit (CAN-7507)", async () => {
+    const { requests, service } = keyedService(2);
+    const handlers = createCorePipelineDefinitionHandlers({
+      load: () => Promise.resolve(service),
+      authorityId: 'authority',
+    });
+    const caller = pipelineHostCoreCaller('authority');
+    await handlers.instructions['core.pipeline.definition.upsert'](
+      { ...edit(), _meta: { idempotencyKey: 'edit-1' } },
+      {
+        requestId: 'request-1',
+        caller,
+        metadata: { idempotencyKey: 'edit-1' },
+        signal,
+      },
+    );
+    const effects = (phase: string): unknown =>
+      requests.find(
+        (request) =>
+          request.request.action === 'owner.definition.effects' &&
+          (request.request as { phase?: string }).phase === phase,
+      )?.request;
+    expect(effects('beforeCommit')).toEqual({
+      ...(effects('afterCommit') as object),
+      phase: 'beforeCommit',
+      ownerKey: pipelineDefinitionOwnerKey(caller.clientInstanceId, 'edit-1'),
+    });
+    expect(JSON.stringify(requests)).not.toContain('keepPending');
   });
 });

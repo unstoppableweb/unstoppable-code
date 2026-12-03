@@ -194,8 +194,6 @@ const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   // production (CAN-3678). Pin them `on` so specs that drive these pages keep
   // them without per-spec seeding; labs-pages.spec.mjs sets them back to
   // `offered` to cover the production default.
-  'canopy-desktop-labs-overview-page': 'on',
-  'canopy-desktop-labs-kanban-page': 'on',
   'canopy-desktop-labs-statistics-page': 'on',
   'canopy-desktop-labs-audit-trail-page': 'on',
   // Match the unconfigured defaults; bundled E2E readiness still forces

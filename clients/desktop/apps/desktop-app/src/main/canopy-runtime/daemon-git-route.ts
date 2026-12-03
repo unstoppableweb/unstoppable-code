@@ -17,9 +17,11 @@ import {
   WORKER_GIT_BRANCH_LIST_ERROR_CODES,
   WORKER_GIT_DIFF_ERROR_CODES,
   WORKER_GIT_DIFF_READS_REVISION,
+  WORKER_GIT_REMOTE_GET_ERROR_CODES,
   WORKER_GIT_WORKTREE_HEALTH_ERROR_CODES,
   WorkerGitBranchListResultSchema,
   WorkerGitDiffGetResultSchema,
+  WorkerGitRemoteGetResultSchema,
   WorkerGitWorktreeHealthGetResultSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorKind,
@@ -29,6 +31,8 @@ import {
   type WorkerGitDiffGetParams,
   type WorkerGitDiffRead,
   type WorkerGitDiffReads,
+  type WorkerGitRemoteGetParams,
+  type WorkerGitRemoteGetResult,
   type WorkerGitWorktreeHealthGetParams,
   type WorkerGitWorktreeHealthGetResult,
 } from '@canopy/protocol/canopy-core';
@@ -70,11 +74,13 @@ export interface DaemonGitQueryClient {
     name:
       | 'worker.git.branch.list'
       | 'worker.git.worktree.health.get'
-      | 'worker.git.diff.get',
+      | 'worker.git.diff.get'
+      | 'worker.git.remote.get',
     params:
       | WorkerGitBranchListParams
       | WorkerGitWorktreeHealthGetParams
-      | WorkerGitDiffGetParams,
+      | WorkerGitDiffGetParams
+      | WorkerGitRemoteGetParams,
     options?: CanopyClientQueryOptions,
   ): Promise<unknown>;
 }
@@ -83,7 +89,8 @@ export interface DaemonGitQueryClient {
 export type DaemonGitRouteOperation =
   | 'git.branch.list'
   | 'git.worktree.health.get'
-  | 'git.diff.get';
+  | 'git.diff.get'
+  | 'git.remote.get';
 
 /** One comparison of `activity:changed-files`, with its base resolved. */
 export type DaemonChangeSetParams = Omit<
@@ -176,6 +183,17 @@ export interface DaemonGitRoute {
     /** `signal` stops the in-process Git reads, for a fallback after the daemon was tried. */
     direct: (signal?: AbortSignal) => Promise<GitChangeSetSample | null>,
   ): Promise<GitChangeSetSample | null>;
+  /**
+   * A recorded checkout's `origin` for the GitHub slug (CAN-4729), the one
+   * caller that needs only the endpoint's host and path; callers that need
+   * the URL as Git printed it keep the in-process read.
+   */
+  remoteGet<T>(
+    params: WorkerGitRemoteGetParams,
+    options: CanopyQueryOptions,
+    request: DaemonGitRouteRequest,
+    direct: () => Promise<T>,
+  ): Promise<WorkerGitRemoteGetResult | T>;
   /** The sender's current document owner, for `DaemonGitRouteRequest.owner`. */
   ownerFor(sender: DaemonGitRouteRequest['sender']): AbortSignal;
   dispose(): void;
@@ -207,18 +225,21 @@ export const DAEMON_GIT_PRODUCTION_SELECTION: Readonly<
     'git.branch.list',
     'git.worktree.health.get',
     'git.diff.get',
+    'git.remote.get',
   ]),
   win32: new Set(),
   linux: new Set([
     'git.branch.list',
     'git.worktree.health.get',
     'git.diff.get',
+    'git.remote.get',
   ]),
 };
 const NO_SELECTION: ReadonlySet<DaemonGitRouteOperation> = new Set();
 const BRANCH_LIST = "Couldn't list branches.";
 const WORKTREE_HEALTH = "Couldn't check the worktree.";
 export const CHANGED_FILES = "Couldn't list changed files.";
+const REMOTE = "Couldn't read the repository's remote.";
 
 function failure(kind: CanopyErrorKind, message: string): CanopyOperationError {
   return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
@@ -790,6 +811,110 @@ export function createDaemonGitRoute(
             `${CHANGED_FILES} The request was cancelled.`,
           );
         throw typedFailure(error, WORKER_GIT_DIFF_ERROR_CODES, CHANGED_FILES);
+      }
+    },
+    async remoteGet<T>(
+      params: WorkerGitRemoteGetParams,
+      context: CanopyQueryOptions,
+      request: DaemonGitRouteRequest,
+      direct: () => Promise<T>,
+    ): Promise<WorkerGitRemoteGetResult | T> {
+      const target =
+        !lifetime.signal.aborted &&
+        selectable.has('git.remote.get') &&
+        params.repository.kind === 'recorded'
+          ? evaluateReadRoute({
+              operation: 'git.remote.get',
+              platform,
+              caller: context.caller,
+              senderId: request.sender.id,
+              scope: params.scope,
+              lookups: {
+                workspaceType: options.workspaceType,
+                resolveWorktreeTargetIds: options.resolveWorktreeTargetIds,
+                excludedWorkspaceIds: EXCLUDED_WORKSPACES,
+                routedWorkspaceTypes: ROUTED_WORKSPACE_TYPES,
+              },
+            })
+          : null;
+      if (target?.shape !== 'repository' || target.worktreeId !== undefined)
+        return direct();
+      const scope = {
+        workspaceId: target.workspaceId,
+        ...(target.repoId !== undefined && { repoId: target.repoId }),
+      };
+      const deadlineMs = options.queryDeadlineMs ?? 60_000;
+      const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+      const owner = request.owner ?? options.lifetime.ownerFor(request.sender);
+      const deadline = AbortSignal.timeout(deadlineMs);
+      const signal = AbortSignal.any([
+        owner,
+        lifetime.signal,
+        deadline,
+        ...(context.signal ? [context.signal] : []),
+      ]);
+      const disconnected = (): CanopyOperationError =>
+        failure(
+          'unavailable',
+          `${REMOTE} The background service disconnected.`,
+        );
+      const read = async (): Promise<WorkerGitRemoteGetResult> => {
+        signal.throwIfAborted();
+        const host = await options.hostContext();
+        signal.throwIfAborted();
+        const { client } = await options
+          .connections()
+          .get({ ...context.caller, authorityId: host.authorityId }, owner);
+        signal.throwIfAborted();
+        if (client.signal.aborted) throw disconnected();
+        const querySignal = AbortSignal.any([signal, client.signal]);
+        let result: unknown;
+        try {
+          result = await untilAborted(
+            client.query(
+              'worker.git.remote.get',
+              {
+                scope: { ...scope, authorityId: host.authorityId },
+                repository: params.repository,
+              },
+              {
+                signal: querySignal,
+                metadata: { deadlineAt },
+                execution:
+                  options.execution?.() ??
+                  daemonGitRequestExecution('repository-read'),
+              },
+            ),
+            querySignal,
+            REMOTE,
+          );
+        } catch (error) {
+          if (client.signal.aborted && !signal.aborted) throw disconnected();
+          throw error;
+        }
+        signal.throwIfAborted();
+        if (client.signal.aborted) throw disconnected();
+        const parsed = WorkerGitRemoteGetResultSchema.safeParse(result);
+        if (!parsed.success)
+          throw failure(
+            'internal',
+            `${REMOTE} The background service returned an unreadable response.`,
+          );
+        return parsed.data;
+      };
+      try {
+        const result = await untilAborted(read(), signal, REMOTE);
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        if (deadline.aborted)
+          throw failure(
+            'deadline_exceeded',
+            `${REMOTE} The background service took too long to respond.`,
+          );
+        if (signal.aborted)
+          throw failure('cancelled', `${REMOTE} The request was cancelled.`);
+        throw typedFailure(error, WORKER_GIT_REMOTE_GET_ERROR_CODES, REMOTE);
       }
     },
     ownerFor: (sender) => options.lifetime.ownerFor(sender),

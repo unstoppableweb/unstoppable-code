@@ -11,6 +11,7 @@
 // core.sharedArtifact.republish through the publisher seam, and the
 // automations:create and automations:update editor path.
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -19,9 +20,13 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type {
   AutomationArtifactRepublishBinding,
+  AutomationMutationResponse,
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
-import type { SharedArtifactAutoUpdateFailureCode } from '@canopy/protocol/shared-artifacts';
+import {
+  SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+  type SharedArtifactAutoUpdateFailureCode,
+} from '@canopy/protocol/shared-artifacts';
 import type { SharedArtifactRepublishOutcome as AgentSharedArtifactRepublishOutcome } from '@canopy/agent-actions';
 import type * as Paths from '../../lib/paths';
 import type * as ResourceContext from '../../lib/resource-context';
@@ -36,6 +41,26 @@ import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
 import type { PipelineRunIdentity } from '../../agent-actions/desktop-shared-artifacts-port';
 
 let mockDirectory = '';
+let mockFailedBindingWrites = 0;
+let mockBeforeAutomationsRename: (() => Promise<void>) | undefined;
+jest.mock('node:fs/promises', () => {
+  const fs = jest.requireActual<typeof FsPromises>('node:fs/promises');
+  const rename: typeof fs.rename = async (source, target) => {
+    if (target === join(mockDirectory, 'automations.json'))
+      await mockBeforeAutomationsRename?.();
+    if (
+      mockFailedBindingWrites > 0 &&
+      target === join(mockDirectory, 'automations.json')
+    ) {
+      mockFailedBindingWrites -= 1;
+      return Promise.reject(
+        new Error('Could not persist the artifact binding'),
+      );
+    }
+    return fs.rename(source, target);
+  };
+  return { ...fs, rename };
+});
 jest.mock('../../lib/paths', () => ({
   ...jest.requireActual<typeof Paths>('../../lib/paths'),
   getAutomationsFilePath: (): string => join(mockDirectory, 'automations.json'),
@@ -151,9 +176,12 @@ interface HostedFake {
     account: string | null;
     failCreate: boolean;
     failRevoke: boolean;
+    loseRevokeReply?: boolean;
     failGet: boolean;
     authorship?: SharedArtifactAutoUpdateFailureCode;
     beforeCreate?: () => Promise<void>;
+    beforeRevoke?: () => Promise<void>;
+    beforeReturningExistingGrant?: () => Promise<void>;
     contentHash?: (
       activity: Pick<ScheduledActivity, 'action'>,
     ) => Promise<string | undefined>;
@@ -205,7 +233,10 @@ function hosted(accountId = 'account-1'): HostedFake {
             grant.automation.id === automation.id &&
             !grant.revoked,
         );
-        if (existing) return Promise.resolve(existing);
+        if (existing) {
+          await state.beforeReturningExistingGrant?.();
+          return existing;
+        }
         next += 1;
         const grant = {
           id: `99999999-9999-4999-8999-${String(next).padStart(12, '0')}`,
@@ -220,13 +251,15 @@ function hosted(accountId = 'account-1'): HostedFake {
         grants.push(grant);
         return Promise.resolve(grant);
       },
-      grantRevoke: ({ grantId }) => {
+      grantRevoke: async ({ grantId }) => {
         calls.push(`revoke:${grantId}`);
+        await state.beforeRevoke?.();
         if (state.failRevoke)
           return Promise.reject(sharedArtifactFailure('unavailable'));
         const grant = grants.find((entry) => entry.id === grantId);
         if (!grant) return Promise.reject(sharedArtifactFailure('not_found'));
         grant.revoked = true;
+        if (state.loseRevokeReply) throw sharedArtifactFailure('unavailable');
         return Promise.resolve({ ...grant, revokedAt: NOW });
       },
       list: unused,
@@ -367,6 +400,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  jest.useRealTimers();
+  mockFailedBindingWrites = 0;
+  mockBeforeAutomationsRename = undefined;
   // Let every revocation sweep a write started finish its own write first.
   await Promise.all(
     services
@@ -457,6 +493,12 @@ describe('editor writes', () => {
     await seed([activity('a1')]);
     const fake = hosted();
     const automations = await service(fake.deps);
+    let preBindingTimestamp = '';
+    fake.state.beforeCreate = async (): Promise<void> => {
+      const [pending] = (await stored()).activities;
+      expect(pending?.artifactRepublish).toBeUndefined();
+      preBindingTimestamp = pending?.updatedAt ?? '';
+    };
     const saved = await automations.update(
       { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
       undefined,
@@ -468,7 +510,13 @@ describe('editor writes', () => {
       `get:${ARTIFACT}`,
       `create:${ARTIFACT}:Morning digest`,
     ]);
-    const bound = (await stored()).activities[0]?.artifactRepublish;
+    const [persisted] = (await stored()).activities;
+    const receipt = saved.ok ? saved.activity : undefined;
+    expect(Date.parse(receipt?.updatedAt ?? '')).toBeGreaterThan(
+      Date.parse(preBindingTimestamp),
+    );
+    expect(persisted?.updatedAt).toBe(receipt?.updatedAt);
+    const bound = persisted?.artifactRepublish;
     expect(bound).toEqual({
       version: 1,
       accountId: 'account-1',
@@ -735,12 +783,19 @@ describe('editor writes', () => {
       fake.state.beforeCreate = undefined;
       await automations.delete({ id: 'a1' });
     };
-    await automations.update(
-      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
-      undefined,
-      undefined,
-      EDITOR,
-    );
+    await expect(
+      automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: {
+        code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+      },
+    });
     const issued = fake.grants[0]?.id;
     expect(issued).toEqual(expect.any(String));
     const file = await stored();
@@ -749,6 +804,959 @@ describe('editor writes', () => {
       { accountId: 'account-1', artifactId: ARTIFACT, grantId: issued },
     ]);
   });
+
+  test('a failed binding write records the issued grant for revocation', async () => {
+    const previousBinding = binding(GRANT_A);
+    await seed([activity('a1', { artifactRepublish: previousBinding })]);
+    const fake = hosted();
+    fake.state.failRevoke = true;
+    const automations = await service(fake.deps);
+    let preBindingTimestamp: string | undefined;
+    fake.state.beforeCreate = async (): Promise<void> => {
+      preBindingTimestamp = (await stored()).activities[0]?.updatedAt;
+      mockFailedBindingWrites = 1;
+    };
+    await expect(
+      automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      ),
+    ).rejects.toThrow('Could not persist the artifact binding');
+    const issued = fake.grants[0]?.id;
+    expect(issued).toEqual(expect.any(String));
+    const file = await stored();
+    expect(file.activities[0]?.artifactRepublish).toEqual(previousBinding);
+    expect(file.activities[0]?.updatedAt).toBe(preBindingTimestamp);
+    expect(file.pendingGrantRevocations).toEqual([
+      { accountId: 'account-1', artifactId: OTHER_ARTIFACT, grantId: issued },
+    ]);
+
+    await automations.retryGrantRevocations({ force: true });
+    fake.state.failRevoke = false;
+    const reopened = await service(fake.deps);
+    await reopened.retryGrantRevocations({ force: true });
+    expect(fake.grants[0]?.revoked).toBe(true);
+    expect((await stored()).pendingGrantRevocations).toBeUndefined();
+  });
+
+  test.each([
+    'revoke reply',
+    'revoke request',
+    'issuance',
+    'binding',
+    'explicit issuance',
+    'explicit binding',
+    'already revoked binding',
+    'revoked before issuance binding',
+  ])(
+    'an interrupted rename needs artifact reselection after %s fails',
+    async (failure) => {
+      await seed([activity('a1')]);
+      const fake = hosted();
+      const automations = await service(fake.deps);
+      await automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      const original = fake.grants[0];
+      if (!original) throw new Error('No original grant');
+      fake.state.loseRevokeReply = failure === 'revoke reply';
+      fake.state.failRevoke = failure === 'revoke request';
+      fake.state.beforeCreate = (): Promise<void> => {
+        if (original.revoked) {
+          if (failure.endsWith('binding')) mockFailedBindingWrites = 1;
+          else fake.state.failCreate = true;
+        }
+        return Promise.resolve();
+      };
+      const rename = { id: 'a1', name: 'Evening digest' };
+      if (failure === 'revoked before issuance binding')
+        original.revoked = true;
+      let bindingBeforeRevoke: AutomationArtifactRepublishBinding | undefined;
+      fake.state.beforeRevoke = async (): Promise<void> => {
+        fake.state.beforeRevoke = undefined;
+        bindingBeforeRevoke = (await stored()).activities[0]?.artifactRepublish;
+        if (failure === 'already revoked binding') original.revoked = true;
+      };
+      if (failure.startsWith('explicit'))
+        await automations.markArtifactRepublishRefused('a1', original.id);
+      const request = failure.startsWith('explicit')
+        ? { ...rename, artifactRepublish: { artifactId: ARTIFACT } }
+        : rename;
+      const saving = automations.update(request, undefined, undefined, EDITOR);
+      if (failure.endsWith('binding')) {
+        await expect(saving).rejects.toThrow(
+          'Could not persist the artifact binding',
+        );
+      } else {
+        await expect(saving).resolves.toMatchObject({
+          ok: true,
+          artifactRepublishFailure: { kind: 'unavailable' },
+        });
+      }
+      expect(original.revoked).toBe(failure !== 'revoke request');
+      if (failure !== 'revoked before issuance binding')
+        expect(bindingBeforeRevoke).toMatchObject({
+          grantId: original.id,
+          reselectionRequired: true,
+        });
+      const refused = (await stored()).activities[0]?.artifactRepublish;
+      expect(refused?.grantId).toBe(original.id);
+      expect(refused?.refusedAt).toEqual(expect.any(String));
+      expect(refused?.reselectionRequired).toBe(true);
+
+      await automations.recordArtifactRepublishPublished(
+        'a1',
+        original.id,
+        'Old publish',
+      );
+      expect((await stored()).activities[0]?.artifactRepublish).toEqual(
+        refused,
+      );
+
+      await automations.retryGrantRevocations({ force: true });
+      fake.state.beforeCreate = undefined;
+      fake.state.failCreate = false;
+      fake.state.loseRevokeReply = false;
+      fake.state.failRevoke = false;
+      // A manager can revoke the original after a request fails to reach
+      // the server. Saving a schedule from the editor must preserve this.
+      original.revoked = true;
+      const before = fake.calls.length;
+      await expect(
+        automations.update(
+          {
+            ...rename,
+            schedule: {
+              kind: 'cron',
+              expression: '0 19 * * 1-5',
+              timezone: 'local',
+            },
+          },
+          undefined,
+          undefined,
+          EDITOR,
+        ),
+      ).resolves.toMatchObject({ ok: true });
+      expect(fake.calls).toHaveLength(before);
+      await expect(
+        automations.update(
+          { ...rename, artifactRepublish: { artifactId: ARTIFACT } },
+          undefined,
+          undefined,
+          EDITOR,
+        ),
+      ).resolves.toMatchObject({ ok: true });
+      const latest = fake.grants.at(-1);
+      expect(latest?.revoked).toBe(false);
+      expect(latest?.id).not.toBe(original.id);
+      const repaired = (await stored()).activities[0]?.artifactRepublish;
+      expect(repaired?.grantId).toBe(latest?.id);
+      expect(repaired?.refusedAt).toBeUndefined();
+    },
+  );
+
+  test('an overlapping rename cannot bypass a replacement refusal', async () => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const replacing = Promise.withResolvers<void>();
+    const failReplacement = Promise.withResolvers<void>();
+    fake.state.beforeCreate = async (): Promise<void> => {
+      if (!fake.grants[0]?.revoked) return;
+      fake.state.beforeCreate = undefined;
+      replacing.resolve();
+      await failReplacement.promise;
+      throw sharedArtifactFailure('unavailable');
+    };
+    const first = automations.update(
+      { id: 'a1', name: 'Evening digest' },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await replacing.promise;
+    const second = automations.update(
+      { id: 'a1', name: 'Nightly digest' },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    try {
+      // A schedule-only write runs behind the local rename, even while its
+      // hosted effect waits. Both rename requests have reached the service.
+      await automations.update({ id: 'a1' });
+    } finally {
+      failReplacement.resolve();
+    }
+    await expect(first).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: { kind: 'unavailable' },
+    });
+    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(fake.grants).toHaveLength(1);
+    expect((await stored()).activities[0]?.artifactRepublish).toMatchObject({
+      grantId: fake.grants[0]?.id,
+      reselectionRequired: true,
+    });
+  });
+
+  test.each(['definition changed', 'schedule deleted'] as const)(
+    'a queued choice is superseded when the %s',
+    async (change) => {
+      await seed([activity('a1')]);
+      const fake = hosted();
+      let digest = 'sha256:first';
+      fake.state.contentHash = (): Promise<string> => Promise.resolve(digest);
+      const automations = await service(fake.deps);
+      const issuing = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      fake.state.beforeCreate = async (): Promise<void> => {
+        fake.state.beforeCreate = undefined;
+        issuing.resolve();
+        await release.promise;
+      };
+      const choose = (
+        artifactId: string,
+      ): Promise<AutomationMutationResponse> =>
+        automations.update(
+          { id: 'a1', artifactRepublish: { artifactId } },
+          undefined,
+          undefined,
+          EDITOR,
+        );
+      const first = choose(ARTIFACT);
+      await issuing.promise;
+      const queued = choose(OTHER_ARTIFACT);
+      try {
+        await automations.update({ id: 'a1' });
+        if (change === 'schedule deleted') {
+          await automations.delete({ id: 'a1' });
+        } else {
+          digest = 'sha256:second';
+        }
+      } finally {
+        release.resolve();
+      }
+      await expect(first).resolves.toMatchObject({
+        ok: true,
+        artifactRepublishFailure: {
+          code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+        },
+      });
+      const result = await queued;
+      expect(result).toMatchObject({
+        ok: true,
+        artifactRepublishFailure: {
+          code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+        },
+      });
+      if (change === 'schedule deleted') {
+        expect(result.ok && result.activity).toBeUndefined();
+      }
+      expect(fake.calls).not.toContain(`get:${OTHER_ARTIFACT}`);
+      expect((await stored()).activities[0]?.artifactRepublish).toBeUndefined();
+    },
+  );
+
+  test.each([
+    'before revocation',
+    'during revocation',
+    'after manager revocation',
+  ] as const)('a rename sees an action change %s', async (when) => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const original = fake.grants[0];
+    if (!original) throw new Error('Missing original grant');
+    const changeAction = async (): Promise<void> => {
+      const action = activity('a1').action;
+      if (action.type !== 'worktree_pipeline')
+        throw new Error('Missing workflow');
+      await automations.update(
+        { id: 'a1', action: { ...action, pipelineId: 'daily' } },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+    };
+    if (when === 'before revocation') {
+      fake.state.beforeReturningExistingGrant = changeAction;
+    } else if (when === 'after manager revocation') {
+      original.revoked = true;
+      fake.state.beforeCreate = async (): Promise<void> => {
+        fake.state.beforeCreate = undefined;
+        await changeAction();
+      };
+    } else {
+      fake.state.beforeRevoke = async (): Promise<void> => {
+        fake.state.beforeRevoke = undefined;
+        await changeAction();
+      };
+    }
+    await expect(
+      automations.update(
+        { id: 'a1', name: 'Evening digest' },
+        undefined,
+        undefined,
+        EDITOR,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: {
+        code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+      },
+    });
+    const retained = (await stored()).activities[0]?.artifactRepublish;
+    expect(retained?.grantId).toBe(original.id);
+    if (when === 'before revocation') {
+      expect(original.revoked).toBe(false);
+      expect(retained?.refusedAt).toBeUndefined();
+    } else {
+      expect(original.revoked).toBe(true);
+      expect(retained?.refusedAt).toBeDefined();
+      expect(retained?.reselectionRequired).toBe(true);
+      const count = fake.calls.filter((call) =>
+        call.startsWith('create:'),
+      ).length;
+      await automations.update(
+        { id: 'a1', name: 'Late digest' },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      expect(
+        fake.calls.filter((call) => call.startsWith('create:')),
+      ).toHaveLength(count);
+    }
+  });
+
+  test.each([false, true])(
+    'a queued artifact choice cannot authorize a later action (reverted: %s)',
+    async (reverted) => {
+      await seed([activity('a1')]);
+      const fake = hosted();
+      const automations = await service(fake.deps);
+      const issuing = Promise.withResolvers<void>();
+      const resumeIssue = Promise.withResolvers<void>();
+      fake.state.beforeCreate = async (): Promise<void> => {
+        fake.state.beforeCreate = undefined;
+        issuing.resolve();
+        await resumeIssue.promise;
+      };
+      const first = automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      await issuing.promise;
+      const second = automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      try {
+        await expect(
+          automations.update({
+            id: 'a1',
+            action: {
+              type: 'worktree_pipeline',
+              target: { kind: 'global' },
+              pipelineId: 'daily',
+              pipelineSource: 'user',
+              inputs: {},
+            },
+          }),
+        ).resolves.toMatchObject({ ok: true });
+        if (reverted)
+          await expect(
+            automations.update({ id: 'a1', action: activity('a1').action }),
+          ).resolves.toMatchObject({ ok: true });
+      } finally {
+        resumeIssue.resolve();
+      }
+      await first;
+      await expect(second).resolves.toMatchObject({
+        ok: true,
+        artifactRepublishFailure: {
+          kind: 'failed_precondition',
+          code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+        },
+      });
+      expect(fake.calls).not.toContain(`get:${OTHER_ARTIFACT}`);
+      const record = (await stored()).activities[0];
+      expect(record?.action).toMatchObject({
+        pipelineId: reverted ? 'weekly' : 'daily',
+      });
+      expect(record?.artifactRepublish).toBeUndefined();
+    },
+  );
+
+  test('a grant save receipt excludes a schedule change that rolls back', async () => {
+    const saved = activity('a1');
+    await seed([saved]);
+    const { deps } = hosted();
+    const accountRequested = Promise.withResolvers<void>();
+    const resumeAccount = Promise.withResolvers<void>();
+    const automations = await service({
+      ...deps,
+      requireAccount: async () => {
+        accountRequested.resolve();
+        await resumeAccount.promise;
+        throw sharedArtifactFailure('capability_unavailable');
+      },
+    });
+    const grant = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await accountRequested.promise;
+
+    const staged = Promise.withResolvers<void>();
+    const rollBack = Promise.withResolvers<void>();
+    mockBeforeAutomationsRename = async (): Promise<void> => {
+      mockBeforeAutomationsRename = undefined;
+      staged.resolve();
+      await rollBack.promise;
+      mockFailedBindingWrites = 1;
+    };
+    const schedule = automations.update({
+      id: 'a1',
+      schedule: { kind: 'cron', expression: '0 18 * * 1-5', timezone: 'local' },
+    });
+    const failed = expect(schedule).rejects.toThrow(
+      'Could not persist the artifact binding',
+    );
+    await staged.promise;
+    try {
+      resumeAccount.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      rollBack.resolve();
+    }
+    await failed;
+    await expect(grant).resolves.toMatchObject({
+      ok: true,
+      activity: { schedule: saved.schedule },
+      artifactRepublishFailure: { kind: 'capability_unavailable' },
+    });
+    expect((await stored()).activities[0]?.schedule).toEqual(saved.schedule);
+  });
+
+  test('a failed grant for a different artifact returns the latest committed schedule', async () => {
+    await seed([activity('a1', { artifactRepublish: binding(GRANT_A) })]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    const issuing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    fake.state.failCreate = true;
+    fake.state.beforeCreate = async (): Promise<void> => {
+      issuing.resolve();
+      await resume.promise;
+    };
+    const grant = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await issuing.promise;
+    const schedule: ScheduledActivity['schedule'] = {
+      kind: 'cron',
+      expression: '0 18 * * 1-5',
+      timezone: 'local',
+    };
+    try {
+      await expect(
+        automations.update({ id: 'a1', schedule }),
+      ).resolves.toMatchObject({ ok: true, activity: { schedule } });
+    } finally {
+      resume.resolve();
+    }
+    await expect(grant).resolves.toMatchObject({
+      ok: true,
+      activity: { schedule, artifactRepublish: binding(GRANT_A) },
+      artifactRepublishFailure: { kind: 'unavailable' },
+    });
+  });
+
+  test('turn-off supersedes an artifact choice waiting for authorship', async () => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const reading = Promise.withResolvers<void>();
+    const auth = Promise.withResolvers<'workflowAuthorshipUnreadable'>();
+    const automations = await service({
+      ...fake.deps,
+      workflowAuthorshipRefusal: () => {
+        reading.resolve();
+        return auth.promise;
+      },
+    });
+    const choice = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await reading.promise;
+    try {
+      await expect(
+        automations.update(
+          { id: 'a1', artifactRepublish: null },
+          undefined,
+          undefined,
+          EDITOR,
+        ),
+      ).resolves.toMatchObject({ ok: true });
+    } finally {
+      auth.resolve('workflowAuthorshipUnreadable');
+    }
+    const result = await choice;
+    expect(result).toMatchObject({
+      ok: true,
+      artifactRepublishFailure: {
+        kind: 'failed_precondition',
+        code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+      },
+    });
+    expect(fake.calls).toEqual([]);
+  });
+
+  test('an artifact choice committed after turn-off can bind its grant', async () => {
+    await seed([activity('a1', { artifactRepublish: binding(GRANT_A) })]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    const staged = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    mockBeforeAutomationsRename = async (): Promise<void> => {
+      mockBeforeAutomationsRename = undefined;
+      staged.resolve();
+      await commit.promise;
+    };
+    const off = automations.update(
+      { id: 'a1', artifactRepublish: null },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await staged.promise;
+    const choice = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      commit.resolve();
+    }
+    await expect(off).resolves.toMatchObject({ ok: true });
+    await expect(choice).resolves.toMatchObject({
+      ok: true,
+      activity: { artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+    });
+    expect((await stored()).activities[0]?.artifactRepublish?.artifactId).toBe(
+      OTHER_ARTIFACT,
+    );
+  });
+
+  test('a schedule-only save completes while an earlier hosted grant is pending', async () => {
+    const saved = activity('a1', { artifactRepublish: binding(GRANT_A) });
+    await seed([saved]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    const issuing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    fake.state.beforeCreate = async (): Promise<void> => {
+      issuing.resolve();
+      await resume.promise;
+    };
+    const grant = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await issuing.promise;
+    const schedule: ScheduledActivity['schedule'] = {
+      kind: 'cron',
+      expression: '0 18 * * 1-5',
+      timezone: 'local',
+    };
+    let completed = false;
+    const saving = automations
+      .update(
+        { id: 'a1', name: saved.name, schedule },
+        undefined,
+        undefined,
+        EDITOR,
+      )
+      .then((receipt) => {
+        completed = true;
+        return receipt;
+      });
+    try {
+      await automations.update({ id: 'a1' });
+      expect(completed).toBe(true);
+    } finally {
+      resume.resolve();
+      await Promise.all([grant, saving]);
+    }
+    await expect(saving).resolves.toMatchObject({
+      ok: true,
+      activity: { schedule },
+    });
+  });
+
+  test('a queued artifact choice cannot issue under a different account', async () => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    const issuing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    fake.state.beforeCreate = async (): Promise<void> => {
+      fake.state.beforeCreate = undefined;
+      issuing.resolve();
+      await resume.promise;
+    };
+    const first = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await issuing.promise;
+    const second = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    try {
+      await automations.update({ id: 'a1' });
+      fake.state.account = 'account-2';
+    } finally {
+      resume.resolve();
+    }
+    await first;
+    await expect(second).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: { kind: 'capability_unavailable' },
+    });
+    expect(fake.calls).not.toContain(`get:${OTHER_ARTIFACT}`);
+    expect((await stored()).activities[0]?.artifactRepublish?.artifactId).toBe(
+      ARTIFACT,
+    );
+  });
+
+  test('a queued turn-off clears publishing after another editor changes the action', async () => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const issuing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    fake.state.beforeCreate = async (): Promise<void> => {
+      fake.state.beforeCreate = undefined;
+      issuing.resolve();
+      await resume.promise;
+    };
+    const first = automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    await issuing.promise;
+    const off = automations.update(
+      { id: 'a1', artifactRepublish: null },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    try {
+      await expect(
+        automations.update(
+          {
+            id: 'a1',
+            action: {
+              type: 'worktree_pipeline',
+              target: { kind: 'global' },
+              pipelineId: 'daily',
+              pipelineSource: 'user',
+              inputs: {},
+            },
+          },
+          undefined,
+          undefined,
+          EDITOR,
+        ),
+      ).resolves.toMatchObject({ ok: true });
+    } finally {
+      resume.resolve();
+    }
+    await first;
+    await expect(off).resolves.toMatchObject({ ok: true });
+    expect((await stored()).activities[0]?.artifactRepublish).toBeUndefined();
+  });
+
+  test('a failed refusal write cannot let a queued rename reissue a revoked grant', async () => {
+    // The refusal write after the failed replacement repeats the refusal
+    // the replacement already stored, with a new `refusedAt`. In the same
+    // millisecond the two bindings are equal, nothing is written and the
+    // injected write failure never happens (CAN-8714). Only `Date` is
+    // faked, so the clock moves exactly when the test moves it.
+    jest.useFakeTimers({
+      now: Date.now(),
+      doNotFake: [
+        'hrtime',
+        'nextTick',
+        'performance',
+        'queueMicrotask',
+        'requestAnimationFrame',
+        'cancelAnimationFrame',
+        'requestIdleCallback',
+        'cancelIdleCallback',
+        'setImmediate',
+        'clearImmediate',
+        'setInterval',
+        'clearInterval',
+        'setTimeout',
+        'clearTimeout',
+      ],
+    });
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const original = fake.grants[0];
+    if (!original) throw new Error('Missing publishing grant');
+    const replacing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    fake.state.beforeCreate = async (): Promise<void> => {
+      if (!original.revoked) return;
+      fake.state.beforeCreate = undefined;
+      replacing.resolve();
+      await resume.promise;
+      jest.setSystemTime(Date.now() + 1000);
+      fake.state.failCreate = true;
+      mockFailedBindingWrites = 1;
+    };
+    const first = automations.update(
+      { id: 'a1', name: 'Evening digest' },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const failed = expect(first).rejects.toThrow(
+      'Could not persist the artifact binding',
+    );
+    await replacing.promise;
+    const queued = automations.update(
+      { id: 'a1', name: 'Night digest' },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    try {
+      await automations.update({ id: 'a1' });
+    } finally {
+      resume.resolve();
+    }
+    await failed;
+    await expect(queued).resolves.toMatchObject({ ok: true });
+    expect(fake.calls).not.toContain(`create:${ARTIFACT}:Night digest`);
+    await automations.recordArtifactRepublishPublished(
+      'a1',
+      original.id,
+      'Delayed publish',
+    );
+    await automations.update({ id: 'a1' });
+    expect((await stored()).activities[0]?.artifactRepublish).toMatchObject({
+      grantId: original.id,
+      reselectionRequired: true,
+    });
+  });
+
+  test('a refusal during rename keeps publishing stopped and reports the failed replacement', async () => {
+    await seed([activity('a1')]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await automations.update(
+      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+      undefined,
+      undefined,
+      EDITOR,
+    );
+    const original = fake.grants[0];
+    if (!original) throw new Error('Missing publishing grant');
+    fake.state.beforeCreate = async (): Promise<void> => {
+      if (original.revoked)
+        await automations.markArtifactRepublishRefused('a1', original.id);
+    };
+    await expect(
+      automations.update(
+        { id: 'a1', name: 'Evening digest' },
+        undefined,
+        undefined,
+        EDITOR,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: { kind: 'failed_precondition' },
+    });
+    await automations.recordArtifactRepublishPublished(
+      'a1',
+      original.id,
+      'Delayed publish',
+    );
+    const refused = (await stored()).activities[0]?.artifactRepublish;
+    expect(refused?.refusedAt).toEqual(expect.any(String));
+    expect(refused).toMatchObject({
+      grantId: original.id,
+      reselectionRequired: true,
+    });
+    await automations.retryGrantRevocations({ force: true });
+    expect(fake.grants[1]?.revoked).toBe(true);
+  });
+
+  test('a schedule edit preserves an ordinary refusal until the artifact is chosen again', async () => {
+    const { activityToFormState, buildAutomationMutationRequest } =
+      await import('../../../renderer/src/components/automations/form/automationFormState');
+    const refused = activity('a1', {
+      artifactRepublish: binding(GRANT_A, { refusedAt: NOW }),
+    });
+    const state = activityToFormState(refused);
+    const draft = { ...state, cronExpression: '0 10 * * *' };
+    const update = buildAutomationMutationRequest(draft);
+    expect(update).toMatchObject({ ok: true, mode: 'update' });
+    if (!update.ok || update.mode !== 'update') throw new Error('no update');
+    expect(update.request).not.toHaveProperty('artifactRepublish');
+
+    await seed([refused]);
+    const fake = hosted();
+    const automations = await service(fake.deps);
+    await expect(
+      automations.update(update.request, undefined, undefined, EDITOR),
+    ).resolves.toMatchObject({ ok: true });
+    expect(fake.calls).toEqual([]);
+    expect((await stored()).activities[0]?.artifactRepublish).toEqual(
+      refused.artifactRepublish,
+    );
+
+    const chosen = buildAutomationMutationRequest({
+      ...draft,
+      artifactRepublish: { artifactId: ARTIFACT, reselected: true },
+    });
+    expect(chosen).toMatchObject({
+      ok: true,
+      mode: 'update',
+      request: { artifactRepublish: { artifactId: ARTIFACT } },
+    });
+    if (!chosen.ok || chosen.mode !== 'update') throw new Error('no update');
+    await expect(
+      automations.update(chosen.request, undefined, undefined, EDITOR),
+    ).resolves.toMatchObject({ ok: true });
+    expect((await stored()).activities[0]?.artifactRepublish?.grantId).toBe(
+      fake.grants[0]?.id,
+    );
+  });
+
+  test.each(['pending', 'completed'])(
+    'a retry cannot bind a grant when its revocation is %s',
+    async (revocation) => {
+      await seed([activity('a1')]);
+      const fake = hosted();
+      const automations = await service(fake.deps);
+      const revokeStarted = Promise.withResolvers<void>();
+      const releaseRevoke = Promise.withResolvers<void>();
+      fake.state.beforeRevoke = async (): Promise<void> => {
+        revokeStarted.resolve();
+        await releaseRevoke.promise;
+      };
+      fake.state.beforeCreate = (): Promise<void> => {
+        mockFailedBindingWrites = 1;
+        fake.state.beforeCreate = undefined;
+        return Promise.resolve();
+      };
+      const request = { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } };
+      try {
+        await expect(
+          automations.update(request, undefined, undefined, EDITOR),
+        ).rejects.toThrow('Could not persist the artifact binding');
+        await revokeStarted.promise;
+        if (revocation === 'completed') {
+          fake.state.beforeReturningExistingGrant = async (): Promise<void> => {
+            releaseRevoke.resolve();
+            await automations.retryGrantRevocations();
+          };
+        }
+        const schedule: ScheduledActivity['schedule'] = {
+          kind: 'cron',
+          expression: '0 10 * * 1-5',
+          timezone: 'local',
+        };
+        await expect(
+          automations.update(
+            { ...request, schedule },
+            undefined,
+            undefined,
+            EDITOR,
+          ),
+        ).resolves.toMatchObject({
+          ok: true,
+          activity: { schedule },
+          artifactRepublishFailure: { kind: 'unavailable' },
+        });
+        expect(
+          (await stored()).activities[0]?.artifactRepublish,
+        ).toBeUndefined();
+      } finally {
+        releaseRevoke.resolve();
+      }
+      await automations.retryGrantRevocations({ force: true });
+      expect(fake.grants[0]?.revoked).toBe(true);
+      await expect(
+        automations.update(request, undefined, undefined, EDITOR),
+      ).resolves.toMatchObject({ ok: true });
+      const replacement = fake.grants[1];
+      expect(replacement?.revoked).toBe(false);
+      expect((await stored()).activities[0]?.artifactRepublish?.grantId).toBe(
+        replacement?.id,
+      );
+    },
+  );
 
   test('a first-time bind whose action changed while the grant call ran binds nothing and owes the grant a revocation (CAN-8220)', async () => {
     await seed([activity('a1')]);
@@ -772,12 +1780,19 @@ describe('editor writes', () => {
         }),
       ).resolves.toMatchObject({ ok: true });
     };
-    await automations.update(
-      { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
-      undefined,
-      undefined,
-      EDITOR,
-    );
+    await expect(
+      automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      artifactRepublishFailure: {
+        code: SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED,
+      },
+    });
     const issued = fake.grants[0]?.id;
     expect(issued).toEqual(expect.any(String));
     const file = await stored();
@@ -1214,6 +2229,54 @@ describe('shared_artifact.republish on desktop (A8)', () => {
 
   const bound = (): ScheduledActivity =>
     activity('a1', { artifactRepublish: binding(GRANT_A) });
+
+  test.each([false, true])(
+    'turn-off stops scheduled publishing during an earlier grant request (hosted failure: %s)',
+    async (failCreate) => {
+      const h = await port([bound()]);
+      const fake = hosted();
+      fake.state.failCreate = failCreate;
+      h.automations.setArtifactRepublishGrantDeps(fake.deps);
+      const issuing = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      fake.state.beforeCreate = async (): Promise<void> => {
+        issuing.resolve();
+        await resume.promise;
+      };
+      const earlier = h.automations.update(
+        { id: 'a1', artifactRepublish: { artifactId: OTHER_ARTIFACT } },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      await issuing.promise;
+      const off = h.automations.update(
+        { id: 'a1', artifactRepublish: null },
+        undefined,
+        undefined,
+        EDITOR,
+      );
+      try {
+        await h.automations.update({ id: 'a1' });
+        await expect(h.call('a1')).resolves.toEqual({
+          status: 'refused',
+          reason: 'grantRequired',
+        });
+        expect(h.calls).toEqual(['find:a1']);
+      } finally {
+        resume.resolve();
+        await Promise.all([earlier, off]);
+      }
+      await h.automations.retryGrantRevocations({ force: true });
+      await expect(earlier).resolves.toMatchObject({
+        ok: true,
+        artifactRepublishFailure: { kind: 'failed_precondition' },
+      });
+      if (failCreate) expect(fake.grants).toHaveLength(0);
+      else expect(fake.grants[0]?.revoked).toBe(true);
+      expect((await stored()).activities[0]?.artifactRepublish).toBeUndefined();
+    },
+  );
 
   test('nothing but the bound automation run holds the grant, and refusals read nothing', async () => {
     const grantRequired = { status: 'refused', reason: 'grantRequired' };

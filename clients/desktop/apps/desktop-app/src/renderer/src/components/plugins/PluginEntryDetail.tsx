@@ -540,14 +540,12 @@ function DetailShell({
   shareAction,
   primaryAction,
   children,
-  fluid = false,
   header,
   moreItems,
   privateTitle = false,
 }: {
   /** A user-authored title (a workflow's file name): replay masks it. */
   privateTitle?: boolean;
-  fluid?: boolean;
   /**
    * A page's item header (CAN-4266): the shell shows the title, this
    * description and meta, and the actions beside them, with no Back row.
@@ -612,7 +610,6 @@ function DetailShell({
         privateTitle={privateTitle}
         onNavigateBack={onNavigateBack}
         share={shareButton}
-        width={fluid ? 'fluid' : 'constrained'}
         header={header}
         moreItems={moreItems}
       >
@@ -883,7 +880,6 @@ function PluginEntryDetailContent({
   // Local overrides: an install or compatibility toggle re-renders the
   // detail immediately, while the shared cache write below keeps every other
   // surface (row states, install counters) in agreement.
-  const [mcpSignInOpen, setMcpSignInOpen] = useState(false);
   const [pluginOverride, setPluginOverride] = useState<PluginInfo | null>(null);
   const [pluginAddOpen, setPluginAddOpen] = useState(false);
   const [curatedEditorOpen, setCuratedEditorOpen] = useState(false);
@@ -2575,7 +2571,6 @@ function PluginEntryDetailContent({
       onClose={onClose}
       onNavigateBack={onNavigateBack}
       shareAction={shareAction}
-      fluid={mcpSignInOpen}
     >
       <>
         {accountControls.signIn.dialogs}
@@ -2642,7 +2637,6 @@ function PluginEntryDetailContent({
           // creates must not remount the detail and replay its Add (REG-3033).
           key={`${entry.id}:${selectedAccountConnection?.id ?? 'primary'}`}
           {...connectionSource}
-          onSignInBrowserChange={setMcpSignInOpen}
           // New Customize: the page wears the tile's logo and publisher.
           {...(customizeLogoPlate
             ? {

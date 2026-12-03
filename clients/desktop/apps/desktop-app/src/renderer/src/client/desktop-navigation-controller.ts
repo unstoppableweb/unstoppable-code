@@ -51,10 +51,17 @@ export function createDesktopNavigationController(): NavigationController {
       return compute();
     },
     navigate(location: NavigationLocation): void {
-      // The shared shell's Workflows destination opens Runs, the landing tab.
+      // The shared shell's Workflows destination opens Runs, the landing tab,
+      // and its `overview` (the web's home route) opens the desktop's Home.
       useNavigationStore
         .getState()
-        .navigate(location.page === 'pipelines' ? 'workflows' : location.page);
+        .navigate(
+          location.page === 'pipelines'
+            ? 'workflows'
+            : location.page === 'overview'
+              ? 'home'
+              : location.page,
+        );
     },
     subscribe(
       listener: (location: NavigationLocation) => void,

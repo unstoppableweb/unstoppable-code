@@ -38,8 +38,11 @@ export const BOTS_COPY = {
   clearFilters: 'Clear filters',
   // Sidebar placement (BOTS-08). Hide from sidebar hides the Bots section
   // row only: the Bot keeps running, and its primary chat and pins stay.
-  // Archive (BOTS-56) is a separate entry below it.
+  // Archive (BOTS-56) is a separate entry below it. Settings, first in a
+  // row's menu and the row's hover cog, opens the Bot's settings, as the Bot
+  // page header's gear does.
   rowMenuLabel: 'Bot actions',
+  openSettings: 'Settings',
   pinToTop: 'Pin to top',
   unpinFromTop: 'Unpin from top',
   pinToProject: 'Pin to project',
@@ -113,8 +116,9 @@ export const NEW_BOT_COPY = {
 /** Why a field can't be used, as one sentence. */
 /**
  * Bot settings (BOTS-26): the Orchestrator's settings dialog, generalized.
- * Delete stops everything the Bot is doing first, as Archive does, and only
- * then removes it; the default Bot can't be deleted.
+ * Delete (BOTS-27, D6) is refused while the Bot has a running chat; it stops
+ * everything else the Bot is doing first, as Archive does, then moves its
+ * tasks to Archived and deleted; the default Bot can't be deleted.
  */
 export const BOT_SETTINGS_COPY = {
   settings: 'Bot settings',
@@ -124,11 +128,11 @@ export const BOT_SETTINGS_COPY = {
   saveFailedTitle: 'Couldn’t save this Bot',
   deleteTitle: 'Delete Bot',
   deleteDescription:
-    'Stops everything this Bot is doing, then removes it from your Bots.',
+    'Stops everything this Bot is doing and moves its tasks to Archived and deleted. Restore one there to bring the Bot back.',
   deleteAction: 'Delete Bot',
   deleteConfirmTitle: 'Delete this Bot?',
   deleteConfirmBody:
-    'This first stops everything the Bot is doing: its schedules, workflow runs, queued messages, running chats and watchers. If any of it can’t be stopped, the Bot isn’t deleted.',
+    'This stops everything the Bot is doing: its workflow runs, queued messages and watchers. Its schedules, and workflows that run it, are turned off. Its tasks move to Archived and deleted, where restoring one brings the Bot back with its settings, instructions and memory. A Bot with a running chat can’t be deleted until the chat finishes.',
   deleteConfirm: 'Delete Bot',
   deleteBusy: 'Deleting…',
   cancel: 'Cancel',
@@ -138,6 +142,22 @@ export const BOT_SETTINGS_COPY = {
   insertGuidance: 'Insert orchestration guidance',
   insertGuidanceHelp:
     'Adds the orchestration paragraphs that new Bots start with. Your own text stays as it is.',
+} as const;
+
+/**
+ * Bot settings' "Don't ask again" choice for agents' pin and sidebar
+ * proposals (CAN-8702). Only a proposal card's Apply turns it on.
+ */
+export const BOT_PROPOSAL_AUTO_APPLY_COPY = {
+  title: 'Agent proposals',
+  label: 'Apply pin and sidebar changes without asking',
+  onDescription:
+    "Agents' proposals to change only this Bot's pinned projects or sidebar placement apply at once. Turn this off to be asked again.",
+  offDescription:
+    "Agents ask before changing this Bot's pinned projects or sidebar placement. To stop asking, check Don't ask again on one of their proposals.",
+  failedTitle: "Couldn't turn this off",
+  failedBody:
+    'Pin and sidebar changes may still apply without asking. Try again.',
 } as const;
 
 /** Why a Bot settings Save failed, as one sentence. */

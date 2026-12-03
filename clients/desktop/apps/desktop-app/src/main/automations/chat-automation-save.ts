@@ -110,13 +110,13 @@ async function projected(
 async function convertSaved(
   saved: AutomationMutationResponse,
   service: AutomationsService,
+  committed?: ScheduledActivity,
 ): Promise<AutomationMutationResponse> {
-  if (!saved.ok) return saved;
-  const { activity } = saved;
-  if (!activity || !convertsToOwnedChatPipeline(activity)) return saved;
-  // Only the revision this save wrote converts: a revision another writer
-  // stored meanwhile is theirs to convert (each save converts its own), so
-  // the response never carries another writer's changes.
+  if (!saved.ok || !saved.activity) return saved;
+  const activity = committed ?? saved.activity;
+  if (!convertsToOwnedChatPipeline(activity)) return saved;
+  // Only the revision this save wrote may convert. The display receipt can
+  // contain a newer revision when the grant request outlives the save.
   const converted = await service.replaceWithOwnedPipeline(
     activity.id,
     saveOwnedChatPipeline,
@@ -134,10 +134,17 @@ export async function createAutomationFromForm(
   service: AutomationsService = getAutomationsService(),
   caller: FormSaveCaller = {},
 ): Promise<AutomationMutationResponse> {
-  const created = await service.create(request, { ...PERSON, ...caller });
+  let committed: ScheduledActivity | undefined;
+  const created = await service.create(request, {
+    ...PERSON,
+    ...caller,
+    onScheduleCommitted(activity): void {
+      committed = activity;
+    },
+  });
   return withArtifactRepublishFailure(
     created,
-    await projected(await convertSaved(created, service), service),
+    await projected(await convertSaved(created, service, committed), service),
   );
 }
 
@@ -450,12 +457,16 @@ export async function updateAutomationFromForm(
   const chatBack =
     stored && owned !== undefined ? chatActionOf(request.action) : undefined;
   const back = chatBack ? convertedBack(request, chatBack) : undefined;
+  let committed: ScheduledActivity | undefined;
   const updated = await service.update(
     back ? back.request : request,
     undefined,
     undefined,
     {
       ...back?.trusted,
+      onScheduleCommitted(activity): void {
+        committed = activity;
+      },
       agentAuthor: writer.agentAuthor,
       provenance: writer.provenance,
       ...(writer.personEditor ? { personEditor: writer.personEditor } : {}),
@@ -483,7 +494,7 @@ export async function updateAutomationFromForm(
   if (ownedPipelineId(updated.activity) === undefined)
     return withArtifactRepublishFailure(
       updated,
-      await projected(await convertSaved(updated, service), service),
+      await projected(await convertSaved(updated, service, committed), service),
     );
   return withArtifactRepublishFailure(
     updated,

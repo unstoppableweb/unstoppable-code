@@ -18,9 +18,16 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ReadAloudEvent } from '@canopy/desktop-shared/voice-call/read-aloud';
-import type { SpeechWorkerCommand } from '../../voice-call/speech-protocol';
+import type {
+  SpeechWorkerCommand,
+  SpeechWorkerEvent,
+} from '../../voice-call/speech-protocol';
 import type { SpeechWorker } from '../../voice-call/speech-host';
 import type { TtsModelFiles } from '../../voice-call/config';
+import {
+  PRONUNCIATION_DICTIONARY,
+  withCarefulReadings,
+} from '../../voice-call/pronunciation-dictionary';
 import type * as SpeechModelHost from '../speech-model-host';
 
 type SpeechModelHostModule = typeof SpeechModelHost;
@@ -43,6 +50,8 @@ const mockState = {
   entry: null as VoiceModelManifestEntry | null,
   workers: [] as FakeWorker[],
   flagListeners: [] as (() => void)[],
+  flagUnsubscribed: 0,
+  quitHooks: [] as (() => void)[],
 };
 
 interface FakeWorker extends SpeechWorker {
@@ -50,6 +59,10 @@ interface FakeWorker extends SpeechWorker {
   readonly commands: SpeechWorkerCommand[];
   readonly transferred: SpeechWorkerCommand[];
   killed: boolean;
+  /** The utility process reports `event`. */
+  emit(event: SpeechWorkerEvent): void;
+  /** The utility process exits. */
+  exit(): void;
 }
 
 class FakePort {
@@ -61,6 +74,8 @@ class FakePort {
 
 /** A speech engine that records what reaches it. */
 function mockWorker(files: TtsModelFiles): FakeWorker {
+  const listeners: ((event: SpeechWorkerEvent) => void)[] = [];
+  const exitListeners: (() => void)[] = [];
   return {
     files,
     commands: [],
@@ -72,16 +87,27 @@ function mockWorker(files: TtsModelFiles): FakeWorker {
     transfer(command): void {
       this.transferred.push(command);
     },
-    onEvent: (): void => undefined,
-    onExit: (): void => undefined,
+    onEvent: (listener): void => {
+      listeners.push(listener);
+    },
+    onExit: (listener): void => {
+      exitListeners.push(listener);
+    },
     kill(): void {
       this.killed = true;
     },
+    emit: (event): void => listeners.forEach((listener) => listener(event)),
+    exit: (): void => exitListeners.forEach((listener) => listener()),
   };
 }
 
 jest.mock('electron', () => ({
-  app: { isPackaged: false, once: (): void => undefined },
+  app: {
+    isPackaged: false,
+    once: (event: string, listener: () => void): void => {
+      if (event === 'will-quit') mockState.quitHooks.push(listener);
+    },
+  },
   MessageChannelMain: class {
     port1 = new FakePort();
     port2 = new FakePort();
@@ -115,7 +141,9 @@ jest.mock('../../feature-flags', () => ({
   } => ({
     onSnapshotChanged: (listener: () => void): (() => void) => {
       mockState.flagListeners.push(listener);
-      return (): void => undefined;
+      return (): void => {
+        mockState.flagUnsubscribed += 1;
+      };
     },
   }),
 }));
@@ -236,6 +264,8 @@ beforeEach(async () => {
   mockState.bridgeSenders.clear();
   mockState.workers = [];
   mockState.flagListeners = [];
+  mockState.flagUnsubscribed = 0;
+  mockState.quitHooks = [];
   root = mkdtempSync(join(tmpdir(), 'read-aloud-'));
   mockState.modelsDir = join(root, 'models');
   mockState.entry = voices();
@@ -300,10 +330,14 @@ async function invoke(
 async function until(
   events: readonly ReadAloudEvent[],
   state: string,
+  sessionId?: string,
 ): Promise<ReadAloudEvent> {
   for (let i = 0; i < 400; i += 1) {
     const found = events.find(
-      (event) => event.type === 'state' && event.state === state,
+      (event) =>
+        event.type === 'state' &&
+        event.state === state &&
+        (sessionId === undefined || event.sessionId === sessionId),
     );
     if (found) return found;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -350,7 +384,8 @@ describe('read aloud through voice:read-aloud', () => {
       [`${SESSION_A}-2`, 'Goodbye.'],
     ]);
 
-    // The window played the last sentence: the session ends.
+    // The window played the last sentence: the session finished, which
+    // reads apart from a stop.
     await invoke(IPC_CHANNELS.voiceReadAloud, window, {
       op: 'played',
       sessionId: SESSION_A,
@@ -358,7 +393,7 @@ describe('read aloud through voice:read-aloud', () => {
     expect(window.events.at(-1)).toMatchObject({
       type: 'state',
       sessionId: SESSION_A,
-      state: 'stopped',
+      state: 'finished',
     });
 
     // Settings reads the voices installed, with no second download.
@@ -415,6 +450,66 @@ describe('read aloud through voice:read-aloud', () => {
       sessionId: SESSION_B,
       state: 'stopped',
     });
+  });
+
+  it('skips a sentence that fails to synthesize and keeps reading; only the engine stopping ends the reply', async () => {
+    const window = sender(1);
+    await invoke(IPC_CHANNELS.voiceReadAloud, window, {
+      op: 'start',
+      sessionId: SESSION_A,
+      sentences: ['First.', 'Unsayable.', 'Last.'],
+    });
+    await until(window.events, 'playing');
+    const [worker] = mockState.workers;
+    const speak = worker?.commands.find((command) => command.type === 'speak');
+    const epoch = speak?.type === 'speak' ? speak.epoch : -1;
+    // The worker still sends the window an empty end for that sentence, so
+    // playback moves on to the next one.
+    worker?.emit({ type: 'error', code: 'synthesis_failed', epoch });
+    expect(window.events.at(-1)).toMatchObject({
+      sessionId: SESSION_A,
+      state: 'playing',
+    });
+    await invoke(IPC_CHANNELS.voiceReadAloud, window, {
+      op: 'played',
+      sessionId: SESSION_A,
+    });
+    expect(window.events.at(-1)).toMatchObject({
+      sessionId: SESSION_A,
+      state: 'finished',
+    });
+
+    await invoke(IPC_CHANNELS.voiceReadAloud, window, {
+      op: 'start',
+      sessionId: SESSION_B,
+      sentences: ['Another reply.'],
+    });
+    await until(window.events, 'playing', SESSION_B);
+    worker?.exit();
+    expect(window.events.at(-1)).toMatchObject({
+      sessionId: SESSION_B,
+      state: 'failed',
+      reason: 'engine_failed',
+    });
+  });
+
+  it('at quit, stops the reply, unloads the engine and lets go of the voice flag', async () => {
+    const window = sender(1);
+    await invoke(IPC_CHANNELS.voiceReadAloud, window, {
+      op: 'start',
+      sessionId: SESSION_A,
+      sentences: ['A long reply.'],
+    });
+    await until(window.events, 'playing');
+    expect(mockState.quitHooks).toHaveLength(1);
+    mockState.quitHooks.forEach((hook) => hook());
+    expect(window.events.at(-1)).toMatchObject({
+      sessionId: SESSION_A,
+      state: 'stopped',
+    });
+    expect(mockState.flagUnsubscribed).toBe(1);
+    await Promise.resolve();
+    expect(mockState.workers[0]?.killed).toBe(true);
   });
 
   it('turning voice features off mid-reply stops it and unloads the engine', async () => {
@@ -539,5 +634,56 @@ describe('the speech engine loads on first use and unloads when idle', () => {
     await Promise.resolve();
     expect(service.engineLoaded).toBe(false);
     expect(started[0]?.killed).toBe(true);
+  });
+});
+
+describe('the pronunciation dictionary the speech engine reads', () => {
+  it('keeps only the careful reading where the engine would say a casual one, and leaves every other word alone', () => {
+    const dictionary = [
+      "don't\tdˈoʊn",
+      "don't\tdˈoʊnt",
+      "i'm\təm",
+      "i'm\tˈaɪm",
+      "isn't\tɪzənt",
+      "isn't\tˈɪzən",
+      "isn't\tˈɪzənt",
+      'around\tɚˈaʊn',
+      'around\tɚˈaʊnd',
+      'requests\tɹikwˈɛs',
+      'requests\tɹikwˈɛsts',
+      // Function words keep their light reading; other variants stay.
+      'was\twəz',
+      'was\twˈɑz',
+      'kong\tkˈɔŋ',
+      'kong\tkˈɔŋɡ',
+      'hello\thəlˈoʊ',
+      '',
+    ].join('\n');
+    const encoded = new TextEncoder().encode(dictionary);
+    const other = new Uint8Array([1, 2, 3]);
+    const assets = withCarefulReadings(
+      new Map([
+        [PRONUNCIATION_DICTIONARY, encoded],
+        ['kokoro/config.json', other],
+      ]),
+    );
+    expect(
+      new TextDecoder()
+        .decode(assets.get(PRONUNCIATION_DICTIONARY))
+        .split('\n'),
+    ).toEqual([
+      "don't\tdˈoʊnt",
+      "i'm\tˈaɪm",
+      "isn't\tˈɪzənt",
+      'around\tɚˈaʊnd',
+      'requests\tɹikwˈɛsts',
+      'was\twəz',
+      'was\twˈɑz',
+      'kong\tkˈɔŋ',
+      'kong\tkˈɔŋɡ',
+      'hello\thəlˈoʊ',
+      '',
+    ]);
+    expect(assets.get('kokoro/config.json')).toBe(other);
   });
 });

@@ -9,6 +9,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   DEFAULT_VOICE_CONVERSATION_LIMITS,
+  PhraseChunker,
   voiceContextPrompt,
   VoiceAgentUnavailableError,
   VoiceChatUnavailableError,
@@ -48,6 +49,7 @@ const caller: CanopyCallerDescriptor = {
 interface ModelReply {
   readonly say: string;
   readonly handoffTask?: string;
+  readonly handoffKind?: 'answer' | 'task' | '';
   readonly conversationSummary?: string;
 }
 
@@ -61,6 +63,14 @@ interface FakeHost extends CoreVoiceConversationHost {
   agentLinesRefused: boolean;
   /** The chat refuses the person's turns (it became read-only, say). */
   personTurnsRefused: boolean;
+  /** The chat stopped taking any voice turn (it closed mid-session). */
+  chatClosed: boolean;
+  /** The chat closes as the voice agent's next line is saved. */
+  closesOnAgentLine: boolean;
+  /** Reads of the finished reply that fail before one succeeds. */
+  replyReadFailures: number;
+  /** Holds each send until the test releases it. */
+  sendGate: Promise<void> | null;
   state: VoiceHandoffTurnState;
   reply: string | null;
   replies: ModelReply[];
@@ -70,6 +80,14 @@ interface FakeHost extends CoreVoiceConversationHost {
   readonly events: string[];
   readonly turns: VoiceTurnRecord[];
   readonly sent: { messageId: string; text: string }[];
+  /** Who each handoff was sent as. */
+  readonly sentAs: CanopyCallerDescriptor[];
+  /** Turns the chat refused to save. */
+  readonly refusedTurns: VoiceTurnRecord[];
+  /** Messages the person sent the chat themselves (Home's first turn). */
+  readonly typed: { id: string; text: string }[];
+  /** The `sentAfter` each Home follow asked with. */
+  readonly sentAfter: number[];
   readonly prompts: Pick<
     VoiceModelRequest<unknown>,
     'target' | 'label' | 'systemPrompt' | 'userMessage'
@@ -86,6 +104,10 @@ function fakeHost(): FakeHost {
     sendRefused: false,
     agentLinesRefused: false,
     personTurnsRefused: false,
+    chatClosed: false,
+    closesOnAgentLine: false,
+    replyReadFailures: 0,
+    sendGate: null,
     state: 'running',
     reply: null,
     replies: [],
@@ -98,6 +120,10 @@ function fakeHost(): FakeHost {
     events: [],
     turns: [],
     sent: [],
+    sentAs: [],
+    refusedTurns: [],
+    typed: [],
+    sentAfter: [],
     prompts: [],
     productName: 'Unstoppable Code',
     enabled: (): boolean => host.enabledNow,
@@ -108,23 +134,44 @@ function fakeHost(): FakeHost {
           : { agentLabel: 'the Orchestrator', messages: host.context },
       ),
     recordTurn: (_target, turn): Promise<void> => {
-      if (turn.speaker === 'agent' && host.agentLinesRefused)
+      if (turn.speaker === 'agent' && host.closesOnAgentLine)
+        host.chatClosed = true;
+      if (host.chatClosed) {
+        host.refusedTurns.push(turn);
+        return Promise.reject(new VoiceChatUnavailableError());
+      }
+      if (turn.speaker === 'agent' && host.agentLinesRefused) {
+        host.refusedTurns.push(turn);
         return Promise.reject(new Error('chat closed'));
+      }
       if (turn.speaker === 'user' && host.personTurnsRefused)
         return Promise.reject(new VoiceChatUnavailableError());
       host.events.push(`turn:${turn.speaker}`);
       host.turns.push(turn);
       return Promise.resolve();
     },
-    sendHandoff: (_target, message): Promise<void> => {
+    sendHandoff: async (_target, message, sender): Promise<void> => {
       host.events.push('send');
-      if (host.sendRefused) return Promise.reject(new Error('refused'));
+      host.sentAs.push(sender);
+      if (host.sendGate) await host.sendGate;
+      if (host.sendRefused) throw new Error('refused');
       host.sent.push(message);
-      return Promise.resolve();
     },
     handoffState: (): Promise<VoiceHandoffTurnState> =>
       Promise.resolve(host.state),
-    handoffReply: (): Promise<string | null> => Promise.resolve(host.reply),
+    handoffReply: (): Promise<string | null> => {
+      if (host.replyReadFailures > 0) {
+        host.replyReadFailures -= 1;
+        return Promise.reject(new Error('transcript unavailable'));
+      }
+      return Promise.resolve(host.reply);
+    },
+    sentMessageId: (_target, text, sentAfter): Promise<string | null> => {
+      host.sentAfter.push(sentAfter);
+      return Promise.resolve(
+        host.typed.findLast((message) => message.text === text)?.id ?? null,
+      );
+    },
     runModel: <T>(request: VoiceModelRequest<T>): Promise<T> => {
       host.events.push('model');
       host.prompts.push({
@@ -425,6 +472,151 @@ describe('voice mode conversation (CAN-8468)', () => {
     // Finished work is forgotten.
     await expect(report()).rejects.toMatchObject({
       payload: { code: 'core.voice.handoffNotFound' },
+    });
+  });
+
+  it('answers a question itself: a few words now, no handoff talk or progress, then the answer to what the person asked', async () => {
+    const host = fakeHost();
+    host.replies.push({
+      // Naming the agent anyway is replaced: an answer never talks handoff.
+      say: "I'll ask the Orchestrator to check.",
+      handoffTask: 'Look up the current weather in Raleigh, North Carolina.',
+      handoffKind: 'answer',
+      conversationSummary: 'The person asked about the weather in Raleigh.',
+    });
+    const dispatcher = dispatcherFor(host);
+    const sent = await reply(
+      dispatcher,
+      "What's the weather today in Raleigh?",
+    );
+    expect(sent.say).toBe('Let me check.');
+    expect(sent.handoff?.status).toBe('sent');
+    expect(host.sent).toHaveLength(1);
+    const handoffId = sent.handoff?.handoffId ?? '';
+    const report = (): Promise<VoiceHandoffReport> =>
+      dispatcher.instruction(
+        'core.voice.handoff.report',
+        { target: TARGET, sessionId: SESSION, handoffId },
+        { caller },
+      );
+
+    // Quiet while it runs; one line if it takes a while.
+    host.state = 'running';
+    expect(await report()).toEqual({ status: 'working', say: null });
+    host.clock += DEFAULT_VOICE_CONVERSATION_LIMITS.answerPatienceMs;
+    expect(await report()).toEqual({
+      status: 'working',
+      say: "Still working on that. I'll tell you when it's ready.",
+    });
+    expect(await report()).toEqual({ status: 'working', say: null });
+
+    // The answer, made from the reply and what the person asked.
+    host.state = 'completed';
+    host.reply = '## Raleigh weather\n- 54°F, cloudy\n- High of 61°F';
+    host.summaries.push(
+      "It's fifty four degrees and cloudy in Raleigh, with a high of sixty one.",
+    );
+    expect(await report()).toEqual({
+      status: 'done',
+      say: "It's fifty four degrees and cloudy in Raleigh, with a high of sixty one.",
+    });
+    const summary = host.prompts.find(
+      (prompt) => prompt.label === 'Voice mode summary',
+    );
+    expect(summary?.userMessage).toContain(
+      "What's the weather today in Raleigh?",
+    );
+    expect(summary?.userMessage).toContain('54°F, cloudy');
+  });
+
+  it("follows Home's first turn, which Home sent to open the chat, and speaks its answer", async () => {
+    const host = fakeHost();
+    const dispatcher = dispatcherFor(host);
+    const question = "What's on my calendar today?";
+    const follow = (): Promise<{ handoff: VoiceAgentReply['handoff'] }> =>
+      dispatcher.instruction(
+        'core.voice.handoff.follow',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          text: question,
+          sentAfter: 5_000,
+        },
+        { caller },
+      );
+
+    // Home's send hasn't landed in the chat yet: the host asks again. Only a
+    // message sent after the person said it may match.
+    expect(await follow()).toEqual({ handoff: null });
+    host.typed.push({ id: 'message-home-0000000001', text: question });
+    const followed = await follow();
+    expect(followed.handoff).toEqual({
+      handoffId: 'message-home-0000000001',
+      title: "What's on my calendar today",
+      request: question,
+      status: 'sent',
+    });
+    // Asking again follows it once, and nothing is sent to the agent.
+    expect(await follow()).toEqual(followed);
+    expect(host.sent).toEqual([]);
+    expect(host.sentAfter.every((value) => value === 5_000)).toBe(true);
+
+    const report = (): Promise<VoiceHandoffReport> =>
+      dispatcher.instruction(
+        'core.voice.handoff.report',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId: 'message-home-0000000001',
+        },
+        { caller },
+      );
+    host.state = 'running';
+    expect(await report()).toEqual({ status: 'working', say: null });
+    host.state = 'completed';
+    host.reply = 'You have two meetings: standup at 10 and design review at 2.';
+    host.summaries.push('You have standup at ten and a design review at two.');
+    expect(await report()).toEqual({
+      status: 'done',
+      say: 'You have standup at ten and a design review at two.',
+    });
+    // Following it again after it finished never speaks its answer twice.
+    expect(await follow()).toEqual({
+      handoff: { ...followed.handoff, status: 'done' },
+    });
+    await expect(report()).rejects.toMatchObject({
+      payload: { code: 'core.voice.handoffNotFound' },
+    });
+
+    // A failure reads right for a question or a task started from Home.
+    host.typed.push({
+      id: 'message-home-0000000002',
+      text: 'Start a notes app.',
+    });
+    const started = await dispatcher.instruction(
+      'core.voice.handoff.follow',
+      {
+        target: TARGET,
+        sessionId: SESSION,
+        text: 'Start a notes app.',
+        sentAfter: 6_000,
+      },
+      { caller },
+    );
+    host.state = 'failed';
+    expect(
+      await dispatcher.instruction(
+        'core.voice.handoff.report',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId: started.handoff?.handoffId ?? '',
+        },
+        { caller },
+      ),
+    ).toEqual({
+      status: 'failed',
+      say: "That didn't finish. The details are in the chat.",
     });
   });
 
@@ -743,6 +935,259 @@ describe('voice mode conversation (CAN-8468)', () => {
     });
   });
 
+  it('sends a handoff as the caller of the voice operation, not as a fixed identity (CAN-8638)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push(
+      {
+        say: 'On it.',
+        handoffTask: 'Add a dark mode toggle.',
+        conversationSummary: 'Dark mode.',
+      },
+      {
+        say: 'Sure.',
+        handoffTask: 'Run the test suite.',
+        conversationSummary: 'Tests.',
+      },
+    );
+    const dispatcher = dispatcherFor(host);
+    const other: CanopyCallerDescriptor = {
+      ...caller,
+      principalId: 'someone-else',
+      clientInstanceId: 'another-interface',
+      grants: [VOICE_GRANTS.read, VOICE_GRANTS.write],
+    };
+    host.asksFirst = false;
+    await reply(dispatcher, 'Add dark mode.');
+    host.asksFirst = true;
+    const proposed = await reply(dispatcher, 'Run the tests.');
+    await dispatcher.instruction(
+      'core.voice.handoff.answer',
+      {
+        target: TARGET,
+        sessionId: SESSION,
+        handoffId: proposed.handoff?.handoffId ?? '',
+        answer: 'send',
+      },
+      { caller: other },
+    );
+
+    expect(host.sentAs.map((sender) => sender.principalId)).toEqual([
+      'local-desktop-user',
+      'someone-else',
+    ]);
+    expect(host.sentAs[1]).toMatchObject({
+      clientInstanceId: 'another-interface',
+      grants: [VOICE_GRANTS.read, VOICE_GRANTS.write],
+    });
+  });
+
+  it('sends a proposal once and says "Sent" once when two yes answers overlap (CAN-8638)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push({
+      say: 'Sure.',
+      handoffTask: 'Run the test suite.',
+      conversationSummary: 'Tests.',
+    });
+    const dispatcher = dispatcherFor(host);
+    const proposed = await reply(dispatcher, 'Run the tests.');
+    const handoffId = proposed.handoff?.handoffId ?? '';
+    const answer = (): Promise<VoiceAgentReply> =>
+      dispatcher.instruction(
+        'core.voice.handoff.answer',
+        { target: TARGET, sessionId: SESSION, handoffId, answer: 'send' },
+        { caller },
+      );
+    let release = (): void => undefined;
+    host.sendGate = new Promise((resolve) => {
+      release = resolve;
+    });
+
+    const first = answer();
+    const second = answer();
+    await Promise.resolve();
+    release();
+    const results = await Promise.all([first, second]);
+
+    expect(host.events.filter((event) => event === 'send')).toHaveLength(1);
+    expect(results.map((result) => result.handoff?.status)).toEqual([
+      'sent',
+      'sent',
+    ]);
+    expect(results.map((result) => result.say)).toEqual([
+      'Sent. The Orchestrator has it now.',
+      '',
+    ]);
+    expect(
+      host.turns.filter((turn) => turn.text.startsWith('Sent.')),
+    ).toHaveLength(1);
+  });
+
+  it('reports a chat that closed mid-session as unavailable on every voice agent line (CAN-8638)', async () => {
+    const unavailable = {
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.voice.chatUnavailable',
+      },
+    };
+
+    // The decline line.
+    const declining = fakeHost();
+    declining.asksFirst = true;
+    declining.replies.push({
+      say: 'Sure.',
+      handoffTask: 'Run the test suite.',
+      conversationSummary: 'Tests.',
+    });
+    const declineDispatcher = dispatcherFor(declining);
+    const proposed = await reply(declineDispatcher, 'Run the tests.');
+    declining.chatClosed = true;
+    await expect(
+      declineDispatcher.instruction(
+        'core.voice.handoff.answer',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId: proposed.handoff?.handoffId ?? '',
+          answer: 'decline',
+        },
+        { caller },
+      ),
+    ).rejects.toMatchObject(unavailable);
+
+    // A failed send's line.
+    const failing = fakeHost();
+    failing.sendRefused = true;
+    failing.replies.push({
+      say: 'On it.',
+      handoffTask: 'Add a dark mode toggle.',
+      conversationSummary: 'Dark mode.',
+    });
+    const failingDispatcher = dispatcherFor(failing);
+    failing.closesOnAgentLine = true;
+    await expect(
+      reply(failingDispatcher, 'Add dark mode.'),
+    ).rejects.toMatchObject(unavailable);
+
+    // A progress line.
+    const following = fakeHost();
+    following.replies.push({
+      say: '',
+      handoffTask: 'Fix the login bug.',
+      conversationSummary: 'Login.',
+    });
+    const followDispatcher = dispatcherFor(following);
+    const sent = await reply(followDispatcher, 'Fix the login bug.');
+    following.state = 'running';
+    following.chatClosed = true;
+    await expect(
+      followDispatcher.instruction(
+        'core.voice.handoff.report',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId: sent.handoff?.handoffId ?? '',
+        },
+        { caller },
+      ),
+    ).rejects.toMatchObject(unavailable);
+  });
+
+  it('reads a finished reply again after a failed read instead of saying it is done with no summary (CAN-8638)', async () => {
+    const host = fakeHost();
+    host.replies.push({
+      say: '',
+      handoffTask: 'Fix the login bug.',
+      conversationSummary: 'Login.',
+    });
+    const dispatcher = dispatcherFor(host);
+    const sent = await reply(dispatcher, 'Fix the login bug.');
+    const handoffId = sent.handoff?.handoffId ?? '';
+    const report = (): Promise<VoiceHandoffReport> =>
+      dispatcher.instruction(
+        'core.voice.handoff.report',
+        { target: TARGET, sessionId: SESSION, handoffId },
+        { caller },
+      );
+
+    host.state = 'completed';
+    host.reply = 'Extended the session cookie.';
+    host.summaries.push('The cookie lasts longer now.');
+    host.replyReadFailures = 1;
+    expect(await report()).toEqual({ status: 'sent', say: null });
+    expect(await report()).toEqual({
+      status: 'done',
+      say: 'Fix the login bug is done. The cookie lasts longer now.',
+    });
+  });
+
+  it('says it is done without a summary once the finished reply still can’t be read', async () => {
+    const host = fakeHost();
+    host.replies.push({
+      say: '',
+      handoffTask: 'Fix the login bug.',
+      conversationSummary: 'Login.',
+    });
+    const dispatcher = dispatcherFor(host);
+    const sent = await reply(dispatcher, 'Fix the login bug.');
+    const handoffId = sent.handoff?.handoffId ?? '';
+    const report = (): Promise<VoiceHandoffReport> =>
+      dispatcher.instruction(
+        'core.voice.handoff.report',
+        { target: TARGET, sessionId: SESSION, handoffId },
+        { caller },
+      );
+
+    host.state = 'completed';
+    host.replyReadFailures = 100;
+    const reports: VoiceHandoffReport[] = [];
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const result = await report().catch(() => null);
+      if (result === null) break;
+      reports.push(result);
+      if (result.status === 'done') break;
+    }
+    expect(reports.at(-1)).toEqual({
+      status: 'done',
+      say: 'Fix the login bug is done.',
+    });
+  });
+
+  it('keeps no proposal the person never heard, when saving its "Should I send it?" line fails (CAN-8638)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push({
+      say: 'Sure.',
+      handoffTask: 'Run the test suite.',
+      conversationSummary: 'Tests.',
+    });
+    const dispatcher = dispatcherFor(host);
+    host.agentLinesRefused = true;
+    await expect(reply(dispatcher, 'Run the tests.')).rejects.toThrow();
+    const unheard = host.refusedTurns.find(
+      (turn) => turn.handoffId !== undefined,
+    )?.handoffId;
+    expect(unheard).toBeDefined();
+    host.agentLinesRefused = false;
+
+    await expect(
+      dispatcher.instruction(
+        'core.voice.handoff.answer',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId: unheard ?? '',
+          answer: 'send',
+        },
+        { caller },
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.voice.handoffNotFound' },
+    });
+    expect(host.sent).toEqual([]);
+  });
+
   it('hands off a long request whole, trimming only the voice conversation’s summary', () => {
     const task = `Do this: ${'a'.repeat(1_900)}`;
     const message = handoffMessage(
@@ -758,5 +1203,41 @@ describe('voice mode conversation (CAN-8468)', () => {
     expect(handoffMessage('Short task.', 'Summary.')).toBe(
       'Short task.\n\nFrom a voice conversation: Summary.',
     );
+  });
+});
+
+describe('voice mode phrases', () => {
+  /** Every phrase a reply streamed `step` characters at a time is spoken in. */
+  function phrases(text: string, step: number): string[] {
+    const chunker = new PhraseChunker();
+    const out: string[] = [];
+    for (let at = 0; at < text.length; at += step)
+      out.push(...chunker.take(text.slice(at, at + step)));
+    return [...out, ...chunker.flush()];
+  }
+
+  it('joins short sentences, waits only so long for the next, and never runs past the longest phrase', () => {
+    // Short sentences are spoken together, never "Got it." alone.
+    expect(phrases("Got it. I'll pass that along. Anything else?", 1)).toEqual([
+      "Got it. I'll pass that along. Anything else?",
+    ]);
+    // A held sentence is spoken alone once a long one keeps streaming.
+    const long = `I am looking through the build logs ${'and it keeps going '.repeat(6)}until here.`;
+    expect(phrases(`Got it. ${long}`, 1)).toEqual(['Got it.', long]);
+    // A reply given whole: a long sentence that would make the phrase too
+    // long stays apart, and a long first sentence is spoken right away.
+    const tooLong = `${'word '.repeat(58)}end.`;
+    expect(phrases(`Short one here. ${tooLong}`, 10_000)).toEqual([
+      'Short one here.',
+      tooLong,
+    ]);
+    const first = new PhraseChunker();
+    expect(
+      first.take(
+        'This first sentence is long enough on its own to be spoken right away without waiting. Next',
+      ),
+    ).toEqual([
+      'This first sentence is long enough on its own to be spoken right away without waiting.',
+    ]);
   });
 });

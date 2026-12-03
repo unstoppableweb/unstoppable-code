@@ -15,11 +15,12 @@ import {
 import { pruneDamagedCopies } from '@canopy/execution-engine/node/lib/damaged-copies';
 import {
   confirmStoredPipelineDirectoryDurability,
-  inspectStoredPipelineDocument,
   removeUnlistedStoredPipelineDocument,
   removeStoredPipeline,
   writeStoredPipeline,
 } from '@canopy/execution-engine/pipelines/store';
+import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline/daemon';
 import type {
   CapabilityPackageInstallRecordV1,
   PipelinePackageInstallRecordV1,
@@ -116,7 +117,13 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
   definitions: {
     inspectStoredPipelineDocument: (id) => inspectStoredPipelineDocument(id),
     removeUnlistedStoredPipelineDocument: (id, expectedSha256) =>
-      removeUnlistedStoredPipelineDocument(id, expectedSha256),
+      isDaemonPipelineDefinitionOwner()
+        ? {
+            ok: false,
+            reason: 'owner_moved',
+            message: 'The core service keeps the workflows now.',
+          }
+        : removeUnlistedStoredPipelineDocument(id, expectedSha256),
     removeStoredPipeline: (id, options) => removeStoredPipeline(id, options),
     writeStoredPipeline: (input, options) =>
       writeStoredPipeline(input, options),
@@ -205,7 +212,7 @@ export async function beginPipelineInstallIntent(
     async finish(markerClears, subscription): Promise<void> {
       // The definition and index can both be visible after an unconfirmed
       // directory flush. Keep the install reversible until they are confirmed.
-      if (markerClears?.length)
+      if (markerClears?.length && !isDaemonPipelineDefinitionOwner())
         await confirmStoredPipelineDirectoryDurability();
       await intent.finish(
         markerClears,

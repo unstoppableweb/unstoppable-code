@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store';
+import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
 import type {
   ExecutionState,
   PipelinePreferenceLocator,

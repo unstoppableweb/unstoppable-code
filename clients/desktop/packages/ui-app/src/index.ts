@@ -805,13 +805,6 @@ export {
   type WorkspaceVisibilitySnapshot,
 } from './code/shell/worktree-status';
 export {
-  Overview,
-  OverviewSectionHeader,
-  type OverviewProps,
-  type OverviewSectionHeaderProps,
-} from './home/Overview';
-export { OverviewCard, type OverviewCardProps } from './home/OverviewCard';
-export {
   ContinueSection,
   useContinueAttentionPaging,
   type ContinueAttentionPaging,

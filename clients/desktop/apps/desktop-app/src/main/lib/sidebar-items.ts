@@ -8,7 +8,7 @@ import {
 } from './w5-metadata-preparation';
 import { isW5ProjectionOnlyView } from './w5-fallback-read';
 import { afterW5Apply, currentW5CommitScope } from './w5-commit-scope';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   normalizeHookInputMap,
   type HookOverrides,
@@ -55,6 +55,7 @@ import {
   getWorkspacesRootDir,
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
+  getWorkspaceWorktreesRootDir,
   w5RecordReadPaths,
 } from './paths';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
@@ -73,7 +74,18 @@ import {
   beginWorkspaceRegistryRead,
   publishWorkspaceRegistry,
   resetWorkspaceRegistry,
+  type MemberCheckoutDirs,
+  type MemberCheckoutDirsRead,
+  type SharedMemberCheckouts,
 } from './workspace-registry';
+import {
+  presentMemberCheckoutDirName,
+  readRecordedCheckouts,
+  recordsUnconfiguredCheckout,
+  sharedMemberCheckouts,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
+import { worktreeCheckoutNameOfRow } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { memberFolderExists } from './member-checkout-path';
 import { normalizeLegacyScriptFields } from './script-config';
 import {
   resolveProjectScripts,
@@ -243,6 +255,64 @@ interface ManifestAuthorityCollector {
           recentlyRemovedWorktreeIds?: string[];
         },
   ): void;
+  /** Each multi-repo workspace's checkout folders, from its rows on disk. */
+  recordCheckoutDirs?(workspaceId: string, read: MemberCheckoutDirsRead): void;
+}
+
+/**
+ * Per listed worktree, each member whose folder by
+ * `presentMemberCheckoutDirName` (from raw `workspace.json` members) is not
+ * its own id. A complete read with no shared repository and every member in
+ * its own folder returns none. Without a shared repository, only a row whose
+ * record names a folder of no configured member is resolved.
+ */
+async function memberCheckoutDirsOf(
+  workspaceId: string,
+  configured: readonly WorkspaceRepoData[],
+  worktrees: readonly WorktreeData[],
+  complete: boolean,
+): Promise<MemberCheckoutDirs> {
+  const shared = sharedMemberCheckouts(configured).size > 0;
+  const configuredIds = new Set(configured.map(({ id }) => id));
+  const movedByWorktree = await settleAll(
+    worktrees.map(async (worktree) => {
+      const recorded = readRecordedCheckouts(worktree.creation);
+      const moved = new Map<string, string>();
+      if (!shared && !recordsUnconfiguredCheckout(configuredIds, recorded))
+        return moved;
+      // From the row in hand: a lookup by UUID would reread the row list
+      // synchronously on main.
+      const exists = memberFolderExists(() => {
+        const checkoutName = worktreeCheckoutNameOfRow(worktree);
+        validateId(checkoutName, 'worktree checkout name');
+        return join(
+          getWorkspaceWorktreesRootDir(workspaceId),
+          checkoutName,
+          'repos',
+        );
+      });
+      const dirNames = await settleAll(
+        configured.map(({ id }) =>
+          presentMemberCheckoutDirName(configured, id, recorded, exists),
+        ),
+      );
+      configured.forEach(({ id }, index) => {
+        const dirName = dirNames[index];
+        if (dirName !== undefined && dirName !== id) moved.set(id, dirName);
+      });
+      return moved;
+    }),
+  );
+  const dirs = new Map<string, ReadonlyMap<string, string>>();
+  let differs = false;
+  worktrees.forEach((worktree, index) => {
+    const moved = movedByWorktree[index] ?? new Map<string, string>();
+    differs ||= moved.size > 0;
+    dirs.set(worktree.uuid, moved);
+  });
+  // Every listed worktree keeps an entry, so it never takes the fallback for
+  // one the read did not list, and a partial read's merge replaces its rows.
+  return !complete || differs || shared ? dirs : new Map();
 }
 
 function recordWorkspaceReads(
@@ -701,6 +771,18 @@ export async function readMultiRepoWorkspace(
   recordWorkspaceReads(collector, entry.id, configRead, worktreesRead);
   assertWorkspaceConfigReadable(configRead.authority);
   const worktrees = worktreesRead.worktrees;
+  // Also published when unreadable: no rows, so existing worktrees keep
+  // their folders or their raw id, never the owner fallback.
+  const complete = isAuthoritative(worktreesRead.authority);
+  collector?.recordCheckoutDirs?.(entry.id, {
+    dirs: await memberCheckoutDirsOf(
+      entry.id,
+      configRead.config.repos,
+      worktrees,
+      complete,
+    ),
+    complete,
+  });
   const effectiveConfig = isW5ProjectionOnlyView()
     ? { ...configRead.config, localConfig: configRead.config }
     : await readEffectiveWorkspaceConfig(entry.id, configRead.config);
@@ -1108,6 +1190,12 @@ export async function refreshWorkspaceRegistries(): Promise<void> {
     );
 }
 
+function sharedMembersOf(item: SidebarItem): SharedMemberCheckouts {
+  return item.type === 'multi-repo'
+    ? sharedMemberCheckouts(item.repos)
+    : new Map();
+}
+
 function isAuthoritative(
   authority: WorkspaceIndexAuthority | undefined,
 ): boolean {
@@ -1170,6 +1258,7 @@ export async function readAllSidebarItemsSnapshot(
   const workspaceReads = new Map<string, SidebarWorkspaceReads>();
   const manifestStoredFields = new Map<string, StoredWorkspaceManifestFields>();
   const manifestExternalPaths = new Map<string, string | undefined>();
+  const checkoutDirsRead = new Map<string, MemberCheckoutDirsRead>();
   const collector: ManifestAuthorityCollector = {
     readOptions: isW5ProjectionOnlyView()
       ? { persistRemovalCleanup: false }
@@ -1189,6 +1278,9 @@ export async function readAllSidebarItemsSnapshot(
         if (read.recentlyRemovedWorktreeIds)
           reads.recentlyRemovedWorktreeIds = read.recentlyRemovedWorktreeIds;
       }
+    },
+    recordCheckoutDirs: (workspaceId, read): void => {
+      checkoutDirsRead.set(workspaceId, read);
     },
   };
   const loaded = await settleAll(
@@ -1263,6 +1355,14 @@ export async function readAllSidebarItemsSnapshot(
       if (isAuthoritative(workspaceReads.get(id)?.manifest))
         decidedRoots.set(id, manifestExternalPaths.get(id) ?? null);
     }
+    const sharedMembers = new Map<string, SharedMemberCheckouts>();
+    const checkoutDirs = new Map<string, MemberCheckoutDirsRead>();
+    for (const item of items) {
+      if (!decidedRoots.has(item.id)) continue;
+      sharedMembers.set(item.id, sharedMembersOf(item));
+      const read = checkoutDirsRead.get(item.id);
+      if (read) checkoutDirs.set(item.id, read);
+    }
     if (
       publishWorkspaceRegistry(
         registryRead,
@@ -1270,6 +1370,8 @@ export async function readAllSidebarItemsSnapshot(
         decidedRoots,
         {
           completeIndex: isAuthoritative(indexAuthority),
+          sharedMembers,
+          checkoutDirs,
         },
       ) &&
       indexAuthority !== 'unreadable'
@@ -1420,6 +1522,7 @@ async function writeAdmittedSidebarItems(
 
   const replaceOwnership = new Set(options?.replaceOwnershipWorkspaceIds);
   const decidedRoots = new Map<string, string | null>();
+  const sharedMembers = new Map<string, SharedMemberCheckouts>();
   // A failed project must not release admission while a sibling still writes.
   await settleAll(
     itemsToWrite.map(async (item) => {
@@ -1434,6 +1537,7 @@ async function writeAdmittedSidebarItems(
         return;
       }
       decidedRoots.set(item.id, item.externalPath ?? null);
+      sharedMembers.set(item.id, sharedMembersOf(item));
       if (item.type !== 'cowork') {
         try {
           await writeWorkspaceWorktrees(item.id, item.worktrees);
@@ -1473,7 +1577,7 @@ async function writeAdmittedSidebarItems(
         registryRead,
         buildWorkspaceTypeMap(writtenIndex),
         decidedRoots,
-        { completeIndex, committed: true, removedIds },
+        { completeIndex, sharedMembers, committed: true, removedIds },
       )
     )
       rememberSidebarItemIds(writtenIndex);

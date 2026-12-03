@@ -1,3 +1,4 @@
+import type { PipelineData } from '@canopy/pipeline-interop/stored-pipelines';
 import type {
   PipelineSandboxErrorCode,
   WorkerPipelineSurvivalAssessment,
@@ -565,6 +566,30 @@ export interface ResolvedPipelinePluginCollectionSnapshot {
 export interface ResolvePluginCollectionsRequest {
   pipeline: Pipeline | { yaml: string };
   pipelinePreferenceLocator?: PipelinePreferenceLocator;
+  /** Fail the resolution when the saved preferences exist but can't be read. */
+  requireReadablePreferences?: boolean;
+  /** Require this saved definition and its preferences to agree at read time. */
+  expectedSavedWorkflow?: {
+    content: PipelineData['content'];
+    /** Verify the saved workflow and schedule without reading Send as preferences. */
+    resolveSendAs?: false;
+    /** Saved schedules in list order, including the first used for Send as. */
+    schedules: readonly {
+      id: string;
+      updatedAt: string;
+      enabled: boolean;
+      executionLocation: string;
+      cloudScheduleId: string | null;
+      cloudRevision: number | null;
+      inputs: Readonly<Record<string, string>>;
+    }[];
+    /** Inputs retained by the workflow after its last schedule is removed. */
+    retainedScheduleInputs?: Readonly<Record<string, string>>;
+    info: Pick<
+      PipelineInfo,
+      'id' | 'source' | 'remoteId' | 'revision' | 'readonly' | 'canUpdate'
+    >;
+  };
   draftPreferences?: Record<string, PipelinePluginCollectionPreference>;
 }
 
@@ -581,6 +606,8 @@ export interface ResolvePluginCollectionsRequest {
  * stored prefs verbatim.
  */
 export interface ResolvePluginCollectionsResponse {
+  /** The requested saved definition and preferences were verified together. */
+  verifiedSavedWorkflow?: true;
   previewItems: PipelinePluginDefaultPreviewItem[];
   effectivePreferences: Record<string, PipelinePluginCollectionPreference>;
   validation: {

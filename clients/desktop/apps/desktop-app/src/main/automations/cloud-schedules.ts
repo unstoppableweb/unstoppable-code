@@ -234,6 +234,11 @@ export interface CloudScheduleRemote {
   get(scheduleId: string): Promise<PipelineSchedule | null>;
   findBySourceRecord(sourceRecordId: string): Promise<PipelineSchedule | null>;
   list(): Promise<PipelineSchedule[]>;
+  /** Whether all expected revisions agree at one observation point. */
+  verifyWorkflowRevisions(
+    sourcePipelineId: string,
+    expected: ReadonlyMap<string, number>,
+  ): Promise<boolean>;
   update(
     params: Omit<PipelineScheduleUpdateParams, '_meta'>,
   ): Promise<PipelineSchedule>;
@@ -296,6 +301,7 @@ export const UNAVAILABLE_CLOUD_SCHEDULE_REMOTE: CloudScheduleRemote = {
   get: () => Promise.reject(unavailable()),
   findBySourceRecord: () => Promise.reject(unavailable()),
   list: () => Promise.reject(unavailable()),
+  verifyWorkflowRevisions: () => Promise.reject(unavailable()),
   update: () => Promise.reject(unavailable()),
   delete: () => Promise.reject(unavailable()),
   singleFireGuard: () => Promise.resolve(false),

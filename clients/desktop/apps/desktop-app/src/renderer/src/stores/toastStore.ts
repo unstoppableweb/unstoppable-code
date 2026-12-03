@@ -201,11 +201,9 @@ export interface Toast {
   failure?: ToastFailure;
 }
 
-export type Notification = Toast;
-
 /**
- * Maximum number of unread notifications retained for the overview
- * notifications panel. Older notifications are evicted when new ones arrive.
+ * Maximum number of notifications retained in history. Older notifications are
+ * evicted when new ones arrive.
  */
 const MAX_NOTIFICATIONS = 50;
 // Legacy uncategorized toasts are primarily pipeline/action feedback. Route
@@ -444,7 +442,7 @@ export function resetToastStack(): void {
 }
 
 interface ToastHistoryState {
-  notifications: Notification[];
+  notifications: Toast[];
   /** Remove a toast from the visible stack AND mark it as read (user clicked X). */
   dismissToast: (id: string) => void;
   /**
@@ -454,8 +452,6 @@ interface ToastHistoryState {
    * swiped away.
    */
   expireToast: (id: string) => void;
-  /** Remove a notification from the overview's unread list. */
-  dismissNotification: (id: string) => void;
 }
 
 export const useToastStore = create<ToastHistoryState>((set, get) => ({
@@ -475,13 +471,6 @@ export const useToastStore = create<ToastHistoryState>((set, get) => ({
     // A condition has no clock; a swipe or Escape closes it as Dismiss does.
     if (dismissPinned(id)) return;
     queue.dismiss(id);
-  },
-  dismissNotification: (id): void => {
-    const notification = get().notifications.find((entry) => entry.id === id);
-    notification?.onDismiss?.();
-    set((state) => ({
-      notifications: state.notifications.filter((n) => n.id !== id),
-    }));
   },
 }));
 

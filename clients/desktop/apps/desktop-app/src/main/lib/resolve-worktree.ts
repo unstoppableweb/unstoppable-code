@@ -18,7 +18,11 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import { getCodeReviewTargetSync } from './code-review-registry';
 import { getCurrentBranch } from './git';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
-import { getWorkspaceType, isCoworkWorkspace } from './workspace-registry';
+import {
+  getMemberCheckoutDirName,
+  getWorkspaceType,
+  isCoworkWorkspace,
+} from './workspace-registry';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import {
   getWorktreeDir,
@@ -120,6 +124,24 @@ export function resolveRegisteredChatWorktree(
 }
 
 /**
+ * A member's checkout in a multi-repo worktree, by the folder the registry
+ * published from the worktree's record (`getMemberCheckoutDirName`). Reads no
+ * filesystem: chat start runs this synchronously, so a chat's cwd can be a
+ * shared folder that lost `.git`, unlike guarded Git reads (deferred, CAN-8383).
+ */
+export function resolveWorkspaceMemberCheckoutDir(
+  workspaceId: string,
+  worktreeId: string,
+  repoId: string,
+): string {
+  return getWorkspaceWorktreeRepoDir(
+    workspaceId,
+    worktreeId,
+    getMemberCheckoutDirName(workspaceId, worktreeId, repoId),
+  );
+}
+
+/**
  * Resolve the working directory for a worktree, dispatching between
  * single-repo projects and multi-repo workspaces.
  *
@@ -161,7 +183,11 @@ export function resolveWorktreeCwd(
   if (getWorkspaceType(projectId) !== null) {
     validateOptionalRepoId(selectedRepoId, 'selectedRepoId');
     if (selectedRepoId && selectedRepoId !== WORKSPACE_ROOT_REPO_ID) {
-      return getWorkspaceWorktreeRepoDir(projectId, worktreeId, selectedRepoId);
+      return resolveWorkspaceMemberCheckoutDir(
+        projectId,
+        worktreeId,
+        selectedRepoId,
+      );
     }
     return getWorkspaceWorktreeDir(projectId, worktreeId);
   }

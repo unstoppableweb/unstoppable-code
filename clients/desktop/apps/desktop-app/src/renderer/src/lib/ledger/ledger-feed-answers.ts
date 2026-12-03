@@ -5,6 +5,7 @@ import type {
   LedgerLiveWait,
 } from '@canopy/app-core';
 import { deriveChatWorkflowCapabilities } from '@canopy/app-core';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { LedgerNavigator } from '@canopy/app-core';
 import type {
   LedgerViewOpenResult,
@@ -179,6 +180,10 @@ function planCapabilities(target: PlanApprovalTarget): {
   readonly planImplementation: boolean;
   readonly planPipeline: boolean;
 } {
+  // A paired computer's plan is read-only from this window, as on its card
+  // (CAN-8569, CAN-8694): opening it says where to approve.
+  if (isPairedComputerId(target.target.projectId))
+    return { planImplementation: false, planPipeline: false };
   return deriveChatWorkflowCapabilities({
     resolvedProvider: target.provider,
     interfaceMode: target.interfaceMode,

@@ -270,6 +270,7 @@ import {
   pushWorktreeRepository,
 } from '../canopy-runtime/worker-git-commit-push-dispatch';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 function delay(ms: number): Promise<void> {
@@ -919,6 +920,7 @@ export function registerGitHubHandlers(
       WorkerGitCommitPushDispatcher &
       WorkerGitMergeDispatcher;
     resolveCaller: DesktopIpcCallerResolver;
+    daemonGitRoute?: () => DaemonGitRoute;
   },
 ): void {
   // Start the PR status poller
@@ -3569,6 +3571,9 @@ export function registerGitHubHandlers(
         runtime.dispatcher,
         () => runtime.resolveCaller(event),
         request,
+        runtime.daemonGitRoute
+          ? { route: runtime.daemonGitRoute(), sender: event.sender }
+          : undefined,
       ),
   );
 
@@ -3621,6 +3626,9 @@ export function registerGitHubHandlers(
         runtime.dispatcher,
         () => runtime.resolveCaller(event),
         request,
+        runtime.daemonGitRoute
+          ? { route: runtime.daemonGitRoute(), sender: event.sender }
+          : undefined,
       ),
   );
 

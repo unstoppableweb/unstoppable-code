@@ -7,11 +7,13 @@
  * download is the real installer against a fake GitHub release: a tiny tgz
  * whose sha256 and sha512 this test computes and pins into the artifact.
  */
+import type * as CorePlatform from '@canopy/core-platform';
 import type * as ConfigPaths from '@canopy/execution-engine/pipelines/config-paths';
 import type * as RuntimeArtifacts from '@canopy/desktop-shared/node/antigravity/runtime-artifacts';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import {
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -68,8 +70,9 @@ jest.mock('@canopy/execution-engine/pipelines/config-paths', () => ({
 }));
 
 // The real manifest entry for the platform, with the hashes of this test's
-// archive. win32 goes through the real platform gate and gets none.
+// archive. Each case can select a pinned or unpinned host.
 let mockPlatform = 'darwin';
+let mockArchitecture = 'arm64';
 let mockPins = { integrity: '', archiveBytes: 0, executableSha256: '' };
 jest.mock('@canopy/desktop-shared/node/antigravity/runtime-artifacts', () => {
   const actual = jest.requireActual<typeof RuntimeArtifacts>(
@@ -80,11 +83,20 @@ jest.mock('@canopy/desktop-shared/node/antigravity/runtime-artifacts', () => {
     getAntigravityRuntimeArtifact: ():
       | RuntimeArtifacts.AntigravityRuntimeArtifact
       | undefined => {
-      const real = actual.getAntigravityRuntimeArtifact(mockPlatform, 'arm64');
+      const real = actual.getAntigravityRuntimeArtifact(
+        mockPlatform,
+        mockArchitecture,
+      );
       return real && { ...real, ...mockPins };
     },
   };
 });
+
+jest.mock('@canopy/core-platform', () => ({
+  ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
+  hostPlatformOperatingSystem: (): string => mockPlatform,
+}));
+import * as integrity from '@canopy/desktop-shared/node/antigravity/runtime-integrity';
 
 // The post-install refresh must not be served from the 15-second
 // availability cache.
@@ -297,6 +309,7 @@ afterAll(async () => {
 beforeEach(() => {
   mockRoot = mkdtempSync(join(tmpdir(), 'agy-runtime-'));
   mockPlatform = 'darwin';
+  mockArchitecture = 'arm64';
   mockSent.length = 0;
   mockMarkCatalogStale.mockClear();
   downloads = 0;
@@ -312,6 +325,37 @@ afterEach(async () => {
 });
 
 describe('Antigravity managed runtime owner', () => {
+  it('reports Windows signature verification failures even when the managed digest matches', async () => {
+    mockPlatform = 'win32';
+    mockArchitecture = 'x64';
+    const bytes = 'installer fixture';
+    mockPins.executableSha256 = createHash('sha256')
+      .update(bytes)
+      .digest('hex');
+    mkdirSync(join(mockRoot, ANTIGRAVITY_RUNTIME_VERSION));
+    const file = join(mockRoot, ANTIGRAVITY_RUNTIME_VERSION, 'antigravity.exe');
+    writeFileSync(file, bytes, { mode: 0o755 });
+    const verifier = jest
+      .spyOn(integrity, 'verifyAntigravityExecutable')
+      .mockRejectedValue(
+        new Error('Windows could not verify the Google signature.'),
+      );
+    try {
+      const status = await invoke<AntigravityRuntimeStatus>(
+        IPC_CHANNELS.antigravityRuntimeStatus,
+        main,
+      );
+      expect(status).toMatchObject({
+        installed: false,
+        managed: false,
+        phase: 'failed',
+      });
+      expect(status.error).toMatch(/signature/);
+    } finally {
+      verifier.mockRestore();
+    }
+  });
+
   it.each(['pinned', 'older'])(
     'sign-in reuses a %s user CLI only if its bytes match the release',
     async (contents) => {
@@ -428,7 +472,9 @@ describe('Antigravity managed runtime owner', () => {
       version: '1.5.17',
       phase: 'installed',
     });
-    expect(status.executable?.endsWith('/1.5.17/antigravity')).toBe(true);
+    expect(status.executable).toBe(
+      join(mockRoot, ANTIGRAVITY_RUNTIME_VERSION, 'antigravity'),
+    );
     expect(phases()).toEqual(['downloading', 'verifying', 'installed']);
     expect(downloads).toBe(1);
 
@@ -778,13 +824,18 @@ describe('Antigravity managed runtime owner', () => {
     // The IPC is a projection of the worker query, not a main-only answer.
     expect(dispatched).toEqual(['worker.agent.provider.platform.get']);
     mockPlatform = 'win32';
+    mockArchitecture = 'x64';
+    await expect(
+      invoke(IPC_CHANNELS.antigravityRuntimeHostSupport, main),
+    ).resolves.toBe(true);
+    mockArchitecture = 'arm64';
     await expect(
       invoke(IPC_CHANNELS.antigravityRuntimeHostSupport, main),
     ).resolves.toBe(false);
     expect([mockResolutions, mockHashes]).toEqual([0, 0]);
   });
 
-  it('install is refused on win32', async () => {
+  it('install is refused on Windows ARM64 without a pin', async () => {
     mockPlatform = 'win32';
     await expect(
       invoke(IPC_CHANNELS.antigravityRuntimeStatus, main),

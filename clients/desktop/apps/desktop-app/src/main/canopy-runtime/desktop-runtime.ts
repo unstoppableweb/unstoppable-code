@@ -67,6 +67,7 @@ import {
   INITIATED_WORK_PIPELINE_TRANSIENT_RETRY_SOURCE,
   WORKER_FILESYSTEM_SEARCH_MAX_LIMIT,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
+  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
 } from '@canopy/protocol/canopy-core';
 import {
   createFilesystemSearchEngine,
@@ -442,6 +443,11 @@ import type {
   DaemonFilesRouteRequest,
   DaemonFilesSearchWalk,
 } from './daemon-files-route';
+import type { DaemonEntryRouteOptions } from './daemon-entry-route';
+import {
+  routedEntryMutation,
+  type CapableDaemonEntryRoute,
+} from './daemon-entry-selection';
 import type {
   FilesystemEntryDeleteIo,
   FilesystemEntryTransferIo,
@@ -453,6 +459,7 @@ import type {
   FileTreeMutationResponse,
 } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { CanopyWorkspaceScope } from '@canopy/protocol/canopy-core';
 import { electronTrashServices } from './electron-trash-services';
 import {
   DESKTOP_INSTRUCTION_DEFINITIONS,
@@ -647,6 +654,28 @@ export interface CreateDesktopRuntimeOptions {
    * request; absent keeps every read on the direct reader.
    */
   daemonFilesRoute?: () => DaemonFilesRoute;
+  /**
+   * The daemon route for file-tree IPC delete, copy and move (CAN-4730 E2-4),
+   * used only for an operation its production selection selects, built per
+   * mutation with that mutation's failure callback. It checks the runtime's
+   * own mutation host before any daemon contact, and a request its capability
+   * check finds the connected daemon can't serve runs in process instead.
+   */
+  daemonEntryRoute?: (
+    host: DaemonEntryRouteOptions['host'],
+    onFailure: NonNullable<DaemonEntryRouteOptions['onFailure']>,
+  ) => CapableDaemonEntryRoute;
+  /**
+   * Whether a window's file-tree delete, copy or move may use the daemon
+   * entry route: its trusted local caller and sender, and a registered,
+   * routed worktree. Any other request stays in process, as the route would
+   * refuse it. Without it, no request is routed.
+   */
+  daemonFilesRouteTarget?: (input: {
+    readonly scope: CanopyWorkspaceScope;
+    readonly caller: CanopyCallerDescriptor;
+    readonly senderId: number;
+  }) => boolean;
   /**
    * Native watch and resolution dependencies for `worker.filesystem.watch`.
    * The stream always runs in process; it is never routed to the daemon.
@@ -1102,6 +1131,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   deleteFileTreeEntryForLegacyIpc(
     request: Extract<FileTreeMutationRequest, { operation: 'delete' }>,
     options: { caller: CanopyCallerDescriptor },
+    route?: DaemonFilesRouteRequest,
   ): Promise<FileTreeMutationResponse>;
   /**
    * A `file-tree:mutate` copy or move over `worker.filesystem.entry.copy` or
@@ -1110,6 +1140,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   transferFileTreeEntryForLegacyIpc(
     request: Extract<FileTreeMutationRequest, { operation: 'copy' | 'move' }>,
     options: { caller: CanopyCallerDescriptor },
+    route?: DaemonFilesRouteRequest,
   ): Promise<FileTreeMutationResponse>;
   /**
    * A `file-tree:mutate` create over `worker.filesystem.directory.create` and
@@ -2149,6 +2180,10 @@ export function createDesktopRuntime(
     ],
     // Writer ownership stays with the existing desktop services for now.
     services: options.runtimeServices ?? [],
+    // CAN-4097 L5-1: the add's create modes; the daemon does not serve them.
+    schemaRevisions: {
+      'worker.git.worktree.add': WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+    },
     // Phase 3 outlasts the dispatcher's own drain-then-abort window.
     phaseDeadlineMs: shutdownTimeoutMs + 250,
     createDispatcher: (input) =>
@@ -2973,6 +3008,20 @@ export function createDesktopRuntime(
     ): ((...args: Args) => Promise<Result>) =>
     (...args) =>
       shuttingDown ? Promise.reject(canopyUnavailableError()) : read(...args);
+  // Daemon-routed file mutations are not dispatcher calls, so the
+  // dispatcher's drain never sees them; shutdown waits them out itself.
+  const routedMutations = new Set<Promise<FileTreeMutationResponse>>();
+  const trackRoutedMutation = (
+    pending: Promise<FileTreeMutationResponse> | undefined,
+  ): Promise<FileTreeMutationResponse> | undefined => {
+    if (!pending) return undefined;
+    routedMutations.add(pending);
+    const forget = (): void => {
+      routedMutations.delete(pending);
+    };
+    pending.then(forget, forget);
+    return pending;
+  };
   const desktopDispatcher: DesktopCanopyDispatcher = Object.assign(dispatcher, {
     isShuttingDown: (): boolean => shuttingDown,
     localWorker,
@@ -3018,11 +3067,15 @@ export function createDesktopRuntime(
       // An open stream is an active call that shutdown would wait out.
       closeFileTreeWatchesForLegacyIpc();
       (await stopSettlingHostRequests)?.();
-      // A timed-out markSeen the dispatcher no longer tracks, bounded as the
-      // dispatcher's own drain is.
+      // A timed-out markSeen and the daemon-routed file mutations, which the
+      // dispatcher does not track, bounded as the dispatcher's own drain is
+      // and finished before the daemon sessions close.
       let closeTimer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        publicationAdapter.close(),
+        Promise.all([
+          publicationAdapter.close(),
+          Promise.allSettled([...routedMutations]),
+        ]),
         new Promise<void>((resolve) => {
           closeTimer = setTimeout(resolve, shutdownTimeoutMs);
           closeTimer.unref?.();
@@ -3089,7 +3142,25 @@ export function createDesktopRuntime(
       (
         request: Extract<FileTreeMutationRequest, { operation: 'delete' }>,
         deleteOptions: { caller: CanopyCallerDescriptor },
+        route?: DaemonFilesRouteRequest,
       ) =>
+        trackRoutedMutation(
+          routedEntryMutation(
+            {
+              entryRoute: options.daemonEntryRoute,
+              routeTarget: options.daemonFilesRouteTarget,
+              host: entryMutationHost,
+              direct: () =>
+                desktopDispatcher.deleteFileTreeEntryForLegacyIpc(
+                  request,
+                  deleteOptions,
+                ),
+            },
+            request,
+            deleteOptions.caller,
+            route,
+          ),
+        ) ??
         deleteFileTreeEntryForLegacyIpc(
           (params, instructionOptions) =>
             dispatcher.instruction(
@@ -3109,7 +3180,25 @@ export function createDesktopRuntime(
           { operation: 'copy' | 'move' }
         >,
         transferOptions: { caller: CanopyCallerDescriptor },
+        route?: DaemonFilesRouteRequest,
       ) =>
+        trackRoutedMutation(
+          routedEntryMutation(
+            {
+              entryRoute: options.daemonEntryRoute,
+              routeTarget: options.daemonFilesRouteTarget,
+              host: entryMutationHost,
+              direct: () =>
+                desktopDispatcher.transferFileTreeEntryForLegacyIpc(
+                  request,
+                  transferOptions,
+                ),
+            },
+            request,
+            transferOptions.caller,
+            route,
+          ),
+        ) ??
         transferFileTreeEntryForLegacyIpc(
           {
             copy: (params, instructionOptions) =>

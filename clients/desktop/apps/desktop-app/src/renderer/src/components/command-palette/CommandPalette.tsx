@@ -194,7 +194,6 @@ export function CommandPalette({
   );
   const agentsAvailable =
     useIsPageAvailable('plugins') && sharedCustomAgentsEnabled;
-  const overviewPageAvailable = useIsPageAvailable('overview');
   const auditPageAvailable = useIsPageAvailable('audit');
   const statisticsPageAvailable = useIsPageAvailable('statistics');
   const orgProjectsEnabled = useFeatureFlagsStore((state) =>
@@ -335,7 +334,6 @@ export function CommandPalette({
     // these are their invalidation keys.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    overviewPageAvailable,
     auditPageAvailable,
     statisticsPageAvailable,
     projects,

@@ -21,7 +21,7 @@ import {
   launchCanopy,
   removeTestDataDir,
 } from './launchCanopy.mjs';
-import { reopenCompletedStep } from './pipelineUi.mjs';
+import { pipelineRunsSection, reopenCompletedStep } from './pipelineUi.mjs';
 import { seedStoredPipeline } from './seeders/seedStoredPipeline.mjs';
 import { openNativeObserver } from './nativeSurvivalClient';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
@@ -104,7 +104,8 @@ export async function cleanup(userDataDir) {
 }
 
 export async function dispatch(window, name = PIPELINE_NAME) {
-  const cards = window
+  const runsSection = await pipelineRunsSection(window);
+  const cards = runsSection
     .locator('[data-testid^="pipeline-run-card-"]')
     .filter({ hasText: name });
   const before = new Set(
@@ -137,7 +138,7 @@ export async function dispatch(window, name = PIPELINE_NAME) {
     .toBe(true);
   return {
     executionId: testId.slice('pipeline-run-card-'.length),
-    runCard: window.getByTestId(testId),
+    runCard: runsSection.getByTestId(testId),
   };
 }
 
@@ -1617,16 +1618,17 @@ export async function runNativeSurvivalBatch(
     evidence.phase = 'reopen desktop';
     const second = await launch(userDataDir, { env: options.env });
     electronApp = second.electronApp;
+    const runsSection = await pipelineRunsSection(second.window);
     for (const [run, status] of [
       [finish, 'success'],
       [cancel, 'cancelled'],
     ]) {
-      const card = second.window.getByTestId(
+      const card = runsSection.getByTestId(
         `pipeline-run-card-${run.executionId}`,
       );
       await expect(card).toContainText(status, { timeout: 30_000 });
       await expect(
-        second.window.locator('[data-testid^="pipeline-run-card-"]').filter({
+        runsSection.locator('[data-testid^="pipeline-run-card-"]').filter({
           hasText: `${name} ${status === 'success' ? 'finish' : 'cancel'}`,
         }),
       ).toHaveCount(1);
@@ -1653,7 +1655,7 @@ export async function runNativeSurvivalBatch(
       publicIsolated(publicAccount);
       for (const [condition, run] of adverseRuns)
         await expect(
-          second.window.getByTestId(`pipeline-run-card-${run.executionId}`),
+          runsSection.getByTestId(`pipeline-run-card-${run.executionId}`),
         ).toContainText(
           condition === 'exhausted' && !credits ? 'success' : 'cancelled',
           { timeout: 30_000 },
@@ -1661,7 +1663,7 @@ export async function runNativeSurvivalBatch(
     }
     await reopenCompletedStep(
       second.window,
-      second.window.getByTestId(`pipeline-run-card-${finish.executionId}`),
+      runsSection.getByTestId(`pipeline-run-card-${finish.executionId}`),
       'work',
       'after',
     );

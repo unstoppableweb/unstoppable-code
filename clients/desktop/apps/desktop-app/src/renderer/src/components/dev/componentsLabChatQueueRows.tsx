@@ -189,6 +189,16 @@ const ROW_CASES: readonly RowCase[] = [
     props: { text: MESSAGE, ...BASE_ACTIONS, forceKind: 'run-now' },
   },
   {
+    label: 'Held on another computer: Run now disabled with its reason',
+    props: {
+      text: MESSAGE,
+      onEdit: noop,
+      onDelete: noop,
+      forceKind: 'run-now',
+      interruptUnavailableReason: 'Send it from Office iMac, or delete it.',
+    },
+  },
+  {
     label: 'Settings waiting: warning before the actions',
     props: {
       text: MESSAGE,
@@ -433,6 +443,13 @@ const FOOTER_CASES: readonly ActionsCase[] = [
   ],
   ['Run now', { placement: 'footer', onRunNow: noop }],
   [
+    'Run now unavailable: disabled with its reason (CAN-7947)',
+    {
+      placement: 'footer',
+      runNowUnavailableReason: 'Send it from Office iMac, or delete it.',
+    },
+  ],
+  [
     'Held until credits are added: Try again disabled',
     {
       placement: 'footer',
@@ -656,6 +673,48 @@ export function QueuedMessageReasonSpecimen(): JSX.Element {
           <div className="flex w-full min-w-0">
             <QueuedMessageReason
               waitingReason="steer_unavailable"
+              layout="inline"
+            />
+          </div>
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: held after a restart, sender named">
+          <QueuedMessageReason
+            waitingReason="remote_held"
+            senderLabel="Studio Mac"
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Host reason: held after a restart, sender unnamed">
+          <QueuedMessageReason waitingReason="remote_held" />
+        </SpecimenCell>
+        <SpecimenCell label="Controller: held on another computer, both named">
+          <QueuedMessageReason
+            waitingReason="remote_held"
+            senderLabel="Studio Mac"
+            heldOn={{ hostLabel: 'Office iMac' }}
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Controller: the computer holding it is unnamed">
+          <QueuedMessageReason
+            waitingReason="remote_held"
+            senderLabel="Studio Mac"
+            heldOn={{}}
+          />
+        </SpecimenCell>
+        <SpecimenCell label="Inline controller row: long names truncate, the words stay">
+          <div className="flex w-80 min-w-0">
+            <QueuedMessageReason
+              waitingReason="remote_held"
+              senderLabel="Studio MacBook Pro in the upstairs office"
+              heldOn={{ hostLabel: 'Office iMac on the second floor' }}
+              layout="inline"
+            />
+          </div>
+        </SpecimenCell>
+        <SpecimenCell label="Inline held row: a long name truncates, the action stays">
+          <div className="flex w-80 min-w-0">
+            <QueuedMessageReason
+              waitingReason="remote_held"
+              senderLabel="Studio MacBook Pro in the upstairs office"
               layout="inline"
             />
           </div>

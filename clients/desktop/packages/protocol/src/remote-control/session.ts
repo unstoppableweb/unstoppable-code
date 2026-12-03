@@ -73,6 +73,12 @@ export const REMOTE_METHODS = {
   /** Controller → host: close a stream opened with `core.subscribe`. */
   coreUnsubscribe: 'core.unsubscribe',
   /**
+   * Controller → host, where hello carried `clock`: read the session clock
+   * again, as after the controller's own sleep (CAN-4182). Hosts released
+   * before it answer with an unknown-method error.
+   */
+  sessionClock: 'session.clock',
+  /**
    * Controller → host, desktop controllers only: open one byte stream to a
    * TCP address on the host. Its bytes then travel as `tunnel.*` events
    * (docs/remote-control-protocol.md, "Tunnel streams"). Hosts released
@@ -241,8 +247,24 @@ export const HelloParamsSchema = z.object({
   secretRequestSettleReason: z.boolean().optional(),
   /** This controller can carry web preview traffic as tunnel streams. */
   webPreview: z.object({ version: z.number().int().positive() }).optional(),
+  /**
+   * This controller stamps an `expiry` on its core calls beyond
+   * `REMOTE_CORE_OPERATIONS` (CAN-4182). Without it the host refuses them.
+   */
+  expiries: z.boolean().optional(),
 });
 export type HelloParams = z.infer<typeof HelloParamsSchema>;
+
+/**
+ * The host's session clock (CAN-4182): monotonic milliseconds valid for this
+ * session only, and a generation the host bumps when it notices it slept or
+ * its wall clock stepped. An expiry stamped on another generation is stale.
+ */
+export const SessionClockReadingSchema = z.object({
+  reading: z.number().finite().nonnegative(),
+  generation: z.number().int().positive(),
+});
+export type SessionClockReading = z.infer<typeof SessionClockReadingSchema>;
 
 /**
  * Tunnel streams: TCP-like byte streams carried side by side over one
@@ -552,6 +574,8 @@ export const HelloResultSchema = z.object({
     .optional(),
   /** The transport features the host accepted from the hello's offer. */
   transport: RemoteTransportFeaturesSchema.optional(),
+  /** The session clock; missing from hosts that predate CAN-4182. */
+  clock: SessionClockReadingSchema.optional(),
 });
 export type HelloResult = z.infer<typeof HelloResultSchema>;
 
@@ -560,8 +584,19 @@ const CoreOperationRefSchema = z.object({
   version: z.number().int().positive(),
 });
 
+/**
+ * When the controller stops waiting for a call, as an absolute time on the
+ * host's session clock (CAN-4182). Required on every call or stream beyond
+ * `REMOTE_CORE_OPERATIONS`, which keep the host's default deadline.
+ */
+export const CoreCallExpirySchema = z.object({
+  at: z.number().finite().nonnegative(),
+  generation: z.number().int().positive(),
+});
+
 export const CoreCallParamsSchema = CoreOperationRefSchema.extend({
   params: z.unknown(),
+  expiry: CoreCallExpirySchema.optional(),
 });
 export type CoreCallParams = z.infer<typeof CoreCallParamsSchema>;
 
@@ -719,6 +754,22 @@ export type SecretRequestSettleResult = z.infer<
 >;
 
 export const REMOTE_PROTOCOL_MISMATCH_CODE = 'remote_protocol_mismatch';
+
+/**
+ * The per-call gate's refusals of a core call or stream beyond
+ * `REMOTE_CORE_OPERATIONS` (CAN-4182), as `code` on a `core.call` error. A
+ * client acts on the code, never on the message.
+ */
+export const REMOTE_CORE_GATE_CODES = {
+  /** Its hello was not compatible, or did not announce expiries: upgrade. */
+  controllerIncompatible: 'controller_incompatible',
+  /** No expiry: a client bug, never retried. */
+  expiryRequired: 'expiry_required',
+  /** Stamped on an older clock generation: read `session.clock`, resend. */
+  staleClock: 'stale_clock',
+  /** The expiry passed before the host could send it on: final. */
+  deliveryExpired: 'delivery_expired',
+} as const;
 
 /** A host refusing a controller on another protocol version. */
 export class RemoteProtocolMismatchError extends Error {

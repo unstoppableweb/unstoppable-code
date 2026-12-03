@@ -89,7 +89,10 @@ async function canonicalPath(
       throw error;
     const stat = await statSandboxPath(absolute);
     if (stat) {
-      if (!stat.isSymbolicLink() || remainingLinks === 0) throw error;
+      // Another caller may have created the path after realpath missed it.
+      // Retry once; a genuine failure still propagates to the state boundary.
+      if (!stat.isSymbolicLink()) return realpath(absolute);
+      if (remainingLinks === 0) throw error;
       return canonicalPath(
         resolve(dirname(absolute), await readlink(absolute)),
         remainingLinks - 1,

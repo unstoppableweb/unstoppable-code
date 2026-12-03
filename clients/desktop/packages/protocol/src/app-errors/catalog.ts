@@ -49,6 +49,19 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Remote send to the Pipeline Editor refused',
   },
+  // Another device's edit of a queued message that would run with this
+  // computer's trust: a terminal's retained input, which keeps its agent's
+  // attribution, or an automation row carrying a write grant (CAN-8585).
+  // Fixed copy, so the reason survives stable conversion.
+  'input.remote_edit_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: "This message can't be edited from another computer.",
+      description: 'Edit it on that computer.',
+    },
+    summary: 'Remote edit that would run with local trust refused',
+  },
   // Another device's sidebar edit whose pairing ended before it committed
   // (CAN-8093). Fixed copy, so the reason survives stable conversion.
   'input.remote_sidebar_change_refused': {
@@ -70,6 +83,31 @@ export const APP_ERROR_CATALOG = {
       description: 'Pair with that computer again, then make the change.',
     },
     summary: 'Remote plan change refused after its pairing ended',
+  },
+  // Another device's diff of a file Git ignores on this computer, such as a
+  // local .env (CAN-8685). Fixed copy, so the reason survives stable
+  // conversion.
+  'input.remote_ignored_file_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: "This file isn't shown on another computer.",
+      description:
+        'Git ignores it on that computer, so its contents stay there.',
+    },
+    summary: 'Remote diff of an ignored file refused',
+  },
+  // Another device's resend, edit or draft of a message an agent, automation
+  // or watcher on this computer sent (CAN-8710). Fixed copy, so the reason
+  // survives stable conversion.
+  'input.remote_delivery_change_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: 'An agent or automation on that computer sent this message.',
+      description: 'Change or resend it on that computer.',
+    },
+    summary: "Remote change to a message this computer's agent sent refused",
   },
   'app.runtime_unreachable': {
     kind: 'defect',
@@ -264,6 +302,38 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Chat history file links outside the data folder',
   },
+  // MCP reference rewrite failures (CAN-8603), routed from their operation
+  // codes by `operation-codes.ts`. Never Try again: the rewrite may have moved
+  // some references, and its retry directive is always `never`.
+  'external.mcp_server_removal_refused': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't remove this MCP server safely, so nothing changed.",
+      description: 'Use Repair to check it, then remove it.',
+    },
+    summary: 'MCP server removal refused before any change',
+  },
+  'external.mcp_refs_move_incomplete': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't move every project and chat to the new MCP server.",
+      description:
+        'Some may still use the old one. Check them before you change it again.',
+    },
+    summary: 'MCP reference move incomplete',
+  },
+  'external.mcp_server_retirement_incomplete': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't finish removing the old MCP server.",
+      description:
+        "Projects and chats now use the new one. Use Repair to check what's left.",
+    },
+    summary: 'Old MCP server removal incomplete after its references moved',
+  },
   // A paired computer that stayed connected but didn't answer a call in time
   // (CAN-8536). A change may still have been made there.
   'external.remote_request_timed_out': {
@@ -357,6 +427,8 @@ const REMOTE_DISPLAY_APP_ERROR_CODES: ReadonlySet<string> =
     'input.remote_pipeline_editor_refused',
     'input.remote_sidebar_change_refused',
     'input.remote_plan_change_refused',
+    'input.remote_ignored_file_refused',
+    'input.remote_delivery_change_refused',
     // About the request; branch rename reads it as a name conflict.
     'input.not_accepted',
     // About the shared state or service; Start over or Try again reruns the

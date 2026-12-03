@@ -14,6 +14,7 @@ import {
   getProviderForModel,
   hasHydratedGatewayCatalog,
   hasHydratedModelRegistry,
+  isAgentModel,
   isOllamaModel,
   isSelectableOllamaModel,
   resolveKnownModel,
@@ -43,6 +44,7 @@ import {
   personalGatewayStandsIn,
   repairLaneDefaults,
   resolveDefaultModelLane,
+  unbillableBuiltInProvider,
   type BillingLane,
   type DefaultModelLaneResolution,
   type EnforcedOrgGatewayLane,
@@ -839,12 +841,25 @@ function resolveBotTabStart(
         models: personalGateway.models.filter(sendableGatewayModelFilter()),
       })
     : undefined;
+  // Any configured model, seed or not, that this account confirmed it can't
+  // bill (its sign-in is missing and AI Credits can't pay) would open every
+  // new chat on the composer's "Can't use" notice. Start on the resolved
+  // lane's model instead, the one the notice would offer. Unknown facts keep
+  // the configured model, and the saved choice is never rewritten, so a later
+  // sign-in brings it back.
+  const configuredUnbillable =
+    !isAgentModel(configured) &&
+    unbillableBuiltInProvider(
+      configured,
+      getRendererBillingLaneAvailability(),
+    ) !== undefined;
   const model =
     gatewayRoute ??
     (advisorResolved &&
     advisorResolvedLane &&
-    configured === DEFAULT_APP_ADVISOR_MODEL &&
-    seedUndispatchable(advisorResolvedLane)
+    (configuredUnbillable ||
+      (configured === DEFAULT_APP_ADVISOR_MODEL &&
+        seedUndispatchable(advisorResolvedLane)))
       ? advisorResolved.selection.model
       : configured);
   const selected = selectableDefault(
@@ -863,9 +878,11 @@ function resolveBotTabStart(
 
 /**
  * The model new Bot chats start on in place of the configured one, from the
- * same seed {@link resolveTabDefaults} stamps on them: the resolved lane's
- * model for the untouched shipped Orchestrator model that lane cannot run,
- * or the first sendable model for a policy-blocked one (CAN-8597). Null
+ * same seed {@link resolveTabDefaults} stamps on them. The resolved lane's
+ * model stands in when the configured model is the untouched shipped
+ * Orchestrator model that lane cannot run, or any model this account
+ * confirmed it can't bill. The first sendable model stands in for a
+ * policy-blocked one (CAN-8597). Null
  * while they start on the configured model, or on a Personal gateway's
  * route for it, which is the same model.
  */

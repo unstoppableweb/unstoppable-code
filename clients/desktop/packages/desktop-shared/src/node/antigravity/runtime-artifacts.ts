@@ -22,6 +22,20 @@ declare const __CANOPY_ANTIGRAVITY_CLI__: AntigravityRuntimeConfig | undefined;
 
 export const ANTIGRAVITY_MANAGED_EXECUTABLE_NAME = 'antigravity';
 
+export function antigravityArchiveLayout(
+  artifact: AntigravityRuntimeArtifact,
+): {
+  executableName: string;
+  archiveFormat: 'zip' | 'tgz';
+} {
+  return artifact.url.endsWith('.zip')
+    ? { executableName: 'antigravity.exe', archiveFormat: 'zip' }
+    : {
+        executableName: ANTIGRAVITY_MANAGED_EXECUTABLE_NAME,
+        archiveFormat: 'tgz',
+      };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -64,14 +78,14 @@ const metadata = config();
 /**
  * The pinned artifact for a host, or undefined where none is qualified. Linux
  * pins Google's glibc builds; the desktop app needs glibc, and the musl builds
- * are not pinned. Windows has no pinned artifact, which keeps it refused.
+ * are not pinned. Windows pins the x64 release.
  */
 export function getAntigravityRuntimeArtifact(
   platform: string = hostPlatformOperatingSystem(),
   arch: string = hostPlatformArchitecture(),
 ): AntigravityRuntimeArtifact | undefined {
   if (
-    !['darwin', 'linux'].includes(platform) ||
+    !['darwin', 'linux', 'win32'].includes(platform) ||
     !['arm64', 'x64'].includes(arch)
   )
     return undefined;
@@ -83,7 +97,7 @@ export function getAntigravityRuntimeArtifact(
  * Whether Google subscription chats can run on this host: a pinned artifact
  * exists for it. Every launch also verifies the file it runs, by Google's
  * Developer ID signature on macOS and by the pinned executable digest on
- * Linux.
+ * Linux. Windows requires both the pinned digest and Google's signature.
  */
 export function isAntigravityPlatformSupported(
   platform: string = hostPlatformOperatingSystem(),
@@ -96,5 +110,9 @@ export function managedAntigravityExecutable(
   rootDir: string,
   artifact: AntigravityRuntimeArtifact,
 ): string {
-  return join(rootDir, artifact.version, ANTIGRAVITY_MANAGED_EXECUTABLE_NAME);
+  return join(
+    rootDir,
+    artifact.version,
+    antigravityArchiveLayout(artifact).executableName,
+  );
 }

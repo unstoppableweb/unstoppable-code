@@ -21,9 +21,11 @@ import {
   getDetectedAppLaunchSpec,
   refreshDetectedApps,
 } from '../lib/app-detection';
-import { getWorkspaceWorktreeRepoDir } from '../lib/paths';
 import { assertWritableScope } from '../lib/read-only-scope';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import {
+  resolveWorkspaceMemberCheckoutDir,
+  resolveWorktreeCwd,
+} from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
 import { registerIpcHandler } from './register';
@@ -105,7 +107,7 @@ export function getWorktreePathForCaller(
   validateId(request.worktreeId, 'worktreeId');
   if (request.repoId && request.repoId !== WORKSPACE_ROOT_REPO_ID) {
     validateId(request.repoId, 'repoId');
-    return getWorkspaceWorktreeRepoDir(
+    return resolveWorkspaceMemberCheckoutDir(
       request.projectId,
       request.worktreeId,
       request.repoId,

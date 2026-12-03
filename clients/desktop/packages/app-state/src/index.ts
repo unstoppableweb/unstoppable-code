@@ -140,21 +140,6 @@ export {
   type ActivityWorkspaceType,
 } from './activity/section-order';
 export {
-  createOverviewStore,
-  useOverviewStore,
-  selectUnreadWorktrees,
-  selectInProgressChatWorktrees,
-  selectAwaitingApprovalWorktrees,
-  selectRunningPipelineRuns,
-  selectUnreadPipelineRuns,
-  selectOverviewCounts,
-  selectWorktreeLabel,
-  type OverviewState,
-  type OverviewWorktree,
-  type OverviewCounts,
-  type WorktreeLabel,
-} from './overview/create-overview-store';
-export {
   createWorkspaceContextStore,
   useWorkspaceContextStore,
   selectCurrentWorkspaceContext,

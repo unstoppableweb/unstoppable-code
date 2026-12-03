@@ -1437,6 +1437,7 @@ export function PipelineEditorBody({
           />
         ) : editor.mainView === 'raw' ? (
           <RawYamlView
+            scrollKey={session.targetKey}
             value={session.rawYamlText}
             onChange={session.setRawYamlText}
             error={session.rawYamlError}

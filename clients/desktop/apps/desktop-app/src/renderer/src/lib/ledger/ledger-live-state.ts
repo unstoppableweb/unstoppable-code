@@ -9,6 +9,7 @@ import type {
 import { deriveChatWorkflowCapabilities } from '@canopy/app-core';
 import { LEDGER_AGENT_WAIT_KINDS } from '@canopy/app-core';
 import type { LedgerViewActorHost } from '@canopy/protocol/ledger-view';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type {
   ApprovalRequestEvent,
   ChatIngestionLag,
@@ -504,6 +505,7 @@ function planWaitSources(state: LedgerLiveChatState): PendingPlanWait[] {
     if (
       tab === undefined ||
       tab.kind === 'file' ||
+      isPairedComputerId(pending.projectId) ||
       !planApprovalAllowed(pending.source, pending.toolInput, tab)
     ) {
       continue;
@@ -521,6 +523,9 @@ function planWaitSources(state: LedgerLiveChatState): PendingPlanWait[] {
     if (separator < 0) continue;
     const projectId = scopeKey.slice(0, separator);
     const worktreeId = scopeKey.slice(separator + 1);
+    // A paired computer's plan stays off the Feed until it can be opened and
+    // answered from here like a local one (CAN-8738).
+    if (isPairedComputerId(projectId)) continue;
     for (const tab of chats.tabs) {
       if (tab.kind === 'file' || tab.pendingPlanExit === undefined) continue;
       if (!planApprovalAllowed(undefined, tab.pendingPlanExit, tab)) continue;

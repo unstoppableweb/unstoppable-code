@@ -1,3 +1,6 @@
+import type { W5LiveResourcePort } from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
+import { runAsLocalFenceHolder } from '../app-advisor/local-fence-holder';
+import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import { destroyWorktreeSessions } from '../agents/session-manager';
 import { getObservabilityService } from '../observability';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
@@ -165,3 +168,33 @@ export async function purgeLiveWorktreeObservabilityData(
     .catch(() => undefined);
   await getObservabilityService().purgeWorktreeData(projectId, worktreeId);
 }
+
+/**
+ * Core-runtime's live-resource port (CAN-4098 L6a) over today's fences and
+ * drains, as `WorktreeArchiveLiveServices` passes them to an archive. No
+ * caller uses it yet. The fence holder and `onSessionsDestroyed` follow the
+ * caller's async context, so they stay in this process.
+ */
+export const electronLiveResourcePort: W5LiveResourcePort = {
+  holdFences: runAsLocalFenceHolder,
+  fenceWorktree: ({ workspaceId, worktreeId }) =>
+    getAppAdvisorWatcherService().cancelLocalScope(workspaceId, worktreeId),
+  releaseWorktreeFence: ({ workspaceId, worktreeId }) =>
+    getAppAdvisorWatcherService().releaseLocalScopeFence(
+      workspaceId,
+      worktreeId,
+    ),
+  commitWorktreeFence: ({ workspaceId, worktreeId }) =>
+    getAppAdvisorWatcherService().commitLocalScopeCancellation(
+      workspaceId,
+      worktreeId,
+    ),
+  drainWorktree: ({ workspaceId, worktreeId }, options) =>
+    cleanupLiveWorktreeState(
+      workspaceId,
+      worktreeId,
+      options?.onSessionsDestroyed,
+    ),
+  purgeObservability: ({ workspaceId, worktreeId }) =>
+    purgeLiveWorktreeObservabilityData(workspaceId, worktreeId),
+};

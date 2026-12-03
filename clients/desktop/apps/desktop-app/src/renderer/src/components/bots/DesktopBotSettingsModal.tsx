@@ -11,7 +11,10 @@ import {
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import { BotSettingsDialog } from '@canopy/ui-app/bots';
+import {
+  BotProposalAutoApplySetting,
+  BotSettingsDialog,
+} from '@canopy/ui-app/bots';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -82,6 +85,53 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
   );
 }
 
+/**
+ * The Bot's "Don't ask again" choice for agents' pin and sidebar proposals
+ * (CAN-8702), read from and turned off through its settings route.
+ */
+function BotProposalAutoApplyControl({
+  botId,
+}: {
+  readonly botId: string;
+}): JSX.Element {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void window.api.bots
+      .loadSettings({ botId })
+      .then((settings) => {
+        if (!cancelled) setEnabled(settings.proposalAutoApply);
+      })
+      .catch((error: unknown) => reportClientAppError(error));
+    return (): void => {
+      cancelled = true;
+    };
+  }, [botId]);
+  return (
+    <BotProposalAutoApplySetting
+      enabled={enabled}
+      saving={saving}
+      failed={failed}
+      onTurnOff={(): void => {
+        setSaving(true);
+        setFailed(false);
+        void window.api.bots
+          .saveSettings({ botId, kind: 'proposal_auto_apply', enabled: false })
+          .then((saved) => {
+            if (saved.kind === 'proposal_auto_apply') setEnabled(saved.enabled);
+          })
+          .catch((error: unknown) => {
+            reportClientAppError(error);
+            setFailed(true);
+          })
+          .finally(() => setSaving(false));
+      }}
+    />
+  );
+}
+
 export function DesktopBotSettingsModal({
   botId,
   onClose,
@@ -104,6 +154,9 @@ export function DesktopBotSettingsModal({
       {...(settingsClient === undefined ? {} : { settingsClient })}
       projects={projects}
       plugins={dialog.editable ? <BotPluginsPicker botId={botId} /> : null}
+      proposalAutoApply={
+        dialog.editable ? <BotProposalAutoApplyControl botId={botId} /> : null
+      }
       onClose={close}
     />
   );

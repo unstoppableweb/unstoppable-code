@@ -141,12 +141,6 @@ export function McpScopeControlFrame(
   );
 }
 
-export function OverviewWorkflowPlaceholder(): JSX.Element {
-  return (
-    <div aria-hidden="true" className="h-1.5 w-full rounded-full bg-muted/50" />
-  );
-}
-
 export function QuestionPlaygroundPhase({
   active,
   ...props

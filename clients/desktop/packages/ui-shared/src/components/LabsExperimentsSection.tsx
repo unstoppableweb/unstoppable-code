@@ -13,8 +13,6 @@ import {
   CustomizeIcon,
   ExperimentIcon,
   HistoryIcon,
-  KanbanIcon,
-  LayoutDashboardIcon,
   SidebarIcon,
   SteerIcon,
   type AppIcon,
@@ -35,8 +33,6 @@ type LabsExperimentMarkId =
   | 'activity-card'
   | typeof ORCHESTRATOR_PAGE_EXPERIMENT_ID
   | typeof BOTS_EXPERIMENT_ID
-  | 'overview-page'
-  | 'kanban-page'
   | 'statistics-page'
   | 'audit-trail-page'
   | 'customize-discovery'
@@ -53,8 +49,6 @@ const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
   'activity-card': Activity,
   [ORCHESTRATOR_PAGE_EXPERIMENT_ID]: AppAdvisorIcon,
   [BOTS_EXPERIMENT_ID]: Bot,
-  'overview-page': LayoutDashboardIcon,
-  'kanban-page': KanbanIcon,
   'statistics-page': BarChart4BarsIcon,
   'audit-trail-page': HistoryIcon,
   'customize-discovery': CustomizeIcon,

@@ -189,6 +189,15 @@ export class VoiceConversation {
     this.say(text);
   }
 
+  /**
+   * Opens a call without a greeting: reports where the conversation stands
+   * (listening, or muted), so the window leaves its starting state.
+   */
+  begin(): void {
+    if (this.ended) return;
+    this.ports.emit({ kind: 'state', state: this.state });
+  }
+
   /** A partial transcript of what the person is saying. */
   partial(text: string): void {
     if (this.ended || this.muted) return;
@@ -321,6 +330,24 @@ export class VoiceConversation {
     this.announcements.push(line);
     while (this.announcements.length > this.limits.pendingAnnouncements)
       this.announcements.shift();
+  }
+
+  /**
+   * Speaks the oldest waiting progress line once the call is quiet. A line
+   * queued while the person talked otherwise waits for the call's next
+   * phrase to finish, which may never come.
+   */
+  speakPending(): void {
+    if (
+      this.ended ||
+      this.announcements.length === 0 ||
+      this.generation !== null ||
+      this.outstanding.size > 0 ||
+      !this.quiet()
+    )
+      return;
+    const next = this.announcements.shift();
+    if (next !== undefined) this.say(next);
   }
 
   end(): void {

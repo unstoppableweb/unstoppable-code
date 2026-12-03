@@ -55,7 +55,12 @@ interface ModelApiFake {
 
 interface Harness {
   readonly voiceMode: ReturnType<typeof createDesktopVoiceMode>;
-  readonly calls: { op: string; callId?: string; target?: unknown }[];
+  readonly calls: {
+    op: string;
+    callId?: string;
+    target?: unknown;
+    outcome?: string;
+  }[];
   readonly media: { disposed: boolean }[];
   readonly recognition: ModelFake;
   readonly voices: ModelFake;
@@ -107,7 +112,12 @@ function harness(
     received: 0,
     installs: 0,
   };
-  const calls: { op: string; callId?: string; target?: unknown }[] = [];
+  const calls: {
+    op: string;
+    callId?: string;
+    target?: unknown;
+    outcome?: string;
+  }[] = [];
   let listener: ((event: VoiceCallEvent) => void) | null = null;
   let nextCall = 0;
   const media: { disposed: boolean }[] = [];
@@ -142,6 +152,10 @@ function harness(
       return Promise.resolve();
     },
     answerHandoff: () => Promise.resolve(),
+    reportHomeSend: (callId, outcome) => {
+      calls.push({ op: 'home-send', callId, outcome });
+      return Promise.resolve();
+    },
     onEvent: (callback) => {
       listener = callback;
       return () => {
@@ -415,6 +429,35 @@ describe('desktop voice mode (CAN-8468)', () => {
     say('Start a todo app, please.');
     expect(turns).toEqual(['Start a todo app.', 'Start a todo app, please.']);
     expect(h.voiceMode.snapshot().key).toBe('home');
+  });
+
+  it('hears Home again at once when Home’s send is blocked, and tells the call how each send went (CAN-8638)', async () => {
+    const h = harness();
+    const turns: string[] = [];
+    h.voiceMode.onHomeTurn((text) => {
+      turns.push(text);
+      h.voiceMode.continueInNextChat();
+      // Home refused the first send (no project chosen, say).
+      h.voiceMode.reportHomeSend(turns.length === 1 ? 'blocked' : 'started');
+    });
+    h.voiceMode.attach(composer(null));
+    h.voiceMode.start(composer(null));
+    await flush();
+    const callId = 'call-000000000001';
+    const say = (text: string): void =>
+      h.emit({ kind: 'caption', callId, role: 'user', text, final: true });
+
+    say('Start a todo app.');
+    // No wait for a chat that won't open: the next turn is Home's first.
+    say('Start a todo app, please.');
+    expect(turns).toEqual(['Start a todo app.', 'Start a todo app, please.']);
+    expect(h.calls.filter((call) => call.op === 'home-send')).toEqual([
+      { op: 'home-send', callId, outcome: 'blocked' },
+      { op: 'home-send', callId, outcome: 'started' },
+    ]);
+    // A send that started waits for its chat: later turns aren't sent again.
+    say('With dark mode.');
+    expect(turns).toHaveLength(2);
   });
 });
 

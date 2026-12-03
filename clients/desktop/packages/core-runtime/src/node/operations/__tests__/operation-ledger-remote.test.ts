@@ -1677,27 +1677,25 @@ async function operationsIn(
 }
 
 describe('owner writes in flight across a ledger restart (CAN-6986 L4)', () => {
-  it.each([
-    ['after', true],
-    ['before', false],
-  ])(
-    'rejects a keyed admission whose reply was lost %s it was applied as an unknown outcome, and never sends it again',
-    async (_when, applied) => {
-      const link = lossy('daemon');
-      const owner = new RemoteOperationService({ transport: link.transport });
-      owner.registerDomain(helperDomain({ refuse: false }));
-      await owner.ready();
-      link.drop('core.operationLedger.admit', applied);
-      await expect(owner.admit(keyed('turn-1'))).rejects.toMatchObject({
-        name: 'OperationLedgerOutcomeUnknownError',
-      });
-      const daemon = link.daemon();
-      expect(await operationsIn(daemon)).toHaveLength(applied ? 1 : 0);
-      expect(daemon.calls).not.toContain('core.operationLedger.lookupReceipt');
-      expect(daemon.calls).not.toContain('core.operationLedger.admit');
-      owner.close();
-    },
-  );
+  it('rejects a keyed admission whose reply was lost before it was applied as an unknown outcome, after one receipt lookup, and never sends it again', async () => {
+    const link = lossy('daemon');
+    const owner = new RemoteOperationService({ transport: link.transport });
+    owner.registerDomain(helperDomain({ refuse: false }));
+    await owner.ready();
+    link.drop('core.operationLedger.admit', false);
+    await expect(owner.admit(keyed('turn-1'))).rejects.toMatchObject({
+      name: 'OperationLedgerOutcomeUnknownError',
+    });
+    const daemon = link.daemon();
+    expect(await operationsIn(daemon)).toHaveLength(0);
+    expect(
+      daemon.calls.filter(
+        (call) => call === 'core.operationLedger.lookupReceipt',
+      ),
+    ).toHaveLength(1);
+    expect(daemon.calls).not.toContain('core.operationLedger.admit');
+    owner.close();
+  });
 
   it('rejects an unkeyed admission whose reply was lost as an unknown outcome, and never sends it again', async () => {
     const link = lossy('daemon');
@@ -1831,25 +1829,48 @@ describe('a lost reply as the owner connection raises it (CAN-6986 L4)', () => {
     },
   );
 
-  it.each(
-    CLIENT_FAULTS.flatMap(([name, fault]) => [
-      [name, 'after', true, fault] as const,
-      [name, 'before', false, fault] as const,
-    ]),
-  )(
-    'rejects a keyed admission whose reply %s lost %s it was applied as an unknown outcome, and never sends it again',
-    async (_name, _when, applied, fault) => {
+  it.each(CLIENT_FAULTS)(
+    'answers its own keyed admission, applied before %s lost its reply, as accepted after one receipt lookup, and never sends it again',
+    async (_name, fault) => {
       const link = lossy('daemon', fault);
       const owner = new RemoteOperationService({ transport: link.transport });
       owner.registerDomain(helperDomain({ refuse: false }));
       await owner.ready();
-      link.drop('core.operationLedger.admit', applied);
+      link.drop('core.operationLedger.admit', true);
+      const result = await owner.admit(keyed('turn-1'));
+      expect(result).toMatchObject({ status: 'accepted' });
+      const daemon = link.daemon();
+      expect(await operationsIn(daemon)).toEqual([
+        result.operation.operationId,
+      ]);
+      expect(
+        daemon.calls.filter(
+          (call) => call === 'core.operationLedger.lookupReceipt',
+        ),
+      ).toHaveLength(1);
+      expect(daemon.calls).not.toContain('core.operationLedger.admit');
+      owner.close();
+    },
+  );
+
+  it.each(CLIENT_FAULTS)(
+    'rejects a keyed admission whose reply %s lost before it was applied as an unknown outcome after one receipt lookup, and never sends it again',
+    async (_name, fault) => {
+      const link = lossy('daemon', fault);
+      const owner = new RemoteOperationService({ transport: link.transport });
+      owner.registerDomain(helperDomain({ refuse: false }));
+      await owner.ready();
+      link.drop('core.operationLedger.admit', false);
       await expect(owner.admit(keyed('turn-1'))).rejects.toMatchObject({
         name: 'OperationLedgerOutcomeUnknownError',
       });
       const daemon = link.daemon();
-      expect(await operationsIn(daemon)).toHaveLength(applied ? 1 : 0);
-      expect(daemon.calls).not.toContain('core.operationLedger.lookupReceipt');
+      expect(await operationsIn(daemon)).toHaveLength(0);
+      expect(
+        daemon.calls.filter(
+          (call) => call === 'core.operationLedger.lookupReceipt',
+        ),
+      ).toHaveLength(1);
       expect(daemon.calls).not.toContain('core.operationLedger.admit');
       owner.close();
     },
@@ -2048,4 +2069,43 @@ describe('ledger failures across the owner connection (CAN-6986 L3b G10)', () =>
       service.close();
     },
   );
+});
+
+describe('a keyed admission whose reply was lost, recovered by its attempt token', () => {
+  it('answers its own admission, applied before the reply was lost, as accepted, with one receipt lookup and no second admission', async () => {
+    const link = lossy('daemon');
+    const owner = new RemoteOperationService({ transport: link.transport });
+    owner.registerDomain(helperDomain({ refuse: false }));
+    await owner.ready();
+    link.drop('core.operationLedger.admit', true);
+    const result = await owner.admit(keyed('turn-1'));
+    const daemon = link.daemon();
+    expect(result).toMatchObject({ status: 'accepted' });
+    expect(await operationsIn(daemon)).toEqual([result.operation.operationId]);
+    expect(
+      daemon.calls.filter(
+        (call) => call === 'core.operationLedger.lookupReceipt',
+      ),
+    ).toHaveLength(1);
+    expect(daemon.calls).not.toContain('core.operationLedger.admit');
+    owner.close();
+  });
+
+  it('answers in progress, and admits nothing more, when the key is held by an admission that carries no token of its own', async () => {
+    const link = lossy('daemon');
+    const owner = new RemoteOperationService({ transport: link.transport });
+    owner.registerDomain(helperDomain({ refuse: false }));
+    await owner.ready();
+    const held = await link.daemon().service.admit(keyed('turn-1'));
+    link.drop('core.operationLedger.admit', true);
+    const result = await owner.admit(keyed('turn-1'));
+    expect(result).toMatchObject({
+      status: 'in-progress',
+      operation: { operationId: held.operation.operationId },
+    });
+    expect(await operationsIn(link.daemon())).toEqual([
+      held.operation.operationId,
+    ]);
+    owner.close();
+  });
 });

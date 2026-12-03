@@ -151,7 +151,7 @@ import {
 import {
   getStoredPipelinePathWithSource,
   type StoredPipelineInfo,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import {
   collectPipelineCapabilityRefs,
   getPipelinePluginDefaultRef,

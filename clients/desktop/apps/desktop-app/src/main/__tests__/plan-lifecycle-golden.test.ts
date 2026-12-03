@@ -71,6 +71,15 @@ jest.mock('../ipc/register', () => ({
     handlers.set(channel, handler);
   },
 }));
+// No daemon in this golden: the detected-plan list reads in process.
+jest.mock('../lib/daemon-plan-detected-route', () => ({
+  readDetectedPlansInDaemon: (projectId: string, worktreeId: string): unknown =>
+    jest
+      .requireActual<{
+        readDetectedPlans: (projectId: string, worktreeId: string) => unknown;
+      }>('../lib/detected-plan-persistence')
+      .readDetectedPlans(projectId, worktreeId),
+}));
 // Pass-through, so one case can fail a save partway (CAN-4165 PR 7c).
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');

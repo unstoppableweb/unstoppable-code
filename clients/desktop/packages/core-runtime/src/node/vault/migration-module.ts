@@ -2,7 +2,7 @@ import type { CopilotVaultAccount } from './copilot-grant-contracts';
 import { randomUUID } from 'node:crypto';
 import type { CanopyDaemonClock } from '../daemon/leases';
 import {
-  MIGRATION_SLOTS_AT_PIN,
+  MIGRATION_ENABLED_SLOTS,
   sameMigrationSource,
   isMigrationImportResult,
   type MigrationAdmissionPort,
@@ -11,6 +11,7 @@ import {
   type MigrationHostOs,
   type MigrationImportResult,
   type MigrationLineageContext,
+  type MigrationSlotDefinition,
   type MigrationSourceIdentity,
 } from './migration-ports';
 import { MIGRATION_MAX_VALUE_BYTES } from './migration-protocol';
@@ -34,6 +35,11 @@ export interface MigrationModuleOptions {
   /** P4's account/head epoch; never taken from the launcher. */
   readonly epoch: () => number;
   readonly families: readonly MigrationFamilyPorts[];
+  /**
+   * The slots this module may serve. Production uses the compiled
+   * MIGRATION_ENABLED_SLOTS; only tests and qualification pass their own.
+   */
+  readonly slots?: readonly MigrationSlotDefinition[];
   readonly clock?: CanopyDaemonClock;
 }
 
@@ -90,17 +96,26 @@ export function createResumableMigrationModule(
       throw new Error('Duplicate migration family.');
     families.set(family.slot, family);
   }
-  const family = families.get('copilot-account');
+  const enabled = options.slots ?? MIGRATION_ENABLED_SLOTS;
+  for (const slot of enabled) {
+    if (slot.copy && families.get(slot.id)?.deletion)
+      throw new Error('A copy slot has no deletion port.');
+  }
+  // One storage journals one slot. A catalog entry is not enablement.
+  const servedSlots = enabled.filter(
+    (slot) => slot.platforms.includes(options.os) && families.has(slot.id),
+  );
+  if (servedSlots.length > 1) throw new Error('One migration slot per module.');
+  const served = servedSlots[0];
+  const slotId = served?.id ?? '';
+  const copy = served?.copy === true;
+  const family = served ? families.get(served.id) : undefined;
   const snapshot = family?.snapshot;
   const importer = family?.importer;
   const use = family?.use;
   const deletion = family?.deletion;
-  // P1 supports only this family. A catalog entry is not implemented capability.
   const complete = !!(
-    MIGRATION_SLOTS_AT_PIN.some(
-      (slot) =>
-        slot.id === 'copilot-account' && slot.platforms.includes(options.os),
-    ) &&
+    served &&
     snapshot &&
     typeof snapshot.observe === 'function' &&
     typeof snapshot.withGeneration === 'function' &&
@@ -108,9 +123,10 @@ export function createResumableMigrationModule(
     typeof importer.import === 'function' &&
     use &&
     typeof use.use === 'function' &&
-    deletion &&
-    typeof deletion.remove === 'function' &&
-    typeof deletion.reconcile === 'function'
+    (copy ||
+      (deletion &&
+        typeof deletion.remove === 'function' &&
+        typeof deletion.reconcile === 'function'))
   );
   let generation = '';
   let busy = false;
@@ -136,12 +152,35 @@ export function createResumableMigrationModule(
     },
     {
       os: options.os,
-      slots: complete
-        ? MIGRATION_SLOTS_AT_PIN.filter((slot) => slot.id === 'copilot-account')
-        : [],
+      slots: complete && served ? [served] : [],
     },
   );
 
+  /**
+   * A copy slot re-offers its current generation (a re-send answers from the
+   * record) and a new generation once the current attempt has settled.
+   */
+  function copyEligible(
+    attempt: MigrationAttempt,
+    outcome: ReturnType<MigrationStorage['resolve']>,
+    observedGeneration: string,
+  ): boolean {
+    if (outcome.kind === 'unresolved' || attempt.disposition === 'accepted')
+      return false;
+    if (attempt.identity.generation !== observedGeneration) return true;
+    return (
+      attempt.state !== 'not_started' ||
+      outcome.kind === 'not_accepted' ||
+      outcome.kind === 'not_committed'
+    );
+  }
+  /** A copy slot first settles a head import whose outcome is now definite. */
+  function settledCurrent(): MigrationAttempt | null {
+    const attempt = current();
+    if (!copy || attempt?.disposition !== 'accepted') return attempt;
+    storage.reconcile(attempt.id, attempt.epoch);
+    return current();
+  }
   function readEpoch(): number | null {
     try {
       const epoch = options.epoch();
@@ -258,7 +297,7 @@ export function createResumableMigrationModule(
     async issue(channel: object, slot: string): Promise<MigrationIssueResult> {
       if (busy) return { issued: false, reason: 'slot-busy' };
       if (closed) return { issued: false, reason: 'closed' };
-      if (!complete || slot !== 'copilot-account' || !snapshot)
+      if (!complete || slot !== slotId || !snapshot)
         return { issued: false, reason: 'slot-unavailable' };
       busy = true;
       const start = revision;
@@ -277,14 +316,16 @@ export function createResumableMigrationModule(
           return { issued: false, reason: `source:${observed.kind}` };
         if (!observed.generation || observed.generation.length > 4096)
           return { issued: false, reason: 'source-unavailable' };
-        const attempt = current();
+        const attempt = settledCurrent();
         if (attempt) {
           const outcome = storage.resolve(attempt.id);
           if (
-            attempt.identity.generation !== observed.generation ||
-            attempt.state !== 'not_started' ||
-            (outcome.kind !== 'not_accepted' &&
-              outcome.kind !== 'not_committed')
+            copy
+              ? !copyEligible(attempt, outcome, observed.generation)
+              : attempt.identity.generation !== observed.generation ||
+                attempt.state !== 'not_started' ||
+                (outcome.kind !== 'not_accepted' &&
+                  outcome.kind !== 'not_committed')
           )
             return { issued: false, reason: 'source-generation-fenced' };
         }
@@ -361,7 +402,7 @@ export function createResumableMigrationModule(
                 build: options.build,
                 sourceFlavor: source.flavorId,
                 sourceMode: source.secureMode,
-                slot: 'copilot-account',
+                slot: slotId,
                 generation: observed.generation,
               },
               epoch,
@@ -423,29 +464,45 @@ export function createResumableMigrationModule(
                   !sameMigrationSource(release.source, source)
                 )
                   throw new Error('Stale migration offer.');
-                const existing = current();
+                const existing = settledCurrent();
                 if (existing) {
                   const outcome = storage.resolve(existing.id);
                   if (
-                    existing.identity.generation !== observed.generation ||
-                    existing.state !== 'not_started' ||
-                    (outcome.kind !== 'not_accepted' &&
-                      outcome.kind !== 'not_committed')
+                    copy
+                      ? !copyEligible(existing, outcome, observed.generation)
+                      : existing.identity.generation !== observed.generation ||
+                        existing.state !== 'not_started' ||
+                        (outcome.kind !== 'not_accepted' &&
+                          outcome.kind !== 'not_committed')
                   )
                     throw new Error('Migration import is not eligible.');
                 }
                 generation = observed.generation;
                 if (!release.mayRelease())
                   throw new Error('Migration release refused.');
+                // ADR 7: a committed or closed generation answers from the
+                // record and writes nothing; the value is zeroed below.
+                if (
+                  copy &&
+                  existing?.identity.generation === generation &&
+                  existing.state !== 'not_started'
+                )
+                  return { kind: 'exists' };
+                // A new copy generation supersedes the current attempt at prepare.
+                const reuse =
+                  existing?.identity.generation === generation
+                    ? existing
+                    : null;
+                const pin = copy ? storage.entryPin() : null;
                 const attempt =
-                  existing ??
+                  reuse ??
                   storage.prepare(
                     {
                       brand: options.brand,
                       build: options.build,
                       sourceFlavor: source.flavorId,
                       sourceMode: source.secureMode,
-                      slot: 'copilot-account',
+                      slot: slotId,
                       generation,
                     },
                     offeredEpoch,
@@ -460,6 +517,13 @@ export function createResumableMigrationModule(
                   idempotencyKey: storage.importKey(attempt.id),
                   value,
                   isCurrent: () => release.isCurrent(),
+                  ...(copy
+                    ? {
+                        replace: pin
+                          ? { ref: pin.ref, expectedRevision: pin.revision }
+                          : null,
+                      }
+                    : {}),
                 });
                 live(attempt);
                 const resolved = storage.reconcile(attempt.id, attempt.epoch);
@@ -508,6 +572,8 @@ export function createResumableMigrationModule(
       });
     },
     deleteLegacy(): Promise<MigrationRecoveryResult> {
+      // A copy slot's legacy source stays in use; it is never deleted (ADR 7).
+      if (copy) return Promise.resolve({ kind: 'unavailable' });
       return exclusive(async () => {
         const attempt = current();
         if (!attempt || !snapshot || !deletion) return { kind: 'not_started' };

@@ -76,7 +76,11 @@ export async function openAntigravityTerminalLogin(input: {
   // Exactly the file that reported the pinned version. The shared verdict
   // for the path isn't enough: another launch may have verified a different
   // file there while the version check closed.
-  await assertAntigravityExecutableIdentity(executable, executableIdentity);
+  await assertAntigravityExecutableIdentity(
+    executable,
+    executableIdentity,
+    input.signal,
+  );
   // The window that asked may have gone while the file was checked.
   input.signal?.throwIfAborted();
   const env = antigravityEnvironment();

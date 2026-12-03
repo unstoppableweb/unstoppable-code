@@ -21,12 +21,6 @@ const SETTLE_MS = 800;
 
 export interface UsePendingWorktreeScrollOptions {
   /**
-   * Whether this consumer is currently the active one. Both the sidebar list
-   * and the kanban board read the same pending signal; only the mounted view
-   * for the active page should consume it.
-   */
-  enabled: boolean;
-  /**
    * Element whose subtree is searched for the target row. It does not need to
    * be the scrollable element itself — `scrollIntoView` walks up to the nearest
    * scrollable ancestor.
@@ -39,12 +33,6 @@ export interface UsePendingWorktreeScrollOptions {
    * early (and clear the flag) when the target was deleted while pending.
    */
   stillExists: (projectId: string, worktreeId: string) => boolean;
-  /**
-   * Scroll alignment. Defaults to `{ block: 'nearest' }`. The kanban board also
-   * passes `inline: 'nearest'` for its horizontal scroll.
-   */
-  scrollBlock?: ScrollLogicalPosition;
-  scrollInline?: ScrollLogicalPosition;
 }
 
 /**
@@ -66,13 +54,10 @@ export interface UsePendingWorktreeScrollOptions {
  *  - clears the pending flag only when the work is done.
  */
 export function usePendingWorktreeScroll({
-  enabled,
   containerRef,
   pending,
   clearPending,
   stillExists,
-  scrollBlock = 'nearest',
-  scrollInline,
 }: UsePendingWorktreeScrollOptions): void {
   // Read the latest callbacks/predicate from refs so the effect only re-runs on
   // the pending target itself, not on every parent render.
@@ -86,7 +71,7 @@ export function usePendingWorktreeScroll({
   const pendingReason = pending?.reason ?? null;
 
   useEffect(() => {
-    if (!enabled || !pendingProjectId || !pendingWorktreeId) {
+    if (!pendingProjectId || !pendingWorktreeId) {
       return;
     }
     const container = containerRef.current;
@@ -97,9 +82,6 @@ export function usePendingWorktreeScroll({
     const selector =
       `[data-project-id="${CSS.escape(pendingProjectId)}"]` +
       `[data-worktree-id="${CSS.escape(pendingWorktreeId)}"]`;
-    const inlineOption: ScrollIntoViewOptions = scrollInline
-      ? { inline: scrollInline }
-      : {};
 
     let cancelled = false;
     let frame = 0;
@@ -138,7 +120,7 @@ export function usePendingWorktreeScroll({
       if (!target) {
         return false;
       }
-      target.scrollIntoView({ block: scrollBlock, ...inlineOption, behavior });
+      target.scrollIntoView({ block: 'nearest', behavior });
       return true;
     };
 
@@ -197,13 +179,5 @@ export function usePendingWorktreeScroll({
       cancelled = true;
       teardown();
     };
-  }, [
-    enabled,
-    pendingProjectId,
-    pendingWorktreeId,
-    pendingReason,
-    containerRef,
-    scrollBlock,
-    scrollInline,
-  ]);
+  }, [pendingProjectId, pendingWorktreeId, pendingReason, containerRef]);
 }

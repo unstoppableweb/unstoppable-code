@@ -37,7 +37,8 @@ type Position =
 const HOST_ONLY_KEYS: Partial<Record<Position, readonly string[]>> = {
   tab: ['remoteTurnLatch', 'remoteTurnPendingBind'],
   message: ['remoteInput'],
-  request: ['remoteInput'],
+  // The sender's name is display-only on this computer's held row (CAN-7947).
+  request: ['remoteInput', 'remoteSenderLabel'],
   question: ['remoteAnswerTurnId'],
   // Who asked for a Queue (CAN-8457).
   'queue-intent': ['remote'],

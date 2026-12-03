@@ -7,10 +7,12 @@ import {
   normalizePullRequestTitleQuery,
   scopePullRequestTitleQuery,
 } from '@canopy/protocol/pull-requests';
+import type { WorkerGitRemoteOrigin } from '@canopy/protocol/canopy-core';
 import { validateAbsolutePath } from './validation';
 import { getRemoteUrl } from './git';
 import { getGitHubClient } from './github-client';
 import { parseGitHubRemote } from './github-pr';
+import { remoteUrlOfRemoteOrigin } from './github-remote-origin';
 
 const CACHE_TTL_MS = 60_000;
 const REPO_SLUG_CACHE_TTL_MS = 5 * 60_000;
@@ -212,19 +214,40 @@ export async function getRepoSlugForRepoPath(
   repoPath: string,
   readRemoteUrl: (repoPath: string) => Promise<string | null> = getRemoteUrl,
 ): Promise<RepoSlug | null> {
+  return getCachedRepoSlug(repoPath, async (path) =>
+    repoSlugOfRemoteUrl(await readRemoteUrl(path)),
+  );
+}
+
+/**
+ * The slug cached for `repoPath`, read by `readSlug` on a miss. A read that
+ * rejects is not cached, so the next request reads again.
+ */
+export async function getCachedRepoSlug(
+  repoPath: string,
+  readSlug: (repoPath: string) => Promise<RepoSlug | null>,
+): Promise<RepoSlug | null> {
   const cached = repoSlugCache.get(repoPath);
   if (cached && Date.now() - cached.cachedAt < REPO_SLUG_CACHE_TTL_MS) {
     return cached.slug;
   }
 
-  const remoteUrl = await readRemoteUrl(repoPath);
-  const remote = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
-  const slug: RepoSlug | null = remote
-    ? { owner: remote.owner, repo: remote.repo }
-    : null;
-
+  const slug = await readSlug(repoPath);
   repoSlugCache.set(repoPath, { slug, cachedAt: Date.now() });
   return slug;
+}
+
+/** The slug of an `origin` URL as Git printed it; `null` for no GitHub remote. */
+export function repoSlugOfRemoteUrl(remoteUrl: string | null): RepoSlug | null {
+  const remote = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
+  return remote ? { owner: remote.owner, repo: remote.repo } : null;
+}
+
+/** The slug of a daemon-read `origin` (CAN-4729). */
+export function repoSlugOfRemoteOrigin(
+  origin: WorkerGitRemoteOrigin,
+): RepoSlug | null {
+  return repoSlugOfRemoteUrl(remoteUrlOfRemoteOrigin(origin));
 }
 
 const SEARCH_CACHE_LIMIT = 100;

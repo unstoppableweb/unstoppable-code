@@ -33,7 +33,7 @@ import {
   setupPipelineDefinitions,
 } from './pipeline-definitions-scenario.mjs';
 import { perfettoTraceEvents } from './perfetto-trace.mjs';
-import { w5StoreScenarios } from './w5-store-scenario.mjs';
+import { settledW5Row, w5StoreScenarios } from './w5-store-scenario.mjs';
 import { attachmentsScenarios } from './attachments-scenario.mjs';
 import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
 import {
@@ -41,13 +41,17 @@ import {
   turnCardsSharingScenarios,
 } from './turn-cards-sharing-scenario.mjs';
 import {
+  FALLBACK_BASELINE_READ_MS,
   padRetainedWorktreeRow,
   retainedIdleRates,
   retainedEventWork,
   retainedPerEventFromRates,
   retainedActiveChatWatchersAfterRun,
   retainedWorktreesIdleConfig,
+  quietIdleBaseline,
   seedRetainedActiveChatWatchers,
+  waitForQuietListWrites,
+  WORKTREE_LIST_WRITE,
 } from './retained-worktrees.mjs';
 import { w5StoreLaunchEnv } from './w5-store-arms.mjs';
 import {
@@ -128,6 +132,12 @@ import {
 } from '../electron/lab-transcript-driver.mjs';
 import { CanopyAppDriver, closePanelTab } from '../electron/canopyApp.mjs';
 import { selectModelOption } from '../electron/model-selection-fixture.mjs';
+import {
+  WORKFLOW_RUNS_SECTION_TEST_ID,
+  pipelineDispatchButton,
+  pipelineRunCards,
+  pipelineRunExecutionId,
+} from '../electron/workflowRunsSection.mjs';
 import {
   commitArchiveSiblingProviderMarker,
   deleteArchiveActivityWorktree,
@@ -3945,13 +3955,107 @@ function retainedChatStreamMs(config) {
   return config.retainedActiveMs + 15_000;
 }
 
+/**
+ * CAN-8628: idle opens only once main's worktree list writes have been quiet
+ * this long, read this often, waiting at most the timeout. Constants, not
+ * profile settings: the profile config is the ratchet's fingerprint.
+ */
+const RETAINED_LIST_QUIET_MS = 5_000;
+const RETAINED_LIST_QUIET_POLL_MS = 1_000;
+const RETAINED_LIST_QUIET_TIMEOUT_MS = 120_000;
+
+/**
+ * `row` as the app leaves it once reconciled (CAN-8628), so no launch writer
+ * rewrites it: current-version chat badges, named as main names them from the
+ * row's chat, and the PR status the poller derives for the fixture's
+ * non-GitHub remote. An older badge version made the launch backfill rewrite
+ * every row in turn, so the idle window measured how fast startup drained
+ * that backlog.
+ */
+function settledRetainedRow(row, chatName) {
+  const settled = settledW5Row(row);
+  return chatName
+    ? { ...settled, chatBadges: { ...settled.chatBadges, chatName } }
+    : settled;
+}
+
+/** Production's chat storage upgrade and chat naming, loaded once. */
+let retainedChatModules;
+async function loadRetainedChatModules() {
+  if (!retainedChatModules) {
+    const { require: tsRequire } = await import('tsx/cjs/api');
+    retainedChatModules = {
+      ...tsRequire('../../src/main/lib/chat-storage-v2.ts', import.meta.url),
+      ...tsRequire(
+        '../../src/main/lib/legacy-chat-migration.ts',
+        import.meta.url,
+      ),
+      ...tsRequire(
+        '../../../../packages/desktop-shared/src/lib/worktree-chat-name.ts',
+        import.meta.url,
+      ),
+    };
+  }
+  return retainedChatModules;
+}
+
+/**
+ * Upgrades one row's seeded version-1 chat file to version 2 storage with
+ * production's migration, as the app's first load of the scope would, and
+ * returns the name main derives from it. A reconciled installation holds
+ * upgraded scopes; left legacy, the first load inside a measured phase would
+ * pay the upgrade there. Throws on a chat whose badges would not be empty,
+ * since the settled row could not match what main derives.
+ */
+async function settleRetainedChatScope(workspaceDir, storageKey) {
+  const paths = {
+    tabs: path.join(workspaceDir, 'chats', `${storageKey}.json`),
+    archives: path.join(workspaceDir, 'chat-archives', `${storageKey}.json`),
+    journal: path.join(workspaceDir, 'chat-journals', `${storageKey}.jsonl`),
+  };
+  if (!existsSync(paths.tabs)) return { settled: false };
+  const file = JSON.parse(readFileSync(paths.tabs, 'utf8'));
+  const blocking = file.tabs.find(
+    (tab) =>
+      tab.unread === true ||
+      tab.pendingPlanExit !== undefined ||
+      tab.scheduledSendDraft !== undefined ||
+      tab.trackedPlanReviewStatus === 'pending',
+  );
+  if (
+    blocking ||
+    file.pendingQuestions?.length ||
+    file.pendingApprovals?.length
+  )
+    throw new Error(
+      `Retained chat ${storageKey} would carry badges; the settled row assumes none`,
+    );
+  const { ChatStorageV2, deriveWorktreeChatName, migrateLegacyChatScope } =
+    await loadRetainedChatModules();
+  await migrateLegacyChatScope(
+    ChatStorageV2.fromLegacyPaths(paths, { maxManifestVersion: 4 }),
+    paths,
+  );
+  return { settled: true, chatName: deriveWorktreeChatName(file.tabs) };
+}
+
 async function prepareRetainedWorktreesIdle(userDataDir, config) {
   const fixture = preparePowerUserIdle(
     userDataDir,
     retainedWorktreesIdleConfig(config),
   );
+  // Seeded first: it finds its chats in the version 1 files that settling
+  // upgrades away.
+  const activeChatWatchers = config.retainedActiveChatWatchers
+    ? seedRetainedActiveChatWatchers(
+        userDataDir,
+        config.retainedActiveChatWatchers,
+        { excludeBranch: WORKTREE_BRANCH },
+      )
+    : null;
   let configFiles = 0;
   let journals = 0;
+  const settledChats = { scopes: 0, ms: 0 };
   for (const {
     workspaceId,
     listPath,
@@ -3959,7 +4063,23 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
     workspacesRoot,
   } of retainedWorktreeLists(userDataDir)) {
     // Seeded before launch, like the other fixtures: no W5 writer runs yet.
-    list.worktrees = list.worktrees.map((row) => padRetainedWorktreeRow(row));
+    // Padded last, so the row as stored is the target size.
+    const settledRows = [];
+    for (const row of list.worktrees) {
+      const startedAt = performance.now();
+      const chat = await settleRetainedChatScope(
+        path.join(workspacesRoot, workspaceId),
+        row.id,
+      );
+      if (chat.settled) {
+        settledChats.scopes += 1;
+        settledChats.ms += performance.now() - startedAt;
+      }
+      settledRows.push(
+        padRetainedWorktreeRow(settledRetainedRow(row, chat.chatName)),
+      );
+    }
+    list.worktrees = settledRows;
     writeFileSync(listPath, `${JSON.stringify(list, null, 2)}\n`);
     for (const row of list.worktrees) {
       const checkout = path.join(
@@ -3985,13 +4105,6 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
       operationId: `00000000-0000-4000-8000-${String(journals).padStart(12, '0')}`,
     });
   }
-  const activeChatWatchers = config.retainedActiveChatWatchers
-    ? seedRetainedActiveChatWatchers(
-        userDataDir,
-        config.retainedActiveChatWatchers,
-        { excludeBranch: WORKTREE_BRANCH },
-      )
-    : null;
   const streamMs = retainedChatStreamMs(config);
   const chunks = Math.ceil((streamMs / 1000) * RETAINED_CHAT_CHUNKS_PER_SECOND);
   await registerScenario(PERFORMANCE_MOCK_BASE_URL, RETAINED_CHAT_MARKER, {
@@ -4013,6 +4126,7 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
     retained: {
       configFiles,
       journals,
+      settledChats: { ...settledChats, ms: Math.round(settledChats.ms) },
       userDataDir,
       ...(activeChatWatchers ? { activeChatWatchers } : {}),
     },
@@ -4082,8 +4196,75 @@ async function runRetainedWorktreesIdle({
   const { userDataDir, ...retained } = fixture.retained;
   // Past startup work, then a window with no input at all.
   await page.waitForTimeout(config.retainedSettleMs);
-  const rowsMeasured = retainedRowBytes(userDataDir);
-  const start = await readRetainedIdleSample(electronApp);
+  const listWritesOf = ({ w5 }) => (w5 ? (w5[WORKTREE_LIST_WRITE] ?? 0) : null);
+  // Started inside the task, so a timed-out wait's task duration always
+  // exceeds the timeout budget that makes the sample unresponsive.
+  let waitStartedAt;
+  const waitForQuiet = () => {
+    waitStartedAt ??= performance.now();
+    return waitForQuietListWrites({
+      readCount: async () =>
+        listWritesOf(await readRetainedIdleSample(electronApp)),
+      sleep: (ms) => page.waitForTimeout(ms),
+      now: () => performance.now(),
+      quietMs: RETAINED_LIST_QUIET_MS,
+      intervalMs: RETAINED_LIST_QUIET_POLL_MS,
+      timeoutMs: RETAINED_LIST_QUIET_TIMEOUT_MS,
+      startedAt: waitStartedAt,
+    });
+  };
+  const waited = await recordTask(
+    tasks,
+    'wait_for_retained_list_quiet',
+    waitForQuiet,
+    { diagnostic: true },
+  );
+  const waitTask = tasks.at(-1);
+  let rowsMeasured;
+  // Read after the task's own bookkeeping, which stays out of the window.
+  const {
+    listQuiet,
+    baseline: start,
+    restarts,
+  } = await quietIdleBaseline({
+    listQuiet: waited,
+    wait: waitForQuiet,
+    readBaseline: () => {
+      rowsMeasured = retainedRowBytes(userDataDir);
+      return readRetainedIdleSample(electronApp);
+    },
+    listWritesOf,
+    now: () => performance.now(),
+    startedAt: waitStartedAt,
+  });
+  if (restarts > 0 || listQuiet.timedOut)
+    waitTask.durationMs = performance.now() - waitStartedAt;
+  if (listQuiet.timedOut) {
+    // The wait ran past its timeout, so this budget makes the sample
+    // unresponsive: a timeout is never silently measured as idle.
+    waitTask.responsivenessBudgetMs = RETAINED_LIST_QUIET_TIMEOUT_MS;
+    waitTask.status = 'unresponsive';
+    waitTask.error = listQuiet.readPending
+      ? `main did not answer a work counter read within the ${RETAINED_LIST_QUIET_TIMEOUT_MS}ms list-quiet wait, or a baseline read after it within ${FALLBACK_BASELINE_READ_MS}ms`
+      : listQuiet.baselineLate
+        ? `the idle baseline was read past the ${RETAINED_LIST_QUIET_TIMEOUT_MS}ms list-quiet deadline`
+        : `worktree list writes never stayed quiet for ${RETAINED_LIST_QUIET_MS}ms within ${RETAINED_LIST_QUIET_TIMEOUT_MS}ms; the idle window includes them`;
+    console.warn(`[perf] retained-worktrees-idle: ${waitTask.error}`);
+  }
+  if (!start)
+    throw new Error(
+      `retained-worktrees-idle: no idle baseline; ${waitTask.error}`,
+    );
+  // Commits since the measured window opened at the usable shell.
+  retained.listQuiet = {
+    quietMs: listQuiet.quietMs,
+    timeoutMs: listQuiet.timeoutMs,
+    waitedMs: listQuiet.waitedMs,
+    measured: listQuiet.measured,
+    timedOut: listQuiet.timedOut,
+    restarts,
+    listCommitsBeforeIdle: listWritesOf(start),
+  };
   await page.waitForTimeout(config.retainedIdleMs);
   const end = await readRetainedIdleSample(electronApp);
   const idle = retainedIdleRates(start, end);
@@ -4137,6 +4318,9 @@ async function runRetainedWorktreesIdle({
     chat,
   });
   if (retainedWork) tasks.extraWork.retained = retainedWork;
+  console.log(
+    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
+  );
   for (const [label, phase] of [
     ['idle', idle],
     ['stale', stale],
@@ -15678,12 +15862,6 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
   };
 }
 
-function pipelineRunCards(page, pipelineName) {
-  return page
-    .locator('[data-testid^="pipeline-run-card-"]')
-    .filter({ hasText: pipelineName });
-}
-
 /** Run cards whose status reads running, from their text contents. */
 export function countRunningPipelineCards(texts) {
   return texts.filter((text) => text.toLowerCase().includes('running')).length;
@@ -15755,7 +15933,7 @@ async function dispatchConcurrentPipelines({ page, config, tasks, cards }) {
       tasks,
       'dispatch_pipeline',
       async () => {
-        await page.getByTestId('pipeline-dispatch-open').click();
+        await pipelineDispatchButton(page).click();
         const modal = page.getByTestId('pipeline-trigger-modal-body');
         await expect(modal).toBeVisible();
         await modal
@@ -15770,16 +15948,20 @@ async function dispatchConcurrentPipelines({ page, config, tasks, cards }) {
         } catch (error) {
           await captureScenarioFailure(error, 'pipeline-dispatch-card', () =>
             page.evaluate(
-              ({ pipelineName, beforeCount }) => {
+              ({ pipelineName, beforeCount, sectionTestId }) => {
                 const modal = document.querySelector(
                   '[data-testid="pipeline-trigger-modal"]',
                 );
                 const run = document.querySelector(
                   '[data-testid="pipeline-trigger-modal-run"]',
                 );
-                const cards = document.querySelectorAll(
-                  '[data-testid^="pipeline-run-card-"]',
+                const section = document.querySelector(
+                  `[data-testid="${sectionTestId}"]`,
                 );
+                const cards =
+                  section?.querySelectorAll(
+                    '[data-testid^="pipeline-run-card-"]',
+                  ) ?? [];
                 const selectedWorktreeIds = [];
                 const selected = document.querySelectorAll(
                   '[data-sidebar-selected-item]',
@@ -15838,6 +16020,7 @@ async function dispatchConcurrentPipelines({ page, config, tasks, cards }) {
                   selectedWorktreeIds,
                   selectedRowLabels,
                   modalOpen: Boolean(modal),
+                  workflowRunsSectionFound: Boolean(section),
                   modalErrors,
                   runDisabled: run?.hasAttribute('disabled') ?? null,
                   runText: run?.textContent?.slice(0, 256) ?? null,
@@ -15851,6 +16034,7 @@ async function dispatchConcurrentPipelines({ page, config, tasks, cards }) {
               {
                 pipelineName: PERFORMANCE_PIPELINE_NAME,
                 beforeCount: before,
+                sectionTestId: WORKFLOW_RUNS_SECTION_TEST_ID,
               },
             ),
           );
@@ -15898,14 +16082,11 @@ async function waitForPipelinesComplete(cards, config) {
 }
 
 async function verifyPerformancePipelineOutput(page, cards) {
-  const executionIds = await cards.evaluateAll((elements) =>
-    elements.map((element) =>
-      (element.getAttribute('data-testid') ?? '').replace(
-        'pipeline-run-card-',
-        '',
-      ),
-    ),
-  );
+  const executionIds = (
+    await cards.evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute('data-testid')),
+    )
+  ).map(pipelineRunExecutionId);
   const states = await page.evaluate(async (ids) => {
     const results = await Promise.all(
       ids.map((executionId) => window.pipelines.getExecution(executionId)),

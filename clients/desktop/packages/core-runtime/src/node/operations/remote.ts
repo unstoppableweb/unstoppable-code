@@ -362,15 +362,48 @@ export class RemoteOperationService implements OperationServicePort {
   }
 
   /**
-   * A lost reply rejects as an unknown outcome, keyed or not: the receipt
-   * can't tell this caller's admission from a concurrent one with the same
-   * key, so the caller decides.
+   * A keyed admission carries a token of its own (CAN-8006). After a lost
+   * reply, one receipt lookup with that token recovers it: a row this
+   * attempt made is its acceptance, so exactly one caller runs the work; a
+   * key another sender holds is in progress, or its recorded outcome. Any
+   * other lookup, and every lost unkeyed admission, rejects as an unknown
+   * outcome, so the caller decides. Nothing is sent again.
    */
   async admit(
     request: Parameters<OperationService['admit']>[0],
   ): ReturnType<OperationService['admit']> {
-    return (await this.instruct('core.operationLedger.admit', { request }))
-      .result;
+    if (!request.receipt)
+      return (await this.instruct('core.operationLedger.admit', { request }))
+        .result;
+    const receipt = { ...request.receipt, attemptToken: randomUUID() };
+    try {
+      return (
+        await this.instruct('core.operationLedger.admit', {
+          request: { ...request, receipt },
+        })
+      ).result;
+    } catch (error) {
+      if (!(error instanceof OperationLedgerOutcomeUnknownError)) throw error;
+      let lookup: Awaited<ReturnType<OperationService['lookupReceipt']>>;
+      try {
+        lookup = await this.lookupReceipt(request.kind, receipt);
+      } catch {
+        throw error;
+      }
+      if (lookup.status === 'in-progress') {
+        if (!lookup.ownAttempt)
+          return { status: 'in-progress', operation: lookup.operation };
+        if (lookup.event)
+          return {
+            status: 'accepted',
+            operation: lookup.operation,
+            event: lookup.event,
+          };
+      }
+      if (lookup.status === 'replay' || lookup.status === 'replay-expired')
+        return lookup;
+      throw error;
+    }
   }
 
   /**
@@ -495,9 +528,24 @@ export class RemoteOperationService implements OperationServicePort {
     kind: string,
     receipt: Parameters<OperationService['lookupReceipt']>[1],
   ): ReturnType<OperationService['lookupReceipt']> {
-    return (
-      await this.read('core.operationLedger.lookupReceipt', { kind, receipt })
-    ).lookup;
+    const { lookup } = await this.read('core.operationLedger.lookupReceipt', {
+      kind,
+      receipt,
+    });
+    switch (lookup.status) {
+      case 'none':
+      case 'key-reused':
+        return { status: lookup.status };
+      case 'in-progress':
+        return {
+          status: 'in-progress',
+          operation: lookup.operation,
+          ownAttempt: lookup.ownAttempt ?? false,
+          ...(lookup.event ? { event: lookup.event } : {}),
+        };
+      default:
+        return { status: lookup.status, operation: lookup.operation };
+    }
   }
 
   async statusBeforeRestart(

@@ -22,6 +22,14 @@ import { listDiscoverableTaskIds, projectChatRow } from './chats-list';
 import { readTaskRuntimeSnapshot } from './runtime-state';
 import { readCommittedTaskSnapshot } from './sources';
 
+/** A task or chat miss under a target whose project or Bot was authorized. */
+export class AuthorizedChatNotFoundError extends DiscoveryError {
+  constructor(message: string) {
+    super('not_found', message);
+    this.name = 'AuthorizedChatNotFoundError';
+  }
+}
+
 /** The canonical transcript scope of one retained chat. */
 export interface ChatReadScope {
   workspaceId: string;
@@ -117,7 +125,7 @@ export async function resolveAuthorizedChat(
     project.type,
   );
   if (!taskIds.includes(address.taskId))
-    throw new DiscoveryError('not_found', 'Task was not found.');
+    throw new AuthorizedChatNotFoundError('Task was not found.');
   const snapshot = await readTaskRuntimeSnapshot(
     project.projectId,
     address.taskId,
@@ -125,7 +133,7 @@ export async function resolveAuthorizedChat(
   const tab = snapshot.tabsFile.tabs.find(
     (candidate) => candidate.id === address.chatId && candidate.kind !== 'file',
   );
-  if (!tab) throw new DiscoveryError('not_found', 'Chat was not found.');
+  if (!tab) throw new AuthorizedChatNotFoundError('Chat was not found.');
   return {
     address: {
       projectId: project.projectId,

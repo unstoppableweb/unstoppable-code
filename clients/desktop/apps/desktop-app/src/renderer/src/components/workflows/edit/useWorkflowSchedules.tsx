@@ -53,8 +53,12 @@ import {
 } from '@canopy/ui-app/workflows';
 import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { automationTrigger } from '@/lib/workflows/library-projection';
+import { workflowScheduleDiscardSnapshot } from '@canopy/desktop-shared/lib/stored-automation-activity';
 import { storedAutomationActivity } from '@/lib/workflows/stored-automation-activity';
-import { useAutomationsStore } from '@/stores/automationsStore';
+import {
+  automationSnapshotRequestRevision,
+  useAutomationsStore,
+} from '@/stores/automationsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { ActivityFormBody } from '../../automations/form/ActivityFormBody';
 import { ScheduleDestinationFields } from './ScheduleDestinationFields';
@@ -79,6 +83,7 @@ import { derivePipelinePreferenceLocator } from '@/lib/pipelinePluginCollections
 import type { AutomationsPageBodyApi } from '../../pages/AutomationsPage';
 import type { PipelinesPageListApi } from '../../pages/PipelinesPage';
 import {
+  savedScheduleOrder,
   useScheduleDrafts,
   type ScheduleDraft,
   type ScheduleDraftSource,
@@ -88,6 +93,23 @@ import { scheduleRunsIn, type ScheduleRunsIn } from '@/lib/scheduleRunsIn';
 // A schedule's model alias that can't run (CAN-5782 follow-up). The row has
 // no model picker, so the fix is the workflow's default, or setting one in
 // its settings when it has none.
+
+export function scheduleInputDefaults(
+  pipeline: Pipeline | null,
+): Record<string, string> {
+  return initializeInputValues(
+    resolvePipelineTriggerInputs(pipeline, scheduleInputTrigger(pipeline))
+      .inputDefs,
+  );
+}
+
+function scheduleFormInputs(state: FormState): Record<string, string> {
+  return Object.fromEntries(
+    state.pipelineInputs
+      .filter((row) => row.key.trim().length > 0)
+      .map((row) => [row.key.trim(), row.value]),
+  );
+}
 
 const USE_WORKFLOW_DEFAULT = "Use the workflow's default";
 
@@ -152,6 +174,13 @@ const AGENT_ORIGIN_DUPLICATE = 'Duplicate the workflow to run it as yours.';
 const AGENT_ORIGIN_SAVE_FIRST =
   'Save your changes, then duplicate the workflow to run it as yours.';
 const NEW_SCHEDULE = 'New schedule';
+const MOVED_SCHEDULE = 'Moved schedule';
+const MOVED_SCHEDULE_KEY_PREFIX = 'moved-schedule-';
+const MOVED_SCHEDULE_DRAFT_NOTICE =
+  'This schedule moved out of this workflow. Copy any edits you want to keep, then remove this draft.';
+const RECOVERED_SCHEDULE_KEY_PREFIX = 'recovered-schedule-';
+const DELETED_SCHEDULE_DRAFT_NOTICE =
+  'This schedule was deleted while it was being saved. Save your edits to create a new schedule.';
 // The Run on field (CAN-6917). Copy beside the strings: these are this
 // surface's reasons, not a UX writing rule.
 const RUN_ON_SAVE_FIRST = 'Save this schedule before choosing where it runs.';
@@ -322,6 +351,7 @@ export interface WorkflowSchedulesApi {
     candidate: Pipeline | null | undefined,
   ) => string | undefined;
   readonly discard: () => void;
+  readonly captureDiscardCheck: () => () => boolean;
   readonly triggers: PipelineTriggerSchedules | undefined;
   /**
    * Adds a new schedule row on a workflow page, recurring or once (the
@@ -347,6 +377,10 @@ export interface WorkflowSchedulesApi {
    * from its last (phase 08): what the steps' `inputs.*` stand for.
    */
   readonly firstScheduleInputs: Readonly<Record<string, string>> | undefined;
+  readonly readSavedSchedule: () => {
+    snapshots: ReturnType<typeof workflowScheduleDiscardSnapshot>[];
+    inputs: Readonly<Record<string, string>> | undefined;
+  };
   /**
    * CAN-7186: the run values of the first schedule as edited, which Save
    * stores, else `firstScheduleInputs`.
@@ -387,6 +421,10 @@ export interface UseWorkflowSchedulesOptions {
   readonly pipelineDirty: boolean;
   /** The schedule an opener asked for, shown expanded (phase 07). */
   readonly focusScheduleId?: string;
+  readonly createError?: {
+    readonly activityId: string;
+    readonly message: string;
+  };
   /**
    * Whether the Trigger section, where the schedule rows' forms are, is on
    * screen. The shell keeps a visited section mounted, hidden: a hidden
@@ -407,6 +445,7 @@ export function useWorkflowSchedules({
   onDeleteWorkflow,
   pipelineDirty,
   focusScheduleId,
+  createError,
   triggerShown = true,
 }: UseWorkflowSchedulesOptions): WorkflowSchedulesApi {
   const projects = useProjectsStore((s) => s.projects);
@@ -429,36 +468,121 @@ export function useWorkflowSchedules({
     records.some((record) => record.ownedPipeline?.agentGranted === true);
 
   // New rows not saved yet, keyed by their own key.
-  const [newRows, setNewRows] = useState<
-    readonly { key: string; initial: FormState }[]
-  >([]);
+  const [newRows, setNewRows] = useState<readonly ScheduleDraftSource[]>([]);
   const nextKey = useRef(0);
-  // A new row's edits made while its create was in flight, by the record it
-  // became; handed to that record's draft once.
-  const carriedRef = useRef(new Map<string, FormState>());
+  const rowEditRevisionRef = useRef(0);
+  // Transfer edits made during create and any refusal when the saved row arrives.
+  const carriedRef = useRef(
+    new Map<
+      string,
+      { pending: FormState | undefined; message: string | undefined }
+    >(),
+  );
+  // Discard clears drafts, but a create receipt is saved until the list catches up.
+  const createdReceiptsRef = useRef(
+    new Map<
+      string,
+      { activity: ScheduledActivity; requestedThrough: number; key: string }
+    >(),
+  );
+  const appliedSnapshotRevision = useAutomationsStore(
+    (store) => store.appliedSnapshotRevision,
+  );
+  const hydrate = useAutomationsStore((store) => store.hydrate);
+  const [awaitingKeys, setAwaitingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [expandedKey, setExpandedKey] = useState<string | null>(
+    focusScheduleId ?? null,
+  );
+  const recoveredSchedule = useCallback(
+    (pending: FormState, moved = false): ScheduleDraftSource => {
+      nextKey.current += 1;
+      const prefix = moved
+        ? MOVED_SCHEDULE_KEY_PREFIX
+        : RECOVERED_SCHEDULE_KEY_PREFIX;
+      return {
+        key: `${prefix}${String(nextKey.current)}`,
+        activity: null,
+        initial: { ...pending, artifactRepublishStored: undefined },
+        initialError: {
+          message: moved
+            ? MOVED_SCHEDULE_DRAFT_NOTICE
+            : DELETED_SCHEDULE_DRAFT_NOTICE,
+          section: 'trigger',
+        },
+      };
+    },
+    [],
+  );
   const sources = useMemo(
     (): ScheduleDraftSource[] => [
-      ...records.map((activity) => {
-        const pending = carriedRef.current.get(activity.id);
+      ...[
+        ...records,
+        ...[...createdReceiptsRef.current.values()]
+          .filter(({ key }) => awaitingKeys.has(key))
+          .map(({ activity }) => activity)
+          .filter(
+            (activity) => !records.some((record) => record.id === activity.id),
+          ),
+      ].map((activity): ScheduleDraftSource => {
+        const receipt = createdReceiptsRef.current.get(activity.id);
+        const newerReceipt =
+          receipt !== undefined &&
+          savedScheduleOrder(activity, receipt.activity) < 0
+            ? receipt
+            : undefined;
+        const carried = carriedRef.current.get(activity.id);
+        const message =
+          carried?.message ??
+          (createError?.activityId === activity.id
+            ? createError.message
+            : undefined);
         return {
           key: activity.id,
-          activity,
+          activity: newerReceipt?.activity ?? activity,
           stored: true,
-          ...(pending ? { pending } : {}),
+          ...(carried?.pending ? { pending: carried.pending } : {}),
+          ...(message !== undefined
+            ? {
+                initialError: {
+                  message,
+                  section: 'trigger',
+                },
+              }
+            : {}),
         };
       }),
-      ...newRows.map((row) => ({
-        key: row.key,
-        activity: null,
-        initial: row.initial,
-      })),
+      ...newRows,
     ],
-    [newRows, records],
+    // A receipt can arrive while the schedule list still has the same snapshot.
+    [awaitingKeys, newRows, records, createError],
   );
   const drafts = useScheduleDrafts({
     sources,
-    onCreated: (key, activity, pending) => {
-      if (pending) carriedRef.current.set(activity.id, pending);
+    onCreateDeleted: (key, pending) => {
+      const replacement = pending && recoveredSchedule(pending);
+      setNewRows((rows) =>
+        rows.flatMap((row) =>
+          row.key !== key ? [row] : replacement ? [replacement] : [],
+        ),
+      );
+      setExpandedKey((expanded) =>
+        expanded === key ? (replacement?.key ?? null) : expanded,
+      );
+    },
+    onCreated: (key, activity, pending, message) => {
+      const listed = records.find((record) => record.id === activity.id);
+      if (listed === undefined || savedScheduleOrder(listed, activity) < 0) {
+        createdReceiptsRef.current.set(activity.id, {
+          activity,
+          requestedThrough: automationSnapshotRequestRevision(),
+          key,
+        });
+        void hydrate();
+      }
+      if (pending !== undefined || message !== undefined)
+        carriedRef.current.set(activity.id, { pending, message });
       // The row stays, read-only, until its record is listed: until then
       // the page still counts as unsaved and Save can't report its edits
       // as written.
@@ -473,30 +597,74 @@ export function useWorkflowSchedules({
   const awaitingRef = useRef(
     new Map<string, { id: string; pending: boolean }>(),
   );
-  const [awaitingKeys, setAwaitingKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const isAwaiting = useCallback(
+    (key: string): boolean =>
+      awaitingRef.current.has(key) || createdReceiptsRef.current.has(key),
+    [],
   );
-  // Once its record is listed, a created row goes, and carried edits are
-  // spent: the record's draft has taken them.
+  const { current: currentDrafts } = drafts;
+  // Listed records take their carried edits. An authoritative omission
+  // leaves those edits in a new draft.
   useEffect(() => {
     const listed = (id: string): boolean =>
       records.some((record) => record.id === id);
-    for (const id of carriedRef.current.keys())
-      if (listed(id)) carriedRef.current.delete(id);
-    const gone = [...awaitingRef.current].filter(([, { id }]) => listed(id));
+    const settled = new Set<string>();
+    for (const [
+      id,
+      { activity, requestedThrough },
+    ] of createdReceiptsRef.current) {
+      const record = records.find((entry) => entry.id === id);
+      if (
+        record
+          ? savedScheduleOrder(record, activity) >= 0
+          : appliedSnapshotRevision > requestedThrough
+      ) {
+        createdReceiptsRef.current.delete(id);
+        settled.add(id);
+      }
+    }
+    const gone = [...awaitingRef.current].filter(
+      ([, { id }]) =>
+        settled.has(id) || (listed(id) && !createdReceiptsRef.current.has(id)),
+    );
+    const recovered = new Map<string, ScheduleDraftSource>();
+    for (const [key, { id }] of gone) {
+      awaitingRef.current.delete(key);
+      const savedDraft = currentDrafts().find((draft) => draft.key === id);
+      const pending = savedDraft?.dirty
+        ? { ...savedDraft.state, mode: 'create' as const, id: undefined }
+        : undefined;
+      carriedRef.current.delete(id);
+      if (!listed(id) && pending) {
+        const moved = automations.activities.some(
+          (activity) => activity.id === id,
+        );
+        recovered.set(key, recoveredSchedule(pending, moved));
+      }
+    }
     if (gone.length === 0) return;
-    for (const [key] of gone) awaitingRef.current.delete(key);
     const goneKeys = new Set(gone.map(([key]) => key));
-    setNewRows((rows) => rows.filter((row) => !goneKeys.has(row.key)));
+    setNewRows((rows) =>
+      rows.flatMap((row) => {
+        const replacement = recovered.get(row.key);
+        return replacement ? [replacement] : goneKeys.has(row.key) ? [] : [row];
+      }),
+    );
+    if (recovered.size > 0)
+      setExpandedKey((key) => (key ? (recovered.get(key)?.key ?? key) : key));
     setAwaitingKeys((keys) => {
       const next = new Set(keys);
       for (const key of goneKeys) next.delete(key);
       return next;
     });
-  }, [records]);
-  const [expandedKey, setExpandedKey] = useState<string | null>(
-    focusScheduleId ?? null,
-  );
+  }, [
+    appliedSnapshotRevision,
+    automations.activities,
+    awaitingKeys,
+    currentDrafts,
+    records,
+    recoveredSchedule,
+  ]);
   // A later open of another schedule on this page expands that one.
   const [focusedId, setFocusedId] = useState(focusScheduleId);
   if (focusScheduleId !== focusedId) {
@@ -626,6 +794,7 @@ export function useWorkflowSchedules({
     (candidate: Pipeline | null | undefined): string | undefined => {
       const ran = candidate ?? pipeline;
       for (const draft of drafts.current()) {
+        if (draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX)) continue;
         const state = drafts.latest(draft.key);
         if (state === undefined) continue;
         const values = new Map(
@@ -649,7 +818,12 @@ export function useWorkflowSchedules({
         runAliases(ran).length > 0 ? await loadMachinePreferences() : {};
       const pending: Record<string, Record<string, string>> = {};
       for (const draft of drafts.current()) {
-        if (!draft.dirty || draft.activity === null) continue;
+        if (
+          !draft.dirty ||
+          draft.activity === null ||
+          createdReceiptsRef.current.has(draft.key)
+        )
+          continue;
         const state = drafts.latest(draft.key);
         // A draft Save won't write (refused above, or a form its write
         // rejects, such as an invalid cron) keeps its stored inputs for the
@@ -684,6 +858,7 @@ export function useWorkflowSchedules({
     }: WorkflowSchedulesSaveOptions = {}): Promise<WorkflowSchedulesSaveResult> => {
       const scheduleName = savedName ?? name;
       const generation = saveGenerationRef.current;
+      const startingKeys = new Set(drafts.current().map((draft) => draft.key));
       setRowError(null);
       // The pipeline the schedules run.
       const ran = savedPipeline ?? pipeline;
@@ -708,10 +883,14 @@ export function useWorkflowSchedules({
         failed.add(key);
         if (firstFailure !== undefined) return;
         if (rowError) setRowError({ key, ...rowError });
-        // The schedule shows `rowError`, or the error its own save left.
-        const shown =
-          rowError?.message ??
-          drafts.current().find((entry) => entry.key === key)?.error?.message;
+        // The schedule shows `rowError`, or the error its own save left. A
+        // schedule removed meanwhile shows nothing, so the page reports it.
+        const draft = drafts.current().find((entry) => entry.key === key);
+        if (draft === undefined) {
+          firstFailure = result;
+          return;
+        }
+        const shown = rowError?.message ?? draft.error?.message;
         firstFailure =
           shown !== undefined && shown === result.message
             ? { ok: false, message: shown, onSchedule: true }
@@ -721,15 +900,24 @@ export function useWorkflowSchedules({
       // Read the drafts as they are now, again after each pass: a schedule
       // edited while the pipeline saved is saved too, never skipped.
       for (let pass = 0; pass < 3; pass += 1) {
-        const pending = drafts
-          .current()
-          .filter(
-            (draft) =>
-              (draft.dirty || draft.activity === null) &&
-              !failed.has(draft.key),
-          );
+        const pending = drafts.current().filter(
+          (draft) =>
+            (draft.dirty || draft.activity === null) &&
+            !createdReceiptsRef.current.has(draft.key) &&
+            // Recreating a deleted schedule takes a separate Save.
+            (!draft.key.startsWith(RECOVERED_SCHEDULE_KEY_PREFIX) ||
+              startingKeys.has(draft.key)) &&
+            !failed.has(draft.key),
+        );
         if (pending.length === 0) break;
         for (const draft of pending) {
+          if (draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX)) {
+            fail(draft.key, {
+              ok: false,
+              message: MOVED_SCHEDULE_DRAFT_NOTICE,
+            });
+            continue;
+          }
           // A schedule takes the workflow's name; the Trigger tab never edits
           // it, so a draft's copy may predate a rename saved just before.
           // Only the name changes: edits made meanwhile stay.
@@ -759,6 +947,7 @@ export function useWorkflowSchedules({
           if (saveGenerationRef.current !== generation) return { ok: false };
           const refused = check?.();
           if (refused) return refused;
+          if (createdReceiptsRef.current.has(draft.key)) continue;
           const saved = await drafts.save(draft.key);
           if (!saved.ok) fail(draft.key, saved);
         }
@@ -769,7 +958,8 @@ export function useWorkflowSchedules({
       const carriedUnlisted = [...awaitingRef.current.values()].some(
         (entry) => entry.pending,
       );
-      return carriedUnlisted || drafts.current().some((draft) => draft.dirty)
+      return carriedUnlisted ||
+        drafts.current().some((draft) => draft.dirty || draft.activity === null)
         ? {
             ok: false,
             message:
@@ -780,13 +970,31 @@ export function useWorkflowSchedules({
     [draftRefusal, drafts, loadMachinePreferences, name, pipeline],
   );
 
-  const { discard: discardDrafts } = drafts;
+  const { discard: discardDrafts, captureDiscardCheck: captureDraftCheck } =
+    drafts;
+  const captureDiscardCheck = useCallback((): (() => boolean) => {
+    const rowsRevision = rowEditRevisionRef.current;
+    const draftsUnchanged = captureDraftCheck();
+    return (): boolean =>
+      rowsRevision === rowEditRevisionRef.current && draftsUnchanged();
+  }, [captureDraftCheck]);
   const discard = useCallback((): void => {
     saveGenerationRef.current += 1;
+    carriedRef.current.clear();
+    for (const [key, entry] of awaitingRef.current)
+      awaitingRef.current.set(key, { ...entry, pending: false });
     discardDrafts();
     setNewRows([]);
+    setExpandedKey((key) => {
+      if (key === null) return null;
+      const id = awaitingRef.current.get(key)?.id ?? key;
+      return records.some((record) => record.id === id) ||
+        createdReceiptsRef.current.has(id)
+        ? id
+        : null;
+    });
     setRowError(null);
-  }, [discardDrafts]);
+  }, [discardDrafts, records]);
 
   /**
    * Adds a schedule row. `copy` is the Trigger tab's Add: the first
@@ -797,6 +1005,7 @@ export function useWorkflowSchedules({
   const addRow = useCallback(
     (kind: 'copy' | 'schedule' | 'once'): void => {
       if (!info) return;
+      rowEditRevisionRef.current += 1;
       nextKey.current += 1;
       const key = `new-schedule-${String(nextKey.current)}`;
       const copied = newScheduleState(
@@ -823,7 +1032,7 @@ export function useWorkflowSchedules({
                 oneTimeTime: '',
               }
             : copied;
-      setNewRows((rows) => [...rows, { key, initial }]);
+      setNewRows((rows) => [...rows, { key, activity: null, initial }]);
       setExpandedKey(key);
     },
     [defaults, info, name, records, workflowPage],
@@ -865,6 +1074,7 @@ export function useWorkflowSchedules({
   const removeSchedule = useCallback(
     async (draft: ScheduleDraft): Promise<void> => {
       if (draft.activity === null) {
+        rowEditRevisionRef.current += 1;
         setNewRows((rows) => rows.filter((row) => row.key !== draft.key));
         return;
       }
@@ -1056,7 +1266,7 @@ export function useWorkflowSchedules({
         </>
       );
       // Saved, and its record not listed yet: nothing to edit here.
-      if (awaitingKeys.has(draft.key))
+      if (isAwaiting(draft.key))
         return <p className="text-xs fg-tertiary">{SAVING_SCHEDULE}</p>;
       const resetAliasId =
         rowError?.key === draft.key ? rowError.resetAliasId : undefined;
@@ -1143,13 +1353,13 @@ export function useWorkflowSchedules({
     },
     [
       automations,
-      awaitingKeys,
       botInputs,
       cloudRuns,
       declared,
       drafts,
       duplicateSchedule,
       info?.scopes,
+      isAwaiting,
       move,
       moves,
       onDeleteWorkflow,
@@ -1165,9 +1375,22 @@ export function useWorkflowSchedules({
 
   // The page's Duplicate copies the saved workflow, never the draft.
   const unsaved = pipelineDirty || drafts.dirty || newRows.length > 0;
+  // Keep the saved draft under its record ID while the temporary row is
+  // visible. Discard drops the temporary row and reveals the saved record.
+  const visibleDrafts = useMemo(
+    () =>
+      drafts.drafts.filter((draft) => {
+        const receipt = createdReceiptsRef.current.get(draft.key);
+        return (
+          receipt === undefined ||
+          !newRows.some((row) => row.key === receipt.key)
+        );
+      }),
+    [drafts.drafts, newRows],
+  );
   const rows = useMemo(
     (): PipelineTriggerScheduleRow[] =>
-      drafts.drafts.map((draft) => {
+      visibleDrafts.map((draft) => {
         const { activity } = draft;
         const agentOrigin = workflowScheduleAgentNotice(
           activity?.workflowSchedule,
@@ -1214,7 +1437,9 @@ export function useWorkflowSchedules({
           key: draft.key,
           summary:
             activity === null
-              ? NEW_SCHEDULE
+              ? draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX)
+                ? MOVED_SCHEDULE
+                : NEW_SCHEDULE
               : automationTrigger(activity, undefined).text,
           enabled: draft.state.enabled,
           ...(activity?.executionLocation === 'cloud'
@@ -1223,7 +1448,7 @@ export function useWorkflowSchedules({
           busy:
             draft.saving ||
             draft.deleting ||
-            awaitingKeys.has(draft.key) ||
+            isAwaiting(draft.key) ||
             (activity !== null && moves.get(activity.id)?.busy === true),
           dirty: draft.dirty || activity === null,
           ...(rowError?.key === draft.key
@@ -1246,14 +1471,7 @@ export function useWorkflowSchedules({
             : {}),
         };
       }),
-    [
-      awaitingKeys,
-      drafts.drafts,
-      moves,
-      onDuplicateWorkflow,
-      rowError,
-      unsaved,
-    ],
+    [isAwaiting, visibleDrafts, moves, onDuplicateWorkflow, rowError, unsaved],
   );
 
   const { toggle } = drafts;
@@ -1262,22 +1480,79 @@ export function useWorkflowSchedules({
         rows,
         expandedKey,
         onExpand: setExpandedKey,
-        onToggle: (row, next): void => toggle(row.key, next),
+        onToggle: (row, next): void => {
+          if (!isAwaiting(row.key)) toggle(row.key, next);
+        },
         renderBody,
         onAdd: addRecurring,
       }
     : undefined;
 
-  const firstScheduleInputs = useMemo(() => {
-    const first = records[0];
+  const savedRecords = (): ScheduledActivity[] => {
+    const listedIds = new Set(records.map(({ id }) => id));
+    const unlisted = [...createdReceiptsRef.current.values()]
+      .filter(({ activity, requestedThrough }) => {
+        if (
+          listedIds.has(activity.id) ||
+          appliedSnapshotRevision > requestedThrough
+        )
+          return false;
+        const { action } = storedAutomationActivity(activity);
+        return (
+          action.type === 'worktree_pipeline' &&
+          action.pipelineSource === 'user' &&
+          action.pipelineId === pipelineId
+        );
+      })
+      .map(({ activity }) => activity);
+    return [
+      ...records.map((record) => {
+        const receipt = createdReceiptsRef.current.get(record.id)?.activity;
+        return receipt && savedScheduleOrder(record, receipt) < 0
+          ? receipt
+          : record;
+      }),
+      ...unlisted,
+    ];
+  };
+  const inputsOf = (
+    first: ScheduledActivity | undefined,
+  ): Readonly<Record<string, string>> | undefined => {
     if (first === undefined) return workflowPage?.lastScheduleValues?.inputs;
     const { action } = storedAutomationActivity(first);
     return action.type === 'worktree_pipeline' ? action.inputs : undefined;
-  }, [records, workflowPage]);
+  };
+  const firstScheduleInputs = inputsOf(savedRecords()[0]);
+  const { readSaved } = drafts;
+  const readSavedSchedule: WorkflowSchedulesApi['readSavedSchedule'] = () => {
+    const draftsById = readSaved();
+    const saved = savedRecords().map((record) => {
+      const draft = draftsById.get(record.id);
+      return draft && savedScheduleOrder(draft.activity, record) >= 0
+        ? draft
+        : { activity: record, form: undefined };
+    });
+    const [first] = saved;
+    return {
+      snapshots: saved.map(({ activity }) =>
+        workflowScheduleDiscardSnapshot(activity),
+      ),
+      inputs:
+        first?.form === undefined
+          ? inputsOf(first?.activity)
+          : scheduleFormInputs(first.form),
+    };
+  };
 
   // CAN-7186: what Save stores, kept by content so a re-render that copies
   // the drafts unchanged reads nothing again.
-  const draftStates = drafts.drafts.map((draft) => draft.state);
+  const draftStates = drafts.drafts
+    .filter(
+      (draft) =>
+        !awaitingKeys.has(draft.key) &&
+        !draft.key.startsWith(MOVED_SCHEDULE_KEY_PREFIX),
+    )
+    .map((draft) => draft.state);
   const editedKey = JSON.stringify([
     draftStates[0]?.pipelineInputs ?? null,
     draftStates.map((state) => [
@@ -1291,13 +1566,7 @@ export function useWorkflowSchedules({
   // A schedule's run takes the workflow's declared defaults under the
   // values it stores, so a draft that clears them reads the defaults.
   const declaredDefaults = useMemo(
-    () =>
-      initializeInputValues(
-        resolvePipelineTriggerInputs(
-          sendAsPipeline,
-          scheduleInputTrigger(sendAsPipeline),
-        ).inputDefs,
-      ),
+    () => scheduleInputDefaults(sendAsPipeline),
     [sendAsPipeline],
   );
   const editedFirstScheduleInputs = useMemo(() => {
@@ -1306,11 +1575,7 @@ export function useWorkflowSchedules({
       ...declaredDefaults,
       ...(first === undefined
         ? firstScheduleInputs
-        : Object.fromEntries(
-            first.pipelineInputs
-              .filter((row) => row.key.trim().length > 0)
-              .map((row) => [row.key.trim(), row.value]),
-          )),
+        : scheduleFormInputs(first)),
     };
   }, [edited, firstScheduleInputs, declaredDefaults]);
   const editedCollectionOverrides = useMemo(() => {
@@ -1323,22 +1588,23 @@ export function useWorkflowSchedules({
 
   const scheduleForm = useCallback(
     (key: string) => {
-      const draft = drafts.drafts.find((candidate) => candidate.key === key);
+      const draft = visibleDrafts.find((candidate) => candidate.key === key);
       if (draft === undefined) return undefined;
       const activity = draft.activity;
       return {
         state: draft.state,
-        saving: draft.saving,
+        saving: draft.saving || isAwaiting(key),
         // Where it runs, unknown while a move between them is in flight.
         runsIn: scheduleRunsIn(
           activity,
           activity !== null && moves.get(activity.id)?.busy === true,
         ),
-        change: (next: FormState): void =>
-          drafts.change(key, next, { origin: 'user' }),
+        change: (next: FormState): void => {
+          if (!isAwaiting(key)) drafts.change(key, next, { origin: 'user' });
+        },
       };
     },
-    [drafts, moves],
+    [drafts, isAwaiting, moves, visibleDrafts],
   );
 
   return {
@@ -1351,10 +1617,12 @@ export function useWorkflowSchedules({
     pendingScheduleInputs,
     botGroupRefusal,
     discard,
+    captureDiscardCheck,
     triggers,
     addSchedule,
     scheduleForm,
     firstScheduleInputs,
+    readSavedSchedule,
     editedFirstScheduleInputs,
     editedCollectionOverrides,
   };

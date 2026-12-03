@@ -5,12 +5,20 @@ import { isWellFormedText } from './canonical-encoding';
 import { withVaultSubkey, type VaultSubkeys } from './vault-keys';
 
 export const MIGRATION_IMPORT_PREFIX = 'copilot-migration:';
+/** Copilot's journal keeps its original row, MAC domain and import keys. */
+export const COPILOT_MIGRATION_SLOT = 'copilot-account';
+/** Import keys for every other slot name the slot, so no two slots share one. */
+export function migrationImportPrefix(slot: string): string {
+  return slot === COPILOT_MIGRATION_SLOT
+    ? MIGRATION_IMPORT_PREFIX
+    : `migration:${slot}:`;
+}
 export interface MigrationIdentity {
   readonly brand: string;
   readonly build: string;
   readonly sourceFlavor: string;
   readonly sourceMode: string;
-  readonly slot: 'copilot-account';
+  readonly slot: string;
   readonly generation: string;
 }
 export interface MigrationUseReceipt {
@@ -94,7 +102,10 @@ function array(value: unknown): unknown[] {
   if (!Array.isArray(value) || value.length > 1024) return invalidMigration();
   return value;
 }
-export function migrationIdentity(value: unknown): MigrationIdentity {
+export function migrationIdentity(
+  value: unknown,
+  slot: string = COPILOT_MIGRATION_SLOT,
+): MigrationIdentity {
   const row = object(value, [
     'brand',
     'build',
@@ -108,7 +119,7 @@ export function migrationIdentity(value: unknown): MigrationIdentity {
     build: text(row.build),
     sourceFlavor: text(row.sourceFlavor),
     sourceMode: text(row.sourceMode),
-    slot: choice(row.slot, ['copilot-account']),
+    slot: choice(row.slot, [slot]),
     generation: text(row.generation),
   };
 }
@@ -130,7 +141,11 @@ export function migrationUse(value: unknown): MigrationUseReceipt {
     ...(hasProvenance ? { provenance: text(row.provenance) } : {}),
   };
 }
-function attempt(value: unknown, vaultId: string): MigrationAttempt {
+function attempt(
+  value: unknown,
+  vaultId: string,
+  slot: string,
+): MigrationAttempt {
   const row = object(value, [
     'id',
     'identity',
@@ -177,7 +192,7 @@ function attempt(value: unknown, vaultId: string): MigrationAttempt {
   }
   const parsed: MigrationAttempt = {
     id: text(row.id),
-    identity: migrationIdentity(row.identity),
+    identity: migrationIdentity(row.identity, slot),
     epoch: uint(row.epoch),
     state: choice(row.state, [
       'not_started',
@@ -211,7 +226,12 @@ function attempt(value: unknown, vaultId: string): MigrationAttempt {
     (parsed.disposition !== 'prepared' &&
       parsed.disposition !== 'cancelled' &&
       destination === null) ||
-    (parsed.state !== 'not_started' && destination?.importRevision !== 0) ||
+    // Copilot imports only create; a copy slot's later generation replaces at
+    // N+1, which storage checks against the import intent's own outcome.
+    (parsed.state !== 'not_started' &&
+      (slot === COPILOT_MIGRATION_SLOT
+        ? destination?.importRevision !== 0
+        : (destination?.importRevision ?? null) === null)) ||
     (parsed.state !== 'not_started' &&
       !['committed', 'cancelled'].includes(parsed.disposition)) ||
     (parsed.state === 'verified' || parsed.state === 'legacy_deleted') !==
@@ -232,6 +252,7 @@ function attempt(value: unknown, vaultId: string): MigrationAttempt {
 export function migrationJournal(
   value: unknown,
   vaultId: string,
+  slot: string = COPILOT_MIGRATION_SLOT,
 ): MigrationJournal {
   const row = object(value, [
     'version',
@@ -251,7 +272,7 @@ export function migrationJournal(
       attemptId: head.attemptId === null ? null : text(head.attemptId),
       authority: choice(head.authority, ['fenced', 'vault', 'cleared']),
     },
-    attempts: array(row.attempts).map((value) => attempt(value, vaultId)),
+    attempts: array(row.attempts).map((value) => attempt(value, vaultId, slot)),
   };
   const ids = new Set(parsed.attempts.map((item) => item.id));
   const generations = new Set(
@@ -283,24 +304,31 @@ export function migrationJournal(
     return invalidMigration();
   return parsed;
 }
-function mac(keys: VaultSubkeys, payload: string): Buffer {
+function mac(keys: VaultSubkeys, payload: string, slot: string): Buffer {
+  // Binding the slot stops one slot's row authenticating as another's.
+  const domain =
+    slot === COPILOT_MIGRATION_SLOT
+      ? 'canopy/vault/copilot-migration/v1\0'
+      : `canopy/vault/slot-migration/v1\0${slot}\0`;
   return withVaultSubkey(keys, 'receipt', (key) =>
-    createHmac('sha256', key)
-      .update('canopy/vault/copilot-migration/v1\0')
-      .update(payload, 'utf8')
-      .digest(),
+    createHmac('sha256', key).update(domain).update(payload, 'utf8').digest(),
   );
 }
 export function encodeMigrationJournal(
   keys: VaultSubkeys,
   journal: MigrationJournal,
+  slot: string = COPILOT_MIGRATION_SLOT,
 ): string {
-  const payload = JSON.stringify(migrationJournal(journal, keys.vaultId));
-  return JSON.stringify({ payload, mac: mac(keys, payload).toString('hex') });
+  const payload = JSON.stringify(migrationJournal(journal, keys.vaultId, slot));
+  return JSON.stringify({
+    payload,
+    mac: mac(keys, payload, slot).toString('hex'),
+  });
 }
 export function decodeMigrationJournal(
   keys: VaultSubkeys,
   stored: string,
+  slot: string = COPILOT_MIGRATION_SLOT,
 ): MigrationJournal {
   if (stored.length > 1_048_576) return invalidMigration();
   try {
@@ -313,12 +341,12 @@ export function decodeMigrationJournal(
       return invalidMigration();
     if (
       !timingSafeEqual(
-        mac(keys, envelope.payload),
+        mac(keys, envelope.payload, slot),
         Buffer.from(envelope.mac, 'hex'),
       )
     )
       return invalidMigration();
-    return migrationJournal(JSON.parse(envelope.payload), keys.vaultId);
+    return migrationJournal(JSON.parse(envelope.payload), keys.vaultId, slot);
   } catch {
     return invalidMigration();
   }

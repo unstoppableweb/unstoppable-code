@@ -83,7 +83,6 @@ export function HeaderGalleryRow({
         <WorktreeTopBar
           projectId={HEADER_STATE_GALLERY_PROJECT_ID}
           worktreeId={worktreeId}
-          viewMode="list"
           viewModeReady
           pinnedActions={pinnedActions}
         />

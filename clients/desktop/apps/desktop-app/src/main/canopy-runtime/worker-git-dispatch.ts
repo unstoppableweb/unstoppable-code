@@ -67,7 +67,9 @@ import {
   type WorktreeTargetIds,
 } from '../lib/resolve-worktree';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
+import { assertMemberCheckoutIdentity } from '../lib/member-checkout-identity';
 import { findRecordedRepository } from '../lib/workspace-recorded-repo';
+import { remoteUrlOfRemoteOrigin } from '../lib/github-remote-origin';
 import {
   checkUnrecordedWorktreeHealth,
   completeWorktreeHealthCheck,
@@ -273,12 +275,33 @@ export async function getGitExecutableStatus(
  * `repo:get-remote-url` for a validated absolute path. A path a workspace
  * records is read through `worker.git.remote.get`; an absent origin and every
  * failure at that path answer `null`, as the direct read did.
+ * A caller that needs only the endpoint (`github:resolve-pull-request`,
+ * CAN-4729) passes the daemon Git route: a recorded path the route selects
+ * answers the daemon's network endpoint, and a failed read there answers
+ * `null`. The daemon withholds a local remote's URL, so main reads it here.
  */
 export async function readRepositoryRemoteUrl(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
   repoPath: string,
+  endpointRoute?: GitReadRouteRequest,
 ): Promise<GetRemoteUrlResponse> {
+  if (endpointRoute) {
+    const routed = await readRoutedRepositoryRemote(
+      caller,
+      repoPath,
+      endpointRoute,
+    ).catch(() => undefined);
+    if (routed === undefined) return { remoteUrl: null };
+    if (
+      routed !== null &&
+      !(
+        routed.origin.state === 'configured' &&
+        routed.origin.endpoint.kind === 'local'
+      )
+    )
+      return { remoteUrl: remoteUrlOfRemoteOrigin(routed.origin) };
+  }
   const recorded = await findRecordedRepository(repoPath).catch(() => null);
   if (recorded) {
     const location: GitRemoteLocation = {};
@@ -309,6 +332,33 @@ export async function readRepositoryRemoteUrl(
   // Capability-exception debt (CAN-5135 D3): a path no workspace records has
   // no scope to name, so it keeps the direct read.
   return { remoteUrl: await getRemoteUrl(repoPath) };
+}
+
+/**
+ * The daemon's `origin` for a recorded path, for the GitHub slug (CAN-4729):
+ * `null` for a path no workspace records or a request the route keeps in
+ * process. The slug needs only the endpoint, so the canonical answer serves
+ * it where `repo:get-remote-url` needs the URL as Git printed it.
+ */
+export async function readRoutedRepositoryRemote(
+  caller: CanopyCallerDescriptor,
+  repoPath: string,
+  routing: GitReadRouteRequest,
+): Promise<WorkerGitRemoteGetResult | null> {
+  const recorded = await findRecordedRepository(repoPath).catch(() => null);
+  if (!recorded) return null;
+  return routing.route.remoteGet(
+    {
+      scope: {
+        workspaceId: recorded.workspaceId,
+        ...(recorded.repoId === undefined ? {} : { repoId: recorded.repoId }),
+      },
+      repository: { kind: 'recorded' },
+    },
+    { caller: gitReadCaller(caller) },
+    routing,
+    () => Promise.resolve(null),
+  );
 }
 
 /**
@@ -589,7 +639,9 @@ async function resolveDirectBranchCheckout(
     request.worktreeId,
   );
   await guardBotEntry(projectId);
-  return resolveWorktreeRepoPath(request);
+  const checkout = resolveWorktreeRepoPath(request);
+  await assertMemberCheckoutIdentity(checkout, request.repoId);
+  return checkout;
 }
 
 /**

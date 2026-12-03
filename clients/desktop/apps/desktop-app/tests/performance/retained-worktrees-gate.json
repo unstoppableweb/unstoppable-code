@@ -16,6 +16,11 @@
       "metric": "focus.perEvent.recoveryListReads",
       "above": 1,
       "reason": "More than one archive recovery list read per focus reopens CAN-6934."
+    },
+    {
+      "metric": "idle.listCommits",
+      "above": 0,
+      "reason": "The fixture is settled and the idle window opens once list writes are quiet, so any worktree list write while idle is new steady idle work (CAN-8628)."
     }
   ],
   "matched": {
@@ -49,51 +54,48 @@
       }
     ],
     "baseline": {
-      "recordedOn": "2026-11-17",
-      "measuredOn": "2026-11-17",
-      "commit": "685feee56b969178541bbb68ddac29d051c4bed1",
-      "side": "baseline",
-      "pairedCommit": "c21f572bb224a0c7f582ad9f494b0166bcffde7f",
-      "run": "44187923537",
+      "recordedOn": "2026-12-01",
+      "measuredOn": "2026-12-01",
+      "commit": "6e576f5ad5db74c7fd290a05db4488cc0dee3385",
       "host": "darwin-arm64 Apple M2 Pro (Virtual)",
-      "note": "hosted macOS runner (macos-26), PR #9928's first matched run; local computer-A A/A runs were stopped by the memory guard",
+      "note": "hosted macOS runner (macos-26), dispatch run 46761447364",
       "samplesPerSide": 5,
       "verdict": "inconclusive",
       "signals": {
         "mainCpuIdlePercent": {
           "baseline": {
-            "p50": 13.03,
-            "p75": 14.508,
-            "max": 14.627
+            "p50": 5.509,
+            "p75": 5.904,
+            "max": 6.12
           },
           "candidate": {
-            "p50": 10.105,
-            "p75": 12.234,
-            "max": 14.703
+            "p50": 5.812,
+            "p75": 6.271,
+            "max": 6.569
           }
         },
         "w5MetadataReadsAndCapturesPerSecond": {
           "baseline": {
-            "p50": 14.965,
-            "p75": 17.362,
-            "max": 18.961
+            "p50": 2.367,
+            "p75": 2.367,
+            "max": 2.416
           },
           "candidate": {
-            "p50": 5.531,
-            "p75": 14.297,
-            "max": 21.397
+            "p50": 2.367,
+            "p75": 2.416,
+            "max": 3.5
           }
         },
         "worktreeListCommitsPerMinute": {
           "baseline": {
-            "p50": 57.99,
-            "p75": 78.97,
-            "max": 83.98
+            "p50": 0,
+            "p75": 0,
+            "max": 0
           },
           "candidate": {
-            "p50": 4,
-            "p75": 67.99,
-            "max": 105.99
+            "p50": 0,
+            "p75": 0,
+            "max": 0
           }
         }
       }

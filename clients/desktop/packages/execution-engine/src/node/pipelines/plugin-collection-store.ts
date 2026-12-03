@@ -15,7 +15,10 @@ import {
   ensurePrivateLockDirectory,
   withOwnerLockFile,
 } from '@canopy/execution-engine/node/lib/owner-lock-file';
-import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import {
+  isChatTabPluginSelections,
+  normalizePluginSelections,
+} from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type { ChatTabPluginSelections } from '@canopy/execution-engine/execution-types';
 import type {
   PipelineModelAliasPreference,
@@ -384,7 +387,46 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-function parsePreferencesFile(text: string): PreferencesFileRead {
+function readableWorkflowSelections(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { skillRefs, ...otherSelections } = value;
+  // Workflow preferences keep hosted skill sources such as github:owner/repo.
+  return (
+    (skillRefs === undefined ||
+      (Array.isArray(skillRefs) &&
+        skillRefs.every(
+          (ref) =>
+            isRecord(ref) &&
+            typeof ref.sourceId === 'string' &&
+            ref.sourceId.trim().length > 0 &&
+            typeof ref.skillName === 'string' &&
+            ref.skillName.trim().length > 0,
+        ))) &&
+    isChatTabPluginSelections({ ...EMPTY_SELECTIONS, ...otherSelections })
+  );
+}
+
+function readablePluginCollections(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Object.values(value).every(
+      (entry) =>
+        isRecord(entry) &&
+        (entry.disabledDefaultKeys === undefined ||
+          (Array.isArray(entry.disabledDefaultKeys) &&
+            entry.disabledDefaultKeys.every(
+              (key) => typeof key === 'string',
+            ))) &&
+        (entry.extraSelections === undefined ||
+          readableWorkflowSelections(entry.extraSelections)),
+    )
+  );
+}
+
+function parsePreferencesFile(
+  text: string,
+  strictLocator?: PipelinePreferenceLocator,
+): PreferencesFileRead {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -403,6 +445,21 @@ function parsePreferencesFile(text: string): PreferencesFileRead {
   }
   if (!isRecord(parsed.entries)) {
     return { status: 'damaged', file: emptyFile() };
+  }
+  if (strictLocator !== undefined) {
+    const key = serializePipelinePreferenceLocator(strictLocator);
+    const legacyKey = getLegacyStoredPreferenceKey(strictLocator);
+    const savedKey = key in parsed.entries ? key : legacyKey;
+    if (savedKey !== undefined && savedKey in parsed.entries) {
+      const entry = parsed.entries[savedKey];
+      const readable =
+        parsed.version === 1
+          ? readablePluginCollections(entry)
+          : isRecord(entry) &&
+            (entry.plugin_collections === undefined ||
+              readablePluginCollections(entry.plugin_collections));
+      if (!readable) return { status: 'damaged', file: emptyFile() };
+    }
   }
 
   const entries: Record<string, PipelinePreferenceEntry> = {};
@@ -427,7 +484,9 @@ function parsePreferencesFile(text: string): PreferencesFileRead {
 }
 
 /** Reads have no side effects; a write installs a whole file atomically. */
-function readPreferencesFile(): PreferencesFileRead {
+function readPreferencesFile(
+  strictLocator?: PipelinePreferenceLocator,
+): PreferencesFileRead {
   let text: string;
   try {
     text = fs.readFileSync(getPipelinePluginPreferencesFilePath(), 'utf8');
@@ -436,7 +495,7 @@ function readPreferencesFile(): PreferencesFileRead {
       ? { status: 'missing', file: emptyFile() }
       : { status: 'unreadable', file: emptyFile() };
   }
-  return parsePreferencesFile(text);
+  return parsePreferencesFile(text, strictLocator);
 }
 
 function readPreferencesForDisplay(): PipelinePreferencesFile {
@@ -613,10 +672,16 @@ function deleteEntryField(
 
 export function loadPipelinePluginCollectionPreferences(
   locator: PipelinePreferenceLocator,
+  options?: { readonly requireReadable?: boolean },
 ): Record<string, PipelinePluginCollectionPreference> {
-  return (
-    storedEntry(readPreferencesForDisplay(), locator).plugin_collections ?? {}
-  );
+  if (!options?.requireReadable)
+    return (
+      storedEntry(readPreferencesForDisplay(), locator).plugin_collections ?? {}
+    );
+  const read = readPreferencesFile(locator);
+  if (read.status !== 'ok' && read.status !== 'missing')
+    throw new Error("Couldn't read the saved workflow preferences.");
+  return storedEntry(read.file, locator).plugin_collections ?? {};
 }
 
 /** What a whole-field save installed. */

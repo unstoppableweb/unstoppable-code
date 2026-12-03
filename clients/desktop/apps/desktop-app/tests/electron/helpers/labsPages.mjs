@@ -1,9 +1,8 @@
 /**
- * Labs page experiment helpers (CAN-3678). Overview, Kanban, Agents,
- * Statistics and Audit Trail are Labs experiments that production offers off.
- * The E2E launcher pins them `on`, so specs that drive those pages reach them
+ * Labs page experiment helpers (CAN-3678). Statistics and Audit Trail are
+ * Labs experiments that production offers off. The E2E launcher pins them `on`, so specs that drive those pages reach them
  * without seeding. While on, each page is a main-nav row, which makes the
- * sidebar five rows taller than a production default install.
+ * sidebar two rows taller than a production default install.
  *
  * Specs that measure the rail, its menus, or what the More menu holds were
  * written for the production main nav. They launch through
@@ -21,8 +20,6 @@ const E2E_CLIENT_FEATURE_FLAGS_ENV = 'CANOPY_E2E_CLIENT_FEATURE_FLAGS';
  * pins; `node/labs-pages-helper.test.mjs` fails when the two drift apart.
  */
 export const LABS_PAGES_OFFERED_FLAGS = Object.freeze({
-  'canopy-desktop-labs-overview-page': 'offered',
-  'canopy-desktop-labs-kanban-page': 'offered',
   'canopy-desktop-labs-statistics-page': 'offered',
   'canopy-desktop-labs-audit-trail-page': 'offered',
 });

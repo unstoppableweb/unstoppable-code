@@ -99,6 +99,22 @@ export function clearPairedComputerConnectionState(deviceId?: string): void {
   });
 }
 
+/**
+ * A state no session resumes from: the paired backend lets go of the
+ * device on it. An `offline` or `error` session can still resume.
+ */
+export function isPairedSessionOver(
+  state: PairedComputerState,
+): state is Extract<PairedComputerState, { status: 'unavailable' }> {
+  return (
+    state.status === 'unavailable' &&
+    (state.reason === 'not-paired' ||
+      state.reason === 'ended' ||
+      state.reason === 'remote-control-off' ||
+      state.reason === 'one-window-off')
+  );
+}
+
 export function pairedComputerConnectionForProject(
   state: PairedComputerConnectionStoreState,
   projectId: string,
@@ -106,6 +122,15 @@ export function pairedComputerConnectionForProject(
   const parsed = pairedComputerAddress(projectId);
   if (parsed === null) return undefined;
   return state.byDevice[parsed.deviceId];
+}
+
+/** Whether the paired computer behind `projectId` ended its session. */
+export function pairedSessionOverForProject(projectId: string): boolean {
+  const entry = pairedComputerConnectionForProject(
+    usePairedComputerConnectionStore.getState(),
+    projectId,
+  );
+  return entry !== undefined && isPairedSessionOver(entry.state);
 }
 
 export function pairedComputerHasCapability(

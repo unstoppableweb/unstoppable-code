@@ -458,6 +458,7 @@ export const QueuedMessageRow = forwardRef<
   },
   ref,
 ): JSX.Element {
+  const interruptReasonId = useId();
   // A fired watcher waiting here reads as the wake row it becomes
   // (chat-blocks.md, Watchers): its glyph and “Will wake: …”, with no Edit or
   // Copy, since its text is generated. A sender's label keeps the old row.
@@ -624,7 +625,10 @@ export const QueuedMessageRow = forwardRef<
         {...(InterruptIcon
           ? { iconOnly: true, 'aria-label': forceLabel }
           : { iconOnly: false })}
-        aria-description={interruptReason}
+        // The reason can name a computer (a held remote row, CAN-7947), and
+        // replay records attributes verbatim: it is read from a blocked
+        // element instead.
+        aria-describedby={interruptReason ? interruptReasonId : undefined}
         data-testid={`queued-message-${forceKind}`}
         aria-disabled={interruptReason !== undefined || undefined}
         onClick={onInterrupt}
@@ -802,12 +806,28 @@ export const QueuedMessageRow = forwardRef<
             </Button>
           </Tooltip>
         ) : sendNowButton && (interruptReason || InterruptIcon) ? (
-          <Tooltip label={interruptReason ?? forceLabel} delay="long">
+          <Tooltip
+            label={interruptReason ?? forceLabel}
+            delay="long"
+            replayBlock={interruptReason !== undefined}
+            showOnTouch={interruptReason !== undefined}
+          >
             {sendNowButton}
           </Tooltip>
         ) : (
           sendNowButton
         )}
+        {surface !== 'drawer' &&
+        !sendBlock &&
+        sendNowButton &&
+        interruptReason ? (
+          <span
+            id={interruptReasonId}
+            className={`sr-only ${REPLAY_BLOCK_CLASS}`}
+          >
+            {interruptReason}
+          </span>
+        ) : null}
         {menuItems.length > 0 ? (
           <QueuedMessageMoreMenu
             items={menuItems}

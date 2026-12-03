@@ -166,7 +166,8 @@ function YourMemoriesPage({
   const client = useDesktopLocalMemoryClient();
   // With Bots on in Labs, a picker above the list shows one Bot's memories
   // instead; a Bot that is deleted or turned off falls back to your own.
-  const scopeBots = useMemoryScopeBots();
+  // Which Bots comes from main's scope list (core.memory.scopes.list).
+  const scopeBots = useMemoryScopeBots(client);
   const choices = memoryScopeChoices(USER_MEMORY_SCOPE, scopeBots);
   const [scopeValue, setScopeValue] = useState(choices.user.value);
   const chosen = chosenMemoryScope(choices, scopeValue);

@@ -16,6 +16,7 @@ import { PageContent } from '../../shared/PageContent';
 import { PageTitlebar } from '../../shared/PageTitlebar';
 import { AutomationEditAdapter } from './AutomationEditAdapter';
 import { PipelineEditAdapter } from './PipelineEditAdapter';
+import { replaceSavedDraft } from './replaceSavedDraft';
 import { SharedAutomationEditAdapter } from './SharedAutomationEditAdapter';
 
 export interface WorkflowEditHostProps {
@@ -41,6 +42,26 @@ export function WorkflowEditHost({
   // The pipeline that has opened. A later worktree change re-resolves the
   // checkout, but must not unmount an open editor and drop its edits.
   const [openedKey, setOpenedKey] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<{
+    draftKey: string;
+    activityId: string;
+    message: string;
+  } | null>(null);
+  // A workflow schedule opens its Workflow page after the saved target loads.
+  const focusedActivityId =
+    target.kind === 'automation'
+      ? target.activityId
+      : target.kind === 'pipeline'
+        ? target.focusScheduleId
+        : undefined;
+  const savedCreateError =
+    createError?.activityId === focusedActivityId ? createError : null;
+  if (
+    createError !== null &&
+    targetKey !== createError.draftKey &&
+    savedCreateError === null
+  )
+    setCreateError(null);
   // CAN-5782: a workflow schedule is edited on its Workflow page, however
   // it was opened (a link, a restored history entry, an agent), so its
   // automation target is replaced there before the Automation page shows.
@@ -113,6 +134,7 @@ export function WorkflowEditHost({
               backLabel={backLabel}
               pipelines={pipelines}
               automations={automations}
+              scheduleCreateError={savedCreateError ?? undefined}
             />
           )}
         </PageContent>
@@ -141,6 +163,7 @@ export function WorkflowEditHost({
             key={targetKey}
             kind="automation"
             activityId={target.activityId}
+            createError={savedCreateError?.message}
             targetKey={targetKey}
             section={section}
             backLabel={backLabel}
@@ -150,6 +173,11 @@ export function WorkflowEditHost({
           <AutomationEditAdapter
             key={targetKey}
             kind="automation-draft"
+            onDraftCreated={(activityId, message): void => {
+              if (message)
+                setCreateError({ draftKey: targetKey, activityId, message });
+              replaceSavedDraft(targetKey, { kind: 'automation', activityId });
+            }}
             {...(target.seed !== undefined ? { seed: target.seed } : {})}
             targetKey={targetKey}
             section={section}

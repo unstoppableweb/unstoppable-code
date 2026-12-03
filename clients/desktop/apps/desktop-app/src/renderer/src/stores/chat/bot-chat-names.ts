@@ -1,7 +1,7 @@
 // The Bot names a window's chat alerts show (CAN-8615).
 //
-// Both windows raise Bot chat alerts: the Bot window for its own page, and
-// the main window when the Orchestrator floats or docks there. Each window
+// Either window may raise a Bot chat's alert (`mainWindowRaisesBotAlerts` in
+// notifications.ts picks one, CAN-8640). Each window
 // mounts the shared Bot identity directory, and BotChatNamesSync copies it
 // here so non-React alert code can read it. Display data only: the Bot
 // window's write admission stays in bot-write-admission.ts.

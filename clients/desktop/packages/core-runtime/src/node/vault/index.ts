@@ -6,6 +6,12 @@ export * from './migration-ports';
 export * from './migration-protocol';
 export * from './migration-sessions';
 export * from './migration-module';
+// The device key's copy-slot ports; its in-process reader stays internal.
+export {
+  createRemoteControlDeviceKeyPorts,
+  deriveRemoteControlDeviceId,
+  REMOTE_CONTROL_DEVICE_KEY_SLOT,
+} from './remote-control-device-key';
 export * from './daemon-vault';
 export * from './paths';
 export * from './vault-module';

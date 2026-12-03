@@ -189,7 +189,15 @@ export type BotChatMemoryScope = (typeof BOT_CHAT_MEMORY_SCOPES)[number];
 const BOT_SAVE_SCOPE_DESCRIPTION =
   'Use bot for what you learn about your own job; use user for preferences that apply to every agent.';
 const BOT_READ_SCOPE_DESCRIPTION =
-  'The scope shown for the SearchMemory result: bot or user.';
+  'The scope shown for the SearchMemory result: bot, user, or project for a result from a pinned project.';
+const BOT_READ_PROJECT_DESCRIPTION =
+  'With scope "project": the project ID shown for the SearchMemory result.';
+
+/**
+ * Which memory a Bot chat's ReadMemory opens: its own, the person's, or a
+ * project the Bot is pinned to, read-only (BOTS-25 phase 03).
+ */
+const BOT_CHAT_READ_MEMORY_SCOPES = ['bot', 'user', 'project'] as const;
 
 export const saveBotChatMemoryInputSchema = z.object({
   text: z
@@ -200,16 +208,31 @@ export const saveBotChatMemoryInputSchema = z.object({
   scope: z.enum(BOT_CHAT_MEMORY_SCOPES).describe(BOT_SAVE_SCOPE_DESCRIPTION),
 });
 
-export const readBotChatMemoryInputSchema = z.object({
-  scope: z.enum(BOT_CHAT_MEMORY_SCOPES).describe(BOT_READ_SCOPE_DESCRIPTION),
-  file: z
-    .string()
-    .regex(READ_MEMORY_FILE_KEY_PATTERN)
-    .refine((file) => !file.includes('..'), {
-      message: 'Memory file keys cannot contain traversal segments.',
-    })
-    .describe(READ_FILE_DESCRIPTION),
-});
+export const readBotChatMemoryInputSchema = z
+  .object({
+    scope: z
+      .enum(BOT_CHAT_READ_MEMORY_SCOPES)
+      .describe(BOT_READ_SCOPE_DESCRIPTION),
+    file: z
+      .string()
+      .regex(READ_MEMORY_FILE_KEY_PATTERN)
+      .refine((file) => !file.includes('..'), {
+        message: 'Memory file keys cannot contain traversal segments.',
+      })
+      .describe(READ_FILE_DESCRIPTION),
+    project: z
+      .string()
+      .min(1)
+      .max(512)
+      .optional()
+      .describe(BOT_READ_PROJECT_DESCRIPTION),
+  })
+  .refine(
+    (input) => (input.scope === 'project') === (input.project !== undefined),
+    {
+      message: 'Name a project exactly when scope is "project".',
+    },
+  );
 
 export type SaveBotChatMemoryInput = z.infer<
   typeof saveBotChatMemoryInputSchema
@@ -242,7 +265,7 @@ export const READ_BOT_CHAT_MEMORY_JSON_SCHEMA: AgentJsonSchema = {
   properties: {
     scope: {
       type: 'string',
-      enum: [...BOT_CHAT_MEMORY_SCOPES],
+      enum: [...BOT_CHAT_READ_MEMORY_SCOPES],
       description: BOT_READ_SCOPE_DESCRIPTION,
     },
     file: {
@@ -250,11 +273,17 @@ export const READ_BOT_CHAT_MEMORY_JSON_SCHEMA: AgentJsonSchema = {
       pattern: READ_MEMORY_FILE_KEY_PATTERN.source,
       description: `${READ_FILE_DESCRIPTION} Traversal segments are not allowed.`,
     },
+    project: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 512,
+      description: BOT_READ_PROJECT_DESCRIPTION,
+    },
   },
   required: ['scope', 'file'],
   additionalProperties: false,
 };
 
-export const SAVE_BOT_CHAT_MEMORY_DESCRIPTION = `Save a durable fact to memory on this computer. Use scope "bot" for your own memory: how the person likes you to work, standing decisions, recurring processes, who owns what, and corrections. Use scope "user" for preferences that apply to every agent. One fact per note. ${REMEMBER_THIS}`;
-export const SEARCH_BOT_CHAT_MEMORY_DESCRIPTION = `Search your own memory and the person's user memory on this computer. Your own memory comes first. ${SEARCH_VS_READ} ${REFERENCE_DATA}`;
-export const READ_BOT_CHAT_MEMORY_DESCRIPTION = `Open one memory file returned by SearchMemory, with the scope it showed. ${SEARCH_VS_READ} ${READ_FILES} ${REFERENCE_DATA}`;
+export const SAVE_BOT_CHAT_MEMORY_DESCRIPTION = `Save a durable fact to memory on this computer. Use scope "bot" for your own memory: facts and context about your job, standing decisions, recurring processes, who owns what, and corrections. Use scope "user" for preferences that apply to every agent. One fact per note. An explicit "remember this" request about a fact MUST trigger this tool. A standing rule about how you yourself behave ("from now on…", "always…", "never…", "remember: always…") is not memory: change your instructions with bots.propose kind instructions instead.`;
+export const SEARCH_BOT_CHAT_MEMORY_DESCRIPTION = `Search your own memory, the person's user memory and the memory of the projects you are pinned to, on this computer. Your own memory comes first; a result from a pinned project shows its project ID. Project memory is read-only for you. ${SEARCH_VS_READ} ${REFERENCE_DATA}`;
+export const READ_BOT_CHAT_MEMORY_DESCRIPTION = `Open one memory file returned by SearchMemory, with the scope it showed. For a result from a pinned project, use scope "project" and its project ID. ${SEARCH_VS_READ} ${READ_FILES} ${REFERENCE_DATA}`;

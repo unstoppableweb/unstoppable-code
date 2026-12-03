@@ -210,6 +210,16 @@ function memoryRemote(): MemoryRemote {
         ) ?? null,
       ),
     list: () => Promise.resolve([...records.values()]),
+    verifyWorkflowRevisions: (sourcePipelineId, expected) =>
+      Promise.resolve(
+        [...expected].every(([id, revision]) => {
+          const record = records.get(id);
+          return (
+            record?.sourcePipelineId === sourcePipelineId &&
+            record.revision === revision
+          );
+        }),
+      ),
     update: (params) => settle(() => update(params)),
     delete: (scheduleId, idempotencyKey) =>
       settle(() => {

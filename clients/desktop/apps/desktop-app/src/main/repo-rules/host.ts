@@ -1,4 +1,4 @@
-import { relative, sep } from 'node:path';
+import { basename, dirname, relative, resolve, sep } from 'node:path';
 import type { RepoRulesScanRequest } from '@canopy/protocol/repo-rules';
 import { RepoRulesCheckoutsUnreadableError } from '@canopy/core-runtime/node/workspace/repo-rules';
 import {
@@ -10,7 +10,10 @@ import {
   readWorkspaceWorktrees,
 } from '../lib/workspace-persistence';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { getWorkspaceRepoRulesStatePath } from '../lib/paths';
+import {
+  getWorkspaceRepoRulesStatePath,
+  getWorkspaceWorktreeReposDir,
+} from '../lib/paths';
 import { validateId } from '../lib/validation';
 import type { RepoCheckout } from './discovery';
 import { RepoRulesService } from './service';
@@ -53,14 +56,34 @@ export async function resolveRepoRuleCheckouts(
         : config.sourceRepoPath,
       prefix: '',
     });
+  const { worktreeId } = request;
+  if (!worktreeId) {
+    for (const repo of config.repos) {
+      validateId(repo.id, 'repoId');
+      repos.push({ repoId: repo.id, root: repo.repoPath, prefix: repo.id });
+    }
+    return repos;
+  }
+  // Members sharing a repository share one checkout: scan each checkout once,
+  // labelled by the configured member whose folder holds it, so its rule ids
+  // survive a config reorder. Once that member is removed, the label is the
+  // reading member's id, the one the review saves (script actions' rule).
+  const reposDir = resolve(
+    getWorkspaceWorktreeReposDir(request.workspaceId, worktreeId),
+  );
+  const configuredIds = new Set(config.repos.map(({ id }) => id));
+  const folders = new Set<string>();
   for (const repo of config.repos) {
     validateId(repo.id, 'repoId');
+    const root = resolveWorktreeCwd(request.workspaceId, worktreeId, repo.id);
+    const folder =
+      dirname(resolve(root)) === reposDir ? basename(root) : repo.id;
+    if (folders.has(folder)) continue;
+    folders.add(folder);
     repos.push({
-      repoId: repo.id,
-      root: request.worktreeId
-        ? resolveWorktreeCwd(request.workspaceId, request.worktreeId, repo.id)
-        : repo.repoPath,
-      prefix: request.worktreeId ? `repos/${repo.id}` : repo.id,
+      repoId: configuredIds.has(folder) ? folder : repo.id,
+      root,
+      prefix: `repos/${folder}`,
     });
   }
   return repos;

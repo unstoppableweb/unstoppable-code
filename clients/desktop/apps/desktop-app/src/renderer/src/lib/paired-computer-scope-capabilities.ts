@@ -2,7 +2,7 @@ import type { CanopyCapabilities } from '@canopy/app-core';
 
 /**
  * The one-window capabilities a paired computer announces that open
- * composer controls here (CAN-8345). The one place the composer's paired
+ * controls here (CAN-8345). The one place the composer's paired
  * gate reads them: a capability that opens another control joins this list
  * and maps to its flags in `buildPairedComputerScopeCapabilities`.
  *
@@ -15,6 +15,10 @@ import type { CanopyCapabilities } from '@canopy/app-core';
  *   opens the chat's plugin picker (CAN-8379)
  * - `answerApprovals`: Allow once, Deny and Deny and stop on its tool
  *   approvals, and Deny on its secret approvals (CAN-8566)
+ * - `answerQuestions`: answers to its questions, except secret ones
+ *   (CAN-8566)
+ * - `createChat`: New chat, from `+` and ⌘/Ctrl+T (CAN-8567)
+ * - `queue`: a queued row's Cancel, Steer and move (CAN-8532)
  */
 export const PAIRED_COMPOSER_CAPABILITIES = [
   'composer',
@@ -24,6 +28,9 @@ export const PAIRED_COMPOSER_CAPABILITIES = [
   'readState',
   'pluginCatalog',
   'answerApprovals',
+  'answerQuestions',
+  'createChat',
+  'queue',
 ] as const;
 
 export type PairedComposerCapability =
@@ -76,14 +83,17 @@ const PAIRED_ACTIVITY_SECTION_IDS: readonly string[] = ['todo'];
  *   `pluginCatalog`, CAN-8379)
  * - Tool approvals answered once (`answerApprovals`, CAN-8566); without it
  *   they stay read-only
- * - Read-only ask-user prompts and secret entry (`false` until CAN-8566's
- *   question answers; secrets never)
+ * - Ask-user questions answered (`answerQuestions`, CAN-8566); without it,
+ *   and for a secret question or secret request always, they stay read-only.
+ *   Skip stays off: that computer serves no dismissal
+ * - New chat (`createChat`, CAN-8567), created by that computer
+ * - A queued row's Cancel, Steer and move (`queue`, CAN-8532)
  *
  * Deferred (explicitly `false` so UI hides them rather than calling local IPC):
- * - New Chat / tab lifecycle / rename (`CAN-7907`)
- * - Queue edit, steer, Run now, reorder, cancel (`CAN-7877`)
+ * - Renaming and closing chat tabs: that computer renames and archives them
+ * - A queued row's Edit and Run now (`CAN-8586`)
  * - Approval-mode settings (`CAN-8345` B2)
- * - Session approval rules (`CAN-8629`) and answering questions (`CAN-8566`)
+ * - Session approval rules (`CAN-8629`), skipping questions and secret entry
  * - Plan mode (`CAN-8360`), attachments, file mentions, files, terminal, browser, etc.
  */
 function buildPairedComputerScopeCapabilities(
@@ -115,12 +125,13 @@ function buildPairedComputerScopeCapabilities(
     chatApprovalMode: false,
     ...(options.composer === true ? { chatApprovalModeReadOnly: true } : {}),
     chatApprovalRespond: options.answerApprovals === true,
-    chatQuestionAnswer: false,
+    chatQuestionAnswer: options.answerQuestions === true,
     chatQuestionDismiss: false,
     chatSecretAnswers: false,
     chatModelChange: options.settings === true,
     chatSend: options.send === true,
-    chatTabCreation: false,
+    chatTabCreation: options.createChat === true,
+    chatTabManagement: false,
     chatThinkingLevel: options.modes === true,
     chatFastMode: options.modes === true,
     chatTabFork: false,
@@ -129,7 +140,8 @@ function buildPairedComputerScopeCapabilities(
     chatPluginSelections:
       options.settings === true && options.pluginCatalog === true,
     chatQueueEdits: false,
-    chatQueueCancel: false,
+    chatQueueCancel: options.queue === true,
+    chatQueueSteerAndMove: options.queue === true,
     chatResetToPoint: false,
     chatAttachments: false,
     chatFileMentions: false,
@@ -190,4 +202,43 @@ export function localComposerPluginControls(chat: {
     modal: !chat.cloud && !chat.paired,
     inlinePick: chat.canChangePluginSelections && !chat.cloud && !chat.paired,
   };
+}
+
+/**
+ * A paired chat's waiting plan, on its card (CAN-8569). From this window the
+ * card is read-only for now: it says where to approve, keeps Copy and close,
+ * and takes no answer. Approving from here arrives with that computer's
+ * `planReview` (CAN-8569 part 3). Open plan reads this computer's plans, so
+ * a paired chat never offers it. While a turn runs there the card is hidden,
+ * so Stop stays.
+ */
+export function pairedPlanCard(chat: {
+  readonly paired: boolean;
+  readonly turnActive?: boolean;
+}): {
+  readonly readOnlyHint?: string;
+  readonly openPlan: boolean;
+  readonly hidden?: true;
+} {
+  if (!chat.paired) return { openPlan: true };
+  if (chat.turnActive === true) return { hidden: true, openPlan: false };
+  // As the read-only question and approval prompts say it.
+  return { readOnlyHint: 'Approve on the paired computer.', openPlan: false };
+}
+
+/**
+ * Whether a read-only plan card holds the composer: it takes no note and
+ * shows no send. A question asks before a plan, so an open question keeps
+ * its own answer and send (CAN-8569).
+ */
+export function readOnlyPlanHoldsComposer(composer: {
+  readonly planCardOpen: boolean;
+  readonly questionPromptOpen: boolean;
+  readonly planReadOnlyHint: string | undefined;
+}): boolean {
+  return (
+    composer.planCardOpen &&
+    !composer.questionPromptOpen &&
+    composer.planReadOnlyHint !== undefined
+  );
 }

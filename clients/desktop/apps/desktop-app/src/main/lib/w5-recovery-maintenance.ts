@@ -5,6 +5,7 @@ import {
   hostPlatformServices,
 } from '@canopy/core-platform';
 import { createCanopyStartupClaimPort } from '@canopy/core-transport/node';
+import { reportStartupGuardRecoveredLazily } from '../canopy-runtime/daemon-startup-guard-report';
 import { createW5MaintenanceHost } from '@canopy/core-runtime/node/w5/cold-host-composition';
 import type { W5MaintenanceContext } from './w5-maintenance';
 
@@ -40,6 +41,7 @@ export function createW5RecoveryMaintenanceContext(
               ? { kind: 'alive', startIdentity: found.startIdentity }
               : { kind: found.state === 'absent' ? 'dead' : 'unknown' };
           },
+          onGuardRecovered: reportStartupGuardRecoveredLazily,
         });
         return claims.verify(claim);
       },

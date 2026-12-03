@@ -16,17 +16,34 @@ export function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-export async function readProfileJson(path: string): Promise<unknown> {
+function unreadableMetadata(): BrowserProfileError {
+  return new BrowserProfileError(
+    'recovery_required',
+    'Browser profile metadata could not be read. Original files were preserved.',
+  );
+}
+
+/** A metadata file's text, or `undefined` when it does not exist. */
+export async function readProfileText(
+  path: string,
+): Promise<string | undefined> {
   try {
     if ((await stat(path)).size > MAX_METADATA_BYTES)
       throw new Error('Metadata exceeds the supported size.');
-    return JSON.parse(await readFile(path, 'utf8')) as unknown;
+    return await readFile(path, 'utf8');
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return undefined;
-    throw new BrowserProfileError(
-      'recovery_required',
-      'Browser profile metadata could not be read. Original files were preserved.',
-    );
+    throw unreadableMetadata();
+  }
+}
+
+export async function readProfileJson(path: string): Promise<unknown> {
+  const raw = await readProfileText(path);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw unreadableMetadata();
   }
 }
 

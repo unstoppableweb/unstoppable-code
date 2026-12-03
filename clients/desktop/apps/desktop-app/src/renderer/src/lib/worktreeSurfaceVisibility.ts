@@ -17,7 +17,7 @@ function isVisibleInContext(
   worktreeId: string,
 ): boolean {
   return (
-    (context.activePage === 'main' || context.activePage === 'kanban') &&
+    context.activePage === 'main' &&
     !context.settingsOpen &&
     context.selectedProjectId === projectId &&
     context.selectedWorktreeId === worktreeId
@@ -26,7 +26,7 @@ function isVisibleInContext(
 
 /**
  * Whether the worktree is the selected one and its surface is on screen: the
- * main or kanban page is showing and Settings is closed. Worktree-scoped
+ * main page is showing and Settings is closed. Worktree-scoped
  * prompts check this so they never open over another worktree or page.
  */
 export function isWorktreeSurfaceVisible(

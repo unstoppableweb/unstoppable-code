@@ -28,6 +28,32 @@ export type InputHistoryVerdict =
 
 export { inputSettingsKey, isInputLedger };
 
+/** A refused steer's restore, kept on its row until it lands (CAN-8517). */
+export const STEER_RESTORE_INTENT = 'steer-restore:';
+/** The same for a late settlement's requeue, which stays ordinary-only. */
+export const STEER_REQUEUE_INTENT = 'steer-requeue:';
+export const isSteerRestoreIntent = (commandId: string): boolean =>
+  commandId.startsWith(STEER_RESTORE_INTENT) ||
+  commandId.startsWith(STEER_REQUEUE_INTENT);
+
+/**
+ * Whether the chat still owes delivery work and must not close: a send in
+ * flight, or a refused steer's restore that hasn't landed (CAN-8517).
+ */
+export function hasPendingInputWork(ledger: unknown): boolean {
+  return (
+    isInputLedger(ledger) &&
+    ledger.rows.some(
+      (row) =>
+        ['sending', 'pending', 'cancelling'].includes(row.state) ||
+        (row.state === 'cancelled' &&
+          row.queueIntent !== undefined &&
+          isSteerRestoreIntent(row.queueIntent.commandId) &&
+          row.queueIntent.epoch === ledger.epoch),
+    )
+  );
+}
+
 const SUPERSEDED_PICKUP_REASON =
   'A superseded delivery attempt was picked up. Review the provider transcript before retrying this message.';
 

@@ -1,7 +1,7 @@
 // Pipeline UI steps shared by more than one spec: configuring a pipeline
 // secret through the real Settings → Environments section, reopening a completed step's
-// details from its run card, finding or closing a run's panel, and showing a
-// run panel's job list.
+// details from its run card, finding or closing a run's panel, showing a
+// run panel's job list, and scoping Workflow runs cards to the Activity panel.
 //
 // Run links open the run's `pipeline-execution` panel tab (through the shared
 // opener) rather than a takeover modal. A panel does not close on Escape;
@@ -10,6 +10,8 @@
 // collapsed; `showPipelineJobList` expands it the way a user does.
 import { expect } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
+
+export { pipelineRunsSection } from './workflowRunsSection.mjs';
 
 /** The shown panel for `executionId`, once its detail is active. */
 export async function expectPipelineRunPanel(

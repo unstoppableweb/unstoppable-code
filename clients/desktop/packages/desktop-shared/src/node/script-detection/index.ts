@@ -79,8 +79,11 @@ function interpreter(
 }
 export async function detectRepositoryScripts(input: {
   root: string;
+  /** Runs the detected actions; may differ from the checkout's identity. */
   repoId: string;
   repoName: string;
+  /** Identifies the checkout in action ids, so they survive a runner change. */
+  checkoutId: string;
   shell: ScriptTerminalShell;
   platform: 'posix' | 'win32';
 }): Promise<DetectionResult> {
@@ -140,7 +143,7 @@ export async function detectRepositoryScripts(input: {
               actions.push({
                 id: JSON.stringify([
                   'detected',
-                  input.repoId,
+                  input.checkoutId,
                   pkg,
                   entry.kind,
                   relativeFile,
@@ -228,7 +231,7 @@ export async function detectRepositoryScripts(input: {
         actions.push({
           id: JSON.stringify([
             'detected',
-            input.repoId,
+            input.checkoutId,
             pkg,
             'shell-script',
             relativeFile,

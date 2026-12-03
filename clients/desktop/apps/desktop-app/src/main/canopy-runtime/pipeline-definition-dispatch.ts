@@ -49,14 +49,21 @@ import {
   getStoredPipelineIndexEntry,
   listStoredPipelines,
   type StoredPipelineInfo,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import {
+  pendingDefinitionMarkHeldByOther,
   registerPendingDefinitionOwner,
+  settlePendingDefinitionMark,
   type PendingDefinitionOwner,
 } from '../pipelines/daemon-definition-pending-owners';
+import {
+  clearUserPipelineMarkerWritePending,
+  recordUserPipelineMarkerUnconfirmed,
+  setUserPipelineAgentAuthorIfCurrent,
+} from '../pipelines/pipeline-local-metadata-store';
 import { withRequiredUserPipelineMarker } from '../pipelines/pipeline-local-metadata-store';
 import type {
   WorkflowProvenanceAuthor,
@@ -136,6 +143,15 @@ export type PipelineDefinitionWriteOperation =
 export interface PipelineDefinitionWriteRoute {
   serves(operation: PipelineDefinitionWriteOperation): boolean;
   /**
+   * Whether the daemon raises a marked write's owner effect before it
+   * commits the operation, so main marks an agent's write pending first: it
+   * advertises the owner-keyed revision of it. Read at each call; absent or
+   * false, a marked write is refused, never sent.
+   */
+  claimsOwnerBeforeCommit?(
+    operation: PipelineDefinitionWriteOperation,
+  ): boolean;
+  /**
    * The client instance the daemon knows this route's connection by, so a
    * routed write's owner is registered under the key the daemon derives.
    */
@@ -164,6 +180,17 @@ export interface PipelineDefinitionWriteRoute {
 
 let definitionWriteRoute: (() => PipelineDefinitionWriteRoute | null) | null =
   null;
+
+/**
+ * What a write with a marker tells its route: whether it creates a
+ * definition, the definition an edit names, and the definition its answer
+ * saved.
+ */
+interface MarkedDefinitionWrite<Result> {
+  readonly isNew: boolean;
+  readonly definitionId?: string;
+  readonly saved: (result: Result) => PipelineDefinition;
+}
 
 /**
  * Where main's definition writes go, set once: the same provider again is
@@ -205,8 +232,25 @@ async function sendDefinitionWrite<Result>(
     marker?: RequiredUserPipelineMarker;
     owner?: PendingDefinitionOwnerSource;
   } = {},
+  write?: MarkedDefinitionWrite<Result>,
 ): Promise<Result> {
   const route = definitionWriteRoute?.() ?? null;
+  // A marker's write is sent only to a daemon that raises its owner effect
+  // before the commit; any other served one is refused below.
+  if (
+    marker &&
+    write &&
+    route?.serves(operation) &&
+    route.claimsOwnerBeforeCommit?.(operation) === true
+  )
+    return sendRoutedDefinitionWrite(route, idempotencyKey, routed, {
+      pending: markedWriteOwner(marker, write.isNew),
+      marked: {
+        marker,
+        write,
+        previousName: routedPreviousName(marker, write.definitionId),
+      },
+    });
   if (marker) {
     if (route?.serves(operation))
       throw new PipelineDefinitionSourceError(
@@ -225,25 +269,181 @@ async function sendDefinitionWrite<Result>(
   }
   if (!route?.serves(operation)) return inProcess();
   const pending = typeof owner === 'function' ? await owner() : owner;
+  return sendRoutedDefinitionWrite(route, idempotencyKey, routed, { pending });
+}
+
+/**
+ * Sends one write on the route, with what main registered for it under its
+ * owner key. A marker's write is recorded once it answers, with the call a
+ * required marker's finalize makes in process; while another write out on
+ * the same definition marked it pending before its commit, the mark stays
+ * for that write's own answer to confirm. A definite refusal committed
+ * nothing, so the pending mark an agent write's effect set before the
+ * commit is taken back; an unknown outcome keeps it, and the content stays
+ * refused for runs until a later save is confirmed.
+ */
+async function sendRoutedDefinitionWrite<Result>(
+  route: PipelineDefinitionWriteRoute,
+  idempotencyKey: string,
+  routed: (
+    route: PipelineDefinitionWriteRoute,
+    options: CanopyClientInstructionOptions,
+  ) => Promise<Result>,
+  {
+    pending,
+    marked,
+  }: {
+    pending: PendingDefinitionOwner | undefined;
+    marked?: {
+      readonly marker: RequiredUserPipelineMarker;
+      readonly write: MarkedDefinitionWrite<Result>;
+      readonly previousName: string | undefined;
+    };
+  },
+): Promise<Result> {
   // A routed create's id is the daemon's, so its owner is recorded before
   // the commit from what is registered here (CAN-7507). The caller still
   // records it once the write answers.
-  const release =
-    pending &&
-    registerPendingDefinitionOwner(
-      pipelineDefinitionOwnerKey(route.clientInstanceId, idempotencyKey),
-      pending,
-    );
+  const ownerKey = pipelineDefinitionOwnerKey(
+    route.clientInstanceId,
+    idempotencyKey,
+  );
+  const release = pending && registerPendingDefinitionOwner(ownerKey, pending);
+  let result: Result;
   try {
-    const result = await deliverDefinitionWrite(route, idempotencyKey, routed);
-    release?.('settled');
-    return result;
+    result = await deliverDefinitionWrite(route, idempotencyKey, routed);
   } catch (error) {
-    release?.(
-      error instanceof CanopyOutcomeUnknownError ? 'unknown' : 'settled',
+    const unknown = error instanceof CanopyOutcomeUnknownError;
+    const cleared = settlePendingDefinitionMark(
+      ownerKey,
+      unknown ? 'unknown' : 'refused',
     );
+    if (cleared !== undefined) clearUserPipelineMarkerWritePending(cleared);
+    release?.(unknown ? 'unknown' : 'settled');
     throw error;
   }
+  try {
+    if (marked)
+      recordMarkedWriteAfterAnswer(
+        marked.marker,
+        marked.write.saved(result),
+        marked.previousName,
+        ownerKey,
+      );
+    else settlePendingDefinitionMark(ownerKey, 'answered');
+  } finally {
+    release?.('settled');
+  }
+  return result;
+}
+
+/**
+ * What a marker's routed write registers: its author, and its owner when it
+ * has one, which a new definition must. An edit without an owner keeps the
+ * stored one. A new definition with no owner is refused, typed, and nothing
+ * is sent.
+ */
+function markedWriteOwner(
+  marker: RequiredUserPipelineMarker,
+  isNew: boolean,
+): PendingDefinitionOwner {
+  if (isNew && marker.owner === undefined)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'The workflow’s author could not be recorded by its writer.',
+      { reason: 'finalization_failed' },
+    );
+  return {
+    ...(marker.owner !== undefined && { owner: marker.owner }),
+    agentAuthor: marker.author,
+  };
+}
+
+/**
+ * The name a routed edit replaces, which its provenance event compares, read
+ * before it is sent; a new definition has none. Nothing is sent when the
+ * edited workflow can't be read.
+ */
+function routedPreviousName(
+  marker: RequiredUserPipelineMarker,
+  definitionId: string | undefined,
+): string | undefined {
+  if (marker.provenance === undefined || definitionId === undefined)
+    return undefined;
+  const stored = getStoredPipelineBySource('user', definitionId);
+  if (!stored.data)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'The workflow’s author could not be recorded.',
+      { reason: 'finalization_failed' },
+    );
+  return stored.data.info.name;
+}
+
+/**
+ * Records a marker's routed write once it answers, as finalize does in
+ * process. Anything but a durable record leaves the write unconfirmed, and
+ * a record whose restore can't be confirmed refuses runs, as in process.
+ */
+function recordMarkedWriteAfterAnswer(
+  marker: RequiredUserPipelineMarker,
+  saved: PipelineDefinition,
+  previousName: string | undefined,
+  ownerKey: string,
+): void {
+  const keepPending =
+    marker.preservePending === true ||
+    pendingDefinitionMarkHeldByOther(ownerKey, saved.definitionId);
+  const outcome = setUserPipelineAgentAuthorIfCurrent(
+    saved.definitionId,
+    marker.author,
+    {
+      revision: saved.revision,
+      requireDurable: true,
+      ...(keepPending && { preservePending: true }),
+      ...(marker.restoreProvenance && {
+        restoreProvenance: marker.restoreProvenance,
+      }),
+      ...(marker.provenance && {
+        provenance: {
+          author: marker.provenance,
+          previousName,
+          savedName: saved.name,
+          savedAt: saved.updatedAt ?? new Date().toISOString(),
+        },
+      }),
+    },
+    marker.owner,
+  );
+  if (outcome === 'written' || outcome === 'unchanged') {
+    settlePendingDefinitionMark(
+      ownerKey,
+      marker.preservePending === true ? 'kept' : 'confirmed',
+      saved.definitionId,
+    );
+    return;
+  }
+  if (outcome === 'newer_revision') {
+    // A later write superseded this one: the mark goes only if nothing
+    // else needs it.
+    const cleared = settlePendingDefinitionMark(
+      ownerKey,
+      'superseded',
+      saved.definitionId,
+    );
+    if (cleared !== undefined) clearUserPipelineMarkerWritePending(cleared);
+  } else {
+    // The daemon committed the write, so nothing rolls its content back as
+    // a failed finalize does in process: the mark stays on disk, and runs
+    // are refused, until a later save records its author.
+    settlePendingDefinitionMark(ownerKey, 'unconfirmed', saved.definitionId);
+    recordUserPipelineMarkerUnconfirmed(saved.definitionId);
+  }
+  throw new PipelineDefinitionSourceError(
+    'core.pipeline.sourceUnavailable',
+    'The workflow was saved, but its author could not be recorded.',
+    { reason: 'finalization_unconfirmed' },
+  );
 }
 
 async function deliverDefinitionWrite<Result>(
@@ -459,6 +659,11 @@ export async function saveUserPipeline(
         ),
       (route, options) => route.upsert(params, options),
       { marker, owner: write.id === undefined ? write.owner : undefined },
+      {
+        isNew: write.id === undefined,
+        ...(write.id !== undefined && { definitionId: write.id }),
+        saved: ({ definition }): PipelineDefinition => definition,
+      },
     );
     void republishPipelineSchedules(definition.definitionId);
     return {
@@ -686,6 +891,10 @@ export async function duplicatePipelineDefinition(
           ),
         (route, callOptions) => route.duplicate(params, callOptions),
         { marker, owner: options.owner },
+        {
+          isNew: true,
+          saved: ({ definition }): PipelineDefinition => definition,
+        },
       ),
     );
     return {

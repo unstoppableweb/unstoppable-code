@@ -322,10 +322,12 @@ export function createCoreChatEventsAdapter(
       'core.chat.events': (params, context, sink): Promise<() => void> => {
         // Revision 4 only (CAN-4174), served but not advertised. Revisions 2,
         // 3 and 5 carry a cloud chat's meters, sandbox and agent work
-        // (CAN-6746), which desktop lacks.
+        // (CAN-6746), and revision 6's chatId narrows a cloud chat's
+        // recipient stream (CAN-6924), which desktop lacks.
         if (
-          params.revision !== undefined &&
-          params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION
+          (params.revision !== undefined &&
+            params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION) ||
+          (params.scope !== 'all' && params.scope.chatId !== undefined)
         )
           return Promise.reject(unservedRevision());
         const initiated =

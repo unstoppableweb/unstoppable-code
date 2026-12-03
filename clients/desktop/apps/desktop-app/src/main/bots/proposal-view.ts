@@ -1,6 +1,7 @@
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import type { BotProposalView } from '@canopy/desktop-shared/lib/bot-proposals';
 import type { BotProposalRecord, BotProposer } from './proposal-store';
+import { botMayHoldStandingChoice } from './proposals';
 
 export interface BotProposalViewDependencies {
   readVisibleBots: () => Promise<BotRecord[]>;
@@ -24,10 +25,12 @@ export async function buildBotProposalView(
   const pins =
     change.kind === 'create'
       ? (change.draft.pins ?? [])
-      : [
-          ...(change.patch.pins?.add ?? []),
-          ...(change.patch.pins?.remove ?? []),
-        ];
+      : change.kind === 'update'
+        ? [
+            ...(change.patch.pins?.add ?? []),
+            ...(change.patch.pins?.remove ?? []),
+          ]
+        : [];
   if (pins.length > 0) {
     try {
       names = await dependencies.projectNames(record.proposer);
@@ -38,7 +41,7 @@ export async function buildBotProposalView(
   const label = (projectId: string): string =>
     names.get(projectId) ?? UNNAMED_PROJECT;
   let botName: string | null = null;
-  if (change.kind === 'update') {
+  if (change.kind !== 'create') {
     try {
       botName =
         (await dependencies.readVisibleBots()).find(
@@ -48,7 +51,12 @@ export async function buildBotProposalView(
       botName = null;
     }
   }
-  const fields = change.kind === 'create' ? change.draft : change.patch;
+  const fields =
+    change.kind === 'create'
+      ? change.draft
+      : change.kind === 'update'
+        ? change.patch
+        : {};
   // A refusal stays shown until the next answer; an archived chat is final.
   const refusal =
     record.lastRefusal &&
@@ -67,11 +75,13 @@ export async function buildBotProposalView(
     ...(fields.glyph !== undefined ? { glyph: fields.glyph } : {}),
     pinsAdded: (change.kind === 'create'
       ? (change.draft.pins ?? [])
-      : (change.patch.pins?.add ?? [])
+      : change.kind === 'update'
+        ? (change.patch.pins?.add ?? [])
+        : []
     ).map(label),
-    pinsRemoved: (change.kind === 'create'
-      ? []
-      : (change.patch.pins?.remove ?? [])
+    pinsRemoved: (change.kind === 'update'
+      ? (change.patch.pins?.remove ?? [])
+      : []
     ).map(label),
     ...(fields.showInSidebar !== undefined
       ? { showInSidebar: fields.showInSidebar }
@@ -79,9 +89,21 @@ export async function buildBotProposalView(
     ...(fields.pinnedToTop !== undefined
       ? { pinnedToTop: fields.pinnedToTop }
       : {}),
+    ...(change.kind === 'create' && change.draft.instructions !== undefined
+      ? { instructions: change.draft.instructions }
+      : {}),
+    ...(change.kind === 'instructions'
+      ? { instructionsEdit: change.edit }
+      : {}),
     expiresAt: record.expiresAt,
     acceptInterrupted:
       record.state === 'open' && record.acceptStartedAt !== null,
     refusal,
+    ...(record.state === 'accepted' && record.acceptedBy === 'standing_choice'
+      ? { appliedWithoutAsking: true }
+      : {}),
+    ...(change.kind !== 'create' && !botMayHoldStandingChoice(change.botId)
+      ? { noStandingChoice: true }
+      : {}),
   };
 }

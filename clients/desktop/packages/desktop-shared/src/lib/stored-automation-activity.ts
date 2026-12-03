@@ -15,6 +15,28 @@ export function storedAutomationActivity(
     : activity;
 }
 
+/** Fields that identify the saved schedule and its run inputs during Discard. */
+export function workflowScheduleDiscardSnapshot(activity: ScheduledActivity): {
+  id: string;
+  updatedAt: string;
+  enabled: boolean;
+  executionLocation: string;
+  cloudScheduleId: string | null;
+  cloudRevision: number | null;
+  inputs: Readonly<Record<string, string>>;
+} {
+  const { action } = storedAutomationActivity(activity);
+  return {
+    id: activity.id,
+    updatedAt: activity.updatedAt,
+    enabled: activity.enabled,
+    executionLocation: activity.executionLocation ?? 'local',
+    cloudScheduleId: activity.cloudSchedule?.scheduleId ?? null,
+    cloudRevision: activity.cloudRecord?.revision ?? null,
+    inputs: action.type === 'worktree_pipeline' ? (action.inputs ?? {}) : {},
+  };
+}
+
 /**
  * The automation a share publishes. A converted chat automation shares the
  * workflow it runs, except a validated chat projection that uses an Agent

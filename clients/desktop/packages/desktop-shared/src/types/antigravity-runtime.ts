@@ -4,7 +4,7 @@
  * `executable` is.
  */
 export interface AntigravityRuntimeStatus {
-  /** True only on darwin and linux, arm64 and x64: the platforms the manifest pins. */
+  /** Whether the runtime manifest pins a CLI for this host's OS and architecture. */
   supported: boolean;
   installed: boolean;
   managed: boolean;

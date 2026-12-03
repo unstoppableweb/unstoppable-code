@@ -1,5 +1,4 @@
 import { Surface } from '@canopy/ui-shared/components';
-import { Button } from '@canopy/ui-shared/components';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -25,7 +24,6 @@ import {
   type SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { hasVisibleWorkspaceContent } from '@canopy/desktop-shared/lib/workspace-visibility';
 import type { PipelineRepoChoice } from '@/components/activity/PipelineTriggerModal';
 import { AddRepoToWorktreeModal } from './AddRepoToWorktreeModal';
 import { SplitWorkspaceModal } from './SplitWorkspaceModal';
@@ -35,15 +33,6 @@ import { TaskReadyPipelineModal } from './TaskReadyPipelineModal';
 import { useWatcherRecipientGroups } from '@/components/watchers/useWatcherRecipientGroups';
 import type { PipelineWatcherSelection } from '@/components/activity/usePipelineRunWatcher';
 import { TeardownFailureDialog } from './TeardownFailureDialog';
-import { WorktreeKanbanBoard } from './WorktreeKanbanBoard';
-import {
-  computeWorktreeUiStatus,
-  type WorktreeUiStatus,
-} from '@/lib/worktree-status';
-import {
-  setCurrentChatPanelVisible,
-  type WorktreeViewMode,
-} from '@/lib/worktree-layout-prefs';
 import { WorktreePart } from '../panels/WorktreePart';
 import { isWorktreeSurfaceVisible } from './worktreeSurfaceVisibility';
 import { ArchivedContainerView } from '../archive/ArchivedContainerView';
@@ -56,8 +45,6 @@ import { getWorktreeChatSelection } from '../chat/useWorktreeChatSurfaceState';
 import { finishWorktreeArchive } from './finishWorktreeArchive';
 import { useDispatchPipelineModal } from '../activity/useDispatchPipelineModal';
 import { LazyLoadErrorBoundary } from '../shared/LazyLoadErrorBoundary';
-import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
-import { useIsPageAvailable } from '@/lib/navigation/page-availability';
 import {
   useNavigationStore,
   type WorkspaceSettingsDeepLink,
@@ -65,11 +52,6 @@ import {
 import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
 import { sortProjectsForSidebar } from '../sidebar/sidebarWorkspacesDerivation';
-import { usePendingWorktreeScroll } from '../sidebar/usePendingWorktreeScroll';
-import {
-  shouldReserveSidebarTrafficLightRegion,
-  titlebarCornerWidthCss,
-} from '../sidebar-layout';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import {
   resolveStartupResumeTarget,
@@ -77,20 +59,12 @@ import {
 } from '@/lib/startup-resume';
 import { useStartupResumeStore } from '@/stores/startupResumeStore';
 import { retryDynamicImport } from '@/lib/retryDynamicImport';
-import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
-import { prepareBranchFromWorktree } from '@/lib/prepareBranchFromWorktree';
-import { beginPendingWorktreeTabFork } from '@/stores/chat/pending-worktree-tab-forks';
 import type {
   PipelineData,
   PipelineModelAliasPreference,
   PipelinePluginCollectionPreference,
   PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
-import { TaskIcon } from '@canopy/ui-shared/icons';
-import {
-  PlusIcon as AppCatalogPlusIcon,
-  MessageIcon as AppCatalogMessageIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
 import type { ProjectSettingsModal as ProjectSettingsModalComponent } from './ProjectSettingsModal';
 import type { WorkspaceSettingsModal as WorkspaceSettingsModalComponent } from './WorkspaceSettingsModal';
 import type { ChatProjectSettingsModal as ChatProjectSettingsModalComponent } from '../standalone-chat/ChatProjectSettingsModal';
@@ -157,20 +131,13 @@ import {
 import { shouldPollSidebarStats } from '@/stores/projectsStore.diffStats';
 import { offerDiscardForRefusal } from './offerDiscardForRefusal';
 import { useChatStore } from '@/stores/chatStore';
-import { useChatSidebarStore } from '@/stores/chatSidebarStore';
 import { useActivityStore } from '@/stores/activityStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import { useTerminalActivityStore } from '@/stores/terminalActivityStore';
 import { useShallow } from 'zustand/react/shallow';
-import { useChatBadgeKeys } from '@/components/sidebar/useChatBadgeKeys';
-import { parseBackgroundTaskCounts } from '@/components/sidebar/chatBadgeKeys';
 import { useGitHubStore } from '@/stores/githubStore';
-import {
-  hasActiveSetupRun,
-  isScriptRunActive,
-  useScriptsStore,
-} from '@/stores/scriptsStore';
+import { hasActiveSetupRun, useScriptsStore } from '@/stores/scriptsStore';
 import { useScriptEventSubscriptions } from '@/hooks/useScriptEventSubscriptions';
 import { useHookEventSubscriptions } from '@/hooks/useHookEventSubscriptions';
 import { useCodeGraphBuildEventSubscriptions } from '@/hooks/useCodeGraphBuildEventSubscriptions';
@@ -179,10 +146,7 @@ import {
   isOpenWorktreeSettingsEventDetail,
   OPEN_WORKTREE_SETTINGS_EVENT,
 } from '@/lib/keyboardShortcuts';
-import { addPlanExploreOriginWorktreeKeys } from '@/lib/planExploreWorktreeKeys';
 import { requestChangedFilesRefresh } from '@/stores/changedFilesRefreshRuntime';
-import { Tooltip } from '@canopy/ui-shared';
-import { localPlatform } from '@/lib/local-platform';
 
 interface PipelinePluginCollectionContext {
   preferences: Record<string, PipelinePluginCollectionPreference>;
@@ -219,30 +183,6 @@ export function WorktreeManager(): JSX.Element {
   const hasHydratedProjects = useProjectsStore(
     (state) => state.hasHydratedProjects,
   );
-  const diffStats = useProjectsStore((state) => state.diffStats);
-  const uncommittedChanges = useProjectsStore(
-    (state) => state.uncommittedChanges,
-  );
-  const commitsAhead = useProjectsStore((state) => state.commitsAhead);
-  const hasUnpushedCommits = useProjectsStore(
-    (state) => state.hasUnpushedCommits,
-  );
-  const baseBranches = useProjectsStore((state) => state.baseBranches);
-  const hasRemoteTracking = useProjectsStore(
-    (state) => state.hasRemoteTracking,
-  );
-  const hasBranchBeenPushed = useProjectsStore(
-    (state) => state.hasBranchBeenPushed,
-  );
-  const repoBranches = useProjectsStore((state) => state.repoBranches);
-  const baseBranchExistsLocally = useProjectsStore(
-    (state) => state.baseBranchExistsLocally,
-  );
-  const baseBranchExistsInRemote = useProjectsStore(
-    (state) => state.baseBranchExistsInRemote,
-  );
-  const workspaceDrift = useProjectsStore((state) => state.workspaceDrift);
-  const discoveryLoading = useProjectsStore((state) => state.discoveryLoading);
   const pendingWorkspaceRepair = useProjectsStore(
     (state) => state.pendingWorkspaceRepair,
   );
@@ -258,50 +198,9 @@ export function WorktreeManager(): JSX.Element {
   const pendingRecommendedPluginPrompt = useProjectsStore(
     (state) => state.pendingRecommendedPluginPrompt,
   );
-  const pendingScrollToWorktree = useProjectsStore(
-    (state) => state.pendingScrollToWorktree,
-  );
-  const clearPendingScrollToWorktree = useProjectsStore(
-    (state) => state.clearPendingScrollToWorktree,
-  );
   const requestScrollToWorktree = useProjectsStore(
     (state) => state.requestScrollToWorktree,
   );
-  const tearingDownWorktrees = useProjectsStore(
-    (state) => state.tearingDownWorktrees,
-  );
-  const archivingWorktrees = useProjectsStore(
-    (state) => state.archivingWorktrees,
-  );
-  const scriptRuns = useScriptsStore((state) => state.runs);
-  const setupRunningWorktrees = useMemo(() => {
-    const keys = new Set<string>();
-    for (const [worktreeKey, scripts] of Object.entries(scriptRuns)) {
-      if (tearingDownWorktrees.has(worktreeKey)) {
-        continue;
-      }
-      for (const run of Object.values(scripts)) {
-        if (run.lifecycle === 'setup' && isScriptRunActive(run.status)) {
-          keys.add(worktreeKey);
-          break;
-        }
-      }
-    }
-    return keys;
-  }, [scriptRuns, tearingDownWorktrees]);
-
-  const runRunningWorktrees = useMemo(() => {
-    const keys = new Set<string>();
-    for (const [worktreeKey, scripts] of Object.entries(scriptRuns)) {
-      for (const run of Object.values(scripts)) {
-        if (run.lifecycle === 'launch' && isScriptRunActive(run.status)) {
-          keys.add(worktreeKey);
-          break;
-        }
-      }
-    }
-    return keys;
-  }, [scriptRuns]);
 
   const loadProjects = useProjectsStore((state) => state.loadProjects);
   const refreshDiffStatsScheduled = useProjectsStore(
@@ -310,7 +209,6 @@ export function WorktreeManager(): JSX.Element {
   const subscribeToDiscoveryEvents = useProjectsStore(
     (state) => state.subscribeToDiscoveryEvents,
   );
-  const createWorktree = useProjectsStore((state) => state.createWorktree);
   const repairPendingWorkspaceWorktree = useProjectsStore(
     (state) => state.repairPendingWorkspaceWorktree,
   );
@@ -320,15 +218,6 @@ export function WorktreeManager(): JSX.Element {
   const archiveWorktree = useProjectsStore((state) => state.archiveWorktree);
   const forceArchiveWorktree = useProjectsStore(
     (state) => state.forceArchiveWorktree,
-  );
-  const addRepoToWorktree = useProjectsStore(
-    (state) => state.addRepoToWorktree,
-  );
-  const removeRepoFromWorktree = useProjectsStore(
-    (state) => state.removeRepoFromWorktree,
-  );
-  const setWorktreeHidden = useProjectsStore(
-    (state) => state.setWorktreeHidden,
   );
   const subscribeToWorkspaceReferenceRepoEvents = useProjectsStore(
     (state) => state.subscribeToWorkspaceReferenceRepoEvents,
@@ -411,23 +300,6 @@ export function WorktreeManager(): JSX.Element {
 
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
   const selectWorktree = useChatStore((state) => state.selectWorktree);
-  // Explicit user navigation to a live worktree dismisses the page-like
-  // archived viewer. Deliberately NOT wired into the selectWorktree funnel:
-  // workspace-activation side effects (e.g. cowork page mounts) also funnel
-  // there and must not close a viewer the user just opened.
-  const handleSidebarSelectWorktree = useCallback<typeof selectWorktree>(
-    (projectId, worktreeId, options) => {
-      dismissPageLikeViewers();
-      selectWorktree(projectId, worktreeId, options);
-    },
-    [selectWorktree],
-  );
-  const unreadWorktreeKeys = useChatSidebarStore(
-    (state) => state.unreadWorktreeKeys,
-  );
-  const acknowledgeSelectedWorktreeAttention = useChatStore(
-    (state) => state.acknowledgeSelectedWorktreeAttention,
-  );
   const activityPanelExpanded = useActivityStore(
     (state) => state.panelExpanded,
   );
@@ -441,18 +313,6 @@ export function WorktreeManager(): JSX.Element {
     (state) => state.loadWorktreeSummaries,
   );
 
-  const runningExecutionsByWorktree = usePipelineRunsStore(
-    (state) => state.runningExecutionsByWorktree,
-  );
-  const pausedExecutionsByWorktree = usePipelineRunsStore(
-    (state) => state.pausedExecutionsByWorktree,
-  );
-  const unseenPipelineWorktreeKeys = usePipelineRunsStore(
-    (state) => state.unseenPipelineWorktreeKeys,
-  );
-  const unseenFailedPipelineWorktreeKeys = usePipelineRunsStore(
-    (state) => state.unseenFailedPipelineWorktreeKeys,
-  );
   const markWorktreePipelineSeen = usePipelineRunsStore(
     (state) => state.markWorktreePipelineSeen,
   );
@@ -496,7 +356,6 @@ export function WorktreeManager(): JSX.Element {
   );
   const activePage = useNavigationStore((state) => state.activePage);
   const settingsOpen = useNavigationStore((state) => state.settingsOpen);
-  const sidebarHidden = useSidebarStore((state) => state.hidden);
   const pendingWorkspaceSettings = useNavigationStore(
     (state) => state.pendingWorkspaceSettings,
   );
@@ -533,61 +392,6 @@ export function WorktreeManager(): JSX.Element {
   const consumeArchiveWorktreeRequest = useNavigationStore(
     (state) => state.consumeArchiveWorktreeRequest,
   );
-
-  // Derive badge keys as sorted strings so the selector returns primitives
-  // that only change when actual membership changes (not on every streaming token).
-  const badgeKeys = useChatBadgeKeys();
-
-  // When a plan-explore chat is streaming, light up the owning worktree's
-  // thinking spinner. The plan-explore chat lives under a dedicated scope keyed
-  // by the plan id, so map each streaming plan id back to its real worktree via
-  // the tracked-plan registry. This is independent of whether the explore modal
-  // is open, so the spinner persists while the agent runs after the modal is
-  // closed.
-  const trackedPlans = useActivityStore((state) => state.trackedPlans);
-  const streamingWorktreeKeys = useMemo(() => {
-    const streamingKeys = badgeKeys.streaming
-      ? badgeKeys.streaming.split(',')
-      : [];
-    return addPlanExploreOriginWorktreeKeys(streamingKeys, trackedPlans);
-  }, [badgeKeys.streaming, trackedPlans]);
-  const backgroundTaskCounts = useMemo(
-    () => parseBackgroundTaskCounts(badgeKeys.background),
-    [badgeKeys.background],
-  );
-  const activeSessionWorktreeKeys = useMemo(() => {
-    const activeKeys = badgeKeys.active ? badgeKeys.active.split(',') : [];
-    return addPlanExploreOriginWorktreeKeys(activeKeys, trackedPlans);
-  }, [badgeKeys.active, trackedPlans]);
-  const awaitingApprovalKeys = useMemo(
-    () => new Set(badgeKeys.awaiting ? badgeKeys.awaiting.split(',') : []),
-    [badgeKeys.awaiting],
-  );
-  const pendingQuestionWorktreeKeys = useMemo(
-    () => new Set(badgeKeys.question ? badgeKeys.question.split(',') : []),
-    [badgeKeys.question],
-  );
-  const toolApprovalWorktreeKeys = useMemo(
-    () =>
-      new Set(badgeKeys.toolApproval ? badgeKeys.toolApproval.split(',') : []),
-    [badgeKeys.toolApproval],
-  );
-
-  const pipelineRunningWorktreeKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const [key, ids] of Object.entries(runningExecutionsByWorktree)) {
-      if (ids.size > 0) keys.add(key);
-    }
-    return keys;
-  }, [runningExecutionsByWorktree]);
-
-  const pipelinePausedWorktreeKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const [key, ids] of Object.entries(pausedExecutionsByWorktree)) {
-      if (ids.size > 0) keys.add(key);
-    }
-    return keys;
-  }, [pausedExecutionsByWorktree]);
 
   // When navigating back to main with a worktree already selected, request a
   // scroll-into-view so the selected card isn't lost when the user returns
@@ -628,9 +432,6 @@ export function WorktreeManager(): JSX.Element {
   const [teardownError, setTeardownError] =
     useState<TeardownFailedError | null>(null);
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
-  // The Add Workspace modal itself is hosted at App level
-  // (`AddWorkspaceModalHost`); this only opens it from the sidebar "+".
-  const openAddRepoModal = useNavigationStore((s) => s.openAddWorkspaceModal);
   /**
    * Open `AddRepoToWorktreeModal` for a specific source worktree. Set by the
    * worktree action menu's "Add repo" entry (forwarded by
@@ -696,7 +497,6 @@ export function WorktreeManager(): JSX.Element {
     (state) => state.deleteChatProject,
   );
   const [viewModeReady, setViewModeReady] = useState(false);
-  const [kanbanChatPanelVisible, setKanbanChatPanelVisible] = useState(false);
   const hiddenWorkspaceIds = useProjectsStore(
     (state) => state.hiddenWorkspaceIds,
   );
@@ -707,62 +507,7 @@ export function WorktreeManager(): JSX.Element {
     (state) => state.hydrateHiddenWorkspaceIds,
   );
 
-  // The view is now driven by the active page, not a local toggle: the sidebar
-  // "Code Projects" list replaces the in-page list, and Kanban is a Labs page
-  // experiment reached from its sidebar row while switched on
-  // (`activePage === 'kanban'`). A board switched off while open never renders
-  // before navigation falls back. `viewMode` is retained as a derived value so
-  // the chat/activity panels keep namespacing their layout preferences per
-  // view (list vs kanban).
-  const kanbanAvailable = useIsPageAvailable('kanban');
-  const kanbanActive = kanbanAvailable && activePage === 'kanban';
-  const viewMode: WorktreeViewMode = kanbanActive ? 'kanban' : 'list';
-
-  // On the worktree page the chat/work panel is always shown; on the kanban
-  // page it is toggled via the board header button.
-  const chatPanelVisible = viewMode === 'list' || kanbanChatPanelVisible;
-
-  // Keep the layout-prefs helper informed about chat panel visibility so
-  // chatStore.selectWorktree skips clearing unread when the panel is hidden.
-  // When the panel becomes visible, acknowledge attention so any pending
-  // unread on the active tab is cleared now that it's actually in view.
-  useEffect(() => {
-    setCurrentChatPanelVisible(chatPanelVisible);
-    if (chatPanelVisible) {
-      acknowledgeSelectedWorktreeAttention();
-    }
-  }, [chatPanelVisible, acknowledgeSelectedWorktreeAttention]);
-
   const splitLayoutRef = useRef<HTMLDivElement | null>(null);
-  const worktreeListScrollRef = useRef<HTMLDivElement | null>(null);
-  // Holds the not-currently-active view's activity-panel layout so switching
-  // between the worktree and kanban pages restores that view's saved layout.
-  const inactiveActivityLayoutRef = useRef<{
-    activityExpanded: boolean;
-  }>({
-    activityExpanded: false,
-  });
-
-  // The kanban board is the only consumer while the kanban page is active (the
-  // sidebar consumer disables itself there). `inline: 'nearest'` covers the
-  // board's horizontal scroll when the target column is off-screen; `block:
-  // 'nearest'` handles the column's inner vertical scroll. Both short-circuit
-  // if the card is already visible.
-  usePendingWorktreeScroll({
-    enabled: kanbanActive,
-    containerRef: worktreeListScrollRef,
-    pending: pendingScrollToWorktree,
-    clearPending: clearPendingScrollToWorktree,
-    stillExists: (projectId, worktreeId) =>
-      projects.some(
-        (project) =>
-          project.id === projectId &&
-          project.type !== 'cowork' &&
-          project.worktrees.some((wt) => wt.uuid === worktreeId),
-      ),
-    scrollInline: 'nearest',
-  });
-
   // Detect runtime workspace additions and trigger the highlight pulse. The
   // detection/timers live in `projectsStore` (so sidebar rows can render the
   // pulse); this effect just drives it on `projects`/hydration changes.
@@ -779,7 +524,7 @@ export function WorktreeManager(): JSX.Element {
 
   // When a worktree becomes selected (e.g. via toast notification or restored
   // selection), ensure its workspace is not filtered out. Otherwise the active
-  // worktree would be invisible in the list/kanban views.
+  // worktree would be invisible in the sidebar.
   useEffect(() => {
     if (!selectedWorktree) {
       return;
@@ -801,102 +546,19 @@ export function WorktreeManager(): JSX.Element {
     [projects, projectSortMode],
   );
 
-  const hiddenWorkspaceIdSet = useMemo(
-    () => new Set(hiddenWorkspaceIds),
-    [hiddenWorkspaceIds],
-  );
-
-  const visibleProjects = useMemo(
-    () =>
-      sortedProjects.filter((p) => {
-        if (hiddenWorkspaceIdSet.has(p.id)) return false;
-        if (p.alwaysShow !== false) return true;
-        return hasVisibleWorkspaceContent(p);
-      }),
-    [sortedProjects, hiddenWorkspaceIdSet],
-  );
-
-  const hiddenProjects = useMemo(
-    () =>
-      sortedProjects.filter(
-        (p) =>
-          p.alwaysShow === false &&
-          !hasVisibleWorkspaceContent(p) &&
-          !hiddenWorkspaceIdSet.has(p.id),
-      ),
-    [sortedProjects, hiddenWorkspaceIdSet],
-  );
   // Code-tab-specific: a Cowork workspace (always present — see
   // `ensureDefaultCoworkWorkspace`) does not count as a "repository", so the
   // Code tab's empty state (single centered Home surface instead of the
-  // worktree list/kanban split layout) is still keyed on having zero
+  // worktree layout) is still keyed on having zero
   // single-repo/multi-repo workspaces, not zero sidebar entries overall.
   const hasAnyCodeWorkspaces = sortedProjects.some((p) => p.type !== 'cowork');
-  const createTaskDisabled = !isLoading && !hasAnyCodeWorkspaces;
   const showEmptyState =
     !isLoading && !hasAnyCodeWorkspaces && pairedChatSelection === null;
-
-  /**
-   * Single source of truth for the per-worktree UI status (idle / planning /
-   * working / unread / done) used by both the list-view dot and the kanban
-   * board. Keyed by `${projectId}/${worktreeId}` to match the rest of the
-   * existing key-set conventions in this file.
-   */
-  const worktreeStatusMap = useMemo(() => {
-    const map = new Map<string, WorktreeUiStatus>();
-    for (const project of [...visibleProjects, ...hiddenProjects]) {
-      if (project.type === 'cowork') {
-        continue;
-      }
-
-      for (const worktree of project.worktrees) {
-        const key = `${project.id}/${worktree.uuid}`;
-        const isDone = worktree.status === 'done';
-        const hasUnread =
-          unreadWorktreeKeys.has(key) ||
-          unseenPipelineWorktreeKeys.has(key) ||
-          unseenFailedPipelineWorktreeKeys.has(key);
-        const isWorking =
-          streamingWorktreeKeys.has(key) ||
-          pipelineRunningWorktreeKeys.has(key);
-        const isPlanning =
-          awaitingApprovalKeys.has(key) || pipelinePausedWorktreeKeys.has(key);
-        map.set(
-          key,
-          computeWorktreeUiStatus({ isDone, hasUnread, isWorking, isPlanning }),
-        );
-      }
-    }
-    return map;
-  }, [
-    visibleProjects,
-    hiddenProjects,
-    unreadWorktreeKeys,
-    unseenPipelineWorktreeKeys,
-    unseenFailedPipelineWorktreeKeys,
-    streamingWorktreeKeys,
-    pipelineRunningWorktreeKeys,
-    awaitingApprovalKeys,
-    pipelinePausedWorktreeKeys,
-  ]);
 
   const selectedWorktreeRef = useRef(selectedWorktree);
   useEffect(() => {
     selectedWorktreeRef.current = selectedWorktree;
   }, [selectedWorktree]);
-
-  const handleToggleKanbanChatPanel = useCallback((): void => {
-    setKanbanChatPanelVisible((prev) => {
-      const next = !prev;
-      void window.api
-        .savePreferences({ kanbanChatPanelVisible: next })
-        .catch((error: unknown) => {
-          // Local state still applies; the failure is only recorded.
-          reportClientAppError(error);
-        });
-      return next;
-    });
-  }, []);
 
   const refreshSelectedChangedFiles = useCallback(async (): Promise<void> => {
     const wt = selectedWorktreeRef.current;
@@ -930,25 +592,8 @@ export function WorktreeManager(): JSX.Element {
       try {
         const preferences = await window.api.loadPreferences();
         if (!canceled) {
-          // The view is now driven by `activePage` (list vs kanban), not a
-          // persisted `worktreeViewMode`. Seed the active view's activity-panel
-          // layout and stash the other view's layout so switching pages
-          // restores it. The list↔chat divider is gone with the in-page list.
-          const listLayout = {
-            activityExpanded: preferences.activityPanelExpanded,
-          };
-          const kanbanLayout = {
-            activityExpanded: preferences.kanbanActivityPanelExpanded,
-          };
-          const initialIsList =
-            useNavigationStore.getState().activePage !== 'kanban';
-          const activeLayout = initialIsList ? listLayout : kanbanLayout;
-          inactiveActivityLayoutRef.current = initialIsList
-            ? kanbanLayout
-            : listLayout;
-          setActivityPanelExpanded(activeLayout.activityExpanded);
+          setActivityPanelExpanded(preferences.activityPanelExpanded);
           setWorktreeSummaryEnabled(preferences.worktreeSummaryEnabled);
-          setKanbanChatPanelVisible(preferences.kanbanChatPanelVisible);
           hydrateHiddenWorkspaceIds(
             preferences.worktreeFilterHiddenWorkspaceIds,
           );
@@ -1053,26 +698,6 @@ export function WorktreeManager(): JSX.Element {
     setActivityPanelExpanded,
     setWorktreeSummaryEnabled,
   ]);
-
-  // When the active page switches between the worktree list and kanban views,
-  // swap the activity-panel expanded state so each view keeps its own saved
-  // layout. Replaces the old view-toggle swap now that the page drives the
-  // view. `viewModeReady` gates until the initial layout has loaded so the
-  // first render doesn't clobber the seeded layout.
-  const previousViewModeRef = useRef(viewMode);
-  useEffect(() => {
-    const previous = previousViewModeRef.current;
-    previousViewModeRef.current = viewMode;
-    if (!viewModeReady || previous === viewMode) {
-      return;
-    }
-    const outgoing = {
-      activityExpanded: useActivityStore.getState().panelExpanded,
-    };
-    const incoming = inactiveActivityLayoutRef.current;
-    inactiveActivityLayoutRef.current = outgoing;
-    setActivityPanelExpanded(incoming.activityExpanded);
-  }, [viewMode, viewModeReady, setActivityPanelExpanded]);
 
   // Batch worktree-summary hydration for the activity panel. Main bounds the
   // asynchronous file-read concurrency; one atomic store merge avoids the old
@@ -1341,20 +966,6 @@ export function WorktreeManager(): JSX.Element {
     [],
   );
 
-  const handleOpenAddRepoAdhoc = useCallback(
-    (workspaceId: string, worktreeId: string): void => {
-      setAddRepoAdhocContext({ workspaceId, worktreeId });
-    },
-    [],
-  );
-
-  const handleOpenSplitWorkspace = useCallback(
-    (workspaceId: string, worktreeId: string): void => {
-      setSplitWorkspaceContext({ workspaceId, worktreeId });
-    },
-    [],
-  );
-
   // Reads the selection at call time: a stable identity keeps this callback,
   // held by a window listener, from pinning an old render and its projects.
   const handleOpenSettingsTab = useCallback(
@@ -1586,9 +1197,8 @@ export function WorktreeManager(): JSX.Element {
     [forceArchiveWorktree, projects],
   );
 
-  // Sidebar-initiated archive requests. Routes through the same
-  // `requestArchiveWorktree` the kanban board's row action uses so a teardown
-  // failure surfaces the retry/without-teardown `TeardownFailureDialog` instead of
+  // Sidebar-initiated archive requests. Routes through
+  // `requestArchiveWorktree` so a teardown failure surfaces the retry/without-teardown `TeardownFailureDialog` instead of
   // the sidebar's toast-only fallback. Mirrors the other pending-request
   // consume effects above.
   useEffect(() => {
@@ -2121,8 +1731,6 @@ export function WorktreeManager(): JSX.Element {
     </>
   );
 
-  const kanbanView = viewMode === 'kanban';
-
   return (
     <div className="relative h-full">
       {showEmptyState ? (
@@ -2134,263 +1742,31 @@ export function WorktreeManager(): JSX.Element {
           ref={splitLayoutRef}
           className="flex h-full min-h-0 flex-col lg:flex-row"
         >
-          {kanbanView && (
-            <Surface
-              data-testid="worktree-panel"
-              as="section"
-              variant="pane"
-              extent="worktree-split"
-              className="relative flex w-full min-w-0 flex-1 flex-col overflow-hidden"
-            >
-              <Surface
-                variant="section"
-                boundary="bottom"
-                extent="window-toolbar"
-                padding="board-header"
-                dragRegion
-                direction="row"
-                gap="inline"
-                className="relative items-center"
-              >
-                {/* When the sidebar is hidden its Create Task / Add workspace
- actions aren't reachable, so surface them here — inset past
- the persistent titlebar corner so they aren't hidden behind
- the macOS window controls. When the sidebar is shown these
- live in the sidebar, so they're omitted here to avoid
- duplication. */}
-                {sidebarHidden && (
-                  <>
-                    <div
-                      className="shrink-0"
-                      style={{
-                        width: titlebarCornerWidthCss(
-                          shouldReserveSidebarTrafficLightRegion(
-                            localPlatform(),
-                          ),
-                          true,
-                        ),
-                      }}
-                    />
-                    <div className="electron-no-drag flex items-center gap-1">
-                      <Tooltip
-                        label="Add a project first"
-                        suppressed={!createTaskDisabled}
-                      >
-                        <Button
-                          size="compact"
-                          onClick={() => {
-                            setCreateTaskOpen(true);
-                          }}
-                          disabled={createTaskDisabled}
-                          data-onboarding-anchor="task-create"
-                        >
-                          <TaskIcon size="sm" />
-                          Create task
-                        </Button>
-                      </Tooltip>
-                      <Button
-                        variant="ghost"
-                        size="compact"
-                        onClick={() => openAddRepoModal()}
-                      >
-                        <AppCatalogPlusIcon size="sm" />
-                        Add project
-                      </Button>
-                    </div>
-                  </>
-                )}
-                <span className="electron-no-drag inline-flex">
-                  <Tooltip
-                    label={
-                      kanbanChatPanelVisible
-                        ? 'Hide chat panel'
-                        : 'Show chat panel'
-                    }
-                  >
-                    <Button
-                      variant={kanbanChatPanelVisible ? 'secondary' : 'ghost'}
-                      size="compact"
-                      iconOnly
-                      onClick={handleToggleKanbanChatPanel}
-                      aria-label={
-                        kanbanChatPanelVisible
-                          ? 'Hide chat panel'
-                          : 'Show chat panel'
-                      }
-                      aria-pressed={kanbanChatPanelVisible}
-                    >
-                      <AppCatalogMessageIcon size="sm" aria-hidden="true" />
-                    </Button>
-                  </Tooltip>
-                </span>
-              </Surface>
-
-              <div className="relative flex min-h-0 flex-1 flex-col">
-                <div
-                  ref={worktreeListScrollRef}
-                  className="min-h-0 flex-1 overflow-auto px-1.5 py-2"
-                >
-                  {isLoading ? (
-                    <div className="flex h-24 items-center justify-center text-s fg-secondary">
-                      Loading repositories…
-                    </div>
-                  ) : (
-                    <WorktreeKanbanBoard
-                      visibleProjects={visibleProjects}
-                      diffStats={diffStats}
-                      uncommittedChanges={uncommittedChanges}
-                      commitsAhead={commitsAhead}
-                      hasUnpushedCommits={hasUnpushedCommits}
-                      baseBranches={baseBranches}
-                      hasRemoteTracking={hasRemoteTracking}
-                      hasBranchBeenPushed={hasBranchBeenPushed}
-                      repoBranches={repoBranches}
-                      workspaceDrift={workspaceDrift}
-                      discoveryLoading={discoveryLoading}
-                      selectedWorktreeKey={selectedWorktreeKey}
-                      streamingWorktreeKeys={streamingWorktreeKeys}
-                      backgroundTaskCounts={backgroundTaskCounts}
-                      activeSessionWorktreeKeys={activeSessionWorktreeKeys}
-                      awaitingApprovalKeys={awaitingApprovalKeys}
-                      pendingQuestionWorktreeKeys={pendingQuestionWorktreeKeys}
-                      toolApprovalWorktreeKeys={toolApprovalWorktreeKeys}
-                      unreadWorktreeKeys={unreadWorktreeKeys}
-                      setupRunningWorktrees={setupRunningWorktrees}
-                      runRunningWorktrees={runRunningWorktrees}
-                      tearingDownWorktrees={tearingDownWorktrees}
-                      archivingWorktrees={archivingWorktrees}
-                      pipelineRunningWorktreeKeys={pipelineRunningWorktreeKeys}
-                      pipelineUnseenWorktreeKeys={unseenPipelineWorktreeKeys}
-                      pipelineUnseenFailedWorktreeKeys={
-                        unseenFailedPipelineWorktreeKeys
-                      }
-                      pipelinePausedWorktreeKeys={pipelinePausedWorktreeKeys}
-                      baseBranchExistsLocally={baseBranchExistsLocally}
-                      baseBranchExistsInRemote={baseBranchExistsInRemote}
-                      worktreeStatusMap={worktreeStatusMap}
-                      onSelectWorktree={handleSidebarSelectWorktree}
-                      onArchiveWorktree={(
-                        projectId,
-                        worktreeId,
-                        options,
-                      ): void => {
-                        void requestArchiveWorktree(
-                          projectId,
-                          worktreeId,
-                          options,
-                        );
-                      }}
-                      onOpenDriftDetails={handleOpenDriftDetails}
-                      onAddRepoToWorktree={(workspaceId, worktreeId, repoId) =>
-                        addRepoToWorktree(workspaceId, worktreeId, repoId)
-                      }
-                      onRemoveRepoFromWorktree={(
-                        workspaceId,
-                        worktreeId,
-                        repoId,
-                      ) =>
-                        removeRepoFromWorktree(workspaceId, worktreeId, repoId)
-                      }
-                      onCreateBranchWorktree={(projectId, worktreeId): void => {
-                        void (async (): Promise<void> => {
-                          const preparation = await prepareBranchFromWorktree(
-                            projectId,
-                            worktreeId,
-                          );
-                          if (preparation.status !== 'ready') return;
-                          await createWorktree(projectId, {
-                            baseWorktreeId: worktreeId,
-                            select: false,
-                            onRegistered: (created): void => {
-                              const finishPendingFork =
-                                beginPendingWorktreeTabFork(
-                                  projectId,
-                                  created.uuid,
-                                );
-                              void (async (): Promise<void> => {
-                                try {
-                                  const { forkOpenWorktreeState } =
-                                    await import('@/lib/worktree-state-fork');
-                                  await forkOpenWorktreeState({
-                                    projectId,
-                                    sourceWorktreeId: worktreeId,
-                                    destinationWorktreeId: created.uuid,
-                                  });
-                                } catch (error: unknown) {
-                                  // The branch exists; it just opens
-                                  // without the source's tabs.
-                                  reportRendererConsoleError(
-                                    'Failed to carry open tabs to branched worktree',
-                                    { error },
-                                  );
-                                  reportClientAppError(error);
-                                } finally {
-                                  finishPendingFork();
-                                  useChatStore
-                                    .getState()
-                                    .selectWorktree(projectId, created.uuid);
-                                }
-                              })();
-                            },
-                          });
-                        })();
-                      }}
-                      onDispatchPipeline={(projectId, worktreeId): void => {
-                        openDispatchPipelineModal({ projectId, worktreeId });
-                      }}
-                      onAddRepoToWorktreeAdhoc={handleOpenAddRepoAdhoc}
-                      onSplitTemporaryWorkspace={handleOpenSplitWorkspace}
-                      onToggleHiddenWorktree={(
-                        projectId,
-                        worktreeId,
-                        nextHidden,
-                      ): void => {
-                        void setWorktreeHidden(
-                          projectId,
-                          worktreeId,
-                          nextHidden,
-                        );
-                      }}
-                      onWorktreeDoubleClick={(): void => {
-                        if (!kanbanChatPanelVisible) {
-                          handleToggleKanbanChatPanel();
-                        }
-                      }}
-                    />
-                  )}
-                </div>
-              </div>
-            </Surface>
-          )}
-
-          {chatPanelVisible && (
-            <div
-              className={selectedWorktreeSplitLocked ? 'hidden' : 'contents'}
-              data-testid="worktree-central-panels"
-            >
-              <WorktreePart
-                projectId={shownChatSelection?.projectId ?? null}
-                worktreeId={shownChatSelection?.worktreeId ?? null}
-                viewMode={viewMode}
-                viewModeReady={viewModeReady}
-                visible={isWorktreeSurfaceVisible({
-                  activePage,
-                  settingsOpen,
-                  splitLocked: selectedWorktreeSplitLocked,
-                  archivedViewerOpen: archivedWorktreeViewer !== null,
-                  archivedOverviewOpen: archivedOverviewWorkspaceId !== null,
-                  sharedContainerPastSharesOpen,
-                  sharedContainerViewerOpen,
-                })}
-                pageShown={activePage === 'main' || activePage === 'kanban'}
-                topBarShown={
-                  archivedWorktreeViewer === null &&
-                  archivedOverviewWorkspaceId === null
-                }
-                onOpenSettingsTab={handleOpenSettingsTab}
-              />
-            </div>
-          )}
+          <div
+            className={selectedWorktreeSplitLocked ? 'hidden' : 'contents'}
+            data-testid="worktree-central-panels"
+          >
+            <WorktreePart
+              projectId={shownChatSelection?.projectId ?? null}
+              worktreeId={shownChatSelection?.worktreeId ?? null}
+              viewModeReady={viewModeReady}
+              visible={isWorktreeSurfaceVisible({
+                activePage,
+                settingsOpen,
+                splitLocked: selectedWorktreeSplitLocked,
+                archivedViewerOpen: archivedWorktreeViewer !== null,
+                archivedOverviewOpen: archivedOverviewWorkspaceId !== null,
+                sharedContainerPastSharesOpen,
+                sharedContainerViewerOpen,
+              })}
+              pageShown={activePage === 'main'}
+              topBarShown={
+                archivedWorktreeViewer === null &&
+                archivedOverviewWorkspaceId === null
+              }
+              onOpenSettingsTab={handleOpenSettingsTab}
+            />
+          </div>
 
           {selectedWorktreeSplitLocked && worktreeChatSelection && (
             <Suspense fallback={null}>

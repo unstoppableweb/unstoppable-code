@@ -90,6 +90,9 @@ import {
 import { nodeW5FileStore } from '../w5-file-store';
 import { __resetSidebarItemsStateForTests } from '../sidebar-items';
 import {
+  getWorkspaceWorktreeCreatedAt,
+  isWorkspaceWorktreeCurrent,
+  markWorkspaceWorktreeRecentlyRemoved,
   readWorkspaceWorktrees,
   setWorktreeRegistryReconciler,
   updateWorkspaceWorktrees,
@@ -107,6 +110,8 @@ const WORKER = join(__dirname, 'fixtures/w5-commit-log-source-worker.ts');
 let dir: string;
 let root: string;
 let oneId: string;
+let twoId: string;
+let rowsCreatedAt: string;
 let host: W5CommitLogHost;
 let harness: Awaited<ReturnType<typeof startW5DaemonRecordHarness>>;
 let restore: () => void;
@@ -173,6 +178,8 @@ async function installGuardedStore(): Promise<void> {
 beforeEach(async () => {
   ({ dir, root } = createW5BoundaryFixture((createdAt) => {
     oneId = legacyWorktreeId({ id: 'one', createdAt });
+    twoId = legacyWorktreeId({ id: 'two', createdAt });
+    rowsCreatedAt = createdAt;
     return [
       { id: 'one', branchName: 'first', createdAt },
       { id: 'two', branchName: 'second', createdAt },
@@ -288,6 +295,40 @@ it('keeps acknowledged A, refuses B, leaves C outcome-unknown and admits indepen
   ]);
   expect(sent[0]).toBe('recovery');
   expect(await host.revision(resource)).toBeGreaterThan(revisionC);
+});
+
+// CAN-5489 (RR1): the created-at read filters a row this process removed
+// without committing that cleanup to the daemon-owned list.
+it('reads worktree created-at without writing the list', async () => {
+  await installGuardedStore();
+  await rename('live');
+  const list = { kind: 'worktrees', workspaceId: 'a' } as const;
+  const removed = {
+    kind: 'worktree',
+    workspaceId: 'a',
+    worktreeId: twoId,
+  } as const;
+  const revisions = async (): Promise<number[]> => [
+    await host.revision(list),
+    await host.revision(removed),
+  ];
+  const before = await revisions();
+  const bytes = readFileSync(listPath(), 'utf8');
+  markWorkspaceWorktreeRecentlyRemoved('a', twoId, rowsCreatedAt);
+  sent.length = 0;
+
+  await expect(getWorkspaceWorktreeCreatedAt('a', oneId)).resolves.toBe(
+    rowsCreatedAt,
+  );
+  await expect(getWorkspaceWorktreeCreatedAt('a', twoId)).resolves.toBeNull();
+  await expect(
+    isWorkspaceWorktreeCurrent('a', oneId, rowsCreatedAt),
+  ).resolves.toBe(true);
+  await expect(isWorkspaceWorktreeCurrent('a', twoId)).resolves.toBe(false);
+
+  expect(sent).not.toContain('commit');
+  expect(readFileSync(listPath(), 'utf8')).toBe(bytes);
+  expect(await revisions()).toEqual(before);
 });
 
 // CAN-7070/7071: the real framed decoder must preserve this refusal rather

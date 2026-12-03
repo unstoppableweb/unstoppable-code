@@ -35,6 +35,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'pipelines',
   // Domain preference saves kept while the daemon is unavailable (CAN-7993).
   'preferences',
+  // Eligible local detected-plan list reads.
+  'plan_reads',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

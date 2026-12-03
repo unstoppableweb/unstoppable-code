@@ -50,7 +50,10 @@ import {
   type AppAdvisorWindowUiState,
 } from '@canopy/desktop-shared/types';
 import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
-import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import {
+  selectActiveWorkEntryLoading,
+  useStandaloneChatStore,
+} from '@/stores/standaloneChatStore';
 import { placeActiveStandaloneChatInGroup } from '@/lib/panels/startChatInGroup';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -215,7 +218,7 @@ export function AppAdvisorWorkspaceSurface({
   }, []);
 
   // Page-shell state for panel content. App Advisor mirrors cowork: no
-  // list/kanban view modes and no scripts/hooks settings tabs.
+  // scripts/hooks settings tabs.
   const startNewChat = useStandaloneChatStore((s) => s.startNewChat);
   // Tab-strip `+`: the standalone flow (empty-tab reuse, model defaults,
   // archive-overlay dismissal), then the resulting chat's panel lands in the
@@ -232,7 +235,7 @@ export function AppAdvisorWorkspaceSurface({
   );
 
   const hostState = useMemo<PanelHostState>(
-    () => ({ viewMode: 'list', viewModeReady: true }),
+    () => ({ viewModeReady: true }),
     [],
   );
 
@@ -298,6 +301,14 @@ export function AppAdvisorWorkspaceSurface({
     // Mounted for whichever Bot the route names (BOTS-09).
     scopedWorkspaceId === botProjectId &&
     activeWorkEntryId !== null;
+  // As on the Cowork page, the grid waits for the shown Task's first tab
+  // load. A grid mounted earlier records that load as the person's own
+  // layout change, so main never reuses the untouched Task for the next New
+  // chat and empty Tasks pile up (CAN-8689).
+  const activeEntryLoading = useStandaloneChatStore(
+    selectActiveWorkEntryLoading,
+  );
+  const gridReady = ready && !activeEntryLoading;
 
   // ---------------------------------------------------------------------------
   // Current-UI-state reports (§ locked ids-and-booleans contract). Reports the
@@ -550,7 +561,7 @@ export function AppAdvisorWorkspaceSurface({
             />
           )}
           <section className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden">
-            {ready ? (
+            {gridReady ? (
               <>
                 <PanelGridSurface
                   key={`${botProjectId}/${activeWorkEntryId}`}
@@ -604,7 +615,7 @@ export function AppAdvisorWorkspaceSurface({
           </>
         )}
         <OrchestratorOverlay extent="workspace" testId="app-advisor-content">
-          {ready ? (
+          {gridReady ? (
             <>
               <PanelGridSurface
                 key={`${botProjectId}/${activeWorkEntryId}`}

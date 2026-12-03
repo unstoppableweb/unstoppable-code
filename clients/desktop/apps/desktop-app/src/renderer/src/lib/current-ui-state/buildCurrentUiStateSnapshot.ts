@@ -3391,14 +3391,9 @@ export function buildCurrentUiStateSnapshot(
   const readinessSettingsSlice = readObject(
     slices['workspaceReadiness.settings'],
   );
-  const readinessOverviewSlice = readObject(
-    slices['workspaceReadiness.overview'],
-  );
   const readinessHomeSlice = readObject(slices['workspaceReadiness.home']);
-  // Settings overlays whichever page is beneath it; Overview and Home are
-  // mutually exclusive pages, so at most one of the trailing two is present.
-  const readinessSlice =
-    readinessSettingsSlice ?? readinessOverviewSlice ?? readinessHomeSlice;
+  // Settings overlays whichever page is beneath it.
+  const readinessSlice = readinessSettingsSlice ?? readinessHomeSlice;
   if (readinessSlice) {
     const surface = readString(readinessSlice.surface);
     const status = readString(readinessSlice.status);
@@ -3407,9 +3402,7 @@ export function buildCurrentUiStateSnapshot(
       readinessSlice.failedWorkspaceCount,
     );
     if (
-      (surface === 'overview' ||
-        surface === 'settings' ||
-        surface === 'home') &&
+      (surface === 'settings' || surface === 'home') &&
       (status === 'loading' || status === 'ready' || status === 'error') &&
       issueCount !== null
     ) {

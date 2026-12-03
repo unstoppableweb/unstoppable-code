@@ -1137,9 +1137,20 @@ export interface ChatQueueSlice {
     index: number,
     target?: { projectId: string; worktreeId: string; chatId: string },
   ) => void;
+  /**
+   * A queued row's Steer, from either queue list. A paired computer's row
+   * is steered on that computer (CAN-8532).
+   */
+  steerQueuedMessage: (
+    scope: { projectId: string; worktreeId: string },
+    chatId: string,
+    entryId: string,
+  ) => void;
   forceQueuedMessage: (
     index: number,
     target?: { projectId: string; worktreeId: string; chatId: string },
+    /** A person's Run now press, which alone may release a held row (CAN-7947). */
+    options?: { releaseHold?: true },
   ) => void;
   /**
    * Mark a queued message at `index` as being edited inline, or pass `null`
@@ -1213,11 +1224,14 @@ export interface ChatQuestionsSlice {
    * command completion never races ahead of durable answered state. An entry
    * that already carries `answeredAt` resolves as an idempotent success without
    * calling the provider waiter again. Rejects (leaving the question actionable)
-   * when the provider IPC rejects.
+   * when the provider IPC rejects. A paired computer's question needs
+   * `pairedFence`, minted at the person's press (CAN-8566); without it
+   * nothing is sent.
    */
   answerMcpQuestionAndWait: (
     requestId: string,
     answers: McpQuestionAnswer[],
+    pairedFence?: PairedFenceToken,
   ) => Promise<void>;
   /**
    * Awaited dismiss variant for portal-originated mutations. Calls the provider
@@ -1536,18 +1550,6 @@ export interface ChatAttentionSlice {
     readonly worktreeId: string;
     readonly chatId: string;
   }) => void;
-  /**
-   * Dismiss a chat card from the overview's unread panel. Clears the tab's
-   * unread flag, stamps `attentionDismissedAt`, and prunes the worktree from
-   * `unreadWorktreeKeys` if no other tabs still need attention. Pending plan
-   * reviews and stale-session state on the tab are left intact — the user can
-   * still act on them inside the chat itself.
-   */
-  dismissOverviewChatCard: (
-    projectId: string,
-    worktreeId: string,
-    tabId: string,
-  ) => void;
   /**
    * Clear unread/`attentionDismissedAt` for a target's tabs (or a single
    * tab when `options.tabId` is provided). Used by App Advisor on window

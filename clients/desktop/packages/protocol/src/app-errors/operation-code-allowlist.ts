@@ -3,11 +3,18 @@
  * Delegation: core-runtime/src/node/operations/local-worker.ts.
  * Chat: core-runtime/src/node/agent/turns/core-chat-turn-runs.ts.
  * Agent: canopy-core/worker/agent-turns.ts.
+ * MCP reference rewrite: desktop main mcp/server-ref-rewrite-outcome.ts.
  * Keep literals here to avoid loading the operation registry in preload.
  * Other domains and dynamically constructed codes are intentionally omitted
  * until reviewed; their valid status still reaches telemetry.
  */
 export const APP_ERROR_OPERATION_CODES: ReadonlySet<string> = new Set([
+  'core.catalog.mcpServer.invalidRef',
+  'core.catalog.mcpServer.removalRefused',
+  'core.catalog.mcpServer.retireNotRewritten',
+  'core.catalog.mcpServer.retirementFailed',
+  'core.catalog.mcpServer.rewriteFailed',
+  'core.catalog.mcpServer.rewriteIncomplete',
   'core.chat.turnRunActive',
   'core.delegation.notStarted',
   'core.delegation.outcomeUnknown',

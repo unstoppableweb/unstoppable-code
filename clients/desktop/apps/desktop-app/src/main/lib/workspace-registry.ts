@@ -1,9 +1,34 @@
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
+import type { MemberCheckout } from '@canopy/core-runtime/node/workspace/member-checkouts';
+
+/** Each member of a group sharing one repository, keyed by member id. */
+export type SharedMemberCheckouts = ReadonlyMap<string, MemberCheckout>;
+
+/**
+ * Worktree UUID → member id → its checkout folder under `repos/`, for each
+ * member whose folder is not its own id; every listed worktree has an entry.
+ */
+export type MemberCheckoutDirs = ReadonlyMap<
+  string,
+  ReadonlyMap<string, string>
+>;
+
+/** One sidebar read's folders; `complete` is false when it left rows out. */
+export interface MemberCheckoutDirsRead {
+  readonly dirs: MemberCheckoutDirs;
+  readonly complete: boolean;
+}
 
 const workspaceTypes = new Map<string, WorkspaceType>();
 const workspaceRoots = new Map<string, string | null>();
+// Only workspaces with a shared group, so others pay one failed lookup.
+const workspaceSharedMembers = new Map<string, SharedMemberCheckouts>();
+// Only workspaces with a shared group, a member outside its own folder, or a
+// partial or unreadable last read.
+const workspaceCheckoutDirs = new Map<string, MemberCheckoutDirsRead>();
 let storageRoot: string | undefined;
 let generation = 0;
 let sequence = 0;
@@ -14,6 +39,8 @@ let completeIndex = false;
 export function resetWorkspaceRegistry(): void {
   workspaceTypes.clear();
   workspaceRoots.clear();
+  workspaceSharedMembers.clear();
+  workspaceCheckoutDirs.clear();
   completeIndex = false;
   generation++;
 }
@@ -32,13 +59,24 @@ export function beginWorkspaceRegistryRead(root: string): {
   return { generation, sequence: ++sequence };
 }
 
-/** Publishes index membership and only the roots this read or commit decided. */
+/**
+ * Publishes index membership and only the roots and shared members this read
+ * or commit decided.
+ */
 export function publishWorkspaceRegistry(
   read: ReturnType<typeof beginWorkspaceRegistryRead>,
   types: Map<string, WorkspaceType>,
   roots: ReadonlyMap<string, string | null>,
   options: {
     completeIndex: boolean;
+    /** An entry, empty when nothing is shared, per workspace whose members were decided. */
+    sharedMembers?: ReadonlyMap<string, SharedMemberCheckouts>;
+    /**
+     * Read from disk only, never a committed write's renderer rows. A complete
+     * read replaces the workspace's folders whole; a partial one updates the
+     * worktrees it listed and keeps the rest.
+     */
+    checkoutDirs?: ReadonlyMap<string, MemberCheckoutDirsRead>;
     indexOnly?: boolean;
     committed?: boolean;
     removedIds?: readonly string[];
@@ -69,17 +107,63 @@ export function publishWorkspaceRegistry(
   else {
     for (const id of options.removedIds ?? []) {
       workspaceTypes.delete(id);
-      workspaceRoots.delete(id);
+      forgetWorkspaceDecisions(id);
     }
     for (const [id, type] of types) {
-      if (workspaceTypes.get(id) !== type) workspaceRoots.delete(id);
+      if (workspaceTypes.get(id) !== type) forgetWorkspaceDecisions(id);
       workspaceTypes.set(id, type);
     }
   }
   for (const [id, root] of roots) {
     if (types.has(id)) workspaceRoots.set(id, root);
   }
+  for (const [id, members] of options.sharedMembers ?? []) {
+    if (!types.has(id)) continue;
+    if (members.size > 0) workspaceSharedMembers.set(id, members);
+    else workspaceSharedMembers.delete(id);
+  }
+  for (const [id, read] of options.checkoutDirs ?? []) {
+    if (!types.has(id)) continue;
+    if (read.complete) {
+      if (read.dirs.size > 0) workspaceCheckoutDirs.set(id, read);
+      else workspaceCheckoutDirs.delete(id);
+      continue;
+    }
+    const kept = workspaceCheckoutDirs.get(id)?.dirs ?? new Map();
+    workspaceCheckoutDirs.set(id, {
+      dirs: new Map([...kept, ...read.dirs]),
+      complete: false,
+    });
+  }
   return true;
+}
+
+function forgetWorkspaceDecisions(id: string): void {
+  workspaceRoots.delete(id);
+  workspaceSharedMembers.delete(id);
+  workspaceCheckoutDirs.delete(id);
+}
+
+/**
+ * The folder under `repos/` holding a member's checkout in one worktree: the
+ * one a sidebar read published from the worktree's record; for a worktree
+ * the last complete read did not list, its group's owner when that is a valid
+ * id; else `repoId`.
+ */
+export function getMemberCheckoutDirName(
+  workspaceId: string,
+  worktreeId: string,
+  repoId: string,
+): string {
+  const read = workspaceCheckoutDirs.get(workspaceId);
+  const published = read?.dirs.get(worktreeId);
+  if (published) return published.get(repoId) ?? repoId;
+  // A partial or unreadable read's missing row may be an existing worktree.
+  if (read?.complete === false) return repoId;
+  // Only for a worktree created since that read: create's owner, in the
+  // effective order it used.
+  const owner = workspaceSharedMembers.get(workspaceId)?.get(repoId)?.dirName;
+  return owner !== undefined && isValidId(owner) ? owner : repoId;
 }
 
 export function hasCompleteWorkspaceRegistryIndex(): boolean {
@@ -129,7 +213,7 @@ export function registerWorkspaceTypes(
   nextWorkspaceTypes: Map<string, WorkspaceType>,
 ): void {
   for (const [id, type] of workspaceTypes) {
-    if (nextWorkspaceTypes.get(id) !== type) workspaceRoots.delete(id);
+    if (nextWorkspaceTypes.get(id) !== type) forgetWorkspaceDecisions(id);
   }
   workspaceTypes.clear();
   nextWorkspaceTypes.forEach((type, id) => {
@@ -144,6 +228,8 @@ export function registerWorkspaceExternalPaths(
   nextExternalPaths: Map<string, string>,
 ): void {
   workspaceRoots.clear();
+  workspaceSharedMembers.clear();
+  workspaceCheckoutDirs.clear();
   nextExternalPaths.forEach((externalPath, id) => {
     workspaceRoots.set(id, externalPath);
   });

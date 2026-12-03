@@ -3,10 +3,17 @@
  * Markdown goes to main as spoken sentences under a new session, main's
  * events drive the button (the download's percent, playing), the window's
  * last played sentence ends the session, and the same reply's button stops
- * it. Events for another session change nothing.
+ * it. Events for another session change nothing. The voice agent model
+ * picker (CAN-8635) offers the Small tasks model picker's models and names
+ * a saved model they no longer include.
  */
 import type { PreferencesData } from '@canopy/protocol/preferences';
-import type { VoiceApi } from '@canopy/desktop-shared/types';
+import {
+  initClaudeModels,
+  initCodexModels,
+  initOllamaModels,
+  type VoiceApi,
+} from '@canopy/desktop-shared/types';
 import type { ReadAloudEvent } from '@canopy/desktop-shared/voice-call/read-aloud';
 import { createDesktopVoiceFeatures } from '../desktop-voice-features';
 
@@ -82,6 +89,7 @@ function harness(): {
       capabilities: unused,
       start: unused,
       retarget: unused,
+      reportHomeSend: unused,
       stop: unused,
       control: unused,
       answerHandoff: unused,
@@ -123,7 +131,7 @@ function harness(): {
 }
 
 describe('desktop read aloud', () => {
-  it('sends the spoken sentences, shows progress, and ends when the last sentence played', () => {
+  it('sends the spoken utterances, shows progress, and ends when the last one played', () => {
     const h = harness();
     h.voice.readAloud.toggle(
       'turn-1',
@@ -133,10 +141,11 @@ describe('desktop read aloud', () => {
       {
         op: 'start',
         sessionId: 'session-1-abcdef',
-        sentences: ['Hello there.', 'Code skipped.', 'Bye.'],
+        // Short sentences are read as one utterance.
+        sentences: ['Hello there. Code skipped. Bye.'],
       },
     ]);
-    expect(h.players[0]?.lastId).toBe('session-1-abcdef-2');
+    expect(h.players[0]?.lastId).toBe('session-1-abcdef-0');
     expect(h.voice.readAloud.snapshot()).toEqual({
       key: 'turn-1',
       state: { phase: 'loading' },
@@ -166,6 +175,16 @@ describe('desktop read aloud', () => {
       state: { phase: 'idle' },
     });
     expect(h.players[0]?.closed).toBe(true);
+
+    // Main can report a reply finished too; it ends the same way.
+    h.voice.readAloud.toggle('turn-2', 'Second reply.');
+    h.emit({ type: 'state', sessionId: 'session-2-abcdef', state: 'playing' });
+    h.emit({ type: 'state', sessionId: 'session-2-abcdef', state: 'finished' });
+    expect(h.voice.readAloud.snapshot()).toEqual({
+      key: null,
+      state: { phase: 'idle' },
+    });
+    expect(h.players[1]?.closed).toBe(true);
   });
 
   it('the same reply stops it; another reply replaces it; a failure says why', () => {
@@ -221,5 +240,55 @@ describe('desktop read aloud', () => {
       { voiceSpeakingSpeed: 1.25 },
       { voiceReadAloudVoice: 'af_bella' },
     ]);
+  });
+});
+
+describe('the voice agent model choices (CAN-8635)', () => {
+  it('offer the Small tasks picker’s models, and name a saved model they no longer include', async () => {
+    initClaudeModels([
+      { id: 'claude-voice-test', label: 'Claude Voice Test' },
+      // Hidden from every picker.
+      { id: 'claude-hidden-test', label: 'Hidden Test', selectable: false },
+    ]);
+    initCodexModels([{ id: 'codex-voice-test', label: 'Codex Voice Test' }]);
+    initOllamaModels([
+      {
+        id: 'ollama-voice-test',
+        rawModelId: 'voice-test',
+        label: 'Ollama Voice Test',
+        show: { capabilities: ['completion', 'tools'] },
+      },
+    ]);
+    const h = harness();
+
+    await expect(h.voice.agentModels(null)).resolves.toEqual({
+      groups: [
+        {
+          label: 'Claude',
+          options: [{ id: 'claude-voice-test', label: 'Claude Voice Test' }],
+        },
+        {
+          label: 'Codex',
+          options: [{ id: 'codex-voice-test', label: 'Codex Voice Test' }],
+        },
+        {
+          label: 'Ollama',
+          options: [{ id: 'ollama-voice-test', label: 'Ollama Voice Test' }],
+        },
+      ],
+      unavailable: null,
+    });
+    expect((await h.voice.agentModels('codex-voice-test')).unavailable).toBe(
+      null,
+    );
+    // A hidden model, and an Ollama model that isn't installed any more.
+    const hidden = (await h.voice.agentModels('claude-hidden-test'))
+      .unavailable;
+    expect([hidden?.id, hidden?.localModel]).toEqual([
+      'claude-hidden-test',
+      false,
+    ]);
+    const gone = (await h.voice.agentModels('ollama-gone-test')).unavailable;
+    expect([gone?.id, gone?.localModel]).toEqual(['ollama-gone-test', true]);
   });
 });

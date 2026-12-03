@@ -41,7 +41,7 @@ import {
 } from '@canopy/desktop-shared/node/pipelines/definition-sources';
 import { backgroundExecutionDeniedMessage } from '@canopy/execution-engine/lib/automation-context-copy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
-import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store';
+import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isPathInside } from '../lib/path-safety';

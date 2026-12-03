@@ -14,6 +14,7 @@ import type { VoiceCallApi } from '@canopy/desktop-shared/types';
 import { VOICE_MODE_HOME_HANDOVER_MS } from '@canopy/desktop-shared/voice-call/local-call';
 import { LocalVoiceMedia } from '@/lib/voice-call/local-voice-media';
 import { voiceModeFailureReason } from '@/lib/voice-call/voice-mode-state';
+import type { VoiceModeCues } from './voice-mode-cues';
 
 type VoiceMode = VoiceFeaturesClient['voiceMode'];
 
@@ -54,6 +55,8 @@ export interface DesktopVoiceModeDeps {
   microphoneId(): Promise<string | null>;
   /** Opens this window's media side; injected in tests. */
   createMedia?(onLevel: (level: number) => void): VoiceMedia;
+  /** Sounds as a session connects and as it ends; none when omitted. */
+  readonly cues?: VoiceModeCues;
   readonly timers?: {
     setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
     clearTimeout(handle: ReturnType<typeof setTimeout>): void;
@@ -134,6 +137,10 @@ function reportStopFailure(error: unknown): void {
 interface Session {
   composer: VoiceModeComposer;
   callId: string | null;
+  /** The connecting sound played, so the session ends with a sound. */
+  audible: boolean;
+  /** The call reported its first state: it is listening (or muted). */
+  connected: boolean;
 }
 
 /**
@@ -209,6 +216,10 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       failureKey: failure === null ? null : (ending?.composer.key ?? null),
     };
     for (const listener of listeners) listener();
+    // A session that made a sound ends with one; a start abandoned while
+    // downloading ends as quietly as it began. Cues follow the state they
+    // mark, so a sound never stands between voice mode and its composer.
+    if (ending?.audible) deps.cues?.ended();
   };
 
   const onEvent = (event: VoiceCallEvent): void => {
@@ -236,6 +247,10 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
           phase: event.state === 'connecting' ? 'starting' : event.state,
           ...(event.state === 'muted' ? { liveText: '' } : {}),
         });
+        if (!current.connected && event.state !== 'connecting') {
+          current.connected = true;
+          deps.cues?.connected();
+        }
         return;
       case 'caption':
         if (event.role !== 'user') return;
@@ -316,6 +331,8 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       await ensureModel(deps.models.voiceModel, owns);
       if (!owns()) return;
       publish({ phase: 'starting', percent: null });
+      current.audible = true;
+      deps.cues?.connecting();
       const capabilities = await deps.api.capabilities();
       if (!owns()) return;
       if (!capabilities.available) {
@@ -355,7 +372,12 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
   const start = (composer: VoiceModeComposer): void => {
     if (session?.composer.key === composer.key) return;
     if (session) end(null);
-    const current: Session = { composer, callId: null };
+    const current: Session = {
+      composer,
+      callId: null,
+      audible: false,
+      connected: false,
+    };
     session = current;
     snapshot = { ...IDLE, key: composer.key, phase: 'preparing' };
     for (const listener of listeners) listener();
@@ -451,6 +473,17 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
         if (session === current && current.composer.target === null)
           adoptNext = false;
       }, deps.homeHandoverMs ?? VOICE_MODE_HOME_HANDOVER_MS);
+    },
+    reportHomeSend(outcome) {
+      const current = session;
+      if (current === null || current.composer.target !== null) return;
+      // Blocked: no chat will open, so Home hears the next turn at once.
+      if (outcome === 'blocked') stopAdopting();
+      const callId = current.callId;
+      if (callId)
+        void deps.api
+          .reportHomeSend(callId, outcome)
+          .catch(reportClientAppError);
     },
   };
 }

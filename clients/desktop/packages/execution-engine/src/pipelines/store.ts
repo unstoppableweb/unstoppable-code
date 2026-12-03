@@ -12,10 +12,7 @@ import {
 } from '@canopy/execution-engine/pipelines/config-paths';
 import { ensureDir } from '@canopy/execution-engine/pipelines/fs-utils';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
-import {
-  ensurePrivateLockDirectorySync,
-  withOwnerLockFileSync,
-} from '@canopy/execution-engine/node/lib/owner-lock-file';
+import { withPipelineDefinitionWriterLock } from '@canopy/execution-engine/pipelines/definition-lock';
 import {
   syncDirectory,
   writeFileAtomicallySync,
@@ -59,19 +56,7 @@ export const pipelineDefinitionStore: PipelineDefinitionStore =
     userPipelinesDir: () => getUserPipelinesDir(),
     userPipelineIndexPath: () => getUserPipelineIndexPath(),
     bundledPipelinesDir: () => getBundledPipelinesDir(),
-    withWriterLock: (operation, options) => {
-      const directory = path.join(
-        getCanopyDataDir(),
-        'locks',
-        'pipeline-definitions',
-      );
-      ensurePrivateLockDirectorySync(directory);
-      return withOwnerLockFileSync(
-        path.join(directory, 'writer.lock'),
-        operation,
-        options,
-      );
-    },
+    withWriterLock: withPipelineDefinitionWriterLock,
     installUserFile: (fileName, data, claim) => {
       writeFileAtomicallySync(
         path.join(getUserPipelinesDir(), fileName),

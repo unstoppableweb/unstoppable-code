@@ -16,6 +16,7 @@ import type * as PlaceholderModule from '../lib/hook-chat-placeholders';
 import type * as PathsModule from '../lib/paths';
 import type { OperationRecord } from '@canopy/protocol/canopy-core';
 import type { HookQueueSavedEntry } from '@canopy/core-runtime/node/initiated-work';
+import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   createTestInitiatedWork,
   type TestInitiatedWork,
@@ -35,6 +36,8 @@ let mockActiveTargets = new Set<string>();
 let mockRendererAvailable = true;
 let mockPreferences: PreferencesData;
 let mockFileReferences: FileReference[] | undefined;
+let mockReferencedPluginSelections: unknown;
+const mockPromptWorktreeIds: string[] = [];
 const mockRemovedChatIds = new Set<string>();
 const mockDeliveredWindows: unknown[] = [];
 let mockDispatchError: Error | undefined;
@@ -207,11 +210,17 @@ jest.mock('../lib/sidebar-items', () => ({
     }),
 }));
 jest.mock('../lib/configured-prompt-resolution', () => ({
-  resolveConfiguredPrompt: (args: { prompt: string }): Promise<unknown> =>
-    Promise.resolve({
+  resolveConfiguredPrompt: (args: {
+    prompt: string;
+    worktreeId: string;
+  }): Promise<unknown> => {
+    mockPromptWorktreeIds.push(args.worktreeId);
+    return Promise.resolve({
       prompt: args.prompt,
       fileReferences: mockFileReferences,
-    }),
+      referencedPluginSelections: mockReferencedPluginSelections,
+    });
+  },
 }));
 jest.mock('../integration/claude-terminal-session-service', () => ({
   getClaudeTerminalSessionService: (): unknown => ({
@@ -418,6 +427,8 @@ beforeEach(() => {
   mockRendererAvailable = true;
   mockPreferences = preferences();
   mockFileReferences = undefined;
+  mockReferencedPluginSelections = undefined;
+  mockPromptWorktreeIds.length = 0;
   mockNativeAccepts = true;
   mockDispatchError = undefined;
   mockAdmissionError = undefined;
@@ -630,10 +641,10 @@ it('keeps all seven queued edits across a restart', async () => {
   expect(mockDispatches[0]).toMatchObject({
     model: 'gpt-5.4',
     planMode: true,
-    approvalMode: 'auto',
+    approvalMode: 'ask',
     thinkingLevel: 'low',
     modelConfig: { speed: 'fast', fastMode: true, thinkingLevel: 'low' },
-    pluginSelections: plugins,
+    pluginSelections: undefined,
     deferredToolsAllowed: false,
   });
   expect(mockCreatedTabs[0]).toMatchObject({ interfaceMode: 'claude-code' });
@@ -1094,4 +1105,296 @@ describe('revalidateQueuedHookWork', () => {
       rmSync(listPath, { force: true });
     }
   });
+});
+
+describe('saved queued hook chat authority (CAN-8204)', () => {
+  type QueuedChatAction = Parameters<
+    typeof HookChatModule.launchHookChat
+  >[0]['action'];
+  type SavedJson = z.infer<ReturnType<typeof z.json>>;
+  const keptPlugins = {
+    collectionIds: ['kept'],
+    skillRefs: [],
+    pluginRefs: [],
+    mcpServerRefs: [],
+  };
+
+  function hookAction(
+    extra: Pick<QueuedChatAction, 'approvalMode' | 'pluginSelections'> = {},
+  ): QueuedChatAction {
+    return { type: 'chat', prompt: 'Review', model: 'gpt-5.5', ...extra };
+  }
+  function todayIs(action: QueuedChatAction): void {
+    mockRevalidate.mockResolvedValue({
+      status: 'valid',
+      cwd: '/project',
+      action,
+      hook: {
+        hookKey: 'project:pr:create',
+        triggerName: 'pr:create',
+        label: 'PR created',
+        target: 'project',
+        actions: [action],
+      },
+    });
+  }
+  function autoByDefault(): void {
+    mockPreferences = {
+      ...mockPreferences,
+      approvalDefaults: {
+        worktree: 'auto',
+        cowork: 'auto',
+        appAdvisor: 'auto',
+      },
+    };
+  }
+  async function queued(
+    action: QueuedChatAction = hookAction(),
+  ): Promise<HookChatModule.HookChatLaunchIdentity> {
+    todayIs(action);
+    const identity = await runIdentity();
+    expect(
+      await hookChat.launchHookChat({
+        identity,
+        projectId: 'p',
+        worktreeId: 'w',
+        action,
+        prompt: 'Review',
+        triggerName: 'pr:create',
+        getWindow: () => null,
+      }),
+    ).toMatchObject({ status: 'queued' });
+    return identity;
+  }
+  async function editSaved(
+    identity: HookChatModule.HookChatLaunchIdentity,
+    edit: Record<string, SavedJson>,
+  ): Promise<void> {
+    const savedEntry = await saved(queueId(identity));
+    const payload = z.record(z.string(), z.json()).parse(savedEntry.payload);
+    await mockRuntime.hookQueue.saveEdit({
+      version: 1,
+      kind: 'chat',
+      queueId: queueId(identity),
+      runOperationId: identity.operationId,
+      actionIndex: identity.actionIndex,
+      revision: savedEntry.revision + 1,
+      savedAt: new Date().toISOString(),
+      payload: { ...payload, ...edit },
+    });
+  }
+  async function resumedDispatch(
+    identity: HookChatModule.HookChatLaunchIdentity,
+  ): Promise<Record<string, unknown>> {
+    await restart();
+    clearActivity();
+    await finished(queueId(identity));
+    expect(mockDispatches).toHaveLength(1);
+    const [dispatch] = mockDispatches;
+    if (!dispatch) throw new Error('The resumed hook chat was not dispatched');
+    return dispatch;
+  }
+
+  it(
+    'a saved file raised to full-access resumes in the mode the hook would get now',
+    async () => {
+      const identity = await queued();
+      await editSaved(identity, { approvalMode: 'full-access' });
+      expect(await resumedDispatch(identity)).toMatchObject({
+        approvalMode: 'ask',
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a hook whose action now names a stricter mode resumes in that mode',
+    async () => {
+      autoByDefault();
+      const identity = await queued();
+      expect((await saved(queueId(identity))).payload).toMatchObject({
+        approvalMode: 'auto',
+      });
+      todayIs(hookAction({ approvalMode: 'ask' }));
+      expect(await resumedDispatch(identity)).toMatchObject({
+        approvalMode: 'ask',
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file that lowers the mode keeps the lower mode',
+    async () => {
+      autoByDefault();
+      const identity = await queued();
+      await editSaved(identity, { approvalMode: 'ask' });
+      expect(await resumedDispatch(identity)).toMatchObject({
+        approvalMode: 'ask',
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'an unedited queued hook chat resumes in its prepared mode',
+    async () => {
+      autoByDefault();
+      const identity = await queued();
+      expect(await resumedDispatch(identity)).toMatchObject({
+        approvalMode: 'auto',
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file that adds plugins resumes with only those the hook selects now',
+    async () => {
+      const identity = await queued(
+        hookAction({ pluginSelections: keptPlugins }),
+      );
+      await editSaved(identity, {
+        pluginSelections: { ...keptPlugins, collectionIds: ['kept', 'added'] },
+      });
+      expect(await resumedDispatch(identity)).toMatchObject({
+        pluginSelections: { collectionIds: ['kept'] },
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file that drops a plugin keeps it dropped',
+    async () => {
+      const identity = await queued(
+        hookAction({ pluginSelections: keptPlugins }),
+      );
+      await editSaved(identity, {
+        pluginSelections: { ...keptPlugins, collectionIds: [] },
+      });
+      expect(await resumedDispatch(identity)).toMatchObject({
+        pluginSelections: { collectionIds: [] },
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file that grants deferred tools resumes without that grant',
+    async () => {
+      const identity = await queued();
+      await editSaved(identity, { deferredToolsAllowed: true });
+      expect(
+        (await resumedDispatch(identity)).deferredToolsAllowed,
+      ).toBeUndefined();
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file that refuses deferred tools keeps the refusal',
+    async () => {
+      const identity = await queued();
+      await editSaved(identity, { deferredToolsAllowed: false });
+      expect(await resumedDispatch(identity)).toMatchObject({
+        deferredToolsAllowed: false,
+      });
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'a saved file naming another worktree than its record is not run',
+    async () => {
+      const identity = await queued();
+      await editSaved(identity, { worktreeId: 'w2' });
+      await restart();
+      clearActivity();
+      await until(async () => {
+        const { status } = await queueOperation(queueId(identity));
+        return status === 'completed' || status === 'failed';
+      }, 'the edited queued hook chat to settle');
+      expect(await queueOperation(queueId(identity))).toMatchObject({
+        status: 'failed',
+        error: {
+          code: 'core.initiatedWork.hookQueue.invalidated',
+          message:
+            "This queued hook chat's saved details do not match its record, so it was not run.",
+        },
+      });
+      expect(mockDispatches).toHaveLength(0);
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    'an unedited queued hook chat keeps a plugin its prompt references',
+    async () => {
+      mockReferencedPluginSelections = {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [
+          {
+            kind: 'plugin',
+            marketplaceId: 'team-market',
+            pluginName: 'reviewer',
+          },
+        ],
+      };
+      const identity = await queued();
+      const { pluginSelections } = await resumedDispatch(identity);
+      expect(stableStringify(pluginSelections)).toBe(
+        stableStringify({
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [
+            { marketplaceId: 'team-market', pluginName: 'reviewer' },
+          ],
+          mcpServerRefs: [],
+          mcpHttpAuthPreferences: [],
+        }),
+      );
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+  it(
+    "a hook chat queued under a worktree's old ID keeps its authority after the UUID switch",
+    async () => {
+      autoByDefault();
+      mockReferencedPluginSelections = {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [
+          {
+            kind: 'plugin',
+            marketplaceId: 'team-market',
+            pluginName: 'reviewer',
+          },
+        ],
+      };
+      const identity = await queued();
+      const listPath = writeLegacyWorktreeRow();
+      try {
+        await restart();
+        clearActivity();
+        await until(async () => {
+          const { status } = await queueOperation(queueId(identity));
+          return status === 'completed' || status === 'failed';
+        }, 'the queued hook chat to settle');
+        const { status, error } = await queueOperation(queueId(identity));
+        expect({ status, message: error?.message }).toEqual({
+          status: 'completed',
+          message: undefined,
+        });
+        expect(mockPromptWorktreeIds[mockPromptWorktreeIds.length - 1]).toBe(
+          LEGACY_UUID,
+        );
+        expect(mockDispatches).toHaveLength(1);
+        expect(mockDispatches[0]).toMatchObject({
+          worktreeId: LEGACY_UUID,
+          approvalMode: 'auto',
+          pluginSelections: {
+            pluginRefs: [
+              { marketplaceId: 'team-market', pluginName: 'reviewer' },
+            ],
+          },
+        });
+      } finally {
+        rmSync(listPath, { force: true });
+      }
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
 });

@@ -1,4 +1,5 @@
 import { reconcileStoredPipelineIndex } from '@canopy/execution-engine/pipelines/store';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline/daemon';
 import { logMainProcessWarn } from './main-process-logging';
 import { join } from 'node:path';
 import { utilityProcess } from 'electron';
@@ -70,12 +71,15 @@ export async function recoverInterruptedWorkAtStartup(): Promise<void> {
   const { getChatQueueService } =
     await import('../services/chat-queue-service');
   getChatQueueService().holdDrainsForStartup();
-  const reconciled = reconcileStoredPipelineIndex();
-  if (!reconciled.ok)
-    logMainProcessWarn(
-      '[pipelines] Pipeline index reconcile skipped',
-      reconciled.message,
-    );
+  // Once the daemon keeps the definitions, its store reconciles the index.
+  if (!isDaemonPipelineDefinitionOwner()) {
+    const reconciled = reconcileStoredPipelineIndex();
+    if (!reconciled.ok)
+      logMainProcessWarn(
+        '[pipelines] Pipeline index reconcile skipped',
+        reconciled.message,
+      );
+  }
   const runtime = createElectronExecutionRuntime();
   // The inspector is installed before recovery; this process's own start
   // identity resolves in the background, and runs that start first record

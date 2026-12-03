@@ -64,13 +64,11 @@ type RouteLiteral = `app://${string}`;
  * both the worktree page and the catalog's bare fallback, so it maps to bare
  * `app://main`. Resolving it to `app://main/worktree-chat` when a worktree
  * chat is actually visible is the renderer's job — the catalog only supplies
- * both members. `kanban` keeps its own route even though it shares a page
- * component with `main`.
+ * both members.
  */
 export const NAVIGATION_PAGE_ROUTES = Object.freeze({
   'mcp-account-connections': 'app://main/mcp-account-connections',
   main: 'app://main',
-  overview: 'app://main/overview',
   home: 'app://main/home',
   chat: 'app://main/chat',
   // Legacy id; `navigate` opens the cowork page instead (CAN-6175).
@@ -90,7 +88,6 @@ export const NAVIGATION_PAGE_ROUTES = Object.freeze({
   // Kept because the record is exhaustive over NavigationPage.
   environments: 'app://main/environments',
   workers: 'app://main/workers',
-  kanban: 'app://main/kanban',
   'shared-artifacts': 'app://main/shared-artifacts',
   bots: 'app://main/bots',
   feed: 'app://main/feed',

@@ -83,8 +83,24 @@ describe('Antigravity runtime artifacts', () => {
     });
   });
 
-  it('returns undefined for win32 and unpinned architectures', () => {
-    expect(getAntigravityRuntimeArtifact('win32', 'x64')).toBeUndefined();
+  it('resolves the pinned Windows executable from the vendor ZIP', () => {
+    const artifact = getAntigravityRuntimeArtifact('win32', 'x64');
+    expect(artifact).toEqual({
+      version: '1.5.17',
+      url: 'https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.17/agy_cli_windows_x64.zip',
+      integrity:
+        'sha512-lUp9kOY2j22nOY4Hlh1uNeZU7I4c0S2kLd3hNOtrmZFbMbaTyN6rxuszS/h9tDfZHhYCEA8D9qvrs67FGFCwqg==',
+      archiveBytes: 84908914,
+      executableSha256:
+        'f3b6f4bf4ef2ec1807cc64a496e4ba310dc3939bfbf496ed822ad57ba9b8bfa6',
+    });
+    if (!artifact) throw new Error('missing Windows artifact');
+    expect(managedAntigravityExecutable('root', artifact)).toBe(
+      join('root', '1.5.17', 'antigravity.exe'),
+    );
+  });
+
+  it('returns undefined for unpinned architectures', () => {
     expect(getAntigravityRuntimeArtifact('win32', 'arm64')).toBeUndefined();
     expect(getAntigravityRuntimeArtifact('linux', 'ia32')).toBeUndefined();
     expect(getAntigravityRuntimeArtifact('linux', 'arm')).toBeUndefined();
@@ -96,7 +112,7 @@ describe('Antigravity runtime artifacts', () => {
     expect(isAntigravityPlatformSupported('darwin', 'x64')).toBe(true);
     expect(isAntigravityPlatformSupported('linux', 'x64')).toBe(true);
     expect(isAntigravityPlatformSupported('linux', 'arm64')).toBe(true);
-    expect(isAntigravityPlatformSupported('win32', 'x64')).toBe(false);
+    expect(isAntigravityPlatformSupported('win32', 'x64')).toBe(true);
     expect(isAntigravityPlatformSupported('win32', 'arm64')).toBe(false);
     expect(isAntigravityPlatformSupported('linux', 'arm')).toBe(false);
   });

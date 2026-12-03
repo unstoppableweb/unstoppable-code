@@ -4,7 +4,7 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { useChatStore } from '@/stores/chatStore';
 import { worktreeKey } from '@/stores/chat/utils';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { awaitsPairedUnreadCommit } from '@/stores/chat/slices/attention';
 
 /** The chat tab menu's read-state hooks (see `PanelTabContextMenu`). */
 export interface ChatReadStateServices {
@@ -37,10 +37,9 @@ export function chatReadStateServices(
         worktreeKey({ projectId, worktreeId })
       ]?.tabs.find((candidate) => candidate.id === chatTabId);
       if (!tab) return undefined;
-      if (tab.unread === true) return 'unread';
-      // A paired chat offers Mark as read only: its Mark as unread is
-      // CAN-8537.
-      return isPairedComputerId(projectId) ? undefined : 'read';
+      if (awaitsPairedUnreadCommit(state, { projectId, worktreeId }, tab.id))
+        return undefined;
+      return tab.unread === true ? 'unread' : 'read';
     },
     onSetChatUnread: (chatTabId, unread): void => {
       useChatStore

@@ -110,6 +110,10 @@ import {
   getCurrentBranch,
   getRepoRootFromWorktree,
 } from '../lib/git';
+import {
+  memberCheckoutRepairTargets,
+  staleCheckoutUse,
+} from '../lib/member-checkout-path';
 import { getWorktreeDataDir, getWorkspaceWorktreeRepoDir } from '../lib/paths';
 import {
   getWorkspaceInstructions,
@@ -152,6 +156,7 @@ import {
   getWorkspaceRepoStorageKey,
 } from '../lib/github-pr-hook-state';
 import { stopHooksForRepoTarget } from '../lib/hook-runner';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   invalidateWorktreeDiffStats,
   refreshWorktreeDiffStats,
@@ -227,6 +232,45 @@ import {
   settleEach,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+
+async function removeRepoWorktreeFolder(
+  repoWorktreePath: string,
+): Promise<void> {
+  // Get the branch before removing
+  let branchToDelete: string | null = null;
+  try {
+    const branch = await getCurrentBranch(repoWorktreePath);
+    if (branch && branch !== 'HEAD') branchToDelete = branch;
+  } catch {
+    // Worktree may already be gone
+  }
+
+  // Discover the source repo path from git metadata
+  const repoPath = await getRepoRootFromWorktree(repoWorktreePath).catch(
+    () => null,
+  );
+
+  if (repoPath) {
+    await safeRemoveWorktree(
+      repoPath,
+      repoWorktreePath,
+      'projects safeRemoveWorktree',
+    );
+    if (branchToDelete) {
+      const prefs = await readPreferencesFile();
+      if (prefs.deleteBranchOnArchive) {
+        try {
+          await deleteBranch(repoPath, branchToDelete);
+        } catch {
+          // Branch may already be deleted or not exist
+        }
+      }
+    }
+  } else {
+    // Fallback: just force-remove the directory
+    await rm(repoWorktreePath, { recursive: true, force: true });
+  }
+}
 
 function validateSplitTemporaryWorkspaceRequest(
   request:
@@ -1383,9 +1427,10 @@ export function registerWorkspaceHandlers(
             row.setupPhase === 'git-pending',
         );
         const retainedOperationId = retainedCreation?.creation?.operationId;
-        const includedRepoIds = worktrees.find(
+        const repairedRow = worktrees.find(
           (row) => row.uuid === request.worktreeId,
-        )?.includedRepoIds;
+        );
+        const includedRepoIds = repairedRow?.includedRepoIds;
         const assertRetainedIncarnation = async (): Promise<void> => {
           if (!retainedCreation || !retainedOperationId) return;
           const currentResult =
@@ -1430,93 +1475,106 @@ export function registerWorkspaceHandlers(
         const effectiveConfig = await readEffectiveWorkspaceConfig(
           request.workspaceId,
         );
+        // A recorded row's shared checkout goes where its record (and so
+        // every reader) places it, once; a row without one keeps repos/<id>.
+        const repairTargets = memberCheckoutRepairTargets(
+          effectiveConfig.localConfig.repos,
+          // Repair restores only the repositories the worktree selected; a
+          // missing scope means every configured repository, [] root-only.
+          effectiveConfig.repos.filter(
+            (repo) =>
+              includedRepoIds === undefined ||
+              includedRepoIds.includes(repo.id),
+          ),
+          repairedRow?.creation,
+        );
         const createResults = await settleEach(
-          effectiveConfig.repos
-            // Repair restores only the repositories the worktree selected; a
-            // missing scope means every configured repository, [] root-only.
-            .filter(
-              (repo) =>
-                includedRepoIds === undefined ||
-                includedRepoIds.includes(repo.id),
-            )
-            .map(async (repo) => {
-              const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+          repairTargets.map(async ({ dirName, repo, members }) => {
+            const folderPath = (folder: string): string =>
+              getWorkspaceWorktreeRepoDir(
                 request.workspaceId,
                 request.worktreeId,
-                repo.id,
+                folder,
               );
-              await assertRetainedIncarnation();
-              if (await pathExists(repoWorktreePath)) {
-                if (
-                  !(await isRegisteredWorktreePath(
+            const assertRegisteredWorktree = async (
+              path: string,
+              name: string,
+            ): Promise<void> => {
+              if (!(await isRegisteredWorktreePath(repo.repoPath, path))) {
+                throw new Error(
+                  `Repo "${name}" has an existing directory that is not a registered worktree`,
+                );
+              }
+            };
+            const repoWorktreePath = folderPath(dirName);
+            await assertRetainedIncarnation();
+            const recordedPresent = await pathExists(repoWorktreePath);
+            if (recordedPresent)
+              await assertRegisteredWorktree(repoWorktreePath, repo.name);
+            // Develop's check on each member's existing own folder, which
+            // health counts too: an earlier repair's checkout is kept in
+            // place, never moved, and anything else refuses rather than
+            // marking the row ready or adding a checkout readers skip.
+            let unplaced = false;
+            for (const member of members) {
+              const memberPath = folderPath(member.dirName);
+              if (member.dirName !== dirName && (await pathExists(memberPath)))
+                await assertRegisteredWorktree(memberPath, member.repo.name);
+              else unplaced = true;
+            }
+            if (recordedPresent || !unplaced) return repo.id;
+
+            await mkdir(dirname(repoWorktreePath), { recursive: true });
+            await assertRetainedIncarnation();
+            const trackedRepoBaseBranch =
+              request.trackedRepoBaseBranches?.[repo.id];
+            if (request.existingBranch) {
+              await fetchOrigin(repo.repoPath);
+              const [localBranchExists, remoteBranchExists] = await settleAll([
+                doesLocalBranchExist(repo.repoPath, request.existingBranch),
+                doesRemoteBranchExist(repo.repoPath, request.existingBranch),
+              ]);
+              const hasExistingBranch = localBranchExists || remoteBranchExists;
+              const createdBranchName = hasExistingBranch
+                ? await createWorktreeForExistingBranch(
                     repo.repoPath,
                     repoWorktreePath,
-                  ))
-                ) {
-                  throw new Error(
-                    `Repo "${repo.name}" has an existing directory that is not a registered worktree`,
+                    request.existingBranch,
+                  )
+                : await createWorktree(
+                    repo.repoPath,
+                    repoWorktreePath,
+                    request.branchName,
                   );
-                }
-                return repo.id;
-              }
-
-              await mkdir(dirname(repoWorktreePath), { recursive: true });
-              await assertRetainedIncarnation();
-              const trackedRepoBaseBranch =
-                request.trackedRepoBaseBranches?.[repo.id];
-              if (request.existingBranch) {
-                await fetchOrigin(repo.repoPath);
-                const [localBranchExists, remoteBranchExists] = await settleAll(
-                  [
-                    doesLocalBranchExist(repo.repoPath, request.existingBranch),
-                    doesRemoteBranchExist(
-                      repo.repoPath,
-                      request.existingBranch,
-                    ),
-                  ],
-                );
-                const hasExistingBranch =
-                  localBranchExists || remoteBranchExists;
-                const createdBranchName = hasExistingBranch
-                  ? await createWorktreeForExistingBranch(
-                      repo.repoPath,
-                      repoWorktreePath,
-                      request.existingBranch,
-                    )
-                  : await createWorktree(
-                      repo.repoPath,
-                      repoWorktreePath,
-                      request.branchName,
-                    );
-                const expectedBranchName = hasExistingBranch
-                  ? request.existingBranch
-                  : request.branchName;
-                if (createdBranchName !== expectedBranchName) {
-                  throw new Error(
-                    `Repo "${repo.name}" checked out branch "${createdBranchName}" instead of "${expectedBranchName}"`,
-                  );
-                }
-              } else if (trackedRepoBaseBranch) {
-                const createdBranchName = await createWorktreeFromStartPoint(
-                  repo.repoPath,
-                  repoWorktreePath,
-                  request.branchName,
-                  trackedRepoBaseBranch,
-                );
-                if (createdBranchName !== request.branchName) {
-                  throw new Error(
-                    `Repo "${repo.name}" created branch "${createdBranchName}" instead of "${request.branchName}"`,
-                  );
-                }
-              } else {
-                await createWorktree(
-                  repo.repoPath,
-                  repoWorktreePath,
-                  request.branchName,
+              const expectedBranchName = hasExistingBranch
+                ? request.existingBranch
+                : request.branchName;
+              if (createdBranchName !== expectedBranchName) {
+                throw new Error(
+                  `Repo "${repo.name}" checked out branch "${createdBranchName}" instead of "${expectedBranchName}"`,
                 );
               }
-              return repo.id;
-            }),
+            } else if (trackedRepoBaseBranch) {
+              const createdBranchName = await createWorktreeFromStartPoint(
+                repo.repoPath,
+                repoWorktreePath,
+                request.branchName,
+                trackedRepoBaseBranch,
+              );
+              if (createdBranchName !== request.branchName) {
+                throw new Error(
+                  `Repo "${repo.name}" created branch "${createdBranchName}" instead of "${request.branchName}"`,
+                );
+              }
+            } else {
+              await createWorktree(
+                repo.repoPath,
+                repoWorktreePath,
+                request.branchName,
+              );
+            }
+            return repo.id;
+          }),
         );
 
         const failed = createResults.filter(
@@ -1630,6 +1688,20 @@ export function registerWorkspaceHandlers(
         request.worktreeId,
         request.repoId,
       );
+      // A stale folder can hold the checkout a remaining member reads; the
+      // forced removal below would delete its work. It goes only once no
+      // member is shown to read it: when that is unknown the folder and its
+      // branch are kept (leaked, not refused). Hooks and PR tracking are
+      // keyed by this member's id alone, so they are cleared either way.
+      const use = await staleCheckoutUse(
+        request.workspaceId,
+        request.worktreeId,
+        request.repoId,
+      );
+      if (use.kind === 'used')
+        throw new Error(
+          `"${request.repoId}" is still the checkout for ${use.memberName}, so it was not removed.`,
+        );
       await stopHooksForRepoTarget({
         projectId: request.workspaceId,
         worktreeId: request.worktreeId,
@@ -1640,41 +1712,13 @@ export function registerWorkspaceHandlers(
         worktreeId: request.worktreeId,
         repoStorageKey: getWorkspaceRepoStorageKey(request.repoId),
       }).catch(() => {});
-
-      // Get the branch before removing
-      let branchToDelete: string | null = null;
-      try {
-        const branch = await getCurrentBranch(repoWorktreePath);
-        if (branch && branch !== 'HEAD') branchToDelete = branch;
-      } catch {
-        // Worktree may already be gone
-      }
-
-      // Discover the source repo path from git metadata
-      const repoPath = await getRepoRootFromWorktree(repoWorktreePath).catch(
-        () => null,
-      );
-
-      if (repoPath) {
-        await safeRemoveWorktree(
-          repoPath,
-          repoWorktreePath,
-          'projects safeRemoveWorktree',
+      if (use.kind === 'unused')
+        await removeRepoWorktreeFolder(repoWorktreePath);
+      else
+        logMainProcessWarn(
+          `[workspaces] Kept ${repoWorktreePath}: ${use.reason}, so a remaining member may still use it.`,
+          use.cause,
         );
-        if (branchToDelete) {
-          const prefs = await readPreferencesFile();
-          if (prefs.deleteBranchOnArchive) {
-            try {
-              await deleteBranch(repoPath, branchToDelete);
-            } catch {
-              // Branch may already be deleted or not exist
-            }
-          }
-        }
-      } else {
-        // Fallback: just force-remove the directory
-        await rm(repoWorktreePath, { recursive: true, force: true });
-      }
       recordWorktreeCrudTelemetry({
         action: 'update',
         workspaceId: request.workspaceId,

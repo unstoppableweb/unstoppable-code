@@ -110,6 +110,13 @@ const REVIEWED_RELEASE_OVERLAYS = Object.freeze({
   }),
   'apps/desktop-app/tests/electron/canopyApp.mjs':
     '32901c00d59424d256ae6d84e307da3204240d454a9a2c3a86f05e9ce92dde7a',
+  // CAN-8686: canopyApp.mjs imports the Workflow runs locator helper, absent
+  // from the frozen baseline; both stages install these reviewed bytes.
+  'apps/desktop-app/tests/electron/workflowRunsSection.mjs': Object.freeze({
+    original: null,
+    installed:
+      'a86090169e151f287adc4c9ea2346cfc96f9427ab5ed6969fcef1efd9106d694',
+  }),
   'apps/desktop-app/tests/performance/monitor.mjs':
     '5d644bd000078fce4776cc0f8d09072cfc3ec719cf98da331dd1e27db53de02c',
   'apps/desktop-app/tests/performance/process-tree-supervisor.mjs':

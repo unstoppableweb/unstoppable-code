@@ -4,6 +4,7 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { getAppWorkspacesRootDir } from '../lib/paths';
+import type { BotArchivedEntryRestore } from './deletion';
 
 /**
  * The Bot-folder entry guards (BOTS-49). Every entry that reads, runs a
@@ -50,6 +51,39 @@ export async function guardBotEntryPaths(
     await import('./bot-home');
   await guardCustomBotProjectEntry(projectId);
   for (const path of paths) await guardBotOwnedPath(path, projectId);
+}
+
+/**
+ * BOTS-27 (D6): restore one archived entry of `projectId`. For a deleted
+ * custom Bot the Bot deletion owner reads the entry first (so a missing or
+ * expired archive changes nothing), then brings the Bot back (pins cleared;
+ * settings, instructions, memory and Primary kept) and restores the entry,
+ * putting the Bot back as it was when that fails. Every other project just
+ * reads, then restores. Call it under the archive operation lock, which the
+ * purge also takes.
+ */
+export async function restoreArchivedEntryWithBot<Entry, Result>(
+  projectId: string,
+  entry: BotArchivedEntryRestore<Entry, Result>,
+): Promise<Result> {
+  if (!isCustomBotProject(projectId)) return entry.restore(await entry.read());
+  const { getBotDeletionService } = await import('./deletion-host');
+  return getBotDeletionService().restoreForEntry(projectId, entry);
+}
+
+/**
+ * BOTS-27 (D6): for an archive capture out of a custom Bot project (the
+ * container and every source it copies): as {@link guardBotEntryPaths},
+ * except that an archived Bot passes, so a delete can archive the Tasks of
+ * the Bot it archived. Every other project returns at once.
+ */
+export async function guardBotArchiveCapturePaths(
+  projectId: string,
+  paths: readonly string[],
+): Promise<void> {
+  if (!isCustomBotProject(projectId)) return;
+  const { guardCustomBotArchiveCapture } = await import('./bot-home');
+  await guardCustomBotArchiveCapture(projectId, paths);
 }
 
 /**

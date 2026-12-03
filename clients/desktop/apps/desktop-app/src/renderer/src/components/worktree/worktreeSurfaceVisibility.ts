@@ -24,7 +24,7 @@ export function isWorktreeSurfaceVisible(
   input: WorktreeSurfaceVisibilityInput,
 ): boolean {
   return (
-    (input.activePage === 'main' || input.activePage === 'kanban') &&
+    input.activePage === 'main' &&
     !input.settingsOpen &&
     !input.splitLocked &&
     !input.archivedViewerOpen &&

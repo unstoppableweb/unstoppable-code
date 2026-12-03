@@ -1,9 +1,13 @@
-import { resolve } from 'node:path';
+import { lstat, rm, unlink } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import {
   LocalMemoryWriteAdmissionError,
   runWithMemoryWriteAdmission,
   type MemoryWriteAdmission,
 } from '@canopy/memory-store/memory-files';
+import type { BotId } from '@canopy/protocol/chat-targets';
+import { getBotMemoryDir } from '../../lib/paths';
+import { isErrnoException } from '../../lib/type-guards';
 import {
   LocalMemoryScopeLockCancelledError,
   withMemoryScopeLock,
@@ -93,6 +97,30 @@ export async function withMemoryWriteLock<T>(
   } finally {
     if (writes.get(key) === operation) writes.delete(key);
   }
+}
+
+/**
+ * BOTS-27: the purge of a deleted Bot removes its memory folder and the
+ * Bot's data directory around it (`<data>/bots/<botId>/`). It waits for this
+ * process's writes to the scope first. No new write starts: the memory policy
+ * refuses every memory operation of a deleted Bot, and the purge runs only
+ * once its retention window has passed. A link at the data directory's root
+ * is removed, never followed; an absent directory is fine.
+ */
+export async function removeDeletedBotMemory(botId: BotId): Promise<void> {
+  const key = resolve(getBotMemoryDir(botId));
+  await (writes.get(key) ?? Promise.resolve()).catch(() => undefined);
+  const botDataDir = dirname(key);
+  try {
+    if ((await lstat(botDataDir)).isSymbolicLink()) {
+      await unlink(botDataDir);
+      return;
+    }
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  await rm(botDataDir, { recursive: true, force: true });
 }
 
 /**

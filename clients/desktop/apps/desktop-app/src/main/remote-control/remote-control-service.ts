@@ -93,6 +93,11 @@ import type { RemoteUploadStore } from './host/uploads';
 import { TunnelBudget, TunnelDialer } from './host/tunnel-dialer';
 import type { RemoteWebPreviewStore } from './remote-web-preview-store';
 import {
+  RemoteWebPreviews,
+  type WebPreviewPartition,
+  type WebPreviewProxy,
+} from './client/web-preview/web-previews';
+import {
   upsertPairedDevice,
   type PairedDevice,
   type RemoteAccessStore,
@@ -199,6 +204,22 @@ export interface RemoteControlServiceDeps {
       onChange(listener: () => void): () => void;
     };
   };
+  /**
+   * Previews of paired computers' local web servers, this computer being
+   * the controller (CAN-8742): makes each computer's preview proxy and
+   * partition. The window session offers web preview while the
+   * `webPreview` flag is on; without this it never does.
+   */
+  webPreviewController?: {
+    startProxy(
+      deviceId: string,
+      hostName: () => string,
+    ): Promise<WebPreviewProxy>;
+    preparePartition(
+      deviceId: string,
+      proxy: WebPreviewProxy,
+    ): Promise<WebPreviewPartition>;
+  };
   /** This computer's version; sessions need the same protocol on both sides. */
   version: RemoteVersion;
   /**
@@ -219,7 +240,14 @@ export interface RemoteControlServiceDeps {
     oneWindow: boolean,
     /** Whether the controller reads `refusedSend` (CAN-8169). */
     readsSendRefusal: boolean,
+    /** The session's queued-message edit hold owner, one per session (CAN-8548). */
+    holdOwner: string,
   ) => Promise<HostBridge>;
+  /**
+   * Releases the queued-message edit holds a closed session took
+   * (CAN-8548). Absent in tests that take no holds.
+   */
+  releaseRemoteHolds?: (holdOwner: string) => Promise<void>;
   /**
    * The App Advisor window a controller shows for this computer, made per
    * session. Absent in tests that do not exercise App Advisor.
@@ -571,6 +599,8 @@ export class RemoteControlService {
     { dialer: TunnelDialer; create: () => TunnelDialer }
   >();
   private readonly stopWatchingWebPreviewFlag: (() => void) | null;
+  /** This computer's previews of paired computers' servers (CAN-8742). */
+  private readonly webPreviews: RemoteWebPreviews | null;
   /**
    * Each paired computer's web preview limits, shared by its sessions and
    * kept across reconnects, by attributed device.
@@ -633,9 +663,35 @@ export class RemoteControlService {
       connect: (computer): Promise<SecureSession> =>
         this.connectControl(computer),
     });
+    const webPreviewFlag = deps.webPreview?.flag;
+    const controller = deps.webPreviewController;
+    this.webPreviews =
+      webPreviewFlag && controller
+        ? new RemoteWebPreviews({
+            connection: (deviceId): RemoteHostConnection | null =>
+              this.connections.get(deviceId) ?? null,
+            allowed: (): boolean => webPreviewFlag.isEnabled(),
+            startProxy: (deviceId): Promise<WebPreviewProxy> =>
+              controller.startProxy(
+                deviceId,
+                () =>
+                  this.connections.get(deviceId)?.hostInfo?.name ??
+                  'the other computer',
+              ),
+            preparePartition: (deviceId, proxy): Promise<WebPreviewPartition> =>
+              controller.preparePartition(deviceId, proxy),
+            ...(deps.log
+              ? {
+                  log: (message, fields): void => deps.log?.(message, fields),
+                }
+              : {}),
+          })
+        : null;
     this.stopWatchingWebPreviewFlag =
-      deps.webPreview?.flag.onChange(() => this.noteWebPreviewAllowed()) ??
-      null;
+      webPreviewFlag?.onChange(() => {
+        this.noteWebPreviewAllowed();
+        this.webPreviews?.updateAll();
+      }) ?? null;
   }
 
   private now(): number {
@@ -759,6 +815,7 @@ export class RemoteControlService {
     this.endPairingWindow('disabled');
     this.stopRelay({ cause: 'dispose' });
     this.stopWatchingWebPreviewFlag?.();
+    this.webPreviews?.closeAll();
     this.deps.webPreview?.store.dispose();
   }
 
@@ -2064,6 +2121,7 @@ export class RemoteControlService {
    * Whether a live session may still commit a send or new chat its
    * controller started (CAN-7872): it has not ended and keeps its authority.
    */
+
   private sessionStillServes(
     hostSession: RemoteHostSession,
     session: SecureSession,
@@ -2111,6 +2169,8 @@ export class RemoteControlService {
               this.webPreviewBudget(attributedDeviceId).limits.maxStreams,
           }
         : {};
+    // Every window of the session takes and releases edit holds as one owner.
+    const holdOwner = `remote-session:${randomUUID()}`;
     const hostSession = new RemoteHostSession({
       ...webPreview,
       session,
@@ -2123,6 +2183,7 @@ export class RemoteControlService {
           // Bridges start after the hello, which fixes the session's mode.
           hostSession.isOneWindow,
           hostSession.readsSendRefusal,
+          holdOwner,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,
@@ -2141,6 +2202,9 @@ export class RemoteControlService {
         platform: this.deps.platform,
       }),
       onClose: (reason): void => {
+        // Its holds go with it, however it ends: a disconnect, a crashed
+        // window, or a revoked pairing (CAN-8548).
+        void this.deps.releaseRemoteHolds?.(holdOwner).catch(() => undefined);
         if (this.hostSessions.has(hostSession)) {
           const endReason =
             this.sessionEndReasons.get(hostSession) ?? 'disconnected';
@@ -3064,8 +3128,17 @@ export class RemoteControlService {
         : {}),
       onSessionEnded: (reason): void => {
         signIns?.closeAll();
+        if (reason === 'released') this.webPreviews?.close(host.deviceId);
         this.deps.log?.('Remote control host connection ended', { reason });
       },
+      ...(this.webPreviews && this.deps.webPreview
+        ? {
+            webPreview: (): boolean =>
+              this.deps.webPreview?.flag.isEnabled() === true,
+            onTunnelsChange: (): void =>
+              this.webPreviews?.update(host.deviceId),
+          }
+        : {}),
     });
     this.connections.set(host.deviceId, connection);
     return connection;

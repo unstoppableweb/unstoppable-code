@@ -108,6 +108,8 @@ import {
   type SendJournalRecord,
 } from './host-send-agent-message-state';
 import {
+  HostTaskLookupError,
+  HostTaskNotFoundError,
   projectUnavailable,
   resolveTask,
   type PipelineHostOwnerCheck,
@@ -243,6 +245,8 @@ function mapRefusal(
   ): PipelineHostActionResult =>
     failure(target, reason, message, outputs, chatSend);
   switch (error.code) {
+    case 'agent_origin_unavailable':
+      return fail('not_found', error.message);
     case 'unknown_bot':
     case 'not_found':
       // Worded like a missing target, so an owner boundary reveals nothing.
@@ -295,6 +299,7 @@ async function resolveSendTarget(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
   deps: SendAgentMessageHostDeps,
+  source: PipelineSenderSource,
 ): Promise<SendTarget> {
   const requested = inputs.target;
   const { target } = await resolveTask(
@@ -307,7 +312,19 @@ async function resolveSendTarget(
       : { kind: 'bot', botId: requested.botId, taskId: requested.taskId },
     caller,
     deps.resolveBot,
-  );
+  ).catch(async (error: unknown) => {
+    if (
+      error instanceof HostTaskNotFoundError ||
+      error instanceof HostTaskLookupError
+    )
+      await checkMissingTargetAuthor(
+        source,
+        requested,
+        () => deps.assertTargetOwner(caller, error.target),
+        error instanceof HostTaskLookupError,
+      );
+    throw error;
+  });
   await deps.assertTargetOwner(caller, target);
   const { chatId } = requested;
   const chatOutputs: Record<string, string> =
@@ -358,6 +375,7 @@ async function resolveSendTarget(
         candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
     );
     if (!tab) {
+      await checkMissingTargetAuthor(source, requested);
       throw new PipelineHostRefusal(
         'not_found',
         chatNotInTask(chatId, resolved.taskId),
@@ -371,6 +389,33 @@ async function resolveSendTarget(
     }
   }
   return resolved;
+}
+
+async function checkMissingTargetAuthor(
+  source: PipelineSenderSource,
+  target: ResolvedSendAgentMessageInputs['target'],
+  authorize?: () => Promise<void>,
+  incomplete = false,
+): Promise<void> {
+  if (!source.agentOrigin) return;
+  const { revalidatePipelineAuthorTarget, isAgentSenderContextError } =
+    await import('../agent-messaging/sender-context');
+  try {
+    if (
+      (await revalidatePipelineAuthorTarget(source, target, authorize)) &&
+      incomplete
+    )
+      throw new PipelineHostRefusal(
+        'owner_context_unavailable',
+        "This workflow's author chat can't be checked right now. Try again.",
+      );
+  } catch (error) {
+    if (!isAgentSenderContextError(error)) throw error;
+    if (error.code === 'agent_origin_unavailable')
+      throw new PipelineHostRefusal('not_found', error.message);
+    if (error.code === 'owner_context_unavailable')
+      throw new PipelineHostRefusal(error.code, error.message);
+  }
 }
 
 /** The sender title's source: the execution's trusted fields, never step inputs. */
@@ -1825,7 +1870,11 @@ async function steerQueued(
       ),
     };
   }
-  if (steer.error.code === 'not_found') {
+  if (
+    steer.error.code === 'not_found' ||
+    steer.error.code === 'agent_origin_unavailable' ||
+    steer.error.code === 'owner_context_unavailable'
+  ) {
     // Decision C: the turn may have taken the row between the send and the
     // steer, and its transcript write may still be landing.
     const hasMessage = deps.hasTranscriptMessage ?? defaultHasTranscriptMessage;
@@ -1881,8 +1930,8 @@ async function runOperation(
 ): Promise<PipelineHostActionResult> {
   const { artifactsDir } = controls;
   const trusted = pipelineTrustedCaller(caller);
-  const target = await resolveSendTarget(inputs, caller, deps);
   const source = senderSource(caller, trusted);
+  const target = await resolveSendTarget(inputs, caller, deps, source);
 
   const read = await readSendJournal(artifactsDir, caller.idempotencyKey);
   if (read.kind === 'corrupt') {

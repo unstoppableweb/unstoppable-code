@@ -43,7 +43,7 @@ export interface NavigationHistoryArchivedContainer {
 
 /**
  * One place the user has been. A location is the active page plus — for the
- * worktree surface (`main`/`kanban`) — the selected worktree, so moving
+ * worktree surface (`main`) — the selected worktree, so moving
  * between worktrees is a history step just like moving between pages. An
  * open archived-worktree viewer on the main page is part of the location too
  * (it behaves like a page), so back/forward re-opens/dismisses it.
@@ -243,7 +243,7 @@ function captureCurrentLocation(): NavigationHistoryLocation {
       },
     };
   }
-  if (page !== 'main' && page !== 'kanban') {
+  if (page !== 'main') {
     return { page, worktree: null, archivedContainer: null };
   }
   // A paired computer's task open here (CAN-8042) is a step as a task is.
@@ -401,7 +401,7 @@ function restoreLocation(location: NavigationHistoryLocation): void {
       ? (location.pluginsBrowseSectionId ?? null)
       : null,
   );
-  if (location.page === 'main' || location.page === 'kanban') {
+  if (location.page === 'main') {
     if (location.worktree) {
       useChatStore
         .getState()

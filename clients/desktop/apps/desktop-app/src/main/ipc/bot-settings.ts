@@ -11,9 +11,12 @@
  * - Edits run `core.bots.update` and `core.bots.pins.set` as the person, at
  *   the revision the dialog shows: an edit made elsewhere meanwhile is
  *   refused, never overwritten.
- * - Delete first stops everything the Bot is doing through `core.bots.archive`
- *   (BOTS-56), and deletes only when all of it stopped. An archive that could
- *   not stop everything leaves the Bot archived and not deleted.
+ * - Delete runs the Bot deletion owner (BOTS-27, `bots/deletion`): refused
+ *   while the Bot has a running chat; otherwise it stops everything else the
+ *   Bot is doing (the BOTS-56 archive), turns off its schedules with a
+ *   visible reason, moves its Tasks to Archived and deleted and writes the
+ *   tombstone. A step that fails leaves the Bot active or archived, never
+ *   half-deleted, and a retry finishes the job.
  * - The default Bot is never edited, deleted or read here: its name is fixed
  *   (D3) and its settings keep their Orchestrator routes.
  * - Bots off: nothing is read or written.
@@ -119,6 +122,13 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
     kind: z.literal('plugins'),
     pluginSelections: z.unknown(),
   }),
+  // CAN-8702: only off. The standing choice is turned on only by the
+  // person's Apply with "Don't ask again" on a proposal card.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('proposal_auto_apply'),
+    enabled: z.literal(false),
+  }),
 ]);
 
 const EDIT_REASONS: readonly BotEditFailureReason[] = [
@@ -138,13 +148,15 @@ const DELETE_REASONS: readonly BotDeleteFailureReason[] = [
   'archive_incomplete',
   'archive_in_progress',
   'experiment_off',
+  'turns_running',
+  'tasks_incomplete',
 ];
 
 export interface BotSettingsHandlerDependencies {
   /** True only for the live main frame of this computer's own app window. */
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
-  runtime: () => Pick<DesktopCanopyDispatcher, 'instruction'>;
+  runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
   readInstructions: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
   saveInstructions: (
     botId: BotId,
@@ -155,6 +167,9 @@ export interface BotSettingsHandlerDependencies {
     botId: BotId,
     patch: BotSettingsPatch,
   ) => Promise<BotSettingsFile>;
+  /** CAN-8702: the proposal service's standing choice for this Bot. */
+  readProposalAutoApply: (botId: BotId) => Promise<boolean>;
+  revokeProposalAutoApply: (botId: BotId) => Promise<void>;
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -287,26 +302,23 @@ export function createBotSettingsHandlers(
     if (botId === APP_ADVISOR_BOT_ID)
       return { ok: false, reason: 'default_bot_protected', message: null };
     const runtime = dependencies.runtime();
-    let archived: BotRecord;
     try {
-      // Stops everything the Bot is doing; an archived Bot returns as is.
-      ({ bot: archived } = await runtime.instruction(
-        'core.bots.archive',
+      // At the revision as it is now: the dialog sends no revision, and an
+      // earlier delete that stopped midway left the Bot archived.
+      const { bot: current } = await runtime.query(
+        'core.bots.get',
         { botId },
         { caller: PERSON_CALLER },
-      ));
-    } catch (error) {
-      return { ok: false, ...refusal(error, DELETE_REASONS) };
-    }
-    if (archived.archive?.state !== 'archived')
-      return { ok: false, reason: 'archive_incomplete', message: null };
-    try {
+      );
+      // BOTS-27: `core.bots.delete` runs the one delete owner: refused while
+      // a turn runs, otherwise it stops everything else, archives the Tasks
+      // and writes the tombstone.
       const metadata = {
-        idempotencyKey: `bots.delete:${botId}:${archived.revision}`,
+        idempotencyKey: `bots.delete:${botId}:${current.revision}`,
       };
       const { bot } = await runtime.instruction(
         'core.bots.delete',
-        { botId, expectedRevision: archived.revision, _meta: metadata },
+        { botId, expectedRevision: current.revision, _meta: metadata },
         { caller: PERSON_CALLER, metadata },
       );
       return { ok: true, bot };
@@ -321,9 +333,10 @@ export function createBotSettingsHandlers(
     if (!parsed.success) throw new Error('Invalid Bot settings request.');
     requireEnabled();
     const botId: BotId = parsed.data.botId;
-    const [instructions, settings] = await Promise.all([
+    const [instructions, settings, proposalAutoApply] = await Promise.all([
       dependencies.readInstructions(botId),
       dependencies.readSettings(botId),
+      dependencies.readProposalAutoApply(botId),
     ]);
     return {
       instructions: {
@@ -337,6 +350,7 @@ export function createBotSettingsHandlers(
       ),
       autoArchiveDays: settings.autoArchiveDays,
       pluginSelections: settings.definition.pluginSelections,
+      proposalAutoApply,
     };
   };
 
@@ -384,6 +398,12 @@ export function createBotSettingsHandlers(
           pluginSelections: saved.definition.pluginSelections,
         };
       }
+      case 'proposal_auto_apply':
+        await dependencies.revokeProposalAutoApply(botId);
+        return {
+          kind: 'proposal_auto_apply',
+          enabled: await dependencies.readProposalAutoApply(botId),
+        };
     }
   };
 

@@ -102,6 +102,12 @@ async function runTts(
             epoch: job.epoch,
           });
         }
+        // Every phrase ends with `end`, audio or not. A paced output counts
+        // it ahead until the window reports it `played`; the window
+        // acknowledges an empty `end` at once (VoiceAudioEngine
+        // finishIfDone), so a phrase that failed above frees its slot too.
+        // A window that left an empty `end` unacknowledged would stall
+        // synthesis after PACED_AHEAD failures.
         post({ type: 'end', id: job.id, epoch: job.epoch });
         if (paced) ahead += 1;
         // Synthesis blocks this process; a cancel that arrived meanwhile is

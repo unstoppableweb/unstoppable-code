@@ -71,6 +71,7 @@ import { readVisibleBots } from './bots/visibility';
 import {
   admitBotWindowTarget,
   botWindowLayout,
+  botWindowNewEntryPlacement,
   botWindowSelectionProjectId,
   resolveBotWindowChat,
 } from './bots/bot-window-target';
@@ -91,6 +92,10 @@ import {
   disposeElectronDaemonFiles,
   getDesktopDaemonFilesRoute,
 } from './canopy-runtime/electron-daemon-files-access';
+import {
+  getDesktopDaemonEntryRoute,
+  isDesktopDaemonFilesRouteTarget,
+} from './canopy-runtime/electron-daemon-files-routes';
 import { resolveTrustedRelaySurface } from './canopy-runtime/renderer-relay/trusted-surface';
 import { bindLedgerToolsDispatcher } from './canopy-tools/ledger-tools-runtime';
 import {
@@ -271,6 +276,7 @@ import {
   type AppAdvisorFloatingSize,
   type AppAdvisorSelectChatCommand,
   type AppAdvisorSelectEntryCommand,
+  type AppAdvisorNewEntryCommand,
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
@@ -3339,6 +3345,7 @@ async function sendAppAdvisorWindowRequestCommands(
   const selections: (
     | AppAdvisorSelectChatCommand
     | AppAdvisorSelectEntryCommand
+    | AppAdvisorNewEntryCommand
   )[] = [];
   if (request?.chatId) {
     validateId(request.chatId, 'chatId');
@@ -3385,6 +3392,13 @@ async function sendAppAdvisorWindowRequestCommands(
       );
     }
     selections.push({ type: 'select_entry', entryId: request.workEntryId });
+  }
+  // A custom Bot's new Task rides on its `select_bot` too, so the renderer
+  // makes it in that Bot's workspace rather than showing the Orchestrator
+  // first, as a bare `new_entry` does (CAN-8682).
+  const newEntryPlacement = botWindowNewEntryPlacement(request, botTarget);
+  if (newEntryPlacement === 'select') {
+    selections.push({ type: 'new_entry' });
   }
   // Settings name their Bot on `open_settings` instead: selecting it would
   // move the window off the chat it shows (CAN-7405).
@@ -3437,7 +3451,7 @@ async function sendAppAdvisorWindowRequestCommands(
         : {}),
     });
   }
-  if (request?.newWorkEntry === true) {
+  if (newEntryPlacement === 'command') {
     send({ type: 'new_entry' });
   }
   if (opensSettings) {
@@ -6009,10 +6023,18 @@ void app.whenReady().then(async (): Promise<void> => {
     getChatStatePort: getChatStateService,
     shutdownTimeoutMs: DESKTOP_CANOPY_RUNTIME_SHUTDOWN_TIMEOUT_MS,
     daemonFilesRoute: getDesktopDaemonFilesRoute,
+    daemonEntryRoute: getDesktopDaemonEntryRoute,
+    daemonFilesRouteTarget: isDesktopDaemonFilesRouteTarget,
     // CAN-7646 enables CAN-7155 Seam A cached reads on flip builds outside Windows.
     workspaceServices: createDesktopW5CachedWorkspaceServices(),
   });
   setDesktopCanopyRuntime(desktopCanopyRuntime);
+  void import('./lib/script-run-startup-reap').then(
+    ({ startDesktopScriptRunStartupReap }) =>
+      startDesktopScriptRunStartupReap(),
+    (error: unknown) =>
+      logMainProcessWarn('[script-run] Start-up reap did not load', error),
+  );
   if (__CANOPY_E2E__) {
     // Selected Windows acceptance fixtures only. Activation shares startup's
     // existing service registration; no diagnostic transport request is added.
@@ -7274,6 +7296,10 @@ void app.whenReady().then(async (): Promise<void> => {
       (await import('./bots/bot-settings')).readBotSettings(botId),
     updateSettings: async (botId, patch) =>
       (await import('./bots/bot-settings')).updateBotSettings(botId, patch),
+    readProposalAutoApply: (botId) =>
+      getBotProposalService().readAutoApply(botId),
+    revokeProposalAutoApply: (botId) =>
+      getBotProposalService().revokeAutoApply(botId),
   });
 
   getWakeLockService().setEnabled(preferences.keepSystemAwakeWhileAgentsActive);

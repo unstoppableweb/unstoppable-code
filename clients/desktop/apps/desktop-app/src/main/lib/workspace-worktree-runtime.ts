@@ -12,7 +12,10 @@ import {
   type WorkspaceRepoData,
 } from '@canopy/desktop-shared/types';
 import { scheduleCodeGraphBuild } from './code-graph-scheduler';
-import { resolveMemberCheckoutPath } from './member-checkout-path';
+import {
+  memberCheckoutRowReader,
+  resolveMemberCheckoutPath,
+} from './member-checkout-path';
 import { getCurrentBranch } from './git';
 import { getWorkspaceWorktreeDir, getWorkspaceWorktreeReposDir } from './paths';
 import { runDesktopScript } from './script-execution';
@@ -657,12 +660,17 @@ export function runWorkspaceWorktreePostCreateSetup(
         // Members sharing a repository share one checkout: their setups run in
         // turn there, so two installs never race in one folder.
         const reposByCheckout = new Map<string, WorkspaceRepoData[]>();
+        const readRow = memberCheckoutRowReader(
+          params.workspaceId,
+          params.worktreeId,
+        );
         for (const repo of params.repos) {
           const repoPath = await resolveMemberCheckoutPath(
             params.workspaceId,
             params.worktreeId,
             repo.id,
             readConfiguredRepos,
+            readRow,
           );
           const members = reposByCheckout.get(repoPath);
           if (members) members.push(repo);

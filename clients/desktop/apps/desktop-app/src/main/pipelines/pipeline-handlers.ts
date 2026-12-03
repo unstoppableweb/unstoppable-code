@@ -16,6 +16,12 @@ import {
 } from '@canopy/core-runtime/node/execution-secrets';
 import type { ShareFailure } from '@canopy/protocol/sharing';
 import { runClassifiedShare } from '../sharing/share-operation-result';
+import { sharedDetailToPipelineData } from '@canopy/desktop-shared/lib/automation-share/pipeline-document';
+import { workflowScheduleDiscardSnapshot } from '@canopy/desktop-shared/lib/stored-automation-activity';
+import {
+  cachedCloudRecord,
+  projectCloudScheduleStub,
+} from '../automations/cloud-schedules';
 import { isDeepStrictEqual } from 'node:util';
 import { pipelineSpeedError } from './codex-speed';
 import {
@@ -98,7 +104,7 @@ import {
 } from '../lib/main-process-logging';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import * as service from './pipeline-service';
-import { getStoredPipelineIndexEntry } from '@canopy/execution-engine/pipelines/store';
+import { getStoredPipelineIndexEntry } from '@canopy/execution-engine/pipelines/store-read';
 import {
   createSharedPipeline,
   deleteSharedPipeline,
@@ -283,8 +289,10 @@ import {
   WORKFLOW_DUPLICATE_FAILED,
   copyWorkflowNameToSchedules,
   copyWorkflowPageFacts,
+  scheduledUserPipelineId,
   withWorkflowPageInfo,
   workflowPageDuplicateRefusal,
+  workflowPageInfo,
 } from '../automations/workflow-schedules';
 import {
   getUserPipelineOwner,
@@ -2384,11 +2392,39 @@ export function registerPipelineHandlers(): void {
         const normalized = normalizePipeline(pipeline, {
           defaultShell: getDefaultShellTypeForCurrentProcess(),
         });
-        const storedPreferences = request.pipelinePreferenceLocator
-          ? loadPipelinePluginCollectionPreferences(
+        const expected = request.expectedSavedWorkflow;
+        const verifiedLocator: ResolvePluginCollectionsRequest['pipelinePreferenceLocator'] =
+          expected?.info.source === 'user'
+            ? { type: 'stored', source: 'user', value: expected.info.id }
+            : expected?.info.source === 'shared' && expected.info.remoteId
+              ? buildSharedPipelinePreferenceLocator(
+                  CANOPY_CLOUD_SERVER_ID,
+                  expected.info.remoteId,
+                )
+              : undefined;
+        const discardConflict =
+          'The saved workflow or its Send as accounts changed. Try discarding again.';
+        if (
+          expected &&
+          (!verifiedLocator ||
+            !isDeepStrictEqual(
               request.pipelinePreferenceLocator,
-            )
-          : {};
+              verifiedLocator,
+            ))
+        )
+          throw new Error(discardConflict);
+        const locator = expected
+          ? verifiedLocator
+          : request.pipelinePreferenceLocator;
+        const resolveSendAs = expected?.resolveSendAs !== false;
+        const storedPreferences =
+          locator && resolveSendAs
+            ? loadPipelinePluginCollectionPreferences(locator, {
+                requireReadable:
+                  request.requireReadablePreferences === true ||
+                  request.expectedSavedWorkflow !== undefined,
+              })
+            : {};
         const draftPreferences = normalizePipelinePluginCollectionPreferences(
           request.draftPreferences,
         );
@@ -2396,13 +2432,128 @@ export function registerPipelineHandlers(): void {
           ...storedPreferences,
           ...draftPreferences,
         };
-        const resolution = await resolvePipelinePluginCollections(
-          normalized.plugin_collections,
-          effectivePreferences,
-        );
+        const resolution: Awaited<
+          ReturnType<typeof resolvePipelinePluginCollections>
+        > = resolveSendAs
+          ? await resolvePipelinePluginCollections(
+              normalized.plugin_collections,
+              effectivePreferences,
+            )
+          : { previewItems: [], snapshots: {}, messages: [] };
+        if (expected) {
+          let latest: PipelineData | undefined;
+          if (expected.info.source === 'user') {
+            const [{ getAutomationsService }, { listAutomationsForCaller }] =
+              await Promise.all([
+                import('../automations/service'),
+                import('../ipc/automations'),
+              ]);
+            const service = getAutomationsService();
+            const pipelineId = expected.info.id;
+            const revisionsOf = (
+              activities: readonly ScheduledActivity[],
+            ): ReturnType<typeof workflowScheduleDiscardSnapshot>[] =>
+              activities
+                .map((activity) =>
+                  projectCloudScheduleStub(
+                    activity,
+                    cachedCloudRecord(activity),
+                  ),
+                )
+                .filter(
+                  (activity) =>
+                    activity.action.type === 'worktree_pipeline' &&
+                    activity.action.pipelineId === pipelineId &&
+                    scheduledUserPipelineId(activity) === pipelineId,
+                )
+                .map(workflowScheduleDiscardSnapshot);
+            const before = revisionsOf(await service.allActivities());
+            const { activities } = await listAutomationsForCaller();
+            const schedules = activities.filter(
+              (activity) =>
+                activity.workflowSchedule?.pipelineId === pipelineId,
+            );
+            if (
+              !isDeepStrictEqual(
+                schedules.map(workflowScheduleDiscardSnapshot),
+                expected.schedules,
+              )
+            )
+              throw new Error(discardConflict);
+            latest = (
+              await getPipelineForCaller({ source: 'user', id: pipelineId })
+            ).data;
+            const verified = await service.verifyCommittedActivities(
+              (committed): boolean => {
+                return (
+                  isDeepStrictEqual(before, revisionsOf(committed)) &&
+                  (schedules.length > 0 ||
+                    isDeepStrictEqual(
+                      Object.entries(
+                        workflowPageInfo(committed, pipelineId)
+                          .lastScheduleValues?.inputs ?? {},
+                      ).sort(),
+                      Object.entries(
+                        expected.retainedScheduleInputs ?? {},
+                      ).sort(),
+                    ))
+                );
+              },
+              async (): Promise<boolean> => {
+                if (
+                  !latest ||
+                  !(await service.verifyCloudScheduleRevisions(
+                    pipelineId,
+                    schedules,
+                  ))
+                )
+                  return false;
+                const { data } = await getPipelineForCaller({
+                  source: 'user',
+                  id: pipelineId,
+                });
+                return (
+                  data !== undefined &&
+                  data.rawContent === latest.rawContent &&
+                  data.info.revision === latest.info.revision &&
+                  data.info.readonly === latest.info.readonly &&
+                  data.info.canUpdate === latest.info.canUpdate &&
+                  isDeepStrictEqual(data.content, latest.content)
+                );
+              },
+            );
+            if (!verified) throw new Error(discardConflict);
+          } else if (
+            expected.info.source === 'shared' &&
+            expected.info.remoteId
+          ) {
+            const { data } = await getSharedPipelineForCaller({
+              remoteId: expected.info.remoteId,
+            });
+            if (data) latest = sharedDetailToPipelineData(data);
+          }
+          if (
+            !latest ||
+            latest.info.id !== expected.info.id ||
+            latest.info.revision !== expected.info.revision ||
+            latest.info.readonly !== expected.info.readonly ||
+            latest.info.canUpdate !== expected.info.canUpdate ||
+            !isDeepStrictEqual(latest.content, expected.content) ||
+            !verifiedLocator ||
+            (resolveSendAs &&
+              !isDeepStrictEqual(
+                storedPreferences,
+                loadPipelinePluginCollectionPreferences(verifiedLocator, {
+                  requireReadable: true,
+                }),
+              ))
+          )
+            throw new Error(discardConflict);
+        }
         return {
           success: true,
           data: {
+            ...(expected ? { verifiedSavedWorkflow: true } : {}),
             previewItems: resolution.previewItems,
             effectivePreferences,
             validation: {

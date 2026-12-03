@@ -9,7 +9,7 @@ import {
 } from '@canopy/desktop-shared/node';
 import { AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE } from '@canopy/desktop-shared/lib/automation-install';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
-import type { StoredPipelineInfo } from '@canopy/execution-engine/pipelines/store';
+import type { StoredPipelineInfo } from '@canopy/execution-engine/pipelines/store-read';
 import type {
   AutomationCapabilityPackageRequest,
   AutomationExistingPipelineInstall,

@@ -255,6 +255,9 @@ export type FilesRouteOperation =
   | 'directory'
   | 'file'
   | 'search'
+  | 'delete'
+  | 'copy'
+  | 'move'
   | 'link';
 
 /**
@@ -286,6 +289,7 @@ export function recordFilesRouteOutcome(
     | `daemon.failed.${string}`
     | `daemon.fallback.${BackgroundServiceUnreachableReason}`
     | 'daemon.bypassed'
+    | 'daemon.not_capable'
     | 'direct.discarded',
 ): void {
   counters.route.add(`files.${operation}.${outcome}`, 1);

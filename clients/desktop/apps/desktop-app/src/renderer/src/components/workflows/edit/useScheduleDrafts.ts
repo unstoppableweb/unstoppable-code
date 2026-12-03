@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import {
   cancelFieldRequests,
   type UnsavedChangesSaveResult,
@@ -15,6 +16,7 @@ import {
   automationDraftFromSeed,
   automationFormSnapshot,
   buildAutomationMutationRequest,
+  rebaseAutomationFormEdits,
   type AutomationFormSection,
   type FormState,
 } from '../../automations/form/automationFormState';
@@ -50,6 +52,8 @@ export interface ScheduleDraftSource {
    * record it became, so they stay unsaved there instead of being lost.
    */
   readonly pending?: FormState;
+  /** A save error carried into a newly opened saved editor. */
+  readonly initialError?: ScheduleDraftError;
   /**
    * Edit the action main stores (a converted record's
    * `ownedPipeline.storedAction`) instead of the chat action it shows as, so
@@ -66,20 +70,26 @@ export interface ScheduleDraft {
   readonly dirty: boolean;
   readonly saving: boolean;
   readonly deleting: boolean;
+  readonly retired: boolean;
   readonly error: ScheduleDraftError | null;
 }
 
 interface DraftEntry {
-  /** The record this draft last followed. */
+  /** The newest saved record seen from the source or a mutation reply. */
   readonly activity: ScheduledActivity | null;
+  /** The source last reconciled, which can lag behind a mutation reply. */
+  readonly publishedActivity: ScheduledActivity | null;
   readonly state: FormState;
   /**
    * The clean form. Mount normalizations move it along with the form, so a
    * freshly opened schedule is never dirty.
    */
   readonly baseline: FormState;
+  /** A saved record that arrived after local editing began. */
+  readonly latestSavedForm?: FormState;
   readonly saving: boolean;
   readonly deleting: boolean;
+  readonly retired?: true;
   readonly error: ScheduleDraftError | null;
 }
 
@@ -97,11 +107,21 @@ export interface UseScheduleDraftsOptions {
   readonly onBlockedSection?: (section: AutomationFormSection) => void;
   /**
    * A new row saved as this record. `pending` is the row's form when it was
-   * edited again while the create was in flight.
+   * edited again while the create was in flight. A publishing refusal may
+   * need to follow the record if the caller replaces the draft editor.
    */
   readonly onCreated?: (
     key: string,
     activity: ScheduledActivity,
+    pending: FormState | undefined,
+    message?: string,
+  ) => void;
+  /**
+   * Retire the draft row when its new record was deleted before the reply.
+   * Without a row handoff, keep the form available for an explicit retry.
+   */
+  readonly onCreateDeleted?: (
+    key: string,
     pending: FormState | undefined,
   ) => void;
 }
@@ -120,9 +140,16 @@ export interface ScheduleDraftsApi {
   readonly save: (key: string) => Promise<UnsavedChangesSaveResult>;
   /** Resets every draft to its saved form. */
   readonly discard: () => void;
+  /** The exact saved form that Discard would restore for this schedule. */
+  readonly readSaved: () => ReadonlyMap<
+    string,
+    { activity: ScheduledActivity; form: FormState }
+  >;
   readonly toggle: (key: string, enabled: boolean) => void;
   /** Every draft as it is now, including edits not rendered yet. */
   readonly current: () => ScheduleDraft[];
+  /** Captures the draft states before an asynchronous discard reload. */
+  readonly captureDiscardCheck: () => () => boolean;
   /** The draft's latest form, including edits not rendered yet. */
   readonly latest: (key: string) => FormState | undefined;
   /** Sets only the draft's name on its latest form. */
@@ -184,11 +211,12 @@ function newEntry(source: ScheduleDraftSource): DraftEntry {
     : baseline;
   return {
     activity: source.activity,
+    publishedActivity: source.activity,
     state,
     baseline,
     saving: false,
     deleting: false,
-    error: null,
+    error: source.initialError ?? null,
   };
 }
 
@@ -201,15 +229,50 @@ function toDraft(source: ScheduleDraftSource, entries: Drafts): ScheduleDraft {
     dirty: isDirty(entry),
     saving: entry.saving,
     deleting: entry.deleting,
+    retired: entry.retired === true,
     error: entry.error,
   };
 }
 
 function isDirty(entry: DraftEntry): boolean {
   return (
+    entry.retired !== true &&
     automationFormSnapshot(entry.state) !==
-    automationFormSnapshot(entry.baseline)
+      automationFormSnapshot(entry.baseline)
   );
+}
+
+function cloudRevisionDifference(
+  left: ScheduledActivity,
+  right: ScheduledActivity,
+): number | undefined {
+  const leftCloud = left.cloudRecord;
+  const rightCloud = right.cloudRecord;
+  return leftCloud &&
+    rightCloud &&
+    leftCloud.scheduleId === rightCloud.scheduleId
+    ? leftCloud.revision - rightCloud.revision
+    : undefined;
+}
+
+export function savedScheduleOrder(
+  left: ScheduledActivity,
+  right: ScheduledActivity,
+): number {
+  return (
+    cloudRevisionDifference(left, right) ||
+    Date.parse(left.updatedAt) - Date.parse(right.updatedAt)
+  );
+}
+
+function savedScheduleAfterWrite(
+  before: ScheduledActivity | null,
+  published: ScheduledActivity | null,
+  receipt: ScheduledActivity | undefined,
+): ScheduledActivity | undefined {
+  if (published === null || published === before) return receipt;
+  if (receipt === undefined) return published;
+  return savedScheduleOrder(published, receipt) >= 0 ? published : receipt;
 }
 
 /**
@@ -228,21 +291,42 @@ function reconcile(
     if (entry === undefined) {
       next.set(source.key, newEntry(source));
       changed = true;
-    } else if (source.activity === null || entry.activity === source.activity) {
+    } else if (
+      source.activity === null ||
+      entry.publishedActivity === source.activity
+    ) {
       next.set(source.key, entry);
     } else {
       changed = true;
-      if (isDirty(entry)) {
-        next.set(source.key, { ...entry, activity: source.activity });
-      } else {
-        const state = sourceFormState(source);
+      if (
+        entry.activity !== null &&
+        ((cloudRevisionDifference(source.activity, entry.activity) ?? 0) < 0 ||
+          (entry.activity !== entry.publishedActivity &&
+            savedScheduleOrder(source.activity, entry.activity) < 0))
+      ) {
         next.set(source.key, {
           ...entry,
-          activity: source.activity,
-          state,
-          baseline: state,
+          publishedActivity: source.activity,
         });
+        continue;
       }
+      const savedForm = sourceFormState(source);
+      next.set(source.key, {
+        ...entry,
+        activity: source.activity,
+        publishedActivity: source.activity,
+        ...(entry.saving || isDirty(entry)
+          ? {
+              state: withSavedArtifactBinding(entry.state, savedForm),
+              baseline: withSavedArtifactBinding(entry.baseline, savedForm),
+              latestSavedForm: savedForm,
+            }
+          : {
+              state: savedForm,
+              baseline: savedForm,
+              latestSavedForm: undefined,
+            }),
+      });
     }
   }
   return changed ? next : current;
@@ -264,6 +348,7 @@ export function useScheduleDrafts(
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const sourcesRef = useRef(sources);
+  const editRevisionRef = useRef(0);
   sourcesRef.current = sources;
 
   const [entries, setEntries] = useState<Drafts>(() =>
@@ -321,13 +406,21 @@ export function useScheduleDrafts(
 
   const change = useCallback(
     (key: string, next: FormState, meta: ActivityFormChangeMeta): void => {
-      patch(key, (entry) => ({
-        ...entry,
-        state: next,
-        ...(meta.origin === 'mount' && !isDirty(entry)
-          ? { baseline: next }
-          : {}),
-      }));
+      if (meta.origin === 'user') editRevisionRef.current += 1;
+      patch(key, (entry) => {
+        const draft = { ...entry, state: next };
+        const saved = entry.latestSavedForm;
+        if (!entry.saving && saved !== undefined && !isDirty(draft))
+          return {
+            ...draft,
+            state: saved,
+            baseline: saved,
+            latestSavedForm: undefined,
+          };
+        return meta.origin === 'mount' && !entry.saving && !isDirty(entry)
+          ? { ...draft, baseline: next }
+          : draft;
+      });
     },
     [patch],
   );
@@ -349,45 +442,149 @@ export function useScheduleDrafts(
       const toggleError = toggling === undefined ? null : await toggling;
       const entry = read(key);
       if (entry === undefined) return { ok: false };
-      const current = entry.state;
-      const built = buildAutomationMutationRequest(current);
+      const built = buildAutomationMutationRequest(entry.state);
       if (!built.ok) {
         setError(key, { message: built.error, section: built.section });
         optionsRef.current.onBlockedSection?.(built.section);
         return { ok: false, message: built.error };
       }
+      const choice = entry.state.artifactRepublish;
+      // Consume a reselection when sent. A failed reply can follow a partial
+      // write, and any new choice made during the save belongs to the next one.
+      const current =
+        built.mode === 'update' && choice?.reselected === true
+          ? {
+              ...entry.state,
+              artifactRepublish: { artifactId: choice.artifactId },
+            }
+          : entry.state;
       // A toggle that failed while this save waited keeps its error.
       patch(key, (latest) => ({
         ...latest,
+        state: current,
         error:
           toggleError === null
             ? null
             : { message: toggleError, section: null, fromToggle: true },
-        saving: true,
       }));
       const response =
         built.mode === 'create'
           ? await createActivity(built.request)
           : await updateActivity(built.request);
-      patch(key, (latest) => ({ ...latest, saving: false }));
       if (!response.ok) {
         setError(key, { message: response.error, section: null });
         return { ok: false, message: response.error };
       }
       const saved = response.activity;
-      // CAN-8019: the automation saved but its republish grant call failed.
-      // The baseline takes the saved binding, so the choice stays unsaved
-      // and Save tries the grant again.
       const grantFailure = response.artifactRepublishFailure;
-      patch(key, (latest) => ({
-        ...latest,
-        baseline:
-          grantFailure !== undefined && saved
+      const superseded =
+        grantFailure?.code === SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED;
+      if (
+        built.mode === 'create' &&
+        response.created === true &&
+        saved === undefined &&
+        superseded
+      ) {
+        const message = 'This schedule was deleted while it was being saved.';
+        const onCreateDeleted = optionsRef.current.onCreateDeleted;
+        if (onCreateDeleted === undefined) {
+          patch(key, (latest) => ({
+            ...latest,
+            state: {
+              ...latest.state,
+              artifactRepublish:
+                latest.state.artifactRepublish === choice
+                  ? undefined
+                  : latest.state.artifactRepublish,
+              artifactRepublishStored: undefined,
+            },
+            error: { message, section: null },
+          }));
+          return { ok: false, message };
+        }
+        const latest = read(key);
+        const pending =
+          latest !== undefined && isDirty({ ...latest, baseline: current })
+            ? {
+                ...latest.state,
+                artifactRepublish:
+                  latest.state.artifactRepublish === choice
+                    ? undefined
+                    : latest.state.artifactRepublish,
+              }
+            : undefined;
+        createdKeysRef.current.add(key);
+        patch(key, (latest) => ({
+          ...latest,
+          retired: true,
+          error: { message, section: null },
+        }));
+        onCreateDeleted(key, pending);
+        return { ok: false, message };
+      }
+      const stored =
+        sourcesRef.current.find((item) => item.key === key)?.stored === true;
+      patch(key, (latest) => {
+        if (built.mode === 'update') {
+          const persisted = savedScheduleAfterWrite(
+            entry.activity,
+            latest.activity,
+            saved,
+          );
+          const baseline = persisted
+            ? sourceFormState({ key, activity: persisted, stored })
+            : current;
+          const draft =
+            latest.state === latest.baseline ? current : latest.state;
+          const state = rebaseAutomationFormEdits(baseline, current, draft);
+          if (
+            draft.artifactRepublish !== current.artifactRepublish ||
+            (grantFailure !== undefined &&
+              !superseded &&
+              built.request.artifactRepublish !== undefined &&
+              current.artifactRepublishStored?.grantId ===
+                baseline.artifactRepublishStored?.grantId)
+          )
+            state.artifactRepublish = draft.artifactRepublish;
+          return {
+            ...latest,
+            activity: persisted ?? latest.activity,
+            state,
+            baseline,
+            latestSavedForm: undefined,
+          };
+        }
+        // A new row keeps its draft identity until it is replaced by the record.
+        const baseline =
+          superseded || (grantFailure !== undefined && saved)
             ? withSavedArtifactRepublish(current, saved)
-            : current,
-      }));
+            : current;
+        const state = superseded
+          ? {
+              ...latest.state,
+              artifactRepublishStored: baseline.artifactRepublishStored,
+              artifactRepublish:
+                latest.state.artifactRepublish === current.artifactRepublish
+                  ? baseline.artifactRepublish
+                  : latest.state.artifactRepublish,
+            }
+          : latest.state;
+        return {
+          ...latest,
+          latestSavedForm: undefined,
+          state,
+          baseline,
+        };
+      });
+      let message: string | undefined;
       if (grantFailure !== undefined) {
-        const message = sharedArtifactAutoUpdateSaveFailureCopy(grantFailure);
+        const binding = saved?.artifactRepublish;
+        message = sharedArtifactAutoUpdateSaveFailureCopy(
+          grantFailure,
+          binding !== undefined &&
+            binding.artifactId === choice?.artifactId &&
+            (binding.refusedAt !== undefined || choice.reselected === true),
+        );
         setError(key, { message, section: 'definition' });
         if (built.mode === 'update') return { ok: false, message };
       }
@@ -397,16 +594,62 @@ export function useScheduleDrafts(
         const pending =
           after !== undefined && isDirty(after) ? after.state : undefined;
         // The record may already be listed (its broadcast can land before
-        // the reply): it takes the edits now, unsaved. Otherwise its source
-        // carries them when it arrives.
-        const listed = entriesRef.current.get(saved.id);
-        if (pending !== undefined && listed !== undefined)
-          patch(saved.id, (entry) => ({
-            ...entry,
-            state: carriedState(pending, entry.baseline),
-          }));
-        optionsRef.current.onCreated?.(key, saved, pending);
+        // the reply): transfer edits and refusals to the saved draft now.
+        // Otherwise its source carries them when it arrives.
+        const listed = read(saved.id);
+        const createRefusal = superseded ? message : undefined;
+        if (
+          listed !== undefined &&
+          (isDirty(listed) ||
+            pending !== undefined ||
+            createRefusal !== undefined)
+        ) {
+          const stored = sourcesRef.current.find(
+            (source) => source.key === saved.id,
+          )?.stored;
+          patch(saved.id, (entry) => {
+            const activity =
+              savedScheduleAfterWrite(null, entry.activity, saved) ?? saved;
+            const baseline = sourceFormState({
+              key: saved.id,
+              activity,
+              stored,
+            });
+            const submitted = after?.baseline ?? current;
+            const carried =
+              pending === undefined
+                ? baseline
+                : rebaseAutomationFormEdits(baseline, submitted, pending);
+            const state = rebaseAutomationFormEdits(
+              carried,
+              entry.baseline,
+              entry.state,
+            );
+            if (
+              entry.state.artifactRepublish !== entry.baseline.artifactRepublish
+            )
+              state.artifactRepublish = entry.state.artifactRepublish;
+            else if (
+              pending !== undefined &&
+              pending.artifactRepublish !== submitted.artifactRepublish
+            )
+              state.artifactRepublish = pending.artifactRepublish;
+            return {
+              ...entry,
+              activity,
+              baseline,
+              state,
+              latestSavedForm: undefined,
+              error:
+                createRefusal === undefined
+                  ? entry.error
+                  : { message: createRefusal, section: 'trigger' },
+            };
+          });
+        }
+        optionsRef.current.onCreated?.(key, saved, pending, createRefusal);
       }
+      if (superseded && message !== undefined) return { ok: false, message };
       return { ok: true };
     },
     [createActivity, patch, read, setError, updateActivity],
@@ -434,13 +677,26 @@ export function useScheduleDrafts(
         });
       }
       if (createdKeysRef.current.has(key)) return Promise.resolve({ ok: true });
+      patch(key, (entry) => ({ ...entry, saving: true }));
       const pending = runSave(key).finally(() => {
         pendingSavesRef.current.delete(key);
+        patch(key, (entry) => {
+          const saved = entry.latestSavedForm;
+          return saved !== undefined && !isDirty(entry)
+            ? {
+                ...entry,
+                saving: false,
+                state: saved,
+                baseline: saved,
+                latestSavedForm: undefined,
+              }
+            : { ...entry, saving: false };
+        });
       });
       pendingSavesRef.current.set(key, pending);
       return pending;
     },
-    [read, runSave],
+    [patch, read, runSave],
   );
 
   const latest = useCallback(
@@ -459,10 +715,19 @@ export function useScheduleDrafts(
   );
 
   const discard = useCallback((): void => {
+    editRevisionRef.current += 1;
     commit((current) => {
       const next = new Map<string, DraftEntry>();
-      for (const [key, entry] of current)
-        next.set(key, { ...entry, state: entry.baseline });
+      for (const [key, entry] of reconcile(current, sourcesRef.current)) {
+        const baseline = entry.latestSavedForm ?? entry.baseline;
+        next.set(key, {
+          ...entry,
+          state: baseline,
+          baseline,
+          latestSavedForm: undefined,
+          error: null,
+        });
+      }
       return next;
     });
   }, [commit]);
@@ -473,6 +738,7 @@ export function useScheduleDrafts(
       if (entry === undefined) return;
       const { activity } = entry;
       if (activity === null) {
+        editRevisionRef.current += 1;
         patch(key, (latest) => ({
           ...latest,
           state: { ...latest.state, enabled: next },
@@ -482,6 +748,8 @@ export function useScheduleDrafts(
       // Only `enabled` is written: other unsaved edits stay unsaved, and the
       // next Save keeps this toggle because the baseline moves with it.
       if (togglesRef.current.has(key)) return;
+      const stored =
+        sourcesRef.current.find((item) => item.key === key)?.stored === true;
       const pending = updateActivity({ id: activity.id, enabled: next })
         .then((response): string | null => {
           if (!response.ok) {
@@ -493,12 +761,30 @@ export function useScheduleDrafts(
             return response.error;
           }
           // The ref moves now, so a Save waiting on this write reads it.
-          patch(key, (latest) => ({
-            ...latest,
-            error: latest.error?.fromToggle ? null : latest.error,
-            state: { ...latest.state, enabled: next },
-            baseline: { ...latest.baseline, enabled: next },
-          }));
+          patch(key, (latest) => {
+            const persisted = savedScheduleAfterWrite(
+              activity,
+              latest.activity,
+              response.activity,
+            );
+            const enabled = persisted?.enabled ?? next;
+            const savedForm = persisted
+              ? sourceFormState({ key, activity: persisted, stored })
+              : latest.latestSavedForm;
+            const baseline = { ...latest.baseline, enabled };
+            const followSavedForm = savedForm !== undefined && !isDirty(latest);
+            return {
+              ...latest,
+              activity: persisted ?? latest.activity,
+              error: latest.error?.fromToggle ? null : latest.error,
+              state: followSavedForm ? savedForm : { ...latest.state, enabled },
+              baseline: followSavedForm ? savedForm : baseline,
+              latestSavedForm:
+                followSavedForm || savedForm === undefined
+                  ? undefined
+                  : { ...savedForm, enabled },
+            };
+          });
           return null;
         })
         .catch((error: unknown): string => {
@@ -550,6 +836,27 @@ export function useScheduleDrafts(
         .map((source) => toDraft(source, entriesRef.current)),
     [],
   );
+  const captureDiscardCheck = useCallback((): (() => boolean) => {
+    const revision = editRevisionRef.current;
+    return (): boolean => editRevisionRef.current === revision;
+  }, []);
+  const readSaved = useCallback<ScheduleDraftsApi['readSaved']>(() => {
+    const saved = new Map<
+      string,
+      { activity: ScheduledActivity; form: FormState }
+    >();
+    for (const [key, entry] of reconcile(
+      entriesRef.current,
+      sourcesRef.current,
+    )) {
+      if (entry.activity)
+        saved.set(key, {
+          activity: entry.activity,
+          form: entry.latestSavedForm ?? entry.baseline,
+        });
+    }
+    return saved;
+  }, []);
 
   return {
     drafts,
@@ -559,8 +866,10 @@ export function useScheduleDrafts(
     change,
     save,
     discard,
+    readSaved,
     toggle,
     current,
+    captureDiscardCheck,
     latest,
     setName,
     remove,
@@ -568,19 +877,34 @@ export function useScheduleDrafts(
   };
 }
 
+function withSavedArtifactBinding(
+  state: FormState,
+  saved: FormState,
+): FormState {
+  const binding = saved.artifactRepublishStored;
+  // Keep the draft's choice and its reference binding together when another
+  // writer changes the artifact. Mixing them would submit a new grant choice.
+  if (
+    binding === undefined ||
+    state.artifactRepublishStored?.artifactId !== binding.artifactId ||
+    state.artifactRepublishStored === binding
+  )
+    return state;
+  return { ...state, artifactRepublishStored: binding };
+}
+
 /** A form state with the binding as main saved it (CAN-8019). */
 function withSavedArtifactRepublish(
   state: FormState,
-  saved: ScheduledActivity,
+  saved: ScheduledActivity | undefined,
 ): FormState {
   const next: FormState = { ...state };
   delete next.artifactRepublish;
   delete next.artifactRepublishStored;
-  return saved.artifactRepublish
-    ? {
-        ...next,
-        artifactRepublish: { artifactId: saved.artifactRepublish.artifactId },
-        artifactRepublishStored: saved.artifactRepublish,
-      }
-    : next;
+  const binding = saved?.artifactRepublish;
+  if (binding) {
+    next.artifactRepublish = { artifactId: binding.artifactId };
+    next.artifactRepublishStored = binding;
+  }
+  return next;
 }

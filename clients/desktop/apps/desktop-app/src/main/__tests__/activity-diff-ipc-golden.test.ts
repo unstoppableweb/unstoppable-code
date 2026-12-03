@@ -1,12 +1,25 @@
 import { toAppError } from '@canopy/protocol/app-errors';
-import { chmodSync, constants as fsConstants, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import * as childProcess from 'node:child_process';
+import type * as FsPromises from 'node:fs/promises';
+import * as untrackedLineEstimate from '../lib/untracked-line-estimate';
 import {
   mkdir,
   mkdtemp,
   open,
   readFile,
   rm,
+  stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
@@ -15,7 +28,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { connectCanopyClient } from '@canopy/core-client/node';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { getDesktopInstrumentationConfig } from '@canopy/desktop-instrumentation';
@@ -77,21 +90,44 @@ jest.mock('../ipc/register', () => ({
   },
 }));
 
+// CAN-8685: a passthrough, so a test can list a folder the way APFS or NTFS
+// does when another spelling opens the same file.
+let mockReaddir: ((dir: string) => Promise<string[]>) | undefined;
+jest.mock('node:fs/promises', () => {
+  const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+  const readdir = (
+    ...args: Parameters<typeof actual.readdir>
+  ): Promise<unknown> =>
+    mockReaddir && args[1] === undefined && typeof args[0] === 'string'
+      ? mockReaddir(args[0])
+      : actual.readdir(...args);
+  return { ...actual, readdir };
+});
+
 // CAN-8378: a passthrough, so the cancel rows can see and stub Git's helper
-// listing. The promisify hook is kept, so promisified callers are unchanged.
+// listing. The promisify hook is kept, so promisified callers are unchanged,
+// except that a test can act just before one of them launches (CAN-8685).
+let mockBeforeGit: ((args: readonly unknown[]) => void) | undefined;
 jest.mock('node:child_process', () => {
   const actual = jest.requireActual<typeof childProcess>('node:child_process');
   const custom = Symbol.for('nodejs.util.promisify.custom');
   const promisified: unknown = Reflect.get(actual.execFile, custom);
+  // Synchronous, so the promise keeps the `child` the cancel path reads.
+  const launch = (...args: unknown[]): unknown => {
+    const gitArgs: readonly unknown[] = Array.isArray(args[1]) ? args[1] : [];
+    mockBeforeGit?.(gitArgs);
+    if (typeof promisified !== 'function') throw new Error('no promisify');
+    const pending: unknown = Reflect.apply(promisified, undefined, args);
+    return pending;
+  };
   return {
     ...actual,
-    execFile: Object.assign(jest.fn(actual.execFile), {
-      [custom]: promisified,
-    }),
+    execFile: Object.assign(jest.fn(actual.execFile), { [custom]: launch }),
   };
 });
 
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
+import { toIpcRejection } from '../ipc/app-error-rejection';
 import { createDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import {
   createDaemonGitRoute,
@@ -121,11 +157,22 @@ import {
 } from '../lib/workspace-registry';
 import { diffScopeAdmitted } from '../lib/worktree-health';
 import {
+  checkoutDetachedRef,
   cloneRepoWithLiveProgress,
   cloneRepoWithProgress,
+  getChangedFilesList,
+  getFileDiffUncommitted,
   gitChangeSetReads,
+  listUntrackedFilesStrict,
   materializeGitCommitRaw,
+  moveWorktree,
+  remoteReadPin,
+  removeWorktree,
+  withWorkingTreePin,
+  workingTreeIgnoreState,
+  WORKTREE_GIT_TIMEOUT_MS,
 } from '../lib/git';
+import { getWorktreeDeleteTimeoutMs } from '../lib/worktree-delete-config';
 import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import {
   startCanopyDaemon,
@@ -271,6 +318,8 @@ it('classifies refused start-polling and full-read requests as input.not_accepte
   async function checkout(hook?: Hook & { pidFile: string }): Promise<string> {
     const repo = await mkdtemp(join(tmpdir(), 'git-cancel-'));
     git(repo, ['init', '-q']);
+    // Absolute worktree links whatever the developer's Git config says; the relative-pointer rows opt in.
+    git(repo, ['config', 'worktree.useRelativePaths', 'false']);
     await writeFile(join(repo, 'a.txt'), 'a\n');
     git(repo, ['add', '.']);
     git(repo, [
@@ -294,20 +343,24 @@ it('classifies refused start-polling and full-read requests as input.not_accepte
     }
     return repo;
   }
-  /** Starts a read blocked by the hook, then runs `body` once the hook is up. */
+  /** Starts a read (the change-set read by default) blocked by the hook, then runs `body` once the hook is up. */
   async function whileHookRuns(
     body: (run: {
       controller: AbortController;
-      reading: Promise<string>;
+      reading: Promise<unknown>;
       hookPid: number;
     }) => Promise<void>,
     hook: Hook = {},
+    start: (repo: string, signal: AbortSignal) => Promise<unknown> = (
+      repo,
+      signal,
+    ) => gitChangeSetReads(repo, signal).read(nameStatus),
   ): Promise<void> {
     const scratch = await mkdtemp(join(tmpdir(), 'git-cancel-hook-'));
     const pidFile = join(scratch, 'hook.pid');
     const repo = await checkout({ ...hook, pidFile });
     const controller = new AbortController();
-    const reading = gitChangeSetReads(repo, controller.signal).read(nameStatus);
+    const reading = start(repo, controller.signal);
     reading.catch(() => undefined);
     let hookPid = 0;
     try {
@@ -631,6 +684,801 @@ it('classifies refused start-polling and full-read requests as input.not_accepte
       { ms: 1_500, stray: true },
     );
   });
+
+  /** How many helper walks (`/bin/ps -A …`) were launched since the last mockClear. */
+  const walks = (): number =>
+    jest
+      .mocked(childProcess.execFile)
+      .mock.calls.filter(
+        ([file, args]) =>
+          file === '/bin/ps' && Array.from(args ?? [])[0] === '-A',
+      ).length;
+  /** A strict read (runGitUntrimmedBuffer): `ls-files --others` runs the hook. */
+  const strictRead =
+    (timeoutMs: number) =>
+    (repo: string, signal: AbortSignal): Promise<unknown> =>
+      listUntrackedFilesStrict(repo, { timeoutMs, signal });
+  const timedOut = { killed: true, signal: 'SIGTERM' };
+
+  it('ends the hook a cancelled strict read started, with one walk even after its timeout passes', async () => {
+    jest.mocked(childProcess.execFile).mockClear();
+    await whileHookRuns(
+      async ({ controller, reading, hookPid }) => {
+        const reason = new Error('cancelled by the caller');
+        controller.abort(reason);
+        await expectCancelled(reading, reason);
+        await waitUntil(() => !alive(hookPid), 5_000);
+        expect(alive(hookPid)).toBe(false);
+        // The 3 s timeout passes after the cancel and starts no second walk.
+        await delay(3_500);
+        expect(walks()).toBe(1);
+      },
+      {},
+      strictRead(3_000),
+    );
+  });
+
+  it("ends the hook when a strict read's timeout fires while its signal stays unaborted", async () => {
+    jest.mocked(childProcess.execFile).mockClear();
+    await whileHookRuns(
+      async ({ controller, reading, hookPid }) => {
+        await expect(reading).rejects.toMatchObject(timedOut);
+        expect(controller.signal.aborted).toBe(false);
+        await waitUntil(() => !alive(hookPid), 5_000);
+        expect(alive(hookPid)).toBe(false);
+        expect(walks()).toBe(1);
+      },
+      {},
+      strictRead(2_000),
+    );
+  });
+
+  it('ends the hook when a timeout without a signal ends Git, with the same killed SIGTERM error', async () => {
+    jest.mocked(childProcess.execFile).mockClear();
+    await whileHookRuns(
+      async ({ reading, hookPid }) => {
+        await expect(reading).rejects.toMatchObject(timedOut);
+        await waitUntil(() => !alive(hookPid), 5_000);
+        expect(alive(hookPid)).toBe(false);
+        expect(walks()).toBe(1);
+      },
+      {},
+      (repo) => checkoutDetachedRef(repo, 'HEAD', { timeoutMs: 2_000 }),
+    );
+  });
+
+  it('rejects a timed-out read that Git finished while its helpers were listed, never a success', async () => {
+    let listing: childProcess.ChildProcess | undefined;
+    let started = 0;
+    let settled = 0;
+    try {
+      await whileHookRuns(
+        async ({ reading }) => {
+          // Only this read's helper listing is held, so Git ends on its own: the hook exits after 3 s and Git exits 0.
+          // An earlier row's `ps -p` re-read, still pending from its grace, passes through.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementation((file, args, options, callback) => {
+              if (file !== '/bin/ps' || Array.from(args ?? [])[0] !== '-A')
+                return realExecFile(file, args, options, callback);
+              listing = realExecFile('/bin/sleep', ['10'], () =>
+                callback?.(null, '', ''),
+              );
+              return listing;
+            });
+          expect(await settlesWithin(reading, 8_000)).toBe(true);
+          expect(listing?.exitCode).toBeNull();
+          // Git outlived the 1.5 s timeout until the hook's 3 s: it was not ended at the timeout.
+          expect(settled - started).toBeGreaterThanOrEqual(3_000);
+          await expect(reading).rejects.toMatchObject({
+            ...timedOut,
+            code: null,
+          });
+        },
+        { ms: 3_000 },
+        (repo, signal) => {
+          started = Date.now();
+          const reading = strictRead(1_500)(repo, signal);
+          const stamp = (): void => {
+            settled = Date.now();
+          };
+          void reading.then(stamp, stamp);
+          return reading;
+        },
+      );
+    } finally {
+      listing?.kill();
+    }
+  });
+
+  it('starts no walk after a strict read settled before its timeout', async () => {
+    const repo = await checkout();
+    jest.mocked(childProcess.execFile).mockClear();
+    try {
+      await expect(
+        listUntrackedFilesStrict(repo, {
+          timeoutMs: 1_000,
+          signal: new AbortController().signal,
+        }),
+      ).resolves.toEqual([]);
+      await delay(1_500);
+      expect(walks()).toBe(0);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('ends a timed-out read with the timeout error when its helper listing fails to launch', async () => {
+    let thrown = 0;
+    await whileHookRuns(
+      async ({ reading }) => {
+        // `ps` can throw at launch (spawn EPERM); that must not escape the timer.
+        jest
+          .mocked(childProcess.execFile)
+          .mockImplementation((file, args, options, callback) => {
+            if (file === '/bin/ps' && Array.from(args ?? [])[0] === '-A') {
+              thrown += 1;
+              throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
+            }
+            return realExecFile(file, args, options, callback);
+          });
+        expect(await settlesWithin(reading, 5_000)).toBe(true);
+        // The launch failure really happened, so the recovery path ran.
+        expect(thrown).toBe(1);
+        await expect(reading).rejects.toMatchObject(timedOut);
+      },
+      {},
+      strictRead(1_500),
+    );
+  });
+
+  it("ends the hook before rejecting a cancel made while the timeout's walk runs, with the caller's reason", async () => {
+    let listing: childProcess.ChildProcess | undefined;
+    let releaseListing: (() => void) | undefined;
+    jest.mocked(childProcess.execFile).mockClear();
+    try {
+      await whileHookRuns(
+        async ({ controller, reading, hookPid }) => {
+          // The timeout's helper listing is held, so its walk is still running when the caller cancels.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementation((file, args, options, callback) => {
+              if (file !== '/bin/ps' || Array.from(args ?? [])[0] !== '-A')
+                return realExecFile(file, args, options, callback);
+              releaseListing = (): void => {
+                realExecFile(file, args, options, callback);
+              };
+              listing = realExecFile('/bin/sleep', ['10'], () => undefined);
+              return listing;
+            });
+          await waitUntil(() => releaseListing !== undefined, 5_000);
+          expect(releaseListing).toBeDefined();
+          // The order the cleanup promises: the hook is signalled before the caller sees the cancel.
+          const order: string[] = [];
+          const realKill = process.kill.bind(process);
+          const kill = jest
+            .spyOn(process, 'kill')
+            .mockImplementation((pid, signal) => {
+              if (pid === hookPid && signal === 'SIGTERM') order.push('hook');
+              return realKill(pid, signal);
+            });
+          reading.catch(() => order.push('rejected'));
+          const reason = new Error('cancelled by the caller');
+          try {
+            controller.abort(reason);
+            // The listing now returns with real `ps` output: the walk signals the hook, then ends Git.
+            releaseListing?.();
+            expect(await settlesWithin(reading, 6_000)).toBe(true);
+            await expectCancelled(reading, reason);
+          } finally {
+            kill.mockRestore();
+          }
+          expect(order).toEqual(['hook', 'rejected']);
+          await waitUntil(() => !alive(hookPid), 5_000);
+          expect(alive(hookPid)).toBe(false);
+          // One walk: the cancel started none of its own.
+          expect(walks()).toBe(1);
+        },
+        {},
+        strictRead(1_500),
+      );
+    } finally {
+      listing?.kill();
+    }
+  });
+
+  it('settles a timed-out call whose Git ignores SIGTERM until its output is closed', async () => {
+    const repo = await checkout();
+    git(repo, ['config', 'remote.origin.promisor', 'true']);
+    const commit = git(repo, ['rev-parse', 'HEAD']);
+    const destination = await mkdtemp(join(tmpdir(), 'git-timeout-raw-'));
+    // A stand-in for the fetch Git: ignores SIGTERM and exits only on its next write to a closed stdout.
+    const marker = `can8378-standin-${process.pid}-${Date.now()}`;
+    let standInPid = 0;
+    jest
+      .mocked(childProcess.execFile)
+      .mockImplementation((file, args, options, callback) => {
+        if (!Array.from(args ?? []).includes('--stdin'))
+          return realExecFile(file, args, options, callback);
+        // One line every 0.2 s stays far below execFile's maxBuffer.
+        const standIn = realExecFile(
+          '/bin/sh',
+          [
+            '-c',
+            `trap '' TERM; while :; do echo ${marker} || exit 0; /bin/sleep 0.2; done`,
+          ],
+          options,
+          callback,
+        );
+        standInPid = standIn.pid ?? 0;
+        return standIn;
+      });
+    const materializing = materializeGitCommitRaw(repo, commit, {
+      resolveDestination: (path) => join(destination, path),
+      timeoutMs: 2_000,
+    });
+    materializing.catch(() => undefined);
+    try {
+      // 2 s timeout, then the helper walk (its listing is bounded at 5 s), then the closed stdout ends it.
+      expect(await settlesWithin(materializing, 9_000)).toBe(true);
+      await expect(materializing).rejects.toMatchObject({
+        killed: true,
+        signal: 'SIGTERM',
+        code: null,
+      });
+      expect(standInPid).toBeGreaterThan(0);
+      await waitUntil(() => !alive(standInPid), 2_000);
+      expect(alive(standInPid)).toBe(false);
+    } finally {
+      killOwn(standInPid, new RegExp(marker));
+      await materializing.catch(() => undefined);
+      await rm(destination, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  /**
+   * Cuts the next `ms` timer to `afterMs` (0: a microtask right after it is
+   * armed, so before Git can exec), then holds the first `/bin/ps -A` listing
+   * the timeout's walk starts, so Git can finish while the call has already
+   * timed out.
+   */
+  function holdWalkAfterTimer(
+    ms: number,
+    afterMs: number,
+  ): { held: () => boolean; release: () => void } {
+    const realSetTimeout = globalThis.setTimeout;
+    let fired = false;
+    let listing: childProcess.ChildProcess | undefined;
+    const fire = (callback: () => void): void => {
+      fired = true;
+      callback();
+    };
+    const timer = jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback: () => void, delayMs?: number) => {
+        if (delayMs !== ms) return realSetTimeout(callback, delayMs);
+        timer.mockRestore();
+        if (afterMs > 0) return realSetTimeout(() => fire(callback), afterMs);
+        queueMicrotask(() => fire(callback));
+        return realSetTimeout(() => undefined, 0);
+      });
+    jest
+      .mocked(childProcess.execFile)
+      .mockImplementation((file, args, options, callback) => {
+        if (
+          !fired ||
+          listing !== undefined ||
+          file !== '/bin/ps' ||
+          Array.from(args ?? [])[0] !== '-A'
+        )
+          return realExecFile(file, args, options, callback);
+        listing = realExecFile('/bin/sleep', ['10'], () =>
+          callback?.(null, '', ''),
+        );
+        return listing;
+      });
+    return {
+      held: () => listing !== undefined,
+      release: () => {
+        timer.mockRestore();
+        listing?.kill();
+      },
+    };
+  }
+
+  /** Whether the admin entry `checkout/.git` names points back at `checkout`, i.e. Git registers it there. */
+  const registeredAt = (checkout: string): boolean => {
+    try {
+      // A relative pointer is relative to the checkout, a relative backlink to the admin entry, as Git reads them.
+      const admin = resolve(
+        checkout,
+        readFileSync(join(checkout, '.git'), 'utf8')
+          .slice('gitdir: '.length)
+          .replace(/\n$/, ''),
+      );
+      const backlink = resolve(
+        admin,
+        readFileSync(join(admin, 'gitdir'), 'utf8').replace(/\n$/, ''),
+      );
+      return realpathSync(backlink) === realpathSync(join(checkout, '.git'));
+    } catch {
+      return false;
+    }
+  };
+
+  /** A destination reached through a symlink one level deeper than the repository, which Git's relative links resolve physically. */
+  const symlinkedDestination = async (repo: string): Promise<string> => {
+    await mkdir(`${repo}-real/a`, { recursive: true });
+    await symlink(`${repo}-real/a`, `${repo}-link`);
+    return join(`${repo}-link`, 'to');
+  };
+
+  it('keeps a relative-pointer move into a symlinked destination that Git finished during the timeout walk', async () => {
+    const repo = await checkout();
+    git(repo, ['config', 'worktree.useRelativePaths', 'true']);
+    const from = `${repo}-from`;
+    const to = await symlinkedDestination(repo);
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    const hook = join(repo, '.git', 'slow-fsmonitor');
+    await writeFile(hook, '#!/bin/sh\n/bin/sleep 1\nexit 1\n', { mode: 0o755 });
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    const walk = holdWalkAfterTimer(WORKTREE_GIT_TIMEOUT_MS, 200);
+    const moving = moveWorktree(repo, from, to);
+    moving.catch(() => undefined);
+    try {
+      await waitUntil(() => !existsSync(from) && existsSync(to), 15_000);
+      // Git renames the checkout and writes its relative links from real paths; only then is the timeout reported.
+      const realTo = realpathSync(to);
+      await waitUntil(() => registeredAt(realTo), 15_000);
+      expect(registeredAt(realTo)).toBe(true);
+      expect(walk.held()).toBe(true);
+      walk.release();
+      await expect(moving).resolves.toBeUndefined();
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(git(to, ['status', '--porcelain'])).toContain('uncommitted.txt');
+    } finally {
+      walk.release();
+      await moving.catch(() => undefined);
+      for (const path of [`${repo}-link`, `${repo}-real`, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('relinks a relative-pointer move into a symlinked destination so Git can follow it', async () => {
+    const repo = await checkout();
+    git(repo, ['config', 'worktree.useRelativePaths', 'true']);
+    const from = `${repo}-from`;
+    const to = await symlinkedDestination(repo);
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'relinked']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout first, so Git fails with both relative links stale and the recovery writes them.
+    const hook = join(repo, '.git', 'renaming-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(git(to, ['status', '--porcelain'])).toContain('uncommitted.txt');
+    } finally {
+      for (const path of [`${repo}-link`, `${repo}-real`, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('relinks by replacing a symlinked backlink file, never writing through it', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const sentinel = `${repo}-sentinel`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'guarded']);
+    const admin = resolve(
+      from,
+      readFileSync(join(from, '.git'), 'utf8').slice('gitdir: '.length).trim(),
+    );
+    await writeFile(sentinel, 'sentinel\n');
+    // Once Git has started, the hook renames the checkout and turns the backlink into a symlink to the sentinel.
+    const hook = join(repo, '.git', 'planting-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)} && /bin/ln -sf ${JSON.stringify(sentinel)} ${JSON.stringify(join(admin, 'gitdir'))}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(await readFile(sentinel, 'utf8')).toBe('sentinel\n');
+      expect(registeredAt(to)).toBe(true);
+      // No temp from the link-file rewrite is left to show up in the checkout or the admin entry.
+      expect(
+        [...readdirSync(to), ...readdirSync(admin)].filter((name) =>
+          name.includes('.canopy-'),
+        ),
+      ).toEqual([]);
+    } finally {
+      for (const path of [to, from, sentinel, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // `git worktree list --porcelain` splits on newlines, so the newline destination checks the move isn't judged by that listing.
+  it.each([
+    ['a', '-to'],
+    ['a newline in the', '-to\nnewline'],
+  ])(
+    'keeps a worktree move to %s destination that Git finished during the timeout walk',
+    async (_label, suffix) => {
+      const repo = await checkout();
+      const from = `${repo}-from`;
+      const to = `${repo}${suffix}`;
+      git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+      await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+      // The move reads the worktree's index, which runs this hook, so Git outlives the cut timer.
+      const hook = join(repo, '.git', 'slow-fsmonitor');
+      await writeFile(hook, '#!/bin/sh\n/bin/sleep 1\nexit 1\n', {
+        mode: 0o755,
+      });
+      git(repo, ['config', 'core.fsmonitor', hook]);
+      const walk = holdWalkAfterTimer(WORKTREE_GIT_TIMEOUT_MS, 200);
+      const moving = moveWorktree(repo, from, to);
+      moving.catch(() => undefined);
+      try {
+        await waitUntil(() => !existsSync(from) && existsSync(to), 15_000);
+        // Git renames the checkout, then rewrites its gitdir and exits.
+        await delay(1_000);
+        expect(walk.held()).toBe(true);
+        walk.release();
+        await expect(moving).resolves.toBeUndefined();
+        expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+          'keep\n',
+        );
+        expect(registeredAt(to)).toBe(true);
+      } finally {
+        walk.release();
+        await moving.catch(() => undefined);
+        for (const path of [to, from, repo])
+          await rm(path, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it('keeps and re-registers a move whose Git failed after the checkout was renamed', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'renamed']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The move's validation runs this hook, which renames the checkout first: Git then fails (exit 128),
+    // not a timeout, with the checkout at `to` and its admin entry still naming `from`.
+    const hook = join(repo, '.git', 'renaming-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(registeredAt(to)).toBe(true);
+    } finally {
+      for (const path of [to, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // With relative pointers, a `.git` Git has not rewritten yet resolves from the old location, not the new one.
+  it.each([
+    ['one level deeper', true],
+    ['at the same depth', false],
+  ])(
+    'keeps and re-registers a relative-pointer move %s whose Git failed after the checkout was renamed',
+    async (_label, deeper) => {
+      const repo = await checkout();
+      git(repo, ['config', 'worktree.useRelativePaths', 'true']);
+      const from = `${repo}-from`;
+      const deepDir = `${repo}-deep`;
+      const to = deeper ? join(deepDir, 'to') : `${repo}-to`;
+      if (deeper) await mkdir(deepDir);
+      git(repo, ['worktree', 'add', '-q', from, '-b', 'relative']);
+      expect(readFileSync(join(from, '.git'), 'utf8')).toMatch(/^gitdir: \.\./);
+      await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+      const hook = join(repo, '.git', 'renaming-fsmonitor');
+      await writeFile(
+        hook,
+        `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+        { mode: 0o755 },
+      );
+      git(repo, ['config', 'core.fsmonitor', hook]);
+      try {
+        await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+        expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+          'keep\n',
+        );
+        // Git works inside the moved checkout, and lists it at its new path.
+        expect(git(to, ['rev-parse', '--absolute-git-dir'])).toContain(
+          'worktrees',
+        );
+        expect(git(to, ['status', '--porcelain'])).toContain('uncommitted.txt');
+        expect(git(repo, ['worktree', 'list', '--porcelain'])).toContain(
+          `worktree ${realpathSync(to)}\n`,
+        );
+      } finally {
+        for (const path of [to, from, deepDir, repo])
+          await rm(path, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it('refuses a failed move whose renamed checkout names another worktree, repairing nothing', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const other = `${repo}-other`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    git(repo, ['worktree', 'add', '-q', other, '-b', 'other']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout and points it at the other worktree's entry, then Git fails.
+    const hook = join(repo, '.git', 'swapping-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)} && /bin/cp ${JSON.stringify(join(other, '.git'))} ${JSON.stringify(join(to, '.git'))}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).rejects.toThrow();
+      // Nothing was deleted or relinked: the other worktree is still registered where it is.
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(registeredAt(other)).toBe(true);
+    } finally {
+      for (const path of [to, from, other, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("relinks only the moved checkout: another repository's checkout at a stale registration's path is untouched", async () => {
+    const repo = await checkout();
+    const other = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const shared = `${repo}-shared`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    // A registration of this repository whose folder is gone, now holding the other repository's checkout.
+    git(repo, ['worktree', 'add', '-q', shared, '-b', 'stale']);
+    await rm(shared, { recursive: true, force: true });
+    git(other, ['worktree', 'add', '-q', shared, '-b', 'theirs']);
+    const theirs = readFileSync(join(shared, '.git'));
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout first, so Git fails with both links stale and the recovery relinks them.
+    const hook = join(repo, '.git', 'renaming-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(registeredAt(to)).toBe(true);
+      expect(readFileSync(join(shared, '.git'))).toEqual(theirs);
+      expect(registeredAt(shared)).toBe(true);
+    } finally {
+      for (const path of [to, from, shared, other, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('keeps a move whose Git failed after the rename even when the old path was recreated', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'recreated']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // Once: rename the checkout, then recreate an empty old path (an editor writing back), then Git fails.
+    const once = join(repo, '.git', 'hook-ran');
+    const hook = join(repo, '.git', 'recreating-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -e ${JSON.stringify(once)} ] || { /usr/bin/touch ${JSON.stringify(once)}; /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)} && /bin/mkdir ${JSON.stringify(from)}; }\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(registeredAt(to)).toBe(true);
+    } finally {
+      for (const path of [to, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('never adopts a destination that existed before the move, even one naming the moved entry', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const elsewhere = `${repo}-elsewhere`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'copied']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // A copy already at the destination names the same admin entry; Git would move into it, as to/<name>.
+    childProcess.execFileSync('/bin/cp', ['-R', from, to]);
+    // The hook takes the real checkout elsewhere, so Git fails with the old path gone.
+    const hook = join(repo, '.git', 'removing-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(elsewhere)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).rejects.toThrow();
+      // Not adopted, not relinked: Git's entry still names the old path.
+      expect(registeredAt(to)).toBe(false);
+      expect(await readFile(join(elsewhere, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+    } finally {
+      for (const path of [to, from, elsewhere, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  /** Opens a FIFO for writing and closes it, so a reader blocked on it gets EOF. */
+  const unblockFifo = (path: string): void => {
+    try {
+      closeSync(openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK));
+    } catch {
+      /* No reader is waiting. */
+    }
+  };
+
+  it.each([
+    ['missing', (): void => undefined],
+    [
+      'a file that is not a gitdir pointer',
+      (dotGit: string): void => writeFileSync(dotGit, 'not a pointer\n'),
+    ],
+    [
+      'a FIFO',
+      (dotGit: string): void => {
+        childProcess.execFileSync('mkfifo', [dotGit]);
+      },
+    ],
+  ])(
+    'refuses a move whose .git is %s before Git runs: it never adopts or hangs, and moves nothing',
+    async (_label, makeDotGit) => {
+      const repo = await checkout();
+      const from = `${repo}-not-a-checkout`;
+      const to = `${repo}-to`;
+      await mkdir(from);
+      makeDotGit(join(from, '.git'));
+      const moving = moveWorktree(repo, from, to);
+      moving.catch(() => undefined);
+      try {
+        // A FIFO with no writer must not block the pointer read.
+        expect(await settlesWithin(moving, 5_000)).toBe(true);
+        await expect(moving).rejects.toThrow('.git pointer could not be read');
+        expect(existsSync(from)).toBe(true);
+        expect(existsSync(to)).toBe(false);
+      } finally {
+        unblockFifo(join(from, '.git'));
+        await moving.catch(() => undefined);
+        for (const path of [to, from, repo])
+          await rm(path, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it('settles a removal whose .git is not a readable pointer file (a FIFO) long before its deadline: it never hangs', async () => {
+    const repo = await checkout();
+    const checkoutPath = `${repo}-fifo`;
+    await mkdir(checkoutPath);
+    const dotGit = join(checkoutPath, '.git');
+    childProcess.execFileSync('mkfifo', [dotGit]);
+    const removing = removeWorktree(repo, checkoutPath);
+    removing.catch(() => undefined);
+    try {
+      // The pointer read runs before Git's deadline starts, so a FIFO with no writer must not block it.
+      expect(await settlesWithin(removing, 10_000)).toBe(true);
+      await expect(removing).rejects.toThrow();
+      expect(existsSync(checkoutPath)).toBe(true);
+    } finally {
+      unblockFifo(dotGit);
+      await removing.catch(() => undefined);
+      for (const path of [checkoutPath, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // Git resolves a relative path against the repository, so the removal's own checks must too.
+  it.each([
+    ['an absolute', false],
+    ['a repository-relative', true],
+  ])(
+    'treats a worktree removal at %s path Git finished during the timeout walk as done',
+    async (_label, relative) => {
+      const repo = await checkout();
+      const checkoutPath = relative ? join(repo, 'removed') : `${repo}-removed`;
+      git(repo, ['worktree', 'add', '-q', checkoutPath, '-b', 'removing']);
+      const walk = holdWalkAfterTimer(getWorktreeDeleteTimeoutMs(), 0);
+      const removing = removeWorktree(
+        repo,
+        relative ? 'removed' : checkoutPath,
+      );
+      removing.catch(() => undefined);
+      try {
+        await waitUntil(() => !existsSync(checkoutPath), 15_000);
+        await delay(1_000);
+        expect(walk.held()).toBe(true);
+        walk.release();
+        await expect(removing).resolves.toBeUndefined();
+        expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(
+          'removing',
+        );
+      } finally {
+        walk.release();
+        await removing.catch(() => undefined);
+        for (const path of [checkoutPath, repo])
+          await rm(path, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it('keeps reporting a timed-out removal whose admin entry Git could not delete', async () => {
+    const repo = await checkout();
+    // A newline, so the newline-split `worktree list` parse would miss the leftover registration.
+    const checkoutPath = `${repo}-removed\nnewline`;
+    git(repo, ['worktree', 'add', '-q', checkoutPath, '-b', 'stuck']);
+    const admin = resolve(
+      checkoutPath,
+      readFileSync(join(checkoutPath, '.git'), 'utf8')
+        .slice('gitdir: '.length)
+        .trim(),
+    );
+    // Git deletes the checkout, then fails on the read-only admin entry, so the worktree stays registered.
+    chmodSync(admin, 0o555);
+    const walk = holdWalkAfterTimer(getWorktreeDeleteTimeoutMs(), 0);
+    const removing = removeWorktree(repo, checkoutPath);
+    removing.catch(() => undefined);
+    try {
+      await waitUntil(() => !existsSync(checkoutPath), 15_000);
+      // Git deleted the checkout, so only the admin-entry check keeps this removal reported as failed.
+      expect(existsSync(checkoutPath)).toBe(false);
+      await delay(1_000);
+      expect(walk.held()).toBe(true);
+      walk.release();
+      await expect(removing).rejects.toMatchObject({ killed: true });
+      expect(existsSync(admin)).toBe(true);
+      expect(
+        git(repo, ['worktree', 'list', '--porcelain', '-z'])
+          .split('\0')
+          .some((field) => field.endsWith('-removed\nnewline')),
+      ).toBe(true);
+    } finally {
+      walk.release();
+      await removing.catch(() => undefined);
+      chmodSync(admin, 0o755);
+      for (const path of [checkoutPath, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("cancels a progress clone on Windows: System32's taskkill, /PID <git> /T /F, then the cancel rejection", async () => {
     const launched = jest.mocked(childProcess.execFile);
@@ -979,6 +1827,37 @@ describe('activity:changed-files', () => {
     );
   });
 
+  // A symlinked repos/ folder would list and fetch another checkout on this
+  // computer (CAN-8685).
+  posixIt(
+    'lists only repositories whose folder resolves inside the worktree',
+    async () => {
+      const worktree = fixture.worktreePath(MULTI_WS);
+      const repos = join(worktree, 'repos');
+      const moved = join(worktree, 'repos-moved');
+      const outside = join(fixture.dir, 'outside-repos');
+      const stolen = join(outside, 'alpha');
+      await mkdir(stolen, { recursive: true });
+      git(stolen, ['init', '-q']);
+      await writeFile(join(stolen, 'stolen-secret.txt'), 'outside\n');
+      childProcess.execFileSync('mv', [repos, moved]);
+      await symlink(outside, repos);
+      try {
+        const listed = JSON.stringify(
+          await changedFiles({
+            projectId: MULTI_WS,
+            worktreeId: diffGoldenWorktreeUuid(MULTI_WS),
+          }),
+        );
+        expect(listed).not.toContain('stolen-secret');
+        expect(listed).toContain('root.txt');
+      } finally {
+        await rm(repos, { force: true });
+        childProcess.execFileSync('mv', [moved, repos]);
+      }
+    },
+  );
+
   it('drops rename and copy line counts and the renamed binary flag (1)', async () => {
     const response = await changedFilesResult({
       projectId: SINGLE_WS,
@@ -1326,6 +2205,819 @@ describe('activity:file-diff', () => {
       }
     },
   );
+
+  // A remote controller never gets a git-ignored file (CAN-8685); this
+  // computer's own windows still do.
+  it('refuses a git-ignored file to a remote caller only', async () => {
+    const worktree = fixture.worktreePath(SINGLE_WS);
+    const exclude = resolve(
+      worktree,
+      git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const excluded = await readFile(exclude, 'utf8').catch(() => '');
+    // `.env` is ignored, `.env/` (the folder form) is not: a check of the
+    // raw `.env/` would see the folder rule while the reader opens the file.
+    await writeFile(exclude, `${excluded}\n/.env\n!/.env/\n`);
+    await writeFile(join(worktree, '.env'), 'API_KEY=local-only\n');
+    const request = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath: '.env',
+      source: 'uncommitted',
+    };
+    try {
+      expect(await fileDiff(request)).toMatchObject({
+        result: { newValue: 'API_KEY=local-only\n' },
+      });
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
+      // An untracked ignored file isn't one Changed Files lists, so the
+      // listed-path gate (CAN-8720) refuses it first; the ignore check
+      // itself still withholds it.
+      expect(await workingTreeIgnoreState(worktree, '.env')).toBe('withheld');
+      // Other spellings the reader opens as `.env` are refused too, so the
+      // check and the reader can't normalize differently (review 2).
+      for (const filePath of [
+        '.env/',
+        './.env',
+        // Spellings Git and the reader resolve differently (review 3).
+        '.env/.',
+        '.env/./',
+        './.env/.',
+        ...(process.platform === 'win32' ? ['.env\\'] : []),
+      ])
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            { ...request, filePath },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+      // On POSIX `.env\` names another, absent file, which isn't listed.
+      if (process.platform !== 'win32')
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            { ...request, filePath: '.env\\' },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+      // The listed-path gate's refusal reaches the remote caller as
+      // input.not_accepted; the ignored-file code is pinned below, where
+      // the ignore check fires (CAN-8746 tracks this one's copy).
+      const handler = mockHandlers.get(IPC_CHANNELS.activityFileDiff);
+      if (!handler) throw new Error('activity:file-diff was not registered');
+      const thrown: unknown = await Promise.resolve()
+        .then(() => handler(remoteEvent, request))
+        .then(
+          () => undefined,
+          (refused: unknown) => refused,
+        );
+      const converted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.activityFileDiff, thrown).message,
+      );
+      expect(converted).toHaveProperty('appError.code', 'input.not_accepted');
+      // A committed diff reads only Git's history, never the working tree,
+      // so it isn't refused (review 2).
+      expect(
+        await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, source: 'committed' },
+          remoteEvent,
+        ),
+      ).toEqual(await fileDiff({ ...request, source: 'committed' }));
+      // A file Git doesn't ignore still reads remotely.
+      expect(
+        await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, filePath: 'untracked.txt' },
+          remoteEvent,
+        ),
+      ).toEqual(await fileDiff({ ...request, filePath: 'untracked.txt' }));
+      // So does a canonical nested path: the rule doesn't over-refuse
+      // (review 3).
+      await mkdir(join(worktree, 'nested', 'src'), { recursive: true });
+      await writeFile(join(worktree, 'nested', 'src', 'a.ts'), 'export {};\n');
+      const nested = { ...request, filePath: 'nested/src/a.ts' };
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, nested, remoteEvent),
+      ).toEqual(await fileDiff(nested));
+      expect(await fileDiff(nested)).toMatchObject({
+        result: { newValue: 'export {};\n' },
+      });
+    } finally {
+      await rm(join(worktree, '.env'), { force: true });
+      await rm(join(worktree, 'nested'), { recursive: true, force: true });
+      await writeFile(exclude, excluded);
+    }
+  });
+
+  // Git reads a leading colon as pathspec syntax: the ignore check must test
+  // the same literal name the diff opens (CAN-8685, review 1).
+  posixIt(
+    'refuses an ignored file whose name starts with a colon to a remote caller',
+    async () => {
+      const worktree = fixture.worktreePath(SINGLE_WS);
+      const exclude = resolve(
+        worktree,
+        git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+      );
+      const excluded = await readFile(exclude, 'utf8').catch(() => '');
+      await writeFile(exclude, `${excluded}\n/:colon.env\n`);
+      await writeFile(join(worktree, ':colon.env'), 'API_KEY=colon\n');
+      try {
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            {
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+              filePath: ':colon.env',
+              source: 'uncommitted',
+            },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+        expect(await workingTreeIgnoreState(worktree, ':colon.env')).toBe(
+          'withheld',
+        );
+      } finally {
+        await rm(join(worktree, ':colon.env'), { force: true });
+        await writeFile(exclude, excluded);
+      }
+    },
+  );
+
+  // Glob characters in a name must not match another, tracked file in the
+  // ignore check (review 4).
+  it('refuses an ignored file whose name holds glob characters matching a tracked file', async () => {
+    const worktree = fixture.worktreePath(SINGLE_WS);
+    const exclude = resolve(
+      worktree,
+      git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const excluded = await readFile(exclude, 'utf8').catch(() => '');
+    await writeFile(exclude, `${excluded}\n/secret\\[1\\].env\n`);
+    await writeFile(join(worktree, 'secret1.env'), 'tracked\n');
+    git(worktree, ['add', 'secret1.env']);
+    await writeFile(join(worktree, 'secret[1].env'), 'API_KEY=glob\n');
+    await mkdir(join(worktree, 'app', '[id]'), { recursive: true });
+    await writeFile(join(worktree, 'app', '[id]', 'page.tsx'), 'page\n');
+    const request = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath: 'secret[1].env',
+      source: 'uncommitted',
+    };
+    try {
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
+      expect(await workingTreeIgnoreState(worktree, 'secret[1].env')).toBe(
+        'withheld',
+      );
+      // A name with brackets that Git doesn't ignore still diffs remotely.
+      const page = { ...request, filePath: 'app/[id]/page.tsx' };
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, page, remoteEvent),
+      ).toEqual(await fileDiff(page));
+      expect(await fileDiff(page)).toMatchObject({
+        result: { newValue: 'page\n' },
+      });
+    } finally {
+      git(worktree, ['rm', '--cached', '-q', 'secret1.env']);
+      await rm(join(worktree, 'secret1.env'), { force: true });
+      await rm(join(worktree, 'secret[1].env'), { force: true });
+      await rm(join(worktree, 'app'), { recursive: true, force: true });
+      await writeFile(exclude, excluded);
+    }
+  });
+
+  // A file counts as tracked only when the index names exactly it: an
+  // index entry under a same-named directory doesn't (review 4).
+  posixIt(
+    'refuses an ignored file whose path is a directory of a tracked path',
+    async () => {
+      const worktree = fixture.worktreePath(SINGLE_WS);
+      const exclude = resolve(
+        worktree,
+        git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+      );
+      const excluded = await readFile(exclude, 'utf8').catch(() => '');
+      await writeFile(exclude, `${excluded}\n/cfg\n`);
+      // The index keeps `cfg/a.txt` while the working tree has a file `cfg`.
+      await mkdir(join(worktree, 'cfg'), { recursive: true });
+      await writeFile(join(worktree, 'cfg', 'a.txt'), 'tracked\n');
+      git(worktree, ['add', '-f', 'cfg/a.txt']);
+      await rm(join(worktree, 'cfg'), { recursive: true, force: true });
+      await writeFile(join(worktree, 'cfg'), 'API_KEY=prefix\n');
+      try {
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            {
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+              filePath: 'cfg',
+              source: 'uncommitted',
+            },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+        expect(await workingTreeIgnoreState(worktree, 'cfg')).toBe('withheld');
+      } finally {
+        git(worktree, ['rm', '--cached', '-q', 'cfg/a.txt']);
+        await rm(join(worktree, 'cfg'), { recursive: true, force: true });
+        await writeFile(exclude, excluded);
+      }
+    },
+  );
+
+  // The remote ignore check refuses only an ignored untracked file's
+  // working-tree contents, not names or states that carry none (review 5).
+  posixIt('reads remotely what the ignore check must not refuse', async () => {
+    const remoteRead = async (
+      projectId: string,
+      filePath: string,
+    ): Promise<[Outcome, Outcome]> => {
+      const request = {
+        projectId,
+        worktreeId: diffGoldenWorktreeUuid(projectId),
+        filePath,
+        source: 'uncommitted',
+      };
+      return [
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+        await fileDiff(request),
+      ];
+    };
+    const single = fixture.worktreePath(SINGLE_WS);
+    const posix = fixture.worktreePath(POSIX_WS);
+    const excludes = [single, posix].map((tree) =>
+      resolve(tree, git(tree, ['rev-parse', '--git-path', 'info/exclude'])),
+    );
+    const saved = await Promise.all(
+      excludes.map((path) => readFile(path, 'utf8').catch(() => '')),
+    );
+    // A staged deletion of a committed file that now matches a rule.
+    await writeFile(excludes[0], `${saved[0]}\n/keep.txt\n`);
+    // A tracked file that matches a rule, its name starting with a space.
+    await writeFile(excludes[1], `${saved[1]}\n/ lead.txt\n`);
+    git(posix, ['add', '-f', ' lead.txt']);
+    try {
+      const same = async (
+        projectId: string,
+        filePath: string,
+      ): Promise<boolean> => {
+        const [remote, local] = await remoteRead(projectId, filePath);
+        return JSON.stringify(remote) === JSON.stringify(local);
+      };
+      const [nul] = await remoteRead(SINGLE_WS, 'untracked.txt\0.env');
+      const [backslash] = await remoteRead(POSIX_WS, 'b\\slash.txt');
+      // Each case on its own line, so a failure names every one that broke.
+      expect({
+        stagedDeletion: await same(SINGLE_WS, 'keep.txt'),
+        // A backslash is an ordinary name character here, but Changed Files
+        // lists the name in Git's quoted form, so the listed-path gate
+        // refuses it before the ignore check (CAN-8763).
+        backslashName:
+          'error' in backslash &&
+          backslash.error.message === 'This file is not shown remotely',
+        leadingSpace: await same(POSIX_WS, ' lead.txt'),
+        // A NUL would split one path into several ignore records.
+        nulRefused:
+          'error' in nul &&
+          nul.error.message === 'This file is not shown remotely',
+      }).toEqual({
+        stagedDeletion: true,
+        backslashName: true,
+        leadingSpace: true,
+        nulRefused: true,
+      });
+      // A staged deletion recreated while the request is in flight, once Git
+      // is asked for its committed side, is never served: it is refused, or
+      // read as absent (review 10).
+      const secret = 'API_KEY=raced\n';
+      let raced = false;
+      mockBeforeGit = (args): void => {
+        if (
+          raced ||
+          !args.some(
+            (arg) => typeof arg === 'string' && arg.endsWith(':keep.txt'),
+          )
+        )
+          return;
+        raced = true;
+        writeFileSync(join(single, 'keep.txt'), secret);
+      };
+      let racedRead: Outcome;
+      try {
+        [racedRead] = await remoteRead(SINGLE_WS, 'keep.txt');
+      } finally {
+        mockBeforeGit = undefined;
+        await rm(join(single, 'keep.txt'), { force: true });
+      }
+      expect({
+        raced,
+        served: JSON.stringify(racedRead).includes('API_KEY=raced'),
+      }).toEqual({ raced: true, served: false });
+      // A deletion committed since the merge base that now matches a rule
+      // shows only Git's side in a combined diff, as locally (review 10).
+      const combined = {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        filePath: 'keep.txt',
+        source: 'combined',
+      };
+      git(single, ['commit', '-q', '-m', 'drop keep', '--only', 'keep.txt']);
+      let committedDeletion: [Outcome, Outcome];
+      try {
+        committedDeletion = [
+          await ipc(IPC_CHANNELS.activityFileDiff, combined, remoteEvent),
+          await fileDiff(combined),
+        ];
+      } finally {
+        git(single, ['reset', '-q', '--soft', 'HEAD~1']);
+      }
+      expect(committedDeletion[0]).toEqual(committedDeletion[1]);
+      expect(committedDeletion[0]).toMatchObject({
+        result: { oldValue: 'keep\n', newValue: '' },
+      });
+      // A listed path whose working-tree file is untracked and ignored is
+      // refused by the ignore check, past the listed-path gate: a staged
+      // deletion recreated in place, and a committed file removed from the
+      // index with an ignore rule (CAN-8685 after CAN-8720).
+      await writeFile(join(single, 'keep.txt'), 'API_KEY=recreated\n');
+      await writeFile(excludes[0], `${saved[0]}\n/keep.txt\n/edit.txt\n`);
+      git(single, ['rm', '--cached', '-q', 'edit.txt']);
+      const [recreated] = await remoteRead(SINGLE_WS, 'keep.txt');
+      const [unindexed] = await remoteRead(SINGLE_WS, 'edit.txt');
+      expect({ recreated, unindexed }).toMatchObject({
+        recreated: {
+          error: { message: 'Ignored files are not shown remotely' },
+        },
+        unindexed: {
+          error: { message: 'Ignored files are not shown remotely' },
+        },
+      });
+      // That refusal reaches the remote caller, after the IPC conversion, as
+      // its own code with fixed copy.
+      const handler = mockHandlers.get(IPC_CHANNELS.activityFileDiff);
+      if (!handler) throw new Error('activity:file-diff was not registered');
+      const thrown: unknown = await Promise.resolve()
+        .then(() =>
+          handler(remoteEvent, {
+            projectId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            filePath: 'edit.txt',
+            source: 'uncommitted',
+          }),
+        )
+        .then(
+          () => undefined,
+          (refused: unknown) => refused,
+        );
+      const converted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.activityFileDiff, thrown).message,
+      );
+      expect(converted).toHaveProperty(
+        'appError.code',
+        'input.remote_ignored_file_refused',
+      );
+      expect(converted).toHaveProperty(
+        'appError.copy.title',
+        "This file isn't shown on another computer.",
+      );
+    } finally {
+      await rm(join(single, 'keep.txt'), { force: true });
+      git(single, ['reset', '-q', '--', 'edit.txt']);
+      git(posix, ['rm', '--cached', '-q', ' lead.txt']);
+      await Promise.all(
+        excludes.map((path, index) => writeFile(path, saved[index])),
+      );
+    }
+  });
+
+  // A listed file reads remotely whatever spelling its folder lists, and a
+  // deletion under a folder replaced by a file shows Git's side (CAN-8713).
+  // The stubbed listing stands in for APFS: an NFC folder listed in NFD, a
+  // name listed in another case. An unlisted alias of an ignored file is
+  // refused by the listed-path gate.
+  posixIt('reads listed files whatever their on-disk spelling', async () => {
+    const single = fixture.worktreePath(SINGLE_WS);
+    const exclude = resolve(
+      single,
+      git(single, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const saved = await readFile(exclude, 'utf8').catch(() => '');
+    const nfc = 'caf\u00e9-notes';
+    const nfd = 'cafe\u0301-notes';
+    const { readdir: listed } =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const remoteRead = async (filePath: string): Promise<Outcome> =>
+      ipc(
+        IPC_CHANNELS.activityFileDiff,
+        {
+          projectId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          filePath,
+          source: 'uncommitted',
+        },
+        remoteEvent,
+      );
+    await mkdir(join(single, nfc), { recursive: true });
+    await writeFile(join(single, nfc, 'notes.txt'), 'notes\n');
+    await writeFile(join(single, 'Readme-Case.md'), 'readme\n');
+    // A committed `fold/bar.txt` whose folder is now a file.
+    await mkdir(join(single, 'fold'), { recursive: true });
+    await writeFile(join(single, 'fold', 'bar.txt'), 'bar\n');
+    git(single, ['add', 'fold/bar.txt']);
+    git(single, ['commit', '-q', '-m', 'fold', '--only', 'fold/bar.txt']);
+    await rm(join(single, 'fold'), { recursive: true });
+    await writeFile(join(single, 'fold'), 'now a file\n');
+    await writeFile(join(single, '.env'), 'API_KEY=local-only\n');
+    await writeFile(exclude, `${saved}\n/.env\n`);
+    try {
+      mockReaddir = async (dir): Promise<string[]> =>
+        (await listed(dir)).map((name) =>
+          name === nfc
+            ? nfd
+            : name === 'Readme-Case.md'
+              ? 'readme-case.md'
+              : name,
+        );
+      const [nfdFolder, caseOnly, replacedFolder, ignoredAlias] = [
+        await remoteRead(`${nfc}/notes.txt`),
+        await remoteRead('Readme-Case.md'),
+        await remoteRead('fold/bar.txt'),
+        await remoteRead('.ENV'),
+      ];
+      expect({
+        nfdFolder,
+        caseOnly,
+        replacedFolder,
+        ignoredAlias,
+      }).toMatchObject({
+        nfdFolder: { result: { newValue: 'notes\n' } },
+        caseOnly: { result: { newValue: 'readme\n' } },
+        replacedFolder: { result: { oldValue: 'bar\n', newValue: '' } },
+        ignoredAlias: { error: { message: 'This file is not shown remotely' } },
+      });
+    } finally {
+      mockReaddir = undefined;
+      git(single, ['reset', '-q', '--soft', 'HEAD~1']);
+      git(single, ['rm', '--cached', '-q', 'fold/bar.txt']);
+      await rm(join(single, 'fold'), { recursive: true, force: true });
+      await rm(join(single, nfc), { recursive: true, force: true });
+      await rm(join(single, 'Readme-Case.md'), { force: true });
+      await rm(join(single, '.env'), { force: true });
+      await writeFile(exclude, saved);
+    }
+  });
+
+  // A remote caller can't read Git metadata such as `.git/config`, which can
+  // hold remote credentials, under any name that opens it (CAN-8720).
+  posixIt('refuses Git metadata to a remote caller only', async () => {
+    const single = fixture.worktreePath(SINGLE_WS);
+    const request = (filePath: string, source = 'uncommitted'): unknown => ({
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath,
+      source,
+    });
+    const refused = async (
+      filePath: string,
+      source?: string,
+    ): Promise<boolean> => {
+      const outcome = await ipc(
+        IPC_CHANNELS.activityFileDiff,
+        request(filePath, source),
+        remoteEvent,
+      );
+      return (
+        'error' in outcome &&
+        outcome.error.message === 'This file is not shown remotely'
+      );
+    };
+    // A checkout whose `.git` is a folder, and a link that opens it.
+    const nested = join(single, 'vendor-nested');
+    await mkdir(nested, { recursive: true });
+    git(nested, ['init', '-q']);
+    await symlink('.git', join(nested, 'meta'));
+    // Links to a `.git` in another folder (review 1).
+    await mkdir(join(nested, 'docs'), { recursive: true });
+    await symlink('../.git', join(nested, 'docs', 'meta'));
+    await symlink('vendor-nested/.git', join(single, 'git-alias'));
+    // File links into `.git`, whose folders are ordinary.
+    await symlink('.git/config', join(nested, 'notes.txt'));
+    await symlink('vendor-nested/.git/HEAD', join(single, 'head-link'));
+    // A checkout in a folder whose name starts with `..` (review 2).
+    const dotted = join(single, '..vendor');
+    await mkdir(dotted, { recursive: true });
+    git(dotted, ['init', '-q']);
+    await mkdir(join(single, '..notes'), { recursive: true });
+    await writeFile(join(single, '..notes', 'readme.txt'), 'plain\n');
+    await symlink('..vendor/.git', join(single, 'dotted-alias'));
+    // A `.git` that is a link to a folder elsewhere: the resolved path has
+    // no `.git` in it, so the typed name is checked too (review 3).
+    await mkdir(join(single, 'vendor-gitdir', 'objects'), { recursive: true });
+    await writeFile(
+      join(single, 'vendor-gitdir', 'HEAD'),
+      'ref: refs/heads/main\n',
+    );
+    await writeFile(join(single, 'vendor-gitdir', 'config'), '[core]\n');
+    // A Git folder whose `HEAD` is a symlink, as Git allows (review 5).
+    const linkedHead = join(single, 'vendor-gitdir-linkhead');
+    await mkdir(join(linkedHead, 'objects'), { recursive: true });
+    await symlink('refs/heads/main', join(linkedHead, 'HEAD'));
+    await writeFile(join(linkedHead, 'config'), '[core]\n');
+    // A Git folder whose object store is a symlink (review 6).
+    const linkedObjects = join(single, 'vendor-gitdir-linkobj');
+    await mkdir(linkedObjects, { recursive: true });
+    await writeFile(join(linkedObjects, 'HEAD'), 'ref: refs/heads/main\n');
+    await symlink('../vendor-gitdir/objects', join(linkedObjects, 'objects'));
+    await writeFile(join(linkedObjects, 'config'), '[core]\n');
+    await mkdir(join(single, 'linked-vendor'), { recursive: true });
+    await symlink('../vendor-gitdir', join(single, 'linked-vendor', '.git'));
+    await mkdir(join(single, 'linked-upper'), { recursive: true });
+    await symlink('../vendor-gitdir', join(single, 'linked-upper', '.GIT'));
+    // A file inside a nested checkout: Git doesn't list it (review 4).
+    await writeFile(join(nested, 'inner.txt'), 'inner\n');
+    // Rows only one guard stops, once a path is listed (review 4): a `.git`
+    // link to a folder with no Git layout, a link into a plain folder named
+    // `.git`, and a Git folder that isn't named `.git`.
+    await mkdir(join(single, 'plain-gitlike'), { recursive: true });
+    await writeFile(join(single, 'plain-gitlike', 'config'), '[core]\n');
+    await mkdir(join(single, 'linked-plain'), { recursive: true });
+    await symlink('../plain-gitlike', join(single, 'linked-plain', '.git'));
+    await mkdir(join(single, 'fake-nested', '.git'), { recursive: true });
+    await writeFile(join(single, 'fake-nested', '.git', 'config'), '[core]\n');
+    await symlink('.git', join(single, 'fake-nested', 'meta'));
+    // A folder that can't be read is not a missing path (review 2).
+    await mkdir(join(single, 'locked'), { recursive: true });
+    chmodSync(join(single, 'locked'), 0o000);
+    // Names that only look like `.git` are ordinary folders.
+    await mkdir(join(single, '.github', 'workflows'), { recursive: true });
+    await writeFile(
+      join(single, '.github', 'workflows', 'x.yml'),
+      'on: push\n',
+    );
+    await mkdir(join(single, 'foo.git'), { recursive: true });
+    await writeFile(join(single, 'foo.git', 'x.txt'), 'plain\n');
+    try {
+      expect({
+        gitConfig: await refused('vendor-nested/.git/config'),
+        dottedPath: await refused('vendor-nested/./.git/config'),
+        linkToGit: await refused('vendor-nested/meta/config'),
+        linkFromSubfolder: await refused('vendor-nested/docs/meta/config'),
+        linkFromRoot: await refused('git-alias/config'),
+        linkFromRootCombined: await refused('git-alias/config', 'combined'),
+        fileLink: await refused('vendor-nested/notes.txt'),
+        fileLinkFromRoot: await refused('head-link'),
+        // Paths Changed Files doesn't list are refused (review 4).
+        missingFile: await refused('delete-me.txt'),
+        missingFolder: await refused('gone/a.txt'),
+        missingGitCase: await refused('missing/.GIT/config'),
+        missingUnderLink: await refused('vendor-nested/docs/meta/gone.txt'),
+        dottedFolder: await refused('..vendor/.git/config'),
+        dottedFolderCombined: await refused('..vendor/.git/config', 'combined'),
+        dottedLink: await refused('dotted-alias/config'),
+        dottedPlainFile: await refused('..notes/readme.txt'),
+        nestedCheckoutFile: await refused('vendor-nested/inner.txt'),
+        gitFolderByName: await refused('vendor-gitdir/config'),
+        gitFolderByNameCombined: await refused(
+          'vendor-gitdir/config',
+          'combined',
+        ),
+        linkedHeadFolder: await refused('vendor-gitdir-linkhead/config'),
+        linkedObjectsFolder: await refused('vendor-gitdir-linkobj/config'),
+        linkedObjectsFolderCombined: await refused(
+          'vendor-gitdir-linkobj/config',
+          'combined',
+        ),
+        linkedHeadFolderCombined: await refused(
+          'vendor-gitdir-linkhead/config',
+          'combined',
+        ),
+        gitLinkElsewhere: await refused('linked-vendor/.git/config'),
+        gitLinkElsewhereCombined: await refused(
+          'linked-vendor/.git/config',
+          'combined',
+        ),
+        upperGitLinkElsewhere: await refused('linked-upper/.GIT/config'),
+        gitFile: await refused('.git'),
+        githubFolder: await refused('.github/workflows/x.yml'),
+        dotGitSuffix: await refused('foo.git/x.txt'),
+        plainFile: await refused('untracked.txt'),
+      }).toEqual({
+        gitConfig: true,
+        dottedPath: true,
+        linkToGit: true,
+        linkFromSubfolder: true,
+        linkFromRoot: true,
+        linkFromRootCombined: true,
+        fileLink: true,
+        fileLinkFromRoot: true,
+        missingFile: true,
+        missingFolder: true,
+        missingGitCase: true,
+        missingUnderLink: true,
+        dottedFolder: true,
+        dottedFolderCombined: true,
+        dottedLink: true,
+        dottedPlainFile: false,
+        nestedCheckoutFile: true,
+        gitFolderByName: true,
+        gitFolderByNameCombined: true,
+        linkedHeadFolder: true,
+        linkedObjectsFolder: true,
+        linkedObjectsFolderCombined: true,
+        linkedHeadFolderCombined: true,
+        gitLinkElsewhere: true,
+        gitLinkElsewhereCombined: true,
+        upperGitLinkElsewhere: true,
+        gitFile: true,
+        githubFolder: false,
+        dotGitSuffix: false,
+        plainFile: false,
+      });
+      // Each guard on its own, past the listed-path gate: the typed name,
+      // the resolved name or inode, and the Git folder layout, including a
+      // repository root that is itself a Git folder (review 4).
+      expect({
+        typedName: await remoteReadPin(single, 'linked-plain/.git/config'),
+        resolvedName: await remoteReadPin(single, 'fake-nested/meta/config'),
+        gitLayout: await remoteReadPin(single, 'vendor-gitdir/config'),
+        linkedObjectsLayout: await remoteReadPin(
+          single,
+          'vendor-gitdir-linkobj/config',
+        ),
+        // Past gate 1, the guard alone refuses these too (review 6).
+        unreadableFolder: await remoteReadPin(single, 'locked/missing.txt'),
+        deepPath: await remoteReadPin(single, `${'d/'.repeat(300)}x.txt`),
+        linkedHeadLayout: await remoteReadPin(
+          single,
+          'vendor-gitdir-linkhead/config',
+        ),
+        gitFolderRoot: await remoteReadPin(join(nested, '.git'), 'config'),
+        listedInGitFolder: (await getChangedFilesList(join(nested, '.git')))
+          .length,
+      }).toEqual({
+        typedName: 'refused',
+        resolvedName: 'refused',
+        gitLayout: 'refused',
+        linkedHeadLayout: 'refused',
+        linkedObjectsLayout: 'refused',
+        unreadableFolder: 'refused',
+        deepPath: 'refused',
+        gitFolderRoot: 'refused',
+        listedInGitFolder: 0,
+      });
+      // A remote deletion diff still shows Git's side, as locally.
+      const deletion = await ipc(
+        IPC_CHANNELS.activityFileDiff,
+        request('keep.txt'),
+        remoteEvent,
+      );
+      expect(deletion).toEqual(await fileDiff(request('keep.txt')));
+      expect(JSON.stringify(deletion)).toContain('keep\\n');
+      // This computer's own windows still read it.
+      const local = await fileDiff(request('vendor-nested/.git/config'));
+      expect('result' in local).toBe(true);
+      expect(JSON.stringify(local)).toContain('[core]');
+    } finally {
+      await rm(nested, { recursive: true, force: true });
+      await rm(join(single, 'git-alias'), { force: true });
+      await rm(join(single, 'head-link'), { force: true });
+      chmodSync(join(single, 'locked'), 0o700);
+      await rm(join(single, 'locked'), { recursive: true, force: true });
+      await rm(join(single, '..vendor'), { recursive: true, force: true });
+      await rm(join(single, 'dotted-alias'), { force: true });
+      for (const folder of [
+        'vendor-gitdir',
+        'vendor-gitdir-linkhead',
+        'vendor-gitdir-linkobj',
+        'linked-vendor',
+        'linked-upper',
+        'plain-gitlike',
+        'linked-plain',
+        'fake-nested',
+        '..notes',
+      ])
+        await rm(join(single, folder), { recursive: true, force: true });
+      await rm(join(single, '.github'), { recursive: true, force: true });
+      await rm(join(single, 'foo.git'), { recursive: true, force: true });
+    }
+  });
+
+  // The listed-path gate reads only Git's path lists: it counts no lines and
+  // reads no untracked file (review 6).
+  posixIt(
+    'checks a remote path against Git lists without reading files',
+    async () => {
+      const estimate = jest.spyOn(
+        untrackedLineEstimate,
+        'estimateUntrackedChanges',
+      );
+      const launched = jest.mocked(childProcess.execFile);
+      launched.mockClear();
+      try {
+        const outcome = await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          {
+            projectId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            filePath: 'untracked.txt',
+            source: 'combined',
+          },
+          remoteEvent,
+        );
+        const listings = launched.mock.calls.filter(([, args]) => {
+          const list: unknown[] = Array.isArray(args) ? args : [];
+          return list.includes('--numstat') && list.includes('--find-copies');
+        });
+        expect({
+          served: 'result' in outcome,
+          estimates: estimate.mock.calls.length,
+          numstatListings: listings.length,
+        }).toEqual({ served: true, estimates: 0, numstatListings: 0 });
+      } finally {
+        estimate.mockRestore();
+      }
+    },
+  );
+
+  // A remote read opens only the entry the check saw: a folder swapped for a
+  // link to `.git` afterwards, or a file created where there was none,
+  // reads nothing (CAN-8720).
+  posixIt('reads only what the remote check pinned', async () => {
+    const single = fixture.worktreePath(SINGLE_WS);
+    const nested = join(single, 'swap-nested');
+    await mkdir(join(nested, 'sub'), { recursive: true });
+    git(nested, ['init', '-q']);
+    await writeFile(join(nested, 'sub', 'config'), 'benign\n');
+    const read = async (filePath: string): Promise<string> => {
+      const pin = await remoteReadPin(single, filePath);
+      if (pin === 'refused') return 'refused';
+      if (filePath.endsWith('config')) {
+        await rm(join(nested, 'sub'), { recursive: true });
+        await symlink('.git', join(nested, 'sub'));
+      } else await writeFile(join(single, filePath), 'API_KEY=late\n');
+      const diff = await withWorkingTreePin(pin, () =>
+        getFileDiffUncommitted(single, filePath),
+      );
+      return diff.newValue;
+    };
+    try {
+      expect({
+        swappedFolder: await read('swap-nested/sub/config'),
+        createdLater: await read('late.txt'),
+      }).toEqual({ swappedFolder: '', createdLater: '' });
+      // Even a pin that names `.git/config` (a check that lost a swap race)
+      // reads nothing: the reader checks again where it opens from.
+      const config = await stat(join(nested, '.git', 'config'));
+      const gitPin = { dev: config.dev, ino: config.ino };
+      expect(
+        (
+          await withWorkingTreePin(gitPin, () =>
+            getFileDiffUncommitted(single, 'swap-nested/sub/config'),
+          )
+        ).newValue,
+      ).toBe('');
+      // The pin stays with its own read: a local read of the same file at
+      // the same time, or after the pinned read returns, is served as usual.
+      await writeFile(join(single, 'late.txt'), 'local\n');
+      const newValue = (diff: { newValue: string }): string => diff.newValue;
+      const unread = { dev: 0, ino: 0 };
+      expect(
+        await Promise.all([
+          withWorkingTreePin(unread, () =>
+            getFileDiffUncommitted(single, 'late.txt'),
+          ).then(newValue),
+          getFileDiffUncommitted(single, 'late.txt').then(newValue),
+        ]),
+      ).toEqual(['', 'local\n']);
+      expect(newValue(await getFileDiffUncommitted(single, 'late.txt'))).toBe(
+        'local\n',
+      );
+    } finally {
+      await rm(nested, { recursive: true, force: true });
+      await rm(join(single, 'late.txt'), { force: true });
+    }
+  });
 
   it('keeps request validation messages', async () => {
     for (const request of [

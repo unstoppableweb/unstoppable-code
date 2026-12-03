@@ -74,7 +74,10 @@ import {
   resolveKnownModel,
 } from '@canopy/desktop-shared/types';
 import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
-import { isCreditsRoutableNativeModel } from '@canopy/desktop-shared/lib/default-model-lane';
+import {
+  isCreditsRoutableNativeModel,
+  unbillableBuiltInProvider,
+} from '@canopy/desktop-shared/lib/default-model-lane';
 import { buildModelCatalogOption } from '@canopy/desktop-shared/lib/model-catalog-projection';
 import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
 import {
@@ -135,7 +138,6 @@ import {
   subscribeRendererBillingLaneFacts,
 } from '@/stores/billingLaneRuntime';
 import { personalGatewayRouteFor } from '@/stores/chat/defaults';
-import { unbillableBuiltInProvider } from '@/lib/unbillableModel';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { usePersonalModelGateway } from '@/hooks/useOrgModelGateway';
 import { useGatewayKeyStatus } from '@/hooks/useGatewayKeyStatus';

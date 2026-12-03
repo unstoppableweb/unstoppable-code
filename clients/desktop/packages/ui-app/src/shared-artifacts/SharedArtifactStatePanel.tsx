@@ -1,45 +1,45 @@
 'use client';
 
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import {
+  EmptyState,
   Heading,
   Skeleton,
   Stack,
-  TextLink,
 } from '@canopy/ui-shared/primitives';
+import { CardStackIcon, type AppIcon } from '@canopy/ui-shared/icons/AppIcons';
 
 /**
  * One full-page state of the shared artifact viewer: sign in, no access,
- * taken down, unshared or unavailable. Never names the owner.
+ * taken down, unshared or unavailable. Never names the owner. Each is an
+ * `EmptyState` under the Artifacts glyph with at most one compact button as
+ * its way forward (`docs/design/feedback.md`, Empty states).
  */
 export function SharedArtifactStatePanel({
   title,
   body,
   action,
+  art = CardStackIcon,
   testId,
 }: {
   readonly title: string;
   readonly body: string;
-  readonly action?: { readonly label: string; readonly href: string };
+  readonly action?: ReactNode;
+  readonly art?: AppIcon;
   readonly testId: string;
 }): JSX.Element {
   return (
     <div
-      className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-6 py-16"
-      data-testid={testId}
+      className="flex w-full flex-1 flex-col items-center justify-center px-6"
       role="status"
     >
-      <Stack gap="item">
-        <Heading level={1} variant="section">
-          {title}
-        </Heading>
-        <p className="text-s fg-secondary">{body}</p>
-        {action !== undefined && (
-          <TextLink href={action.href} data-testid={`${testId}-action`}>
-            {action.label}
-          </TextLink>
-        )}
-      </Stack>
+      <EmptyState
+        testId={testId}
+        art={art}
+        title={title}
+        subtitle={body}
+        {...(action === undefined ? {} : { action })}
+      />
     </div>
   );
 }

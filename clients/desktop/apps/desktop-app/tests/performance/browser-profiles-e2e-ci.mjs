@@ -1098,8 +1098,15 @@ const REVIEWED_W5_STORE_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/w5-store-scenario.mjs':
     '1e4cc446b6f7528b6c797109f0984b702ef0f818b3ffe874949ac582bd07e1bb',
 });
+// CAN-8686 adds the Workflow runs locator helper that canopyApp.mjs and
+// scenarios.mjs import, absent from the frozen study baseline.
+const REVIEWED_WORKFLOW_RUNS_HELPERS = Object.freeze({
+  'apps/desktop-app/tests/electron/workflowRunsSection.mjs':
+    'a86090169e151f287adc4c9ea2346cfc96f9427ab5ed6969fcef1efd9106d694',
+});
 const REVIEWED_ADDED_HARNESS_HELPERS = Object.freeze([
   ...Object.keys(REVIEWED_GATEWAY_CATALOG_HELPERS),
+  ...Object.keys(REVIEWED_WORKFLOW_RUNS_HELPERS),
   ...Object.keys(REVIEWED_SIDEBAR_REORDER_HELPERS),
   ...Object.keys(REVIEWED_CODE_REVIEW_REGISTRY_HELPERS),
   ...Object.keys(REVIEWED_W5_STORE_HELPERS),
@@ -1272,6 +1279,12 @@ export function matchedHarnessSource(file, before, after) {
         digest(after),
         REVIEWED_MEMORY_SYNC_HELPERS[file],
         'Unreviewed memory sync helper bytes',
+      );
+    if (Object.hasOwn(REVIEWED_WORKFLOW_RUNS_HELPERS, file))
+      assert.equal(
+        digest(after),
+        REVIEWED_WORKFLOW_RUNS_HELPERS[file],
+        'Unreviewed Workflow runs helper bytes',
       );
     return after;
   }

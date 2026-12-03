@@ -100,6 +100,12 @@ import { getHookChatClaims, getHookQueue } from './hook-initiated-work';
 import { revalidateQueuedHookWork } from './hook-recovery';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { registerHookChatPlaceholderReplayer } from './hook-chat-placeholders';
+import {
+  QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
+  deriveQueuedHookChatApprovalMode,
+  narrowResumedHookChat,
+  queuedHookChatScopeMatches,
+} from './hook-chat-resume-authority';
 
 export interface HookChatLaunchIdentity {
   operationId: string;
@@ -2002,6 +2008,11 @@ export function registerHookChatQueueHost(
           message:
             "This queued hook work's saved details could not be read, so it was not run.",
         };
+      if (!queuedHookChatScopeMatches(payload, ref.operation.scope))
+        return {
+          status: 'invalidated',
+          message: QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
+        };
       const valid = await revalidateQueuedHookWork(
         ref.operation,
         saved.actionIndex,
@@ -2009,6 +2020,45 @@ export function registerHookChatQueueHost(
         reservation.abort.signal,
       );
       if (valid.status === 'invalidated') return valid;
+      if (valid.action.type !== 'chat')
+        return {
+          status: 'invalidated',
+          message:
+            "This hook's action changed, so the queued work was not run.",
+        };
+      const [approvalMode, hookPlugins, referencedPlugins] = await Promise.all([
+        deriveQueuedHookChatApprovalMode(
+          payload.projectId,
+          valid.action.approvalMode,
+        ),
+        resolveHookChatPluginSelections(
+          payload.executionHarness,
+          valid.action.plugins,
+          valid.action.pluginSelections,
+        ),
+        resolveConfiguredPrompt({
+          projectId: payload.projectId,
+          worktreeId: worktreeIdForSavedReference(
+            payload.projectId,
+            payload.worktreeId,
+          ),
+          providerType: payload.providerType,
+          executionHarness: payload.executionHarness,
+          selectedRepoId: payload.selectedRepoId,
+          prompt: valid.action.prompt,
+          promptReferences: valid.action.promptReferences,
+        }).then(
+          (resolved) => resolved.referencedPluginSelections,
+          () => undefined,
+        ),
+      ]);
+      const authority = narrowResumedHookChat(payload, {
+        approvalMode,
+        pluginSelections: referencedPlugins
+          ? mergePluginSelections(hookPlugins.selections, referencedPlugins)
+          : hookPlugins.selections,
+        deferredToolsAllowed: undefined,
+      });
       if (
         reservation.cancelled ||
         reservation.abort.signal.aborted ||
@@ -2026,6 +2076,7 @@ export function registerHookChatQueueHost(
         queueId: ref.queueId,
         prepared: {
           ...payload,
+          ...authority,
           // Saved before the UUID switch, it names the worktree by its old ID.
           worktreeId: worktreeIdForSavedReference(
             payload.projectId,

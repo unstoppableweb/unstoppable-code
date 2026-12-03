@@ -54,11 +54,23 @@ const getRequestSchema = z.strictObject({
   proposalId: BotProposalIdSchema,
 });
 
-const answerRequestSchema = z.strictObject({
-  chatId: chatIdSchema,
-  proposalId: BotProposalIdSchema,
-  answer: z.enum(['accept', 'decline']),
-});
+const answerRequestSchema = z.union([
+  z.strictObject({
+    chatId: chatIdSchema,
+    proposalId: BotProposalIdSchema,
+    answer: z.literal('accept'),
+    /**
+     * CAN-8702: the card's "Don't ask again" checkbox, sent only with Apply.
+     * The service allows it only for a pins and sidebar change.
+     */
+    dontAskAgain: z.boolean().optional(),
+  }),
+  z.strictObject({
+    chatId: chatIdSchema,
+    proposalId: BotProposalIdSchema,
+    answer: z.literal('decline'),
+  }),
+]);
 
 /**
  * The person at this computer: the live main frame of one of its own app
@@ -151,12 +163,14 @@ export function createBotProposalHandlers(
       refuseUntrusted(dependencies, event);
       const parsed = answerRequestSchema.safeParse(request);
       if (!parsed.success) throw new Error('Invalid Bot proposal answer.');
-      const { chatId, proposalId, answer } = parsed.data;
+      const { chatId, proposalId } = parsed.data;
       if ((await readFor(chatId, proposalId)) === undefined) return UNAVAILABLE;
       let error: BotProposalAnswerResponse['error'] = null;
       try {
-        if (answer === 'accept')
-          await dependencies.service().accept(proposalId);
+        if (parsed.data.answer === 'accept')
+          await dependencies.service().accept(proposalId, {
+            dontAskAgain: parsed.data.dontAskAgain === true,
+          });
         else await dependencies.service().decline(proposalId);
       } catch (failure) {
         error = !(failure instanceof BotProposalError)

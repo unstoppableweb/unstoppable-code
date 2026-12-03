@@ -9,7 +9,6 @@ import {
 } from '@canopy/core-runtime/node/worktree/item-store';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removePersistedWorktreeDataDirectory } from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
-import type { installChatPayloads } from './archived-container-restore';
 import { getWorktreeDataRootDir } from './paths';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 import type {
@@ -31,8 +30,6 @@ import { withLinuxWorktreeRemovalVerification } from './worktree-process-cleanup
  * `getWorktreeItemStore`, so its call sites do not change.
  */
 
-type ArchiveRestorePayload = Parameters<typeof installChatPayloads>[0];
-
 export type ElectronItemStorePlan =
   | {
       readonly kind: 'split-items';
@@ -50,10 +47,11 @@ export type ElectronItemStorePlan =
     }
   | {
       readonly kind: 'archive-restore';
-      readonly payload: ArchiveRestorePayload;
+      /** Restore's copy, built by `archived-container-restore.ts`. */
+      readonly install: () => Promise<void>;
     };
 
-type ElectronItemStoreRelocateRequest =
+export type ElectronItemStoreRelocateRequest =
   CoreItemStoreRelocateRequest<ElectronItemStorePlan>;
 
 export function splitRelocationDestination(
@@ -101,27 +99,6 @@ export function splitExecutionsRelocation(params: {
     },
     destinations: params.targets.map(splitRelocationDestination),
     plan: { kind: 'split-executions', ...params },
-  };
-}
-
-/** Restore's copy of an archive's chats, plans, summary, cost and attachments. */
-export function archiveRestoreRelocation(
-  payload: ArchiveRestorePayload,
-): ElectronItemStoreRelocateRequest {
-  return {
-    mode: 'copy',
-    source: {
-      kind: 'archived-container',
-      workspaceId: payload.manifest.projectId,
-      containerId: payload.manifest.id,
-    },
-    destinations: [
-      {
-        workspaceId: payload.manifest.projectId,
-        worktreeId: payload.destinationId,
-      },
-    ],
-    plan: { kind: 'archive-restore', payload },
   };
 }
 
@@ -186,9 +163,7 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
   },
   relocate: async ({ plan }) => {
     if (plan.kind === 'archive-restore') {
-      const { installChatPayloads: install } =
-        await import('./archived-container-restore');
-      await install(plan.payload);
+      await plan.install();
       return CORE_ITEM_STORE_SOURCE_UNCHANGED;
     }
     const items = await import('./split-temporary-workspace-items');

@@ -102,8 +102,10 @@ export { scriptRunFileStem } from '../run-log-stem';
 export { scriptContextDirectory } from './context-directory';
 export {
   forceStopScriptRunGroup,
+  identifyScriptRunChild,
   isScriptRunChildIdentified,
   listScriptRunGroup,
+  reapScriptRunChild,
   SCRIPT_RUN_MARKER_ENV,
   scriptRunGroupRemains,
   stopScriptRunChild,

@@ -1,5 +1,5 @@
 import type { BotPin, BotRecord } from '@canopy/protocol/canopy-core';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import {
   BotRegistryError,
   getBotRegistryStore,
@@ -20,6 +20,8 @@ export function createBotVisibility(dependencies: BotVisibilityDependencies): {
   readVisibleBots(): Promise<BotRecord[]>;
   readVisibleBot(botId: string): Promise<BotRecord>;
   projectVisible(record: BotRecord): Promise<BotRecord>;
+  pinnedProjectIds(botId: string): Promise<string[]>;
+  memoryBotIds(): Promise<BotId[]>;
 } {
   async function withVisiblePins(
     record: BotRecord,
@@ -81,7 +83,38 @@ export function createBotVisibility(dependencies: BotVisibilityDependencies): {
     return withVisiblePins(record, { logged: false });
   }
 
-  return { readVisibleBots, readVisibleBot, projectVisible };
+  /**
+   * The Bot's pinned project ids, in pin order. None with the `bots`
+   * experiment off, for a Bot no longer visible, or when the registry cannot
+   * be read.
+   */
+  async function pinnedProjectIds(botId: string): Promise<string[]> {
+    if (!dependencies.isEnabled()) return [];
+    try {
+      return (await readVisibleBot(botId)).pins.map((pin) => pin.projectId);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The Bots whose memory the memory Explorer lists (BOTS-25 phase 03): each
+   * Bot the registry lists while the `bots` experiment is on, none while it
+   * is off, also when it turns off during the read.
+   */
+  async function memoryBotIds(): Promise<BotId[]> {
+    if (!dependencies.isEnabled()) return [];
+    const bots = await readVisibleBots();
+    return dependencies.isEnabled() ? bots.map((bot) => bot.botId) : [];
+  }
+
+  return {
+    readVisibleBots,
+    readVisibleBot,
+    projectVisible,
+    pinnedProjectIds,
+    memoryBotIds,
+  };
 }
 
 function mainBotVisibility(): ReturnType<typeof createBotVisibility> {
@@ -113,10 +146,10 @@ export function projectVisible(record: BotRecord): Promise<BotRecord> {
 export async function readBotPinnedProjectIds(
   botId: string,
 ): Promise<string[]> {
-  if (!isBotsExperimentEnabled()) return [];
-  try {
-    return (await readVisibleBot(botId)).pins.map((pin) => pin.projectId);
-  } catch {
-    return [];
-  }
+  return mainBotVisibility().pinnedProjectIds(botId);
+}
+
+/** The Bots whose memory the person can browse; none with Bots off. */
+export async function readMemoryBotIds(): Promise<BotId[]> {
+  return mainBotVisibility().memoryBotIds();
 }

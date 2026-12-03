@@ -16,6 +16,7 @@ import {
 import { useCanopyCloudConnected } from '@/hooks/useCanopyCloudConnected';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useCloudOrigin } from '@/lib/cloud-origin';
+import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 import { resolveDesktopPdfPreviewAssets } from '@/lib/pdf-preview-assets';
 import { postShareToast } from '@/lib/share-toast';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
@@ -45,7 +46,18 @@ export function useDesktopSharedArtifactsEnabled(): boolean {
  * the shared UI `{ create: true, view: true }` only while both hold; it is
  * absent otherwise. Every link is built here from a validated id and the
  * configured cloud origin, never taken from a server response, and opens in
- * the system browser: desktop has no in-app viewer yet.
+ * the system browser: desktop has no in-app viewer yet, and the Artifacts
+ * page can't host a worktree's Browser panel.
+ *
+ * Opening an artifact, from the gallery or the share dialog's Open link,
+ * signs that browser in to the desktop's account through a one-time auth
+ * link, so a person signed in on desktop but not on the web lands on the
+ * artifact instead of its sign-in gate. This is deliberate even when the
+ * browser is signed in to another account: the consume route replaces that
+ * session, because the desktop account is the one that listed or shared the
+ * artifact. The auth link opens only externally: signing the
+ * in-app browser in would hand that session to the agents that drive it.
+ * Copied links stay plain share URLs.
  */
 export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
   const client = useCanopyClient();
@@ -77,9 +89,10 @@ export function useDesktopSharedArtifactsHost(): SharedArtifactsHost {
         absoluteUrl,
         copyText: copyTextToClipboard,
         signInHref: (returnPath: string): string => absoluteUrl(returnPath),
+        // The page helper resolves the cloud origin in main and falls back
+        // to the plain page when no link can be minted.
         openArtifact: (artifactId: string): void => {
-          if (origin === null) return;
-          openExternal(absoluteUrl(sharedArtifactSharePath(artifactId)));
+          openAuthenticatedCloudPage(sharedArtifactSharePath(artifactId));
         },
         share: {
           loadAccount: loadDesktopShareAccount,

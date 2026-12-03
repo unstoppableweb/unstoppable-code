@@ -341,13 +341,16 @@ export function PanelGridSurface({
     scopeCapabilities.fileSystemAccess !== 'none' &&
     workspaceFileSourceFor(worktreeId).onThisComputer;
   // A cloud task's first chat is the task: closing it would archive the
-  // whole task, so a scope that can't close it keeps its tab. Paired-computer
-  // scopes cannot create, rename, or close chat tabs yet (CAN-7907). A
-  // Bot's Primary scope, the Orchestrator's included, holds only its Primary
-  // chat (CAN-7376, BOTS-20).
+  // whole task, so a scope that can't close it keeps its tab. A task on
+  // another computer creates chats there once that computer announces it
+  // (CAN-8567), but never renames or closes them here. A Bot's Primary
+  // scope, the Orchestrator's included, holds only its Primary chat
+  // (CAN-7376, BOTS-20).
   const canCreateChatTab =
     scopeCapabilities.chatTabCreation !== false &&
     botScopeAdmitsNewChats(projectId, worktreeId);
+  const canManageChatTabs =
+    canCreateChatTab && scopeCapabilities.chatTabManagement !== false;
   const rootChatTabKept = scopeCapabilities.chatRootTabLifecycle !== true;
   const rootChatId = webCoreLocalId(worktreeId);
   const withRootChatTabKept = useCallback(
@@ -864,7 +867,7 @@ export function PanelGridSurface({
         : undefined,
       canCloseTab: withBotPrimaryTabKept(
         withRootChatTabKept(
-          readOnly || !canCreateChatTab
+          readOnly || !canManageChatTabs
             ? (tab: PanelTabModel): boolean =>
                 (tab.kind !== 'chat' ||
                   (readOnly &&
@@ -953,7 +956,7 @@ export function PanelGridSurface({
           ? handleExportSession
           : undefined,
       onRenameChat:
-        readOnly || !canCreateChatTab ? undefined : handleRenameChat,
+        readOnly || !canManageChatTabs ? undefined : handleRenameChat,
       onRenameTerminal:
         readOnly || scopeCapabilities.terminalRename !== true
           ? undefined
@@ -1016,6 +1019,7 @@ export function PanelGridSurface({
       activityIsCard,
       canCloseMinimalTab,
       canCreateChatTab,
+      canManageChatTabs,
       effectiveAddMenuExcludeKinds,
       busyChatIds,
       readOnly,

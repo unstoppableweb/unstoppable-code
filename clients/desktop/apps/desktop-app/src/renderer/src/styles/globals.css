@@ -594,24 +594,16 @@ body[data-app-advisor-docked] {
  * sidebar edge and under the top bar, which the grid reaches half a gap past:
  * clip with a margin instead, so the cards' edge lines and shadows show on
  * their left and top like on their other sides. Nothing scrolls here;
- * the panels lay out inside the grid. Kanban keeps scrolling: its board and
- * chat stack in a narrow window and need the room.
+ * the panels lay out inside the grid.
  *
- * Each `:has()` here is on the element the rule styles. Asking `main`
- * whether it holds a kanban board in order to style something inside it
- * made Chromium restyle the page on every element added or removed under
- * `main`, on each screen update, so the worktree part says which view it
- * shows instead. The chat and Orchestrator pages never share the screen
- * with the board. */
+ * Each `:has()` here is on the element the rule styles: a `:has()` on `main`
+ * that styles something inside it made Chromium restyle the page on every
+ * element added or removed under `main`, on each screen update. */
 [data-window-layout='inset']
-  main[data-main-frame='split']:has([data-testid='panel-grid-root']):not(
-    :has([data-testid='worktree-kanban-board'])
-  ),
+  main[data-main-frame='split']:has([data-testid='panel-grid-root']),
 [data-window-layout='inset']
   main[data-main-frame='split']
-  [data-testid='worktree-part']:not([data-view-mode='kanban']):has(
-    [data-testid='panel-grid-root']
-  ),
+  [data-testid='worktree-part']:has([data-testid='panel-grid-root']),
 [data-window-layout='inset']
   main[data-main-frame='split']
   :is(

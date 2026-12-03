@@ -1,16 +1,21 @@
 import {
   dispatchAgentChatSend,
   isAgentChatSendError,
+  type AgentChatSendError,
 } from '../agent-messaging/send-orchestration';
 import {
   APP_ADVISOR_PROJECT_ID,
   type AppAdvisorAction,
+  type AppAdvisorActionError,
   type AppAdvisorActionErrorCode,
   type AppAdvisorActionResponse,
   type AppAdvisorWatcherDestination,
 } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
-import { isAgentSenderContextError } from '../agent-messaging/sender-context';
+import {
+  isAgentSenderContextError,
+  type AgentSenderContextError,
+} from '../agent-messaging/sender-context';
 import {
   listWorkEntryIds,
   resolveWorkEntryForChat,
@@ -36,6 +41,21 @@ function failure(
   message: string,
 ): AdvisorChatActionResult {
   return { ok: false, error: { code, message } };
+}
+
+export function advisorChatActionError(
+  error: AgentChatSendError | AgentSenderContextError,
+): AppAdvisorActionError {
+  switch (error.code) {
+    case 'owner_boundary':
+      return { code: 'not_found', message: 'Chat was not found.' };
+    case 'target_not_ready':
+      return { code: 'invalid_target', message: error.message };
+    case 'agent_origin_unavailable':
+      return { code: 'execution_failed', message: error.message };
+    default:
+      return { code: error.code, message: error.message };
+  }
 }
 
 /**
@@ -157,25 +177,8 @@ export async function dispatchAdvisorChatAction(
       }
     }
   } catch (error) {
-    if (isAgentChatSendError(error))
-      return failure(
-        error.code === 'owner_boundary'
-          ? 'not_found'
-          : error.code === 'target_not_ready'
-            ? 'invalid_target'
-            : error.code,
-        error.code === 'owner_boundary' ? 'Chat was not found.' : error.message,
-      );
-    if (isAgentSenderContextError(error)) {
-      return failure(
-        error.code === 'owner_boundary'
-          ? 'not_found'
-          : error.code === 'target_not_ready'
-            ? 'invalid_target'
-            : error.code,
-        error.code === 'owner_boundary' ? 'Chat was not found.' : error.message,
-      );
-    }
+    if (isAgentChatSendError(error) || isAgentSenderContextError(error))
+      return { ok: false, error: advisorChatActionError(error) };
     return failure(
       'execution_failed',
       error instanceof Error ? error.message : String(error),

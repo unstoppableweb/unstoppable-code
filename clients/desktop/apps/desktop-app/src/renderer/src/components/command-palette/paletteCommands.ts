@@ -39,6 +39,7 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { createChatFromPress } from '@/stores/chat/paired-create-chat';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -73,7 +74,6 @@ const PALETTE_COMMAND_IDS: CommandId[] = [
   'open-ledger-panel',
   'open-cost-panel',
   'open-session-breakdown',
-  'navigate-overview',
   'navigate-worktrees',
   'navigate-chat',
   'navigate-pipelines',
@@ -404,7 +404,6 @@ export function buildOrganizationPageCommands(
 
 /** Commands that open a page owned by a Labs page experiment (CAN-3678). */
 const LABS_PAGE_COMMAND_IDS: ReadonlySet<string> = new Set([
-  'navigate-overview',
   'navigate-audit',
   'navigate-statistics',
   // The Bots list (BOTS-08) follows the Bots Labs experiment.
@@ -475,7 +474,6 @@ export function buildBaseCommands(
       }
 
       switch (definition.id) {
-        case 'navigate-overview':
         case 'navigate-worktrees':
         case 'navigate-chat':
         case 'navigate-pipelines':
@@ -619,19 +617,20 @@ export function buildBaseCommands(
         case 'new-task':
           navigation.navigate('home');
           return { closePalette: true };
-        case 'new-chat-tab':
-          if (
-            !latestSelectedWorktree ||
-            isCoworkChatTarget(latestSelectedWorktree.projectId)
-          ) {
+        case 'new-chat-tab': {
+          // The task shown, on any computer: a task on another computer is
+          // created there (CAN-8567).
+          const shown = activeChatSelection(chat);
+          if (!shown || isCoworkChatTarget(shown.projectId)) {
             return {
               closePalette: false,
               error: getPaletteCommandUnavailableMessage(definition.id),
             };
           }
           navigation.navigate('main');
-          chat.createTab();
+          createChatFromPress(shown);
           return { closePalette: true };
+        }
         case 'close-chat-tab':
           if (
             !latestSelectedWorktree ||

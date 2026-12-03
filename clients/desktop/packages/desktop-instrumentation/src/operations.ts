@@ -582,6 +582,13 @@ export const DESKTOP_OPERATIONS = {
     posthogEvent: 'daemon:data_folder_update',
     contextKeys: ['permission_outcome', 'path_role'],
   },
+  // CAN-8679: a stranded startup guard removed after its holder was proven
+  // gone. Closed codes only.
+  'canopy.daemon_startup_guard': {
+    kind: 'product',
+    posthogEvent: 'daemon:startup_guard_remove',
+    contextKeys: ['guard_format', 'removal_proof'],
+  },
   'canopy.chat_storage_load': {
     kind: 'product',
     posthogEvent: 'chat:storage_load_fail',

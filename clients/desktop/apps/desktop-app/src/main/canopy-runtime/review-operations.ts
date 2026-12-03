@@ -83,7 +83,7 @@ export const desktopReviewOperations: DesktopReviewOperations = {
     // Loaded on first use: the scheduler reaches the helper runs, which
     // reach this runtime. Every update it sends goes to all windows, so it
     // needs no window.
-    const { armCodeReview } = await import('../lib/code-review-scheduler');
+    const { armCodeReview } = await import('./core-review-scheduler');
     return armCodeReview(scope, () => null);
   },
   upsertComments: async ({ scope, ...threads }) =>

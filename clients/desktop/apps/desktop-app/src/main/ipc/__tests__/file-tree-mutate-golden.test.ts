@@ -7,7 +7,9 @@
  * through `electron.shell.trashItem` and faults through `node:fs/promises`.
  * CAN-4100 extended the create cases on the unchanged service and kept them
  * while create became `worker.filesystem.directory.create` and `.file.write`;
- * the cases marked as deliberate differences changed with it.
+ * the cases marked as deliberate differences changed with it. The CAN-8603
+ * block at the end drives the daemon entry route instead, directly and through
+ * a runtime that selects it; it is described there.
  */
 import type * as NodeFsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,6 +21,7 @@ import {
   IPC_CHANNELS,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
+  type FileTreeMutationRequest,
   type FileTreeMutationResponse,
 } from '@canopy/desktop-shared/types';
 import type * as FileBrowserRootsModule from '../../lib/file-browser-roots';
@@ -144,6 +147,32 @@ import {
 } from '../../canopy-runtime/desktop-runtime';
 import { deriveDesktopIpcCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { registerFileTreeHandlers } from '../file-tree';
+import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { createCanopyClient } from '@canopy/core-client';
+import { createInMemoryFramedPair } from '@canopy/core-transport';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { AppErrorSchema } from '@canopy/protocol/app-errors';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/desktop-shared/ipc/app-error-rejection';
+import {
+  createDaemonEntryRoute,
+  type DaemonEntryRequest,
+  type DaemonEntryRoute,
+  type DaemonEntryRouteOptions,
+} from '../../canopy-runtime/daemon-entry-route';
+import { isDaemonEntrySelected } from '../../canopy-runtime/daemon-entry-selection';
+import { createElectronDaemonCallerLifetime } from '../../canopy-runtime/electron-daemon-caller-lifetime';
+import { ELECTRON_DAEMON_DEFINITIONS } from '../../canopy-runtime/electron-daemon-host';
+import {
+  canonicalInitializeResult,
+  serveCanonicalCore,
+} from '../../../../../../packages/core-client/src/__tests__/fixtures/canonical-core';
+import * as appErrorPolicy from '../app-error-policy';
+import { toIpcRejection } from '../app-error-rejection';
+import type * as RegisterModule from '../register';
+import type * as PreloadIpcAppErrors from '../../../preload/ipc-app-errors';
 
 const fs = jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
 const mockedGetFileBrowserRoots = jest.mocked(getFileBrowserRoots);
@@ -2029,4 +2058,335 @@ describe('Cowork project', () => {
       'prompts/kept.md': 'kept\n',
     });
   });
+});
+
+/**
+ * CAN-8603: a daemon delete, copy or move aborted after it was sent, through
+ * the daemon entry route (`createDaemonEntryRoute`) over a real client and
+ * in-memory connection, called directly and selected by a desktop runtime.
+ * The daemon admits the mutation and never answers; then the window navigates
+ * or the daemon's end of the connection drops. The route's `send()` reports
+ * that the change may have completed, with same-key advice, which its legacy
+ * projection keeps for IPC beside the text legacy callers read (CAN-8657).
+ * The explorer must never offer a generic Try again for it, and presenting it
+ * must never send the mutation again.
+ */
+describe('a daemon mutation aborted after it was sent (CAN-8603)', () => {
+  const MAY_HAVE_COMPLETED =
+    'The change may have completed. Check your files before trying again.';
+  // Stable policy: the text the explorer shows for any `app.unexpected`.
+  const STABLE_TEXT =
+    'Error: Something went wrong. Reload to get back to a working state.';
+  const ADVICE = {
+    status: 'unavailable',
+    retry: { kind: 'same_idempotency_key' },
+  };
+
+  type Interruption = 'window' | 'daemon connection';
+  type EntryOperation = 'delete' | 'copy' | 'move';
+  type EntryRequest = Extract<
+    FileTreeMutationRequest,
+    { operation: EntryOperation }
+  >;
+
+  const REQUESTS: Record<EntryOperation, EntryRequest> = {
+    delete: {
+      ...scope,
+      operation: 'delete',
+      target: ref('src/index.ts'),
+      useTrash: true,
+    },
+    copy: {
+      ...scope,
+      operation: 'copy',
+      source: ref('src/index.ts'),
+      target: ref('src/copied.ts'),
+    },
+    move: {
+      ...scope,
+      operation: 'move',
+      source: ref('src/index.ts'),
+      target: ref('src/moved.ts'),
+    },
+  };
+
+  const CASES = (['delete', 'copy', 'move'] as const).flatMap((operation) =>
+    (['window', 'daemon connection'] as const).map(
+      (interruption): [EntryOperation, Interruption] => [
+        operation,
+        interruption,
+      ],
+    ),
+  );
+
+  interface AbortedDaemonMutation {
+    readonly createRoute: (
+      onFailure?: DaemonEntryRouteOptions['onFailure'],
+    ) => DaemonEntryRoute;
+    readonly request: EntryRequest;
+    readonly context: DaemonEntryRequest;
+    /** The window's `WebContents`, which the IPC event carries. */
+    readonly sender: IpcMainInvokeEvent['sender'];
+    /** Every mutation the daemon admitted. */
+    readonly received: Record<string, unknown>[];
+  }
+
+  const stops: (() => Promise<void>)[] = [];
+
+  async function abortedDaemonMutation(
+    operation: EntryOperation,
+    interruption: Interruption,
+  ): Promise<AbortedDaemonMutation> {
+    const mainFrame = {
+      url: APP_URL,
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    // A window's `WebContents`, so an IPC event can carry it.
+    const sender = Object.assign(new BrowserWindow().webContents, {
+      id: 903,
+      mainFrame,
+      getURL: (): string => APP_URL,
+      isDestroyed: (): boolean => false,
+    });
+    const pair = await createInMemoryFramedPair();
+    const received: Record<string, unknown>[] = [];
+    const held = Promise.withResolvers<void>();
+    const admit = async (params: Record<string, unknown>): Promise<object> => {
+      received.push(params);
+      // The daemon has the mutation before either end goes away.
+      setImmediate(() => {
+        if (interruption === 'window') sender.emit('did-navigate');
+        else pair.server.close();
+      });
+      await held.promise;
+      return {};
+    };
+    const operations = [
+      'worker.filesystem.entry.delete',
+      'worker.filesystem.entry.copy',
+      'worker.filesystem.entry.move',
+    ];
+    const core = serveCanonicalCore(
+      pair.server,
+      Object.fromEntries(operations.map((name) => [name, admit])),
+      {
+        initialize: canonicalInitializeResult({
+          capabilities: { operations, events: [], streams: [] },
+        }),
+      },
+    );
+    const client = await createCanopyClient({
+      connection: pair.client,
+      clientName: 'file-tree-mutate-golden',
+      clientVersion: '0',
+      definitions: ELECTRON_DAEMON_DEFINITIONS,
+    });
+    stops.push(async () => {
+      held.resolve();
+      await client.close();
+      await core.done;
+    });
+    const lifetime = createElectronDaemonCallerLifetime();
+    const createRoute = (
+      onFailure?: DaemonEntryRouteOptions['onFailure'],
+    ): DaemonEntryRoute =>
+      createDaemonEntryRoute({
+        lifetime,
+        workspaceType: () => 'single-repo',
+        resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+          projectId,
+          worktreeId,
+        }),
+        host: { os: 'darwin', assertMutable: () => undefined },
+        hostContext: () => Promise.resolve({ authorityId: 'daemon-authority' }),
+        connections: () => ({
+          get: (): Promise<{ client: typeof client }> =>
+            Promise.resolve({ client }),
+        }),
+        onFailure,
+      });
+    const caller = deriveDesktopIpcCaller(
+      { sender, senderFrame: mainFrame },
+      {
+        getAppWindows: () => [
+          { isDestroyed: (): boolean => false, webContents: sender },
+        ],
+        packagedRendererUrls: [APP_URL],
+      },
+    );
+    return {
+      createRoute,
+      request: REQUESTS[operation],
+      context: { sender, caller },
+      sender,
+      received,
+    };
+  }
+
+  let preload: typeof PreloadIpcAppErrors | undefined;
+  let rawPolicy: jest.SpyInstance | undefined;
+
+  beforeEach(async () => {
+    rawPolicy = jest
+      .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+      .mockReturnValue(false);
+    // A fresh window per case: two failures with one text in one minute would
+    // read as conflicting advice and drop it.
+    await jest.isolateModulesAsync(async () => {
+      preload = await import('../../../preload/ipc-app-errors');
+    });
+  });
+
+  afterEach(async () => {
+    rawPolicy?.mockRestore();
+    await Promise.all(stops.splice(0).map((stop) => stop()));
+  });
+
+  /** Electron's wrapper text, restored by the preload as the renderer gets it. */
+  function presentInRenderer(rejection: unknown): {
+    wrapper: string;
+    message: unknown;
+    renderer: typeof PreloadIpcAppErrors;
+  } {
+    if (!preload) throw new Error('The preload is not loaded.');
+    const wrapper = formatIpcLegacyError(
+      IPC_CHANNELS.fileTreeMutate,
+      String(rejection),
+    );
+    let restored: unknown;
+    try {
+      preload.restoreIpcAppError(new Error(wrapper));
+    } catch (error) {
+      restored = error;
+    }
+    return {
+      wrapper,
+      message: Reflect.get(Object(restored), 'message'),
+      renderer: preload,
+    };
+  }
+
+  /** Unexpected copy, never the raw text, and the same-key advice, read twice. */
+  function expectSameKeyAdviceInRenderer(rejection: unknown): void {
+    const { wrapper, message, renderer } = presentInRenderer(rejection);
+    expect(wrapper).not.toContain(MAY_HAVE_COMPLETED);
+    expect(decodeIpcAppError(wrapper)?.legacy).toBe(STABLE_TEXT);
+    expect(
+      AppErrorSchema.parse(renderer.resolveIpcAppError(message)),
+    ).toMatchObject({ code: 'app.unexpected' });
+    expect(renderer.resolveIpcOperationFailure(message)).toEqual(ADVICE);
+    expect(renderer.resolveIpcOperationFailure(message)).toEqual(ADVICE);
+  }
+
+  /** The legacy text and class every caller of the projection reads. */
+  function expectLegacyText(thrown: unknown): void {
+    expect(thrown).not.toBeInstanceOf(CanopyOperationError);
+    expect(Object.getPrototypeOf(thrown)).toBe(Error.prototype);
+    expect(String(thrown)).toBe(`Error: ${MAY_HAVE_COMPLETED}`);
+    if (!(thrown instanceof Error)) throw new Error('No Error was thrown.');
+    expect(Object.keys(thrown)).toEqual([]);
+  }
+
+  it.each(CASES)(
+    'a %s whose %s ended after the daemon got it keeps its same-key advice through the route projection, sent once',
+    async (operation, interruption) => {
+      const daemon = await abortedDaemonMutation(operation, interruption);
+      const thrown = await daemon
+        .createRoute()
+        .mutate(daemon.request, daemon.context)
+        .then(
+          () => {
+            throw new Error('The aborted mutation resolved.');
+          },
+          (error: unknown) => error,
+        );
+      expectLegacyText(thrown);
+      expect(daemon.received).toHaveLength(1);
+      // The advice names the key the mutation was sent with.
+      const key: unknown = Reflect.get(
+        Object(daemon.received[0]?._meta),
+        'idempotencyKey',
+      );
+      expect(typeof key).toBe('string');
+      expect(
+        Reflect.get(Object(thrown), Symbol.for('canopy.ipcOperationPayload')),
+      ).toEqual({
+        kind: 'unavailable',
+        message: MAY_HAVE_COMPLETED,
+        details: { idempotencyKey: key },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      const rejection = toIpcRejection(IPC_CHANNELS.fileTreeMutate, thrown);
+      expect(rejection).toMatchObject({ cause: thrown });
+      expectSameKeyAdviceInRenderer(rejection);
+      expect(daemon.received).toHaveLength(1);
+    },
+  );
+
+  const selectedHost = isDaemonEntrySelected('delete') ? it : it.skip;
+
+  // The real `file-tree:mutate` handler, wrapped by the real
+  // `registerIpcHandler`, over a runtime that selects the daemon entry route.
+  selectedHost.each(CASES)(
+    'a %s whose %s ended after the daemon got it keeps its advice over the file-tree:mutate handler, sent once',
+    async (operation, interruption) => {
+      const daemon = await abortedDaemonMutation(operation, interruption);
+      const routed = createDesktopRuntime({
+        shutdownTimeoutMs: 1_000,
+        daemonEntryRoute: (_host, onFailure) => daemon.createRoute(onFailure),
+        daemonFilesRouteTarget: () => true,
+      });
+      stops.push(() => routed.shutdown());
+      registerFileTreeHandlers(routed, () => daemon.context.caller);
+      const fileTreeMutate = handlers.get(IPC_CHANNELS.fileTreeMutate);
+      if (!fileTreeMutate)
+        throw new Error('file-tree:mutate is not registered.');
+      const ipcHandlers = new Map<
+        string,
+        Parameters<typeof ipcMain.handle>[1]
+      >();
+      const handle = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, handler) => {
+          ipcHandlers.set(channel, handler);
+        });
+      try {
+        const { registerIpcHandler } =
+          jest.requireActual<typeof RegisterModule>('../register');
+        registerIpcHandler(IPC_CHANNELS.fileTreeMutate, fileTreeMutate);
+        const handler = ipcHandlers.get(IPC_CHANNELS.fileTreeMutate);
+        if (!handler) throw new Error('file-tree:mutate is not wrapped.');
+        const event: IpcMainInvokeEvent = {
+          sender: daemon.sender,
+          senderFrame: null,
+          frameId: 1,
+          processId: 1,
+          type: 'frame',
+          preventDefault: () => undefined,
+          defaultPrevented: false,
+        };
+        const rejection = await Promise.resolve()
+          .then((): unknown => handler(event, daemon.request))
+          .then(
+            () => {
+              throw new Error('The aborted mutation resolved.');
+            },
+            (error: unknown) => error,
+          );
+        expect(daemon.received).toHaveLength(1);
+        expect(
+          typeof Reflect.get(
+            Object(daemon.received[0]?._meta),
+            'idempotencyKey',
+          ),
+        ).toBe('string');
+        expectLegacyText(Reflect.get(Object(rejection), 'cause'));
+        expectSameKeyAdviceInRenderer(rejection);
+        expect(daemon.received).toHaveLength(1);
+      } finally {
+        handle.mockRestore();
+      }
+    },
+  );
 });

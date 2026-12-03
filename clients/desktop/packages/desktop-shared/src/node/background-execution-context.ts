@@ -4,7 +4,7 @@ import {
   type ChildPipelineAuthorization,
   type ResolveChildPipelineArgs,
 } from '@canopy/execution-engine/node/pipelines/executor/child-pipeline-resolver';
-import { getStoredPipelineBySource } from '@canopy/execution-engine/pipelines/store';
+import { getStoredPipelineBySource } from '@canopy/execution-engine/pipelines/store-read';
 import type { ChatTabPluginSelections } from '../types';
 import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import type {

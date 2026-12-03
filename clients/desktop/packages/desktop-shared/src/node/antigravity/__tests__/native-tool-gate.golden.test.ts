@@ -3,8 +3,7 @@
 // Antigravity 1.5.1 treats empty hook output with exit 0 as allow, so the hook
 // must print exactly one decision or exit non-zero on every path. The hook
 // reads the tool name with macOS /usr/bin/plutil or, on Linux, with grep and
-// awk from fixed system paths, so this contract runs on the macOS and Linux
-// platform-services lanes.
+// awk from fixed system paths. On Windows it uses Windows PowerShell.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
@@ -48,7 +47,10 @@ jest.mock('node:fs/promises', () => {
 
 const darwin = process.platform === 'darwin';
 const linux = process.platform === 'linux';
-const gateDescribe = darwin || linux ? describe : describe.skip;
+const windows = process.platform === 'win32';
+const windowsIt = windows ? it : it.skip;
+const posixIt = darwin || linux ? it : it.skip;
+const gateDescribe = darwin || linux || windows ? describe : describe.skip;
 const linuxIt = linux ? it : it.skip;
 
 let profile: string;
@@ -96,24 +98,45 @@ gateDescribe('Antigravity native tool gate', () => {
     return { ...env, ...locale };
   }
 
-  /** Runs the hook as the runtime does and enforces the no-fail-open contract. */
+  /**
+   * Runs the hook as the runtime does: `sh -c` on macOS and `cmd /c` on
+   * Windows, where `verbatim` passes the command unquoted instead of as one
+   * quoted argument, the two ways a caller can hand cmd.exe a command line.
+   */
+  function run(
+    stdin: string | Buffer,
+    env: NodeJS.ProcessEnv,
+    redirect: string,
+    verbatim: boolean,
+  ): ReturnType<typeof spawnSync> {
+    if (!windows)
+      return spawnSync('/bin/sh', ['-c', `${command}${redirect}`], {
+        input: stdin,
+        env,
+      });
+    return spawnSync(
+      'cmd.exe',
+      verbatim ? ['/c', ...command.split(' ')] : ['/c', command],
+      { input: stdin, env, windowsHide: true },
+    );
+  }
+
+  /** Runs the hook and enforces the no-fail-open contract. */
   function decide(
     stdin: string | Buffer,
     redirect = '',
     servers: string | null = 'canopy\nselected\nsel-ected',
     locale?: Record<string, string>,
+    verbatim = false,
   ): string {
     // The runtime opener lists this process's host-routed MCP servers.
     const env = withLocale(locale);
     delete env[brandEnvName('ANTIGRAVITY_MCP_SERVERS')];
     if (servers !== null)
       env[brandEnvName('ANTIGRAVITY_MCP_SERVERS')] = servers;
-    const run = spawnSync('/bin/sh', ['-c', `${command}${redirect}`], {
-      input: stdin,
-      env,
-    });
-    if (run.status !== 0) return 'failed';
-    const lines = run.stdout.toString().trim().split('\n');
+    const result = run(stdin, env, redirect, verbatim);
+    if (result.status !== 0) return 'failed';
+    const lines = result.stdout.toString().trim().split('\n');
     expect(lines).toHaveLength(1);
     const parsed: unknown = JSON.parse(lines[0]);
     const decision = at(parsed, 'decision');
@@ -127,15 +150,20 @@ gateDescribe('Antigravity native tool gate', () => {
   it('sends approval-mapped native tools and host MCP tools to the host', () => {
     for (const name of [
       'read_file',
-      'write_file',
       'run_command',
       'mcp_canopy_GetGitPreferences',
       'mcp_selected_tool',
       'mcp_sel-ected_tool',
     ])
       expect([name, decide(call(name))]).toEqual([name, 'force_ask']);
+    expect(decide(call('write_file'))).toBe(windows ? 'deny' : 'force_ask');
     expect(
-      decide(call('write_file', { Content: 'x'.repeat(3 * 1024 * 1024) })),
+      decide(
+        call('mcp_selected_tool', {
+          Content: 'x'.repeat(3 * 1024 * 1024),
+          record: { __type: 'note' },
+        }),
+      ),
     ).toBe('force_ask');
   });
 
@@ -155,6 +183,9 @@ gateDescribe('Antigravity native tool gate', () => {
     ])
       expect([name, decide(call(name))]).toEqual([name, 'deny']);
     expect(decide(call('invoke_subagent', { name: 'read_file' }))).toBe('deny');
+  });
+
+  posixIt('keeps tool name matching independent of the locale', () => {
     // The hook pins its locale: a multibyte locale must not hide a control,
     // whether it arrives as an exported LC_ALL or only as LANG or LC_CTYPE.
     // Only the eucJP shapes fail without the pin; UTF-8 is a sanity case.
@@ -203,7 +234,6 @@ gateDescribe('Antigravity native tool gate', () => {
       call(['read_file']),
     ])
       expect(decide(stdin)).toBe('deny');
-    expect(decide(call('read_file'), ' >&-')).toBe('failed');
     // Workflow steps, the CLI, discovery and sign-in route no MCP servers.
     for (const servers of [null, ''])
       expect(decide(call('mcp_canopy_GetGitPreferences'), '', servers)).toBe(
@@ -211,7 +241,54 @@ gateDescribe('Antigravity native tool gate', () => {
       );
   });
 
-  it('never sources a startup file named in the environment', async () => {
+  posixIt('exits non-zero when its decision cannot be written', () => {
+    expect(decide(call('read_file'), ' >&-')).toBe('failed');
+  });
+
+  windowsIt('matches names exactly, where PowerShell would ignore case', () => {
+    for (const name of [
+      'Read_File',
+      'RUN_COMMAND',
+      'MCP_canopy_tool',
+      'mcp_CANOPY_tool',
+    ])
+      expect([name, decide(call(name))]).toEqual([name, 'deny']);
+    // Only the exact `toolCall` and `name` keys carry the tool name.
+    for (const stdin of [
+      '{"toolcall":{"name":"read_file"}}',
+      '{"toolCall":{"Name":"read_file"}}',
+      '{"ToolCall":{"name":"read_file"}}',
+    ])
+      expect([stdin, decide(stdin)]).toEqual([stdin, 'deny']);
+  });
+
+  windowsIt('denies a payload that is not clean UTF-8 JSON', () => {
+    const payload = Buffer.from(call('read_file'));
+    for (const stdin of [
+      Buffer.concat([payload, Buffer.from([0])]),
+      Buffer.concat([Buffer.from([0xff]), payload]),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), payload]),
+      Buffer.from(call('read_file\u0000')),
+    ])
+      expect(decide(stdin)).toBe('deny');
+  });
+
+  windowsIt('decides the same however cmd.exe receives the command', () => {
+    // No quote, space-bearing path or metacharacter: nothing for cmd to
+    // reinterpret, and nothing that depends on the working directory.
+    expect(command).toMatch(/^[A-Za-z0-9 :\\_.+/=-]+$/);
+    expect(command.length).toBeLessThan(8000);
+    for (const verbatim of [false, true]) {
+      expect(
+        decide(call('run_command'), '', undefined, undefined, verbatim),
+      ).toBe('force_ask');
+      expect(
+        decide(call('search_web'), '', undefined, undefined, verbatim),
+      ).toBe('deny');
+    }
+  });
+
+  posixIt('never sources a startup file named in the environment', async () => {
     // bash sources BASH_ENV (and, in POSIX mode, ENV) before the hook's first
     // line; workflow inputs reach the runtime's environment, so the hook's
     // interpreter must ignore both, as the runtime spawns it.

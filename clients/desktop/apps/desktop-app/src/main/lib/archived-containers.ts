@@ -89,7 +89,10 @@ import { readWorkEntriesFile } from './cowork-work-entries-file';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
-import { guardBotEntryPaths, guardBotStorage } from '../bots/bot-entry-guard';
+import {
+  guardBotArchiveCapturePaths,
+  guardBotStorage,
+} from '../bots/bot-entry-guard';
 
 const workspaceMutationLocks = new KeyedAsyncLock();
 const archivedWorkspaceOperationLocks = new KeyedAsyncLock();
@@ -311,7 +314,7 @@ export async function beginArchivedContainerCapture(
   const sourceWorktreeId = options?.sourceWorktreeId ?? containerId;
   validateId(sourceWorktreeId, 'worktreeId');
   const directory = getArchivedContainerDir(projectId, containerId);
-  await guardBotEntryPaths(projectId, [directory]);
+  await guardBotArchiveCapturePaths(projectId, [directory]);
   const expectedCreatedAt =
     options?.expectedCreatedAt ?? '1970-01-01T00:00:00.000Z';
   if (options?.expectedCreatedAt) {
@@ -388,10 +391,11 @@ export async function beginArchivedContainerCapture(
         projectId,
         sourceWorktreeId,
       );
-      // BOTS-49: copying out of a custom Bot's folder needs an active Bot,
-      // and no source may reach through a link. A source outside the Bot
+      // BOTS-49: copying out of a custom Bot's folder needs an active Bot
+      // (or, BOTS-27, one a delete archived), and no source may reach
+      // through a link. A source outside the Bot
       // folder (the tracked plans file) is unchanged.
-      await guardBotEntryPaths(projectId, [
+      await guardBotArchiveCapturePaths(projectId, [
         summarySource,
         trackedPlansSource,
         attachmentsSource,

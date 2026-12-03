@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import { BotIdSchema } from '@canopy/protocol/canopy-core';
 import {
+  botInstructionsEditSchema,
   botProposalDraftSchema,
   botProposalPatchSchema,
 } from '@canopy/agent-actions/families/bots/actions';
@@ -60,6 +61,12 @@ const BotProposalChangeSchema = z.discriminatedUnion('kind', [
     expectedRevision: z.number().int().nonnegative(),
     patch: botProposalPatchSchema,
   }),
+  /** CAN-8696: an instructions change a person didn't ask for directly. */
+  z.strictObject({
+    kind: z.literal('instructions'),
+    botId: BotIdSchema,
+    edit: botInstructionsEditSchema,
+  }),
 ]);
 
 const BotProposalRecordSchema = z.strictObject({
@@ -74,6 +81,27 @@ const BotProposalRecordSchema = z.strictObject({
   expiresAt: timestamp,
   /** Set while an accept may have written the Bot; it then ignores expiry. */
   acceptStartedAt: timestamp.nullable(),
+  /**
+   * CAN-8696: what an instructions accept is about to write, by digest, kept
+   * just before the write. A resumed accept finishes when the saved text is
+   * its result and applies the edit only when the text is still what it read.
+   */
+  acceptWrite: z
+    .strictObject({ beforeSha256: hex64, afterSha256: hex64 })
+    .nullable()
+    .optional(),
+  /**
+   * CAN-8702: the Bot revision a pins and sidebar accept writes against,
+   * read when the accept starts and kept before its first write, so a
+   * resumed accept replays the same writes. Cleared with `acceptStartedAt`.
+   */
+  acceptBase: z.number().int().nonnegative().nullable().optional(),
+  /**
+   * CAN-8702: who applied an accepted proposal. `standing_choice`: it
+   * applied at once because the person chose not to be asked again about
+   * this Bot's pin and sidebar changes. Absent on older records: the person.
+   */
+  acceptedBy: z.enum(['person', 'standing_choice']).optional(),
   closedAt: timestamp.nullable(),
   result: z
     .strictObject({ botId: BotIdSchema, revision: z.number().int() })
@@ -109,9 +137,30 @@ const BotProposalRecordSchema = z.strictObject({
     .optional(),
 });
 
+/**
+ * Bots whose pin and sidebar proposals apply without a card (CAN-8702).
+ * Only the person's own Apply with "Don't ask again" checked adds one; Bot
+ * settings removes it. `botCreatedAt` ties it to that Bot, so a Bot made
+ * later under the same ID never inherits it.
+ */
+export const BOT_PROPOSAL_MAX_AUTO_APPLY = 500;
+
+const BotProposalAutoApplySchema = z.strictObject({
+  botId: BotIdSchema,
+  botCreatedAt: timestamp,
+  grantedAt: timestamp,
+  /** The proposal whose Apply turned it on. */
+  proposalId: BotProposalIdSchema,
+});
+
 const BotProposalFileSchema = z.strictObject({
   version: z.literal(PROPOSALS_VERSION),
   proposals: z.array(BotProposalRecordSchema),
+  /** Optional: files written before CAN-8702 still parse. */
+  autoApply: z
+    .array(BotProposalAutoApplySchema)
+    .max(BOT_PROPOSAL_MAX_AUTO_APPLY)
+    .optional(),
 });
 
 /** Narrows an agent's parsed change to the registry's ID types. */
@@ -125,6 +174,7 @@ export function parseBotProposalChange(
 export type BotProposer = z.output<typeof BotProposerSchema>;
 export type BotProposalChange = z.output<typeof BotProposalChangeSchema>;
 export type BotProposalRecord = z.output<typeof BotProposalRecordSchema>;
+export type BotProposalAutoApply = z.output<typeof BotProposalAutoApplySchema>;
 export type BotProposalNotice = NonNullable<
   BotProposalRecord['notices']
 >[number];
@@ -145,28 +195,44 @@ export type BotProposalFailure =
   | 'unknown_project'
   | 'default_bot_protected'
   | 'revision_conflict'
+  | 'instructions_changed'
+  | 'instructions_too_long'
   | 'storage_failed';
 
 export class BotProposalError extends Error {
   /** True when a Bot or proposal write may have landed before it failed. */
   readonly outcomeUnknown: boolean;
+  /** A `revision_conflict` at propose time: the Bot's revision now (CAN-8702). */
+  readonly currentRevision: number | null;
 
   constructor(
     readonly reason: BotProposalFailure,
-    options: { readonly outcomeUnknown?: boolean } = {},
+    options: {
+      readonly outcomeUnknown?: boolean;
+      readonly currentRevision?: number;
+    } = {},
   ) {
     super(reason);
     this.name = 'BotProposalError';
     this.outcomeUnknown = options.outcomeUnknown ?? false;
+    this.currentRevision = options.currentRevision ?? null;
   }
 }
 
 export interface BotProposalTransaction {
   /** Current proposals, with lapsed ones already marked expired. */
   readonly records: readonly BotProposalRecord[];
+  /** Bots whose pin and sidebar proposals apply without a card (CAN-8702). */
+  readonly autoApply: readonly BotProposalAutoApply[];
   readonly now: Date;
-  /** Durably replaces every proposal; refused while Bots are off. */
-  write(next: readonly BotProposalRecord[]): Promise<void>;
+  /**
+   * Durably replaces every proposal, and the auto-apply list when given
+   * (otherwise it stays as it is); refused while Bots are off.
+   */
+  write(
+    next: readonly BotProposalRecord[],
+    autoApply?: readonly BotProposalAutoApply[],
+  ): Promise<void>;
 }
 
 export interface BotProposalStore {
@@ -236,6 +302,7 @@ export function createBotProposalStore(
       writeFileAtomically(filePath, contents, { mode: 0o600, durable: true }));
 
   let records: BotProposalRecord[] = [];
+  let autoApply: BotProposalAutoApply[] = [];
   let loaded = false;
   // 'retry': unreadable now, reread next time. 'permanent': a newer version.
   let readOnly: 'retry' | 'permanent' | null = null;
@@ -268,11 +335,13 @@ export function createBotProposalStore(
     } catch (error) {
       if (errorCode(error) === 'ENOENT') {
         records = [];
+        autoApply = [];
         loaded = true;
         readOnly = null;
         return;
       }
       records = [];
+      autoApply = [];
       readOnly = 'retry';
       log('Could not read Bot proposals', error);
       return;
@@ -289,6 +358,7 @@ export function createBotProposalStore(
         : undefined;
     if (typeof version === 'number' && version > PROPOSALS_VERSION) {
       records = [];
+      autoApply = [];
       readOnly = 'permanent';
       log('Bot proposals use a newer version', new Error(String(version)));
       return;
@@ -296,6 +366,7 @@ export function createBotProposalStore(
     const parsed = BotProposalFileSchema.safeParse(decoded);
     if (parsed.success) {
       records = parsed.data.proposals;
+      autoApply = parsed.data.autoApply ?? [];
       loaded = true;
       readOnly = null;
       return;
@@ -308,11 +379,14 @@ export function createBotProposalStore(
       );
       await move(dependencies.filePath, quarantine);
       log('Set aside corrupt Bot proposals', parsed.error);
+      // The auto-apply choices go with it: the person is asked again.
       records = [];
+      autoApply = [];
       loaded = true;
       readOnly = null;
     } catch (error) {
       records = [];
+      autoApply = [];
       readOnly = 'retry';
       log('Could not set aside corrupt Bot proposals', error);
     }
@@ -330,12 +404,24 @@ export function createBotProposalStore(
           get records(): readonly BotProposalRecord[] {
             return view;
           },
+          get autoApply(): readonly BotProposalAutoApply[] {
+            return autoApply;
+          },
           now,
-          async write(next): Promise<void> {
+          async write(next, nextAutoApply): Promise<void> {
             requireEnabled();
             if (readOnly !== null) throw new BotProposalError('storage_failed');
+            const keptAutoApply = [...(nextAutoApply ?? autoApply)];
+            if (keptAutoApply.length > BOT_PROPOSAL_MAX_AUTO_APPLY)
+              throw new BotProposalError('quota_exceeded');
             const contents = `${JSON.stringify(
-              { version: PROPOSALS_VERSION, proposals: next },
+              {
+                version: PROPOSALS_VERSION,
+                proposals: next,
+                ...(keptAutoApply.length > 0
+                  ? { autoApply: keptAutoApply }
+                  : {}),
+              },
               null,
               2,
             )}\n`;
@@ -350,6 +436,7 @@ export function createBotProposalStore(
               });
             }
             records = [...next];
+            autoApply = keptAutoApply;
             view = records;
           },
         };

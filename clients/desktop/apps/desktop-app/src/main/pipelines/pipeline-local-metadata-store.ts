@@ -16,12 +16,14 @@ import type {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { serializePipelinePreferenceLocator } from '@canopy/execution-engine/pipelines/plugin-collections';
 import {
-  inspectStoredPipelineDocument,
-  readStoredPipelineIndexStatus,
-  readStoredPipelinePresence,
   withStoredPipelineDefinitionLock,
   type StoredPipelineWriteOptions,
 } from '@canopy/execution-engine/pipelines/store';
+import {
+  inspectStoredPipelineDocument,
+  readStoredPipelineIndexStatus,
+  readStoredPipelinePresence,
+} from '@canopy/execution-engine/pipelines/store-read';
 import {
   isShareablePluginRef,
   type ShareablePluginRef,
@@ -694,6 +696,15 @@ export function setUserPipelineAgentAuthorIfCurrent(
 
 const unconfirmedMarkers = new Set<string>();
 
+/**
+ * Refuses runs of a workflow whose routed save left its author unconfirmed
+ * (CAN-7507), as a required marker's finalize does in process, until a later
+ * durable save records it.
+ */
+export function recordUserPipelineMarkerUnconfirmed(pipelineId: string): void {
+  unconfirmedMarkers.add(pipelineId);
+}
+
 // An unreadable sidecar may still contain owners and pending agent writes.
 const PIPELINE_METADATA_UNREADABLE_MESSAGE =
   'Couldn’t read workflow metadata. Restore pipeline-local-metadata.json from a compatible backup or contact support.';
@@ -914,50 +925,46 @@ export function personTakeoverHolds(
 }
 
 /**
- * The entry with `author` as its agent author, or none with `null`. An
- * agent's write drops a person's approval of the content (CAN-5782) and
- * their authorship of it (CAN-7228); a person's keeps both.
- */
-function withAgentAuthor(
-  entry: PipelineLocalMetadata,
-  author: PipelineAgentAuthor | null,
-): PipelineLocalMetadata {
-  const {
-    agentAuthor,
-    nativeGrant,
-    personApprovedDigest,
-    personAuthoredAt,
-    personAuthoredContentHash,
-    ...rest
-  } = entry;
-  void agentAuthor;
-  return author
-    ? {
-        ...rest,
-        agentAuthor: author,
-        ...(nativeGrant === undefined ? {} : { nativeGrant }),
-      }
-    : {
-        ...rest,
-        ...(personApprovedDigest === undefined ? {} : { personApprovedDigest }),
-        ...(personAuthoredAt === undefined
-          ? {}
-          : { personAuthoredAt, personAuthoredContentHash }),
-      };
-}
-
-/**
- * Records a routed write's owner and agent author in one write before its
- * commit, and reports how that write ended (CAN-7507).
+ * Records a routed write's owner in one write before its commit, and reports
+ * how that write ended (CAN-7507). With no owner, as for an edit, the stored
+ * owner is kept. An agent's write is marked pending, as an in-process marker
+ * write's prepare marks it, so its content stays refused for runs until its
+ * author is recorded once it answers; whether it was pending already is
+ * reported too. A person's approval and authorship are left as they are.
  */
 export function recordUserPipelineOwnerReported(
   pipelineId: string,
-  owner: string,
-  author: PipelineAgentAuthor | null,
-): PipelineLocalMetadataWriteOutcome {
-  return metadataStore.updateUserPipelineReported(pipelineId, (entry) =>
-    withAgentAuthor({ ...entry, owner }, author),
+  record: { readonly owner?: string; readonly markPending?: true },
+): {
+  readonly outcome: PipelineLocalMetadataWriteOutcome;
+  readonly wasPending: boolean;
+} {
+  let wasPending = false;
+  const outcome = metadataStore.updateUserPipelineReported(
+    pipelineId,
+    (entry) => {
+      wasPending = entry.markerWritePending === true;
+      const owned =
+        record.owner === undefined ? entry : { ...entry, owner: record.owner };
+      return record.markPending
+        ? { ...owned, markerWritePending: true }
+        : owned;
+    },
   );
+  return { outcome, wasPending };
+}
+
+/**
+ * Takes back the pending mark a routed agent write set before a commit its
+ * daemon refused, so the workflow runs as it did (CAN-7507). A mark that
+ * can't be taken back stays, and the workflow stays refused for runs.
+ */
+export function clearUserPipelineMarkerWritePending(pipelineId: string): void {
+  metadataStore.updateUserPipelineReported(pipelineId, (entry) => {
+    const { markerWritePending, ...rest } = entry;
+    void markerWritePending;
+    return rest;
+  });
 }
 
 /**

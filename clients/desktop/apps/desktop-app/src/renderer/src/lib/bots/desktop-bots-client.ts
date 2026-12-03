@@ -5,6 +5,7 @@ import type {
   BotsArchiveProgress,
   BotsArchiveResult,
   BotsClient,
+  BotsDeleteResult,
   BotsEditRequest,
   BotsNewBotRequest,
   BotsNewBotResult,
@@ -336,7 +337,7 @@ export function createDesktopBotsClient(): BotsClient {
         return { ok: false, reason: 'offline' };
       }
     },
-    deleteBot: async (botId: string): Promise<BotsArchiveResult> => {
+    deleteBot: async (botId: string): Promise<BotsDeleteResult> => {
       const route = window.api?.bots;
       if (!route || !botsExperimentEnabled())
         return { ok: false, reason: 'unavailable', message: null };

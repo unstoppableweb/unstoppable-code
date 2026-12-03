@@ -1,5 +1,7 @@
+import { toAppError } from '@canopy/protocol/app-errors';
 import type * as ActiveChatInputModule from '../services/active-chat-input';
 import type { inlineTurnRunsModule } from './helpers/inline-agent-runs';
+import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
   .mockResolvedValue(undefined);
@@ -1545,6 +1547,130 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
   // and Auto. On a started chat it never moves the chat to another provider:
   // it is refused with its draft handed back, before anything is saved or
   // queued, including the Auto the host refused that window a moment before.
+  it("names another device's queued send from this computer's pairing record, never from the payload (CAN-7947)", async () => {
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: 'chat',
+      tabs: [
+        {
+          id: 'chat',
+          title: 'Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          kind: 'chat',
+          model: 'claude-sonnet-4-6',
+          providerType: 'claude',
+          executionHarness: 'claude',
+          messages: [],
+        },
+      ],
+    });
+    const submit = jest.spyOn(getChatQueueService(), 'submit');
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    mockRemoteSenders.set(8, () => true);
+    // This computer's own pairing record names the controller.
+    setRemoteControllerNameResolver((deviceId) =>
+      deviceId === 'controller-device' ? 'Studio Mac' : null,
+    );
+    const remote = {
+      ...send,
+      userMessageId: 'remote-named',
+      model: 'claude-sonnet-4-6',
+      providerType: 'claude' as const,
+      executionHarness: 'claude' as const,
+    };
+    try {
+      // A name-like field in the payload is not the label.
+      await sendMessage(
+        { sender: { id: 8 } },
+        {
+          ...remote,
+          senderName: 'Evil Laptop',
+        },
+      );
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(submit.mock.calls[0]?.[0]).toMatchObject({
+        remoteInput: true,
+        remoteSenderLabel: 'Studio Mac',
+      });
+      // The payload can't set the label itself.
+      submit.mockClear();
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...remote,
+            userMessageId: 'remote-forged',
+            remoteSenderLabel: 'Evil Laptop',
+          },
+        ),
+      ).rejects.toThrow();
+      expect(submit).not.toHaveBeenCalled();
+    } finally {
+      setRemoteControllerNameResolver(() => null);
+      submit.mockRestore();
+      mockRemoteSenders.clear();
+    }
+  });
+
+  it('lets only a Run now pressed on this computer release a held row, and refuses the release from another device (CAN-7947)', async () => {
+    const force = getHandler(IPC_CHANNELS.chatQueueForce);
+    const entry = {
+      projectId: send.projectId,
+      worktreeId: send.worktreeId,
+      chatId: send.chatId,
+      entryId: 'held-1',
+    };
+    const lastCommand = () => mockChatStateCommand.mock.calls.at(-1) ?? [];
+    mockChatStateCommand.mockClear();
+    mockRemoteSenders.set(8, () => true);
+    try {
+      // Another device's request can't carry the release, even while paired.
+      await expect(
+        force({ sender: { id: 8 } }, { ...entry, releaseHold: true }),
+      ).rejects.toThrow('Only this computer can send a held message.');
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+      // Its Run now of an ordinary row still runs, under its pairing check.
+      await Promise.resolve(force({ sender: { id: 8 } }, entry)).catch(
+        () => undefined,
+      );
+      expect(lastCommand()[1]?.canCommitSend).toBeDefined();
+      expect(lastCommand()[1]?.releaseHold).toBeUndefined();
+      // A drain's force (no press) carries no release.
+      await Promise.resolve(force(undefined, entry)).catch(() => undefined);
+      expect(lastCommand()[1]?.releaseHold).toBeUndefined();
+      // A press here: the release is this call's own option, never in the
+      // command, and the command names the revision its person saw.
+      await Promise.resolve(
+        force(undefined, { ...entry, releaseHold: true, entryRevision: 3 }),
+      ).catch(() => undefined);
+      const [pressed, options] = lastCommand();
+      expect(options).toEqual({ releaseHold: true });
+      expect(pressed).toMatchObject({
+        command: {
+          type: 'chat.force_queued_message',
+          queuedMessageId: 'held-1',
+          queuedMessageRevision: 3,
+        },
+      });
+      expect(JSON.stringify(pressed)).not.toContain('releaseHold');
+      // A press the host refuses (the row changed since it was shown) says
+      // so; a drain's refused force stays quiet, as before.
+      const refused = {
+        commandId: 'refused',
+        revision: 1,
+        outcome: 'rejected' as const,
+      };
+      mockChatStateCommand.mockResolvedValueOnce(refused);
+      await expect(
+        force(undefined, { ...entry, releaseHold: true, entryRevision: 2 }),
+      ).rejects.toThrow('This message changed');
+      mockChatStateCommand.mockResolvedValueOnce(refused);
+      await expect(force(undefined, entry)).resolves.toBeUndefined();
+    } finally {
+      mockRemoteSenders.clear();
+    }
+  });
+
   it("another device's send can't move a started chat to another provider (CAN-8169)", async () => {
     mockReadChatTabsFile.mockResolvedValue({
       version: 1,
@@ -2593,6 +2719,143 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       expect(mockChatStateCommand.mock.calls[0]?.[1]).toBeUndefined();
     } finally {
       mockOneWindowSenders.delete(88);
+    }
+  });
+
+  it("refuses another computer's queue action on a row that's gone, as a changed state (CAN-8532)", async () => {
+    mockOneWindowSenders.set(89, () => true);
+    const remoteEvent = { sender: { id: 89 } };
+    const previous = mockChatStateCommand.getMockImplementation();
+    const entry = {
+      projectId: 'proj',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+      entryId: 'row-gone',
+    };
+    try {
+      for (const outcome of ['not_found', 'conflict', 'rejected'] as const) {
+        mockChatStateCommand.mockClear();
+        mockChatStateCommand.mockResolvedValue({
+          commandId: 'cmd',
+          revision: 1,
+          outcome,
+          entityId: 'chat',
+        });
+        for (const [channel, request] of [
+          [IPC_CHANNELS.chatQueueEdit, { ...entry, text: 'Edited' }],
+          [IPC_CHANNELS.chatQueueCancel, entry],
+          [IPC_CHANNELS.chatQueueForce, entry],
+        ] as const) {
+          const refusal: unknown = await Promise.resolve(
+            getHandler(channel)(remoteEvent, request),
+          ).catch((error: unknown) => error);
+          expect(refusal).toBeInstanceOf(Error);
+          expect(toAppError(refusal)?.code).toBe('external.state_changed');
+        }
+        expect(mockChatStateCommand).toHaveBeenCalledTimes(3);
+        // This computer's own action on a gone row resolves as before.
+        await expect(
+          getHandler(IPC_CHANNELS.chatQueueCancel)(
+            { sender: { id: 1 } },
+            entry,
+          ),
+        ).resolves.toBeUndefined();
+      }
+      // An applied action resolves for another computer too.
+      mockChatStateCommand.mockResolvedValue({
+        commandId: 'cmd',
+        revision: 1,
+        outcome: 'already_applied',
+        entityId: 'chat',
+      });
+      await expect(
+        getHandler(IPC_CHANNELS.chatQueueCancel)(remoteEvent, entry),
+      ).resolves.toBeUndefined();
+    } finally {
+      mockOneWindowSenders.delete(89);
+      if (previous) mockChatStateCommand.mockImplementation(previous);
+      else mockChatStateCommand.mockReset();
+    }
+  });
+
+  it("keeps a one-window queue action to live rows, not a browser's (CAN-8532)", async () => {
+    mockOneWindowSenders.set(91, () => true);
+    mockRemoteSenders.set(92, () => true);
+    const previous = mockChatStateCommand.getMockImplementation();
+    mockChatStateCommand.mockResolvedValue({
+      commandId: 'cmd',
+      revision: 1,
+      outcome: 'applied',
+      entityId: 'chat',
+    });
+    const entry = {
+      projectId: 'proj',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+      entryId: 'row-1',
+    };
+    try {
+      for (const [sender, liveRowsOnly] of [
+        [91, true],
+        [92, undefined],
+      ] as const) {
+        mockChatStateCommand.mockClear();
+        await getHandler(IPC_CHANNELS.chatQueueCancel)(
+          { sender: { id: sender } },
+          entry,
+        );
+        expect(mockChatStateCommand.mock.calls[0]?.[1]?.queueLiveRowsOnly).toBe(
+          liveRowsOnly,
+        );
+      }
+    } finally {
+      mockOneWindowSenders.delete(91);
+      mockRemoteSenders.delete(92);
+      if (previous) mockChatStateCommand.mockImplementation(previous);
+      else mockChatStateCommand.mockReset();
+    }
+  });
+
+  it("keeps a refused edit hold's own reason for another computer (CAN-8532)", async () => {
+    mockOneWindowSenders.set(89, () => true);
+    const previous = mockChatStateCommand.getMockImplementation();
+    const request = {
+      projectId: 'proj',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+      entryId: 'row-held',
+      locked: true,
+    };
+    try {
+      // The queue's reason, then develop's text when it gives none.
+      for (const [reason, shown] of [
+        [
+          'Another window is editing this message.',
+          'Another window is editing this message.',
+        ],
+        [undefined, 'This message is no longer available to edit.'],
+      ] as const) {
+        mockChatStateCommand.mockResolvedValue({
+          commandId: 'cmd',
+          revision: 1,
+          outcome: 'rejected',
+          entityId: 'chat',
+          ...(reason ? { reason } : {}),
+        });
+        const refusal: unknown = await Promise.resolve(
+          getHandler(IPC_CHANNELS.chatQueueSetEditLock)(
+            { sender: { id: 89 } },
+            request,
+          ),
+        ).catch((error: unknown) => error);
+        expect(refusal).toBeInstanceOf(Error);
+        expect(refusal instanceof Error ? refusal.message : '').toBe(shown);
+        expect(toAppError(refusal)?.code).not.toBe('external.state_changed');
+      }
+    } finally {
+      mockOneWindowSenders.delete(89);
+      if (previous) mockChatStateCommand.mockImplementation(previous);
+      else mockChatStateCommand.mockReset();
     }
   });
 

@@ -15,6 +15,11 @@ export interface BotGlyphProps {
   readonly size?: BotGlyphSize;
   /** Omit beside a visible Bot name; decorative by default. */
   readonly label?: string;
+  /**
+   * `false` draws an emoji on its own, without the muted tile behind it, as
+   * a sidebar row does. The default and icon glyphs keep their tiles.
+   */
+  readonly emojiTile?: boolean;
 }
 const BOX = {
   xs: 'h-4 w-4 rounded',
@@ -45,6 +50,7 @@ export function BotGlyph({
   value,
   size = 'sm',
   label,
+  emojiTile = true,
 }: BotGlyphProps): JSX.Element {
   const ref = useRef<HTMLSpanElement>(null);
   const theme = useBotColorTheme(ref);
@@ -59,13 +65,14 @@ export function BotGlyph({
         ? (BOT_ICON_OPTIONS.find((option) => option.name === value.name)
             ?.icon ?? Bot)
         : null;
+  const tile = value.kind === 'emoji' && !emojiTile ? '' : 'bg-muted ';
   return (
     <span
       ref={ref}
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
-      className={`inline-flex shrink-0 select-none items-center justify-center bg-muted fg-secondary leading-none ${BOX[size]}`}
+      className={`inline-flex shrink-0 select-none items-center justify-center ${tile}fg-secondary leading-none ${BOX[size]}`}
       style={
         colors && value.kind === 'icon'
           ? { color: colors.ink, backgroundColor: colors.tile }

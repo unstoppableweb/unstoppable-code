@@ -43,6 +43,36 @@ export interface BotActivityStop {
   rollback(): Promise<void>;
 }
 
+/** How one archive attempt runs. */
+export interface BotArchiveOptions {
+  /**
+   * BOTS-27 (D6): a delete's archive. A Bot with a running turn is refused
+   * before anything is stopped (the turns check runs first, after the Bot
+   * stopped admitting new work), instead of having its turns stopped.
+   */
+  readonly refuseRunningTurns?: boolean;
+}
+
+/** The step reason of an archive refused because the Bot has running turns. */
+export const BOT_TURNS_RUNNING_REASON =
+  'The Bot has running chats. Wait for them to finish, then try again.';
+
+/** Thrown by the running-turns check of a delete's archive. */
+export class BotTurnsRunningError extends Error {
+  constructor() {
+    super(BOT_TURNS_RUNNING_REASON);
+    this.name = 'BotTurnsRunningError';
+  }
+}
+
+/** Whether an archive failed only because the Bot had running turns. */
+export function isBotTurnsRunningRefusal(error: unknown): boolean {
+  return (
+    error instanceof BotArchiveIncompleteError &&
+    error.steps.some((step) => step.reason === BOT_TURNS_RUNNING_REASON)
+  );
+}
+
 export interface BotArchiveDependencies {
   readonly store: Pick<
     BotRegistryStore,
@@ -55,6 +85,7 @@ export interface BotArchiveDependencies {
   readonly beginStops: (
     target: BotArchiveTarget,
     signal: AbortSignal,
+    options: BotArchiveOptions,
   ) => BotActivityStop[];
   readonly log: (message: string, error?: unknown) => void;
   readonly timeoutMs?: number;
@@ -78,9 +109,13 @@ export interface BotArchiveService {
    * the Bot is `archiving` and starts nothing new. If any stop fails or
    * times out, the Bot goes back to active and this rejects with
    * {@link BotArchiveIncompleteError}. Converges: an archived Bot is returned
-   * as is, and a second call during an archive joins it.
+   * as is, and a second call during an archive joins it (with that
+   * archive's options).
    */
-  archive(botId: string): Promise<BotArchiveOutcome>;
+  archive(
+    botId: string,
+    options?: BotArchiveOptions,
+  ): Promise<BotArchiveOutcome>;
   /**
    * Bring an archived Bot back. Its schedules stay off; the person turns
    * them back on. An active Bot is returned as is; refused while an archive
@@ -155,7 +190,7 @@ function stillRunning(count: number): string {
 
 /** The step reasons this module writes itself, which name no host detail. */
 const FIXED_REASON =
-  /^(?:1 is still running after the stop\.|\d+ are still running after the stop\.|Did not stop within \d+ seconds\.)$/;
+  /^(?:The Bot has running chats\. Wait for them to finish, then try again\.|1 is still running after the stop\.|\d+ are still running after the stop\.|Did not stop within \d+ seconds\.)$/;
 
 /** Said instead of a raw error, which can name a host path. */
 const REMOTE_FAILED_REASONS: Record<BotArchiveActivityKind, string> = {
@@ -241,7 +276,10 @@ export function createBotArchiveService(
     return record;
   }
 
-  async function runArchive(botId: BotId): Promise<BotArchiveOutcome> {
+  async function runArchive(
+    botId: BotId,
+    options: BotArchiveOptions,
+  ): Promise<BotArchiveOutcome> {
     const record = await current(botId);
     const lifecycle = botArchiveLifecycle(record);
     if (lifecycle === 'archived') return { bot: record, steps: [] };
@@ -255,7 +293,7 @@ export function createBotArchiveService(
       projectId: projectIdForBotId(botId),
     };
     const attempt = new AbortController();
-    const stops = dependencies.beginStops(target, attempt.signal);
+    const stops = dependencies.beginStops(target, attempt.signal, options);
     const steps: BotArchiveStep[] = stops.map((stop) => ({
       kind: stop.kind,
       status: 'pending',
@@ -378,12 +416,15 @@ export function createBotArchiveService(
   return {
     // Async so a refusal rejects; everything before the first await runs
     // synchronously, so a concurrent call always finds the running attempt.
-    async archive(botId: string): Promise<BotArchiveOutcome> {
+    async archive(
+      botId: string,
+      options: BotArchiveOptions = {},
+    ): Promise<BotArchiveOutcome> {
       requireEnabled();
       const id = customBotId(botId);
       const existing = running.get(id);
       if (existing !== undefined) return existing;
-      const attempt = runArchive(id).finally(() => {
+      const attempt = runArchive(id, options).finally(() => {
         running.delete(id);
         progress.delete(id);
       });

@@ -4,7 +4,10 @@ import type {
   VoiceFeaturesClient,
   VoicePreferences,
 } from '@canopy/app-core/client';
-import { toSpokenUtterances } from '@canopy/app-core/conversation';
+import {
+  joinShortUtterances,
+  toSpokenUtterances,
+} from '@canopy/app-core/conversation';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import {
@@ -12,14 +15,14 @@ import {
   DEFAULT_VOICE_SPEAKING_SPEED,
 } from '@canopy/protocol/preferences';
 import {
-  CLAUDE_MODELS,
-  CODEX_MODELS,
-  OLLAMA_MODELS,
   getModelDisplayName,
+  isOllamaModel,
   type VoiceApi,
   type VoiceCallApi,
 } from '@canopy/desktop-shared/types';
+import { groupsOffer, modelGroups } from '@/lib/settings-model-groups';
 import { createDesktopVoiceMode } from './desktop-voice-mode';
+import { createVoiceModeCues } from './voice-mode-cues';
 import { VoiceAudioEngine } from '@canopy/desktop-shared/voice-call/audio-engine';
 import {
   READ_ALOUD_PORT_MESSAGE,
@@ -143,6 +146,7 @@ export function createDesktopVoiceFeatures(
     models: deps.api,
     microphoneId: async () =>
       (await deps.loadPreferences()).voiceMicrophoneDeviceId ?? null,
+    cues: createVoiceModeCues(),
   });
   const voiceMode: VoiceFeaturesClient['voiceMode'] = {
     ...baseVoiceMode,
@@ -195,6 +199,7 @@ export function createDesktopVoiceFeatures(
       case 'playing':
         publish({ key, state: { phase: 'playing' } });
         return;
+      case 'finished':
       case 'stopped':
         endSession(IDLE);
         return;
@@ -222,7 +227,7 @@ export function createDesktopVoiceFeatures(
     stop();
     // Read aloud and voice mode share the speakers: one or the other.
     voiceMode.stop();
-    const sentences = toSpokenUtterances(text);
+    const sentences = joinShortUtterances(toSpokenUtterances(text));
     if (sentences.length === 0) return;
     ensureEvents();
     const id = deps.newSessionId();
@@ -288,13 +293,27 @@ export function createDesktopVoiceFeatures(
           label: device.label || `Microphone ${index + 1}`,
         }));
     },
-    agentModels() {
-      return Promise.resolve(
-        [...CLAUDE_MODELS, ...CODEX_MODELS, ...OLLAMA_MODELS].map((id) => ({
-          id,
-          label: getModelDisplayName(id),
+    agentModels(saved) {
+      // The Small tasks model row's models (Settings, Models), which the
+      // voice agent follows by default.
+      const groups = modelGroups({ includeOllama: true });
+      return Promise.resolve({
+        groups: groups.map((group) => ({
+          label: group.label,
+          options: group.options.map((option) => ({
+            id: option.value,
+            label: option.label,
+          })),
         })),
-      );
+        unavailable:
+          saved === null || groupsOffer(groups, saved)
+            ? null
+            : {
+                id: saved,
+                label: getModelDisplayName(saved),
+                localModel: isOllamaModel(saved),
+              },
+      });
     },
     model: {
       status: () => deps.api.voiceModel.status(),

@@ -139,6 +139,8 @@ function harness(
     readonly readConversation?: () => boolean;
     /** The events' revision carries agent_work.changed; true unless set. */
     readonly agentWorkEvents?: boolean;
+    /** A shared chat's recipient reads it (CAN-6924). */
+    readonly recipient?: boolean;
   } = {},
 ): Harness {
   const stream = controlledStream();
@@ -200,7 +202,8 @@ function harness(
   );
   const thread = bindCloudChatThread({
     invoker,
-    target,
+    target:
+      options.recipient === true ? { ...target, recipient: true } : target,
     chatStore,
     project: project as never,
     newId: () => `id-${(ids += 1)}`,
@@ -3042,6 +3045,90 @@ describe('cloud chat thread binding (CAN-4185)', () => {
     const shown = (state: Harness['state']): unknown[] =>
       state.hydrate.mock.calls.at(-1)?.[1] ?? [];
     const LIVE_ID = 'web-core:chat-1:live:turn-1';
+
+    it("a recipient's live reply refused as not found goes at once, and their binding hears it once (CAN-6924)", async () => {
+      const { thread, state, stream, lives } = harness(
+        {
+          'core.chat.snapshot.get': () => ok(snapshot('streaming')),
+          'core.chat.transcript.page': () => ok(transcript(prompt('p1', 'Hi'))),
+        },
+        { recipient: true },
+      );
+      const notFound = jest.fn();
+      thread.subscribeNotFound(notFound);
+      thread.setLive(true);
+      await flush();
+      lives[0]?.push(liveTurn('Hel'));
+      await flush();
+      expect(shown(state)).toContainEqual(
+        expect.objectContaining({ messageId: LIVE_ID }),
+      );
+      const refused = {
+        kind: 'end',
+        error: {
+          kind: 'not_found',
+          message: 'The chat was not found.',
+          retry: { kind: 'never' },
+        },
+      };
+      // Revoked before the task feed sends another batch.
+      lives[0]?.push(refused);
+      await flush();
+      expect(shown(state)).toEqual([
+        { messageId: 'p1', createdAtMs: 1, presentationOrder: 0 },
+      ]);
+      expect(notFound).toHaveBeenCalledTimes(1);
+      // The task feed's refusal is the same news: the recheck stays one.
+      stream.push(refused);
+      await flush();
+      expect(notFound).toHaveBeenCalledTimes(1);
+    });
+
+    it("a recipient's live reply refused after their task feed failed goes too, and the failure stays shown (CAN-6924)", async () => {
+      const { thread, state, stream, lives } = harness(
+        {
+          'core.chat.snapshot.get': () => ok(snapshot('streaming')),
+          'core.chat.transcript.page': () => ok(transcript(prompt('p1', 'Hi'))),
+        },
+        { recipient: true },
+      );
+      const notFound = jest.fn();
+      thread.subscribeNotFound(notFound);
+      thread.setLive(true);
+      await flush();
+      lives[0]?.push(liveTurn('Hel'));
+      await flush();
+      // The store keeps what a merge omits, as the real one does.
+      Object.assign(state.threads, {
+        'web-core:chat-1': { messages: shown(state) },
+      });
+      expect(shown(state)).toContainEqual(
+        expect.objectContaining({ messageId: LIVE_ID }),
+      );
+      const refused = {
+        kind: 'end',
+        error: {
+          kind: 'not_found',
+          message: 'The chat was not found.',
+          retry: { kind: 'never' },
+        },
+      };
+      // The task feed refuses first: the thread fails and shows why.
+      stream.push(refused);
+      await flush();
+      expect(notFound).toHaveBeenCalledTimes(1);
+      expect(state.hydrate.mock.calls.at(-1)?.[2]).toMatchObject({
+        status: 'error',
+      });
+      lives[0]?.push(refused);
+      await flush();
+      // Only the provisional row goes; no status, so the failure stays.
+      expect(state.hydrate.mock.calls.at(-1)?.slice(1)).toEqual([
+        [{ messageId: 'p1', createdAtMs: 1, presentationOrder: 0 }],
+        { replaceMessages: true },
+      ]);
+      expect(notFound).toHaveBeenCalledTimes(1);
+    });
 
     it('live text and reasoning show in the open thread', async () => {
       const { thread, calls, state, lives } = harness({

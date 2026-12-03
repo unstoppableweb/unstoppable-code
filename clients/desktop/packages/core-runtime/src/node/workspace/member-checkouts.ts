@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { isValidId } from '../identifiers';
 
 /*
  * Members of a multi-repo project that share one repository share one checkout
@@ -6,7 +7,10 @@ import { resolve } from 'node:path';
  * first member in config order owns the group, and the group's checkout sits
  * at `repos/<ownerId>`. Ownership spans every configured member, not just a
  * worktree's included ones, so an alias-only worktree still uses the owner's
- * folder name.
+ * folder name. Create places a checkout by this; readers take an existing
+ * worktree's folder from its record (`recordedMemberCheckoutDirName`), since
+ * a later reorder moves the owner, falling back to the member's own folder
+ * only when the recorded one is missing (`presentMemberCheckoutDirName`).
  */
 
 export interface MemberCheckoutRepo {
@@ -58,6 +62,156 @@ export function memberCheckoutDirName(
   return (
     repos.find((repo) => repositoryKey(repo.repoPath) === key)?.id ?? repoId
   );
+}
+
+/**
+ * Each member of a group of two or more, keyed by member id. A member that
+ * shares no repository is absent, so its checkout is its own folder.
+ */
+export function sharedMemberCheckouts(
+  repos: readonly MemberCheckoutRepo[],
+): Map<string, MemberCheckout> {
+  const shared = new Map<string, MemberCheckout>();
+  for (const group of memberCheckouts(repos)) {
+    if (group.memberIds.length < 2) continue;
+    for (const id of group.memberIds) shared.set(id, group);
+  }
+  return shared;
+}
+
+/** A configured member; a null `repoPath` is one the reader could not use. */
+export interface ConfiguredMember {
+  readonly id: string;
+  readonly repoPath: string | null;
+}
+
+/** One checkout a worktree's create recorded (`creation.checkouts`). */
+export interface RecordedCheckout {
+  repositoryPath: string;
+  checkoutPath: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A worktree row's recorded checkouts from its `creation`; undefined when it
+ * has no usable record (no `creation`, no `checkouts` list, or any malformed
+ * entry), so its members resolve as before the record existed.
+ */
+export function readRecordedCheckouts(
+  creation: unknown,
+): RecordedCheckout[] | undefined {
+  if (!isRecord(creation) || !Array.isArray(creation.checkouts))
+    return undefined;
+  const checkouts: RecordedCheckout[] = [];
+  for (const entry of creation.checkouts) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.repositoryPath !== 'string' ||
+      typeof entry.checkoutPath !== 'string'
+    )
+      return undefined;
+    checkouts.push({
+      repositoryPath: entry.repositoryPath,
+      checkoutPath: entry.checkoutPath,
+    });
+  }
+  return checkouts;
+}
+
+/** The `<x>` of a recorded `…/repos/<x>`, when `x` is a valid id. */
+function recordedCheckoutDirName(checkoutPath: string): string | undefined {
+  if (basename(dirname(checkoutPath)) !== 'repos') return undefined;
+  const dirName = basename(checkoutPath);
+  return isValidId(dirName) ? dirName : undefined;
+}
+
+/**
+ * The folder under `repos/` holding a member's checkout in one worktree, from
+ * the checkouts its create recorded, the rule every reader shares. Only
+ * `<x>` is taken from a recorded path, and only joined under the current
+ * `repos/`. `configured` is the raw `workspace.json` member list.
+ *
+ * - A row with no record, or an unknown or unusable member: `repoId`.
+ * - The recorded `repos/<x>` entries for the member's repository, minus any
+ *   `x` that is a configured member of another repository: `repoId` if
+ *   listed.
+ * - A member in no group of two or more (its group's other members were
+ *   removed): the one `x` listed, else `repoId`.
+ * - A grouped member: the first `x` listed, else (a checkout added after
+ *   create) the owner in `configured` order.
+ */
+export function recordedMemberCheckoutDirName(
+  configured: readonly ConfiguredMember[],
+  repoId: string,
+  recorded: readonly RecordedCheckout[] | undefined,
+): string {
+  const repoPath = configured.find(({ id }) => id === repoId)?.repoPath;
+  // The record is trusted as is: no folder outside it is searched.
+  if (recorded === undefined || repoPath === undefined || repoPath === null)
+    return repoId;
+  const key = repositoryKey(repoPath);
+  const otherRepositoryIds = new Set(
+    configured
+      .filter(
+        ({ repoPath }) => repoPath === null || repositoryKey(repoPath) !== key,
+      )
+      .map(({ id }) => id),
+  );
+  const dirNames = recorded.flatMap(({ repositoryPath, checkoutPath }) => {
+    if (repositoryKey(repositoryPath) !== key) return [];
+    const dirName = recordedCheckoutDirName(checkoutPath);
+    return dirName === undefined || otherRepositoryIds.has(dirName)
+      ? []
+      : [dirName];
+  });
+  if (dirNames.includes(repoId)) return repoId;
+  const group = sharedMemberCheckouts(
+    configured.flatMap(({ id, repoPath }) =>
+      repoPath === null ? [] : [{ id, repoPath }],
+    ),
+  ).get(repoId);
+  if (!group) {
+    const distinct = new Set(dirNames);
+    return distinct.size === 1 ? (dirNames[0] ?? repoId) : repoId;
+  }
+  // Raw order, as source-change apply and the daemon choose the owner.
+  return dirNames[0] ?? (isValidId(group.dirName) ? group.dirName : repoId);
+}
+
+/**
+ * `recordedMemberCheckoutDirName`, except that a member whose resolved folder
+ * is missing keeps its own `repos/<id>` when that exists: before CAN-8357,
+ * repair added each member there whatever the record said. Never another
+ * member's folder. `exists` takes a folder name under the worktree's `repos/`.
+ */
+export async function presentMemberCheckoutDirName(
+  configured: readonly ConfiguredMember[],
+  repoId: string,
+  recorded: readonly RecordedCheckout[] | undefined,
+  exists: (dirName: string) => Promise<boolean>,
+): Promise<string> {
+  const dirName = recordedMemberCheckoutDirName(configured, repoId, recorded);
+  if (dirName === repoId || !isValidId(repoId) || (await exists(dirName)))
+    return dirName;
+  return (await exists(repoId)) ? repoId : dirName;
+}
+
+/**
+ * Whether a record lists a `repos/<x>` folder that is no configured member's
+ * id. For a member in no group of two or more, only such a folder (left by a
+ * removed member) makes `recordedMemberCheckoutDirName` differ from its id.
+ */
+export function recordsUnconfiguredCheckout(
+  configuredIds: ReadonlySet<string>,
+  recorded: readonly RecordedCheckout[] | undefined,
+): boolean {
+  return (recorded ?? []).some(({ checkoutPath }) => {
+    const dirName = recordedCheckoutDirName(checkoutPath);
+    return dirName !== undefined && !configuredIds.has(dirName);
+  });
 }
 
 /** The groups holding any of `repoIds`, each once, in owner config order. */

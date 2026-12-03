@@ -166,6 +166,8 @@ export interface QueuedChatMessage {
   /** Presentation only; queue controls become available after host acceptance. */
   pendingSend?: boolean;
   hostQueueEntryId?: string;
+  /** The host entry's revision this view shows (CAN-4112). */
+  hostQueueRevision?: number;
   /** Existing canonical prompt reused when a host credit Retry dequeues. */
   supersedesUserMessageId?: string;
   origin?: 'desktop' | 'portal';
@@ -180,6 +182,11 @@ export interface QueuedChatMessage {
    * rows. Transient: never persisted. Renderer-local rows leave it unset.
    */
   waitingReason?: QueuedMessageWaitingReason;
+  /**
+   * Host-reported display name of the computer that sent a `remote_held` row
+   * (CAN-7947). Display text only. Transient: never persisted.
+   */
+  heldRemoteSenderLabel?: string;
   /**
    * Host-reported reason an explicit retry cannot send yet. Present only on
    * host-mirror rows. Transient: never persisted.

@@ -33,8 +33,11 @@ import {
   type RepositoryListCapture,
 } from '../github/projection-capture';
 import {
+  getCachedRepoSlug,
   getRepoSlugForRepoPath,
   listOpenPullRequestsForRepo,
+  repoSlugOfRemoteOrigin,
+  repoSlugOfRemoteUrl,
   searchOpenPullRequestsForRepo,
 } from '../lib/github-pr-listing';
 import {
@@ -48,7 +51,11 @@ import { validateAbsolutePath } from '../lib/validation';
 import { findRecordedRepository } from '../lib/workspace-recorded-repo';
 import type { CorePullRequestDispatcher } from './core-pull-request-adapter';
 import type { WorkerGitDispatcher } from './worker-git-adapter';
-import { readRepositoryRemoteUrl } from './worker-git-dispatch';
+import {
+  readRepositoryRemoteUrl,
+  readRoutedRepositoryRemote,
+  type GitReadRouteRequest,
+} from './worker-git-dispatch';
 
 /*
  * The `core.pullRequest.*` and `core.integration.resource.list` projections
@@ -229,6 +236,7 @@ export async function resolvePullRequestForIpc(
   dispatcher: GitHubPullRequestIpcDispatcher,
   resolveCaller: LazyCaller,
   request: ResolvePullRequestRequest,
+  routing?: GitReadRouteRequest,
 ): Promise<ResolvePullRequestResponse> {
   validateAbsolutePath(request.repoPath, 'repoPath');
   const recorded = await recordedRepository(request.repoPath);
@@ -241,6 +249,7 @@ export async function resolvePullRequestForIpc(
     dispatcher,
     caller,
     request.repoPath,
+    routing,
   );
   const ref = bindPullRequestReference(parsed, remoteUrl);
   const pullRequestId = mintPullRequestId({
@@ -278,20 +287,39 @@ export async function resolvePullRequestForIpc(
 /**
  * `github:get-repo-slug`: today's 5-minute per-path cache; a miss reads
  * `origin` as `repo:get-remote-url` does, through `worker.git.remote.get`
- * for a recorded path (D5), answering `null` on any failure.
+ * for a recorded path (D5), answering `null` on any failure. With the daemon
+ * Git route, a recorded path the route selects reads the daemon's endpoint
+ * instead (CAN-4729), and a failed read there is answered `null` uncached.
  */
 export async function getRepoSlugForIpc(
   dispatcher: GitHubPullRequestIpcDispatcher,
   resolveCaller: LazyCaller,
   request: GetRepoSlugRequest,
+  routing?: GitReadRouteRequest,
 ): Promise<GetRepoSlugResponse> {
   validateAbsolutePath(request.repoPath, 'repoPath');
-  return getRepoSlugForRepoPath(
-    request.repoPath,
-    async (repoPath) =>
-      (await readRepositoryRemoteUrl(dispatcher, resolveCaller(), repoPath))
-        .remoteUrl,
-  );
+  const remoteUrl = async (repoPath: string): Promise<string | null> =>
+    (await readRepositoryRemoteUrl(dispatcher, resolveCaller(), repoPath))
+      .remoteUrl;
+  if (!routing) return getRepoSlugForRepoPath(request.repoPath, remoteUrl);
+  try {
+    return await getCachedRepoSlug(request.repoPath, async (repoPath) => {
+      const routed = await readRoutedRepositoryRemote(
+        resolveCaller(),
+        repoPath,
+        routing,
+      );
+      // A local remote's URL stays with the host, so main reads it itself.
+      const local =
+        routed?.origin.state === 'configured' &&
+        routed.origin.endpoint.kind === 'local';
+      return routed === null || local
+        ? repoSlugOfRemoteUrl(await remoteUrl(repoPath))
+        : repoSlugOfRemoteOrigin(routed.origin);
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**

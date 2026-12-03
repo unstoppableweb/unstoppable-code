@@ -119,6 +119,7 @@ import {
 } from '../lib/chat-tabs-reader';
 import { chatLastMessageRole } from '../lib/chat-last-message-role';
 import {
+  isTerminalBackedClaudeTab,
   persistedTabProvider,
   resolveTerminalDrivenChat,
 } from '../lib/terminal-driven-chat';
@@ -153,7 +154,10 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { isGeneratedInputRequest } from './chat-input-request-kind';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { mapWithConcurrency } from '../lib/concurrency';
-import { getChatQueueService } from './chat-queue-service';
+import {
+  getChatQueueService,
+  queuedMessageWaitingFields,
+} from './chat-queue-service';
 import { applyProviderSwitchToSession } from './chat-provider-sessions';
 import { projectRemoteControlQuestionStates } from '../lib/remote-control-question-states';
 import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end';
@@ -1612,21 +1616,6 @@ const TERMINAL_CHAT_SETTING_FIELDS = [
 export const TERMINAL_CHAT_SETTINGS_DIFFER_MESSAGE =
   'Scheduled terminal chat settings differ from the live chat. Apply the settings in the chat before scheduling this prompt.';
 
-/** A Claude chat whose turns run in its managed terminal. */
-function isTerminalBackedClaudeTab(tab: PersistedChatTab): boolean {
-  const source = tab.model
-    ? getModelSource(tab.model)
-    : tab.providerType === 'claude' || tab.providerType === undefined
-      ? 'claude-managed'
-      : undefined;
-  return (
-    source === 'claude-managed' &&
-    isTerminalBackedInterfaceMode(
-      getEffectiveClaudeChatInterfaceMode(tab.interfaceMode),
-    )
-  );
-}
-
 /** Whether a request names a setting the live terminal chat would not apply. */
 function terminalChatSettingsDiffer(
   tab: Pick<PersistedChatTab, (typeof TERMINAL_CHAT_SETTING_FIELDS)[number]>,
@@ -2244,9 +2233,7 @@ function chatSummaryEntity(input: {
       ...(message.steerBlockedByCapabilityChange === true
         ? { steerBlockedByCapabilityChange: true }
         : {}),
-      ...(message.waitingReason !== undefined
-        ? { waitingReason: message.waitingReason }
-        : {}),
+      ...queuedMessageWaitingFields(message),
       ...(message.fileReferences?.length ||
       message.attachmentPaths?.length ||
       message.attachmentPromptContexts?.length
@@ -3188,10 +3175,7 @@ async function sendWorktreeChatMessageNow(
     !planImplementation.outcome;
   if (
     existingTab &&
-    existingTabSource === 'claude-managed' &&
-    isTerminalBackedInterfaceMode(
-      getEffectiveClaudeChatInterfaceMode(existingTab.interfaceMode),
-    ) &&
+    isTerminalBackedClaudeTab(existingTab) &&
     (initiationSource === 'automation' ||
       trustedAgentRequest !== undefined ||
       implementsPlan)

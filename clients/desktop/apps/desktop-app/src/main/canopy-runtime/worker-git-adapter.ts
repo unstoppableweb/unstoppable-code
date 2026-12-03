@@ -20,6 +20,7 @@ import type {
   WorkerGitBranchListResult,
   WorkerGitCheckoutParams,
   WorkerGitCheckoutResult,
+  WorkerGitCheckoutScope,
   WorkerGitDiffGetParams,
   WorkerGitDiffGetResult,
   WorkerGitExecutableGetParams,
@@ -87,6 +88,7 @@ import {
 } from '../lib/git-default-branch';
 import { resolveHomeBranchRepoPath } from '../lib/home-branch-repo';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
+import { assertMemberCheckoutIdentity } from '../lib/member-checkout-identity';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
@@ -94,7 +96,10 @@ import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import { recordedRepositoryPath } from '../lib/workspace-recorded-repo';
 import { resolveWorkspaceReferenceRepoPath } from '../lib/workspace-reference-repo';
 import { desktopWorktreeHealthSources } from '../lib/worktree-health';
-import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
+import {
+  resolveWorktreeOwnRepoPath,
+  resolveWorktreeRepoPath,
+} from '../lib/worktree-repo-path';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
@@ -214,6 +219,35 @@ async function resolveGuardedCheckout(
 }
 
 /**
+ * The listing worker's guard for a checkout redirected to another member's
+ * folder, as writes have: a folder that lost `.git` never lists the
+ * enclosing workspace's branches. A failed probe still lists (see
+ * `isInsideAnotherCheckout`); a member's own folder stays unprobed, as on
+ * develop. The daemon's host guards its own resolution, so the route's
+ * preflight leaves the refusal to it.
+ */
+async function assertListedCheckoutIdentity(
+  { scope, repository }: WorkerGitBranchListParams,
+  checkout: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const { workspaceId, worktreeId, repoId } = scope;
+  if (
+    repository.kind === 'reference' ||
+    workspaceId === undefined ||
+    worktreeId === undefined
+  )
+    return;
+  const request = {
+    projectId: workspaceId,
+    worktreeId,
+    ...(repoId === undefined ? {} : { repoId }),
+  };
+  if (checkout !== resolveWorktreeOwnRepoPath(request))
+    await assertMemberCheckoutIdentity(checkout, repoId, signal);
+}
+
+/**
  * The desktop host for `worker.git.branch.list`: trusted workspace records
  * locate the repository, and today's Git helpers read it with their
  * environments and caches. Reads only; the projection owns the effects.
@@ -223,6 +257,8 @@ export const desktopWorkerGitBranchListHost: WorkerGitBranchListHost<string> = {
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   resolveRepository: async (params, { signal }) => {
     const repoPath = await resolveRepository(params, signal);
+    if (repoPath !== null)
+      await assertListedCheckoutIdentity(params, repoPath, signal);
     const capture = branchListCapture.getStore();
     if (capture && repoPath !== null) capture.repoPath = repoPath;
     return repoPath;
@@ -508,6 +544,42 @@ export const desktopWorkerGitDiffHost: WorkerGitDiffHost<string> = {
     if (capture) capture.sample = sample;
   },
 };
+async function resolveWriteCheckout(
+  scope: WorkerGitCheckoutScope,
+  checkoutOf: (
+    request: Parameters<typeof resolveWorktreeRepoPath>[0],
+  ) => string,
+): Promise<string> {
+  const { workspaceId, worktreeId, repoId } = scope;
+  checkedId(() => validateId(workspaceId, 'workspaceId'));
+  if (APP_MANAGED_CHAT_PROJECT_IDS.has(workspaceId))
+    throw new WorkerGitScopeError(
+      'unsupported',
+      'App-managed chat scopes are resolved before changing branches.',
+    );
+  checkedId(() => validateId(worktreeId, 'worktreeId'));
+  checkedId(() => validateOptionalRepoId(repoId, 'repoId'));
+  await guardBotEntry(workspaceId);
+  const checkout = checkoutOf({
+    projectId: workspaceId,
+    worktreeId,
+    ...(repoId === undefined ? {} : { repoId }),
+  });
+  await assertMemberCheckoutIdentity(checkout, repoId);
+  return checkout;
+}
+
+/**
+ * The checkout `worker.git` fetch, pull, merge, commit and push run in: a
+ * member's own `repos/<repoId>` as on develop, the folder `syncScope` admits,
+ * so no registry change between admission and dispatch can move the write.
+ */
+export function resolveSyncWriteCheckout(
+  scope: WorkerGitCheckoutScope,
+): Promise<string> {
+  return resolveWriteCheckout(scope, resolveWorktreeOwnRepoPath);
+}
+
 /**
  * The desktop host for the `worker.git` branch writes: trusted workspace
  * records locate the checkout as the branch picker's listing does, or the
@@ -519,22 +591,8 @@ export const desktopWorkerGitBranchWriteHost: WorkerGitBranchWriteHost<string> =
   {
     // No enrolled targets: any explicit target is refused.
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    resolveCheckout: (scope) => {
-      const { workspaceId, worktreeId, repoId } = scope;
-      checkedId(() => validateId(workspaceId, 'workspaceId'));
-      if (APP_MANAGED_CHAT_PROJECT_IDS.has(workspaceId))
-        throw new WorkerGitScopeError(
-          'unsupported',
-          'App-managed chat scopes are resolved before changing branches.',
-        );
-      checkedId(() => validateId(worktreeId, 'worktreeId'));
-      checkedId(() => validateOptionalRepoId(repoId, 'repoId'));
-      return resolveGuardedCheckout({
-        projectId: workspaceId,
-        worktreeId,
-        ...(repoId === undefined ? {} : { repoId }),
-      });
-    },
+    resolveCheckout: (scope) =>
+      resolveWriteCheckout(scope, resolveWorktreeRepoPath),
     port: (checkoutPath, context) =>
       gitBranchWritePort(checkoutPath, context.signal),
     resolveRepository: async ({ workspaceId, repoId }) => {
@@ -706,7 +764,7 @@ export async function queryWorktreeHealthForLegacyIpc(
         readWorkspace: () => live(() => sources.readWorkspace()),
         listRepositoryEntries: () =>
           live(() => sources.listRepositoryEntries()),
-        readIncludedRepoIds: () => live(() => sources.readIncludedRepoIds()),
+        readWorktreeRow: () => live(() => sources.readWorktreeRow()),
         stat: (path) => live(() => sources.stat(path)),
         lstat: (path) => live(() => sources.lstat(path)),
         readText: (path) => live(() => sources.readText(path)),

@@ -27,6 +27,7 @@ export function DesktopBotsPinnedRows({
           : null
       }
       onOpenBot={bots.onOpenBot}
+      onOpenBotSettings={bots.onOpenBotSettings}
       statusFor={bots.statusFor}
       actions={bots.actions}
       touch={touch}

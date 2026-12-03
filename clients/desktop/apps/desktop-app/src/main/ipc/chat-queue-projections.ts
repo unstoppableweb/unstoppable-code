@@ -5,6 +5,7 @@ import type {
   ChatCommandResult,
   ChatQueueEditRequest,
   ChatQueueEntryRequest,
+  ChatQueueForceRequest,
   ChatQueueSetEditLockRequest,
 } from '@canopy/desktop-shared/types';
 
@@ -68,7 +69,7 @@ export async function projectQueueCancel(
 
 /** `chat:queue-force` through `core.chat.queue.entry.force`. Resolves for every outcome. */
 export async function projectQueueForce(
-  request: ChatQueueEntryRequest,
+  request: Omit<ChatQueueForceRequest, 'releaseHold'>,
   dispatch: QueueCommandDispatch,
 ): Promise<void> {
   await dispatch(
@@ -76,6 +77,9 @@ export async function projectQueueForce(
       type: 'chat.force_queued_message',
       chatId: request.chatId,
       queuedMessageId: request.entryId,
+      ...(request.entryRevision !== undefined
+        ? { queuedMessageRevision: request.entryRevision }
+        : {}),
     }),
   );
 }

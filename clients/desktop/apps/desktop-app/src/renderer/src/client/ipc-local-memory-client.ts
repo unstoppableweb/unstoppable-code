@@ -12,6 +12,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { MemoryScopesListResultSchema } from '@canopy/protocol/canopy-core';
+import { isRemoteWindow, query, valueOf } from '@/client/relay-call';
 import { DESKTOP_LEDGER_NAVIGATOR } from '@/lib/ledger/ledger-navigator';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -198,6 +200,13 @@ export function createIpcLocalMemoryClient(
       void window.api.browser.openLink({ url });
     },
     sync: desktopMemorySyncClient,
+    listBotScopes: async () => {
+      // Main admits a Bot scope only from this computer's own window, so a
+      // window showing another computer lists no Bot.
+      if (isRemoteWindow()) return [];
+      const reply = await query('core.memory.scopes.list', {});
+      return MemoryScopesListResultSchema.parse(valueOf(reply)).botIds;
+    },
   };
 }
 

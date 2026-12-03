@@ -223,10 +223,13 @@ export function registerReadAloudHandlers(
       }
     },
   );
-  app.once('will-quit', () => service?.dispose());
   // Turning voice features off stops a reply mid-sentence and unloads the
   // engine: the speaker button that could stop it is gone from the window.
-  getFeatureFlagService().onSnapshotChanged(() => {
+  const offFlagChange = getFeatureFlagService().onSnapshotChanged(() => {
     if (!voiceFeaturesEnabled()) service?.dispose();
+  });
+  app.once('will-quit', () => {
+    offFlagChange();
+    service?.dispose();
   });
 }

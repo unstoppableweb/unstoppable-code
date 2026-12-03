@@ -1093,9 +1093,12 @@ export async function createWorkEntry(
       const emptyCandidates = file.entries
         .flatMap((entry) => {
           const summary = summaryForEntry(workspaceId, entry);
+          // A Task a Bot made is that Bot's work, even before its first
+          // message, so a person's New chat never takes it over (CAN-8689).
           if (
             !summary ||
             summary.chatCount > 1 ||
+            entry.createdBy !== undefined ||
             entry.hasUserChanges === true ||
             normalizeLabel(entry.title) ||
             entry.pinned === true ||
@@ -1585,9 +1588,18 @@ export async function listWorkEntryIds(projectId: string): Promise<string[]> {
 export async function resolveWorkEntryForChat(
   projectId: string,
   chatId: string,
+  options?: { requireRegisteredEntry: string },
 ): Promise<{ entryId: string | null; archivedInEntryId: string | null }> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  const file = await readWorkEntriesFile(workspaceId);
+  const file = options
+    ? await workEntryRepository.readIfPresent(workspaceId)
+    : await readWorkEntriesFile(workspaceId);
+  if (!file) throw new Error('The Work Entry registry is missing.');
+  if (
+    options &&
+    !file.entries.some((entry) => entry.id === options.requireRegisteredEntry)
+  )
+    return { entryId: null, archivedInEntryId: null };
 
   // Work Entry rows carry a compact live-chat index. Prefer it before
   // opening any per-entry transcript file: portal hydration commonly starts

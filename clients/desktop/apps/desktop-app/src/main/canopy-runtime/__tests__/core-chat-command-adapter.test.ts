@@ -284,6 +284,32 @@ describe('core chat command router', () => {
     },
   );
 
+  it("refuses the web core's tab-scoped close revision 2 before any effect (CAN-6924)", async () => {
+    const { port, command } = makePort();
+    const adapter = createCoreChatCommandAdapter(() => port);
+    await expect(
+      adapter.instructions['core.chat.delete']({
+        projectId: 'project',
+        worktreeId: 'worktree',
+        commandId: 'close',
+        revision: 2,
+        action: {
+          type: 'chat.close_tab',
+          tabId: 'tab',
+          mode: 'archive',
+          scope: 'tab',
+        },
+        _meta: { idempotencyKey: 'close' },
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { unsupported: ['revision'], reason: 'unserved' },
+      },
+    });
+    expect(command).not.toHaveBeenCalled();
+  });
+
   it("refuses the web core's fork revision 2 before any effect (CAN-6924)", async () => {
     const { port, command } = makePort();
     const adapter = createCoreChatCommandAdapter(() => port);

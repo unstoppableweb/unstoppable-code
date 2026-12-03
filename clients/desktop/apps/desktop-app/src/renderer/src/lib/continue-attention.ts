@@ -13,8 +13,16 @@ import type {
   PendingQuestion,
   WorktreeChatState,
 } from '@/stores/chat/types';
-import { hasPlanReviewSurface } from './overviewSelectors';
 import { getWorkspaceDisplayName } from './workspaceDisplayName';
+
+/** Whether the tab holds a plan waiting for the person's review. */
+function hasPlanReviewSurface(tab: ChatTab): boolean {
+  return (
+    tab.pendingPlanExit !== undefined ||
+    (tab.trackedPlanId !== undefined &&
+      tab.trackedPlanReviewStatus === 'pending')
+  );
+}
 
 /** The chat store fields Home Continue attention is derived from. */
 export interface DesktopContinueAttentionChatState {
@@ -122,8 +130,8 @@ function findTab(
 }
 
 /**
- * Home Continue attention for desktop (CAN-4958), reusing the Overview and
- * sidebar semantics:
+ * Home Continue attention for desktop (CAN-4958), reusing the sidebar
+ * semantics:
  *
  * - question: unanswered, undismissed ask-user records on a live chat tab;
  * - tool approval: pending chat approvals (`surface: 'non-chat'` excluded);

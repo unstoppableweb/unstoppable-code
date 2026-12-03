@@ -38,6 +38,8 @@ import {
   MessageEditNotice,
   QueuedMessageBubble,
   queuedMessageForceKind,
+  queuedMessageHeldElsewhereReason,
+  type QueuedMessageHeldOn,
   splitSubagentReference,
   SubagentReferenceChip,
 } from '@canopy/ui-shared';
@@ -154,6 +156,10 @@ export interface ChatComposerSendOptions {
  * CAN-742 web) pass the host transport here, and migrate to a store command when
  * one lands.
  */
+/** A refused queue action with no reason of its own (CAN-8532). */
+const QUEUE_ACTION_REFUSED_NOTICE =
+  'The queued message changed. Refresh and try again.';
+
 export interface ChatPanelProps {
   /** Lets the host place the shared compact queue in its grouped drawer. */
   readonly composerWorkDrawer?: boolean;
@@ -181,6 +187,11 @@ export interface ChatPanelProps {
   readonly onCancelQueuedMessage?: (messageId: string) => boolean;
   /** Whether queue mutation controls are available for this viewer. */
   readonly queueActionsEnabled?: boolean;
+  /**
+   * Set when this viewer controls the computer the chat runs on: a row that
+   * computer holds after a restart can only be sent there (CAN-7947).
+   */
+  readonly queuedHeldOn?: QueuedMessageHeldOn;
   /**
    * True when the host queues a send whenever an earlier queue row is pending,
    * even if no turn is currently active. Such sends must not create an
@@ -322,6 +333,7 @@ export function ChatPanel({
   onStop,
   onCancelQueuedMessage,
   queueActionsEnabled = true,
+  queuedHeldOn,
   queuesSendsBehindPendingMessages = false,
   providerType,
   appIcon,
@@ -631,6 +643,23 @@ export function ChatPanel({
     }
   };
 
+  /**
+   * A queued row's steer, Run now or cancel: one the host refuses, such as
+   * for a row that's gone, shows its reason as the queue's notice, as a
+   * refused edit does (CAN-8532).
+   */
+  const runQueueAction = (command: () => Promise<unknown>): void => {
+    void Promise.resolve()
+      .then(command)
+      .catch((error: unknown) => {
+        setQueueEditNotice(
+          error instanceof Error && error.message !== ''
+            ? error.message
+            : QUEUE_ACTION_REFUSED_NOTICE,
+        );
+      });
+  };
+
   const saveEditingQueueEntry = (text: string): void => {
     const editing = editingQueueEntryRef.current;
     if (!editing || editingQueueEntry?.id !== editing.entry.id) return;
@@ -803,6 +832,10 @@ export function ChatPanel({
     onRunNow?: () => void;
   } => {
     const forceKind = queuedMessageForceKind(message);
+    const heldElsewhere = queuedMessageHeldElsewhereReason(
+      message.waitingReason,
+      queuedHeldOn,
+    );
     // A force-locked row (a rebound delivery the host may already have sent)
     // must not offer to send it again; hosts without the lock use the edit lock.
     // A held row gets no send callback: its Retry renders disabled until the
@@ -810,14 +843,16 @@ export function ChatPanel({
     const forceQueuedMessage =
       queueActionsEnabled &&
       queueTarget &&
+      heldElsewhere === undefined &&
       message.retryBlockedReason === undefined &&
       !(message.forceLocked ?? message.editLocked)
-        ? (): void => {
-            void client.command('chat.queue.force', {
-              ...queueTarget,
-              entryId: message.id,
-            });
-          }
+        ? (): void =>
+            runQueueAction(() =>
+              client.command('chat.queue.force', {
+                ...queueTarget,
+                entryId: message.id,
+              }),
+            )
         : undefined;
     return {
       onSteer:
@@ -827,21 +862,24 @@ export function ChatPanel({
         message.canSteer === true &&
         message.retryBlockedReason === undefined &&
         !message.editLocked
-          ? (): void => {
-              void client.command('chat.queue.steer', {
-                ...queueTarget,
-                entryId: message.id,
-              });
-            }
+          ? (): void =>
+              runQueueAction(() =>
+                client.command('chat.queue.steer', {
+                  ...queueTarget,
+                  entryId: message.id,
+                }),
+              )
           : undefined,
       onCancel: queueActionsEnabled
         ? (): void => {
             if (onCancelQueuedMessage?.(message.id)) return;
             if (!queueTarget) return;
-            void client.command('chat.queue.cancel', {
-              ...queueTarget,
-              entryId: message.id,
-            });
+            runQueueAction(() =>
+              client.command('chat.queue.cancel', {
+                ...queueTarget,
+                entryId: message.id,
+              }),
+            );
           }
         : undefined,
       onEdit:
@@ -893,6 +931,7 @@ export function ChatPanel({
         onRetry={actions.onRetry}
         onRunNow={actions.onRunNow}
         turnPhase={message.turnPhase}
+        {...(queuedHeldOn ? { heldOn: queuedHeldOn } : {})}
       />
     );
   };
@@ -925,6 +964,11 @@ export function ChatPanel({
             const message = compactRows.find((row) => row.id === id);
             if (!message) return null;
             const actions = queuedEntryActions(message);
+            const heldElsewhere = queuedMessageHeldElsewhereReason(
+              message.waitingReason,
+              queuedHeldOn,
+              composerWorkDrawer ? 'drawer' : 'tray',
+            );
             const subagentReference = splitSubagentReference(message.text);
             return (
               <QueuedMessageRow
@@ -959,11 +1003,18 @@ export function ChatPanel({
                   message.waitingReason ? (
                     <QueuedMessageReason
                       waitingReason={message.waitingReason}
+                      {...(message.heldRemoteSenderLabel
+                        ? { senderLabel: message.heldRemoteSenderLabel }
+                        : {})}
+                      {...(queuedHeldOn ? { heldOn: queuedHeldOn } : {})}
                       layout="inline"
                     />
                   ) : undefined
                 }
-                forceKind={queuedMessageForceKind(message)}
+                forceKind={
+                  heldElsewhere ? 'run-now' : queuedMessageForceKind(message)
+                }
+                interruptUnavailableReason={heldElsewhere}
                 onEdit={actions.onEdit}
                 onSteer={actions.onSteer}
                 steerBlockedByCapabilityChange={

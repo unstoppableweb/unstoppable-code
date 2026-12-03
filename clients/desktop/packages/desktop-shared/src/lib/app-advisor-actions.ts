@@ -1238,10 +1238,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'claude workers',
         'terminal mode',
         'worker terminals',
-        'kanban',
-        'kanban board',
-        'worktree board',
-        'board view',
         'feed',
         'ledger feed',
         'ledger entries',
@@ -1249,7 +1245,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'more menu',
         'sidebar more menu',
         'account menu',
-        'overview',
         'remote control',
         'cloud sync',
         'audit trail',
@@ -4081,7 +4076,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'workspace.create_multi_repo',
       category: 'workspace',
       summary:
-        'Create an empty multi-repo project in the selected Personal or organization context and open its repository settings.',
+        'Create an empty multi-repo project in the selected Personal or organization context.',
       fields: [
         field(
           'name',
@@ -4105,9 +4100,51 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'Wait for selected-context hydration. Creation uses the captured context and refuses a context change before mutation; it never switches context or falls back to Personal after an organization failure.',
         'Personal creation remains available when organization projects are disabled. Organization creation requires the organization-project flag and member Code eligibility; existing organization repository restrictions still apply.',
         `Each member can have up to ${MEMBER_ORG_PROJECT_LIMIT} private projects per organization.`,
-        "Success opens project settings on Repositories. state: 'created' with settingsOpened: false still means creation succeeded; open settings manually instead of creating again.",
+        'Creation from chat does not open the project, so the person keeps their current view; the new project appears in the project list. Add its repositories with workspace.add_repo.',
         "state: 'setup-failed' means creation partially completed. Use Try again in the existing Add project dialog; do not use org_project.setup_start or create another project as recovery.",
         'After a transport error, inspect workspace.list before retrying: creation is not idempotent and may already have completed.',
+      ],
+    },
+    {
+      type: 'workspace.create_code_project',
+      category: 'workspace',
+      summary:
+        'Create a Personal Code project without the Add project dialog: a new empty git repository, or a git repository folder the person named.',
+      fields: [
+        field(
+          'name',
+          'string',
+          true,
+          `Project name, 1 to ${ORG_PROJECT_LIMITS.nameLength} characters after trimming. A folder keeps its own folder name.`,
+        ),
+        field(
+          'folderPath',
+          'string',
+          false,
+          "Absolute path of an existing git repository folder the person named, used in place; the app adds its project file canopy.json when the folder has none. Omit to start a new empty repository in the app's projects folder.",
+        ),
+      ],
+      example: { type: 'workspace.create_code_project', name: 'Acme' },
+      keywords: [
+        'create',
+        'new',
+        'start',
+        'code',
+        'project',
+        'repository',
+        'repo',
+        'git',
+        'app',
+        'personal',
+        'folder',
+        'add project',
+      ],
+      notes: [
+        'Only while Personal is selected. In an organization, use org_project.create_code; to create a Personal project there, switch first with workspace_context.switch. It never switches the context.',
+        'A new repository always gets a new empty folder: when the name is taken, a fresh folder name is picked. Existing folders are used only when named in folderPath and must be git repositories. They are used in place: nothing is copied or overwritten, but the app adds its project file canopy.json when the folder has none, so never say the folder was left unchanged.',
+        'A folderPath that is already a Personal project returns that project with alreadyAdded: true instead of adding it again.',
+        "Returns workspaceId, the project ID that worktree.create takes to start work in it; then start the work's chat with projects.create_task_chat. Creation does not open the project, so the person keeps their current view.",
+        'After a transport error, inspect workspace.list before retrying: a new repository is not idempotent and may already have been created.',
       ],
     },
     {
@@ -4403,7 +4440,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       category: 'workspace',
       requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
-        'Create your own private Cowork project in the selected organization and open it.',
+        'Create your own private Cowork project in the selected organization.',
       fields: [
         field(
           'name',
@@ -4427,6 +4464,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'Only available while an organization context is selected; to create a Personal project, switch to Personal first with workspace_context.switch.',
         `Each member can have up to ${MEMBER_ORG_PROJECT_LIMIT} private projects per organization.`,
         'Creates an app-managed folder; attaching an existing folder or a Blueprint is only available in the Add project dialog.',
+        'Creation from chat does not open the project, so the person keeps their current view; the new project appears in the project list.',
       ],
     },
     {
@@ -4434,7 +4472,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       category: 'workspace',
       requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
-        'Create your own private Code project in the selected organization, from a git repository folder or as a new empty repository, and open it.',
+        'Create your own private Code project in the selected organization, from a git repository folder or as a new empty repository.',
       fields: [
         field(
           'name',
@@ -4469,6 +4507,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'A folder is used in place and never copied. When its repository already belongs to an organization project you can use, the folder is linked to that project and no new project is created.',
         'A folder that is already a Personal project moves to the organization; it can be moved back to Personal.',
         'The folder must be the top folder of one git repository. A folder without git is refused; add it as a Cowork project from the Add project dialog instead.',
+        'Creation from chat does not open the project, so the person keeps their current view; the new project appears in the project list.',
       ],
     },
     {
@@ -5808,7 +5847,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'project readiness',
       ],
       notes: [
-        'When the Overview page is switched on in Settings → Labs, navigation.go_to_page with page "overview" opens the same readiness overview the user sees.',
         'The result omits fixPrompt. Use workspace.start_readiness_fix with the returned issueCode and optional repoId to launch the canonical fix safely.',
       ],
     },
@@ -10814,8 +10852,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
 const PAGES_REQUIRING_AVAILABILITY: ReadonlySet<NavigationPage> =
   new Set<NavigationPage>([
     // Labs page experiments, off by default (CAN-3678).
-    'overview',
-    'kanban',
     'statistics',
     'audit',
     'workers',

@@ -17,9 +17,13 @@ import {
   ORCHESTRATOR_AGENT_NAME,
   ORCHESTRATOR_LABEL,
 } from '@canopy/protocol';
-import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  isSavedWorktreeReference,
+  worktreeSavedReferencesOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotId,
   isBotProjectId,
@@ -29,9 +33,11 @@ import {
 import { validateId } from '../lib/validation';
 import { isRecord } from '../lib/type-guards';
 import { isCurrentBotPrimary } from '../bots/primary-chat';
+import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 
 export type AgentSenderContextErrorCode =
   | 'not_found'
+  | 'agent_origin_unavailable'
   | 'owner_boundary'
   | 'target_not_ready'
   | 'owner_context_unavailable'
@@ -55,6 +61,13 @@ export function isAgentSenderContextError(
   error: unknown,
 ): error is AgentSenderContextError {
   return error instanceof AgentSenderContextError;
+}
+
+export function workflowSteerPendingError(): AgentSenderContextError {
+  return new AgentSenderContextError(
+    'owner_context_unavailable',
+    "This workflow's steer hasn't settled yet. Try again.",
+  );
 }
 
 export interface AgentSenderRuntimeSource {
@@ -193,7 +206,7 @@ function sameOwner(
   return true;
 }
 
-function sameSender(
+export function sameSender(
   left: ChatAgentSentInfo['sender'],
   right: ChatAgentSentInfo['sender'],
 ): boolean {
@@ -356,9 +369,37 @@ function getChatTitle(tabs: ChatTabsFile, chatId: string): string | null {
   }).slice(0, 256);
 }
 
+type SenderLookupOptions = { pipelineOrigin: true };
+
+async function resolveSenderWorkEntry(
+  source: AgentSenderRuntimeSource,
+  missingEntryMessage: string,
+  options?: SenderLookupOptions,
+): Promise<{ entryId: string | null; archivedInEntryId: string | null }> {
+  const { listWorkEntryIds, resolveWorkEntryForChat } =
+    await import('../lib/cowork-work-entries');
+  if (options?.pipelineOrigin) {
+    try {
+      return await resolveWorkEntryForChat(source.projectId, source.chatId, {
+        requireRegisteredEntry: source.worktreeId,
+      });
+    } catch {
+      throw refused(
+        'owner_context_unavailable',
+        'The workflow author’s task registry could not be checked.',
+      );
+    }
+  }
+  const entryIds = await listWorkEntryIds(source.projectId);
+  if (!entryIds.includes(source.worktreeId))
+    throw refused('not_found', missingEntryMessage);
+  return resolveWorkEntryForChat(source.projectId, source.chatId);
+}
+
 async function resolveBotSender(
   source: AgentSenderRuntimeSource,
   botId: BotId,
+  options?: SenderLookupOptions,
 ): Promise<ResolvedSender> {
   if (
     // Default Bot only: its legacy global slot isn't a writable sender chat.
@@ -370,22 +411,45 @@ async function resolveBotSender(
       'Legacy Orchestrator chats cannot send messages.',
     );
   }
-  const { listWorkEntryIds, resolveWorkEntryForChat } =
-    await import('../lib/cowork-work-entries');
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
   // Home holds only the Bot's current Primary (BOTS-20 slice 3).
-  const botHome = isCurrentBotPrimary(botId, source.worktreeId, source.chatId);
-  if (!botHome) {
-    const entryIds = await listWorkEntryIds(source.projectId);
-    if (!entryIds.includes(source.worktreeId)) {
+  const workflowHome =
+    options?.pipelineOrigin && source.worktreeId === BOT_PRIMARY_SCOPE_ID;
+  if (workflowHome) {
+    const { getBotRegistryStore, readBotRegistryLoadState } =
+      await import('../bots/registry-store');
+    const saved = await readBotRegistryLoadState(getBotRegistryStore(), botId, {
+      readOnly: true,
+    }).catch(() => null);
+    if (
+      !saved ||
+      saved.status === 'unreadable' ||
+      saved.status === 'unsupported'
+    )
+      throw refused(
+        'owner_context_unavailable',
+        'The workflow author’s chat could not be checked.',
+      );
+    if (
+      saved.record?.primaryChatId !== source.chatId ||
+      saved.record.deletedAt !== null
+    )
       throw refused(
         'not_found',
-        'The Orchestrator sender task no longer exists.',
+        'The Orchestrator sender chat is not current.',
       );
-    }
-    const chatOwner = await resolveWorkEntryForChat(
-      source.projectId,
-      source.chatId,
+  }
+  const botHome = isCurrentBotPrimary(botId, source.worktreeId, source.chatId);
+  if (!botHome) {
+    if (workflowHome)
+      throw refused(
+        'authorization_conflict',
+        'The Orchestrator sender chat cannot be verified.',
+      );
+    const chatOwner = await resolveSenderWorkEntry(
+      source,
+      'The Orchestrator sender task no longer exists.',
+      options,
     );
     if (
       chatOwner.entryId !== source.worktreeId ||
@@ -424,6 +488,7 @@ async function resolveBotSender(
 
 async function resolveProjectSender(
   source: AgentSenderRuntimeSource,
+  options?: SenderLookupOptions,
 ): Promise<ResolvedSender> {
   const { resolveBackgroundWorkspaceTarget } =
     await import('../services/background-execution-context');
@@ -441,15 +506,10 @@ async function resolveProjectSender(
   let currentWorktreeId = source.worktreeId;
 
   if (projectType === 'cowork') {
-    const { listWorkEntryIds, resolveWorkEntryForChat } =
-      await import('../lib/cowork-work-entries');
-    const entryIds = await listWorkEntryIds(source.projectId);
-    if (!entryIds.includes(source.worktreeId)) {
-      throw refused('not_found', 'The sender Work Entry no longer exists.');
-    }
-    const chatOwner = await resolveWorkEntryForChat(
-      source.projectId,
-      source.chatId,
+    const chatOwner = await resolveSenderWorkEntry(
+      source,
+      'The sender Work Entry no longer exists.',
+      options,
     );
     if (
       chatOwner.entryId !== source.worktreeId ||
@@ -461,6 +521,12 @@ async function resolveProjectSender(
     const { readWorkspaceWorktreesDetailed } =
       await import('../lib/workspace-persistence');
     const worktrees = await readWorkspaceWorktreesDetailed(source.projectId);
+    if (options?.pipelineOrigin && worktrees.authority !== 'ok') {
+      throw refused(
+        'owner_context_unavailable',
+        'The workflow author’s task list could not be checked.',
+      );
+    }
     const worktree =
       worktrees.authority === 'ok'
         ? worktrees.worktrees.find((candidate) =>
@@ -526,11 +592,12 @@ async function resolveProjectSender(
 
 async function resolveSender(
   source: AgentSenderRuntimeSource,
+  options?: SenderLookupOptions,
 ): Promise<ResolvedSender> {
   validateSource(source);
   const botId = botIdForProjectId(source.projectId);
-  if (botId) return resolveBotSender(source, botId);
-  return resolveProjectSender(source);
+  if (botId) return resolveBotSender(source, botId, options);
+  return resolveProjectSender(source, options);
 }
 
 async function ensureAppAdvisorAccess(resolved: ResolvedSender): Promise<void> {
@@ -713,17 +780,60 @@ export function changesAuthority(override: ChatSendTurnOverride): boolean {
  * for a project agent, still have the run's owner. Orchestrator has no owner;
  * the run's owner alone bounds what it reaches.
  */
+async function assertPipelineAuthorOwner(
+  origin: AgentSenderRuntimeSource,
+  owner: ProjectOwnerContext,
+): Promise<void> {
+  if (isBotProjectId(origin.projectId)) return;
+  const { isMissingProjectTarget, resolveProjectSavedOwner } =
+    await import('../lib/project-owner');
+  const target = {
+    projectId: origin.projectId,
+    worktreeId: origin.worktreeId,
+  };
+  const saved = await resolveProjectSavedOwner(target);
+  if (saved.kind === 'unknown' && !(await isMissingProjectTarget(target)))
+    throw refused(
+      'owner_context_unavailable',
+      'The sender project owner could not be verified.',
+    );
+  if (
+    saved.kind === 'unknown' ||
+    saved.kind === 'none' ||
+    !sameOwner(saved, owner)
+  )
+    throw refused(
+      'authorization_conflict',
+      'The agent that started this run no longer has its owner.',
+    );
+}
+
 async function resolvePipelineAgentOrigin(
   origin: AgentSenderRuntimeSource,
   owner: ProjectOwnerContext,
   targetProjectId: string,
 ): Promise<AgentSenderRuntimeSource> {
+  await assertPipelineAuthorOwner(origin, owner);
   let agent: ResolvedSender;
   try {
-    agent = await resolveSender(origin);
+    agent = await resolveSender(origin, { pipelineOrigin: true });
   } catch (error) {
-    if (isAgentSenderContextError(error) && error.code === 'not_found')
+    if (
+      isAgentSenderContextError(error) &&
+      error.code === 'owner_context_unavailable'
+    )
       throw error;
+    if (isAgentSenderContextError(error) && error.code === 'not_found') {
+      await assertPipelineAuthorOwner(origin, owner);
+      const author = isBotProjectId(origin.projectId)
+        ? `${ORCHESTRATOR_LABEL} chat`
+        : 'chat';
+      // Match the recovery guidance on the workflow's schedule editor.
+      throw refused(
+        'agent_origin_unavailable',
+        `The ${author} that set up this workflow was archived or removed, so its runs can't act for it any more. Duplicate the workflow to run it as yours.`,
+      );
+    }
     throw refused(
       'authorization_conflict',
       'The agent that started this run could not be verified.',
@@ -748,6 +858,80 @@ export async function revalidatePipelineAgentOrigin(
   targetProjectId: string,
 ): Promise<void> {
   await resolvePipelineAgentOrigin(origin, owner, targetProjectId);
+}
+
+/** A missing target can also be the workflow's own author chat. */
+export async function revalidatePipelineAuthorTarget(
+  source: PipelineSenderSource,
+  target: ({ projectId: string } | { botId: string }) & {
+    taskId: string;
+    chatId?: string;
+  },
+  authorize?: () => Promise<void>,
+): Promise<boolean> {
+  const origin = source.agentOrigin;
+  if (!origin || target.chatId !== origin.chatId) return false;
+  const targetProjectId =
+    'projectId' in target
+      ? target.projectId
+      : isBotId(target.botId)
+        ? projectIdForBotId(target.botId)
+        : undefined;
+  if (
+    !targetProjectId ||
+    resolveCoworkWorkspaceId(targetProjectId) !==
+      resolveCoworkWorkspaceId(origin.projectId)
+  )
+    return false;
+  if (isBotProjectId(targetProjectId) && target.taskId !== origin.worktreeId)
+    return false;
+  await authorize?.();
+  if (
+    target.taskId !== origin.worktreeId &&
+    !isSavedWorktreeReference(
+      targetProjectId,
+      target.taskId,
+      origin.worktreeId,
+    ) &&
+    !isSavedWorktreeReference(
+      targetProjectId,
+      origin.worktreeId,
+      target.taskId,
+    ) &&
+    !(await archivedAuthorTaskMatches(
+      targetProjectId,
+      origin.worktreeId,
+      target.taskId,
+    ))
+  )
+    return false;
+  await revalidatePipelineAgentOrigin(origin, source.owner, targetProjectId);
+  return true;
+}
+
+async function archivedAuthorTaskMatches(
+  projectId: string,
+  authorTaskId: string,
+  targetTaskId: string,
+): Promise<boolean> {
+  const { listArchivedContainerManifestsStrict } =
+    await import('../lib/archived-containers');
+  const manifests = await listArchivedContainerManifestsStrict(projectId).catch(
+    () => {
+      throw refused(
+        'owner_context_unavailable',
+        'The workflow author’s archived task could not be checked.',
+      );
+    },
+  );
+  return manifests.some((manifest) => {
+    if (manifest.kind !== 'worktree' || !manifest.originalWorktree)
+      return false;
+    const references = worktreeSavedReferencesOfRow(manifest.originalWorktree);
+    return (
+      references.includes(authorTaskId) && references.includes(targetTaskId)
+    );
+  });
 }
 
 /**
@@ -840,6 +1024,19 @@ function provenanceAgentOrigin(
   evidence: AgentSenderProvenance,
 ): AgentSenderRuntimeSource | undefined {
   return 'agentOrigin' in evidence ? evidence.agentOrigin : undefined;
+}
+
+/** An accepted workflow prompt can wait for the author's context to recover. */
+export function isWorkflowAuthorLookupUnavailable(
+  error: AgentSenderContextError,
+  request: ChatSendMessageRequest,
+): boolean {
+  const evidence = request.agentSenderProvenance;
+  return (
+    error.code === 'owner_context_unavailable' &&
+    evidence !== undefined &&
+    provenanceAgentOrigin(evidence) !== undefined
+  );
 }
 
 /**

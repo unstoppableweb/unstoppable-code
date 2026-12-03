@@ -36,6 +36,7 @@ import {
   readDetectedPlans,
   updateDetectedPlan,
 } from '../lib/detected-plan-persistence';
+import { readDetectedPlansInDaemon } from '../lib/daemon-plan-detected-route';
 import { matchCandidatePaths } from '../lib/detected-plan-matcher';
 import { getWorkspaceWorktreeDir } from '../lib/paths';
 import { resolveWorktreePlanDetectionRules } from '../lib/plan-detection-config';
@@ -417,7 +418,7 @@ export const desktopPlanOperations: DesktopPlanOperations = {
 
   async detectedList(request) {
     validateScope(request);
-    return readDetectedPlans(request.projectId, request.worktreeId);
+    return readDetectedPlansInDaemon(request.projectId, request.worktreeId);
   },
 
   async detectedScan(request) {

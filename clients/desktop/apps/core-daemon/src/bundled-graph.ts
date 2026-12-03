@@ -442,6 +442,8 @@ export function daemonWorkerCaller(
     interfaceKind: 'daemon',
     grants: [
       'worker.filesystem.read',
+      // CAN-4730 E2-4: and the fenced writes its interface callers hold.
+      'worker.filesystem.write',
       // CAN-4729: and the Git reads its interface callers hold.
       WORKER_GIT_GRANTS.read,
       // CAN-5088: the owning core forwards interface terminal calls.
@@ -508,6 +510,8 @@ interface DaemonCoreOptions {
   readonly windowAdmission?: RuntimeModule;
   /** `core.integration.cloudAccount.*` once account authority is selected (CAN-6997). */
   readonly cloudAccount?: RuntimeModule;
+  /** `core.plan.detected.list` over the data root, bundled or split. */
+  readonly planDetected?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
   /** Extra core services; tests use one to drive health-change events. */
   readonly services?: readonly RuntimeService[];
@@ -597,6 +601,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.mutationFence ? [options.mutationFence] : []),
     ...(options.windowAdmission ? [options.windowAdmission] : []),
     ...(options.cloudAccount ? [options.cloudAccount] : []),
+    ...(options.planDetected ? [options.planDetected] : []),
   ];
 }
 

@@ -2,8 +2,7 @@ import type { WorkspaceReadinessIssue } from '@canopy/desktop-shared/types';
 
 /**
  * Stable identity for a readiness issue within one workspace, shared by the
- * Getting started advanced queue and the Overview table
- * (`WorkspaceReadinessOverview`) so their derivations cannot drift. Not unique
+ * readiness surfaces so their derivations cannot drift. Not unique
  * across workspaces — callers tracking cross-workspace state must prefix it
  * with the workspace id.
  *

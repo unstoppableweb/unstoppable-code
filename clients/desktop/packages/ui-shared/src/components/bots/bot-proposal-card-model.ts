@@ -15,10 +15,22 @@ export type BotProposalCardRefusal =
   | 'unknown_project'
   | 'default_bot_protected'
   | 'invalid_input'
-  | 'chat_archived';
+  | 'chat_archived'
+  | 'instructions_changed'
+  | 'instructions_too_long';
+
+/** An instructions change: what it adds, replaces or removes (CAN-8696). */
+export type BotProposalCardInstructionsEdit =
+  | { readonly op: 'append'; readonly text: string }
+  | {
+      readonly op: 'replace';
+      readonly find: string;
+      readonly replaceWith: string;
+    }
+  | { readonly op: 'remove'; readonly find: string };
 
 export interface BotProposalCardSource {
-  readonly kind: 'create' | 'update';
+  readonly kind: 'create' | 'update' | 'instructions';
   readonly state: 'open' | 'accepted' | 'declined' | 'expired';
   readonly botName: string | null;
   readonly name?: string;
@@ -28,15 +40,36 @@ export interface BotProposalCardSource {
   readonly pinsRemoved: readonly string[];
   readonly showInSidebar?: boolean;
   readonly pinnedToTop?: boolean;
+  readonly instructions?: string;
+  readonly instructionsEdit?: BotProposalCardInstructionsEdit;
   readonly expiresAt: string;
   readonly acceptInterrupted: boolean;
   readonly refusal: BotProposalCardRefusal | null;
+  /**
+   * CAN-8702: applied at once because the person chose not to be asked
+   * again about this Bot's pin and sidebar changes.
+   */
+  readonly appliedWithoutAsking?: boolean;
+  /**
+   * CAN-8702: the changed Bot never takes "Don't ask again" (the default
+   * Bot), so the card shows no checkbox.
+   */
+  readonly noStandingChoice?: boolean;
 }
 
 /** The card's own pending answer and the last failure not about the proposal. */
 export interface BotProposalCardLocal {
   readonly pending: 'accept' | 'decline' | null;
   readonly error: 'try_again' | 'outcome_unknown' | 'unavailable' | null;
+  /** CAN-8702: the "Don't ask again" checkbox, sent with Apply. */
+  readonly dontAskAgain?: boolean;
+}
+
+/** The "Don't ask again" checkbox of a pins and sidebar card (CAN-8702). */
+export interface BotProposalCardDontAskAgain {
+  readonly label: string;
+  readonly checked: boolean;
+  readonly disabled: boolean;
 }
 
 export type BotProposalCardPhase =
@@ -67,11 +100,23 @@ export interface BotProposalCardModel {
   readonly title: string;
   readonly glyph: BotGlyph | null;
   readonly rows: readonly BotProposalCardRow[];
+  /**
+   * A new Bot's description, shown as one plain line under its name without
+   * a label (CAN-8707); null for changes to an existing Bot, which keep a
+   * labelled Description row.
+   */
+  readonly summary: string | null;
   /** One sentence about the state; null while the proposal waits. */
   readonly message: string | null;
   readonly intent: 'neutral' | 'attention' | 'positive';
   /** Alternatives first, the primary last. Empty once answered. */
   readonly actions: readonly BotProposalCardAction[];
+  /**
+   * Shown with Apply on a card that only changes pins or sidebar placement
+   * (CAN-8702); null on every other card, on the default Bot's, and once it
+   * is answered.
+   */
+  readonly dontAskAgain: BotProposalCardDontAskAgain | null;
 }
 
 export const BOT_PROPOSAL_CARD_LABELS = {
@@ -82,7 +127,33 @@ export const BOT_PROPOSAL_CARD_LABELS = {
   notNow: 'Not now',
   tryAgain: 'Try again',
   tryingAgain: 'Trying again…',
+  // CAN-8702: Sergii's wording on the ticket.
+  dontAskAgain: "Don't ask again for pin and sidebar changes",
+  appliedWithoutAsking:
+    'Changes applied without asking. You can turn this off in Bot settings.',
+  placementChangedMeanwhile:
+    'This Bot changed while the changes were being applied. Apply them again.',
 } as const;
+
+/**
+ * Whether a card only changes an existing Bot's pins or sidebar placement
+ * (CAN-8702): it applies over the Bot as it is now and offers "Don't ask
+ * again". A new name, description or avatar keeps the usual card.
+ */
+export function isBotProposalCardPlacementOnly(
+  source: BotProposalCardSource,
+): boolean {
+  return (
+    source.kind === 'update' &&
+    source.name === undefined &&
+    source.description === undefined &&
+    source.glyph === undefined &&
+    (source.pinsAdded.length > 0 ||
+      source.pinsRemoved.length > 0 ||
+      source.showInSidebar !== undefined ||
+      source.pinnedToTop !== undefined)
+  );
+}
 
 const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
   name_conflict:
@@ -96,7 +167,40 @@ const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
   invalid_input: "This proposal can't be applied. Ask for a new proposal.",
   chat_archived:
     "This chat is archived, so the proposal can't be used. Ask again in an open chat.",
+  instructions_changed:
+    "The Bot's instructions changed after the proposal was made, so it can't be applied as written. Ask for a new proposal.",
+  instructions_too_long:
+    'This change would make the instructions longer than 200,000 characters. Ask for a shorter change.',
 };
+
+/**
+ * Longest instructions text a card row shows; the rest is cut with an
+ * ellipsis. Bot settings shows the instructions in full.
+ */
+export const BOT_PROPOSAL_CARD_TEXT_PREVIEW = 400;
+
+function preview(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length <= BOT_PROPOSAL_CARD_TEXT_PREVIEW
+    ? trimmed
+    : `${trimmed.slice(0, BOT_PROPOSAL_CARD_TEXT_PREVIEW).trimEnd()}…`;
+}
+
+function instructionRows(
+  edit: BotProposalCardInstructionsEdit,
+): BotProposalCardRow[] {
+  switch (edit.op) {
+    case 'append':
+      return [{ label: 'Add to instructions', value: preview(edit.text) }];
+    case 'replace':
+      return [
+        { label: 'Replace', value: preview(edit.find) },
+        { label: 'With', value: preview(edit.replaceWith) },
+      ];
+    case 'remove':
+      return [{ label: 'Remove from instructions', value: preview(edit.find) }];
+  }
+}
 
 /** Refusals another click can get past once the person fixes the cause. */
 const RETRYABLE_REFUSALS: ReadonlySet<BotProposalCardRefusal> = new Set([
@@ -110,14 +214,21 @@ function placement(source: BotProposalCardSource): string | null {
   if (source.showInSidebar === false) parts.push('Hide from the sidebar');
   if (source.pinnedToTop === true) parts.push('keep at the top');
   if (source.pinnedToTop === false) parts.push('not at the top');
-  return parts.length === 0 ? null : parts.join(', ');
+  if (parts.length === 0) return null;
+  const value = parts.join(', ');
+  return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
 }
 
 function rows(source: BotProposalCardSource): BotProposalCardRow[] {
+  if (source.kind === 'instructions')
+    return source.instructionsEdit === undefined
+      ? []
+      : instructionRows(source.instructionsEdit);
   const result: BotProposalCardRow[] = [];
   if (source.kind === 'update' && source.name !== undefined)
     result.push({ label: 'New name', value: source.name });
-  if (source.description !== undefined)
+  // A new Bot's description is the card's summary line, not a row.
+  if (source.kind === 'update' && source.description !== undefined)
     result.push({
       label: 'Description',
       value:
@@ -134,8 +245,22 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
     });
   if (source.pinsRemoved.length > 0)
     result.push({ label: 'Unpin from', value: source.pinsRemoved.join(', ') });
-  const sidebar = placement(source);
+  // A new Bot shows in the sidebar, not at the top, unless asked otherwise;
+  // that default needs no row (CAN-8707).
+  const defaultPlacement =
+    source.kind === 'create' &&
+    source.showInSidebar !== false &&
+    source.pinnedToTop !== true;
+  const sidebar = defaultPlacement ? null : placement(source);
   if (sidebar !== null) result.push({ label: 'Sidebar', value: sidebar });
+  if (source.kind === 'create' && source.instructions !== undefined)
+    result.push({
+      label: 'Instructions',
+      value:
+        source.instructions.trim() === ''
+          ? 'No instructions'
+          : preview(source.instructions),
+    });
   return result;
 }
 
@@ -167,9 +292,22 @@ export function deriveBotProposalCardModel(
 ): BotProposalCardModel {
   const create = source.kind === 'create';
   const phase = phaseOf(source, local, nowMs);
+  const placementOnly = isBotProposalCardPlacementOnly(source);
+  const dontAskAgain = (
+    disabled: boolean,
+  ): BotProposalCardDontAskAgain | null =>
+    placementOnly && source.noStandingChoice !== true
+      ? {
+          label: BOT_PROPOSAL_CARD_LABELS.dontAskAgain,
+          checked: local.dontAskAgain === true,
+          disabled,
+        }
+      : null;
   const title = create
     ? (source.name ?? 'Bot proposal')
-    : `Changes to ${source.botName ?? 'a Bot'}`;
+    : source.kind === 'instructions'
+      ? `Instructions for ${source.botName ?? 'a Bot'}`
+      : `Changes to ${source.botName ?? 'a Bot'}`;
   const primary = (
     busy: boolean,
     disabled: boolean,
@@ -196,6 +334,12 @@ export function deriveBotProposalCardModel(
     title,
     glyph: create ? (source.glyph ?? { kind: 'default' }) : null,
     rows: rows(source),
+    summary:
+      create &&
+      typeof source.description === 'string' &&
+      source.description.trim() !== ''
+        ? source.description.trim()
+        : null,
   } as const;
   switch (phase) {
     case 'accepting':
@@ -215,6 +359,10 @@ export function deriveBotProposalCardModel(
                 },
               ]
             : [notNow(true), primary(true, true)],
+        dontAskAgain:
+          source.acceptInterrupted || local.error === 'outcome_unknown'
+            ? null
+            : dontAskAgain(true),
       };
     case 'declining':
       return {
@@ -222,13 +370,19 @@ export function deriveBotProposalCardModel(
         message: null,
         intent: 'neutral',
         actions: [notNow(true), primary(false, true)],
+        dontAskAgain: dontAskAgain(true),
       };
     case 'accepted':
       return {
         ...base,
-        message: create ? 'Bot created.' : 'Changes applied.',
+        message: create
+          ? 'Bot created.'
+          : source.appliedWithoutAsking === true
+            ? BOT_PROPOSAL_CARD_LABELS.appliedWithoutAsking
+            : 'Changes applied.',
         intent: 'positive',
         actions: [],
+        dontAskAgain: null,
       };
     case 'declined':
       return {
@@ -238,6 +392,7 @@ export function deriveBotProposalCardModel(
           : 'You chose Not now. Nothing changed.',
         intent: 'neutral',
         actions: [],
+        dontAskAgain: null,
       };
     case 'expired':
       return {
@@ -245,6 +400,7 @@ export function deriveBotProposalCardModel(
         message: 'This proposal expired. Ask again for a new one.',
         intent: 'neutral',
         actions: [],
+        dontAskAgain: null,
       };
     case 'unavailable':
       return {
@@ -252,6 +408,7 @@ export function deriveBotProposalCardModel(
         message: "This proposal can't be answered here.",
         intent: 'neutral',
         actions: [],
+        dontAskAgain: null,
       };
     case 'outcome_unknown':
       return {
@@ -268,19 +425,28 @@ export function deriveBotProposalCardModel(
             busy: false,
           },
         ],
+        dontAskAgain: null,
       };
     case 'refused': {
       const refusal = source.refusal ?? 'invalid_input';
       const closed = source.state !== 'open';
+      // A pins and sidebar change rereads the Bot on every Apply, so a Bot
+      // that changed during the last one can take the next (CAN-8702).
+      const placementRetry = placementOnly && refusal === 'revision_conflict';
+      const retry =
+        !closed && (placementRetry || RETRYABLE_REFUSALS.has(refusal));
       return {
         ...base,
-        message: REFUSAL_MESSAGES[refusal],
+        message: placementRetry
+          ? BOT_PROPOSAL_CARD_LABELS.placementChangedMeanwhile
+          : REFUSAL_MESSAGES[refusal],
         intent: 'attention',
         actions: closed
           ? []
-          : RETRYABLE_REFUSALS.has(refusal)
+          : retry
             ? [notNow(false), primary(false, false)]
             : [notNow(false)],
+        dontAskAgain: retry ? dontAskAgain(false) : null,
       };
     }
     case 'open':
@@ -292,6 +458,7 @@ export function deriveBotProposalCardModel(
             : null,
         intent: local.error === 'try_again' ? 'attention' : 'neutral',
         actions: [notNow(false), primary(false, false)],
+        dontAskAgain: dontAskAgain(false),
       };
   }
 }

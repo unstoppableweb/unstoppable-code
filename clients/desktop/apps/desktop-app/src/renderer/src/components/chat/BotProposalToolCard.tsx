@@ -79,29 +79,53 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
     (answer: 'accept' | 'decline'): void => {
       if (localChat === undefined || sending.current) return;
       sending.current = true;
-      setLocal((current) => ({ pending: answer, error: current.error }));
+      setLocal((current) => ({ ...current, pending: answer }));
+      // CAN-8702: the checkbox goes only with Apply; main allows it only for
+      // a pins and sidebar change.
       window.api.botProposals
-        .answer({ chatId: localChat, proposalId, answer })
+        .answer(
+          answer === 'accept'
+            ? {
+                chatId: localChat,
+                proposalId,
+                answer,
+                dontAskAgain: local.dontAskAgain === true,
+              }
+            : { chatId: localChat, proposalId, answer },
+        )
         .then((result: BotProposalAnswerResponse) => {
           if (result.view !== null) setView(result.view);
-          setLocal({ pending: null, error: result.error });
+          setLocal((current) => ({
+            ...current,
+            pending: null,
+            error: result.error,
+          }));
         })
         .catch((error: unknown) => {
           reportClientAppError(error);
-          setLocal({ pending: null, error: 'try_again' });
+          setLocal((current) => ({
+            ...current,
+            pending: null,
+            error: 'try_again',
+          }));
         })
         .finally(() => {
           sending.current = false;
         });
     },
-    [localChat, proposalId],
+    [localChat, proposalId, local.dontAskAgain],
   );
+
+  const onDontAskAgainChange = useCallback((checked: boolean): void => {
+    setLocal((current) => ({ ...current, dontAskAgain: checked }));
+  }, []);
 
   if (!botsEnabled || view === null) return null;
   return (
     <BotProposalCard
       model={deriveBotProposalCardModel(view, local, Date.now())}
       onAnswer={onAnswer}
+      onDontAskAgainChange={onDontAskAgainChange}
     />
   );
 });

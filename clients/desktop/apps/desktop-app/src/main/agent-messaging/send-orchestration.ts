@@ -26,11 +26,15 @@ import {
   buildPipelineSenderRequest,
   changesAuthority,
   revalidateAgentSenderRequest,
+  revalidatePipelineAuthorTarget,
   isAgentSenderContextError,
   type PipelineSenderSource,
 } from './sender-context';
 import { isAutomationRunSource } from './automation-run-source';
-import { resolveAuthorizedChat } from '../project-discovery/chat-target';
+import {
+  AuthorizedChatNotFoundError,
+  resolveAuthorizedChat,
+} from '../project-discovery/chat-target';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import type { ChatReadScope } from '../project-discovery/chat-target';
@@ -469,9 +473,9 @@ async function send(
       'unsupported_action',
       'Orchestrator chats accept only thinking effort, fast mode, plan mode and approval mode.',
     );
-  const target =
+  const target = await (
     action.type === 'projects.send_message'
-      ? await resolveAuthorizedChat(
+      ? resolveAuthorizedChat(
           {
             projectId: action.projectId,
             taskId: action.taskId,
@@ -479,7 +483,12 @@ async function send(
           },
           caller,
         )
-      : await resolveBotTarget(action, caller, botAdmission);
+      : resolveBotTarget(action, caller, botAdmission)
+  ).catch(async (error: unknown) => {
+    if (pipeline?.agentOrigin && error instanceof AuthorizedChatNotFoundError)
+      await revalidatePipelineAuthorTarget(pipeline, action);
+    throw error;
+  });
   // A send bound to the Bot's Primary holds, up to its commit, only while the
   // registry still names that Primary at its revision (BOTS-20 slice 3).
   const sendAdmission =
@@ -549,25 +558,29 @@ async function send(
       acceptedReceipt(target.address, replayed, []),
     );
   }
+  // Resolve the workflow author before reading that chat's approval policy.
+  const pipelineFields = pipeline
+    ? await buildPipelineSenderRequest(
+        pipeline,
+        userMessageId,
+        target.scope.workspaceId,
+      )
+    : undefined;
   const admission =
     action.type === 'projects.send_message' &&
     context.admission &&
     !context.startedChat
       ? await context.admission(target.scope)
       : undefined;
-  const fields = pipeline
-    ? await buildPipelineSenderRequest(
-        pipeline,
-        userMessageId,
-        target.scope.workspaceId,
-      )
-    : source
+  const fields =
+    pipelineFields ??
+    (source
       ? await buildAgentSenderRequest(
           source,
           userMessageId,
           target.scope.workspaceId,
         )
-      : {};
+      : {});
   const composition = {
     ...(context.composition?.fileReferences
       ? { fileReferences: context.composition.fileReferences }
@@ -1060,10 +1073,7 @@ async function resolveBotTarget(
     !knownTask(address.taskId) ||
     (address.taskId === BOT_PRIMARY_SCOPE_ID && resolved.kind !== 'primary')
   )
-    throw new AgentChatSendError(
-      'not_found',
-      'The target chat is not available.',
-    );
+    throw new AuthorizedChatNotFoundError('The target chat is not available.');
   const { readTaskRuntimeSnapshot } =
     await import('../project-discovery/runtime-state');
   const snapshot = await readTaskRuntimeSnapshot(bot.projectId, address.taskId);
@@ -1071,10 +1081,7 @@ async function resolveBotTarget(
     (candidate) => candidate.id === address.chatId && candidate.kind !== 'file',
   );
   if (!tab)
-    throw new AgentChatSendError(
-      'not_found',
-      'The target chat is not available.',
-    );
+    throw new AuthorizedChatNotFoundError('The target chat is not available.');
   return admitBotEffect(targetAdmission, () => ({
     address: { botId: bot.botId, taskId: address.taskId, chatId: tab.id },
     projectType: 'cowork' as const,

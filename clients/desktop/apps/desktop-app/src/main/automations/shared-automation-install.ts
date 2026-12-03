@@ -18,7 +18,7 @@ import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipe
 import {
   getStoredPipelineIndexEntry,
   readStoredPipelinePresence,
-} from '@canopy/execution-engine/pipelines/store';
+} from '@canopy/execution-engine/pipelines/store-read';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
 import type {
   WorkflowProvenanceAuthor,

@@ -125,6 +125,18 @@ async function seedCustomSkill(name: string, body = 'Body'): Promise<string> {
   return dir;
 }
 
+/**
+ * Another writer's folder in place of the one at `name`. The old folder stays
+ * until the new one exists: Linux would otherwise hand the new one its freed
+ * inode, and a birth time in the same clock tick, so it passed for the old.
+ */
+async function replaceWithOtherWriter(name: string): Promise<void> {
+  const replaced = join(await customDir(), `${name}-replaced`);
+  fs.renameSync(join(await customDir(), name), replaced);
+  await seedCustomSkill(name, 'Other writer');
+  fs.rmSync(replaced, { recursive: true });
+}
+
 /** The id part of a folder a save generates, as `randomUUID()` names it. */
 const SEEDED_ID = '00000000-0000-4000-8000-000000000000';
 
@@ -4718,11 +4730,19 @@ describe('custom skill save', () => {
       expect(fired()).toBe(1);
       const dir = await customDir();
       const copy = join(dir, 'b');
-      const freed = fs.lstatSync(copy, { bigint: true }).ino;
+      const { ino: freed, birthtimeNs: born } = fs.lstatSync(copy, {
+        bigint: true,
+      });
       // Another writer replaces the new copy; as Linux does, the new folder
-      // gets the inode the copy freed.
-      fs.rmSync(copy, { recursive: true });
-      await seedCustomSkill('b', 'Other writer');
+      // gets the inode the copy freed. Only its birth time tells it apart, so
+      // it is made again until that falls in a later clock tick.
+      do {
+        fs.rmSync(copy, { recursive: true });
+        await seedCustomSkill('b', 'Other writer');
+      } while (
+        born !== 0n &&
+        fs.lstatSync(copy, { bigint: true }).birthtimeNs === born
+      );
       jest.dontMock('node:fs/promises');
       jest.dontMock('@canopy/execution-engine/node/lib/atomic-file');
       jest.dontMock('../../lib/resource-install-receipts');
@@ -4774,8 +4794,7 @@ describe('custom skill save', () => {
       expect(storedLinks()).toEqual({ [await customId('b')]: remote('ra') });
       expect(receiptAliases(receipts)).toContain(await customId('b'));
       // Another writer replaces the new copy before recovery runs.
-      fs.rmSync(join(dir, 'b'), { recursive: true });
-      await seedCustomSkill('b', 'Other writer');
+      await replaceWithOtherWriter('b');
 
       expect(await recoveredNames()).toEqual(['a', 'b']);
       expect(storedLinks()).toEqual({ [await customId('a')]: remote('ra') });
@@ -5108,10 +5127,8 @@ describe('custom skill save', () => {
         // Other writers take the old name, and maybe the new one, first.
         fs.rmSync(join(dir, 'a'), { recursive: true, force: true });
         await seedCustomSkill('a', 'Other writer');
-        if (atNewName === 'another writer’s copy') {
-          fs.rmSync(join(dir, 'b'), { recursive: true });
-          await seedCustomSkill('b', 'Other writer');
-        }
+        if (atNewName === 'another writer’s copy')
+          await replaceWithOtherWriter('b');
 
         // A receipt write that fails keeps the swap for the next run.
         let refused = 0;

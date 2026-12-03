@@ -74,6 +74,7 @@ import type {
   TemporaryCompositionManifestDecision,
   W5RecordReadAuthority,
   WorkspaceIndexDecision,
+  WorktreeChatBadgesBackfillDecision,
   WorktreeChatBadgesDecision,
   WorktreeDecisionContext,
   WorktreeDiscoveryDecision,
@@ -161,6 +162,8 @@ export function applyWorktreeListDecisionTo(
     }
     case 'git.merged-base-retarget':
       return planMergedBaseRetarget(current, decision).worktrees;
+    case 'chatBadges.backfill':
+      return applyChatBadgesBackfill(current, decision);
   }
 }
 
@@ -279,6 +282,29 @@ function applyChatBadges(
       ...(summary.chatName ? { chatName: summary.chatName } : {}),
     },
   };
+}
+
+/** Each named row merged as a `launch_backfill` record; the same list when none changed. */
+function applyChatBadgesBackfill(
+  current: WorktreeData[],
+  decision: WorktreeChatBadgesBackfillDecision,
+): WorktreeData[] {
+  const summaries = new Map(
+    decision.summaries.map(({ worktreeId, summary }) => [worktreeId, summary]),
+  );
+  const next = current.map((worktree) => {
+    const summary = summaries.get(worktree.uuid);
+    return summary === undefined
+      ? worktree
+      : applyChatBadges(worktree, {
+          kind: 'chatBadges',
+          source: 'launch_backfill',
+          summary,
+        });
+  });
+  return next.some((worktree, index) => worktree !== current[index])
+    ? next
+    : current;
 }
 
 // ---------------------------------------------------------------------------

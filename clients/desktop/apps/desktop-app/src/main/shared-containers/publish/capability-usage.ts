@@ -51,7 +51,7 @@ import type {
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
 import { writeFileAtomically } from '@canopy/execution-engine/node/lib/atomic-file';
-import { readStoredPipelinePresence } from '@canopy/execution-engine/pipelines/store';
+import { readStoredPipelinePresence } from '@canopy/execution-engine/pipelines/store-read';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   pipelineAutomationTaskId,

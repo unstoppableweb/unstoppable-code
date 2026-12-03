@@ -50,6 +50,7 @@ import type {
   FileTreeMutationRequest,
   FileTreeMutationResponse,
 } from '@canopy/desktop-shared/types';
+import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
@@ -341,14 +342,23 @@ function isEntryErrorCode(
 /**
  * What `mutateFileTree` threw: a host refusal or Node error as itself, an
  * engine refusal as the `RemoteControlServiceError` the explorer displays.
+ * An outcome that may have completed keeps its same-key advice for IPC
+ * (CAN-8657), so the explorer never offers a generic Try again for it.
  */
 export function toLegacyFileTreeMutationError(error: unknown): unknown {
   if (!(error instanceof CanopyOperationError)) return error;
   if (error.runtimeCause !== undefined) return error.runtimeCause;
-  const { code, message } = error.payload;
-  return isEntryErrorCode(code)
-    ? new RemoteControlServiceError(legacyErrorCode(code), message)
-    : new Error(message);
+  const { payload } = error;
+  const legacy = isEntryErrorCode(payload.code)
+    ? new RemoteControlServiceError(
+        legacyErrorCode(payload.code),
+        payload.message,
+      )
+    : new Error(payload.message);
+  // Only the error built here is marked: a runtime cause may be shared.
+  return payload.retry.kind === 'same_idempotency_key'
+    ? markIpcOperationPayload(legacy, payload)
+    : legacy;
 }
 
 /** The delete/transfer projections need root identities, not host paths. */

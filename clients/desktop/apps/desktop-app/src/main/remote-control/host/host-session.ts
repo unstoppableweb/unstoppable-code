@@ -6,6 +6,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   ONE_WINDOW_CAPABILITIES,
+  oneWindowPushAllowed,
   REMOTE_IPC_CHANNELS,
 } from '@canopy/protocol/remote-control/channels';
 import { readInstalledItemPushCorrelation } from '../../installed-items/installed-item-push';
@@ -26,6 +27,7 @@ import {
 import { projectControllerHostOnly } from './controller-host-only';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 import { describeLegacyControllerRefusal } from '../protocol-version';
+import { SessionClock, type HostClocks } from './session-clock';
 import {
   AppAdvisorWindowStateParamsSchema,
   AccountProxySignInCallbackParamsSchema,
@@ -40,6 +42,8 @@ import {
   InvokeRequestParamsSchema,
   type PluginInstallRefreshNotice,
   PairRevokeParamsSchema,
+  REMOTE_CORE_GATE_CODES,
+  REMOTE_CORE_OPERATIONS,
   REMOTE_EVENTS,
   REMOTE_TRANSPORT_RESUME_VERSION,
   REMOTE_TUNNEL_VERSION,
@@ -57,6 +61,8 @@ import {
   type AppAdvisorWindowStateParams,
   type AccountProxySignInCallbackParams,
   type AccountProxySignInOpenParams,
+  type CoreCallParams,
+  type CoreCallResult,
   type DialogOpenParams,
   type DialogOpenResult,
   type HelloParams,
@@ -193,6 +199,8 @@ export interface HostSessionOptions {
    * in hello. Without it the host answers that it does not serve them.
    */
   core?: RemoteCoreAccess;
+  /** The clocks behind the session clock (CAN-4182); tests move them. */
+  clock?: HostClocks;
   /**
    * Answers a waiting RequestSecrets form for a browser or mobile controller
    * (`secret-request.settle`, U7): the local form's own submit and decline.
@@ -290,6 +298,17 @@ function projectControllerAccountProxyStatus(value: unknown): unknown {
   };
 }
 
+function gateRefusal(
+  kind: string,
+  code: string,
+  message: string,
+  retry: NonNullable<
+    Extract<CoreCallResult, { ok: false }>['error']['retry']
+  > = { kind: 'never' },
+): Extract<CoreCallResult, { ok: false }> {
+  return { ok: false, error: { kind, code, message, retry } };
+}
+
 /**
  * One controller's live session on this computer: replays each controller
  * window's calls through its own bridge window and forwards this computer's
@@ -339,6 +358,9 @@ export class RemoteHostSession {
   private sendRefusal = false;
   /** The controller sent a valid hello, whatever its protocol. */
   private greeted = false;
+  /** The latest hello announced expiries on core calls (CAN-4182). */
+  private expiries = false;
+  private readonly clock: SessionClock;
   /** Each open core stream's close, by key, including ones still opening. */
   private readonly coreSubscriptions = new Map<string, () => void>();
   private readonly closedListeners = new Set<() => void>();
@@ -351,6 +373,7 @@ export class RemoteHostSession {
   private carriedPreview = false;
 
   constructor(private readonly options: HostSessionOptions) {
+    this.clock = new SessionClock(options.clock);
     this.urlWritebacks = new ControllerUrlWritebacks(options.storedStartPages);
     this.rpc = new RpcPeer(options.session, {
       onRequest: (method: string, params: unknown): Promise<unknown> =>
@@ -593,6 +616,9 @@ export class RemoteHostSession {
         if (!this.allows(channel)) return;
         // Composer requests stay on this computer's own window (CAN-7436).
         if (controllerPushWithheld(channel, args)) return;
+        // A task's Activity pushes reach a one-window controller only for
+        // that task's own ids, never a Bot's home or a synthetic scope.
+        if (this.oneWindow && !oneWindowPushAllowed(channel, args)) return;
         this.forwardPush(channel, args, surface);
       },
       undefined,
@@ -956,18 +982,24 @@ export class RemoteHostSession {
       }
       case REMOTE_METHODS.coreCall: {
         const core = this.requireCore(method);
-        const {
-          operation,
-          version,
-          params: call,
-        } = CoreCallParamsSchema.parse(params);
-        return core.call(this.controllerDeviceId, operation, version, call);
-      }
-      case REMOTE_METHODS.coreSubscribe:
-        return this.subscribeCore(
-          this.requireCore(method),
-          CoreSubscribeParamsSchema.parse(params),
+        const request = CoreCallParamsSchema.parse(params);
+        const refusal = this.gateCore(request);
+        if (refusal) return refusal;
+        return core.call(
+          this.controllerDeviceId,
+          request.operation,
+          request.version,
+          request.params,
         );
+      }
+      case REMOTE_METHODS.coreSubscribe: {
+        const core = this.requireCore(method);
+        const request = CoreSubscribeParamsSchema.parse(params);
+        return this.gateCore(request) ?? this.subscribeCore(core, request);
+      }
+      case REMOTE_METHODS.sessionClock:
+        this.requireCore(method);
+        return this.clock.read();
       case REMOTE_METHODS.coreUnsubscribe: {
         this.requireCore(method);
         const { subscriptionKey } = CoreUnsubscribeParamsSchema.parse(params);
@@ -1033,8 +1065,9 @@ export class RemoteHostSession {
   }
 
   /**
-   * Core operations need only a valid hello: their own versions are the
-   * contract, so a controller on another protocol is still served them.
+   * `REMOTE_CORE_OPERATIONS` need only a valid hello: their own versions are
+   * the contract, so a controller on another protocol is still served them.
+   * Anything beyond them also meets `gateCore`.
    */
   private requireCore(method: string): RemoteCoreAccess {
     const core = this.options.core;
@@ -1048,6 +1081,53 @@ export class RemoteHostSession {
       );
     }
     return core;
+  }
+
+  /**
+   * The per-call gate (CAN-4182): a core call or stream beyond
+   * `REMOTE_CORE_OPERATIONS` needs a compatible hello that announced
+   * expiries, and an expiry on this session's current clock generation that
+   * has not passed. Checked before dispatch, so a delivery the relay held or
+   * a resume replayed past its expiry is refused, never run. Nothing is
+   * dispatched, so a refused call is safe to resend.
+   */
+  private gateCore(request: CoreCallParams): CoreCallResult | null {
+    // Own keys only: a name like `toString` must not skip the gate.
+    if (
+      Object.prototype.hasOwnProperty.call(
+        REMOTE_CORE_OPERATIONS,
+        request.operation,
+      )
+    )
+      return null;
+    if (!this.compatible || !this.expiries)
+      return gateRefusal(
+        'failed_precondition',
+        REMOTE_CORE_GATE_CODES.controllerIncompatible,
+        'Update Canopy on the controlling computer to use this.',
+      );
+    const { expiry } = request;
+    if (!expiry)
+      return gateRefusal(
+        'invalid_argument',
+        REMOTE_CORE_GATE_CODES.expiryRequired,
+        'The call carries no expiry.',
+      );
+    const clock = this.clock.read();
+    if (expiry.generation !== clock.generation)
+      return gateRefusal(
+        'failed_precondition',
+        REMOTE_CORE_GATE_CODES.staleClock,
+        "The call's expiry was set on an earlier session clock.",
+        { kind: 'after_refresh', resource: REMOTE_METHODS.sessionClock },
+      );
+    if (expiry.at <= clock.reading)
+      return gateRefusal(
+        'deadline_exceeded',
+        REMOTE_CORE_GATE_CODES.deliveryExpired,
+        'The call expired before this computer could run it.',
+      );
+    return null;
   }
 
   private async subscribeCore(
@@ -1145,7 +1225,10 @@ export class RemoteHostSession {
       appVersion: this.options.version.appVersion,
       version: this.options.version,
       ...(this.options.core && this.options.kind === 'desktop'
-        ? { coreOperations: { ...this.options.core.operations } }
+        ? {
+            coreOperations: { ...this.options.core.operations },
+            clock: this.clock.read(),
+          }
         : {}),
       features: {
         ...HOST_FEATURES,
@@ -1199,6 +1282,10 @@ export class RemoteHostSession {
     }
     this.oneWindow = decision.oneWindow;
     this.greeted = true;
+    // Before the early return, so a re-hello the host is incompatible with
+    // leaves no earlier expiry negotiation behind.
+    this.expiries =
+      decision.outcome === 'compatible' && parsed.data.expiries === true;
     if (decision.outcome === 'incompatible') return hello;
     if (this.oneWindow && hello.features)
       hello.features.oneWindow = { capabilities: [...ONE_WINDOW_CAPABILITIES] };

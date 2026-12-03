@@ -89,13 +89,21 @@ function served(operation: string, version: number): boolean {
   );
 }
 
+/**
+ * Every grant a paired computer's `remote-device:<id>` principal holds on a
+ * forwarded core call: the update grants. Every other family holds none
+ * until it is granted, family by family (CAN-8398), and the dispatcher checks
+ * them on every call and stream (CAN-4182).
+ */
+const REMOTE_DEVICE_GRANTS = [UPDATE_GRANTS.read, UPDATE_GRANTS.write];
+
 function remoteCaller(controllerDeviceId: string): CanopyCallerDescriptor {
   return {
     principalId: `remote-device:${controllerDeviceId}`,
     clientInstanceId: `remote-session:${controllerDeviceId}`,
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
     interfaceKind: 'desktop',
-    grants: [UPDATE_GRANTS.read, UPDATE_GRANTS.write],
+    grants: [...REMOTE_DEVICE_GRANTS],
   };
 }
 

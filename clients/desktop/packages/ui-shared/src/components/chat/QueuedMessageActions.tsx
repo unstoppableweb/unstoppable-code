@@ -1,4 +1,4 @@
-import { memo, type JSX, type ReactNode } from 'react';
+import { memo, useId, type JSX, type ReactNode } from 'react';
 import type {
   ChatTurnPhase,
   QueuedMessageRetryBlockedReason,
@@ -7,6 +7,7 @@ import type {
 import { PlayCircleIcon, RetryIcon, SteerIcon } from '../../icons';
 import { StopIcon, TrashIcon } from '../../icons/AppIcons';
 import { Tooltip } from '../../primitives/Tooltip';
+import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Button } from '../../primitives/Button';
 import { MessageEditBadge, type MessageEditHandler } from './MessageEditEntry';
 import { QueuedMessageSettingsHeldWarning } from './QueuedMessageSettingsHeldWarning';
@@ -80,6 +81,11 @@ export interface QueuedMessageActionsProps {
    */
   readonly onRunNow?: () => void;
   /**
+   * Why Run now can't run here: it renders disabled with this reason as its
+   * tooltip and description, even without `onRunNow` (CAN-7947).
+   */
+  readonly runNowUnavailableReason?: string;
+  /**
    * The host holds this row until something outside the queue changes (for
    * example the account has no AI credits). Retry renders disabled with the
    * reason's explanation, even without `onRetry`; Steer, Interrupt and Run now
@@ -135,6 +141,7 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   onInterrupt,
   onRetry,
   onRunNow,
+  runNowUnavailableReason,
   retryBlockedReason,
   steeringSupported = false,
   steerBlockedByCapabilityChange = false,
@@ -148,6 +155,7 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   cancelLabel = 'Clear queued message',
   cornerLeading,
 }: QueuedMessageActionsProps): JSX.Element | null {
+  const runNowReasonId = useId();
   if (placement === 'corner') {
     if (cornerLeading == null && !onEdit && !onCancel) return null;
     const showEdit = Boolean(onEdit) && !editLocked && !pending && !anyEditing;
@@ -214,7 +222,10 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   const showInterrupt =
     sendAllowed && turnActionsAllowed && Boolean(onInterrupt) && forceAvailable;
   const showRetry = (!sendAllowed || Boolean(onRetry)) && forceAvailable;
-  const showRunNow = sendAllowed && Boolean(onRunNow) && forceAvailable;
+  const showRunNow =
+    sendAllowed &&
+    (Boolean(onRunNow) || runNowUnavailableReason !== undefined) &&
+    forceAvailable;
   // While another message is being edited, a row that offers Steer keeps its
   // spacing so the queue does not shift as Steer hides.
   if (!steerOffered && !showInterrupt && !showRetry && !showRunNow) {
@@ -303,19 +314,39 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
         </Tooltip>
       ) : null}
       {showRunNow ? (
-        <Button
-          variant="secondary"
-          size="compact"
-          data-testid="queued-message-run-now"
-          onClick={onRunNow}
+        <Tooltip
+          label={runNowUnavailableReason ?? ''}
+          disabled={runNowUnavailableReason === undefined}
+          // The reason names a computer (CAN-7947), and a tap shows it.
+          replayBlock
+          showOnTouch={runNowUnavailableReason !== undefined}
         >
-          <PlayCircleIcon
-            data-testid="queued-message-run-now-icon"
-            size="sm"
-            className="-my-1"
-          />
-          Run now
-        </Button>
+          {/* `aria-disabled` keeps the reason reachable by keyboard and tap. */}
+          <Button
+            variant="secondary"
+            size="compact"
+            data-testid="queued-message-run-now"
+            onClick={runNowUnavailableReason ? undefined : onRunNow}
+            aria-disabled={runNowUnavailableReason ? true : undefined}
+            // The reason names a computer, and replay records attributes
+            // verbatim, so it is read from a blocked element (CAN-7947).
+            aria-describedby={
+              runNowUnavailableReason ? runNowReasonId : undefined
+            }
+          >
+            <PlayCircleIcon
+              data-testid="queued-message-run-now-icon"
+              size="sm"
+              className="-my-1"
+            />
+            Run now
+          </Button>
+        </Tooltip>
+      ) : null}
+      {showRunNow && runNowUnavailableReason ? (
+        <span id={runNowReasonId} className={`sr-only ${REPLAY_BLOCK_CLASS}`}>
+          {runNowUnavailableReason}
+        </span>
       ) : null}
     </div>
   );

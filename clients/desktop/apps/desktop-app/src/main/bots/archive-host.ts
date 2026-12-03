@@ -8,8 +8,10 @@ import type {
 import type { ChatQueueService } from '../services/chat-queue-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
+  BotTurnsRunningError,
   createBotArchiveService,
   type BotActivityStop,
+  type BotArchiveOptions,
   type BotArchiveService,
   type BotArchiveTarget,
 } from './archive';
@@ -187,6 +189,29 @@ function turnsStop(
   };
 }
 
+/**
+ * BOTS-27 (D6): a delete's first step. It stops nothing: a Bot with a turn
+ * running fails the attempt before any other stop runs, so the delete is
+ * refused with everything still in place. The Bot is already `archiving`,
+ * so no new turn starts behind the check.
+ */
+function runningTurnsGuard(target: BotArchiveTarget): BotActivityStop {
+  const running = async (): Promise<number> =>
+    (await import('../agents/session-manager'))
+      .getAllActiveSessionInfos()
+      .filter((info) => info.projectId === target.projectId && info.turnActive)
+      .length;
+  return {
+    kind: 'turns',
+    count: running,
+    stop: async () => {
+      if ((await running()) > 0) throw new BotTurnsRunningError();
+    },
+    commit: noop,
+    rollback: noop,
+  };
+}
+
 type WatcherService = ReturnType<typeof getAppAdvisorWatcherService>;
 
 function watchersStop(
@@ -234,9 +259,11 @@ function watchersStop(
 export function beginBotActivityStops(
   target: BotArchiveTarget,
   signal: AbortSignal,
+  options: BotArchiveOptions = {},
 ): BotActivityStop[] {
   const shared: SharedAttemptState = { sessionsDestroyed: false };
   return [
+    ...(options.refuseRunningTurns === true ? [runningTurnsGuard(target)] : []),
     schedulesStop(target, signal),
     workflowRunsStop(target, signal),
     queuedMessagesStop(target, signal, shared),

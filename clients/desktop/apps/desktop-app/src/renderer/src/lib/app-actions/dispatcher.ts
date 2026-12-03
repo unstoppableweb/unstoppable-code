@@ -550,7 +550,6 @@ const LEGACY_AGENTS_PAGE = 'agents';
 const NAVIGATION_PAGES = new Set([
   'mcp-account-connections',
   'main',
-  'overview',
   // The Home surface renderer plan adds a top-level Home page (chat-centric
   // draft composer) reachable from the sidebar's New Task button. The
   // dispatcher validates the payload against this set before delegating to
@@ -586,10 +585,9 @@ const NAVIGATION_PAGES = new Set([
   // The retired Agents page (CAN-4266). Not a page any more: requests for it
   // open the Marketplace Agents tab instead, so stored prompts keep working.
   LEGACY_AGENTS_PAGE,
-  // The unified left-sidebar rework promotes the worktree kanban board to a
-  // page-level destination. The dispatcher validates the payload against
-  // this set before delegating to `navigationStore.navigate`, so the value
-  // must be listed here for `navigation.go_to_page` to reach it.
+  // The retired Overview and Kanban pages: requests for them open Home and
+  // the Code page, so stored prompts keep working.
+  'overview',
   'kanban',
   // The global Ledger Feed (phase 14). Reachable only while
   // `canopy-ledger-enabled` is on; see the gate where the action runs.
@@ -9400,11 +9398,27 @@ function skillSuggestionsUnavailable(): {
 }
 
 /**
+ * Whether a project this request creates opens (CAN-8701). A project an agent
+ * creates (the Orchestrator or any Bot) only joins the project list: the
+ * person stays on the page they were on, the composer keeps its project and
+ * the reply reports the new project. A request the window makes itself still
+ * opens it, as the Add project dialog does. `source` is set by the trusted
+ * caller (the runtime bridge sets 'assistant'), never by the action payload.
+ */
+function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
+  return request.source === 'ui';
+}
+
+/**
  * Creates the member's own private Cowork project in the selected
  * organization (CAN-3453) through the same store method the Add project
- * dialog uses, then opens it. Never switches the workspace context.
+ * dialog uses, then opens it when `open` (see `createdProjectOpens`). Never
+ * switches the workspace context.
  */
-async function createOrgCoworkProjectFromAdvisor(name: string): Promise<{
+async function createOrgCoworkProjectFromAdvisor(
+  name: string,
+  open: boolean,
+): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
@@ -9484,6 +9498,16 @@ async function createOrgCoworkProjectFromAdvisor(name: string): Promise<{
         );
     }
   }
+  const receipt = {
+    ok: true,
+    result: {
+      projectId: created.organizationProjectId,
+      organizationId,
+      workspaceId: created.localWorkspaceId,
+      message: `Created ${projectName} in ${organizationName}.`,
+    },
+  };
+  if (!open) return receipt;
   const createdButNotOpened = (): {
     ok: true;
     result: AppAdvisorJson;
@@ -9507,15 +9531,7 @@ async function createOrgCoworkProjectFromAdvisor(name: string): Promise<{
   } catch {
     return createdButNotOpened();
   }
-  return {
-    ok: true,
-    result: {
-      projectId: created.organizationProjectId,
-      organizationId,
-      workspaceId: created.localWorkspaceId,
-      message: `Created ${projectName} in ${organizationName}.`,
-    },
-  };
+  return receipt;
 }
 
 /**
@@ -9523,12 +9539,14 @@ async function createOrgCoworkProjectFromAdvisor(name: string): Promise<{
  * (CAN-3534) through the same store method and folder check the Add project
  * dialog uses, then opens it. With a folder, that git repository is used in
  * place: linked when the organization already has its project, created
- * otherwise. Without one, a new empty repository is started. Never switches
- * the workspace context.
+ * otherwise. Without one, a new empty repository is started. Opens it only
+ * when `open` (see `createdProjectOpens`). Never switches the workspace
+ * context.
  */
 async function createOrgCodeProjectFromAdvisor(
   name: string,
   folderPath: string | undefined,
+  open: boolean,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
@@ -9666,7 +9684,7 @@ async function createOrgCodeProjectFromAdvisor(
     workspaceId: created.localWorkspaceId,
   };
   try {
-    navigateAfterRepositoryWorkspaceCreated(created.localWorkspaceId);
+    if (open) navigateAfterRepositoryWorkspaceCreated(created.localWorkspaceId);
   } catch {
     return {
       ok: true,
@@ -9704,12 +9722,14 @@ async function ensureMultiRepoProjectsHydrated(): Promise<void> {
 /**
  * Creates an empty multi-repo project in the selected Personal or
  * organization context (CAN-3573) through the Add project dialog's store
- * methods, then opens its settings on Repositories. The context is captured
- * before project hydration and eligibility, then rechecked before mutation;
- * it never switches context, falls back to Personal, or retries.
+ * methods, then opens its settings on Repositories when `open` (see
+ * `createdProjectOpens`). The context is captured before project hydration
+ * and eligibility, then rechecked before mutation; it never switches context,
+ * falls back to Personal, or retries.
  */
 async function createMultiRepoProjectFromAdvisor(
   name: string,
+  open: boolean,
 ): Promise<AdvisorMutationResponse> {
   const projectName = name.trim();
   const unavailable = (message: string): AdvisorMutationResponse => ({
@@ -9750,6 +9770,15 @@ async function createMultiRepoProjectFromAdvisor(
     workspaceId: string,
     where: string,
   ): AdvisorMutationResponse => {
+    if (!open)
+      return {
+        ok: true,
+        result: {
+          ...receipt,
+          state: 'created',
+          message: `Created ${projectName}${where}. Add its repositories in project settings.`,
+        },
+      };
     try {
       openCreatedMultiRepoWorkspaceSettings(workspaceId);
     } catch {
@@ -10132,14 +10161,21 @@ async function routeAction(
         });
         return { ok: true };
       }
+      // The retired Overview and Kanban pages open Home and the Code page.
+      const page =
+        requestedPage === 'overview'
+          ? 'home'
+          : requestedPage === 'kanban'
+            ? 'main'
+            : action.page;
       // Refuse before any navigation or tab side effect. Discovery results
       // can be stale, so this check is the authoritative one.
-      const availability = getPageAvailability(action.page);
+      const availability = getPageAvailability(page);
       if (!availability.available) {
         return { ok: false, error: pageUnavailableError(availability) };
       }
       if (
-        action.page === 'feed' &&
+        page === 'feed' &&
         !useFeatureFlagsStore
           .getState()
           .isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key)
@@ -10154,10 +10190,10 @@ async function routeAction(
       }
       // A legacy Automations tab opens the Workflows tab (or, for the retired
       // Shared tab, the Marketplace filter) it became (CAN-3980).
-      if (action.page === 'automations' && action.tab) {
+      if (page === 'automations' && action.tab) {
         openLegacyAutomationsTab(action.tab);
       } else {
-        useNavigationStore.getState().navigate(action.page);
+        useNavigationStore.getState().navigate(page);
       }
       return { ok: true };
     }
@@ -10927,11 +10963,21 @@ async function routeAction(
       return { ok: true, result: { workspaceId: action.workspaceId } };
     }
     case 'org_project.create_cowork':
-      return createOrgCoworkProjectFromAdvisor(action.name);
+      return createOrgCoworkProjectFromAdvisor(
+        action.name,
+        createdProjectOpens(request),
+      );
     case 'org_project.create_code':
-      return createOrgCodeProjectFromAdvisor(action.name, action.folderPath);
+      return createOrgCodeProjectFromAdvisor(
+        action.name,
+        action.folderPath,
+        createdProjectOpens(request),
+      );
     case 'workspace.create_multi_repo':
-      return createMultiRepoProjectFromAdvisor(action.name);
+      return createMultiRepoProjectFromAdvisor(
+        action.name,
+        createdProjectOpens(request),
+      );
     case 'workspace.add_repo':
       return addRepoToMultiRepoProjectFromAdvisor(
         action.workspaceId,
@@ -15535,6 +15581,7 @@ async function routeAction(
     case 'workspace.list_join_options':
     case 'workspace.list_existing_worktree_join_options':
     case 'workspace.read_readiness':
+    case 'workspace.create_code_project':
     case 'org_project.list':
     case 'sidebar.item_groups.list':
     case 'sidebar.item_groups.list_items':

@@ -56,10 +56,6 @@ import { isCoworkChatTarget } from '@/lib/cowork';
 import { useNavigationStore } from '../../navigationStore';
 import { useStartupResumeStore } from '../../startupResumeStore';
 import {
-  getCurrentChatPanelVisible,
-  isWorktreeChatPage,
-} from '@/lib/worktree-layout-prefs';
-import {
   cancelDelayedUnreadChatNotificationsForWorktree,
   getVisibleWorktreeKey,
   tabNeedsVisibleAcknowledgement,
@@ -974,7 +970,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     markWorktreeDiffStatsActivity(projectId, worktreeId);
 
     // Navigating into any workspace/worktree/chat retires the startup Resume
-    // offer — every such navigation (sidebar/kanban clicks, cowork chat
+    // offer — every such navigation (sidebar clicks, cowork chat
     // activation via switchChatProject, Home sends, notification deep links)
     // funnels through this action. Other-page navigation (Settings,
     // Pipelines, …) intentionally never clears it.
@@ -1054,8 +1050,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
       const canMarkRead =
         !hasPendingAttentionLanding(key) &&
-        isWorktreeChatPage(useNavigationStore.getState().activePage) &&
-        getCurrentChatPanelVisible() &&
+        useNavigationStore.getState().activePage === 'main' &&
         !isCoworkChatTarget(projectId);
 
       // Clear unread and stamp attentionDismissedAt on the active tab when
@@ -2568,6 +2563,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   createTab: (target): void => {
     const sel = target ?? get().selectedWorktree;
     if (!sel) return;
+    // A paired task's chats are created on its computer, only from an
+    // explicit New chat (createChatFromPress, CAN-8567), never drafted here.
+    if (isPairedComputerId(sel.projectId)) return;
     appendNewTab(sel, set, get);
   },
 

@@ -100,7 +100,6 @@ import {
   WorktreeRow as SharedWorktreeRow,
   WorktreeRowActionChip,
   RailIconButton,
-  DiffStatsBadge,
   type WorktreePipelineStatus as SharedWorktreePipelineStatus,
   type WorktreeTerminalStatus as SharedWorktreeTerminalStatus,
   type WorktreeScriptStatus as SharedWorktreeScriptStatus,
@@ -466,18 +465,9 @@ interface WorktreeItemProps {
   baseBranchExistsInRemote?: boolean;
   /**
    * Resolved UI status for the worktree (idle/planning/working/unread/done).
-   * Drives the dot color in list view and grouping in kanban view. Computed
-   * once per render in `WorktreeManager` and threaded through `ProjectSection`
-   * and `WorktreeKanbanBoard` so both views stay in sync.
+   * Drives the dot color.
    */
   uiStatus?: WorktreeUiStatus;
-  /**
-   * `'list'` (default) renders the original sidebar row with hover-revealed
-   * actions and per-project drag-to-reorder. `'kanban'` disables sortable
-   * drag, keeps action buttons visible by default, and shows the diff badge
-   * inline (no fade-out on hover).
-   */
-  displayMode?: 'list' | 'kanban';
   /** Depth badge for this worktree, computed from base-branch ancestry. */
   depthBadge?: WorktreeRowDepthBadge;
   /** Indent row content while preserving the full-width row surface. */
@@ -516,7 +506,6 @@ export function WorktreeItem(props: WorktreeItemProps): JSX.Element {
   const sortableDisabled =
     props.disableSortable === true ||
     props.pinnedCopy === true ||
-    (props.displayMode ?? 'list') !== 'list' ||
     props.worktree.hidden === true;
 
   if (sortableDisabled) {
@@ -569,7 +558,6 @@ function WorktreeItemContent({
   baseBranchExistsLocally,
   baseBranchExistsInRemote,
   uiStatus = 'idle',
-  displayMode = 'list',
   depthBadge,
   nested = false,
   nestedChildDepth,
@@ -1899,14 +1887,12 @@ function WorktreeItemContent({
     if (!next) setActionsMenuAnchorPoint(null);
   }, []);
 
-  const isListMode = displayMode === 'list';
   const isSortable = !sortableDisabled;
   // Compact sidebar style uses the focused status model (see
   // docs/sidebar-worktree-status.md); Advanced keeps the classic row.
   const focusedRowStatus = useLabsExperimentEnabled('sidebar');
-  // List: the actions chip is hover-revealed; the menu trigger is the only
+  // The actions chip is hover-revealed; the menu trigger is the only
   // affordance until the row is hovered or its dropdown is open.
-  // Kanban: the chip is always inline at the bottom-right.
   // Completed and hidden worktrees use the same hover/focus-revealed actions
   // as active rows. While the dropdown is open the controls stay visible so
   // the user does not lose context after moving the pointer.
@@ -1914,7 +1900,6 @@ function WorktreeItemContent({
   // sidebar surface is inert during an open menu (no hover), so pinning them
   // visible would only overlap the title. The cursor-anchored menu no longer
   // needs its trigger to stay painted.
-  const isHoverRevealed = isListMode;
   // Archive from the row runs exactly when the menu's Archive item would.
   const canArchiveFromRow =
     deleteAction !== 'disabled' && !isArchiveInProgress && !splitLocked;
@@ -1952,8 +1937,7 @@ function WorktreeItemContent({
   // Rows fold the run spinner and the worktree id into a single stop
   // control, so the whole `spinner + animal name` cluster reads as one running
   // launch script: sky while it runs, destructive with a stop glyph on hover.
-  const showInlineLaunchStop =
-    isListMode && isRunningRun ? launchScriptKey !== null : false;
+  const showInlineLaunchStop = isRunningRun && launchScriptKey !== null;
   const stopLaunchLabel = isLaunchStopping
     ? 'Stopping launch script'
     : 'Stop launch script';
@@ -2104,22 +2088,16 @@ function WorktreeItemContent({
 
   const actionChipSlot = (
     <WorktreeRowActionChip
-      displayMode={displayMode}
       menuOpen={actionsMenuOpen}
       // Early access: the row stays lit while its menu is open.
       marksRowWhileOpen={contextMenuPlacement === 'cursor'}
       testIdSuffix={pinnedSurface ? `-${pinnedSurface}` : undefined}
     >
-      {!isListMode && hasLineChanges && !isDone && diffStatsForRow && (
-        <span className="inline-flex shrink-0">
-          <DiffStatsBadge stats={diffStatsForRow} />
-        </span>
-      )}
-      <span className={`flex items-center ${isListMode ? '' : 'ml-auto'}`}>
+      <span className="flex items-center">
         {worktree.hidden && onToggleHidden && (
           <RailIconButton
             icon={EyeIcon}
-            revealOnItemHover={isHoverRevealed}
+            revealOnItemHover
             coarsePointerTarget
             onClick={(e) => {
               e.stopPropagation();
@@ -2137,12 +2115,12 @@ function WorktreeItemContent({
             moves to right-click (and stays on ••• for touch, which has no
             right-click). Archive stays in place when it can't run, greyed
             out with the reason in its tooltip. */}
-        {focusedRowStatus && isListMode && (
+        {focusedRowStatus && (
           <RailIconButton
             icon={worktree.pinned === true ? PinFilledIcon : PinIcon}
             tooltipLabel={worktree.pinned === true ? 'Unpin' : 'Pin'}
             tone="neutral"
-            revealOnItemHover={isHoverRevealed}
+            revealOnItemHover
             onClick={(e) => {
               e.stopPropagation();
               void setWorktreePinned(
@@ -2158,12 +2136,12 @@ function WorktreeItemContent({
             aria-label={worktree.pinned === true ? 'Unpin' : 'Pin'}
           />
         )}
-        {focusedRowStatus && isListMode && canArchiveFromRow && (
+        {focusedRowStatus && canArchiveFromRow && (
           <RailIconButton
             icon={ArchiveBoxIcon}
             tooltipLabel="Archive"
             tone="neutral"
-            revealOnItemHover={isHoverRevealed}
+            revealOnItemHover
             onClick={(e) => {
               e.stopPropagation();
               performRemoval('archive');
@@ -2175,19 +2153,19 @@ function WorktreeItemContent({
         )}
         {/* When it can't run, Archive stays in place, greyed out, and its
             tooltip says why. */}
-        {focusedRowStatus && isListMode && !canArchiveFromRow && (
+        {focusedRowStatus && !canArchiveFromRow && (
           <RailIconButton
             icon={ArchiveBoxIcon}
             tooltipLabel={archiveUnavailableReason}
             tone="neutral"
-            revealOnItemHover={isHoverRevealed}
+            revealOnItemHover
             disabled
             visibility="fine-pointer"
             data-testid={automationId('worktree-archive-row-button')}
             aria-label={`Archive: ${archiveUnavailableReason}`}
           />
         )}
-        {!(focusedRowStatus && isListMode) &&
+        {!focusedRowStatus &&
           (isDone || canDeleteStandalone) &&
           deleteAction !== 'disabled' &&
           !splitLocked &&
@@ -2196,7 +2174,7 @@ function WorktreeItemContent({
               icon={TrashIcon}
               tooltipLabel="Delete"
               tone="neutral"
-              revealOnItemHover={isHoverRevealed}
+              revealOnItemHover
               onClick={handleDeleteClick}
               visibility="fine-pointer"
               data-testid={automationId('worktree-archive-button')}
@@ -2207,9 +2185,9 @@ function WorktreeItemContent({
           ref={actionsMenuTriggerRef}
           icon={MoreHorizontalIcon}
           iconSize={12}
-          revealOnItemHover={isHoverRevealed}
+          revealOnItemHover
           coarsePointerTarget
-          visibility={focusedRowStatus && isListMode ? 'coarse-pointer' : 'all'}
+          visibility={focusedRowStatus ? 'coarse-pointer' : 'all'}
           onClick={(e) => {
             e.stopPropagation();
             setActionsMenuAnchorPoint(null);
@@ -2272,19 +2250,18 @@ function WorktreeItemContent({
   // Must mirror the chip render conditions exactly — counting a button that
   // does not render (e.g. the archive chip while removal is unavailable)
   // oversizes the hover reserve and over-truncates the title.
-  const actionChipButtonCount =
-    focusedRowStatus && isListMode
-      ? // Show (hidden rows) + Pin + Archive (or its held slot); ••• is
-        // touch-only here.
-        Number(Boolean(worktree.hidden && onToggleHidden)) + 2
-      : Number(Boolean(worktree.hidden && onToggleHidden)) +
-        Number(
-          (isDone || canDeleteStandalone) &&
-            deleteAction !== 'disabled' &&
-            !splitLocked &&
-            !isArchiveInProgress,
-        ) +
-        1;
+  const actionChipButtonCount = focusedRowStatus
+    ? // Show (hidden rows) + Pin + Archive (or its held slot); ••• is
+      // touch-only here.
+      Number(Boolean(worktree.hidden && onToggleHidden)) + 2
+    : Number(Boolean(worktree.hidden && onToggleHidden)) +
+      Number(
+        (isDone || canDeleteStandalone) &&
+          deleteAction !== 'disabled' &&
+          !splitLocked &&
+          !isArchiveInProgress,
+      ) +
+      1;
 
   const sharedSetupPhase: SharedWorktreeSetupPhase | undefined = isRunningSetup
     ? 'running-setup'
@@ -2362,7 +2339,7 @@ function WorktreeItemContent({
         }
         // Early access: a short hover opens the row's preview card.
         hoverPreview={
-          focusedRowStatus && isListMode
+          focusedRowStatus
             ? {
                 projectName: workspaceName,
                 // The project header's own glyph: avatar or kind badge.
@@ -2386,8 +2363,7 @@ function WorktreeItemContent({
         diffStatsStyle={worktreeDiffStatsStyle}
         runtimeState={isDone ? 'done' : undefined}
         doneLabel={doneLabel}
-        displayMode={displayMode}
-        textScale={isListMode ? 'sidebar' : 'default'}
+        textScale="sidebar"
         nested={nested}
         nestedChildDepth={nestedChildDepth}
         isDragging={isDragging}

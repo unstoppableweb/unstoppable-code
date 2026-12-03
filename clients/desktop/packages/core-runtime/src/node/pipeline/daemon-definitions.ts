@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS,
   PIPELINE_DEFINITION_IMPORT_GRANTS,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   PIPELINE_DEFINITION_QUERY_DEFINITIONS,
@@ -555,5 +556,6 @@ export function createCorePipelineDefinitionModule(
       },
       streams: {},
     },
+    schemaRevisions: CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS,
   });
 }

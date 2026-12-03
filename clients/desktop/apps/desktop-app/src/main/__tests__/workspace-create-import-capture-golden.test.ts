@@ -27,6 +27,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -88,6 +89,17 @@ import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
 import { closeChatSearchService } from '../chat-search/service';
 import { disposeElectronDaemonConnections } from '../canopy-runtime/electron-daemon-access';
+import { CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
+import { PERSONAL_WORKSPACE_CONTEXT } from '@canopy/protocol/workspace-context';
+import { projectedWorkspaceLifecycleCommands } from '../canopy-runtime/workspace-lifecycle-dispatch';
+import {
+  advisorWorkspaceCaller,
+  mainAdvisorWorkspaceActionHost,
+} from '../app-advisor/advisor-workspace-action-host';
+import {
+  dispatchAdvisorWorkspaceAction,
+  type AdvisorWorkspaceActionHost,
+} from '../app-advisor/advisor-workspace-actions';
 
 jest.setTimeout(120_000);
 
@@ -404,6 +416,169 @@ test('script detection is notified after each code-project create, never for a C
       operationId: isRecord(multi) && multi.scriptActionsOperationId,
     },
   ]);
+});
+
+test('CAN-8697: a symlink, trailing-slash or `..` form of a tracked repository is already tracked, and adding it again creates nothing', async () => {
+  const repository = (name: string): string => {
+    const path = join(dir, 'aliases', name);
+    mkdirSync(path, { recursive: true });
+    git(path, 'init', '-q', '-b', 'main');
+    git(path, 'commit', '--allow-empty', '-qm', 'initial');
+    return path;
+  };
+  const tracked = repository('aliased');
+  const link = join(dir, 'aliases', 'aliased-link');
+  symlinkSync(tracked, link);
+  expect(
+    await ipc(IPC_CHANNELS.workspaceAddFromFolder, { repoPath: tracked }),
+  ).toMatchObject({ id: 'aliased', type: 'single-repo', repoPath: tracked });
+  // A folder tracked through a symlink matches its real path too.
+  const linkedTarget = repository('linked');
+  const storedLink = join(dir, 'aliases', 'linked-link');
+  symlinkSync(linkedTarget, storedLink);
+  expect(
+    await ipc(IPC_CHANNELS.workspaceAddFromFolder, { repoPath: storedLink }),
+  ).toMatchObject({ id: 'linked-link', repoPath: storedLink });
+  const ids = indexIds();
+
+  for (const [alias, workspaceId] of [
+    [link, 'aliased'],
+    [`${tracked}/`, 'aliased'],
+    [`${tracked}/../aliased`, 'aliased'],
+    [linkedTarget, 'linked-link'],
+  ]) {
+    // The import's own recheck in the mutation queue refuses it.
+    expect(
+      String(
+        (
+          await rejection(
+            ipc(IPC_CHANNELS.workspaceAddFromFolder, { repoPath: alias }),
+          )
+        ).message,
+      ),
+    ).toContain('already tracked');
+    expect(
+      await ipc(IPC_CHANNELS.workspaceCheckAddFromFolder, { repoPath: alias }),
+    ).toEqual({ status: 'already-tracked', workspaceId, owner: null });
+  }
+  expect(indexIds()).toEqual(ids);
+});
+
+test('CAN-8697: a Bot in main creates a new empty project and adds an existing folder through the real lifecycle gate, which still refuses paired, Portal, relay and other callers', async () => {
+  // The real host and core create; only the context reads and the window
+  // announcement are fixed, so the action runs while Personal is selected.
+  const real = mainAdvisorWorkspaceActionHost({ chatId: 'bot-chat' });
+  const advisorHost: AdvisorWorkspaceActionHost = {
+    ...real,
+    readWorkspaceContext: () =>
+      Promise.resolve({
+        context: PERSONAL_WORKSPACE_CONTEXT,
+        revision: 1,
+        organizations: [],
+      }),
+    announceWorktrees: () => undefined,
+    codeProjects: { ...real.codeProjects, accountEpoch: () => 1 },
+  };
+  const before = indexIds();
+  const empty = await dispatchAdvisorWorkspaceAction(
+    { type: 'workspace.create_code_project', name: 'Bot Acme' },
+    advisorHost,
+    'create-empty',
+  );
+  expect(empty).toMatchObject({
+    ok: true,
+    result: { name: 'Bot Acme', type: 'single-repo', alreadyAdded: false },
+  });
+  const existing = join(dir, 'bot-folders', 'bot-existing');
+  mkdirSync(existing, { recursive: true });
+  git(existing, 'init', '-q', '-b', 'main');
+  git(existing, 'commit', '--allow-empty', '-qm', 'initial');
+  const imported = await dispatchAdvisorWorkspaceAction(
+    {
+      type: 'workspace.create_code_project',
+      name: 'Bot Existing',
+      folderPath: existing,
+    },
+    advisorHost,
+    'import-folder',
+  );
+  expect(imported).toMatchObject({
+    ok: true,
+    result: {
+      workspaceId: 'bot-existing',
+      type: 'single-repo',
+      alreadyAdded: false,
+    },
+  });
+  expect(indexIds()).toHaveLength(before.length + 2);
+  expect(indexIds()).toContain('bot-existing');
+
+  // Every other caller is refused as before, and its host request never runs.
+  const ran: string[] = [];
+  const refusedCallers: CanopyCallerDescriptor[] = [
+    // A paired controller cannot borrow the agent-action client.
+    {
+      ...advisorWorkspaceCaller('bot-chat'),
+      principalId: 'remote-device:phone',
+    },
+    // A Portal session, though desktop with the local principal.
+    {
+      ...caller,
+      clientInstanceId: 'portal-session:1',
+      grants: ['core.workspace.write'],
+    },
+    // A renderer relay surface.
+    {
+      ...caller,
+      principalId: 'local-desktop-renderer:1',
+      grants: ['core.workspace.write'],
+    },
+    // The local principal over MCP, but not a main agent-action caller.
+    {
+      ...advisorWorkspaceCaller('bot-chat'),
+      clientInstanceId: 'mcp-session:1',
+    },
+    // An HTTP or Portal interface with the agent-action client.
+    { ...advisorWorkspaceCaller('bot-chat'), interfaceKind: 'http' },
+    { ...advisorWorkspaceCaller('bot-chat'), interfaceKind: 'portal' },
+  ];
+  for (const refusedCaller of refusedCallers) {
+    const lifecycle = projectedWorkspaceLifecycleCommands({
+      dispatcher: runtime,
+      caller: refusedCaller,
+    });
+    await expect(
+      lifecycle.createWorkspace(
+        { name: 'Refused', workspaceKind: 'single_repo' },
+        () => {
+          ran.push(`create:${refusedCaller.principalId}`);
+          return Promise.resolve();
+        },
+      ),
+    ).rejects.toThrow(CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE);
+    await expect(
+      lifecycle.importFolder(existing, () => {
+        ran.push(`import:${refusedCaller.principalId}`);
+        return Promise.resolve();
+      }),
+    ).rejects.toThrow(CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE);
+  }
+  // The agent-action caller is admitted to project create and import only:
+  // a worktree create from it is still refused.
+  await expect(
+    projectedWorkspaceLifecycleCommands({
+      dispatcher: runtime,
+      caller: advisorWorkspaceCaller('bot-chat'),
+    }).createWorktree(
+      { workspaceId: 'bot-existing', branchName: 'feature' },
+      () => {
+        ran.push('worktree');
+        return Promise.resolve();
+      },
+    ),
+  ).rejects.toThrow(CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE);
+  expect(ran).toEqual([]);
+  expect(indexIds()).toHaveLength(before.length + 2);
 });
 
 test('a manifest import reuses a published member by remote, but clones a URL it lists twice into <name> and <name>-2', async () => {

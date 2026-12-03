@@ -580,7 +580,8 @@ export function useWorktreeChatTabSurfaceState(
 
   const handleForceQueuedMessage = useCallback(
     (index: number): void => {
-      forceQueuedMessage(index, tabTarget ?? undefined);
+      // A person's press: it may release a held row (CAN-7947).
+      forceQueuedMessage(index, tabTarget ?? undefined, { releaseHold: true });
     },
     [forceQueuedMessage, tabTarget],
   );

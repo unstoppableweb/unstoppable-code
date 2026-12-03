@@ -22,6 +22,9 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type * as CloudAccountStore from '../lib/canopy-cloud-account-store';
 import type { CoreIntegrationDispatcher } from '../canopy-runtime/core-integration-adapter';
+import type * as CredentialSaveOutcome from '../lib/credential-save-outcome';
+import type * as AtomicFile from '../lib/atomic-file';
+import type * as Instrumentation from '@canopy/desktop-instrumentation/electron/main';
 
 // The token handlers write and delete the real secure store: own both data
 // roots, so an inherited CANOPY_SECURE_DATA_DIR is never touched.
@@ -51,6 +54,54 @@ const event = {
 jest.mock('../lib/github-pat-env', () => ({
   initializeGitHubPatEnvRuntime: jest.fn(),
 }));
+// CAN-8795: the typed set/clear outcome of each Linear save, the token-file
+// writes and the error reports, observed while every one still runs for real.
+const mockLinearOutcomes: CredentialSaveOutcome.CredentialSaveOutcome[] = [];
+jest.mock('../lib/credential-save-outcome', () => {
+  const actual = jest.requireActual<typeof CredentialSaveOutcome>(
+    '../lib/credential-save-outcome',
+  );
+  return {
+    ...actual,
+    captureLinearTokenSave: async (
+      ...args: Parameters<typeof actual.captureLinearTokenSave>
+    ): ReturnType<typeof actual.captureLinearTokenSave> => {
+      const outcome = await actual.captureLinearTokenSave(...args);
+      mockLinearOutcomes.push(outcome);
+      return outcome;
+    },
+  };
+});
+const mockAtomicWrites: string[] = [];
+jest.mock('../lib/atomic-file', () => {
+  const actual = jest.requireActual<typeof AtomicFile>('../lib/atomic-file');
+  return {
+    ...actual,
+    writeFileAtomically: (
+      ...args: Parameters<typeof actual.writeFileAtomically>
+    ): ReturnType<typeof actual.writeFileAtomically> => {
+      mockAtomicWrites.push(String(args[0]));
+      return actual.writeFileAtomically(...args);
+    },
+  };
+});
+const mockErrorReports: Array<
+  Parameters<typeof Instrumentation.reportMainAppError>
+> = [];
+jest.mock('@canopy/desktop-instrumentation/electron/main', () => {
+  const actual = jest.requireActual<typeof Instrumentation>(
+    '@canopy/desktop-instrumentation/electron/main',
+  );
+  return {
+    ...actual,
+    reportMainAppError: (
+      ...args: Parameters<typeof actual.reportMainAppError>
+    ): ReturnType<typeof actual.reportMainAppError> => {
+      mockErrorReports.push(args);
+      return actual.reportMainAppError(...args);
+    },
+  };
+});
 // The signed-in account, as the reference-preview scope reads it. A test may
 // run work inside the lookup, as a concurrent sign-out would.
 let mockAccountId: string | null = null;
@@ -563,5 +614,169 @@ it('refuses a team page when the token is cleared during the scope recheck', asy
   } finally {
     duringAccountLookup = null;
     await invoke(IPC_CHANNELS.settingsSaveLinearToken, '');
+  }
+});
+
+it('maps each Linear save to its typed set or clear and keeps every legacy value', async () => {
+  const saves: Array<[string, unknown]> = [
+    ['padded', ` ${ALPHA} `],
+    ['whitespace only', '   '],
+    ['set again', ALPHA],
+    ['empty', ''],
+    ['set before invalid input', ALPHA],
+    ['missing', undefined],
+    ['not a string', 7],
+  ];
+  const seen: unknown[] = [];
+  for (const [name, token] of saves) {
+    mockLinearOutcomes.length = 0;
+    mockAtomicWrites.length = 0;
+    mockErrorReports.length = 0;
+    const legacy = await invoke(IPC_CHANNELS.settingsSaveLinearToken, token);
+    const [outcome] = mockLinearOutcomes;
+    const stored = existsSync(getLinearTokenFilePath())
+      ? unseal(readFileSync(getLinearTokenFilePath()))
+      : null;
+    // The typed result and its error details never carry the token.
+    expect(
+      JSON.stringify(
+        outcome !== undefined && 'error' in outcome ? outcome.error : outcome,
+      ),
+    ).not.toContain(ALPHA);
+    expect(JSON.stringify(mockErrorReports)).not.toContain(ALPHA);
+    seen.push({
+      name,
+      legacy,
+      typed:
+        outcome !== undefined && 'error' in outcome
+          ? { error: outcome.error }
+          : outcome,
+      stored: tokenLabel(stored),
+      writes: mockAtomicWrites.length,
+      reports: mockErrorReports.map((args) => args[1]),
+    });
+  }
+  const set = {
+    ok: true,
+    value: { credentialKind: 'linear.apiToken', configured: true },
+  };
+  const clear = {
+    ok: true,
+    value: { credentialKind: 'linear.apiToken', configured: false },
+  };
+  const invalid = {
+    legacy: {
+      resolved: { success: false, error: "Couldn't save credentials." },
+    },
+    typed: {
+      error: {
+        kind: 'invalid_argument',
+        message: 'The credential must be a string.',
+        details: { effects: 'none' },
+        retry: { kind: 'never' },
+      },
+    },
+    // Nothing is written, so the stored token stays.
+    stored: '<alpha>',
+    writes: 0,
+    reports: [{ source: 'settings.linear-token.save' }],
+  };
+  const ok = { resolved: { success: true } };
+  expect(seen).toEqual([
+    {
+      name: 'padded',
+      legacy: ok,
+      typed: set,
+      stored: '<alpha>',
+      writes: 1,
+      reports: [],
+    },
+    {
+      name: 'whitespace only',
+      legacy: ok,
+      typed: clear,
+      stored: 'none',
+      writes: 0,
+      reports: [],
+    },
+    {
+      name: 'set again',
+      legacy: ok,
+      typed: set,
+      stored: '<alpha>',
+      writes: 1,
+      reports: [],
+    },
+    {
+      name: 'empty',
+      legacy: ok,
+      typed: clear,
+      stored: 'none',
+      writes: 0,
+      reports: [],
+    },
+    {
+      name: 'set before invalid input',
+      legacy: ok,
+      typed: set,
+      stored: '<alpha>',
+      writes: 1,
+      reports: [],
+    },
+    { name: 'missing', ...invalid },
+    { name: 'not a string', ...invalid },
+  ]);
+  await invoke(IPC_CHANNELS.settingsSaveLinearToken, '');
+});
+
+it('reports a secure-storage failure as storageUnavailable and returns its record', async () => {
+  const encrypt = jest
+    .spyOn(safeStorage, 'encryptString')
+    .mockImplementation((value) => {
+      throw new Error(`cipher refused ${value}`);
+    });
+  mockLinearOutcomes.length = 0;
+  mockAtomicWrites.length = 0;
+  try {
+    const legacy = await invoke(IPC_CHANNELS.settingsSaveLinearToken, ALPHA);
+    expect(legacy).toEqual({
+      resolved: {
+        success: false,
+        error: 'Secure storage unavailable',
+        secureStorageFailure: expect.any(Object) as unknown,
+      },
+    });
+    expect(mockLinearOutcomes).toEqual([
+      expect.objectContaining({
+        ok: false,
+        committed: false,
+        storageFailure: expect.objectContaining({
+          error: 'Secure storage unavailable',
+        }) as unknown,
+        error: {
+          kind: 'unavailable',
+          message: 'Secure storage is unavailable.',
+          code: 'core.integration.credential.storageUnavailable',
+          details: { effects: 'unknown' },
+          retry: { kind: 'never' },
+        },
+      }),
+    ]);
+    const [outcome] = mockLinearOutcomes;
+    expect(
+      JSON.stringify(
+        outcome !== undefined && 'error' in outcome
+          ? [
+              outcome.error,
+              'storageFailure' in outcome ? outcome.storageFailure : null,
+            ]
+          : outcome,
+      ),
+    ).not.toContain(ALPHA);
+    expect(JSON.stringify(legacy)).not.toContain(ALPHA);
+    expect(mockAtomicWrites).toEqual([]);
+    expect(existsSync(getLinearTokenFilePath())).toBe(false);
+  } finally {
+    encrypt.mockImplementation(seal);
   }
 });

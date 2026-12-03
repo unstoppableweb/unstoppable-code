@@ -1,9 +1,11 @@
 import {
+  getModelSource,
   getProviderForModel,
   isTerminalBackedInterfaceMode,
   type ClaudeTerminalTurnState,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import { getEffectiveClaudeChatInterfaceMode } from './claude-tui-chats';
 
 /** The tab settings that decide whether a chat's terminal drives it. */
 export type TerminalDrivenChatTab = Pick<
@@ -46,6 +48,24 @@ export function isTerminalDrivenChat(
     terminalTurnState === 'cleaning_up' ||
     (isTerminalBackedInterfaceMode(tab.interfaceMode) &&
       tab.sdkSessionId !== undefined)
+  );
+}
+
+/**
+ * A Claude chat whose turns run in its managed terminal, started or not: the
+ * chats delivery types a scheduled or plan implementation prompt into.
+ */
+export function isTerminalBackedClaudeTab(tab: TerminalDrivenChatTab): boolean {
+  const source = tab.model
+    ? getModelSource(tab.model)
+    : tab.providerType === 'claude' || tab.providerType === undefined
+      ? 'claude-managed'
+      : undefined;
+  return (
+    source === 'claude-managed' &&
+    isTerminalBackedInterfaceMode(
+      getEffectiveClaudeChatInterfaceMode(tab.interfaceMode),
+    )
   );
 }
 

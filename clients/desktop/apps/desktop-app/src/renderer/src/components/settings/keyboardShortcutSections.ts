@@ -33,7 +33,6 @@ export const COMPOSER_SHORTCUT_COMMAND_IDS: CommandId[] = [
 export const NAVIGATION_SHORTCUT_COMMAND_IDS: CommandId[] = [
   'app-history-back',
   'app-history-forward',
-  'navigate-overview',
   'navigate-worktrees',
   'navigate-chat',
   'navigate-pipelines',

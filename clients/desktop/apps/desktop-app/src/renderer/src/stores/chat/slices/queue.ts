@@ -1,5 +1,6 @@
 import { MESSAGE_NO_LONGER_EDITABLE_NOTICE } from '@canopy/ui-shared/components';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { extractIpcErrorMessage } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -40,6 +41,11 @@ import {
   localChatBackend,
   reportUnlessUnavailable,
 } from '../backend';
+import { dispatchPairedQueueAction } from '../paired-computer';
+import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import type { PairedQueueAction } from '../paired-computer/paired-computer-chat-backend';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { CHAT_STEER_FAILED_TITLE } from '../revisioned-copy';
 
 // The pending host lock request per edited entry. Leaving the editor (cancel,
 // switch, or save) forgets the attempt, so a rejection the host reports only
@@ -207,6 +213,64 @@ function settleQueueCommandFailure(
   };
 }
 
+/**
+ * A paired computer's queued row's Cancel, Steer or move (CAN-8532), under
+ * the fence of this press. One that computer didn't answer in time may have
+ * been made there, so the chat is read again under the unconfirmed notice
+ * (CAN-8536). A refusal shows that computer's reason while the press's
+ * account still holds; with `rejectRefusal` it rejects with it instead, for
+ * a caller that shows it itself.
+ */
+export async function runPairedQueueAction(
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  action: PairedQueueAction,
+  rejectRefusal = false,
+): Promise<void> {
+  const fence = mintFenceTokenFor(sel.projectId);
+  try {
+    if (fence === undefined)
+      throw new Error('The paired computer is unavailable.');
+    await dispatchPairedQueueAction(fence, { ...sel, chatId, action });
+  } catch (error) {
+    // Loaded here, since the module reads the store this slice is part of.
+    const timeouts = await import('../paired-call-timeout');
+    if (fence !== undefined && timeouts.isPairedCallTimeout(error)) {
+      await timeouts.showUnconfirmedPairedChange(fence, { ...sel, chatId });
+      return;
+    }
+    if (rejectRefusal) throw error;
+    if (fence === undefined || (await timeouts.pairedNoticeFenceHolds(fence))) {
+      const { meta, onClick } = getChatToastAttribution({ ...sel, chatId });
+      useGitHubStore
+        .getState()
+        .addToast(extractIpcErrorMessage(error), 'info', onClick, meta);
+    }
+  }
+}
+
+/**
+ * Settles a refused Run now as any queue command's failure. A held row's Run
+ * now also says why, rather than nothing happening (CAN-7947); a drain's
+ * refusal stays quiet.
+ */
+function settleForceFailure(
+  sel: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+  releasing: boolean,
+  shown: () => boolean,
+): (error: unknown) => void {
+  const settle = settleQueueCommandFailure(sel, chatId, 'force', shown);
+  return (error) => {
+    settle(error);
+    if (!releasing || !shown()) return;
+    const { meta, onClick } = getChatToastAttribution({ ...sel, chatId });
+    useGitHubStore
+      .getState()
+      .addToast(extractIpcErrorMessage(error), 'info', onClick, meta);
+  };
+}
+
 export const createQueueSlice: StateCreator<
   ChatState,
   [],
@@ -259,6 +323,19 @@ export const createQueueSlice: StateCreator<
       delete next[entryKey];
       return { queuedMessageEditFailures: next };
     });
+  },
+
+  // A refused steer says so; the message stays queued, so nothing is lost.
+  steerQueuedMessage: (scope, chatId, entryId): void => {
+    if (isPairedComputerId(scope.projectId)) {
+      void runPairedQueueAction(scope, chatId, { kind: 'steer', entryId });
+      return;
+    }
+    void get().dispatchChatCommand(
+      scope,
+      { type: 'chat.steer_queued_message', chatId, queuedMessageId: entryId },
+      { failureNotice: { title: CHAT_STEER_FAILED_TITLE, scope: 'chat' } },
+    );
   },
 
   clearQueuedMessage: (index, target): void => {
@@ -320,6 +397,14 @@ export const createQueueSlice: StateCreator<
             // Leave the placeholder intact so the user can retry cancellation.
           },
         );
+      return;
+    }
+
+    if (targetMessage?.hostQueueEntryId && isPairedComputerId(sel.projectId)) {
+      void runPairedQueueAction(sel, chatId, {
+        kind: 'cancel',
+        entryId: targetMessage.hostQueueEntryId,
+      });
       return;
     }
 
@@ -385,7 +470,7 @@ export const createQueueSlice: StateCreator<
       .then(removeLocal, () => undefined);
   },
 
-  forceQueuedMessage: (index, target): void => {
+  forceQueuedMessage: (index, target, options): void => {
     const context = getWorktreeChatContext(get(), target);
     if (!context) return;
     const { selection: sel, key, chatId, activeTab } = context;
@@ -405,15 +490,28 @@ export const createQueueSlice: StateCreator<
     }
 
     if (targetMessage.hostQueueEntryId) {
+      // Only a held row's Run now asks to release it, at the revision shown;
+      // any other press forces as before, from any window.
+      const releasing =
+        options?.releaseHold === true &&
+        targetMessage.waitingReason === 'remote_held';
       void chatBackendFor(sel)
         .chat.forceQueuedMessage({
           projectId: sel.projectId,
           worktreeId: sel.worktreeId,
           chatId,
           entryId: targetMessage.hostQueueEntryId,
+          ...(releasing
+            ? {
+                releaseHold: true,
+                ...(targetMessage.hostQueueRevision !== undefined
+                  ? { entryRevision: targetMessage.hostQueueRevision }
+                  : {}),
+              }
+            : {}),
         })
         .catch(
-          settleQueueCommandFailure(sel, chatId, 'force', () =>
+          settleForceFailure(sel, chatId, releasing, () =>
             chatStillShown(get(), key, chatId),
           ),
         );

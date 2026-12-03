@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react';
 import { MapIcon, MessageIcon } from '../../icons/AppIcons';
+import { Notice } from '../../primitives/Notice';
 import { ComposerIconButton } from './ComposerIconButton';
 import {
   COMPOSER_PROMPT_BOX_CLASS,
@@ -115,6 +116,10 @@ export const PLAN_APPROVAL_EDITOR_CONTAINER_CLASS =
  *
  * With `revised`, the plan is a revision the agent made after feedback, and
  * the prompt asks `Implement the revised plan?` instead (CAN-5431).
+ *
+ * With `readOnlyHint`, this viewer can't answer: the prompt says where to,
+ * as the question prompt does, the host offers no answers, and the text row
+ * is left out, since a note can't be sent from here either (CAN-8569).
  */
 export function PlanApprovalPrompt({
   options,
@@ -124,6 +129,7 @@ export function PlanApprovalPrompt({
   planCopy,
   onClose,
   unsentComments,
+  readOnlyHint,
   children,
 }: {
   readonly options: readonly PlanApprovalOption[];
@@ -142,6 +148,8 @@ export function PlanApprovalPrompt({
   readonly onClose?: () => void;
   /** Comments on this plan the agent has not received; absent when none. */
   readonly unsentComments?: PlanApprovalUnsentComments;
+  /** Why this viewer can't answer; shown in place of the answers and the text row. */
+  readonly readOnlyHint?: string;
   /** The text row. */
   readonly children: ReactNode;
 }): JSX.Element {
@@ -269,12 +277,26 @@ export function PlanApprovalPrompt({
               </ComposerPromptRowButton>
             )}
           </div>
+          {readOnlyHint !== undefined && (
+            // Padded, not a margin, so the box owns its spacing.
+            <div className="px-1">
+              <Notice
+                errorSource="chat-plan-approval-notice"
+                intent="neutral"
+                data-testid="chat-plan-approval-notice"
+              >
+                {readOnlyHint}
+              </Notice>
+            </div>
+          )}
         </>
       )}
       {/* The note is one more answer: a pen in the numbers' column. */}
-      <ComposerPromptTextRow withPen={expanded} plain={!expanded}>
-        {children}
-      </ComposerPromptTextRow>
+      {readOnlyHint === undefined && (
+        <ComposerPromptTextRow withPen={expanded} plain={!expanded}>
+          {children}
+        </ComposerPromptTextRow>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
 import type * as SenderContext from '../../agent-messaging/sender-context';
+import { AgentSenderContextError } from '../../agent-messaging/sender-context';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
 import { TurnHeldForBackgroundWorkError } from '../../lib/turn-session-reuse';
 import {
@@ -53,6 +54,47 @@ function queuedRowIds(harness: QueueHarness): string[] {
 }
 
 describe('chat queue arbitration (CAN-4112)', () => {
+  it('delivers an immediate workflow send after a temporary author lookup failure', async () => {
+    const harness = createQueueHarness();
+    mockSetupAwait = jest
+      .fn<Promise<void>, [ChatSendMessageRequest]>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(
+        new AgentSenderContextError(
+          'owner_context_unavailable',
+          'Author lookup unavailable.',
+        ),
+      )
+      .mockResolvedValue(undefined);
+    const request: ChatSendMessageRequest = {
+      ...queuedRequest(target, 'workflow-input'),
+      agentSenderProvenance: {
+        version: 1,
+        capturedAt: '2026-12-01T00:00:00.000Z',
+        acceptedInputId: 'workflow-input',
+        sender: {
+          kind: 'pipeline',
+          executionId: 'execution',
+          pipelineId: 'workflow',
+          stepId: 'send',
+        },
+        owner: { kind: 'personal' },
+        agentOrigin: { ...target, chatId: 'author' },
+      },
+    };
+    await harness.service.submit(request, 'desktop');
+    await harness.flush();
+    expect(
+      harness.persisted.some((event) => event.queuedMessageIds.length > 0),
+    ).toBe(true);
+    expect(
+      harness.persisted.some((event) => event.mutation?.type === 'cancel'),
+    ).toBe(false);
+    expect(harness.dispatches).toMatchObject([
+      { request: { userMessageId: 'workflow-input' }, fromQueue: true },
+    ]);
+  });
+
   it('auto-sends a credit-held message once funding is confirmed, never at zero', async () => {
     let funded = false;
     const harness = createQueueHarness({

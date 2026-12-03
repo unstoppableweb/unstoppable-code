@@ -29,7 +29,10 @@ import {
 } from 'react';
 import { subscribeToChatEvents } from '@/lib/chatEventFanout';
 import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
-import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import {
+  selectActiveWorkEntryLoading,
+  useStandaloneChatStore,
+} from '@/stores/standaloneChatStore';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -133,9 +136,7 @@ export function StandaloneChatPage(): JSX.Element {
   // The page moves to a clicked entry before its tabs load (CAN-6754); until
   // that switch lands, the entry shows loading in its grid's place.
   const activeEntryLoading = useStandaloneChatStore(
-    (s) =>
-      s.loadingWorkEntryId !== null &&
-      s.loadingWorkEntryId === s.activeWorkEntryId,
+    selectActiveWorkEntryLoading,
   );
   const retryChatStateRefresh = useChatStore((s) => s.retryChatStateRefresh);
   useEffect(() => {
@@ -334,10 +335,10 @@ export function StandaloneChatPage(): JSX.Element {
     [startNewChat],
   );
 
-  // Page-shell state for panel content. Cowork has no list/kanban view modes
-  // and no scripts/hooks settings tabs (those cards are worktree-only). The
-  // page unmounts when the user leaves it, so while mounted the grid is on
-  // screen unless Settings or an archive view covers it.
+  // Page-shell state for panel content. Cowork has no scripts/hooks settings
+  // tabs (those cards are worktree-only). The page unmounts when the user
+  // leaves it, so while mounted the grid is on screen unless Settings or an
+  // archive view covers it.
   const settingsOpen = useNavigationStore((s) => s.settingsOpen);
   // The More page and the archived chats opened from it are pages of their
   // own: while one is open, the open chat's top bar (name, Open in, layout)
@@ -346,7 +347,7 @@ export function StandaloneChatPage(): JSX.Element {
   const archiveOverlayOpen = useCoworkArchiveOverlayOpen('cowork');
   const gridVisible = !settingsOpen && !archiveOverlayOpen;
   const hostState = useMemo<PanelHostState>(
-    () => ({ viewMode: 'list', viewModeReady: true, visible: gridVisible }),
+    () => ({ viewModeReady: true, visible: gridVisible }),
     [gridVisible],
   );
 

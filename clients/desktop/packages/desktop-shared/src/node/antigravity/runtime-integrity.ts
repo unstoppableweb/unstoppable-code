@@ -7,6 +7,13 @@ import { verifyManagedExecutable } from '../managed-runtime/verification';
 import { getAntigravityRuntimeArtifact } from './runtime-artifacts';
 import { ANTIGRAVITY_RUNTIME_VERSION } from './runtime-metadata';
 
+import {
+  windowsPowerShellArguments,
+  windowsPowerShellExecutable,
+  windowsPowerShellModulePath,
+  windowsSystemRoot,
+} from './windows-powershell';
+
 /**
  * Google's Developer ID designated requirement for the pinned macOS CLI.
  * The identifier excludes Google's other signed tools, such as the IDE's
@@ -24,7 +31,73 @@ const ANTIGRAVITY_CODE_REQUIREMENT = [
 const CODESIGN = '/usr/bin/codesign';
 const VERIFY_TIMEOUT_MS = 60_000;
 
+/** Names the file to PowerShell without quoting it into the command. */
+export const ANTIGRAVITY_SIGNATURE_FILE_ENV = 'ANTIGRAVITY_SIGNATURE_FILE';
+
+/**
+ * Subject attributes of Google's Authenticode certificate for the pinned
+ * Windows CLI. The serial number is Google LLC's Delaware registration, so
+ * another organization issued the same name does not match. The Windows
+ * executable carries no identifier comparable to the macOS `cli` clause, so
+ * the digest check binds the file to the specific pinned product release.
+ */
+const ANTIGRAVITY_WINDOWS_SUBJECT = [
+  'O=Google LLC',
+  'C=US',
+  'SERIALNUMBER=3582691',
+];
+
+/**
+ * Reports the embedded signature as one JSON line. A catalog-signed system
+ * file reports type Catalog, and an unsigned or altered file a status other
+ * than Valid.
+ */
+const ANTIGRAVITY_WINDOWS_SIGNATURE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  `$signature = Get-AuthenticodeSignature -LiteralPath $env:${ANTIGRAVITY_SIGNATURE_FILE_ENV}`,
+  '$certificate = $signature.SignerCertificate',
+  "$subject = if ($null -eq $certificate) { '' } else { $certificate.SubjectName.Decode([System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]::UseNewLines) }",
+  '[pscustomobject]@{ status = [string]$signature.Status; type = [string]$signature.SignatureType; subject = $subject } | ConvertTo-Json -Compress',
+].join('\n');
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether a signature report describes a valid embedded Authenticode
+ * signature from Google LLC. `subject` holds one certificate attribute per
+ * line.
+ */
+export function isAntigravityWindowsSignature(report: string): boolean {
+  const lines = report
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const json = lines[lines.length - 1];
+  if (!json) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.status !== 'Valid' ||
+    parsed.type !== 'Authenticode' ||
+    typeof parsed.subject !== 'string'
+  )
+    return false;
+  const attributes = new Set(parsed.subject.split(/\r?\n/));
+  return ANTIGRAVITY_WINDOWS_SUBJECT.every((attribute) =>
+    attributes.has(attribute),
+  );
+}
+
 const ANTIGRAVITY_UNVERIFIED_EXECUTABLE_MESSAGE = `This Antigravity CLI isn't Google's signed release. Reinstall Antigravity CLI ${ANTIGRAVITY_RUNTIME_VERSION} from Google.`;
+const ANTIGRAVITY_WINDOWS_VERIFICATION_MESSAGE = `Couldn't verify this Antigravity CLI as Google's signed release. Check that Windows PowerShell can verify signatures and reinstall CLI ${ANTIGRAVITY_RUNTIME_VERSION} from Settings.`;
 /**
  * Linux has no OS signature, so only the pinned build is accepted. Google's
  * installer now installs a newer release, so the copy points at Settings,
@@ -36,9 +109,8 @@ const ANTIGRAVITY_CHANGED_EXECUTABLE_MESSAGE =
   'The Antigravity CLI changed during launch. Try again.';
 
 /**
- * A verdict is reused only while every field that changes when the file's
- * bytes are replaced or rewritten still matches. Renames change the inode,
- * and in-place writes change the size or ctime, which a caller cannot reset.
+ * Identify the file examined by the signature check. Windows also hashes
+ * the pinned bytes on cache hits and immediately before each spawn.
  */
 function fileIdentity(info: BigIntStats): string {
   return [
@@ -76,21 +148,16 @@ function refusal(cause?: unknown): Error {
   // The copy stays generic; the cause keeps codesign's exit, stderr or
   // timeout, or the digest failure, for logs, so a slow host is
   // distinguishable from a bad file.
-  return Object.assign(
-    new Error(
-      hostPlatformOperatingSystem() === 'linux'
-        ? ANTIGRAVITY_UNPINNED_EXECUTABLE_MESSAGE
-        : ANTIGRAVITY_UNVERIFIED_EXECUTABLE_MESSAGE,
-    ),
-    { cause },
-  );
+  const platform = hostPlatformOperatingSystem();
+  let message = ANTIGRAVITY_UNVERIFIED_EXECUTABLE_MESSAGE;
+  if (platform === 'linux') message = ANTIGRAVITY_UNPINNED_EXECUTABLE_MESSAGE;
+  if (platform === 'win32') message = ANTIGRAVITY_WINDOWS_VERIFICATION_MESSAGE;
+  return Object.assign(new Error(message), { cause });
 }
 
 /**
- * The Linux check of the exact file about to run (CAN-6718). Linux has no OS
- * signature, so the file's SHA-256 must equal the pinned executableSha256 for
- * this host: managed, ANTIGRAVITY_EXECUTABLE and PATH copies alike. Any other
- * non-macOS host, or a Linux host without a pinned artifact, fails closed.
+ * Compare managed, PATH and override copies to the digest for the host.
+ * Windows additionally requires Google's embedded Authenticode signature.
  *
  * The bytes are hashed through one handle that must be the inode identified
  * before the check (`before`), so swapping a parent directory while the hash
@@ -103,16 +170,20 @@ function refusal(cause?: unknown): Error {
 async function verifyPinnedDigest(
   file: string,
   before: BigIntStats,
+  signal?: AbortSignal,
 ): Promise<void> {
   const platform = hostPlatformOperatingSystem();
   const artifact =
-    platform === 'linux' ? getAntigravityRuntimeArtifact() : undefined;
+    platform === 'linux' || platform === 'win32'
+      ? getAntigravityRuntimeArtifact()
+      : undefined;
   if (!artifact)
     throw new Error(`no Antigravity executable check for ${platform}`);
+  const timeout = AbortSignal.timeout(VERIFY_TIMEOUT_MS);
   await verifyManagedExecutable(
     file,
     artifact.executableSha256,
-    AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+    signal ? AbortSignal.any([signal, timeout]) : timeout,
     'Antigravity',
     before,
   );
@@ -124,6 +195,32 @@ async function currentIdentity(file: string): Promise<BigIntStats> {
   } catch (error) {
     throw refusal(error);
   }
+}
+
+/**
+ * The Windows check: Windows PowerShell's Authenticode verdict and signer.
+ * The child gets only the variables PowerShell needs, with its module path
+ * pinned to the system directory, so neither the host environment nor a
+ * profile can replace the cmdlet that reads the signature.
+ */
+async function verifyWindowsSignature(file: string): Promise<void> {
+  const { stdout } = await execFileAsync(
+    windowsPowerShellExecutable(),
+    windowsPowerShellArguments(ANTIGRAVITY_WINDOWS_SIGNATURE_SCRIPT),
+    {
+      timeout: VERIFY_TIMEOUT_MS,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        SystemRoot: windowsSystemRoot(),
+        PSModulePath: windowsPowerShellModulePath(),
+        PSModuleAnalysisCachePath: 'NUL',
+        [ANTIGRAVITY_SIGNATURE_FILE_ENV]: file,
+      },
+    },
+  );
+  if (!isAntigravityWindowsSignature(stdout))
+    throw new Error('no valid Authenticode signature from Google LLC');
 }
 
 /**
@@ -145,7 +242,11 @@ function verifyIdentity(file: string, before: BigIntStats): Promise<void> {
           ['--verify', '--strict', `-R=${ANTIGRAVITY_CODE_REQUIREMENT}`, file],
           { timeout: VERIFY_TIMEOUT_MS, env: {} },
         );
-      else await verifyPinnedDigest(file, before);
+      else {
+        await verifyPinnedDigest(file, before);
+        if (hostPlatformOperatingSystem() === 'win32')
+          await verifyWindowsSignature(file);
+      }
     } catch (error) {
       // A reinstall caught mid-read is a change, not an unsigned file.
       if ((await identityNow(file)) !== identity)
@@ -168,8 +269,7 @@ function verifyIdentity(file: string, before: BigIntStats): Promise<void> {
 /**
  * Verifies the resolved native executable before it is spawned and returns the
  * real path to launch, so a later symlink retarget cannot redirect the spawn.
- * Only macOS and Linux reach this; other hosts are refused before resolution,
- * and refused again by checkExecutable.
+ * Resolution requires a pinned artifact for the host.
  */
 export async function verifyAntigravityExecutable(
   executable: string,
@@ -187,7 +287,11 @@ export async function verifyAntigravityExecutable(
   signal?.throwIfAborted();
   if (!before.isFile()) throw refusal(new Error('not a regular file'));
   const identity = fileIdentity(before);
-  if (verified.get(file) === identity) return file;
+  if (verified.get(file) === identity) {
+    if (hostPlatformOperatingSystem() === 'win32')
+      await checkWindowsLaunchDigest(file, before, signal);
+    return file;
+  }
   verified.delete(file);
   let stopWaiting: (() => void) | undefined;
   const aborted = new Promise<void>((resolve) => {
@@ -208,6 +312,21 @@ export async function verifyAntigravityExecutable(
   return file;
 }
 
+// NTFS timestamps can change independently of the contents. A previously
+// verified signature applies only after a fresh read matches the pinned hash.
+async function checkWindowsLaunchDigest(
+  file: string,
+  before: BigIntStats,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await verifyPinnedDigest(file, before, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw refusal(error);
+  }
+}
+
 /**
  * Re-checks a verified executable just before it is spawned, narrowing the
  * re-execution window to the spawn itself, and returns the identity it
@@ -217,10 +336,12 @@ export async function verifyAntigravityExecutable(
  */
 export async function antigravityExecutableIdentityForLaunch(
   file: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const identity = await identityNow(file);
-  if (identity === undefined || verified.get(file) !== identity)
-    throw changedDuringLaunch('executable changed before launch');
+  const identity = verified.get(file);
+  if (identity === undefined)
+    throw changedDuringLaunch('executable has no verified identity');
+  await assertAntigravityExecutableIdentity(file, identity, signal);
   return identity;
 }
 
@@ -239,7 +360,11 @@ export async function assertAntigravityExecutableUnchanged(
 export async function assertAntigravityExecutableIdentity(
   file: string,
   identity: string,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if ((await identityNow(file)) !== identity)
+  const current = await stat(file, { bigint: true }).catch(() => undefined);
+  if (!current || fileIdentity(current) !== identity)
     throw changedDuringLaunch('executable changed since it was confirmed');
+  if (hostPlatformOperatingSystem() === 'win32')
+    await checkWindowsLaunchDigest(file, current, signal);
 }

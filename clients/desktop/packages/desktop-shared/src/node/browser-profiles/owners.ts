@@ -1,10 +1,15 @@
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import type { W5FileRead } from '@canopy/core-runtime/node/w5/file-store';
+import {
+  createW5RecordImageReaders,
+  w5IndexImagePath,
+} from '@canopy/core-runtime/node/w5/record-image-repositories';
 import {
   worktreeIdForSavedReference,
   worktreeStorageKey,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
+import { readWorkspaceIndex } from '@canopy/core-runtime/node/workspace/read-formats';
 import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
@@ -14,7 +19,7 @@ import {
   isProfileRecord,
   type BrowserTaskScope,
 } from '@canopy/protocol/browser-profiles';
-import { readProfileJson } from './storage';
+import { readProfileJson, readProfileText } from './storage';
 
 export interface BrowserTaskOwner {
   scope: BrowserTaskScope;
@@ -30,20 +35,31 @@ function invalidRegistry(): never {
   );
 }
 
+function workspacesRoot(dataRoot: string): string {
+  return resolve(dataRoot, 'workspaces');
+}
+
+/** A direct read of a W5 record image, within the metadata size limit. */
+async function readRecordImage(path: string): Promise<W5FileRead> {
+  const raw = await readProfileText(path);
+  return raw === undefined ? { state: 'absent' } : { state: 'present', raw };
+}
+
 async function workspaceRows(
   dataRoot: string,
 ): Promise<Array<{ id: string; type: string }>> {
-  const value = await readProfileJson(
-    join(dataRoot, 'workspaces', 'index.json'),
+  const index = readWorkspaceIndex(
+    await readRecordImage(w5IndexImagePath(workspacesRoot(dataRoot))),
+    () => undefined,
   );
-  if (value === undefined) invalidRegistry();
-  if (
-    !isProfileRecord(value) ||
-    value.version !== 1 ||
-    !Array.isArray(value.workspaces)
-  )
+  if (index.authority === 'absent' || index.authority === 'unreadable')
     invalidRegistry();
-  return value.workspaces.map((entry) => {
+  // Every entry in file order, not the reader's `partial` split: an entry
+  // without a name or color still names a project here, and the first
+  // entry for an id wins.
+  const listed: unknown = index.document?.workspaces;
+  if (!Array.isArray(listed)) invalidRegistry();
+  return listed.map((entry: unknown) => {
     if (
       !isProfileRecord(entry) ||
       !isProfileId(entry.id) ||
@@ -63,20 +79,20 @@ async function ownersInWorkspace(
   const botProject = isBotProjectId(projectId);
   // Default Bot only: its task scope has no Bot ID field.
   const advisor = projectId === APP_ADVISOR_PROJECT_ID;
-  const entries = botProject || type === 'cowork';
-  const value = await readProfileJson(
-    join(
-      dataRoot,
-      botProject ? 'app-workspaces' : 'workspaces',
-      projectId,
-      entries ? 'work-entries.json' : 'worktrees.json',
-    ),
-  );
-  if (value === undefined) {
-    if (allowMissing) return [];
-    invalidRegistry();
-  }
-  if (entries) {
+  if (botProject || type === 'cowork') {
+    // Work entries are not a W5 record namespace.
+    const value = await readProfileJson(
+      join(
+        dataRoot,
+        botProject ? 'app-workspaces' : 'workspaces',
+        projectId,
+        'work-entries.json',
+      ),
+    );
+    if (value === undefined) {
+      if (allowMissing) return [];
+      invalidRegistry();
+    }
     if (
       !isProfileRecord(value) ||
       value.version !== 1 ||
@@ -102,9 +118,16 @@ async function ownersInWorkspace(
     });
   }
 
-  const raw = JSON.stringify(value);
-  if (raw === undefined) invalidRegistry();
-  const list = readWorktreeList({ state: 'present', raw }, projectId);
+  const list = await createW5RecordImageReaders({
+    root: () => workspacesRoot(dataRoot),
+    store: { read: readRecordImage },
+  })
+    .worktrees((row) => row)
+    .read(projectId);
+  if (list.authority === 'absent') {
+    if (allowMissing) return [];
+    invalidRegistry();
+  }
   if (list.authority !== 'ok' || !list.complete) invalidRegistry();
   return list.worktrees.map((row) => ({
     scope: { kind: 'worktree', projectId, worktreeId: row.uuid },

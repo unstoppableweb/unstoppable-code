@@ -26,6 +26,7 @@ import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
 } from '@canopy/core-transport/node';
+import { reportStartupGuardRecoveredLazily } from '../canopy-runtime/daemon-startup-guard-report';
 import { hasJoinedW5RootPresence } from '@canopy/desktop-shared/node/w5-root-presence';
 import {
   acquireW5MaintenanceExclusion,
@@ -134,6 +135,7 @@ export async function electronItemStoreMaintenanceOptions(
         ? { kind: 'alive', startIdentity: found.startIdentity }
         : { kind: found.state === 'absent' ? 'dead' : 'unknown' };
     },
+    onGuardRecovered: reportStartupGuardRecoveredLazily,
   });
   claimPort.current = claims;
   const targets = createItemStoreMaintenanceTargets({

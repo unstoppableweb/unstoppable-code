@@ -65,11 +65,19 @@ export const destructiveArchiveOutcomeSchema = z.object({
 
 import {
   journalSchema,
+  inspectDestructiveJournals,
   isArchiveCleanupPhase,
   readDestructiveJournal,
   type DestructiveRecoveryRecord,
   type ArchiveTrigger,
 } from '@canopy/desktop-shared/node/w5-destructive-journal';
+import type {
+  W5DestructiveAdmissionPort,
+  W5DestructiveStepPhase,
+  W5DestructiveStepRunner,
+  W5DestructiveSteps,
+} from '@canopy/core-runtime/node/w5/destructive-step-runner';
+import type { W5LifecycleJournalPort } from '@canopy/core-runtime/node/w5/lifecycle-ports';
 export type { DestructiveRecoveryRecord } from '@canopy/desktop-shared/node/w5-destructive-journal';
 export { lifecycleJournalSlotName } from '@canopy/core-runtime/node/w5/destructive-journal';
 interface Lifecycle {
@@ -1527,7 +1535,8 @@ const CHILD_ARCHIVE_STEP_RULES = {
   'archived-git-refs': { resume: 'never' },
   'archive-recovery-holds': { resume: 'never' },
   'chat-search-rows': { resume: 'never' },
-} satisfies Record<string, ChildArchiveStepRule>;
+  // Keyed by core's phase list, so the two cannot drift (CAN-4098 L6a).
+} satisfies Record<W5DestructiveStepPhase, ChildArchiveStepRule>;
 
 /**
  * A step's phase; the sidecar cleanup names its own best-effort steps. A
@@ -3723,3 +3732,86 @@ export async function hasDestructiveWorktreeOwner(
     return false;
   });
 }
+
+// ---------------------------------------------------------------------------
+// CAN-4098 L6a: core-runtime's step runner, journal and admission ports over
+// this runner, unchanged. No caller uses them yet; each L6 leg moves its
+// orchestration onto them. They stay in this process with the runner they
+// delegate to (the co-location contract in `destructive-step-runner.ts`).
+// ---------------------------------------------------------------------------
+
+/**
+ * The steps of `bound`. Each member first checks that the ambient lifecycle
+ * is still `bound`: the free functions journal into the innermost running
+ * lifecycle, so an outer handle used in a nested child's work, or after its
+ * own lifecycle settled, would otherwise journal into the wrong record or
+ * run its work unjournaled.
+ */
+function boundDestructiveSteps(bound: Lifecycle): W5DestructiveSteps {
+  const assertBound = (): void => {
+    if (current() !== bound)
+      throw recoveryRequired(bound.record, 'destructive-step-binding');
+  };
+  return {
+    async step(phase, work, options) {
+      assertBound();
+      return destructiveStep(phase, work, options ?? false);
+    },
+    async canonicalRemoval(phase, work) {
+      assertBound();
+      return destructiveStep(phase, work, true);
+    },
+    async cleanup(phase, work) {
+      assertBound();
+      return destructiveCleanup(phase, work);
+    },
+    async resumable(phase, work) {
+      assertBound();
+      return resumableDestructiveStep(phase, work);
+    },
+    async stepFreeChildren(work) {
+      assertBound();
+      return runStepFreeChildLifecycles(work);
+    },
+    markCleanupRequired() {
+      assertBound();
+      markDestructiveCleanupRequired();
+    },
+    acknowledgeCaptureRefusal() {
+      assertBound();
+      acknowledgeArchiveCaptureRefusal();
+    },
+  };
+}
+
+/** {@link withDestructiveLifecycle}, with its steps bound to the lifecycle it opens. */
+export const electronDestructiveStepRunner: W5DestructiveStepRunner = {
+  run: (admission, work) =>
+    withDestructiveLifecycle(admission, () => {
+      const bound = current();
+      if (!bound) throw recoveryRequired(undefined, 'destructive-step-binding');
+      return work(boundDestructiveSteps(bound));
+    }),
+  isStepFreeFailure: isStepFreeDestructiveFailure,
+};
+
+/**
+ * The journal port. `readSlot` resolves a legacy-named worktree's slot through
+ * its saved references (CAN-8375) and refuses two matches. `save` writes
+ * through a running exact-journal lifecycle's restricted writer when the
+ * record is that lifecycle's, and a completed record normalizes the
+ * workspace's archive recovery store, as every lifecycle save does.
+ */
+export const electronLifecycleJournalPort: W5LifecycleJournalPort = {
+  readSlot: readDestructiveRecovery,
+  save,
+  inspect: () =>
+    withSharedJournalAccess(() =>
+      inspectDestructiveJournals(getCanopyDataDir()),
+    ),
+};
+
+export const electronDestructiveAdmissionPort: W5DestructiveAdmissionPort = {
+  assertNoRecovery: assertNoDestructiveRecovery,
+  findCompletedArchive: findCompletedDestructiveArchive,
+};

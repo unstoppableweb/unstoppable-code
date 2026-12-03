@@ -28,9 +28,11 @@ import type {
   BotUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import {
+  BOT_TURNS_RUNNING_REASON,
   BotArchiveIncompleteError,
   type BotArchiveService,
 } from '../bots/archive';
+import { BotDeleteError, type BotDeletionService } from '../bots/deletion';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { BotMonitorError } from '../bots/monitor-store';
 import type { BotMonitorService } from '../bots/monitors';
@@ -71,10 +73,7 @@ export type CoreBotsInstructionHandlers = Pick<
 >;
 
 export interface CoreBotsHost {
-  store: Pick<
-    BotRegistryStore,
-    'create' | 'update' | 'setPins' | 'delete' | 'snapshot'
-  >;
+  store: Pick<BotRegistryStore, 'create' | 'update' | 'setPins' | 'snapshot'>;
   visibility: {
     readVisibleBots(): Promise<BotRecord[]>;
     readVisibleBot(botId: string): Promise<BotRecord>;
@@ -83,6 +82,12 @@ export interface CoreBotsHost {
   postCreate: readonly ((bot: BotRecord) => Promise<void>)[];
   /** BOTS-56; defaults to the main archive service on first use. */
   archive?: Pick<BotArchiveService, 'archive' | 'unarchive' | 'progress'>;
+  /**
+   * BOTS-27: the Bot deletion owner over this host's `store`. The desktop
+   * host uses the main one; a host built without it refuses
+   * `core.bots.delete` instead of reaching main's registry.
+   */
+  deletion?: Pick<BotDeletionService, 'delete'>;
   /** BOTS-21; defaults to the main monitor service on first use. */
   monitors?: Pick<BotMonitorService, 'list' | 'stop'>;
   /** BOTS-21; defaults to the `bots` Labs experiment. */
@@ -112,7 +117,9 @@ interface BotOperationErrorMapping {
     | 'core.bots.defaultBotProtected'
     | 'core.bots.unavailable'
     | 'core.bots.storageFailed'
-    | 'core.bots.archiveInProgress';
+    | 'core.bots.archiveInProgress'
+    | 'core.bots.turnsRunning'
+    | 'core.bots.tasksIncomplete';
   readonly message: string;
   readonly retry: { readonly kind: 'never' };
 }
@@ -188,6 +195,12 @@ const desktopBotsHost = (
   store: getBotRegistryStore(),
   visibility: { readVisibleBots, readVisibleBot, projectVisible },
   postCreate,
+  deletion: {
+    delete: async (botId, expectedRevision) =>
+      (await import('../bots/deletion-host'))
+        .getBotDeletionService()
+        .delete(botId, expectedRevision),
+  },
 });
 
 function botErrorReason(error: unknown): BotRegistryFailure {
@@ -211,6 +224,7 @@ function toBotOperationError(error: unknown): CanopyOperationError {
       retry: { kind: 'never' },
     });
   }
+  if (error instanceof BotDeleteError) return toBotDeleteOperationError(error);
   const reason = botErrorReason(error);
   if (reason === 'key_reused') {
     return new CanopyOperationError({
@@ -230,6 +244,40 @@ function toBotOperationError(error: unknown): CanopyOperationError {
     details: { reason },
     retry: outcomeUnknown ? { kind: 'same_idempotency_key' } : mapping.retry,
   });
+}
+
+/** BOTS-27: a refusal of the Bot deletion owner. */
+function toBotDeleteOperationError(
+  error: BotDeleteError,
+): CanopyOperationError {
+  switch (error.reason) {
+    case 'turns_running':
+      return new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.bots.turnsRunning',
+        message: BOT_TURNS_RUNNING_REASON,
+        details: { reason: 'turns_running' },
+        retry: { kind: 'never' },
+      });
+    case 'tasks_incomplete':
+      return new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.bots.tasksIncomplete',
+        message: error.message,
+        details: { reason: 'tasks_incomplete' },
+        retry: { kind: 'never' },
+      });
+    case 'archive_incomplete':
+      return new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.bots.archiveIncomplete',
+        message: error.message,
+        details: { reason: 'archive_incomplete' },
+        retry: { kind: 'never' },
+      });
+    case 'changed_meanwhile':
+      return toBotOperationError(new BotRegistryError('revision_conflict'));
+  }
 }
 
 function toPostCreateOperationError(error: unknown): CanopyOperationError {
@@ -297,6 +345,11 @@ export function createCoreBotsAdapter(
   > =>
     currentHost().archive ??
     (await import('../bots/archive-host')).getBotArchiveService();
+  const deletionService = (): NonNullable<CoreBotsHost['deletion']> => {
+    const deletion = currentHost().deletion;
+    if (deletion === undefined) throw new BotRegistryError('storage_failed');
+    return deletion;
+  };
   const monitorService = async (): Promise<
     NonNullable<CoreBotsHost['monitors']>
   > =>
@@ -453,17 +506,16 @@ export function createCoreBotsAdapter(
           );
           return { bot: await visibility.projectVisible(record) };
         }),
-      'core.bots.delete': (
-        params: BotDeleteParams,
-        context: CanopyHandlerContext,
-      ): Promise<BotResult> =>
-        withBotErrors(async () => ({
-          bot: await currentHost().store.delete(
+      'core.bots.delete': (params: BotDeleteParams): Promise<BotResult> =>
+        // BOTS-27: the one delete owner; see bots/deletion. It converges on
+        // its own, so a retry finishes or replays the delete.
+        withBotErrors(async () => {
+          const outcome = await deletionService().delete(
             params.botId,
             params.expectedRevision,
-            botReceipt(context, params),
-          ),
-        })),
+          );
+          return { bot: outcome.bot };
+        }),
       // BOTS-56: stops everything the Bot is doing first; see bots/archive.
       'core.bots.archive': (
         params: BotArchiveParams,

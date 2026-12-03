@@ -2,6 +2,7 @@ export * from './capabilities';
 export * from './canopy-client';
 export * from './shell-commands';
 export * from './chat-recovery-client';
+export * from './plan-approval-outcome';
 export * from './terminal-client';
 export * from './billing-client';
 export * from './provider-keys-client';

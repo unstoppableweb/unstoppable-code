@@ -44,6 +44,8 @@ export interface HostBridge {
 
 interface BridgeRecord {
   controllerDeviceId: string;
+  /** Owns the edit holds this bridge's session takes, across its windows (CAN-8548). */
+  holdOwner: string;
   exactWorktreeBaseBranch: boolean;
   /** Whether the bridge's session still holds its pairing (CAN-7872). */
   isAuthorized: () => boolean;
@@ -114,6 +116,13 @@ export function remoteBridgeCommitGuard(sender: {
     bridgesByWebContentsId.get(id) === record && record.isAuthorized();
 }
 
+/** The edit hold owner of a bridge sender's session, if any (CAN-8548). */
+export function remoteBridgeHoldOwner(sender: {
+  id: number;
+}): string | undefined {
+  return bridgesByWebContentsId.get(sender.id)?.holdOwner;
+}
+
 /**
  * Whether a call comes from a one-window session's bridge (CAN-7854): its
  * exact-turn Stop stops only the running turn. False for this computer's own
@@ -167,6 +176,8 @@ export async function createBridgeWindow(options: {
   oneWindow: boolean;
   /** Whether the owning session's controller reads `refusedSend`. */
   readsSendRefusal: boolean;
+  /** The owning session's edit hold owner, shared by its windows (CAN-8548). */
+  holdOwner: string;
 }): Promise<HostBridge> {
   installIpcListeners();
   const window = new BrowserWindow({
@@ -217,6 +228,7 @@ export async function createBridgeWindow(options: {
 
   bridgesByWebContentsId.set(webContentsId, {
     controllerDeviceId: options.controllerDeviceId,
+    holdOwner: options.holdOwner,
     exactWorktreeBaseBranch: options.exactWorktreeBaseBranch,
     isAuthorized: options.isAuthorized,
     oneWindow: options.oneWindow,

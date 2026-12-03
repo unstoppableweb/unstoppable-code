@@ -154,7 +154,7 @@ export interface FormState {
    * CAN-8019: "Keep an artifact updated". Absent is off; `artifactId: null`
    * is on with nothing chosen yet, which can't be saved.
    */
-  artifactRepublish?: { artifactId: string | null };
+  artifactRepublish?: { artifactId: string | null; reselected?: true };
   /** The binding main stored, for the editor's states and the update request. */
   artifactRepublishStored?: AutomationArtifactRepublishBinding;
   planMode: boolean | undefined;
@@ -1884,7 +1884,7 @@ function createArtifactRepublishField(
 /**
  * CAN-8019: an edit sends the option only when it changed: `null` turns a
  * stored binding off, and an artifact is sent when it differs from the
- * stored one or the stored grant was refused (the editor's retry). Omitted
+ * stored one or the person selects the refused artifact again. Omitted
  * keeps the binding as it is.
  */
 function updateArtifactRepublishField(
@@ -1893,7 +1893,7 @@ function updateArtifactRepublishField(
   const stored = state.artifactRepublishStored;
   const artifactId = state.artifactRepublish?.artifactId ?? null;
   if (artifactId === null) return stored ? { artifactRepublish: null } : {};
-  if (stored?.artifactId === artifactId && stored.refusedAt === undefined)
+  if (stored?.artifactId === artifactId && !state.artifactRepublish?.reselected)
     return {};
   return { artifactRepublish: { artifactId } };
 }
@@ -1910,6 +1910,35 @@ function stableSnapshotValue(value: unknown): unknown {
     if (entry !== undefined) out[key] = stableSnapshotValue(entry);
   }
   return out;
+}
+
+/** Carry only edits made after submission onto the saved form. */
+export function rebaseAutomationFormEdits<T extends FormState>(
+  saved: T,
+  submitted: T,
+  draft: T,
+): T {
+  const rebased = { ...saved };
+  for (const key in { ...submitted, ...draft }) {
+    if (key === 'artifactRepublish' || key === 'artifactRepublishStored')
+      continue;
+    if (
+      !Object.is(submitted[key], draft[key]) &&
+      JSON.stringify(stableSnapshotValue(submitted[key])) !==
+        JSON.stringify(stableSnapshotValue(draft[key]))
+    )
+      rebased[key] = draft[key];
+  }
+  if (draft.triggerKind !== submitted.triggerKind) {
+    // The draft may reuse timing fields that the submitted kind did not save.
+    if (draft.triggerKind === 'one_time') {
+      rebased.oneTimeDate = draft.oneTimeDate;
+      rebased.oneTimeTime = draft.oneTimeTime;
+    } else {
+      rebased.cronExpression = draft.cronExpression;
+    }
+  }
+  return rebased;
 }
 
 /**

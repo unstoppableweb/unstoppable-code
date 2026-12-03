@@ -156,8 +156,8 @@ import {
 } from './cowork-work-entries';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import {
-  archiveRestoreRelocation,
   getWorktreeItemStore,
+  type ElectronItemStoreRelocateRequest,
 } from './worktree-item-store';
 import { restoreEntryCostArchive } from '../cost-index/lifecycle';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
@@ -187,6 +187,7 @@ import {
   guardBotEntry,
   guardBotEntryPaths,
   isCustomBotProject,
+  restoreArchivedEntryWithBot,
 } from '../bots/bot-entry-guard';
 
 function makeReadOnly(tab: PersistedChatTab): PersistedChatTab {
@@ -629,15 +630,45 @@ async function installArchivedChatProviderData(args: {
   }
 }
 
-/** Electron's item store runs this copy as restore's relocation (CAN-4098). */
-export async function installChatPayloads(args: {
+interface ArchiveRestorePayload {
   manifest: ArchivedContainerManifest;
   destinationId: string;
   destinationCreatedAt: string;
   workEntry: boolean;
   warnings: string[];
   portableWarnings?: boolean;
-}): Promise<void> {
+}
+
+/**
+ * Restore's copy of an archive's chats, plans, summary, cost and attachments,
+ * which Electron's item store runs as restore's relocation (CAN-4098). The
+ * plan carries the copy as a closure, so the store never imports this module
+ * back (CAN-7909).
+ */
+function archiveRestoreRelocation(
+  payload: ArchiveRestorePayload,
+): ElectronItemStoreRelocateRequest {
+  return {
+    mode: 'copy',
+    source: {
+      kind: 'archived-container',
+      workspaceId: payload.manifest.projectId,
+      containerId: payload.manifest.id,
+    },
+    destinations: [
+      {
+        workspaceId: payload.manifest.projectId,
+        worktreeId: payload.destinationId,
+      },
+    ],
+    plan: {
+      kind: 'archive-restore',
+      install: () => installChatPayloads(payload),
+    },
+  };
+}
+
+async function installChatPayloads(args: ArchiveRestorePayload): Promise<void> {
   const summaryDestination = getWorktreeSummaryFilePath(
     args.manifest.projectId,
     args.destinationId,
@@ -2181,14 +2212,28 @@ export async function restoreArchivedContainer(
       await checkW5CompositionRevisions(commit);
       return admitW5Composition(attempt, () =>
         withArchivedContainerOperationLock(projectId, containerId, async () => {
-          await guardBotEntry(projectId);
-          const manifest = await readArchivedContainerManifest(
-            projectId,
-            containerId,
-          );
-          return manifest.kind === 'worktree'
-            ? restoreWorktree(manifest, { commit, attempt })
-            : restoreWorkEntry(manifest, { commit, attempt });
+          // BOTS-27: restoring an entry of a deleted Bot restores the Bot,
+          // only after the manifest read proved the archive exists and is
+          // within retention, and undone when the restore then fails.
+          return restoreArchivedEntryWithBot(projectId, {
+            read: () => readArchivedContainerManifest(projectId, containerId),
+            restore: async (manifest) => {
+              await guardBotEntry(projectId);
+              return manifest.kind === 'worktree'
+                ? restoreWorktree(manifest, { commit, attempt })
+                : restoreWorkEntry(manifest, { commit, attempt });
+            },
+            // After a failure: `restoredTo` is committed once the destination
+            // exists, so it marks a durable restore. A manifest the restore
+            // already purged rejects, which counts as restored too.
+            restored: async () =>
+              (
+                await readArchivedContainerManifestIncludingExpired(
+                  projectId,
+                  containerId,
+                )
+              ).restoredTo !== undefined,
+          });
         }),
       );
     },

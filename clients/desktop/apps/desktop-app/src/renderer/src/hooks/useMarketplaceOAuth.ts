@@ -6,16 +6,16 @@ export function useMarketplaceOAuth(): {
   start: (request: StartMcpOAuthLoginRequest) => Promise<void>;
   finish: (error?: string) => void;
   pending: boolean;
-  url: string | null;
+  waiting: boolean;
   error: string | null;
   clearError: () => void;
-  closeBrowser: () => void;
 } {
   const [pending, setPending] = useState(false);
-  const [url, setUrl] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const clearError = useCallback((): void => setError(null), []);
   const generation = useRef(0);
+  const cancelledThrough = useRef(0);
   const busy = useRef(false);
   const flowId = useRef<string | undefined>(undefined);
   const cancel = useCallback((): void => {
@@ -27,19 +27,19 @@ export function useMarketplaceOAuth(): {
   useEffect(
     () => (): void => {
       generation.current += 1;
-      cancel();
       clearTimeout(timer.current);
     },
-    [cancel],
+    [],
   );
   const finish = useCallback(
     (message?: string): void => {
+      cancelledThrough.current = generation.current;
       generation.current += 1;
       cancel();
       busy.current = false;
       clearTimeout(timer.current);
       setPending(false);
-      setUrl(null);
+      setWaiting(false);
       setError(message ?? null);
     },
     [cancel],
@@ -49,31 +49,24 @@ export function useMarketplaceOAuth(): {
       if (busy.current) return;
       busy.current = true;
       const run = ++generation.current;
+      cancelledThrough.current = run - 1;
       setPending(true);
       setError(null);
-      setUrl(null);
       try {
-        const response = await window.mcpServers.startOAuthLogin({
-          ...request,
-          browser: 'embedded',
-        });
+        const response = await window.mcpServers.startOAuthLogin(request);
         if (generation.current !== run) {
-          if (response.flowId)
+          if (run <= cancelledThrough.current && response.flowId)
             await window.mcpServers.cancelOAuthLogin(response.flowId);
           return;
         }
         flowId.current = response.flowId;
         if (response.status === 'completed') {
           finish();
-        } else if (response.authorizationUrl) {
-          setUrl(response.authorizationUrl);
+        } else {
+          setWaiting(true);
           timer.current = setTimeout(
             () => finish('Sign-in did not finish. Connect again to retry.'),
             120_000,
-          );
-        } else {
-          finish(
-            'The service did not return a sign-in page. Connect again to retry.',
           );
         }
       } catch (cause) {
@@ -87,9 +80,8 @@ export function useMarketplaceOAuth(): {
     start,
     finish,
     pending,
-    url,
+    waiting,
     error,
     clearError,
-    closeBrowser: () => finish(),
   };
 }

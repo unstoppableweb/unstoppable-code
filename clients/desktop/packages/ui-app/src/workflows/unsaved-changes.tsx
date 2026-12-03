@@ -45,6 +45,7 @@ export interface UnsavedChangesGuard {
   readonly saving: boolean;
   /** Why the last save from the prompt failed. */
   readonly error: string | null;
+  readonly clearError: () => void;
   readonly onSave: () => void;
   readonly onDiscard: () => void;
   /** X, Escape or a click outside: keep editing. */
@@ -155,6 +156,7 @@ export function useUnsavedChangesGuard({
   const onKeepEditing = useCallback((): void => {
     settle(false);
   }, [settle]);
+  const clearError = useCallback((): void => setError(null), []);
 
   useEffect(() => {
     return (): void => {
@@ -174,6 +176,7 @@ export function useUnsavedChangesGuard({
     prompting,
     saving,
     error,
+    clearError,
     onSave,
     onDiscard,
     onKeepEditing,

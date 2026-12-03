@@ -77,6 +77,8 @@ export interface DesktopBotsSidebar {
    */
   readonly selectedPinnedProjectId: string | null;
   readonly onOpenBot: (botId: string, origin?: BotOpenOrigin) => void;
+  /** Opens a Bot's settings, as the Bot page header's gear does. */
+  readonly onOpenBotSettings: (botId: string) => void;
   readonly statusFor: (botId: string) => BotRowStatus;
   /** The person's placement writes, shared with the pinned rows. */
   readonly actions: BotsSidebarActions;
@@ -213,6 +215,19 @@ export function useDesktopBotsSidebar(
     },
     [onOpenAppAdvisor, orchestratorPageEnabled],
   );
+  // A row's cog and its menu's Settings open the same settings as the Bot
+  // page header's gear (CAN-7405), on the page when it docks, otherwise in
+  // the window as it is placed. Main refuses a Bot archived or deleted
+  // since the row rendered.
+  const onOpenBotSettings = useCallback(
+    (botId: string): void => {
+      useAppAdvisorStore.getState().openBot(botId, {
+        docked: orchestratorPageEnabled,
+        openSettings: true,
+      });
+    },
+    [orchestratorPageEnabled],
+  );
   const newBot = useNewBotDialog(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
@@ -260,6 +275,7 @@ export function useDesktopBotsSidebar(
         selectedBotId={selectedPinnedProjectId === null ? selectedBotId : null}
         onOpenBot={onOpenBot}
         onOpenBotsList={onOpenBotsList}
+        onOpenBotSettings={onOpenBotSettings}
         statusFor={statusFor}
         renderBotChildren={renderBotChildren}
         actions={actions}
@@ -278,6 +294,7 @@ export function useDesktopBotsSidebar(
     selectedBotId,
     selectedPinnedProjectId,
     onOpenBot,
+    onOpenBotSettings,
     statusFor,
     actions,
   };

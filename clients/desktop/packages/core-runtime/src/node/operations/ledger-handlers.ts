@@ -154,9 +154,19 @@ export function createCoreOperationLedgerHandlers(
           };
         }),
       'core.operationLedger.lookupReceipt': ({ kind, receipt }) =>
-        translated(async () => ({
-          lookup: await service.lookupReceipt(kind, receipt),
-        })),
+        translated(async () => {
+          const lookup = await service.lookupReceipt(kind, receipt);
+          // Only a caller that sent a token reads whose attempt the row is;
+          // an earlier caller gets the lookup it always did.
+          if (
+            lookup.status !== 'in-progress' ||
+            receipt.attemptToken !== undefined
+          )
+            return { lookup };
+          return {
+            lookup: { status: lookup.status, operation: lookup.operation },
+          };
+        }),
       'core.operationLedger.statusBeforeRestart': ({ operationId }) =>
         translated(async () => ({
           status: await service.statusBeforeRestart(operationId),

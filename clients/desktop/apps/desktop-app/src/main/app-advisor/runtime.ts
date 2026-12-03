@@ -161,6 +161,7 @@ import { APP_ADVISOR_ACTION_TEXTS } from './action-router';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { createApprovalSession } from '../approvals/approval-service';
 import {
+  advisorChatActionError,
   dispatchAdvisorChatAction,
   isAdvisorChatAction,
 } from './advisor-chat-actions';
@@ -1693,18 +1694,7 @@ export function createAppAdvisorToolRuntime(
             return {
               requestId,
               ok: false,
-              error: {
-                code:
-                  cause.code === 'owner_boundary'
-                    ? 'not_found'
-                    : cause.code === 'target_not_ready'
-                      ? 'invalid_target'
-                      : cause.code,
-                message:
-                  cause.code === 'owner_boundary'
-                    ? 'Chat was not found.'
-                    : cause.message,
-              },
+              error: advisorChatActionError(cause),
             };
           }
           if (cause instanceof DiscoveryError)
@@ -1861,18 +1851,7 @@ export function createAppAdvisorToolRuntime(
             return {
               requestId,
               ok: false,
-              error: {
-                code:
-                  cause.code === 'owner_boundary'
-                    ? 'not_found'
-                    : cause.code === 'target_not_ready'
-                      ? 'invalid_target'
-                      : cause.code,
-                message:
-                  cause.code === 'owner_boundary'
-                    ? 'Chat was not found.'
-                    : cause.message,
-              },
+              error: advisorChatActionError(cause),
             };
           if (cause instanceof DiscoveryError)
             return {
@@ -1914,18 +1893,7 @@ export function createAppAdvisorToolRuntime(
             return {
               requestId,
               ok: false,
-              error: {
-                code:
-                  cause.code === 'owner_boundary'
-                    ? 'not_found'
-                    : cause.code === 'target_not_ready'
-                      ? 'invalid_target'
-                      : cause.code,
-                message:
-                  cause.code === 'owner_boundary'
-                    ? 'Chat was not found.'
-                    : cause.message,
-              },
+              error: advisorChatActionError(cause),
             };
           return {
             requestId,
@@ -2052,7 +2020,10 @@ export function createAppAdvisorToolRuntime(
           await import('./advisor-workspace-action-host');
         return dispatchAdvisorWorkspaceAction(
           action,
-          mainAdvisorWorkspaceActionHost({ chatId: destination.chatId }),
+          mainAdvisorWorkspaceActionHost({
+            chatId: destination.chatId,
+            projectId: destination.projectId,
+          }),
           requestId,
         );
       }
@@ -2063,6 +2034,8 @@ export function createAppAdvisorToolRuntime(
         const { mainAdvisorWorktreeActionHost } =
           await import('./advisor-worktree-action-host');
         const host = mainAdvisorWorktreeActionHost({
+          // CAN-8697: the trusted destination names the creating Bot.
+          chatProjectId: destination.projectId,
           getMainWindow: surfaces.getMainWindow,
           selectWorktree: async (projectId, worktreeId) => {
             try {

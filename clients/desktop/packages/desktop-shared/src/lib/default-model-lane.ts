@@ -5,6 +5,7 @@ import {
   CODEX_MODELS,
   DEFAULT_CREDITS_CODEX_MODEL,
   getExecutionHarnessForModel,
+  getProviderForModel,
   isSelectableOllamaModel,
   type AgentProviderType,
   type ChatModel,
@@ -79,6 +80,34 @@ export function isAiCreditsOnlyBilling(a: BillingLaneAvailability): boolean {
     a.claudeNativeAuth === false &&
     a.codexNativeAuth === false
   );
+}
+
+/**
+ * The built-in harness `model` needs when this account can't bill it at all:
+ * its Claude or Codex sign-in is confirmed missing and AI Credits are
+ * confirmed unavailable (CAN-6444), or unknown while both sign-ins are
+ * confirmed missing (the Personal gateway's stand-in rule,
+ * `personalGatewayStandsIn`). `undefined` when it can bill, isn't a built-in
+ * model, or the facts can't tell, so nothing is refused or flagged on a guess.
+ */
+export function unbillableBuiltInProvider(
+  model: ChatModel,
+  lanes: BillingLaneAvailability,
+): 'claude' | 'codex' | undefined {
+  if (isGatewayOnlyModel(model) || lanes.creditsEligible === true) {
+    return undefined;
+  }
+  if (
+    lanes.creditsEligible === undefined &&
+    (lanes.claudeNativeAuth !== false || lanes.codexNativeAuth !== false)
+  ) {
+    return undefined;
+  }
+  const provider = getProviderForModel(model);
+  if (provider === 'claude' && lanes.claudeNativeAuth === false)
+    return 'claude';
+  if (provider === 'codex' && lanes.codexNativeAuth === false) return 'codex';
+  return undefined;
 }
 
 /**

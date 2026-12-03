@@ -10,7 +10,7 @@ import type { StartupResumeTarget } from '@/lib/startup-resume';
  *
  * Clearing semantics: the offer is cleared when the user navigates to ANY
  * workspace/worktree/chat — every such navigation funnels through
- * `chatStore.selectWorktree` (sidebar/kanban worktree clicks, cowork chat
+ * `chatStore.selectWorktree` (sidebar worktree clicks, cowork chat
  * activation, Home sends, notification deep links), which calls
  * {@link StartupResumeState.clearOffer}. Navigating to other areas
  * (Settings, Pipelines, Automations, …) intentionally leaves the offer

@@ -61,6 +61,28 @@ export interface ResolvedTask {
   scope: SidebarItemGroupScope | null;
 }
 
+/** A task miss after its project or Bot was resolved. */
+export class HostTaskNotFoundError extends PipelineHostRefusal {
+  constructor(
+    readonly target: PipelineHostTarget,
+    message: string,
+  ) {
+    super('not_found', message);
+    this.name = 'HostTaskNotFoundError';
+  }
+}
+
+export class HostTaskLookupError extends Error {
+  constructor(
+    readonly target: PipelineHostTarget,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    Object.defineProperty(this, 'cause', { value: cause });
+    this.name = 'HostTaskLookupError';
+  }
+}
+
 /** A Bot a workflow step may target: registered, visible and active. */
 export interface ResolvedHostBot {
   botId: BotId;
@@ -319,36 +341,50 @@ export async function resolveTask(
 ): Promise<ResolvedTask> {
   if (task.kind === 'bot') {
     const bot = await resolveBot(task.botId, caller);
-    if (!(await hasWorkEntry(bot.projectId, task.taskId))) {
-      throw new PipelineHostRefusal(
-        'not_found',
+    const target = {
+      kind: 'bot' as const,
+      botId: bot.botId,
+      taskId: task.taskId,
+    };
+    const found = await hasWorkEntry(bot.projectId, task.taskId).catch(
+      (error: unknown) => {
+        throw new HostTaskLookupError(target, error);
+      },
+    );
+    if (!found) {
+      throw new HostTaskNotFoundError(
+        target,
         taskNotInBot(task.taskId, bot.botId),
       );
     }
     return {
-      target: { kind: 'bot', botId: bot.botId, taskId: task.taskId },
+      target,
       scope: bot.botId === APP_ADVISOR_BOT_ID ? { appAdvisor: true } : null,
     };
   }
 
   const project = await resolveHostProject(task.projectId);
-  const found =
+  const target = {
+    kind: 'project' as const,
+    projectId: task.projectId,
+    taskId: task.taskId,
+    workspaceType: project.workspaceType,
+  };
+  const found = await (
     project.workspaceType === 'cowork'
-      ? await hasWorkEntry(project.workspaceId, task.taskId)
-      : await hasWorktree(project.workspaceId, task.taskId);
+      ? hasWorkEntry(project.workspaceId, task.taskId)
+      : hasWorktree(project.workspaceId, task.taskId)
+  ).catch((error: unknown) => {
+    throw new HostTaskLookupError(target, error);
+  });
   if (!found) {
-    throw new PipelineHostRefusal(
-      'not_found',
+    throw new HostTaskNotFoundError(
+      target,
       taskNotInProject(task.taskId, task.projectId),
     );
   }
   return {
-    target: {
-      kind: 'project',
-      projectId: task.projectId,
-      taskId: task.taskId,
-      workspaceType: project.workspaceType,
-    },
+    target,
     // The sidebar service maps cowork ids in its own scope resolution.
     scope: { workspaceLocalId: task.projectId },
   };

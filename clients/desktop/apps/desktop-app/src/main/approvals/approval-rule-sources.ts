@@ -31,6 +31,7 @@ import {
   createMigrationsLastGoodPath,
   migrationsDamagedPathPattern,
 } from '../lib/migrations-file-paths';
+import { chatStateProtectedEntries } from '../lib/chat-state-protected-paths';
 
 /**
  * Where an approval session reads its rules and roots from. Every approval
@@ -163,6 +164,7 @@ export async function protectedApprovalFileWritePaths(
   const backups = preferencesReadPaths.backups();
   const backupPattern = preferencesBackupPathPattern(preferencesPath);
   const migrationsPath = getMigrationsFilePath();
+  const chatState = await chatStateProtectedEntries();
   const paths = await Promise.all([
     resolveExistingAncestorPath(
       getWorkspaceApprovalsFilePath(workspaceId),
@@ -204,6 +206,7 @@ export async function protectedApprovalFileWritePaths(
       { folder: dirname(backups), glob: ['*'] },
       { folder: dirname(backups), glob: ['*', '*'] },
       ...operationLedgerProtectedEntries(),
+      ...chatState,
       { folder: dirname(backups), glob: ['*', '*', '*'] },
       { folder: dirname(backups), glob: ['*', '*', '*', '*'] },
       { folder: dirname(backups), glob: ['*', '*', '*', '*', '*'] },

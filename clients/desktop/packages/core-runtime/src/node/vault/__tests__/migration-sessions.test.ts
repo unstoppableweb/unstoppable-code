@@ -1684,7 +1684,7 @@ describe('source identity and slot namespacing (C-11)', () => {
 });
 
 describe('data-driven slot set (W7)', () => {
-  it('lists the six legacy stores at the pin, with no Copilot slot on Linux', () => {
+  it('lists the seven legacy stores at the pin, with no Copilot slot on Linux', () => {
     expect(MIGRATION_SLOTS_AT_PIN.map((slot) => slot.id)).toEqual([
       'github-pat',
       'linear-token',
@@ -1692,6 +1692,8 @@ describe('data-driven slot set (W7)', () => {
       'cloud-account',
       'user-environment-secrets',
       'copilot-account',
+      // ADR 7 copy slot (CAN-8407).
+      'remote-control-device-key',
     ]);
     expect(Object.isFrozen(MIGRATION_SLOTS_AT_PIN)).toBe(true);
     expect(

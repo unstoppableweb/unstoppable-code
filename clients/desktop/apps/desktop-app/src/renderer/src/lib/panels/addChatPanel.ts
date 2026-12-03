@@ -1,4 +1,6 @@
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
+import { createPairedChat } from '@/stores/chat/paired-create-chat';
 import {
   getAuxPanelLayoutOwnerKey,
   usePanelLayoutStore,
@@ -27,6 +29,15 @@ export function addChatPanelToGroup(
   const projectId = ownerKey.slice(0, separator);
   const worktreeId = ownerKey.slice(separator + 1);
 
+  // A task on another computer: that computer creates the chat (CAN-8567),
+  // and its panel is placed here in the commit that brings it.
+  if (isPairedComputerId(projectId)) {
+    void createPairedChat({ projectId, worktreeId }, (tab) => {
+      placeChatPanel(worktreeKey, groupId, tab);
+    });
+    return;
+  }
+
   const tabsBefore = new Set(
     (useChatStore.getState().worktreeChats[ownerKey]?.tabs ?? []).map(
       (tab) => tab.id,
@@ -46,7 +57,14 @@ export function addChatPanelToGroup(
   if (createdTab === undefined) {
     return;
   }
+  placeChatPanel(worktreeKey, groupId, createdTab);
+}
 
+function placeChatPanel(
+  worktreeKey: string,
+  groupId: string,
+  createdTab: ChatTab,
+): void {
   const seed = chatTabToPanelSeed(createdTab);
   const layoutStore = usePanelLayoutStore.getState();
   // Deterministic panel id first (`panel-chat-<id>`, the id the sync bridge /

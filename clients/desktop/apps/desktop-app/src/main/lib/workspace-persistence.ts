@@ -1804,7 +1804,10 @@ export async function getWorkspaceWorktreeCreatedAt(
   workspaceId: string,
   worktreeId: string,
 ): Promise<string | null> {
-  const worktrees = await readWorkspaceWorktrees(workspaceId);
+  // Reads never write (RR1): removed rows are still filtered, not persisted.
+  const worktrees = await readWorkspaceWorktrees(workspaceId, {
+    persistRemovalCleanup: false,
+  });
   const worktree = worktrees.find((entry) => entry.uuid === worktreeId);
   return worktree?.createdAt ?? null;
 }

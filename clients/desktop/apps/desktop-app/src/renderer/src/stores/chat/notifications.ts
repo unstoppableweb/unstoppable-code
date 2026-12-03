@@ -33,7 +33,6 @@ import { pairedSidebarStore } from '@/paired-computers/paired-computers-sidebar-
 import { canOpenPairedComputerTask } from '@/stores/oneWindowStore';
 import { pairedAccountGeneration } from './paired-computer/account-generation';
 import { isCoworkChatTarget } from '@/lib/cowork';
-import { getCurrentChatPanelVisible } from '@/lib/worktree-layout-prefs';
 import {
   maybeFireOsNotification,
   shouldShowInAppNotification,
@@ -59,6 +58,7 @@ import {
 } from './types';
 import { worktreeKey } from './utils';
 import {
+  __chatStoreSurface,
   canReceiveWorktreeChatActivity,
   isAppAdvisorWindowFocused,
 } from './surface';
@@ -333,10 +333,7 @@ export function getVisibleWorktreeKey(
       : null;
   }
 
-  if (
-    useNavigationStore.getState().activePage !== 'main' ||
-    !getCurrentChatPanelVisible()
-  ) {
+  if (useNavigationStore.getState().activePage !== 'main') {
     return null;
   }
 
@@ -720,55 +717,68 @@ export async function navigateToUnreadChat(
 }
 
 /**
- * While App Advisor sits in the main window's floating panel or docked page,
- * the main window mirrors its turns and owns their notifications; its own renderer
- * must stay quiet or every toast shows twice. The full App Advisor window, or
- * any App Advisor once the main window has closed (macOS keeps the app
- * running), raises its own.
+ * Which window raises a Bot chat's alerts (CAN-8640). Main sends every Bot
+ * chat event to both windows, so only one may alert or every toast shows
+ * twice. The main window raises them while its page is up: App Advisor
+ * floats or docks there, or its own window is closed. App Advisor's own
+ * window raises them while it is open, and also once the main window is down
+ * (macOS keeps the app running, or its page crashed or reloads). Both windows
+ * read the same window state from main, so they agree.
  */
-function isMainWindowHostedAppAdvisorRenderer(): boolean {
-  if (typeof document === 'undefined') return false;
-  const { body } = document;
+export function mainWindowRaisesBotAlerts(): boolean {
+  const navigation = useNavigationStore.getState();
   return (
-    body.dataset.rendererSurface === 'app-advisor' &&
-    (body.hasAttribute('data-app-advisor-floating') ||
-      body.hasAttribute('data-app-advisor-docked')) &&
-    useNavigationStore.getState().appAdvisorMainWindowOpen
+    navigation.appAdvisorMainWindowOpen &&
+    !(navigation.appAdvisorOpen && navigation.appAdvisorLayout === 'full')
   );
 }
 
-/** Whether the hosted App Advisor page defers, and the main page's outages so far. */
-interface AppAdvisorDeferral {
-  deferred: boolean;
+/**
+ * Whether this window leaves an alert to the other window: App Advisor's
+ * renderer every alert while the main window raises Bot alerts, and the main
+ * window a Bot chat's alert while App Advisor's own window raises them.
+ */
+function alertBelongsToOtherWindow(projectId: string): boolean {
+  if (__chatStoreSurface === 'app-advisor') return mainWindowRaisesBotAlerts();
+  return isBotProjectId(projectId) && !mainWindowRaisesBotAlerts();
+}
+
+/** The main window's state when a delayed alert was scheduled. */
+interface AlertSchedule {
+  mainWindowOpen: boolean;
   mainWindowDownCount: number;
 }
 
-function captureAppAdvisorDeferral(): AppAdvisorDeferral {
+function captureAlertSchedule(): AlertSchedule {
+  const navigation = useNavigationStore.getState();
   return {
-    deferred: isMainWindowHostedAppAdvisorRenderer(),
-    mainWindowDownCount:
-      useNavigationStore.getState().appAdvisorMainWindowDownCount,
+    mainWindowOpen: navigation.appAdvisorMainWindowOpen,
+    mainWindowDownCount: navigation.appAdvisorMainWindowDownCount,
   };
 }
 
 /**
- * A delayed notification the hosted App Advisor page deferred when it was
- * scheduled is the main window's only while its page stays up until it is
- * due. A reply that finished while the page was down never reached it, and a
- * page that goes down mid-delay, even briefly, takes its own pending timer
- * with it; App Advisor delivers in both cases.
+ * Whether this window raises a delayed alert once it is due: the window that
+ * raises it then does, so a layout change mid-delay still alerts once.
+ * App Advisor's renderer also raises one the main window cannot: a reply that
+ * finished while the main page was down never reached it, and a page that
+ * goes down mid-delay, even briefly, takes its own pending timer with it.
  */
-function mainWindowDeliversDeferred(scheduled: AppAdvisorDeferral): boolean {
+function raisesDelayedAlertHere(
+  projectId: string,
+  scheduled: AlertSchedule,
+): boolean {
+  if (!alertBelongsToOtherWindow(projectId)) return true;
+  if (__chatStoreSurface !== 'app-advisor') return false;
   return (
-    scheduled.deferred &&
-    isMainWindowHostedAppAdvisorRenderer() &&
-    useNavigationStore.getState().appAdvisorMainWindowDownCount ===
+    !scheduled.mainWindowOpen ||
+    useNavigationStore.getState().appAdvisorMainWindowDownCount !==
       scheduled.mainWindowDownCount
   );
 }
 
 export function showUnreadChatToast(options: UnreadChatToastOptions): void {
-  if (isMainWindowHostedAppAdvisorRenderer()) return;
+  if (alertBelongsToOtherWindow(options.projectId)) return;
   deliverUnreadChatToast(options);
 }
 
@@ -877,16 +887,17 @@ export function maybeShowUnreadChatToast(
   requested: UnreadChatToastOptions,
 ): void {
   const options = withOccurrenceTime(requested);
-  const deferral = captureAppAdvisorDeferral();
+  const scheduled = captureAlertSchedule();
   if (shouldDelayClaudeUnreadChatNotification(options)) {
     scheduleDelayedClaudeUnreadChatNotification('toast', options, () => {
-      if (!mainWindowDeliversDeferred(deferral))
+      if (raisesDelayedAlertHere(options.projectId, scheduled))
         deliverUnreadChatToast(options);
     });
     return;
   }
 
-  if (!deferral.deferred) deliverUnreadChatToast(options);
+  if (!alertBelongsToOtherWindow(options.projectId))
+    deliverUnreadChatToast(options);
 }
 
 /**
@@ -900,7 +911,7 @@ export function maybeShowUnreadChatToast(
 export function fireChatActivityNotification(
   options: UnreadChatToastOptions,
 ): void {
-  if (isMainWindowHostedAppAdvisorRenderer()) return;
+  if (alertBelongsToOtherWindow(options.projectId)) return;
   deliverChatActivityNotification(options);
 }
 
@@ -953,15 +964,16 @@ export function maybeFireChatActivityNotification(
   requested: UnreadChatToastOptions,
 ): void {
   const options = withOccurrenceTime(requested);
-  const deferral = captureAppAdvisorDeferral();
+  const scheduled = captureAlertSchedule();
   if (shouldDelayClaudeUnreadChatNotification(options)) {
     scheduleDelayedClaudeUnreadChatNotification('os', options, () => {
-      if (!mainWindowDeliversDeferred(deferral)) {
+      if (raisesDelayedAlertHere(options.projectId, scheduled)) {
         deliverChatActivityNotification(options);
       }
     });
     return;
   }
 
-  if (!deferral.deferred) deliverChatActivityNotification(options);
+  if (!alertBelongsToOtherWindow(options.projectId))
+    deliverChatActivityNotification(options);
 }

@@ -27,6 +27,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORKTREE_LIST_WRITE } from './retained-worktrees.mjs';
 import { percentile, roundMetric } from './statistics.mjs';
 import { judgeScenarioMetrics, requiredSamplesPerSide } from './verdicts.mjs';
 import {
@@ -50,9 +51,9 @@ const RATCHET_FAILURES = new Set([
 export const MATCHED_GATES = Object.freeze(['block', 'report']);
 const MATCHED_SIDES = Object.freeze(['baseline', 'candidate']);
 // Main counts every worktree list write it stages, whichever store commits
-// it. `host.commit.<operation>` is not used: main records it only when it
-// hosts the commit log itself, never on the daemon-backed store builds ship.
-const WORKTREE_LIST_WRITE = 'replace.worktrees';
+// it (`WORKTREE_LIST_WRITE`). `host.commit.<operation>` is not used: main
+// records it only when it hosts the commit log itself, never on the
+// daemon-backed store builds ship.
 
 /**
  * The matched run's signals (CAN-7148), each read from one sample's idle
@@ -588,6 +589,12 @@ function matchedSide(result, side, { config }) {
     }
     for (const [id, value] of sample) values[id].push(value);
     if (scenario.status !== 'ok') notes.push(`${label}: ${scenario.status}`);
+    // CAN-8628: the sample is kept, since steady list writes never go quiet
+    // and are what the signal judges, but the reader sees why.
+    if (scenario.counters.retained?.listQuiet?.timedOut)
+      notes.push(
+        `${label}: worktree list writes were not quiet before the idle window`,
+      );
   }
   return { values, errors, notes };
 }

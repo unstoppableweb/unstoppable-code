@@ -23,7 +23,6 @@ import {
   localPlatform,
   needsPageTitlebarDragRegion,
 } from '@/lib/local-platform';
-import type { WorktreeViewMode } from '@/lib/worktree-layout-prefs';
 import type { PanelHostState } from '@/lib/panels/panel-host-context';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
 import { WorktreeTopBar } from '@/components/panels/WorktreeTopBar';
@@ -53,7 +52,6 @@ export interface WorktreePartProps {
   /** Selected worktree, or nulls for the no-selection empty state. */
   projectId: string | null;
   worktreeId: string | null;
-  viewMode: WorktreeViewMode;
   viewModeReady: boolean;
   /** Whether the page-level worktree surface is actually on screen. */
   visible?: boolean;
@@ -102,7 +100,6 @@ function PairedChatLoadNotice({
 export function WorktreePart({
   projectId,
   worktreeId,
-  viewMode,
   viewModeReady,
   visible = true,
   pageShown = true,
@@ -126,8 +123,8 @@ export function WorktreePart({
     active: visible && !paired,
   });
   const hostState = useMemo<PanelHostState>(
-    () => ({ viewMode, viewModeReady, visible, onOpenSettingsTab }),
-    [viewMode, viewModeReady, visible, onOpenSettingsTab],
+    () => ({ viewModeReady, visible, onOpenSettingsTab }),
+    [viewModeReady, visible, onOpenSettingsTab],
   );
 
   // Auxiliary (pulled-out) window hosts — one per open aux record, across
@@ -155,7 +152,6 @@ export function WorktreePart({
     return (
       <section
         data-testid="worktree-part"
-        data-view-mode={viewMode}
         className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden"
       >
         {needsPageTitlebarDragRegion(localPlatform()) && (
@@ -181,7 +177,6 @@ export function WorktreePart({
     return (
       <Surface
         data-testid="worktree-part"
-        data-view-mode={viewMode}
         data-paired-computer-task=""
         as="section"
         variant="workspace-panel"
@@ -210,7 +205,6 @@ export function WorktreePart({
   return (
     <Surface
       data-testid="worktree-part"
-      data-view-mode={viewMode}
       as="section"
       variant="workspace-panel"
       className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
@@ -224,7 +218,6 @@ export function WorktreePart({
           <WorktreeTopBar
             projectId={projectId}
             worktreeId={worktreeId}
-            viewMode={viewMode}
             viewModeReady={viewModeReady}
             pinnedActions={pinnedActions}
           />

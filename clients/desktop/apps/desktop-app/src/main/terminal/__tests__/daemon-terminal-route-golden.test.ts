@@ -10,7 +10,9 @@ import * as appErrorRecording from '@canopy/desktop-instrumentation/electron/mai
 import {
   restoreIpcAppError,
   resolveIpcAppError,
+  resolveIpcOperationFailure,
 } from '../../../preload/ipc-app-errors';
+import { CanopyOperationError } from '@canopy/core-runtime';
 /**
  * CAN-5718 migration golden: real terminal/Labs IPC handlers, terminal service,
  * canonical route selection and RemoteTerminals over injected execution hosts.
@@ -896,6 +898,80 @@ describe('terminal:spawn and terminal:restore default daemon placement (CAN-5718
     // Each decision is counted once, refusals included.
     expect(mockRouteRecords).toEqual([['terminals', 'refused']]);
   });
+
+  // A daemon failure that arrives after the create was sent keeps its own
+  // advice on the way to the renderer: a lost reply stays Something went
+  // wrong with its same-key advice, never a generic Try again, and a
+  // cancelled create keeps the caller's own text. Presenting either starts
+  // nothing.
+  it.each([
+    [
+      'a reply lost after the create was sent',
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The daemon runtime is draining.',
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    ],
+    [
+      'a create cancelled after it was sent',
+      new CanopyOperationError({
+        kind: 'cancelled',
+        message: 'The client lease was released.',
+        retry: { kind: 'never' },
+      }),
+    ],
+  ])(
+    '%s reaches the renderer with its daemon advice, once',
+    async (_label, failure) => {
+      const policy = jest
+        .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+        .mockReturnValue(false);
+      mockState.failureAfterCreate = true;
+      mockState.failure = failure;
+      const rejection = await invoke(IPC_CHANNELS.terminalSpawn, REQUEST)
+        .then(
+          () => {
+            throw new Error('terminal:spawn did not reject');
+          },
+          (error: unknown) => error,
+        )
+        .finally(() => policy.mockRestore());
+      expect(rejection).toMatchObject({ cause: failure });
+      const wrapper = formatIpcLegacyError(
+        IPC_CHANNELS.terminalSpawn,
+        String(rejection),
+      );
+      let restored: unknown;
+      try {
+        restoreIpcAppError(new Error(wrapper));
+      } catch (error) {
+        restored = error;
+      }
+      const message: unknown = Reflect.get(Object(restored), 'message');
+      const advice = {
+        status: failure.payload.kind,
+        retry: failure.payload.retry,
+      };
+      expect(resolveIpcOperationFailure(message)).toEqual(advice);
+      if (failure.payload.kind === 'cancelled') {
+        // Cancellation is the caller's: its own text and no catalog shape.
+        expect(decodeIpcAppError(wrapper)?.legacy).toBe(String(failure));
+        expect(resolveIpcAppError(message)).toBeUndefined();
+      } else {
+        expect(AppErrorSchema.parse(resolveIpcAppError(message))).toMatchObject(
+          { code: 'app.unexpected' },
+        );
+        expect(wrapper).not.toContain(failure.payload.message);
+      }
+      // Reading it again only reads: the daemon holds the one terminal it
+      // made, and nothing opened in process.
+      expect(resolveIpcOperationFailure(message)).toEqual(advice);
+      expect(mockState.hosted.size).toBe(1);
+      expect(mockState.local.size).toBe(0);
+      expect(mockRouteRecords).toEqual([['terminals', 'refused']]);
+    },
+  );
 });
 
 // CAN-8025: the daemon's live terminal ids stay bounded; an imported legacy
