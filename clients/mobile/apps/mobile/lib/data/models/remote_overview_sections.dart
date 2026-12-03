@@ -12,9 +12,7 @@ class AttentionEntry {
   final String workspaceName;
 }
 
-/// The five attention sections computed from the synced overview shell — the
-/// Dart mirror of the shared web/desktop selectors in
-/// `packages/app-state/src/overview/create-overview-store.ts`.
+/// The five attention sections computed from the synced overview shell.
 class AttentionSectionsData {
   const AttentionSectionsData({
     required this.awaitingApproval,

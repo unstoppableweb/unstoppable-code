@@ -51,6 +51,23 @@ pub fn project_items(reply: &Dv) -> Result<Vec<&DvMap>, Thrown> {
         .collect())
 }
 
+fn nonempty(value: &Dv) -> Option<&str> {
+    value.as_str().filter(|s| !s.is_empty())
+}
+
+/// A `projects:load` worktree row's ID: `uuid` (remote protocol 29), else
+/// an older desktop's `id`. Matches `hostWorktreeRowId` in
+/// `packages/protocol/src/worktree-reference.ts`.
+pub fn row_id(row: &DvMap) -> Option<&str> {
+    nonempty(row.get("uuid")).or_else(|| nonempty(row.get("id")))
+}
+
+/// A worktree row's name: `displayName`, else an older desktop's `id`
+/// (`hostWorktreeRowName`).
+pub fn row_name(row: &DvMap) -> Option<&str> {
+    nonempty(row.get("displayName")).or_else(|| nonempty(row.get("id")))
+}
+
 /// `row[key] as List? ?? const []`.
 fn rows<'a>(map: &'a DvMap, key: &str) -> Result<&'a [Dv], Thrown> {
     match map.get(key) {
@@ -80,7 +97,8 @@ pub struct CreateRequest {
     pub multi: bool,
     /// The single-repo project's repository path.
     pub repo_path: Option<String>,
-    /// The project's listed worktree ids, in order.
+    /// The project's listed worktree names, in order: the desktop avoids
+    /// them when it names the new worktree.
     pub existing: Vec<String>,
 }
 
@@ -94,7 +112,7 @@ pub fn create_request(project: &DvMap) -> Result<CreateRequest, Fault> {
     let existing = rows(project, "worktrees")?
         .iter()
         .filter_map(|row| match row {
-            Dv::Map(row) => row.get("id").as_str().map(str::to_owned),
+            Dv::Map(row) => row_name(row).map(str::to_owned),
             _ => None,
         })
         .collect();
@@ -151,7 +169,7 @@ pub fn readiness(project: &DvMap, worktree_id: &str) -> Result<Readiness, Thrown
     let row = rows(project, "worktrees")?
         .iter()
         .find_map(|row| match row {
-            Dv::Map(row) if row.get("id").is_str(worktree_id) => Some(row),
+            Dv::Map(row) if row_id(row) == Some(worktree_id) => Some(row),
             _ => None,
         });
     let Some(row) = row else {
@@ -281,11 +299,11 @@ pub fn archive_request(
         .collect();
     let target = listed
         .iter()
-        .find(|row| row.get("id").is_str(worktree_id))
+        .find(|row| row_id(row) == Some(worktree_id))
         .ok_or(Fault::Refused(Refusal::WorktreeGone))?;
     let remaining = listed
         .iter()
-        .filter_map(|row| row.get("id").as_str())
+        .filter_map(|row| row_id(row))
         .filter(|id| *id != worktree_id)
         .map(str::to_owned)
         .collect();

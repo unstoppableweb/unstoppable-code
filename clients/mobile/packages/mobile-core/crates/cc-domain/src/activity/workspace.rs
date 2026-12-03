@@ -6,6 +6,7 @@ use super::Thrown;
 use crate::{
     chat::{link_string, object},
     dart::{Dv, DvMap},
+    worktrees::row_id,
 };
 
 /// The selected workspace and worktree rows.
@@ -24,16 +25,20 @@ pub enum Missing {
     Unavailable,
 }
 
-/// The first item of `list` whose `id` is `id`. Items are checked with
+/// The first item of `list` whose `key_of` is `id`. Items are checked with
 /// `deviceLinkObject` up to the match, as Dart's lazy `map().where()`.
-fn find<'a>(list: &'a Dv, id: &str) -> Result<Option<&'a DvMap>, Thrown> {
+fn find<'a>(
+    list: &'a Dv,
+    id: &str,
+    key_of: impl Fn(&DvMap) -> Option<&str>,
+) -> Result<Option<&'a DvMap>, Thrown> {
     let items = match list {
         Dv::Null => return Ok(None),
         other => other.elements().ok_or(Thrown::Cast)?,
     };
     for item in items {
         let row = object(item)?;
-        if row.get("id").is_str(id) {
+        if key_of(row) == Some(id) {
             return Ok(Some(row));
         }
     }
@@ -43,9 +48,10 @@ fn find<'a>(list: &'a Dv, id: &str) -> Result<Option<&'a DvMap>, Thrown> {
 /// `readDeviceWorkspace`, from the `projects:load` reply.
 pub fn find_workspace(reply: &Dv, project: &str, worktree: &str) -> Result<Workspace, Missing> {
     let result = object(reply).map_err(Missing::Thrown)?;
-    let found = find(result.get("items"), project).map_err(Missing::Thrown)?;
+    let found = find(result.get("items"), project, |row| row.get("id").as_str())
+        .map_err(Missing::Thrown)?;
     let row = match found {
-        Some(p) => find(p.get("worktrees"), worktree).map_err(Missing::Thrown)?,
+        Some(p) => find(p.get("worktrees"), worktree, row_id).map_err(Missing::Thrown)?,
         None => None,
     };
     match (found, row) {

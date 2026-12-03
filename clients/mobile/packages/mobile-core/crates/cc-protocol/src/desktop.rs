@@ -223,6 +223,24 @@ fn nonempty(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// The field holding a worktree row's ID: `uuid` (remote protocol 29), else
+/// an older desktop's `id`. Matches `hostWorktreeRowId` in
+/// `packages/protocol/src/worktree-reference.ts`.
+fn worktree_id_field(row: &Map<String, Value>) -> &'static str {
+    match nonempty(get(row, "uuid")) {
+        Some(_) => "uuid",
+        None => "id",
+    }
+}
+/// A worktree row's ID, read with `deviceLinkString`'s rules.
+fn worktree_id(row: &Map<String, Value>) -> Read<String> {
+    link_string(row, worktree_id_field(row))
+}
+/// A worktree row's ID as Dart interpolates it into a key; never fails.
+fn worktree_key(row: &Map<String, Value>) -> String {
+    interpolated(get(row, worktree_id_field(row)))
+}
+
 // ---- Inventory (`worktrees/repository.dart` `refresh`) ----
 
 /// The roster a refresh builds: projects and worktrees in inventory order
@@ -324,11 +342,7 @@ pub fn inventory(
     let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
     for project in &items {
         for row in cast_list(get(project, "worktrees"))?.iter().filter_map(map) {
-            let key = format!(
-                "{}/{}",
-                interpolated(get(project, "id")),
-                interpolated(get(row, "id"))
-            );
+            let key = format!("{}/{}", interpolated(get(project, "id")), worktree_key(row));
             let ids = cast_list(get(row, "seenPipelineExecutionIds"))?
                 .iter()
                 .filter_map(string)
@@ -379,7 +393,7 @@ pub fn inventory(
             if !get(row, "archivedAt").is_null() {
                 continue;
             }
-            let worktree_id = link_string(row, "id")?;
+            let worktree_id = worktree_id(row)?;
             let key = format!("{id}/{worktree_id}");
             let projection = projections.get(&key).copied();
             let field = |key: &str| projection.map_or(&Value::Null, |p| get(p, key));
