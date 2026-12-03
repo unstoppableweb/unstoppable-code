@@ -229,6 +229,17 @@ export function useRunScriptActionWithClient(
           if (!freshAction) throw new ScriptActionRunError('not-found');
           if (freshAction.revision !== requested.revision)
             throw new ScriptActionRunError('stale');
+          // The revision omits the runner: a shared checkout whose owner was
+          // removed keeps its id and revision but runs under another member.
+          const freshTarget = resolveScriptActionTarget(
+            freshAction,
+            state.selectedRepoId,
+          );
+          if (
+            freshTarget.targetKey !== target.targetKey ||
+            freshTarget.relativeCwd !== target.relativeCwd
+          )
+            throw new ScriptActionRunError('stale');
           const block = scriptActionRunBlock(freshAction, via);
           if (block !== null) throw block;
         },

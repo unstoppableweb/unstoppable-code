@@ -77,6 +77,24 @@ export const SUPPORT_ARTICLES = [
     "body": "When you're reading a diff in your browser and want to ask your agent about a line of code, press a global shortcut to bring the desktop app to the front.\n\n## Before you start\n\n- **Desktop app only.** Open Unstoppable Code on your computer. Keep it running while you try the shortcut.\n\n## Try the shortcut\n\n1. Open **Settings** and select **Shortcuts**.\n2. Under **Focus from anywhere**, turn on **Global shortcut**.\n3. Read the key combination beside **Shortcut**.\n4. Switch to another window and press those keys together. Unstoppable Code should come to the front. In settings, the status changes to **Working** after the shortcut fires.\n\n## Choose different keys\n\nIf the status says another app uses the shortcut, or your system reserves it, choose a combination you can spare.\n\n1. Select **Change shortcut**.\n2. In **Press the new shortcut**, hold Command on macOS or Ctrl or Alt on Windows or Linux while you press another key. Check the combination shown beside the field.\n3. Select **Save**. If the recorder reports a conflict, try another combination. To leave your current keys in place, select **Cancel**.\n4. Switch windows again and test the new keys.\n\nTo go back to the original combination, select **Reset to default**. To stop using a global shortcut altogether, turn off **Global shortcut**.\n\n## Next steps\n\n[Find your way around the app](/support/getting-started/find-your-way-around-the-app) covers navigation once you're back in the window."
   },
   {
+    "slug": "change-a-custom-mcp-server-url",
+    "title": "Change a custom MCP server URL",
+    "description": "Update the URL of a custom MCP server saved on your device, then test the saved address in Unstoppable Code.",
+    "date": "2026-12-02",
+    "author": "tommy-irish",
+    "category": "agents-and-models",
+    "keywords": [
+      "edit mcp server settings",
+      "update mcp endpoint",
+      "fix an old mcp server address",
+      "test a changed mcp url",
+      "custom http mcp server"
+    ],
+    "heroImage": "/support/agents-and-models/change-a-custom-mcp-server-url/hero.png",
+    "draft": false,
+    "body": "When a custom MCP server changes address, update its URL in Unstoppable Code. You can edit the server you already use and check whether the new address responds.\n\n## Before you start\n\n- **Desktop app only.** Use the app on the computer where you saved the server.\n- Start with a custom HTTP MCP server saved on this device. Have the full replacement URL from the service or the person who runs the server.\n\n## Update the saved address\n\n1. Select **Customize** in the sidebar.\n2. Open **MCP servers**.\n3. Open the custom HTTP server whose address you want to change.\n4. From the server details, select **Advanced configuration** (shown as **Edit** in some layouts). The **Edit MCP server** dialog opens with the saved settings.\n5. Replace the address in **URL**. Copy the whole address, including any path after the host name.\n6. Select **Save**. The dialog closes once the app saves the change.\n\n## Test the new address\n\n1. Reopen the same server’s configuration editor.\n2. Under **Config to validate**, select the name of the configuration you want to test.\n3. Select **Test connection**. The dialog shows **Connected** or **Couldn't connect**.\n\nIf you run the connection test while the new URL is still in the form, the app checks the address it has on file for that server. Save the new URL first.\n\n## If the test fails\n\nRead the message in the test result. If the server is unreachable, compare the saved address with the one you received. Correct any differences and select **Save** before testing again.\n\n## Next steps\n\n- [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server)"
+  },
+  {
     "slug": "change-interface-scale",
     "title": "Change the interface scale",
     "description": "Make the Unstoppable Code desktop app larger or smaller and restore the standard 100% size from Settings or with a keyboard shortcut.",
@@ -94,6 +112,25 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/getting-started/change-interface-scale/hero.png",
     "draft": false,
     "body": "Change the interface scale in Unstoppable Code to make text and controls easier to read or to fit more on screen. The standard size is 100%.\n\n## Before you start\n\n- **Desktop app only.**\n\n## Choose an interface scale\n\n1. Open **Settings**.\n2. Select **Display**.\n3. Under **Appearance**, open the **Interface scale** dropdown.\n4. Choose a percentage. The dropdown offers values from **50%** to **200%** in five-point steps, and the app applies your choice immediately and keeps it when you reopen the app.\n\n## Restore the standard size\n\n1. Open **Settings**.\n2. Select **Display**.\n3. Under **Appearance**, select **Reset** beside **Interface scale**. You can also choose **100%** from the dropdown.\n\n## Use the View menu or keyboard\n\nOpen **View** and choose **Zoom In**, **Zoom Out**, or **Actual Size**. **Zoom In** and **Zoom Out** each change the scale by five percentage points. **Actual Size** returns to 100%.\n\n| Command         | macOS       | Windows and Linux |\n| --------------- | ----------- | ----------------- |\n| **Zoom In**     | Command + = | Ctrl + =          |\n| **Zoom Out**    | Command + - | Ctrl + -          |\n| **Actual Size** | Command + 0 | Ctrl + 0          |\n\n## If the size doesn't change\n\n- If **Reset** is missing, check the dropdown. The button only appears when the scale differs from **100%**.\n- If repeated zoom commands stop changing the size, check whether you've reached **50%** or **200%**. Choose another percentage in **Interface scale**.\n- If the interface is too large to reach **Settings**, use Command + 0 on macOS or Ctrl + 0 on Windows or Linux.\n\n## Next steps\n\nSee [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing) for other display options."
+  },
+  {
+    "slug": "change-the-app-theme",
+    "title": "Change the app theme",
+    "description": "Choose a color palette and switch between light, dark, and system appearance in the Unstoppable Code desktop app.",
+    "date": "2026-12-01",
+    "author": "aaron-quirk",
+    "category": "getting-started",
+    "keywords": [
+      "change Unstoppable Code theme",
+      "change desktop app colors",
+      "turn on dark mode",
+      "switch to light mode",
+      "match system appearance",
+      "restore default app theme"
+    ],
+    "heroImage": "/support/getting-started/change-the-app-theme/hero.png",
+    "draft": false,
+    "body": "Change the theme in Unstoppable Code to pick a color palette for the interface. You can also choose whether to use that palette in light mode, dark mode, or whichever mode your computer is using.\n\n## Before you start\n\n- These steps apply to version 1.27.0 of the Unstoppable Code desktop app. If you need to install it, use the [download page](/download).\n\n## Choose a theme\n\n1. Open **Settings** using the gear at the bottom of the sidebar.\n2. Select **Display**.\n3. Under **Appearance**, open the **Theme** dropdown. The dot next to each name shows that palette's accent color.\n4. Choose **Default**, **Cobalt**, **Dusk**, **Lime**, **Ocean**, **Retro**, **Neo**, or **Forest**.\n\nThe palette changes immediately. Reopen the dropdown to try another one. To restore the app's original palette, select **Default**.\n\n## Set light or dark mode\n\n1. Under **Appearance**, open the **Color mode** dropdown.\n2. Choose how the app should display your palette.\n   - **Light** keeps the app in light mode.\n   - **Dark** keeps the app in dark mode.\n   - **System** follows your computer's light or dark setting as it changes.\n\nThe app saves your theme and color mode separately. For example, you can choose **Forest** with **System** during the day, and the app will still use the **Forest** palette after your computer switches to dark mode in the evening.\n\n## If the appearance looks different than expected\n\n- Check **Color mode** if the app switches between light and dark when your computer does. Select **Light** or **Dark** to keep the app in that mode.\n- Still seeing a dark interface after choosing **Default**? Choose **Light** under **Color mode** to use the original palette in light mode.\n- For a palette that stays the same after you select a different theme, see [Contact support](/support/troubleshooting/contact-support).\n\n## Next steps\n\nSee [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing) for other display options."
   },
   {
     "slug": "choose-a-model-and-effort",
@@ -208,6 +245,25 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/planning-and-review/comment-on-a-plan/hero.png",
     "draft": false,
     "body": "Comments let you change one part of a plan without asking the agent to rewrite all of it. You collect comments on the passages that need work, then send them to the agent together, and it revises those parts.\n\n## Before you start\n\n- **Code projects only.** Plans belong to a worktree.\n- Open a plan in its panel. See [Plan a change with Plan mode](/support/planning-and-review/plan-a-change-with-plan-mode).\n- Comment on the latest revision. If you're viewing an older one, switch the revision picker back to **Latest**.\n\n## Comment on a passage\n\n1. On the **Document** tab, select the text you want to comment on. A comment box opens with that text quoted.\n2. Type your comment, then select **Comment**, or press Enter.\n\nThe comment joins the comments tray at the bottom of the panel, marked **Not sent**. Nothing reaches the agent yet.\n\n## Comment on a diagram node\n\n1. On the **Diagram** tab, select a node.\n2. Select **+ Add comment**, type your comment, then select **Save comment**.\n\n## Add a general note\n\nFor a comment about the whole plan, select **+ Add comment** in the comments tray, type your note, then select **Add**.\n\n## Change a comment before you send it\n\nComments that aren't sent yet can still change. In the tray, use the pencil icon (**Edit comment**) or the trash icon (**Delete comment**) on the comment.\n\n## Send your comments to the agent\n\n![The comments tray under a plan, with one comment marked Not sent on a quoted passage and the Submit 1 comment button](/support/planning-and-review/comment-on-a-plan/plan-comments.png)\n\nWhen you're ready, select **Submit N comments** in the tray header, such as **Submit 3 comments**. Every unsent comment goes to the worktree's chat in one message, and the agent revises the plan. The revised plan is saved as a new revision.\n\nIf the comments can't be sent, the app shows \"Couldn't send comments to chat. Try again.\" and keeps every comment unsent.\n\nIf the plan prompt appears while you still have comments that weren't sent, it adds **Address N comments first**, such as **Address 2 comments first**. Select it to send them to the agent instead of approving the plan.\n\n## Reply to and resolve threads\n\nEach comment starts a thread. The agent can answer in the thread and resolve it once it has made the change.\n\n- Select **Reply** to add to a thread.\n- Select **Resolve** when a thread is done, or **Reopen** to pick it up again.\n- Resolved threads, and threads whose text changed in a later revision, move under **Show resolved & outdated (N)**. Select it to see them again.\n\n## Comments from teammates\n\nWhen you share a plan with your team, teammates can comment on it from the web. Their comments appear in the tray with their names, and they're sent to the agent with yours the next time you select **Submit N comments**. See [Share a plan with your team](/support/planning-and-review/share-a-plan-with-your-team).\n\n## Next steps\n\n- [Implement a plan](/support/planning-and-review/implement-a-plan)\n- [Share a plan with your team](/support/planning-and-review/share-a-plan-with-your-team)"
+  },
+  {
+    "slug": "compare-file-changes-from-one-agent-turn",
+    "title": "Compare file changes from one agent turn",
+    "description": "Open a file diff from an agent reply and switch between what changed during that turn and what has changed across the branch.",
+    "date": "2026-12-01",
+    "author": "tommy-irish",
+    "category": "planning-and-review",
+    "keywords": [
+      "compare file changes from an agent reply",
+      "view diff for one chat turn",
+      "turn changes vs all changes",
+      "see what an AI agent changed in a file",
+      "compare a turn diff with a branch diff",
+      "split and unified file diff"
+    ],
+    "heroImage": "/support/planning-and-review/compare-file-changes-from-one-agent-turn/hero.png",
+    "draft": false,
+    "body": "Open a file's diff from an agent reply to see how the file changed during that turn, from before the agent started working on your request to the end of that turn. Use this when you ask for a follow-up edit and want to see what changed in the same file.\n\n## Before you start\n\n- **Desktop app only.** Use the [Unstoppable Code desktop app](/download) on the computer running the chat.\n- **Code projects only.** Open a chat where the agent has finished a turn that changed a file in your repository.\n\n## Compare the two diffs\n\n1. Find the file summary below the reply you want to check. If the summary has a heading such as **Edited 2 files**, select the heading to expand the list.\n2. Select the file by name. You can also select **View changes** to open the first changed file in the summary.\n3. Check that **Turn changes** is selected. The diff opens in this view when the app has saved the before and after versions for that turn.\n4. Select **All changes** in the diff toolbar to see the file's current branch diff, including any uncommitted edits to the file. If the agent edited the file again in a later turn, that edit can appear here.\n5. Select **Turn changes** to return to the saved comparison.\n6. For a text file, choose **Split** to read the before and after versions side by side or **Unified** to read the edits together in one view.\n\n## If Turn changes is missing\n\nGo back to the reply and open the file from its summary. If the app has no saved comparison for that turn, you can still review the file’s current branch diff.\n\n## Next steps\n\n[Review changes with Changed files](/support/planning-and-review/review-changes-with-changed-files)"
   },
   {
     "slug": "connect-an-mcp-server",
@@ -372,6 +428,44 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/troubleshooting/download-the-speech-model-from-the-composer/hero.png",
     "draft": false,
     "body": "If you select the microphone and Unstoppable Code says dictation needs a speech model, download it from the message box. After the one-time download, dictation can run on your computer.\n\n## Before you start\n\nUse the Linux desktop app, version 1.25.0 or later. Connect to the internet for the download and open a chat with a microphone control.\n\n## Start the download\n\n1. Select the microphone beside the message box.\n2. When the one-time download notice appears, select **Download**.\n3. Wait for the download to finish. Open **Settings** → **Dictation** if you want to check progress.\n4. When dictation starts, speak a short sentence. Check the text in the message box before you send it.\n\n## If you dismiss the notice or the download fails\n\nYou can dismiss the notice with **Not now**. Select the microphone again when you’re ready. For a failed download, check **Settings** → **Dictation** for the error. Select the microphone again to retry. If the message box you are using directs you to settings, download the model from **Settings** → **Dictation**, then return to the message box and select the microphone.\n\n[Unstoppable Code release notes](/changelog)"
+  },
+  {
+    "slug": "filter-changed-files-by-label",
+    "title": "Filter changed files by label",
+    "description": "Hide categories such as tests and documentation in Changed files so you can review a smaller set of edits.",
+    "date": "2026-12-02",
+    "author": "tommy-irish",
+    "category": "planning-and-review",
+    "keywords": [
+      "filter changed files by label",
+      "hide test files during code review",
+      "hide documentation changes",
+      "show hidden changed files",
+      "filter agent changes by file type",
+      "review a subset of changed files"
+    ],
+    "heroImage": "/support/planning-and-review/filter-changed-files-by-label/hero.png",
+    "draft": false,
+    "body": "Review your code changes in passes. If a change includes both code and documentation, use the filter in **Changed Files** to hide the documentation while you read the code diffs and bring it back for a separate pass.\n\n## Before you start\n\n- Open a Code project in the [Unstoppable Code desktop app](/download).\n- Open a worktree with changed files. A worktree is a separate copy of your repository on its own branch.\n\n## Hide files by label\n\n1. Open the worktree’s **Activity** panel and find **Changed Files**. In the card layout, look for **Changes**.\n2. Select the filter icon labeled **Filter files by label** in the card header. The number beside each label is the number of changed files it matches, including files you’ve already hidden.\n3. Clear the check beside a label such as **Documentation**. The list updates immediately. The menu stays open.\n4. Close the menu.\n5. Select a visible file to read its diff.\n\nThe filter applies to both **Uncommitted** and **Committed** files. If a label applies to files in both groups, clearing it updates both groups at once.\n\nTo bring files back, reopen **Filter files by label** and select the labels you cleared. If the list includes a row such as **2 more files…**, select it to reopen the same filter menu.\n\n## If a file still appears or a label is missing\n\nIf the filter icon is missing, check that you opened the worktree with the edits you want to review. The icon appears when the card has changed files to filter.\n\nA file can match more than one label. For example, a Markdown file in a tests folder can match both **Documentation** and **Tests**. It stays visible while either label is checked. Clear both to hide that file.\n\nIf a label is missing, check which files changed in this worktree. The menu only shows enabled labels that match at least one changed file, so **Tests** appears only when there’s a matching file in the current worktree. Open **Settings** in the filter menu to check whether the label is enabled. Files with no matching enabled label appear under **Other**.\n\n## Next steps\n\n[Review changes with Changed files](/support/planning-and-review/review-changes-with-changed-files)"
+  },
+  {
+    "slug": "find-a-keyboard-shortcut",
+    "title": "Find a keyboard shortcut",
+    "description": "Open Settings and select Shortcuts to look up the keys for an action in the Unstoppable Code desktop app.",
+    "date": "2026-12-01",
+    "author": "nick-shatilo",
+    "category": "getting-started",
+    "keywords": [
+      "find a keyboard shortcut",
+      "Unstoppable Code keyboard shortcuts",
+      "view keyboard shortcuts",
+      "shortcut settings",
+      "shortcut to open keyboard shortcuts",
+      "command palette keyboard shortcuts"
+    ],
+    "heroImage": "/support/getting-started/find-a-keyboard-shortcut/hero.png",
+    "draft": false,
+    "body": "Use **Shortcuts** in the Unstoppable Code desktop app to check a key combination before you try it.\n\n## Before you start\n\n- **Desktop app only.** Open the desktop app and bring its window to the front. See [Install the desktop app](/support/getting-started/install-the-app) for setup.\n\n## Look up the keys\n\n1. Select **Settings**, the gear at the bottom of the sidebar.\n2. Select **Shortcuts** in the settings sidebar.\n3. Scroll to the group for the action you want. Start with **Essentials** for actions such as **Find file** or **Open command palette**. Look under **Layout** for **Toggle sidebar**. For keys you use while writing a message, look under **Composer**.\n4. Read the keys beside the action. For example, **Toggle sidebar** shows ⌘B (Ctrl+B on Windows).\n5. Return to the main window and press the keys together. Try **Toggle sidebar**. The sidebar closes or opens. Press the keys again to put it back.\n\n## If you can't find the keys\n\nIf a row says **Command palette**, the action has no assigned keys. To search for an action that you remember by name, return to the main window, press ⌘K (Ctrl+K on Windows) and type part of its name in the palette.\n\n## Next steps\n\n- [Find your way around the app](/support/getting-started/find-your-way-around-the-app) for a tour of the sidebar and the shortcuts you'll use most.\n- [Find past chats and files](/support/work-without-code/find-past-chats-and-files) to use keyboard shortcuts to find earlier work."
   },
   {
     "slug": "find-past-chats-and-files",
@@ -627,6 +721,24 @@ export const SUPPORT_ARTICLES = [
     "heroImage": "/support/work-without-code/organize-a-work-project/hero.png",
     "draft": false,
     "body": "A Work project in Unstoppable Code keeps the background for a piece of work in one place: notes, saved prompts, files, and the instructions every chat should follow. Set these up once, and each new task in the project can use them without you pasting them in again.\n\n## Before you start\n\n- **Desktop app only.** Notes, prompts, and attachments are managed in the desktop app.\n- Create a Work project. See [Create a Work project](/support/work-without-code/create-a-work-project).\n\n## Open the activity panel\n\nNotes, prompts, and attachments live in cards on the activity panel, on the right side of a task. If the panel is hidden, select **Toggle side panel** at the top right of the window.\n\n![The activity panel for a Work project, with a Cost card above Notes, Prompts, and Attachments cards listing a few saved items](/support/work-without-code/organize-a-work-project/work-activity-rail.png)\n\n## Save notes and prompts\n\nNotes are for things you want to keep at hand, such as key facts, decisions, or a running list. Prompts are requests you make often, saved so you don't retype them. Both belong to the project, so every task in it can use them.\n\n1. On the **Notes** or **Prompts** card, select **+** (**Add note** or **Add prompt**).\n2. Enter a **Title** and write the **Content**. Markdown works here.\n3. Select **Save**.\n\nTo change one later, select it, then select **Edit**.\n\n## Add attachments\n\nAttachments are files you want the agent to read, such as a document, a spreadsheet, or an image. Drop files on the **Attachments** card, or select **+** on the card and choose the files. Every task in the project can use them.\n\nTo attach a file to a single message instead, select **+** in the message box and choose **Files and folders**.\n\n## Use them in a chat\n\nType `@` in the message box. Your notes, prompts, and attachments appear in their own **Notes**, **Prompts**, and **Attachments** groups. Choose one to add it to your message.\n\n- A **prompt** is added to your message as text when you send it.\n- A **note** or an **attachment** stays a reference to the file, and the agent reads it.\n\nYou can also select **Mention in chat** on any item in a card.\n\n## Find files the agent creates\n\nWhen the agent creates a file, such as a draft or a report, it saves the file in the project folder and lists it under its reply. Select a file to open it beside the chat.\n\n## Set standing instructions\n\nFor guidance every chat should follow, such as your tone, your audience, or rules to respect, use the project's instructions.\n\n1. Open **Project settings**. Select the project name at the top of a task, or open the project's menu in the sidebar and choose **Project settings**.\n2. Select **Instructions** and write your guidance.\n3. Select **Save**.\n\nOn the **General** tab of the same window you can also change the project's **Name**, **Description**, and **Color**.\n\n## Mark a task done\n\nWhen a task is finished, mark it done so the sidebar shows what's still open. See [Fork and archive chats](/support/work-without-code/fork-and-archive-chats) for **Mark done** and the other task actions.\n\n## Choose how long deleted chats are kept\n\nOpen **Project settings**, select **General**, and find **Deletion retention**.\n\n- **Keep deleted chats for** sets how many days a deleted chat stays before it's removed for good. The default is 7 days. Archived tasks are kept until you delete them.\n- **Auto delete** deletes tasks that have been idle for a set number of days. It's off by default. Turn it on, then choose the number of days after **After**. A task that is still working is not deleted.\n\nSelect **Save** to apply your changes.\n\n## Next steps\n\n- [Connect your tools to Work](/support/work-without-code/connect-tools-to-work).\n- [Fork and archive chats](/support/work-without-code/fork-and-archive-chats).\n- [Find past chats and files](/support/work-without-code/find-past-chats-and-files)."
+  },
+  {
+    "slug": "pin-a-work-task",
+    "title": "Pin a Work task",
+    "description": "Move a Work task to the top of its project in the Unstoppable Code sidebar so you can open it again without scrolling through other tasks.",
+    "date": "2026-12-02",
+    "author": "aaron-quirk",
+    "category": "work-without-code",
+    "keywords": [
+      "pin a chat in the sidebar",
+      "keep a task at the top",
+      "unpin a work task",
+      "reopen a pinned task",
+      "resume work from the sidebar"
+    ],
+    "heroImage": "/support/work-without-code/pin-a-work-task/hero.png",
+    "draft": false,
+    "body": "Pin a task in Work in Unstoppable Code when you expect to come back to it. For example, pin a weekly report while you're waiting for figures, then open the task from the top of its project when you're ready to continue.\n\n## Before you start\n\n- Open a local Work project in the desktop app. If you need a project, see [Create a Work project](/support/work-without-code/create-a-work-project).\n\n## Pin the task\n\n1. Expand your Work project in the sidebar to show its tasks.\n2. Right-click the task you want to keep near the top.\n3. Select **Pin to top**. The task moves above the unpinned tasks in that project.\n\nLook for the pin icon. Pinned tasks sit together at the top of the project, so a task you just pinned may appear below another pin. Select its row to open the task. From there, open the chat you want to continue.\n\nA task in a sidebar group appears above the groups while pinned. You can open it directly from the project list without expanding its group.\n\n## Unpin the task\n\n1. Right-click the pinned task in the sidebar.\n2. Select **Unpin**. The task goes back into the project's usual order. Look in its original group if it had one.\n\n## If you can't pin the task\n\nSee **Unpin**? The task is already pinned. The project heading has its own pin command, so make sure you opened the menu on the task row under the project name.\n\n## Next steps\n\n[Find past chats and files](/support/work-without-code/find-past-chats-and-files) when you remember something from the conversation but can't find the task in the sidebar."
   },
   {
     "slug": "plan-a-change-with-plan-mode",

@@ -25,7 +25,8 @@ export type QueuedMessageForceKind = 'interrupt' | 'retry' | 'run-now';
  * forcing it sends it with the chat's current settings and leaves the work
  * running, so it is neither a retry nor an interrupt. A failed or uncertain
  * delivery retries. So does any row still queued while no foreground turn
- * runs: nothing is left to interrupt, so forcing it sends it. Otherwise the
+ * runs: nothing is left to interrupt, so forcing it sends it, except a row
+ * held after a restart, which was never sent and runs now. Otherwise the
  * force action interrupts the running turn, including for an older host that
  * reports no phase.
  */
@@ -38,7 +39,10 @@ export function queuedMessageForceKind(row: {
   if (row.retryBlockedReason !== undefined) return 'retry';
   if (row.waitingReason === 'background_work') return 'run-now';
   if (row.retryable === true) return 'retry';
-  return row.turnPhase === 'idle' || row.turnPhase === 'background'
-    ? 'retry'
-    : 'interrupt';
+  const noForegroundTurn =
+    row.turnPhase === 'idle' || row.turnPhase === 'background';
+  // A row held after a restart was never sent, so it runs now rather than
+  // retrying; during a turn, sending it interrupts that turn (CAN-7947).
+  if (row.waitingReason === 'remote_held' && noForegroundTurn) return 'run-now';
+  return noForegroundTurn ? 'retry' : 'interrupt';
 }

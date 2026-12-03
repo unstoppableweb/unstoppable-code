@@ -59,6 +59,7 @@ import {
   PencilIcon,
   PinFilledIcon,
   PinIcon,
+  SettingsIcon,
   ShareIcon,
   TrashIcon,
   type AppIcon,
@@ -295,6 +296,13 @@ export interface WorkEntryRowProps {
   /** Compact hover Archive. The host confirms and archives. */
   onArchive?: () => void;
   /**
+   * Compact hover Settings cog, left of Pin, as a project row's header has.
+   * Pin and Archive keep their places; the title reserves a third slot.
+   */
+  onOpenSettings?: () => void;
+  /** The cog's accessible name and tooltip. Defaults to Settings. */
+  openSettingsLabel?: string;
+  /**
    * Why the entry cannot be archived right now. Set, the compact Archive
    * button stays in place, disabled, with this reason as its tooltip.
    */
@@ -408,6 +416,8 @@ function WorkEntryRowImpl({
   hoverActions = 'classic',
   onTogglePin,
   onArchive,
+  onOpenSettings,
+  openSettingsLabel,
   archiveDisabledReason,
   archiveAction,
   renderMenuItems,
@@ -456,11 +466,16 @@ function WorkEntryRowImpl({
   const hasMenu = renderMenu !== undefined || renderMenuItems !== undefined;
   const compactActions =
     hoverActions === 'compact' &&
-    (onTogglePin !== undefined || onArchive !== undefined);
+    (onTogglePin !== undefined ||
+      onArchive !== undefined ||
+      onOpenSettings !== undefined);
   // Compact rows hold both Pin and Archive slots (an absent one stays empty)
-  // so Pin never moves; ••• is touch-only there.
+  // so Pin never moves, and Settings adds a slot left of Pin; ••• is
+  // touch-only there.
   const actionCount = compactActions
-    ? 2
+    ? onOpenSettings !== undefined
+      ? 3
+      : 2
     : (onDelete ? 1 : 0) + (hasMenu ? 1 : 0);
   const coarseActionCount = compactActions ? (hasMenu ? 1 : 0) : actionCount;
 
@@ -632,7 +647,11 @@ function WorkEntryRowImpl({
   const pinnedBadge = pinnedToTop && !compactActions;
   const hasMetadataBadge = sharedWithTeammates || pinnedBadge;
   const titleReserve = compactActions
-    ? compactTitleReserveClassName(coarseActionCount, hasMetadataBadge)
+    ? compactTitleReserveClassName(
+        actionCount,
+        coarseActionCount,
+        hasMetadataBadge,
+      )
     : titleReserveClassName(actionCount, hasTrailingStatus, hasMetadataBadge);
   const coarseReserveClassName = hasTrailingStatus
     ? ''
@@ -813,11 +832,15 @@ function WorkEntryRowImpl({
           />
         </span>
       )}
-      {/* Beside the age, 7px off its 24px cell, so its center lands on the
-          hover Pin button's icon while Archive's takes the age's spot. */}
+      {/* Beside the age or status, 7px off its 24px cell, so its center lands
+          on the hover Pin button's icon while Archive's takes that spot. A row
+          with neither (a Bot row) pads in the cell's 24px and the 6px gap, so
+          the pin stays off the empty Archive slot. */}
       {compactActions && pinnedToTop && (
         <span
-          className="ml-auto mr-0.25 inline-flex shrink-0 fg-secondary group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden"
+          className={`ml-auto mr-0.25 ${
+            !hasTrailingStatus && lastActivityAt === undefined ? 'pr-7.5 ' : ''
+          }inline-flex shrink-0 fg-secondary group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden`}
           role="img"
           aria-label="Pinned"
           data-testid={testIdFor('-pinned')}
@@ -859,6 +882,8 @@ function WorkEntryRowImpl({
           pinned={pinnedToTop}
           onTogglePin={onTogglePin}
           onArchive={onArchive}
+          onOpenSettings={onOpenSettings}
+          openSettingsLabel={openSettingsLabel}
           archiveDisabledReason={archiveDisabledReason}
           archiveAction={archiveAction}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
@@ -948,14 +973,18 @@ function titleReserveClassName(
 
 /**
  * The compact title reserve: the two 28px hover buttons, side by side, and
- * their 2px inset (58px) on hover, and the touch-only ••• on a coarse pointer.
+ * their 2px inset (58px) on hover, or three with the Settings cog (86px),
+ * and the touch-only ••• on a coarse pointer.
  */
 function compactTitleReserveClassName(
+  actionCount: number,
   coarseActionCount: number,
   hasMetadataBadge: boolean,
 ): string {
   const hover =
-    'group-hover/sidebar-item:pr-14.5 group-focus-within/sidebar-item:pr-14.5';
+    actionCount === 3
+      ? 'group-hover/sidebar-item:pr-21.5 group-focus-within/sidebar-item:pr-21.5'
+      : 'group-hover/sidebar-item:pr-14.5 group-focus-within/sidebar-item:pr-14.5';
   return coarseActionCount > 0 && !hasMetadataBadge
     ? `${hover} pointer-coarse:pr-6`
     : hover;
@@ -1114,7 +1143,7 @@ export interface WorkEntryRowTrailingStatusProps {
   /** Live background tasks: the neutral spinner when nothing is working. */
   backgroundTasks?: number;
   attentionDot: 'question' | 'unread' | null;
-  /** Hover-revealed action buttons the cluster parks beside (0–2). */
+  /** Hover-revealed action buttons the cluster parks beside (0–3). */
   actionCount: number;
   testIdFor: (suffix: string) => string;
   /** Opens the unread preview from a hovered or focused dot. */
@@ -1156,11 +1185,13 @@ export function WorkEntryRowTrailingStatus({
   return (
     <span
       className={
-        actionCount === 2
-          ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-14 pointer-fine:group-focus-within:pr-14 pointer-coarse:pr-12'
-          : actionCount === 1
-            ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-7 pointer-fine:group-focus-within:pr-7 pointer-coarse:pr-6'
-            : 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5'
+        actionCount === 3
+          ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-21 pointer-fine:group-focus-within:pr-21 pointer-coarse:pr-12'
+          : actionCount === 2
+            ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-14 pointer-fine:group-focus-within:pr-14 pointer-coarse:pr-12'
+            : actionCount === 1
+              ? 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5 pointer-fine:group-hover:pr-7 pointer-fine:group-focus-within:pr-7 pointer-coarse:pr-6'
+              : 'inline-flex h-5 shrink-0 items-center justify-end -mr-0.5'
       }
       data-testid={testIdFor('-status-slot')}
     >
@@ -1286,6 +1317,8 @@ interface WorkEntryRowCompactActionsProps {
   pinned: boolean;
   onTogglePin?: (pinned: boolean) => void;
   onArchive?: () => void;
+  onOpenSettings?: () => void;
+  openSettingsLabel?: string;
   archiveDisabledReason?: string;
   archiveAction?: WorkEntryRowCompactAction;
   /** The ••• button's ref; omitted when the row has no menu. */
@@ -1299,14 +1332,17 @@ interface WorkEntryRowCompactActionsProps {
  * The compact hover Pin and Archive buttons. They sit 2px from the row's
  * edges (`right-0.5`), as every sidebar row's controls do, so Archive's icon
  * lands on the resting status and age, and Pin's on the resting pin icon. A
- * missing action keeps its slot empty so the other never moves. ••• stays
- * for touch, which has no right-click.
+ * missing action keeps its slot empty so the other never moves. Settings,
+ * when set, sits left of Pin, so Pin and Archive stay put. ••• stays for
+ * touch, which has no right-click.
  */
 function WorkEntryRowCompactActions({
   besideBadge = false,
   pinned,
   onTogglePin,
   onArchive,
+  onOpenSettings,
+  openSettingsLabel = 'Settings',
   archiveDisabledReason,
   archiveAction = ARCHIVE_ACTION,
   menuButtonRef,
@@ -1323,6 +1359,22 @@ function WorkEntryRowCompactActions({
         besideBadge ? 'right-7.5 pointer-coarse:right-11.5' : 'right-0.5'
       }`}
     >
+      {onOpenSettings && (
+        <RailIconButton
+          icon={SettingsIcon}
+          tone="neutral"
+          hoverSurface
+          revealOnItemHover
+          visibility="fine-pointer"
+          onClick={(event): void => {
+            event.stopPropagation();
+            onOpenSettings();
+          }}
+          aria-label={openSettingsLabel}
+          tooltipLabel={openSettingsLabel}
+          data-testid={testIdFor('-settings-button')}
+        />
+      )}
       {onTogglePin ? (
         <RailIconButton
           icon={pinned ? PinFilledIcon : PinIcon}

@@ -1,6 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
+import { ChoiceField } from '../../primitives/Choice';
 import { Fact, FactList } from '../../primitives/FactList';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
@@ -15,6 +16,11 @@ export interface BotProposalCardProps {
    * state as read-only text, without buttons.
    */
   readonly onAnswer?: (answer: 'accept' | 'decline') => void;
+  /**
+   * The "Don't ask again" checkbox (CAN-8702). Omit where the host can't
+   * answer; the checkbox then doesn't show.
+   */
+  readonly onDontAskAgainChange?: (checked: boolean) => void;
   readonly testId?: string;
 }
 
@@ -26,8 +32,23 @@ export interface BotProposalCardProps {
 export function BotProposalCard({
   model,
   onAnswer,
+  onDontAskAgainChange,
   testId = 'bot-proposal-card',
 }: BotProposalCardProps): JSX.Element {
+  const dontAskAgain =
+    onAnswer === undefined ||
+    onDontAskAgainChange === undefined ||
+    model.dontAskAgain === null ? null : (
+      <ChoiceField
+        label={model.dontAskAgain.label}
+        checked={model.dontAskAgain.checked}
+        disabled={model.dontAskAgain.disabled}
+        data-testid={`${testId}-dont-ask-again`}
+        onChange={(event): void =>
+          onDontAskAgainChange(event.currentTarget.checked)
+        }
+      />
+    );
   const actions =
     onAnswer === undefined || model.actions.length === 0 ? null : (
       <>
@@ -61,6 +82,9 @@ export function BotProposalCard({
         actions={actions}
         actionsPlacement="below"
       >
+        {model.summary !== null ? (
+          <p className={REPLAY_BLOCK_CLASS}>{model.summary}</p>
+        ) : null}
         {model.rows.length > 0 ? (
           <FactList rowGap="0.5" columnGap="3">
             {model.rows.map((row) => (
@@ -70,6 +94,7 @@ export function BotProposalCard({
             ))}
           </FactList>
         ) : null}
+        {dontAskAgain}
       </Notice>
     </div>
   );

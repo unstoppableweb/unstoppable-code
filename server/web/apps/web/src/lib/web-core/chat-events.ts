@@ -1,7 +1,10 @@
 // ---------------------------------------------------------------------------
 // `core.chat.events` over the cloud chat change feed (CAN-5476).
 //
-// One task (its root chat, the protocol `worktreeId`) per stream. Each batch
+// One task (its root chat, the protocol `worktreeId`) per stream; at
+// revision 6 a scope's `chatId` narrows it to one chat of the task, which a
+// shared chat's viewer must name, and their items pass an access recheck
+// before each is sent (CAN-6924). Each batch
 // the `cloud_chat_feed_record` trigger committed becomes one item at the
 // task's revision, with `baseRevision` one less, so a client applies it only
 // on top of the snapshot revision it holds. The batch names a chat and the
@@ -75,6 +78,8 @@ export interface ChatFeedTask {
   readonly projectId: string;
   /** The root chat's external id, lowercase. */
   readonly worktreeId: string;
+  /** Revision 6: the one chat of the task the stream carries, lowercase. */
+  readonly chatId?: string;
 }
 
 export interface ChatFeedBatch {
@@ -145,8 +150,15 @@ export interface ChatFeedCore {
 }
 
 export interface ChatFeedSource {
-  /** Resolves when the caller owns the task; a typed not_found otherwise. */
-  authorize(session: WebCoreSession, task: ChatFeedTask): Promise<void>;
+  /**
+   * Resolves when the caller may read the stream: null for the task's owner,
+   * or the recheck each item of a shared chat's viewer passes before it is
+   * sent; a typed not_found otherwise.
+   */
+  authorize(
+    session: WebCoreSession,
+    task: ChatFeedTask,
+  ): Promise<(() => Promise<boolean>) | null>;
   /** The task's revision, 0 before its first change. */
   head(task: string): Promise<number>;
   /** Up to `limit` retained batches after `after`, in revision order. */
@@ -208,6 +220,9 @@ function taskOf(scope: EventsParams['scope']): ChatFeedTask {
   return {
     projectId: scope.projectId.toLowerCase(),
     worktreeId: scope.worktreeId.toLowerCase(),
+    ...(scope.chatId === undefined
+      ? {}
+      : { chatId: scope.chatId.toLowerCase() }),
   };
 }
 
@@ -404,8 +419,18 @@ async function* frames(
   if (!stored.success)
     throw refuse('internal', 'The subscription params are unreadable.');
   const task = taskOf(stored.data.scope);
-  // Every (re)connect checks ownership again.
-  await source.authorize(context.session, task);
+  // Every (re)connect checks access again; a viewer's items, each time.
+  const recheck = await source.authorize(context.session, task);
+  // A viewer's access is checked in full again (share, scope and chat) on
+  // every wake that delivers items, unless the check above has not yet been
+  // followed by a wait.
+  let authorized = true;
+  const ready =
+    recheck === null
+      ? undefined
+      : async (): Promise<void> => {
+          if (!(await recheck())) throw taskNotFound();
+        };
   const root = task.worktreeId;
   // Registered before the first read, so no commit in between is missed.
   const watch = source.watch(root);
@@ -422,9 +447,14 @@ async function* frames(
           yield end(snapshotRequired('The changes were pruned.'));
           return;
         }
+        // A wait can outlast the access it began with.
+        authorized = false;
         await watch.next(context.signal);
         continue;
       }
+      if (recheck !== null && !authorized)
+        await source.authorize(context.session, task);
+      authorized = false;
       const chats = await source.chats([
         root,
         ...batches.map((batch) => batch.chatId),
@@ -440,7 +470,8 @@ async function* frames(
             const chat = chats.get(batch.chatId);
             return batch.changed.includes(column) &&
               chat?.live &&
-              chat.task === root
+              chat.task === root &&
+              (task.chatId === undefined || batch.chatId === task.chatId)
               ? [batch.chatId]
               : [];
           }),
@@ -467,13 +498,19 @@ async function* frames(
           yield end(snapshotRequired('The changes were pruned.'));
           return;
         }
-        const occurredAt = batch.occurredAt.toISOString();
+        const other = task.chatId !== undefined && batch.chatId !== task.chatId;
+        // Another chat's time is its activity too: the narrowed stream sends
+        // its own.
+        const occurredAt = (
+          other ? new Date() : batch.occurredAt
+        ).toISOString();
         const eventId = `${root}:${String(batch.revision)}`;
         yield {
           kind: 'item',
           cursor: at(batch.revision),
           itemId: eventId,
           occurredAt,
+          ...(ready === undefined ? {} : { ready }),
           item: {
             schemaVersion: 1,
             eventId,
@@ -482,16 +519,29 @@ async function* frames(
             worktreeId: root,
             baseRevision: batch.revision - 1,
             revision: batch.revision,
-            changes: chatFeedChanges(
-              root,
-              batch,
-              chats.get(batch.chatId),
-              core.get(batch.chatId),
-              questions.get(batch.chatId),
-              // Each later revision keeps revision 3's sandbox.changed.
-              (stored.data.revision ?? 0) >= CORE_CHAT_EVENTS_SANDBOX_REVISION,
-              stored.data.revision === CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
-            ),
+            // Another chat's change keeps a narrowed stream's revisions
+            // contiguous and names nothing of that chat.
+            changes: other
+              ? [
+                  {
+                    type: 'tab.metadata_patched',
+                    tabId: task.chatId,
+                    patch: {},
+                  },
+                ]
+              : chatFeedChanges(
+                  root,
+                  batch,
+                  chats.get(batch.chatId),
+                  core.get(batch.chatId),
+                  questions.get(batch.chatId),
+                  // Each later revision keeps revision 3's sandbox.changed
+                  // and revision 5's agent_work.changed.
+                  (stored.data.revision ?? 0) >=
+                    CORE_CHAT_EVENTS_SANDBOX_REVISION,
+                  (stored.data.revision ?? 0) >=
+                    CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+                ),
           },
         };
         last = batch.revision;
@@ -529,6 +579,8 @@ async function foldTask(
       ]);
     const scope = { workspaceId: task.projectId, worktreeId: task.worktreeId };
     for (const followed of await feed.followed(task.worktreeId)) {
+      if (task.chatId !== undefined && followed.chatId !== task.chatId)
+        continue;
       try {
         const { chat } = await chatInScope(
           session,
@@ -547,30 +599,36 @@ async function foldTask(
 }
 
 /** The cloud chats' feed, with Prisma loaded only when a stream runs. */
-const CLOUD_CHAT_FEED: ChatFeedSource = {
+export const CLOUD_CHAT_FEED: ChatFeedSource = {
   async authorize(session, task) {
-    const { chatInScope } = await import('@/lib/web-core/chat');
+    const [{ chatInScope }, { chatViewerRecheck }] = await Promise.all([
+      import('@/lib/web-core/chat'),
+      import('@/lib/web-core/events'),
+    ]);
     const { actor } = await chatInScope(
       session,
       { workspaceId: task.projectId, worktreeId: task.worktreeId },
-      task.worktreeId,
+      task.chatId ?? task.worktreeId,
       'VIEW',
     );
     // A shared chat's viewer sees that chat, never its task's other tabs,
-    // as core.chat.list lists the owner's chats only.
-    if (!actor.isOwner) throw taskNotFound();
+    // as core.chat.list lists the owner's chats only: they name it.
+    if (!actor.isOwner && task.chatId === undefined) throw taskNotFound();
+    return chatViewerRecheck(session, actor);
   },
   head: async (task) => (await import('@/lib/web-core/chat-feed')).head(task),
   batches: async (task, after, limit) =>
     (await import('@/lib/web-core/chat-feed')).batches(task, after, limit),
   chats: async (ids) => (await import('@/lib/web-core/chat-feed')).chats(ids),
   fold(session, task) {
-    const running = folds.get(task.worktreeId);
+    // A narrowed fold reads one chat, so it never stands in for the task's.
+    const key = `${task.worktreeId}:${task.chatId ?? ''}`;
+    const running = folds.get(key);
     if (running) return running;
     const run = foldTask(session, task).finally(() => {
-      setTimeout(() => folds.delete(task.worktreeId), FOLD_MS).unref();
+      setTimeout(() => folds.delete(key), FOLD_MS).unref();
     });
-    folds.set(task.worktreeId, run);
+    folds.set(key, run);
     return run;
   },
   async core(session, task, chatIds, meters) {

@@ -1942,6 +1942,7 @@ const QUEUED_MESSAGE_WAITING_REASONS: Readonly<
   steer_unavailable: true,
   background_work: true,
   settings_change: true,
+  remote_held: true,
 };
 
 function isQueuedMessageWaitingReason(
@@ -2004,6 +2005,13 @@ function pickQueuedMessages(
       enqueuedAtMs,
       ...(turnPhase === undefined ? {} : { turnPhase }),
       ...(waitingReason === undefined ? {} : { waitingReason }),
+      // The host's name for the computer that sent a held row: display
+      // text only, bounded (CAN-7947).
+      ...(waitingReason === 'remote_held' &&
+      typeof value.heldRemoteSenderLabel === 'string' &&
+      value.heldRemoteSenderLabel.trim()
+        ? { heldRemoteSenderLabel: value.heldRemoteSenderLabel.slice(0, 64) }
+        : {}),
       ...(pickBoolean(value, 'retryable') === true ? { retryable: true } : {}),
       ...(value.retryBlockedReason === 'insufficient_credits'
         ? { retryBlockedReason: 'insufficient_credits' as const }

@@ -133,6 +133,8 @@ import {
   savePluginSelectionsOverWebCore,
   createChat,
   servesCloudModels,
+  servesChatModelClear,
+  servesTabClose,
   setChatModelOverWebCore,
   updateWorktreeOverWebCore,
   webCoreRequest,
@@ -473,6 +475,11 @@ import { cloudWakeStore } from '@/lib/cloud-client/agent-tasks/cloud-wake-store'
 import { cloudInteractionStore } from '@/lib/cloud-client/cloud-interaction-store';
 import { cloudAgentTaskReconciler } from '@/lib/cloud-client/agent-tasks/cloud-agent-task-reconciler';
 import { createBackgroundTranscriptCoalescer } from './background-transcript-coalescer';
+import {
+  awaitListedRevision,
+  settleListingWaiters,
+  type ListingWaiter,
+} from './listing-waiters';
 import type { ChatRouteSharedChat } from '@/lib/chat-route';
 import { useCloudSubagentStoreAccountScope } from '@/lib/cloud-client/agent-tasks/use-cloud-subagent-data';
 
@@ -1457,6 +1464,13 @@ export interface CloudWorkspaces {
   readonly isViewerAuthoredRequest: (clientRequestId: string) => boolean;
   /** Projected chat ids whose discovery response selected conversation v2. */
   readonly v2ChatIds: readonly string[];
+  /** Each shared chat's web core scope, by local chat id (CAN-6924). */
+  readonly sharedChatScopes: Readonly<
+    Record<
+      string,
+      { readonly workspaceId: string; readonly worktreeId: string }
+    >
+  >;
   /**
    * Projected chat ids discovered as conversation v1, read-only on the web
    * (CAN-7747). A chat still being discovered is in neither list.
@@ -2530,6 +2544,7 @@ function sharedCloudChatSummary(
   container: SharedChatListing,
   coreAgentSessionId: string,
   owner: { readonly name: string; readonly image?: string } | undefined,
+  task?: string,
 ): CloudChatSummary {
   return {
     externalId: container.cloudChatId,
@@ -2538,6 +2553,8 @@ function sharedCloudChatSummary(
     modelDefinitionId: null,
     thinkingLevel: null,
     coreAgentSessionId,
+    // Only v2 chats with a session are listed as shared (CAN-6924).
+    protocolVersion: 2,
     createdAtMs: Date.parse(container.createdAt),
     sharedFrom: {
       containerId: container.id,
@@ -2552,6 +2569,7 @@ function sharedCloudChatSummary(
       ...(container.cloudWorkspace
         ? { workspace: container.cloudWorkspace }
         : {}),
+      ...(task === undefined ? {} : { task }),
     },
   };
 }
@@ -2692,7 +2710,12 @@ async function sharedChatsOverWebCore(
       return [
         {
           listing,
-          chat: sharedCloudChatSummary(listing, sessionId, row.owner),
+          chat: sharedCloudChatSummary(
+            listing,
+            sessionId,
+            row.owner,
+            row.worktreeId,
+          ),
         },
       ];
     });
@@ -3490,6 +3513,9 @@ export function readChatSummary(value: unknown): CloudChatSummary | null {
                   },
                 }
               : {}),
+            ...(typeof value.sharedFrom.task === 'string'
+              ? { task: value.sharedFrom.task }
+              : {}),
           },
         }
       : {}),
@@ -3940,26 +3966,6 @@ const EMPTY_ORGANIZATION_IDS: readonly string[] = [];
 
 /** How long announced chats gather before one projection reload. */
 const CLOUD_CHAT_ANNOUNCEMENT_DELAY_MS = 250;
-
-/** Someone waiting for a refetch's rows, by the reload revision it asked for. */
-interface ListingWaiter {
-  readonly revision: number;
-  /** `listed`: the rows were published; false when the read failed. */
-  readonly settle: (listed: boolean) => void;
-}
-
-/** Settles the waiters `revision` answers; returns the ones still waiting. */
-function settleListingWaiters(
-  waiters: readonly ListingWaiter[],
-  revision: number,
-  listed: boolean,
-): ListingWaiter[] {
-  return waiters.filter((waiter) => {
-    if (waiter.revision > revision) return true;
-    waiter.settle(listed);
-    return false;
-  });
-}
 
 /** Runs `work` once the browser is idle; returns the cancel. */
 function whenBrowserIdle(work: () => void): () => void {
@@ -7594,6 +7600,29 @@ export function useCloudWorkspaces({
         : [],
     [bootstrapShell?.workspaces, refusedListedV2, webCoreEnabled],
   );
+  // Each listed shared chat's web core scope, when its listing names its
+  // owner's project and task (CAN-6924).
+  const sharedChatScopes = useMemo(
+    () =>
+      Object.fromEntries(
+        (bootstrapShell?.workspaces ?? []).flatMap((workspace) =>
+          workspace.chats.flatMap(({ externalId, sharedFrom }) =>
+            sharedFrom?.workspace === undefined || sharedFrom.task === undefined
+              ? []
+              : [
+                  [
+                    cloudChatLocalId(externalId),
+                    {
+                      workspaceId: sharedFrom.workspace.id,
+                      worktreeId: sharedFrom.task,
+                    },
+                  ],
+                ],
+          ),
+        ),
+      ),
+    [bootstrapShell?.workspaces],
+  );
   /**
    * The chats that keep a REST conversation binding (CAN-6092), derived in
    * render so no other chat binds before it is known. Null: every chat.
@@ -7610,7 +7639,8 @@ export function useCloudWorkspaces({
         ...(activeBindingKey === '' ? [] : activeBindingKey.split('\n')),
         ...earlyActivatedChatIds,
         ...(routeChatId === undefined ? [] : [cloudChatLocalId(routeChatId)]),
-        // A chat shared with this viewer has no web core thread.
+        // A chat shared with this viewer keeps its binding: no task list
+        // carries it.
         ...(bootstrapShell?.workspaces ?? []).flatMap((workspace) =>
           workspace.chats.flatMap((chat) =>
             chat.sharedFrom === undefined
@@ -7843,6 +7873,30 @@ export function useCloudWorkspaces({
         current[chatId] === 1 ? current : { ...current, [chatId]: 1 },
       );
       requestReload();
+    },
+    [requestReload],
+  );
+  // A recipient's thread was not found (CAN-6924): refetch the listing (data
+  // only, no page reload) and answer whether it still shares the chat, as it
+  // does when the chat's task moved. Only that refetch's rows answer: one
+  // that fails or never lands confirms nothing.
+  const recheckSharedChat = useCallback(
+    async (chatId: string): Promise<boolean> => {
+      const listed = await awaitListedRevision(
+        (waiter) => listingWaitersRef.current.push(waiter),
+        requestReload(),
+        REBUILD_GATE_TIMEOUT_MS,
+      );
+      return (
+        listed &&
+        bootstrapWorkspacesRef.current.some((workspace) =>
+          workspace.chats.some(
+            (chat) =>
+              chat.sharedFrom !== undefined &&
+              cloudChatLocalId(chat.externalId) === chatId,
+          ),
+        )
+      );
     },
     [requestReload],
   );
@@ -8731,13 +8785,15 @@ export function useCloudWorkspaces({
           );
           const connection = webCoreUnlessRefused(webCoreRef.current);
           const target = webCoreChatTarget(shellStateRef.current, chatId);
-          // `chat.set_model` takes no null model: clearing stays on the PATCH.
+          // A null model (the clear) needs `core.chat.update` revision 3.
           const updated: CloudChatModelAnswer | null =
-            answeredIsSelectable && connection !== null && target !== null
+            connection !== null &&
+            target !== null &&
+            (answeredIsSelectable || servesChatModelClear(connection))
               ? await setChatModelOverWebCore(
                   connection,
                   target,
-                  modelDefinitionId,
+                  answeredIsSelectable ? modelDefinitionId : null,
                   answeredHarness,
                 )
               : readChatSummary(
@@ -13108,11 +13164,20 @@ export function useCloudWorkspaces({
         )
           return commandError(commandId, 'cloud chat is busy');
         await awaitChatForks([chatId]);
+        const connection = webCoreUnlessRefused(webCoreRef.current);
+        const target = webCoreChatTarget(shellStateRef.current, chatId);
         try {
           await archiveOptimistically(
             {
               url: `/cloud/chats/${encodeURIComponent(cloudExternalIdOf(chatId))}?scope=tab`,
               method: 'DELETE',
+              ...(connection === null ||
+              target === null ||
+              !servesTabClose(connection)
+                ? {}
+                : {
+                    send: () => closeChatOverWebCore(connection, target, 'tab'),
+                  }),
             },
             [chatId],
             { kind: 'closed-chat', chatId },
@@ -14509,7 +14574,6 @@ export function useCloudWorkspaces({
         (workspace) =>
           workspace.chats.flatMap((chat) =>
             chat.protocolVersion !== undefined &&
-            chat.sharedFrom === undefined &&
             !refusedListedV2.has(cloudChatLocalId(chat.externalId))
               ? [
                   [
@@ -14616,6 +14680,7 @@ export function useCloudWorkspaces({
             ? {}
             : { discoveryOnlyChatIds, onDiscoveredV2: recordDiscoveredV2 }),
           onListedV2Refused: recordRefusedListedV2,
+          onRecheckShare: recheckSharedChat,
           client,
           userMessageIdFor: userMessageIdForV2,
           onSnapshot: onConversationSnapshot,
@@ -14669,6 +14734,7 @@ export function useCloudWorkspaces({
     ownerSharedChatsById:
       enabled && bootstrapShell ? bootstrapShell.ownerSharedChatsById : {},
     isViewerAuthoredRequest,
+    sharedChatScopes: enabled ? sharedChatScopes : {},
     v2ChatIds: enabled
       ? [
           ...new Set([

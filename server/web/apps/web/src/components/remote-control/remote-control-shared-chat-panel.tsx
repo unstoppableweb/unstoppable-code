@@ -1,4 +1,5 @@
 'use client';
+import { useQueuedHeldOn } from '@/components/chat/direct-remote-control-provider';
 import {
   canRestoreComposerDraft,
   createComposerRecoveryStore,
@@ -791,6 +792,7 @@ export function RemoteControlSharedChatPanel({
   const planModeHintStore = usePlanModeHintStore();
   const gitHubStarPromptStore = useGitHubStarPromptStore();
   const capabilities = useWorkspaceCapabilities(workspaceLocalId ?? '');
+  const queuedHeldOn = useQueuedHeldOn();
   const chatWatchers = useMemo(
     () =>
       capabilities.chatWatchers === true
@@ -2182,6 +2184,7 @@ export function RemoteControlSharedChatPanel({
                           ? onCancelQueuedMessage
                           : undefined
                       }
+                      queuedHeldOn={queuedHeldOn}
                       queueActionsEnabled={
                         ownerControlsEnabled && promptingEnabled
                       }

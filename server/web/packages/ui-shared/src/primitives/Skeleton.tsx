@@ -8,8 +8,7 @@ import {
 } from 'react';
 import { Skeleton as MeasuredSkeleton } from 'skullet/react';
 import { Ghost } from 'skullet/internal';
-
-const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+import { useReducedMotion } from '../lib/reduced-motion';
 
 /**
  * Spread onto an element inside a `Skeleton` to draw it as itself while the
@@ -47,29 +46,6 @@ function useMeasurable(): boolean {
   return useSyncExternalStore(
     subscribeNever,
     () => true,
-    () => false,
-  );
-}
-
-const subscribeReducedMotion = (onChange: () => void): (() => void) => {
-  const query =
-    typeof window === 'undefined'
-      ? null
-      : (window.matchMedia?.(REDUCED_MOTION_QUERY) ?? null);
-  query?.addEventListener?.('change', onChange);
-  return () => query?.removeEventListener?.('change', onChange);
-};
-
-/**
- * Whether reduced motion is on, live. skullet reads it only when it draws, so
- * the measured layer is drawn again whenever it changes.
- */
-function useReducedMotion(): boolean {
-  return useSyncExternalStore(
-    subscribeReducedMotion,
-    () =>
-      typeof window !== 'undefined' &&
-      window.matchMedia?.(REDUCED_MOTION_QUERY).matches === true,
     () => false,
   );
 }

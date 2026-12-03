@@ -1,4 +1,4 @@
-import type { ChatStoreState } from '@canopy/app-state';
+import { createChatStore, type ChatStoreState } from '@canopy/app-state';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import { webCoreChatScope } from '@/components/chat/web-core-cloud-chat-thread';
 import type {
@@ -11,12 +11,16 @@ import {
   noteWebCoreCloudChatAutoRouting,
   observeWebCoreCloudChatAgentTasks,
   observeWebCoreCloudChatApprovals,
+  observeWebCoreCloudChatNotFound,
   observeWebCoreCloudChatQuestions,
   observeWebCoreCloudChatRunning,
   observeWebCoreCloudChatSession,
   peekWebCoreCloudChatThread,
   pinWebCoreCloudChatThread,
+  rebindWebCoreCloudChatThread,
+  revokeWebCoreCloudChatThread,
   projectWebCoreCloudChatMessages,
+  releaseUnscopedWebCoreCloudChatThreads,
   retainWebCoreCloudChatThread,
   stopWebCoreCloudChatThread,
   subscribeWebCoreCloudChatThreads,
@@ -541,6 +545,257 @@ function pushStream(): {
     },
   };
 }
+
+describe("a shared chat's recipient on the web core (CAN-6924)", () => {
+  function recording(snapshot?: CanopyCoreRelayLikeReply): ReturnType<
+    typeof fakeConnection
+  > & {
+    readonly events: unknown[];
+    /** The `core.chat.events` revision served from now; 6 names a chat. */
+    readonly serve: (revision: number) => void;
+  } {
+    const connection = fakeConnection();
+    const events: unknown[] = [];
+    const { request, openStream } = connection.invoker;
+    let revision = 6;
+    return Object.assign(connection, {
+      events,
+      serve: (next: number) => {
+        revision = next;
+      },
+      schemaRevision: () => revision,
+      invoker: {
+        ...connection.invoker,
+        request: (method: string, params: Record<string, unknown>) =>
+          method === 'core.chat.snapshot.get' && snapshot !== undefined
+            ? Promise.resolve(snapshot)
+            : request(method, params),
+        openStream: (method: string, params: Record<string, unknown>) => {
+          if (method === 'core.chat.events') events.push(params);
+          return openStream(method, params);
+        },
+      },
+    });
+  }
+
+  it("follows the task feed narrowed to their chat, and the owner's whole task as before", async () => {
+    const recipient = recording();
+    retainWebCoreCloudChatThread(
+      recipient,
+      1,
+      { ...target, recipient: true },
+      fakeStore().store,
+      false,
+    );
+    await flush();
+    expect(recipient.events).toEqual([
+      {
+        scope: { projectId: 'ws-1', worktreeId: 'chat-1', chatId: 'chat-1' },
+        cursor: { daemonEpoch: 'e1', sequence: 3 },
+      },
+    ]);
+    closeAllWebCoreCloudChatThreads();
+
+    const owner = recording();
+    retainWebCoreCloudChatThread(owner, 1, target, fakeStore().store, false);
+    await flush();
+    expect(owner.events).toEqual([
+      {
+        scope: { projectId: 'ws-1', worktreeId: 'chat-1' },
+        cursor: { daemonEpoch: 'e1', sequence: 3 },
+      },
+    ]);
+  });
+
+  it('tells the binding when the web core no longer finds their chat', async () => {
+    const connection = recording({
+      ok: false,
+      error: {
+        kind: 'not_found',
+        message: 'The chat was not found.',
+        retry: { kind: 'never' },
+      },
+    });
+    const notFound = jest.fn();
+    const stop = observeWebCoreCloudChatNotFound(target.key, notFound);
+    retainWebCoreCloudChatThread(
+      connection,
+      1,
+      { ...target, recipient: true },
+      fakeStore().store,
+      false,
+    );
+    await flush();
+    expect(notFound).toHaveBeenCalledTimes(1);
+    expect(connection.events).toEqual([]);
+    stop();
+  });
+
+  it('reads again through a fresh thread once a refused one is rebound, as a confirmed share needs', async () => {
+    let refused = true;
+    const base = recording();
+    const { request } = base.invoker;
+    const connection = Object.assign(base, {
+      invoker: {
+        ...base.invoker,
+        request: (method: string, params: Record<string, unknown>) =>
+          method === 'core.chat.snapshot.get' && refused
+            ? Promise.resolve({
+                ok: false,
+                error: {
+                  kind: 'not_found',
+                  message: 'The chat was not found.',
+                  retry: { kind: 'never' },
+                },
+              })
+            : request(method, params),
+      },
+    });
+    const notFound = jest.fn();
+    const stop = observeWebCoreCloudChatNotFound(target.key, notFound);
+    const shared = { ...target, recipient: true as const };
+    const { store } = fakeStore();
+    const first = retainWebCoreCloudChatThread(
+      connection,
+      1,
+      shared,
+      store,
+      false,
+    );
+    await flush();
+    expect(notFound).toHaveBeenCalledTimes(1);
+    expect(connection.events).toEqual([]);
+    // The recheck found the chat still shared under the same scope.
+    refused = false;
+    const rebound = rebindWebCoreCloudChatThread(target.key, first!);
+    expect(rebound).not.toBeNull();
+    await flush();
+    expect(peekWebCoreCloudChatThread(shared, store)).toBe(rebound);
+    expect(rebound).not.toBe(first);
+    // The fresh thread follows the task feed narrowed to their chat again.
+    expect(connection.events).toEqual([
+      {
+        scope: { projectId: 'ws-1', worktreeId: 'chat-1', chatId: 'chat-1' },
+        cursor: { daemonEpoch: 'e1', sequence: 3 },
+      },
+    ]);
+    expect(notFound).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it('never rebinds through a thread a reconnect already replaced', async () => {
+    const connection = recording();
+    const shared = { ...target, recipient: true as const };
+    const { store } = fakeStore();
+    const refused = retainWebCoreCloudChatThread(
+      connection,
+      1,
+      shared,
+      store,
+      false,
+    );
+    connection.set({ generation: 2 });
+    const replacement = retainWebCoreCloudChatThread(
+      connection,
+      2,
+      shared,
+      store,
+      false,
+    );
+    expect(replacement).not.toBe(refused);
+    expect(rebindWebCoreCloudChatThread(target.key, refused!)).toBeNull();
+    expect(peekWebCoreCloudChatThread(shared, store)).toBe(replacement);
+  });
+
+  it("closes a recipient's thread their binding revoked, and opens none for that chat over the connection again, a reconnect included (CAN-6924)", async () => {
+    const connection = recording();
+    const shared = { ...target, recipient: true as const };
+    const { store } = fakeStore();
+    retainWebCoreCloudChatThread(connection, 1, shared, store, false);
+    await flush();
+    expect(connection.events).toHaveLength(1);
+    revokeWebCoreCloudChatThread(connection, target.key);
+    expect(peekWebCoreCloudChatThread(shared, store)).toBeNull();
+    // The listing row still scopes it: the page keeps asking.
+    expect(
+      retainWebCoreCloudChatThread(connection, 1, shared, store, false),
+    ).toBeNull();
+    connection.set({ generation: 2 });
+    expect(
+      retainWebCoreCloudChatThread(connection, 2, shared, store, false),
+    ).toBeNull();
+    await flush();
+    expect(connection.events).toHaveLength(1);
+    // A new connection (another account generation) reads it again.
+    closeAllWebCoreCloudChatThreads();
+    const next = recording();
+    expect(
+      retainWebCoreCloudChatThread(next, 1, shared, store, false),
+    ).not.toBeNull();
+    await flush();
+    expect(next.events).toHaveLength(1);
+  });
+
+  it('hands the transcript back to REST once their scope goes', async () => {
+    const store = createChatStore({
+      subscribe: (): (() => void) => () => undefined,
+      command: () => Promise.resolve({}),
+    } as never);
+    const shared = { ...target, recipient: true as const };
+    retainWebCoreCloudChatThread(recording(), 1, shared, store, false);
+    await flush();
+    const texts = (): unknown[] =>
+      (store.getState().threads[target.key]?.messages ?? []).map(
+        (message) => message.text,
+      );
+    expect(texts()).toEqual(['From the web core']);
+    // The share list drops the chat, or a reconnect reached revision 5.
+    releaseUnscopedWebCoreCloudChatThreads(() => false);
+    store.getState().hydrate(
+      target.key,
+      [
+        {
+          messageId: 'rest-1',
+          chatId: target.key,
+          role: 'assistant',
+          text: 'From REST',
+          timestamp: 2_000,
+        },
+      ] as never,
+      { replaceMessages: true },
+    );
+    expect(texts()).toEqual(['From REST']);
+    expect(peekWebCoreCloudChatThread(shared, store)).toBeNull();
+  });
+
+  it('names their chat to no older server a reconnect reaches', async () => {
+    const connection = recording();
+    const shared = { ...target, recipient: true as const };
+    const { store } = fakeStore();
+    retainWebCoreCloudChatThread(connection, 1, shared, store, false);
+    await flush();
+    expect(connection.events).toHaveLength(1);
+    const requestsBefore = connection.calls.length;
+    // Reconnected to a server whose task feed takes no chat (revision 5).
+    connection.serve(5);
+    connection.set({ generation: 2 });
+    retainWebCoreCloudChatThread(connection, 2, shared, store, false);
+    await flush();
+    const scopedToChat = (params: unknown): boolean =>
+      typeof params === 'object' &&
+      params !== null &&
+      'scope' in params &&
+      typeof params.scope === 'object' &&
+      params.scope !== null &&
+      'chatId' in params.scope;
+    expect(
+      [
+        ...connection.calls.slice(requestsBefore).map(({ params }) => params),
+        ...connection.events.slice(1),
+      ].filter(scopedToChat),
+    ).toEqual([]);
+  });
+});
 
 describe("an open cloud chat's approval requests from the web core (CAN-6509)", () => {
   function withApprovals(

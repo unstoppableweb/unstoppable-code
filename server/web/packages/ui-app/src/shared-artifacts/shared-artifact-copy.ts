@@ -20,9 +20,10 @@ export const SHARED_ARTIFACT_COPY = {
     'Its link stops working for everyone. Your file or visual isn’t changed.',
   signInTitle: 'Sign in to view this artifact',
   // The page can't tell a team artifact from a missing one, so the sentence
-  // covers both without saying which.
+  // covers both without saying which. Kept to two lines under the empty
+  // state's art.
   signInBody:
-    'This artifact may be shared with a team or organization. Sign in with an account that has access.',
+    'Sign in with an account in a team or organization that has access.',
   signInAction: 'Sign in',
   noAccessTitle: 'You don’t have access to this artifact',
   // One combined state: "not allowed" and "doesn't exist" are
@@ -274,6 +275,7 @@ export const SHARED_ARTIFACT_COPY = {
   autoUpdatePickerEmpty:
     'You haven’t shared any artifacts you can update yet. Share one first, then come back.',
   autoUpdateChooseAnother: 'Choose another artifact',
+  autoUpdateChooseArtifact: 'Choose an artifact',
   autoUpdateTurnOff: 'Turn off',
   autoUpdateOpen: 'Open artifact',
   autoUpdatePublicNotice:
@@ -281,6 +283,10 @@ export const SHARED_ARTIFACT_COPY = {
   autoUpdateStoppedTitle: 'Updates stopped',
   autoUpdateStoppedBody:
     'This automation can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
+  // The old grant can still work if the revoke request did not reach the server.
+  autoUpdateReselectionTitle: 'Updates may still be running',
+  autoUpdateReselectionBody:
+    'Choose the artifact again or turn updates off, then save.',
   autoUpdateOtherAccountTitle: 'Set up under another account',
   autoUpdateOtherAccountBody:
     'Runs can’t update this artifact while you’re signed in to a different account.',
@@ -288,10 +294,18 @@ export const SHARED_ARTIFACT_COPY = {
     'Couldn’t check this artifact right now. Runs will still try to update it.',
   autoUpdateSaveFailed:
     'The automation saved, but it couldn’t be set up to update this artifact. Save again to try again.',
+  // A superseded request discards the submitted choice, so saving alone cannot retry it.
+  autoUpdateChoiceSuperseded:
+    "Couldn't apply the artifact choice because the schedule or workflow changed. Review the saved schedule and choose the artifact again before saving.",
+  // Interrupted replacements leave the previous grant refused until a new choice.
+  autoUpdateReselectAfterFailure:
+    'The automation saved. To finish setting up artifact updates, choose the artifact again and save.',
   autoUpdateWorkflowAgentWritten:
     'The automation saved, but an agent last changed this workflow. Save the workflow yourself, then turn this on again.',
   autoUpdateWorkflowAuthorshipUnreadable:
     'The automation saved, but the app couldn’t tell who last changed this workflow. Save again to try again.',
+  autoUpdateWorkflowAuthorshipReselect:
+    "The automation saved, but the app couldn't tell who last changed this workflow. Choose the artifact again and save.",
   autoUpdateWorkflowSource:
     'Only workflows saved in this app can keep an artifact updated.',
   autoUpdateSignedOut:

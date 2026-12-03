@@ -14,9 +14,10 @@
 //
 // Cursors only order items: each run numbers them from the wall clock, above
 // anything an earlier run sent, and a client never needs one to resume.
-// Access is the `core.chat.events` rule (the task's owner), checked on every
-// run and before every attach; revocation ends the connection's push stream,
-// which aborts the run and its Core read.
+// Access is the chat's VIEW, checked on every run and before every attach;
+// a shared chat's viewer is rechecked before each item, as their
+// `core.chat.events` items are (CAN-6924). Revocation ends the connection's
+// push stream, which aborts the run and its Core read.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -84,6 +85,8 @@ export interface LiveTurn {
 }
 
 export interface LiveChat {
+  /** A shared chat viewer's access recheck, run before each item is sent. */
+  readonly recheck?: () => Promise<boolean>;
   /** The running turn, or null when none runs. */
   turn(): Promise<LiveTurn | null>;
   /**
@@ -98,11 +101,16 @@ export interface LiveChat {
 
 export interface LiveChatSources {
   /**
-   * The chat when the caller owns its task in `scope` (a typed not_found
+   * The chat when the caller may view it in `scope` (a typed not_found
    * otherwise), or null for a conversation v1 chat.
    */
   chat(session: WebCoreSession, scope: LiveChatScope): Promise<LiveChat | null>;
 }
+
+const chatNotFound = (): WebCoreError =>
+  refuse('not_found', 'The chat was not found.', {
+    code: 'core.chat.notFound',
+  });
 
 const conversationV1 = (): WebCoreError =>
   refuse(
@@ -243,6 +251,7 @@ async function* frames(
     stored.data.revision === CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION;
   const { signal } = context;
   let sequence = Math.max(context.from.sequence, Date.now() * 1000);
+  let ready: (() => Promise<void>) | undefined;
   const item = (body: CoreChatLiveEventsItem): WebCoreStreamFrame => {
     sequence += 1;
     const occurredAt = new Date().toISOString();
@@ -251,6 +260,7 @@ async function* frames(
       cursor: { daemonEpoch: CHAT_LIVE_CURSOR_EPOCH, sequence },
       itemId: `live:${String(sequence)}`,
       occurredAt,
+      ...(ready === undefined ? {} : { ready }),
       item: body,
     };
   };
@@ -260,9 +270,16 @@ async function* frames(
     let chat: LiveChat | null;
     let turn: LiveTurn | null;
     try {
-      // Every attach checks ownership again.
+      // Every attach checks access again; a viewer's items, each time.
       chat = await sources.chat(context.session, scope);
       if (chat === null) throw conversationV1();
+      const { recheck } = chat;
+      ready =
+        recheck === undefined
+          ? undefined
+          : async (): Promise<void> => {
+              if (!(await recheck())) throw chatNotFound();
+            };
       turn = await chat.turn();
     } catch (error) {
       pauseUnlessRefused(error);
@@ -665,7 +682,10 @@ function readTurn(
   };
 }
 
-/** Cloud chats, read as `core.chat.events` reads them: the task's owner only. */
+/**
+ * Cloud chats, read as `core.chat.events` reads them: by their owner or a
+ * recipient.
+ */
 export const CLOUD_CHAT_LIVE: LiveChatSources = {
   async chat(session, scope) {
     const [
@@ -674,12 +694,14 @@ export const CLOUD_CHAT_LIVE: LiveChatSources = {
       { loadOwnedConversationSnapshot },
       { conversationRouteError },
       { isCloudAgentTasksEnabledForChat },
+      { chatViewerRecheck },
     ] = await Promise.all([
       import('@/lib/web-core/chat'),
       import('@/lib/agentic-core/core-facade'),
       import('@/lib/cloud/cloud-conversation-service'),
       import('@/lib/cloud/conversation-route-error'),
       import('@/lib/feature-flags/cloud-agent-tasks'),
+      import('@/lib/web-core/events'),
     ]);
     const { chat, actor } = await chatInScope(
       session,
@@ -687,15 +709,11 @@ export const CLOUD_CHAT_LIVE: LiveChatSources = {
       scope.chatId,
       'VIEW',
     );
-    // A shared chat's viewer gets no task stream from core.chat.events, so
-    // none here either.
-    if (!actor.isOwner)
-      throw refuse('not_found', 'The chat was not found.', {
-        code: 'core.chat.notFound',
-      });
     if (chat.protocolVersion !== 2) return null;
     const agentTasks = await isCloudAgentTasksEnabledForChat(chat);
+    const recheck = await chatViewerRecheck(session, actor);
     return {
+      ...(recheck === null ? {} : { recheck }),
       async turn() {
         const { snapshot } = await loadOwnedConversationSnapshot(chat, {
           limit: 1,
@@ -718,10 +736,7 @@ export const CLOUD_CHAT_LIVE: LiveChatSources = {
           return response.body;
         } catch (error) {
           if (!(error instanceof CoreApiError)) return null;
-          if (error.status === 404)
-            throw refuse('not_found', 'The chat was not found.', {
-              code: 'core.chat.notFound',
-            });
+          if (error.status === 404) throw chatNotFound();
           if (error.status === 429 || error.status >= 500) return null;
           throw refuse('internal', 'The chat event stream was refused.');
         }

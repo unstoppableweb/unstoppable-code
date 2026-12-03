@@ -73,6 +73,9 @@ import {
   saveWorkspaceSettingsOverWebCore,
   savesWorkspaceSettingsOverWebCore,
   setChatAutoModelOverWebCore,
+  closeChatOverWebCore,
+  servesChatModelClear,
+  servesTabClose,
   setChatModelOverWebCore,
   SETUP_EARLY_READ_MS,
   stopSetupOverWebCore,
@@ -199,6 +202,10 @@ let modelAnswer: unknown;
 let capabilitiesAnswer: unknown;
 /** The connection advertises core.chat.update's revision 2 (CAN-6092). */
 let advertiseUpdateRevision = true;
+/** The `core.chat.update` revision advertised; 3 serves the model clear. */
+let updateRevision = 2;
+/** Whether `core.chat.delete` revision 2, the tab-scoped close, is advertised. */
+let advertiseDeleteRevision = false;
 /** The chat's state as `core.chat.turn.cancel` answers it. */
 let cancelState = 'running';
 /** `core.chat.turn.cancel`'s fields beyond the chat, as a withdrawal's. */
@@ -355,6 +362,13 @@ function open({ down = false } = {}): WebCoreConnection {
               ? {}
               : { capabilities: capabilitiesAnswer }),
           })(params),
+        'core.chat.delete': (params: Record<string, unknown>) =>
+          handler('core.chat.delete', {
+            commandId: params.commandId,
+            revision: 0,
+            outcome: 'applied',
+            entityId: CHAT,
+          })(params),
         'core.chat.turn.cancel': (params: Record<string, unknown>) =>
           handler('core.chat.turn.cancel', {
             chatId: CHAT,
@@ -482,6 +496,7 @@ function open({ down = false } = {}): WebCoreConnection {
             'worker.script.execute',
             'worker.script.execution.cancel',
             'core.chat.update',
+            'core.chat.delete',
             'core.chat.create',
             'core.chat.fork',
             'core.chat.turn.cancel',
@@ -504,7 +519,10 @@ function open({ down = false } = {}): WebCoreConnection {
           events: [],
           streams: [],
           schemaRevisions: {
-            ...(advertiseUpdateRevision ? { 'core.chat.update': 2 } : {}),
+            ...(advertiseUpdateRevision
+              ? { 'core.chat.update': updateRevision }
+              : {}),
+            ...(advertiseDeleteRevision ? { 'core.chat.delete': 2 } : {}),
             ...(advertiseForkRevision ? { 'core.chat.fork': 2 } : {}),
             ...(advertiseCreateRevision ? { 'core.chat.create': 2 } : {}),
             ...(advertiseSendRevision
@@ -591,6 +609,8 @@ beforeEach(() => {
   modelAnswer = undefined;
   capabilitiesAnswer = undefined;
   advertiseUpdateRevision = true;
+  updateRevision = 2;
+  advertiseDeleteRevision = false;
   cancelState = 'running';
   cancelAnswer = {};
   worktreeGetFails = false;
@@ -1144,6 +1164,70 @@ describe("a cloud chat's Stop and model over the web core (CAN-6092)", () => {
             tabId: CHAT,
             model: 'gateway-row-1',
             providerType: 'codex',
+          },
+        },
+      },
+    ]);
+  });
+
+  it("clears the chat's model with a null model at revision 3, served only where advertised (CAN-6924)", async () => {
+    const before = open();
+    await reach(before, 'online');
+    expect(servesChatModelClear(before)).toBe(false);
+    updateRevision = 3;
+    const owner = open();
+    await reach(owner, 'online');
+    expect(servesChatModelClear(owner)).toBe(true);
+    modelAnswer = { id: null, thinkingLevel: null };
+    await expect(
+      setChatModelOverWebCore(owner, target, null, undefined),
+    ).resolves.toEqual({ modelDefinitionId: null, thinkingLevel: null });
+    expect(calls).toEqual([
+      {
+        method: 'core.chat.update',
+        params: {
+          projectId: PROJECT,
+          worktreeId: TASK,
+          commandId: expect.any(String),
+          _meta: { idempotencyKey: expect.any(String) },
+          revision: 3,
+          action: {
+            type: 'chat.set_model',
+            tabId: CHAT,
+            model: null,
+            providerType: 'claude',
+          },
+        },
+      },
+    ]);
+  });
+
+  it("closes one tab of a task with a tab-scoped close at revision 2, served only where advertised, as the REST DELETE's scope=tab does (CAN-6924)", async () => {
+    const before = open();
+    await reach(before, 'online');
+    expect(servesTabClose(before)).toBe(false);
+    advertiseDeleteRevision = true;
+    const owner = open();
+    await reach(owner, 'online');
+    expect(servesTabClose(owner)).toBe(true);
+    await expect(closeChatOverWebCore(owner, target, 'tab')).resolves.toEqual({
+      body: expect.objectContaining({ outcome: 'applied' }),
+      retryAfterSeconds: null,
+    });
+    expect(calls).toEqual([
+      {
+        method: 'core.chat.delete',
+        params: {
+          projectId: PROJECT,
+          worktreeId: TASK,
+          commandId: expect.any(String),
+          _meta: { idempotencyKey: expect.any(String) },
+          revision: 2,
+          action: {
+            type: 'chat.close_tab',
+            tabId: CHAT,
+            mode: 'archive',
+            scope: 'tab',
           },
         },
       },
@@ -2303,6 +2387,30 @@ describe("a cloud chat's queued messages over the web core (CAN-6092)", () => {
       }),
     ).toBeNull();
     expect(calls).toEqual([]);
+  });
+
+  it("reads an uncoded queue refusal with REST's generic copy, keeping a coded one's text (CAN-6924)", async () => {
+    const owner = open();
+    await reach(owner, 'online');
+    refusal = {
+      kind: 'failed_precondition',
+      message: 'core: queue store write failed (raw)',
+      retry: { kind: 'never' },
+    };
+    await expect(command(owner, 'cancel')).rejects.toMatchObject({
+      name: 'ConversationTransportError',
+      message: GENERIC_FAILURE_MESSAGE,
+      status: 409,
+    });
+    refusal = {
+      ...refusal,
+      message: 'This chat is archived.',
+      details: { cloudCode: 'CHAT_ARCHIVED' },
+    };
+    await expect(command(owner, 'cancel')).rejects.toMatchObject({
+      message: 'This chat is archived.',
+      code: 'CHAT_ARCHIVED',
+    });
   });
 
   it('reads a moved queue as a recovery, so the binding reads it again', async () => {

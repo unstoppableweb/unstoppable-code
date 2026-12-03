@@ -80,7 +80,8 @@ function WorkspaceFilesBody({
   onOpenPreview,
   onCountChange,
 }: RemoteControlWorkspaceFilesSectionProps): JSX.Element {
-  // Uploads and removals go over the web core when it is connected (CAN-6108).
+  // The list, uploads and removals go over the web core when it is connected
+  // (CAN-6108, CAN-6924).
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const [rows, setRows] = useState<readonly CloudWorkspaceFile[]>([]);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -109,6 +110,7 @@ function WorkspaceFilesBody({
     void listCloudWorkspaceFiles({
       workspaceId: workspaceLocalId,
       signal: controller.signal,
+      webCore,
     })
       .then((result) => {
         if (controller.signal.aborted) return;
@@ -124,7 +126,7 @@ function WorkspaceFilesBody({
     return (): void => {
       controller.abort();
     };
-  }, [workspaceLocalId, revision, attempt, onCountChange]);
+  }, [workspaceLocalId, revision, attempt, onCountChange, webCore]);
   useEffect(() => {
     const visible = (): void => {
       if (document.visibilityState === 'visible')

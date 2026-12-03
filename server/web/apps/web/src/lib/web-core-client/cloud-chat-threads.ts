@@ -40,6 +40,7 @@ import {
 import { parseAgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
   CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+  CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
   type CoreChatQueueEntry,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -166,6 +167,74 @@ export function closeAllWebCoreCloudChatThreads(): void {
   if (open.length > 0) changed();
 }
 
+/**
+ * Closes the threads of shared chats whose recipient scope went (CAN-6924):
+ * the share left the listing, or a reconnect reached a server below
+ * revision 6. Closing hands the transcript back before REST hydrates it.
+ */
+export function releaseUnscopedWebCoreCloudChatThreads(
+  scoped: (chatKey: string) => boolean,
+): void {
+  let released = false;
+  for (const [key, { thread }] of threads) {
+    if (thread.target.recipient !== true || scoped(key)) continue;
+    threads.delete(key);
+    thread.close();
+    released = true;
+  }
+  if (released) changed();
+}
+
+/** Recipients' chats a binding revoked over each connection (CAN-6924). */
+const revokedRecipients = new WeakMap<WebCoreConnection, Set<string>>();
+
+/**
+ * Closes a recipient's thread whose share their binding revoked (CAN-6924),
+ * and opens none for that chat over `connection` again, reconnects included:
+ * the stale listing row still scopes it until the page reloads its listing.
+ */
+export function revokeWebCoreCloudChatThread(
+  connection: WebCoreConnection,
+  chatKey: string,
+): void {
+  const revoked = revokedRecipients.get(connection) ?? new Set<string>();
+  revokedRecipients.set(connection, revoked.add(chatKey));
+  const entry = threads.get(chatKey);
+  if (entry?.thread.target.recipient !== true) return;
+  threads.delete(chatKey);
+  entry.thread.close();
+  changed();
+}
+
+/**
+ * Binds `chatKey`'s thread afresh over the connection it is on (CAN-6924): a
+ * recipient's thread refused as not found reads nothing more, so a share the
+ * recheck confirms needs a new one. Only while `refused` is still the chat's
+ * thread: one a reconnect replaced stays as it is. Returns the new thread.
+ */
+export function rebindWebCoreCloudChatThread(
+  chatKey: string,
+  refused: object,
+): CloudChatThread | null {
+  const entry = threads.get(chatKey);
+  if (entry === undefined || entry.thread !== refused || boundTo === null)
+    return null;
+  return retainWebCoreCloudChatThread(
+    boundTo.connection,
+    boundTo.generation,
+    entry.thread.target,
+    entry.store,
+    true,
+  );
+}
+
+/** `chatKey`'s bound thread, or null (CAN-6924). */
+export function currentWebCoreCloudChatThread(
+  chatKey: string,
+): CloudChatThread | null {
+  return threads.get(chatKey)?.thread ?? null;
+}
+
 /** `target`'s bound thread, without binding one: a hidden pane's view. */
 export function peekWebCoreCloudChatThread(
   target: CloudChatThreadTarget,
@@ -196,7 +265,8 @@ export function noteWebCoreCloudChatAutoRouting(
 
 /**
  * The thread for `target` over `connection`'s `generation`, bound once and
- * kept in a small LRU; null unless the connection is online. A new generation
+ * kept in a small LRU; null unless the connection is online (and, for a
+ * recipient, serves chat-scoped events). A new generation
  * rebinds every thread, and `reread` (the store evicted the transcript)
  * rebinds this one, so each re-reads its authoritative transcript. Threads
  * close as soon as the connection leaves online or reconnects.
@@ -232,8 +302,20 @@ export function retainWebCoreCloudChatThread(
     if (entry !== undefined) threads.set(target.key, entry);
     return existing;
   }
-  threads.get(target.key)?.thread.close();
+  const previous = threads.get(target.key);
+  previous?.thread.close();
   threads.delete(target.key);
+  // A recipient's reads name their chat, which an older server refuses: none
+  // opens there, and the page moves its binding to REST (CAN-6924).
+  if (
+    target.recipient === true &&
+    ((connection.schemaRevision?.('core.chat.events') ?? 1) <
+      CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION ||
+      revokedRecipients.get(connection)?.has(target.key) === true)
+  ) {
+    if (previous !== undefined) changed();
+    return null;
+  }
   const thread = bindCloudChatThread({
     invoker: connection.invoker,
     target,
@@ -451,6 +533,42 @@ export function rereadWebCoreCloudChatConversation(
   );
 }
 
+/**
+ * A page of `chatKey`'s v2 conversation over the web core (CAN-6924): the
+ * snapshot without a cursor, an older history page with one, each the body
+ * REST answers. Null without a thread, on a connection that serves no paging,
+ * or when the read fails (a single message too large among them), so the
+ * caller reads that page over REST.
+ */
+export async function readWebCoreCloudChatConversationPage(
+  chatKey: string,
+  cursor?: string,
+): Promise<unknown> {
+  const thread = threads.get(chatKey)?.thread;
+  const connection = boundTo?.connection;
+  if (
+    thread === undefined ||
+    connection === undefined ||
+    connection.serves?.('core.chat.conversation.page') !== true
+  )
+    return null;
+  const { workspaceId, worktreeId, chatId } = thread.target;
+  const reply = await connection.invoker.request(
+    'core.chat.conversation.page',
+    {
+      scope: { workspaceId, worktreeId },
+      chatId,
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+  );
+  return reply.ok &&
+    typeof reply.value === 'object' &&
+    reply.value !== null &&
+    'page' in reply.value
+    ? reply.value.page
+    : null;
+}
+
 /** Reads the queue of the chat's thread (by its external id) again. */
 export function refreshWebCoreCloudChatQueue(chatId: string): void {
   for (const { thread } of threads.values())
@@ -589,6 +707,24 @@ export function observeWebCoreCloudChatSession(
       if (session !== undefined) report(session);
     },
     () => report(null),
+  );
+}
+
+/**
+ * Calls `onNotFound` with the thread's scope, and the thread, when
+ * `chatKey`'s thread is refused as not found.
+ */
+export function observeWebCoreCloudChatNotFound(
+  chatKey: string,
+  onNotFound: (scope: string, thread: CloudChatThread) => void,
+): () => void {
+  return followThreadEvents(chatKey, (thread) =>
+    thread.subscribeNotFound(() =>
+      onNotFound(
+        `${thread.target.workspaceId}/${thread.target.worktreeId}`,
+        thread,
+      ),
+    ),
   );
 }
 

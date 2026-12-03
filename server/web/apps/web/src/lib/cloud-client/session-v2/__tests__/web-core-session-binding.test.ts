@@ -13,6 +13,11 @@ import {
 } from '@/components/chat/conversation-v2-host-commands';
 import { CloudRequestError } from '@/components/chat/cloud-request-error';
 import {
+  awaitListedRevision,
+  settleListingWaiters,
+  type ListingWaiter,
+} from '@/components/chat/listing-waiters';
+import {
   ConversationTransportError,
   type ConversationBinding,
   type ConversationStreamSink,
@@ -136,6 +141,10 @@ interface HarnessOptions {
   readonly hydration?: () => Promise<void>;
   /** Replaces the page's continuation (which rediscovers at once). */
   readonly continueSession?: (sourceSessionId: string) => Promise<void>;
+  /** A shared chat's recipient: a not-found revokes it (CAN-6924). */
+  readonly recipient?: boolean;
+  /** The page's answer: does its refreshed listing still share the chat? */
+  readonly recheckShare?: () => Promise<boolean>;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -155,6 +164,13 @@ function harness(options: HarnessOptions = {}) {
   let stateVersion = 0;
   let sessionListener: ((session: CloudChatSession | null) => void) | null =
     null;
+  let notFoundListener: ((scope: string, thread: object) => void) | null = null;
+  /** The chat's current web core thread, as the registry holds it. */
+  let thread: object = {};
+  const revoke = jest.fn();
+  const rebind = jest.fn((refused: object): object | null =>
+    refused === thread ? (thread = {}) : null,
+  );
   const pendingSends: (() => void)[] = [];
   const sends: string[] = [];
   const sendInputs: { readonly deliveryRetry?: boolean }[] = [];
@@ -256,6 +272,10 @@ function harness(options: HarnessOptions = {}) {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     createTransport: () => transport as unknown as ConversationV2Transport,
     queueRoute,
+    ...(options.recipient === true ? { notFoundMeansRevoked: true } : {}),
+    ...(options.recheckShare === undefined
+      ? {}
+      : { recheckShare: options.recheckShare }),
     // As the page does: Core continues the chat on a new session, then the
     // binding rediscovers it.
     continueSession: async (sourceSessionId) => {
@@ -274,6 +294,15 @@ function harness(options: HarnessOptions = {}) {
         };
       },
       refresh: () => undefined,
+      current: () => thread,
+      rebind,
+      revoke,
+      notFound: (listener) => {
+        notFoundListener = listener;
+        return () => {
+          notFoundListener = null;
+        };
+      },
     },
   });
   resources.push(resource);
@@ -297,6 +326,18 @@ function harness(options: HarnessOptions = {}) {
         session === null ? null : { activeTurnId: null, ...session },
       ),
     accept: () => pendingSends.shift()?.(),
+    /** The thread (the current one unless named), under `scope`, is refused as not found. */
+    lose: (scope = 'ws-1/task-1', refused: object = thread) =>
+      notFoundListener?.(scope, refused),
+    /** A reconnect binds a fresh thread; returns the replaced one. */
+    replace: (): object => {
+      const replaced = thread;
+      thread = {};
+      return replaced;
+    },
+    /** Rebinds of the chat's web core thread. */
+    rebind,
+    revoke,
   };
 }
 
@@ -366,6 +407,194 @@ describe("an open cloud chat's store bound from its web core thread (CAN-6509)",
       );
     },
   );
+
+  it("revokes a shared chat's recipient whose thread the web core no longer finds, and nobody else's (CAN-6924)", async () => {
+    for (const recipient of [true, false]) {
+      const h = harness({ recipient });
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await h.resource.open();
+      await flush();
+      expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+      h.lose();
+      await flush();
+      expect(h.resource.getSnapshot().hostStatus).toBe(
+        recipient ? 'revoked' : 'ready',
+      );
+      // Revoked stays revoked: a later open reads nothing.
+      if (recipient) {
+        await h.resource.open();
+        expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
+        expect(h.calls).toEqual(['adopt session-1', 'snapshot']);
+      }
+    }
+  });
+
+  it("keeps a recipient whose chat's task moved, as the refreshed listing still shares it, and revokes one it no longer does (CAN-6924)", async () => {
+    for (const shared of [true, false]) {
+      const recheckShare = jest.fn(async () => shared);
+      const h = harness({ recipient: true, recheckShare });
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await h.resource.open();
+      await flush();
+      // The task's root closed: its surviving tabs moved to a new task.
+      h.lose();
+      await flush();
+      expect(recheckShare).toHaveBeenCalledTimes(1);
+      expect(h.resource.getSnapshot().hostStatus).toBe(
+        shared ? 'ready' : 'revoked',
+      );
+      // Its account generation stays usable: the chat opens again.
+      await h.resource.open();
+      await flush();
+      expect(h.resource.getSnapshot().hostStatus).toBe(
+        shared ? 'ready' : 'revoked',
+      );
+    }
+  });
+
+  it('hears a refusal only once opened, so a binding built in a render React dropped never rechecks (CAN-6924)', async () => {
+    const recheckShare = jest.fn(async () => true);
+    const h = harness({ recipient: true, recheckShare });
+    h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+    // Built, as a render does, and never opened: Strict Mode's second render.
+    h.lose();
+    await flush();
+    expect(recheckShare).not.toHaveBeenCalled();
+    expect(h.rebind).not.toHaveBeenCalled();
+    // The committed binding opens, and a refusal is rechecked once.
+    await h.resource.open();
+    await flush();
+    h.lose();
+    await flush();
+    expect(recheckShare).toHaveBeenCalledTimes(1);
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+  });
+
+  it("closes a recipient's thread once their share is revoked, and keeps it when the recheck confirms it (CAN-6924)", async () => {
+    for (const shared of [false, true]) {
+      const h = harness({
+        recipient: true,
+        recheckShare: jest.fn(async () => shared),
+      });
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await h.resource.open();
+      await flush();
+      h.lose();
+      await flush();
+      expect(h.revoke).toHaveBeenCalledTimes(shared ? 0 : 1);
+      // A later refusal of a revoked binding closes nothing more.
+      if (!shared) {
+        h.lose();
+        await flush();
+        expect(h.revoke).toHaveBeenCalledTimes(1);
+      }
+      expect(h.resource.getSnapshot().hostStatus).toBe(
+        shared ? 'ready' : 'revoked',
+      );
+    }
+  });
+
+  it('revokes a recipient when the listing refresh after their not_found fails or never lands, whatever the earlier listing said (CAN-6924)', async () => {
+    for (const outcome of ['failed', 'timed out'] as const) {
+      const waiters: ListingWaiter[] = [];
+      // The rows from before the refresh still list the chat as shared.
+      const listedBefore = true;
+      const recheckShare = jest.fn(
+        async () =>
+          (await awaitListedRevision(
+            (waiter) => waiters.push(waiter),
+            1,
+            20,
+          )) && listedBefore,
+      );
+      const h = harness({ recipient: true, recheckShare });
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await h.resource.open();
+      await flush();
+      h.lose();
+      await flush();
+      if (outcome === 'failed') settleListingWaiters(waiters, 1, false);
+      else await new Promise((resolve) => setTimeout(resolve, 30));
+      await flush();
+      expect(recheckShare).toHaveBeenCalledTimes(1);
+      expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
+    }
+  });
+
+  it('rechecks a recipient once per scope, rebinding their refused thread when still shared, so a server that keeps refusing it revokes it (CAN-6924)', async () => {
+    const recheckShare = jest.fn(async () => true);
+    const h = harness({ recipient: true, recheckShare });
+    h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+    await h.resource.open();
+    await flush();
+    h.lose('ws-1/task-1');
+    await flush();
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+    // Still shared under the same scope: a fresh thread, or the feed stays dead.
+    expect(h.rebind).toHaveBeenCalledTimes(1);
+    // Refused again under the scope the recheck kept it listed in.
+    h.lose('ws-1/task-1');
+    await flush();
+    expect(recheckShare).toHaveBeenCalledTimes(1);
+    expect(h.rebind).toHaveBeenCalledTimes(1);
+    expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
+  });
+
+  it('drops a share recheck whose thread a reconnect replaced: a late refusal never revokes, a late confirmation never rebinds (CAN-6924)', async () => {
+    for (const outcome of ['refused', 'failed', 'confirmed'] as const) {
+      let settle = (): void => undefined;
+      const recheckShare = jest.fn(
+        () =>
+          new Promise<boolean>((resolve, reject) => {
+            settle = () =>
+              outcome === 'failed'
+                ? reject(new Error('The listing read failed.'))
+                : resolve(outcome === 'confirmed');
+          }),
+      );
+      const h = harness({ recipient: true, recheckShare });
+      h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+      await h.resource.open();
+      await flush();
+      h.lose();
+      await flush();
+      // A reconnect binds a healthy thread while the listing refresh runs.
+      h.replace();
+      settle();
+      await flush();
+      expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+      expect(h.rebind).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rechecks a replacement refused while the old thread's recheck is pending, and drops the old result (CAN-6924)", async () => {
+    const settles: ((shared: boolean) => void)[] = [];
+    const recheckShare = jest.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settles.push(resolve);
+        }),
+    );
+    const h = harness({ recipient: true, recheckShare });
+    h.name({ sessionId: 'session-1', runtimeStatus: 'idle' });
+    await h.resource.open();
+    await flush();
+    h.lose();
+    await flush();
+    h.replace();
+    // The replacement is refused under the same scope before the old recheck lands.
+    h.lose();
+    await flush();
+    expect(recheckShare).toHaveBeenCalledTimes(2);
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+    settles[0]?.(false);
+    await flush();
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+    settles[1]?.(true);
+    await flush();
+    expect(h.rebind).toHaveBeenCalledTimes(1);
+    expect(h.resource.getSnapshot().hostStatus).toBe('ready');
+  });
 
   it('binds from the named session with no REST discovery or stream, reads its snapshot, and sends over the web core', async () => {
     const h = harness();

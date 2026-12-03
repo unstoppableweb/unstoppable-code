@@ -11,6 +11,7 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
+import { BotIdSchema } from '../bots/record';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -83,6 +84,12 @@ export const MemorySearchResultSchema = z.strictObject({
   hits: z.array(
     z.strictObject({
       memory: MemoryScopeKindSchema,
+      /**
+       * The project a `workspace` hit came from when it is not the calling
+       * chat's own: a project the calling Bot is pinned to (BOTS-25 phase 03,
+       * D29). Read it back with `core.memory.entry.get` and this `projectId`.
+       */
+      projectId: ID.optional(),
       fileKey: FileKeySchema,
       heading: z.string().nullable(),
       snippet: z.string().max(8192),
@@ -94,6 +101,12 @@ export type MemorySearchResult = z.output<typeof MemorySearchResultSchema>;
 export const MemoryEntryGetParamsSchema = z.strictObject({
   scope: CallerScopeSchema,
   memory: MemoryScopeKindSchema,
+  /**
+   * Another project's memory to read, with `memory: workspace`: only a project
+   * the calling Bot is pinned to now, read-only (BOTS-25 phase 03, D29). Only
+   * the desktop serves it; the web core refuses it.
+   */
+  projectId: ID.optional(),
   fileKey: FileKeySchema,
   cursor: z.string().min(1).max(4096).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -107,6 +120,23 @@ export const MemoryEntryGetResultSchema = z.strictObject({
 });
 
 export type MemoryEntryGetResult = z.output<typeof MemoryEntryGetResultSchema>;
+
+/**
+ * The memory scopes beyond user and project memory that the person can browse
+ * on this computer: each Bot's memory while the `bots` experiment is on, none
+ * while it is off (BOTS-25 phase 03). Bot IDs only; names come from the Bot
+ * identity directory.
+ */
+export const MemoryScopesListParamsSchema = z.strictObject({
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export const MemoryScopesListResultSchema = z.strictObject({
+  botIds: z.array(BotIdSchema),
+});
+export type MemoryScopesListResult = z.output<
+  typeof MemoryScopesListResultSchema
+>;
 
 /** Agent history access always names the calling chat, never a search target. */
 const ChatHistoryCallerScopeSchema = CanopyWorkspaceScopeSchema.extend({
@@ -230,6 +260,16 @@ export const CORE_MEMORY_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
       ...POLICY_CODES,
       'core.memory.entry.notFound',
     ]),
+  }),
+  // Desktop only, for the memory Explorer; not agent-facing. The web core
+  // answers capability_unavailable (BOTS-25 phase 03).
+  'core.memory.scopes.list': defineCanopyQuery({
+    ...BASE,
+    idempotency: 'inherent',
+    requiredGrants: [MEMORY_GRANTS.read],
+    params: MemoryScopesListParamsSchema,
+    result: MemoryScopesListResultSchema,
+    error: inherentOperationErrorSchema(['core.memory.policyUnavailable']),
   }),
 });
 

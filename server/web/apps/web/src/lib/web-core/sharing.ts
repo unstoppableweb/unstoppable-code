@@ -5,6 +5,8 @@ import {
   type SharedByMeChat,
   type SharedChatListParams,
   type SharedWithMeChat,
+  type SharedWithMeChatListParams,
+  SHARED_WITH_ME_TASK_REVISION,
 } from '@canopy/protocol/canopy-core';
 import type { SharedContainerSummary } from '@canopy/protocol/shared-containers';
 import { decodeKeysetCursor } from '@/lib/pagination/keyset-cursor';
@@ -112,7 +114,7 @@ async function policyAllowsSharedItems(
 
 async function sharedWithMe(
   session: WebCoreSession,
-  params: SharedChatListParams,
+  params: SharedWithMeChatListParams,
 ): Promise<{ chats: SharedWithMeChat[]; nextCursor: string | null }> {
   const options = listOptions(params);
   if (session.user.status !== 'ACTIVE') {
@@ -151,6 +153,7 @@ async function sharedWithMe(
         externalId: true,
         coreAgentSessionId: true,
         protocolVersion: true,
+        taskChatExternalId: true,
       },
     }),
   ]);
@@ -173,6 +176,11 @@ async function sharedWithMe(
         },
         ...(summary.cloudWorkspace
           ? { workspace: { ...summary.cloudWorkspace } }
+          : {}),
+        // The scope the recipient's chat operations name (CAN-6924).
+        ...(params.revision === SHARED_WITH_ME_TASK_REVISION &&
+        chat !== undefined
+          ? { worktreeId: chat.taskChatExternalId ?? chat.externalId }
           : {}),
         // Core writes the session ID once it provisions the chat.
         sessionId: chat?.coreAgentSessionId ? chat.coreAgentSessionId : null,

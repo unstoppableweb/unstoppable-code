@@ -5,11 +5,17 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
 } from 'react';
+import { CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION } from '@canopy/protocol/canopy-core';
 import { useChatStore, useChatStoreApi } from '@canopy/app-state';
-import type { CloudChatThread } from '@canopy/app-state/core-cowork';
+import type {
+  CloudChatThread,
+  CloudChatThreadTarget,
+} from '@canopy/app-state/core-cowork';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import {
   cloudExternalIdOf,
@@ -20,16 +26,22 @@ import {
   peekWebCoreCloudChatThread,
   keepWebCoreCloudChatThread,
   pinWebCoreCloudChatThread,
+  releaseUnscopedWebCoreCloudChatThreads,
   retainWebCoreCloudChatThread,
   subscribeWebCoreCloudChatThreads,
   webCoreCloudChatThreadsVersion,
 } from '@/lib/web-core-client/cloud-chat-threads';
-import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import {
+  webCoreSettled,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 
 interface WebCoreChatScope {
   readonly workspaceId: string;
   /** The chat's task: its root chat, as the web core scopes chats. */
   readonly worktreeId: string;
+  /** A chat shared with this viewer: its reads name it (CAN-6924). */
+  readonly recipient?: true;
 }
 
 /** Cloud chats whose transcript the web core serves (CAN-6092). */
@@ -37,6 +49,11 @@ export interface WebCoreCloudChats {
   readonly connection: WebCoreConnection;
   /** The chat's ids on the web core, or null while it stays on REST. */
   scopeFor(chatId: string): WebCoreChatScope | null;
+  /**
+   * True until it is known whether shared chats' recipients read over this
+   * connection; their bindings wait, so none opens on REST first (CAN-6924).
+   */
+  readonly recipientsPending?: boolean;
 }
 
 export const WebCoreCloudChatsContext = createContext<WebCoreCloudChats | null>(
@@ -54,8 +71,8 @@ export function webCoreChatScope(
     summary.worktreeLocalId === undefined
   )
     return null;
-  // A chat shared with this viewer lists under a synthetic project the web
-  // core cannot resolve; it stays on REST until CAN-6046.
+  // A chat shared with this viewer lists under a synthetic project: its
+  // scope is the listing's (useWebCoreCloudChats), never the shell's.
   const workspace = state.workspaces.find(
     (each) => each.localId === summary.workspaceLocalId,
   );
@@ -102,30 +119,90 @@ export function useWebCoreCloudChats(
   connection: WebCoreConnection | null,
   shellState: RemoteControlSessionShellState | null,
   v2ChatIds: readonly string[],
+  sharedChatScopes: Readonly<
+    Record<
+      string,
+      { readonly workspaceId: string; readonly worktreeId: string }
+    >
+  >,
 ): WebCoreCloudChats | null {
   useEffect(() => closeAllWebCoreCloudChatThreads, [connection]);
-  // Conversation v1 chats have no web core transcript (CAN-6096).
+  // A shared chat's recipient reads it once the web core takes a task scope
+  // that names it (CAN-6924); decided again on each online generation, as a
+  // reconnect may reach an older server, and kept while a later one connects.
+  const { state, generation } = useConnectionSnapshot(connection);
+  const [decision, setDecision] = useState<{
+    readonly connection: WebCoreConnection;
+    readonly generation: number;
+    readonly narrows: boolean;
+  } | null>(null);
+  if (
+    connection !== null &&
+    state === 'online' &&
+    (decision?.connection !== connection || decision.generation !== generation)
+  )
+    setDecision({
+      connection,
+      generation,
+      narrows:
+        (connection.schemaRevision?.('core.chat.events') ?? 1) >=
+        CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
+    });
+  const decided = decision?.connection === connection ? decision : null;
+  const narrows = decided?.narrows === true;
+  // Undecided until the connection's first online generation, or until it
+  // settles otherwise (closed, failed for good). While it retries, recipients
+  // wait as owners' v2 chats do.
+  const recipientsPending =
+    connection !== null &&
+    decided === null &&
+    !webCoreSettled(connection.getSnapshot());
+  // Conversation v1 chats have no web core transcript (CAN-6096); a shared
+  // chat is listed only as v2.
   const signature =
     connection === null || shellState === null
       ? ''
-      : v2ChatIds
-          .flatMap((chatId) => {
+      : [
+          ...v2ChatIds.flatMap((chatId) => {
             const scope = webCoreChatScope(shellState, chatId);
             return scope === null
               ? []
               : [[chatId, scope.workspaceId, scope.worktreeId].join(FIELD)];
-          })
-          .join(ENTRY);
-  return useMemo(() => {
+          }),
+          ...(narrows
+            ? Object.entries(sharedChatScopes).map(([chatId, scope]) =>
+                [chatId, scope.workspaceId, scope.worktreeId, 'recipient'].join(
+                  FIELD,
+                ),
+              )
+            : []),
+        ].join(ENTRY);
+  const chats = useMemo((): WebCoreCloudChats | null => {
     if (connection === null) return null;
     const scopes = new Map<string, WebCoreChatScope>();
     for (const entry of signature === '' ? [] : signature.split(ENTRY)) {
-      const [chatId = '', workspaceId = '', worktreeId = ''] =
+      const [chatId = '', workspaceId = '', worktreeId = '', recipient] =
         entry.split(FIELD);
-      scopes.set(chatId, { workspaceId, worktreeId });
+      scopes.set(chatId, {
+        workspaceId,
+        worktreeId,
+        ...(recipient === undefined ? {} : { recipient: true }),
+      });
     }
-    return { connection, scopeFor: (chatId) => scopes.get(chatId) ?? null };
-  }, [connection, signature]);
+    return {
+      connection,
+      scopeFor: (chatId) => scopes.get(chatId) ?? null,
+      recipientsPending,
+    };
+  }, [connection, recipientsPending, signature]);
+  // Before the bindings' effects, so REST's hydrate finds no claim held.
+  useLayoutEffect(() => {
+    if (chats !== null)
+      releaseUnscopedWebCoreCloudChatThreads(
+        (chatId) => chats.scopeFor(chatId)?.recipient === true,
+      );
+  }, [chats]);
+  return chats;
 }
 
 /**
@@ -149,11 +226,12 @@ export function useWebCoreCloudChatThread(
   const scope = chatId && chats ? chats.scopeFor(chatId) : null;
   const workspaceId = scope?.workspaceId;
   const worktreeId = scope?.worktreeId;
+  const recipient = scope?.recipient === true;
   // An evicted transcript (a long-hidden pane) rebinds, which re-reads it.
   const evicted = useChatStore((state) =>
     chatId ? state.threads[chatId]?.historyIncomplete === true : false,
   );
-  const target = useMemo(
+  const target = useMemo<CloudChatThreadTarget | null>(
     () =>
       !chatId || workspaceId === undefined || worktreeId === undefined
         ? null
@@ -162,8 +240,9 @@ export function useWebCoreCloudChatThread(
             workspaceId,
             worktreeId,
             chatId: cloudExternalIdOf(chatId),
+            ...(recipient ? { recipient: true } : {}),
           },
-    [chatId, workspaceId, worktreeId],
+    [chatId, workspaceId, worktreeId, recipient],
   );
   const online = connection !== null && snapshot.state === 'online';
   // A shown pane pins and binds its thread, so only hidden panes' threads are
@@ -209,6 +288,7 @@ export function KeptWebCoreCloudChatThread({
   const scope = chats?.scopeFor(chatId) ?? null;
   const workspaceId = scope?.workspaceId;
   const worktreeId = scope?.worktreeId;
+  const recipient = scope?.recipient === true;
   const online = snapshot.state === 'online';
   useEffect(() => keepWebCoreCloudChatThread(chatId), [chatId]);
   useEffect(() => {
@@ -227,6 +307,7 @@ export function KeptWebCoreCloudChatThread({
         workspaceId,
         worktreeId,
         chatId: cloudExternalIdOf(chatId),
+        ...(recipient ? { recipient: true } : {}),
       },
       chatStore,
       false,
@@ -238,6 +319,7 @@ export function KeptWebCoreCloudChatThread({
     chatId,
     workspaceId,
     worktreeId,
+    recipient,
     chatStore,
   ]);
   return null;

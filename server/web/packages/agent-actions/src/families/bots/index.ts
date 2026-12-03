@@ -47,12 +47,23 @@ export const botDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     // enforces bots.propose's own values.
     kind: {
       type: 'string',
-      description: 'bots.propose: create or update.',
+      description:
+        'bots.propose: create, update, instructions or undo_instructions.',
     },
     draft: {
       type: 'object',
       description:
-        'bots.propose create: name plus optional description, glyph, pins, showInSidebar, pinnedToTop.',
+        'bots.propose create: name plus optional description, glyph, pins, showInSidebar, pinnedToTop, instructions.',
+    },
+    edit: {
+      type: 'object',
+      description:
+        'bots.propose instructions: { op: append, text }, { op: replace, find, replaceWith } or { op: remove, find }.',
+    },
+    changeId: {
+      type: 'string',
+      description:
+        'bots.propose undo_instructions: the changeId a saved instructions change returned.',
     },
     expectedRevision: {
       type: 'integer',

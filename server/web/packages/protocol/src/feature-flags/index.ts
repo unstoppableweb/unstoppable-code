@@ -267,21 +267,25 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'core',
     description: 'Availability of the Bots Labs experiment.',
   },
+  // Retired Labs selector; preserve its wire key and availability values.
   canopyDesktopLabsOverviewPage: {
     key: 'canopy-desktop-labs-overview-page',
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
-    ownership: 'core',
-    description: 'Availability of the Overview page Labs experiment.',
+    ownership: 'interface',
+    description:
+      'Obsolete Overview page Labs selector. Retained only for wire compatibility.',
   },
+  // Retired Labs selector; preserve its wire key and availability values.
   canopyDesktopLabsKanbanPage: {
     key: 'canopy-desktop-labs-kanban-page',
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
-    ownership: 'core',
-    description: 'Availability of the Kanban page Labs experiment.',
+    ownership: 'interface',
+    description:
+      'Obsolete Kanban page Labs selector. Retained only for wire compatibility.',
   },
   canopyDesktopLabsStatisticsPage: {
     key: 'canopy-desktop-labs-statistics-page',

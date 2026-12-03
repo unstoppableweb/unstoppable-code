@@ -77,13 +77,15 @@ export function useCloudManagedDelegations(input: {
 }): CloudManagedDelegations {
   const chats = useContext(WebCoreCloudChatsContext);
   const connection = chats?.connection ?? null;
-  const chatScope =
+  const listed =
     input.enabled &&
     input.chatId !== undefined &&
     isCloudLocalId(input.chatId) &&
     chats !== null
       ? chats.scopeFor(input.chatId)
       : null;
+  // Delegates are their owner's: a shared chat's recipient reads none.
+  const chatScope = listed?.recipient === true ? null : listed;
   const workspaceId = chatScope?.workspaceId;
   const worktreeId = chatScope?.worktreeId;
   const chatExternalId =

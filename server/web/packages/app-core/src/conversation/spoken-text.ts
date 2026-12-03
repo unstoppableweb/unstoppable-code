@@ -29,8 +29,17 @@ export const SPOKEN_TRUNCATED_NOTE = 'The rest of the reply is skipped.';
 export const SPOKEN_UTTERANCE_MAX = 220;
 /** The most utterances one reply is read in. */
 export const SPOKEN_UTTERANCES_MAX = 400;
+/**
+ * An utterance shorter than this, in characters, is joined to a neighbor.
+ * Kokoro reads a phrase of a few words weakly and pads every utterance
+ * with its own pause, so "Got it." alone sounds clipped. Voice mode's
+ * `PhraseChunker` (`@canopy/core-runtime/voice`) uses the same threshold.
+ */
+export const SPOKEN_JOIN_BELOW = 80;
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
+// Inside a list item, a fence may sit under the item's text at any indent.
+const LIST_FENCE = /^\s*(`{3,}|~{3,})/;
 const URL = /\b(?:https?:\/\/|www\.)[^\s<>()]+[^\s<>().,;:!?'"]/gi;
 const LINK_TEXT_IS_URL = /^\s*(?:https?:\/\/|www\.)\S+\s*$/i;
 const SENTENCE_BEFORE = /[.!?…]["')\]]*\s+$/;
@@ -105,6 +114,7 @@ function blocks(markdown: string): string[] {
   const out: string[] = [];
   let paragraph: string[] = [];
   let fence: string | null = null;
+  let fenceInList = false;
   let table = false;
   // Inside a list, indented lines are nested items or continuations, which
   // are prose, never an indented code block.
@@ -119,18 +129,23 @@ function blocks(markdown: string): string[] {
     if (out[out.length - 1] !== text) out.push(text);
   };
   for (const raw of markdown.replace(/\r\n?/g, '\n').split('\n')) {
-    const open = FENCE.exec(raw);
     if (fence !== null) {
       // A closing fence is the fence characters alone: an info string means
       // the line is still code.
-      const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(raw)?.[1];
+      const close = (
+        fenceInList ? /^\s*(`{3,}|~{3,})\s*$/ : /^\s{0,3}(`{3,}|~{3,})\s*$/
+      ).exec(raw)?.[1];
       if (close && close[0] === fence[0] && close.length >= fence.length)
         fence = null;
       continue;
     }
-    if (open?.[1]) {
-      fence = open[1];
-      inList = false;
+    const open = (inList ? LIST_FENCE : FENCE).exec(raw)?.[1];
+    if (open) {
+      fence = open;
+      // An indented fence belongs to the list item, and the list goes on
+      // after it; a fence at the margin ends the list.
+      inList = inList && /^\s/.test(raw);
+      fenceInList = inList;
       note(SPOKEN_CODE_NOTE);
       continue;
     }
@@ -227,4 +242,28 @@ export function toSpokenUtterances(markdown: string): string[] {
   );
   if (all.length <= SPOKEN_UTTERANCES_MAX) return all;
   return [...all.slice(0, SPOKEN_UTTERANCES_MAX - 1), SPOKEN_TRUNCATED_NOTE];
+}
+
+/**
+ * `utterances` with short ones joined to a neighbor, each at most
+ * {@link SPOKEN_UTTERANCE_MAX} characters. Two neighbors join when either is
+ * shorter than {@link SPOKEN_JOIN_BELOW} and the first ends a sentence, so a
+ * piece of a long sentence or a line with no full stop is never run into the
+ * next. Every word stays, in order.
+ */
+export function joinShortUtterances(utterances: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const utterance of utterances) {
+    const last = out[out.length - 1];
+    if (
+      last !== undefined &&
+      (last.length < SPOKEN_JOIN_BELOW ||
+        utterance.length < SPOKEN_JOIN_BELOW) &&
+      /[.!?…]["')\]]*$/.test(last) &&
+      last.length + 1 + utterance.length <= SPOKEN_UTTERANCE_MAX
+    )
+      out[out.length - 1] = `${last} ${utterance}`;
+    else out.push(utterance);
+  }
+  return out;
 }

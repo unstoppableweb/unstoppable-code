@@ -48,6 +48,10 @@ export {
   type BotIdentityProject,
 } from './BotIdentityFields';
 export {
+  BotProposalAutoApplySetting,
+  type BotProposalAutoApplySettingProps,
+} from './BotProposalAutoApplySetting';
+export {
   BotSettingsDialog,
   ReadOnlyBotSettingsDialog,
   botSettingsFailureCopy,

@@ -23,6 +23,7 @@ export const MCP_ERROR_CODES = {
   role_required: { kind: 'permission_denied', retry: 'never' },
   confirmation_required: { kind: 'failed_precondition', retry: 'same_request' },
   confirmation_declined: { kind: 'failed_precondition', retry: 'never' },
+  remote_edit_refused: { kind: 'permission_denied', retry: 'never' },
   confirmation_expired: {
     kind: 'failed_precondition',
     retry: 'after_refresh',

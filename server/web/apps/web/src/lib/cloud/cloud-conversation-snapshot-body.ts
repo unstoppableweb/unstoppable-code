@@ -3,6 +3,7 @@ import {
   type CloudChatAccess,
 } from '@/lib/cloud/cloud-chat-access';
 import { getCloudChatTurnAuthors } from '@/lib/cloud/cloud-chat-turn-authors';
+import type { ChatActivityReads } from '@/lib/cloud/cloud-service';
 import { loadOwnedConversationSnapshot } from '@/lib/cloud/cloud-conversation-service';
 import { isUuid } from '@/lib/uuid';
 
@@ -15,7 +16,10 @@ import { isUuid } from '@/lib/uuid';
  */
 export async function loadConversationSnapshotBody(
   access: CloudChatAccess,
-  options: { readonly limit?: number } = {},
+  options: {
+    readonly limit?: number;
+    readonly activityReads?: ChatActivityReads;
+  } = {},
 ): Promise<{
   readonly snapshot: Awaited<
     ReturnType<typeof loadOwnedConversationSnapshot>

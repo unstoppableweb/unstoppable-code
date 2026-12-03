@@ -25,7 +25,6 @@ import {
   Button,
   ErrorBanner,
   ShareActionButton,
-  Stack,
   type DetailMoreMenuItem,
 } from '@canopy/ui-shared/components';
 import {
@@ -204,17 +203,24 @@ function SharedArtifactViewerWithHost({
           testId="shared-artifact-sign-in"
           title={SHARED_ARTIFACT_COPY.signInTitle}
           body={SHARED_ARTIFACT_COPY.signInBody}
-          action={{
-            label: SHARED_ARTIFACT_COPY.signInAction,
-            // Back to the same page of a site (CAN-8079); the base link
-            // otherwise.
-            href: host.signInHref(
-              sharedArtifactSitePagePath(
-                artifactId,
-                sitePage.path ?? SHARED_ARTIFACT_SITE_ENTRY_PATH,
-              ),
-            ),
-          }}
+          action={
+            // The page offers the sign-in itself, so its button is primary,
+            // like the Account page's (docs/design/feedback.md). Back to the
+            // same page of a site (CAN-8079); the base link otherwise.
+            <Button
+              href={host.signInHref(
+                sharedArtifactSitePagePath(
+                  artifactId,
+                  sitePage.path ?? SHARED_ARTIFACT_SITE_ENTRY_PATH,
+                ),
+              )}
+              variant="primary"
+              size="compact"
+              data-testid="shared-artifact-sign-in-action"
+            >
+              {SHARED_ARTIFACT_COPY.signInAction}
+            </Button>
+          }
         />,
       );
     case 'noAccess':
@@ -267,29 +273,32 @@ function TakenDownArtifact({
   const [restoring, setRestoring] = useState(false);
   const client = host.client;
   return (
-    <Stack gap="item">
+    <>
       <SharedArtifactStatePanel
         testId="shared-artifact-taken-down"
+        art={EyeOffIcon}
         title={SHARED_ARTIFACT_COPY.takenDownTitle}
         body={SHARED_ARTIFACT_COPY.takenDownBody(
           SHARED_ARTIFACT_TAKEDOWN_REASON_PHRASES[
             artifact.takedown?.reason ?? 'other'
           ],
         )}
+        {...(client !== null && artifact.permissions.canTakedown
+          ? {
+              action: (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="compact"
+                  onClick={(): void => setRestoring(true)}
+                  data-testid="shared-artifact-restore"
+                >
+                  {SHARED_ARTIFACT_COPY.restoreAction}
+                </Button>
+              ),
+            }
+          : {})}
       />
-      {client !== null && artifact.permissions.canTakedown && (
-        <div className="flex justify-center">
-          <Button
-            type="button"
-            variant="secondary"
-            size="compact"
-            onClick={(): void => setRestoring(true)}
-            data-testid="shared-artifact-restore"
-          >
-            {SHARED_ARTIFACT_COPY.restoreAction}
-          </Button>
-        </div>
-      )}
       {restoring && client !== null && (
         <SharedArtifactTakedownDialog
           client={client}
@@ -306,7 +315,7 @@ function TakenDownArtifact({
           onCancel={(): void => setRestoring(false)}
         />
       )}
-    </Stack>
+    </>
   );
 }
 

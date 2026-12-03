@@ -15,6 +15,7 @@ import {
   conversationProtocolMismatch,
   knownChatTranscriptChain,
   readChatToolActivity,
+  type ChatActivityReads,
   type ChatToolActivityRead,
   readForkSourceToolActivity,
   postConversationTurn,
@@ -585,6 +586,8 @@ interface SnapshotReadOptions {
    * only; a chained chat's snapshot is read as without it, and says `chained`.
    */
   readonly positional?: true;
+  /** Tool activity already read for this chat, kept across smaller pages (CAN-6924). */
+  readonly activityReads?: ChatActivityReads;
 }
 
 /**
@@ -656,10 +659,14 @@ async function loadUnattributedConversationSnapshot(
         }
         return result;
       })(),
-      readChatToolActivity(chat, [chat.coreAgentSessionId]),
+      readChatToolActivity(
+        chat,
+        [chat.coreAgentSessionId],
+        options.activityReads,
+      ),
       // A Core continue leaves one transcript session whose copied history's
       // tool events stay in the sessions it copied from (CAN-6276).
-      readForkSourceToolActivity(chat, chain.sessionIds),
+      readForkSourceToolActivity(chat, chain.sessionIds, options.activityReads),
     ]);
     return {
       snapshot,
@@ -679,8 +686,8 @@ async function loadUnattributedConversationSnapshot(
   // A Core continue copied earlier history without its tool events: those
   // come from the sessions it copied from (CAN-6276).
   const [tools, forkActivity] = await Promise.all([
-    readChatToolActivity(chat, sessions),
-    readForkSourceToolActivity(chat, chain.sessionIds),
+    readChatToolActivity(chat, sessions, options.activityReads),
+    readForkSourceToolActivity(chat, chain.sessionIds, options.activityReads),
   ]);
   return {
     snapshot: {
@@ -715,8 +722,14 @@ async function loadUnattributedConversationSnapshot(
 export async function loadOwnedConversation(
   chat: OwnedChat,
   options?: { readonly cursor?: string; readonly limit?: number },
+  /** Tool activity already read for this chat, kept across smaller pages (CAN-6924). */
+  activityReads?: ChatActivityReads,
 ): Promise<ConversationSnapshot | ConversationHistoryPage> {
-  const loaded = await loadUnattributedConversation(chat, options);
+  const loaded = await loadUnattributedConversation(
+    chat,
+    options,
+    activityReads,
+  );
   return {
     ...loaded,
     messages: await withCloudTurnProvenanceSenders(
@@ -729,6 +742,7 @@ export async function loadOwnedConversation(
 async function loadUnattributedConversation(
   chat: OwnedChat,
   options?: { readonly cursor?: string; readonly limit?: number },
+  activityReads?: ChatActivityReads,
 ): Promise<ConversationSnapshot | ConversationHistoryPage> {
   const chained =
     options?.cursor === undefined
@@ -822,7 +836,7 @@ async function loadUnattributedConversation(
   // and says so when they could not be read whole.
   const tools =
     distance > 0 && chained.c === null
-      ? await readChatToolActivity(chat, [sessionId])
+      ? await readChatToolActivity(chat, [sessionId], activityReads)
       : undefined;
   const toolActivity = tools?.toolActivity;
   return {

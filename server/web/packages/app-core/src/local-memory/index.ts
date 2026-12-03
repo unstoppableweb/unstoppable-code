@@ -135,6 +135,12 @@ export interface LocalMemoryClient {
    * Absent hosts show no sync controls.
    */
   readonly sync?: LocalMemorySyncClient;
+  /**
+   * The Bots whose memory the Memory panel lists (`core.memory.scopes.list`),
+   * empty while Bots is off in Labs. Only a host that serves Bot memory has
+   * it; without it the panel lists no Bot (the web).
+   */
+  listBotScopes?(): Promise<readonly BotId[]>;
 }
 
 /*

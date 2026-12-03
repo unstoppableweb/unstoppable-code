@@ -2,10 +2,7 @@
 
 import { createContext, useContext } from 'react';
 
-export type WorktreeViewMode = 'list' | 'kanban';
-
 export interface PanelHostState {
-  readonly viewMode: WorktreeViewMode;
   readonly viewModeReady: boolean;
   /**
    * Whether the page-level host containing this grid is currently visible.
@@ -19,7 +16,6 @@ export interface PanelHostState {
 }
 
 export const DEFAULT_PANEL_HOST_STATE: PanelHostState = {
-  viewMode: 'list',
   viewModeReady: true,
 };
 

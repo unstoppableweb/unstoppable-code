@@ -116,12 +116,26 @@ jest.mock('@/lib/web-core/identity', () => ({
   webCorePrincipalId: (user: { externalId: string; isAnonymous: boolean }) =>
     user.isAnonymous ? null : `user:${user.externalId}`,
 }));
+/** On: initialize reads the production manifest (CAN-6924). */
+const mockRealManifest = { on: false };
+const mockActualManifest = () =>
+  jest.requireActual<typeof import('@/lib/web-core/manifest')>(
+    '@/lib/web-core/manifest',
+  );
 jest.mock('@/lib/web-core/manifest', () => ({
   isWebCoreOperation: () => false,
   WEB_CORE_HANDLERS: {},
-  webCoreGrants: () => new Set<string>(),
+  webCoreGrants: (...args: [string]) =>
+    mockRealManifest.on
+      ? mockActualManifest().webCoreGrants(...args)
+      : new Set<string>(),
   webCoreRetryAfterTransient: () => undefined,
-  webCoreManifestOperations: () => [],
+  webCoreManifestOperations: (
+    ...args: [ReadonlySet<string>, ReadonlySet<string>, boolean]
+  ) =>
+    mockRealManifest.on
+      ? mockActualManifest().webCoreManifestOperations(...args)
+      : [],
   webCoreUnavailableOperations: async () => new Set<string>(),
 }));
 jest.mock('@/lib/web-core/pushes', () => ({ enqueueWebCorePush: jest.fn() }));
@@ -129,6 +143,7 @@ jest.mock('@/lib/web-core/streams', () => ({
   openWebCoreSubscription: jest.fn(),
 }));
 
+import { CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION } from '@canopy/protocol/canopy-core';
 import {
   openWebCoreConnection,
   resolveWebCoreSession,
@@ -218,6 +233,7 @@ describe('desktop key authentication on the web core (CAN-5989)', () => {
     mockAccountUser.mockReset();
     mockAccountUser.mockResolvedValue(ACCOUNT);
     mockBrowserUser.mockReturnValue(ACCOUNT);
+    mockRealManifest.on = false;
   });
 
   it('opens a connection with an OAuth desktop key and returns its token once, stored only as a hash', async () => {
@@ -378,6 +394,37 @@ describe('desktop key authentication on the web core (CAN-5989)', () => {
           required: true,
           methods: [{ kind: 'desktop-key' }],
           principal: { userId: 'u-11', brandId: 'canopy' },
+        },
+      },
+    });
+  });
+
+  // CAN-6924: the browser keeps a shared chat's recipient on REST unless
+  // initialize offers core.chat.events revision 6, whose scope names a chat.
+  it("core.runtime.initialize offers a browser session core.chat.events revision 6, as a shared chat's recipient needs", async () => {
+    mockRealManifest.on = true;
+    const session = await resolveWebCoreSession(request());
+    if (session instanceof Response) throw new Error('refused');
+    const { connectionId } = await openWebCoreConnection(session);
+    const reply = await serveWebCoreMessage(session, connectionId, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'core.runtime.initialize',
+      params: {
+        client: {
+          name: 'browser',
+          version: '1',
+          protocolVersions: [1],
+          capabilities: [],
+        },
+      },
+    });
+    expect(reply).toMatchObject({
+      result: {
+        capabilities: {
+          schemaRevisions: {
+            'core.chat.events': CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
+          },
         },
       },
     });

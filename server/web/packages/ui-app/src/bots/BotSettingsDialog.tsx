@@ -56,6 +56,12 @@ export interface BotSettingsDialogProps {
   readonly projects: readonly BotIdentityProject[];
   /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
+  /**
+   * The host's "Don't ask again" choice for agents' pin and sidebar
+   * proposals (CAN-8702), in Advanced before Delete. Absent where the host
+   * can't answer proposals.
+   */
+  readonly proposalAutoApply?: ReactNode;
   readonly onClose: () => void;
 }
 
@@ -178,6 +184,7 @@ function EditableBotSettings({
   settingsClient,
   projects,
   plugins,
+  proposalAutoApply,
   onClose,
   title,
 }: BotSettingsDialogProps & {
@@ -223,7 +230,12 @@ function EditableBotSettings({
       onAutoArchiveEnabledChange={draft.setAutoArchiveEnabled}
       autoArchiveDays={draft.autoArchiveDays}
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
-      advancedExtra={<DeleteSection dialog={dialog} />}
+      advancedExtra={
+        <>
+          {proposalAutoApply}
+          <DeleteSection dialog={dialog} />
+        </>
+      }
       showSave={dirty || failed}
       saveDisabled={busy || !dirty}
       saving={busy}

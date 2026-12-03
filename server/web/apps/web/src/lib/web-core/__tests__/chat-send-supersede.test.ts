@@ -288,7 +288,13 @@ describe('core.chat.message.send of a superseded command (CAN-6856)', () => {
     const answer = await send(params);
     expect(answer).toMatchObject({
       ok: false,
-      error: { kind: 'failed_precondition', retry: { kind: 'never' } },
+      error: {
+        kind: 'failed_precondition',
+        message: 'This message was replaced by a later send and was not sent.',
+        retry: { kind: 'never' },
+        // REST's code, so the web keeps this copy (CAN-6924).
+        details: { cloudCode: 'message_superseded' },
+      },
     });
     expect(answer.ok || 'code' in answer.error).toBe(false);
     expect(!answer.ok && shippedSendError.safeParse(answer.error).success).toBe(

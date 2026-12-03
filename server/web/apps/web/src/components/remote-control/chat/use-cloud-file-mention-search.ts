@@ -1,5 +1,10 @@
 import { useGuestGate } from '@/components/guest-gate';
-import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
+import {
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+} from 'react';
 import type { CanopyClient } from '@canopy/app-core';
 import {
   cloudSandboxWorkspacePath,
@@ -18,6 +23,8 @@ import {
   WORKSPACE_FILE_REFERENCE_KIND,
   workspaceFileReferenceAbsolutePath,
 } from '@/lib/cloud/workspace-file-reference';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import { WebCoreCloudChatsContext } from '@/components/chat/web-core-cloud-chat-thread';
 
 export const CLOUD_FILE_MENTION_DEBOUNCE_MS = 180;
 export const CLOUD_FILE_MENTION_SANDBOX_LIMIT = 50;
@@ -39,6 +46,8 @@ export class CloudFileMentionSearch {
     | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private settle: ((options: FileMentionOption[]) => void) | undefined;
+  /** Aborts the current search's reads when it is canceled or replaced. */
+  private controller: AbortController | undefined;
   private request = 0;
   private active = false;
 
@@ -46,6 +55,7 @@ export class CloudFileMentionSearch {
     private readonly input: SearchInput,
     readonly revision: number,
     private readonly workspaceFilesEnabled: boolean,
+    private readonly webCore: WebCoreConnection | null = null,
   ) {}
 
   activate(): void {
@@ -59,6 +69,8 @@ export class CloudFileMentionSearch {
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
     this.request += 1;
+    this.controller?.abort();
+    this.controller = undefined;
     this.settle?.([]);
     this.settle = undefined;
   }
@@ -74,6 +86,8 @@ export class CloudFileMentionSearch {
       return Promise.resolve([]);
     const request = this.request;
     const current = (): boolean => this.active && this.request === request;
+    const controller = new AbortController();
+    this.controller = controller;
     // Null when the workspace files source does not take part in the search.
     const workspaceOptions = async (): Promise<FileMentionOption[] | null> => {
       if (!this.workspaceFilesEnabled || !workspaceFilesSurfaceEnabled())
@@ -84,6 +98,8 @@ export class CloudFileMentionSearch {
       ) {
         const result = await listCloudWorkspaceFiles({
           workspaceId: workspaceLocalId,
+          signal: controller.signal,
+          webCore: this.webCore,
         });
         if (!current()) return [];
         this.workspace = { files: result.items, loadedAt: Date.now() };
@@ -198,6 +214,7 @@ export function useCloudFileMentionSearch(
   input: SearchInput,
 ): Search | undefined {
   const { isGuest } = useGuestGate();
+  const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const { client, enabled, workspaceLocalId, worktreeLocalId, chatId } = input;
   const revision = useSyncExternalStore(
     subscribeCloudWorkspaceFilesMutations,
@@ -213,8 +230,10 @@ export function useCloudFileMentionSearch(
         { client, enabled, workspaceLocalId, worktreeLocalId, chatId },
         revision,
         !isGuest,
+        webCore,
       ),
     [
+      webCore,
       client,
       enabled,
       workspaceLocalId,

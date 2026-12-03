@@ -1,4 +1,5 @@
 import { memo, type JSX, type ReactNode } from 'react';
+import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Stack } from '../../primitives/Stack';
 import type { QueuedMessageWaitingReason } from '@canopy/protocol/remote-control/shell';
 import { Tooltip } from '../../primitives/Tooltip';
@@ -16,7 +17,59 @@ export const QUEUED_MESSAGE_WAITING_REASON_COPY: Readonly<
     'Sends when background work finishes, so your new settings can apply. Run now sends it without them.',
   settings_change:
     'Sends after the current reply so your new settings can apply.',
+  remote_held:
+    'Sent from a paired computer before a restart. Send it from here, or delete it.',
 };
+
+/**
+ * Set when the viewer controls the computer that holds a `remote_held` row,
+ * which only that computer can send (CAN-7947). The host's name comes from
+ * the viewer's own record of that computer, never from text the host sent.
+ */
+export interface QueuedMessageHeldOn {
+  readonly hostLabel?: string;
+}
+
+/** The computer a held remote row can be sent from (CAN-7947). */
+function heldRowSource(heldOn?: QueuedMessageHeldOn): string {
+  return heldOn ? (heldOn.hostLabel ?? 'the computer it’s queued on') : 'here';
+}
+
+/** Where a held remote row can be sent from (CAN-7947). */
+export function queuedMessageHeldAction(heldOn?: QueuedMessageHeldOn): string {
+  return `Send it from ${heldRowSource(heldOn)}, or delete it.`;
+}
+
+/**
+ * On a viewer that controls the computer holding a `remote_held` row: why its
+ * Run now is disabled there. Undefined when the viewer can send the row.
+ */
+export function queuedMessageHeldElsewhereReason(
+  waitingReason: QueuedMessageWaitingReason | undefined,
+  heldOn: QueuedMessageHeldOn | undefined,
+  /**
+   * A drawer shows the reason on a menu item portaled outside the row's
+   * replay-blocked name, so there it doesn't name the computer (CAN-8684).
+   */
+  surface?: 'drawer' | 'tray',
+): string | undefined {
+  if (waitingReason !== 'remote_held' || !heldOn) return undefined;
+  return queuedMessageHeldAction(surface === 'drawer' ? {} : heldOn);
+}
+
+/**
+ * The copy for a host-reported reason. A held remote row names its sending
+ * computer when the host's pairing record had a name for it.
+ */
+export function queuedMessageWaitingReasonCopy(
+  waitingReason: QueuedMessageWaitingReason,
+  senderLabel?: string,
+  heldOn?: QueuedMessageHeldOn,
+): string {
+  return waitingReason === 'remote_held'
+    ? `Sent from ${senderLabel ?? 'a paired computer'} before a restart. ${queuedMessageHeldAction(heldOn)}`
+    : QUEUED_MESSAGE_WAITING_REASON_COPY[waitingReason];
+}
 
 export type QueuedMessageReasonProps = {
   /** The surrounding queued-content group owns the gap. Inline rows are unchanged. */
@@ -30,6 +83,10 @@ export type QueuedMessageReasonProps = {
   | {
       /** Host-reported reason; the unit maps it to its copy. */
       readonly waitingReason: QueuedMessageWaitingReason;
+      /** A held remote row's sending computer, shown as plain text. */
+      readonly senderLabel?: string;
+      /** The viewer controls the computer holding the row. */
+      readonly heldOn?: QueuedMessageHeldOn;
       /** Compact queue rows keep the full explanation in their tooltip. */
       readonly layout?: 'stack' | 'inline';
       readonly reason?: never;
@@ -49,8 +106,62 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
       ? QUEUED_MESSAGE_LABEL_TEXT_CLASS
       : QUEUED_MESSAGE_LABEL_CLASS;
   if (props.waitingReason !== undefined) {
+    const text = queuedMessageWaitingReasonCopy(
+      props.waitingReason,
+      props.senderLabel,
+      props.heldOn,
+    );
+    if (props.waitingReason === 'remote_held') {
+      // Computer names can identify people, so session replay never records
+      // them. Inline, the sentence is plain text over at most two lines: only
+      // a name truncates, past about 16 characters, and the tooltip keeps the
+      // whole sentence. "here" and the generic wording never truncate.
+      const inline = props.layout === 'inline';
+      const name = (value: string | undefined, fallback: string): ReactNode =>
+        value ? (
+          <span
+            className={
+              inline
+                ? `${REPLAY_BLOCK_CLASS} inline-block max-w-28 truncate align-bottom`
+                : REPLAY_BLOCK_CLASS
+            }
+          >
+            {value}
+          </span>
+        ) : (
+          fallback
+        );
+      const sentence = (
+        <>
+          Sent from {name(props.senderLabel, 'a paired computer')} before a
+          restart. Send it from{' '}
+          {name(props.heldOn?.hostLabel, heldRowSource(props.heldOn))}, or
+          delete it.
+        </>
+      );
+      return inline ? (
+        <Tooltip label={text} allowShrink replayBlock showOnTouch>
+          {/* Focusable, so a clipped name can be read by keyboard too. */}
+          <span
+            tabIndex={0}
+            className="line-clamp-2 min-w-0 text-xs fg-tertiary"
+            data-testid="queued-message-waiting-reason"
+            data-waiting-reason={props.waitingReason}
+          >
+            {sentence}
+          </span>
+        </Tooltip>
+      ) : (
+        <div
+          className={reasonClass}
+          data-testid="queued-message-waiting-reason"
+          data-waiting-reason={props.waitingReason}
+        >
+          {sentence}
+        </div>
+      );
+    }
     if (props.layout === 'inline') {
-      const text = QUEUED_MESSAGE_WAITING_REASON_COPY[props.waitingReason];
       return (
         <Tooltip label={text} allowShrink>
           <span
@@ -69,7 +180,7 @@ export const QueuedMessageReason = memo(function QueuedMessageReason(
         data-testid="queued-message-waiting-reason"
         data-waiting-reason={props.waitingReason}
       >
-        {QUEUED_MESSAGE_WAITING_REASON_COPY[props.waitingReason]}
+        {text}
       </div>
     );
   }
@@ -82,6 +193,8 @@ export function QueuedMessageContent({
   heading,
   reason,
   waitingReason,
+  senderLabel,
+  heldOn,
   children,
 }: {
   readonly label?: ReactNode;
@@ -89,6 +202,10 @@ export function QueuedMessageContent({
   readonly heading?: ReactNode;
   readonly reason?: string;
   readonly waitingReason?: QueuedMessageWaitingReason;
+  /** A held remote row's sending computer (CAN-7947). */
+  readonly senderLabel?: string;
+  /** The viewer controls the computer holding the row (CAN-7947). */
+  readonly heldOn?: QueuedMessageHeldOn;
   readonly children?: ReactNode;
 }): JSX.Element {
   return (
@@ -104,6 +221,8 @@ export function QueuedMessageContent({
           ) : waitingReason !== undefined ? (
             <QueuedMessageReason
               waitingReason={waitingReason}
+              {...(senderLabel ? { senderLabel } : {})}
+              {...(heldOn ? { heldOn } : {})}
               spacing="parent"
             />
           ) : null}

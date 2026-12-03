@@ -410,6 +410,43 @@ async function unsubscribe(
 export const WEB_CORE_EVENT_HANDLERS = { open, frames, ack, unsubscribe };
 
 /**
+ * A shared chat viewer's access recheck for a stream of the chat, as the
+ * cloud events route revalidates it (at most one read per 20 s while it
+ * holds); null for the chat's owner.
+ */
+export async function chatViewerRecheck(
+  session: WebCoreSession,
+  actor: CloudChatAccess['actor'],
+): Promise<(() => Promise<boolean>) | null> {
+  if (actor.isOwner) return null;
+  const [{ createContainerAccessRevalidator }, { getCurrentSessionUser }] =
+    await Promise.all([
+      import('@/lib/shared-containers/container-auth'),
+      import('@/lib/session-user'),
+    ]);
+  return createContainerAccessRevalidator(
+    actor.userId,
+    actor.organizationExternalId,
+    actor.containerExternalId,
+    async () => {
+      // A desktop-key connection re-checks its key, as a browser
+      // connection re-reads its session (CAN-5989).
+      if (session.auth.kind === 'desktop-key')
+        return (
+          (await desktopKeyHolder(session.auth.userApiKeyId)) === actor.userId
+        );
+      const refreshed = await getCurrentSessionUser(session.request, {
+        allowAnonymous: true,
+        disableCookieCache: true,
+        // A recheck never extends the session (CAN-7895).
+        disableRefresh: true,
+      });
+      return refreshed.ok && refreshed.user.id === actor.userId;
+    },
+  );
+}
+
+/**
  * Core's replay for a cloud chat the caller can view, with every failure
  * typed or a pause; null for a conversation v1 chat.
  */
@@ -423,8 +460,6 @@ export async function cloudChatEventSource(
     { loadOwnedConversationSnapshot },
     { conversationRouteError },
     { isCloudAgentTasksEnabledForChat },
-    { createContainerAccessRevalidator },
-    { getCurrentSessionUser },
     { createCloudTurnSenderStreamTransform },
   ] = await Promise.all([
     import('@/lib/web-core/chat'),
@@ -432,37 +467,13 @@ export async function cloudChatEventSource(
     import('@/lib/cloud/cloud-conversation-service'),
     import('@/lib/cloud/conversation-route-error'),
     import('@/lib/feature-flags/cloud-agent-tasks'),
-    import('@/lib/shared-containers/container-auth'),
-    import('@/lib/session-user'),
     import('@/lib/cloud/cloud-turn-provenance-senders'),
   ]);
   if (chat.protocolVersion !== 2) return null;
   // As the cloud client asks: task frames carry the agent task lineage.
   const agentTasks = await isCloudAgentTasksEnabledForChat(chat);
   // The cloud events route's shared-chat revalidation, unchanged.
-  const revalidate = actor.isOwner
-    ? null
-    : createContainerAccessRevalidator(
-        actor.userId,
-        actor.organizationExternalId,
-        actor.containerExternalId,
-        async () => {
-          // A desktop-key connection re-checks its key, as a browser
-          // connection re-reads its session (CAN-5989).
-          if (session.auth.kind === 'desktop-key')
-            return (
-              (await desktopKeyHolder(session.auth.userApiKeyId)) ===
-              actor.userId
-            );
-          const refreshed = await getCurrentSessionUser(session.request, {
-            allowAnonymous: true,
-            disableCookieCache: true,
-            // A recheck never extends the session (CAN-7895).
-            disableRefresh: true,
-          });
-          return refreshed.ok && refreshed.user.id === actor.userId;
-        },
-      );
+  const revalidate = await chatViewerRecheck(session, actor);
   return {
     viewable: () => revalidate?.() ?? Promise.resolve(true),
     async snapshot() {

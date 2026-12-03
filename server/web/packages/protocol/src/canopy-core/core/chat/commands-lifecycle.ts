@@ -196,7 +196,8 @@ const updateAction = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('chat.set_model'),
     tabId: id,
-    model: z.string(),
+    /** Revision 3 also takes null: the chat's chosen model is cleared. */
+    model: z.string().nullable(),
     providerType,
     executionHarness: z.string().optional(),
     settings: z
@@ -268,6 +269,8 @@ const deleteAction = z.discriminatedUnion('type', [
     type: z.literal('chat.close_tab'),
     tabId: id,
     mode: closeMode,
+    /** Revision 2, with mode `archive`: this tab alone, even a task's first. */
+    scope: z.literal('tab').optional(),
     ...replacement,
   }),
   z.strictObject({
@@ -339,6 +342,14 @@ export const CoreChatCreateParamsSchema = z.strictObject({
 export const CORE_CHAT_UPDATE_SCHEMA_REVISION = 2;
 
 /**
+ * Revision 3 of `core.chat.update` (CAN-6924): everything revision 2 takes,
+ * and `chat.set_model`'s `model` may be null, which clears the chat's chosen
+ * model as `PATCH /cloud/chats/:id` with a null `modelDefinitionId` does.
+ * Its output is revision 2's.
+ */
+export const CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION = 3;
+
+/**
  * The minor schema revision `core.chat.message.send` serves (protocol rule 5,
  * CAN-6092): revision 2 adds what the web core's send accepted the turn with
  * (its session, model, routing and capability state). Asked for with
@@ -388,20 +399,93 @@ export const CoreChatCapabilityStateSchema = z.strictObject({
   warnings: z.array(z.string()),
 });
 
-export const CoreChatUpdateParamsSchema = z.strictObject({
-  ...envelope,
-  action: updateAction,
-  /** Revision 2 output, sent only when the runtime advertises it. */
-  revision: z.literal(CORE_CHAT_UPDATE_SCHEMA_REVISION).optional(),
-});
+export const CoreChatUpdateParamsSchema = z
+  .strictObject({
+    ...envelope,
+    action: updateAction,
+    /** Revision 2 or 3, sent only when the runtime advertises it. */
+    revision: z
+      .union([
+        z.literal(CORE_CHAT_UPDATE_SCHEMA_REVISION),
+        z.literal(CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION),
+      ])
+      .optional(),
+  })
+  .refine(
+    (params) =>
+      params.action.type !== 'chat.set_model' ||
+      params.action.model !== null ||
+      params.revision === CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION,
+    { message: 'Clearing the model needs revision 3.' },
+  )
+  // Zod refinements do not emit JSON Schema; publish the same wire rule.
+  .meta({
+    if: {
+      properties: {
+        action: {
+          properties: {
+            type: { const: 'chat.set_model' },
+            model: { type: 'null' },
+          },
+          required: ['type', 'model'],
+        },
+      },
+      required: ['action'],
+    },
+    then: {
+      properties: {
+        revision: { const: CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION },
+      },
+      required: ['revision'],
+    },
+  });
 export const CoreChatArchiveParamsSchema = z.strictObject({
   ...envelope,
   action: archiveAction,
 });
-export const CoreChatDeleteParamsSchema = z.strictObject({
-  ...envelope,
-  action: deleteAction,
-});
+/**
+ * Revision 2 of `core.chat.delete` (CAN-6924): `chat.close_tab` may carry
+ * `scope: 'tab'` with mode `archive`, which closes that tab alone, even a
+ * task's first chat, whose remaining tab then leads the task, as `DELETE
+ * /cloud/chats/:id?scope=tab` does. Without it, closing a task's first chat
+ * archives the task. Its output is revision 1's.
+ */
+export const CORE_CHAT_DELETE_TAB_SCOPE_REVISION = 2;
+
+export const CoreChatDeleteParamsSchema = z
+  .strictObject({
+    ...envelope,
+    action: deleteAction,
+    /** Revision 2, sent only when the runtime advertises it. */
+    revision: z.literal(CORE_CHAT_DELETE_TAB_SCOPE_REVISION).optional(),
+  })
+  .refine(
+    (params) =>
+      params.action.type !== 'chat.close_tab' ||
+      params.action.scope === undefined ||
+      (params.revision === CORE_CHAT_DELETE_TAB_SCOPE_REVISION &&
+        params.action.mode === 'archive'),
+    { message: 'A tab-scoped close archives, at revision 2.' },
+  )
+  // Zod refinements do not emit JSON Schema; publish the same wire rule.
+  .meta({
+    if: {
+      properties: {
+        action: {
+          properties: { type: { const: 'chat.close_tab' } },
+          required: ['type', 'scope'],
+        },
+      },
+      required: ['action'],
+    },
+    then: {
+      properties: {
+        revision: { const: CORE_CHAT_DELETE_TAB_SCOPE_REVISION },
+        action: { properties: { mode: { const: 'archive' } } },
+      },
+      required: ['revision'],
+    },
+  });
 /**
  * The minor schema revision `core.chat.fork` serves (protocol rule 5,
  * CAN-6924): revision 2 answers the forked or continued cloud chat as

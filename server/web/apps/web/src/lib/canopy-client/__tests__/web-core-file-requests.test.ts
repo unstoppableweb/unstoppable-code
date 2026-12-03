@@ -18,6 +18,7 @@ import {
   sandboxStatusOf,
 } from '@canopy/protocol/cloud-session';
 import { cloudSandboxStatusCopy } from '@canopy/ui-app/cloud-sandbox-status';
+import { GENERIC_FAILURE_MESSAGE } from '@/components/chat/cloud-request-error';
 import { CloudFileMentionSearch } from '@/components/remote-control/chat/use-cloud-file-mention-search';
 import { resolveCloudDocumentBytes } from '@/lib/cloud-client/document-bytes';
 import { fetchCloudSandboxFileResponse } from '@/lib/cloud/download-sandbox-file';
@@ -664,6 +665,36 @@ describe("a Cowork chat's files over the web core (CAN-6093)", () => {
         relativeDir: 'gone',
       }),
     ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+  });
+
+  it("shows a coded Files refusal's own text, and an uncoded one as REST's generic copy (CAN-6924)", async () => {
+    const { client, rootId } = await files(await online(), COWORK_TARGET);
+    const read = {
+      ...COWORK_TARGET,
+      fileRootLocalId: rootId,
+      relativePath: 'src',
+    };
+    // A folder opened as a file: the handler's authored, coded refusal.
+    refuse('worker.filesystem.file.read', {
+      kind: 'failed_precondition',
+      message: 'The path is not a regular file.',
+      code: 'worker.filesystem.file.notRegularFile',
+      retry: { kind: 'never' },
+    });
+    await expect(client.query('file.read', read)).rejects.toMatchObject({
+      code: 'worker.filesystem.file.notRegularFile',
+      message: 'The path is not a regular file.',
+    });
+    // No code: the text is never shown.
+    refuse('worker.filesystem.file.read', {
+      kind: 'internal',
+      message: 'Unexpected cloud files failure (418).',
+      retry: { kind: 'never' },
+    });
+    await expect(client.query('file.read', read)).rejects.toMatchObject({
+      status: 500,
+      message: GENERIC_FAILURE_MESSAGE,
+    });
   });
 
   it('reads a file without waking, and refuses an unsupported one as binary', async () => {

@@ -1026,6 +1026,7 @@ export function ChatPage({
     webCore,
     cloud.shellState,
     cloud.v2ChatIds,
+    cloud.sharedChatScopes,
   );
   // The chat whose history error was closed; it shows again once history
   // loads and then fails anew.

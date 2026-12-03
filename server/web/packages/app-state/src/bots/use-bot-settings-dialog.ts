@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotsClient,
+  BotsDeleteFailureReason,
   BotsSnapshot,
   BotsWriteFailureReason,
 } from '@canopy/app-core';
@@ -20,8 +21,8 @@ import { findActiveCustomBot } from './bots-model';
 export type BotDeletePhase = 'idle' | 'confirming' | 'deleting';
 
 export interface BotDeleteFailure {
-  readonly reason: BotsWriteFailureReason;
-  /** The registry's own sentence for an incomplete stop, when it sent one. */
+  readonly reason: BotsDeleteFailureReason;
+  /** The host's own sentence for a refused delete, when it sent one. */
   readonly message: string | null;
 }
 

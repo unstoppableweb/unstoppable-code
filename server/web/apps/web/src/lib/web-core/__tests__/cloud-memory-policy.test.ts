@@ -1678,6 +1678,36 @@ describe('protocol-backed cloud memory reads', () => {
     });
     expect((await entryRead(key)).content).toContain('cobalt');
   });
+  it('refuses a pinned project’s memory and the Bot memory scope list, which only a desktop Bot reads (CAN-8669)', async () => {
+    const key = (await searchRead()).hits[0]?.fileKey ?? '';
+    expect(key).not.toBe('');
+    for (const memory of ['workspace', 'user'] as const)
+      await expect(
+        reads['core.memory.entry.get'].handle({
+          session: agentSession,
+          params: {
+            scope: callerScope,
+            memory,
+            projectId: 'pinned-project',
+            fileKey: key,
+          },
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.memory.scopeUnavailable',
+        },
+      });
+    await expect(
+      reads['core.memory.scopes.list'].handle({
+        session: agentSession,
+        params: {},
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable', retry: { kind: 'never' } },
+    });
+    expect((await entryRead(key)).content).toContain('cobalt');
+  });
   it('refuses withheld, tombstoned, unavailable-key and currently blocked-origin reads', async () => {
     const key = (await searchRead()).hits[0]?.fileKey ?? '';
     rows[0] = retained(1, 'cobalt', 'WITHHELD');

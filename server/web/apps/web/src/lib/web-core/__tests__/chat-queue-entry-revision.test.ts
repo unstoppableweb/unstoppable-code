@@ -75,10 +75,13 @@ jest.mock('@/lib/web-core/idempotency', () => ({
   ) => run(),
 }));
 const mockLoadSnapshot = jest.fn();
+const mockLoadHistory = jest.fn();
 const mockCommandTurn = jest.fn();
 jest.mock('@/lib/cloud/cloud-conversation-service', () => ({
+  CloudConversationCursorError: class extends Error {},
   loadOwnedConversationSnapshot: (...args: unknown[]) =>
     mockLoadSnapshot(...args),
+  loadOwnedConversation: (...args: unknown[]) => mockLoadHistory(...args),
   commandOwnedConversationTurn: (...args: unknown[]) =>
     mockCommandTurn(...args),
 }));
@@ -109,12 +112,14 @@ import {
   CORE_CHAT_SNAPSHOT_CONVERSATION_MAX_BYTES,
   CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,
   CORE_CHAT_SNAPSHOT_GET_SCHEMA_REVISION,
+  CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
   CORE_STREAM_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { WEB_CORE_SCHEMA_REVISIONS } from '../manifest';
 import { agentSentFromCoreSender } from '@/lib/cloud/cloud-agent-sender';
 import { WEB_CORE_CHAT_HANDLERS, runtimeOf } from '../chat';
+import { WEB_CORE_CONVERSATION_PAGE_OPERATIONS } from '../conversation-page';
 import {
   chatFeedChanges,
   type ChatFeedBatch,
@@ -180,6 +185,7 @@ function handler(name: string) {
 
 beforeEach(() => {
   mockLoadSnapshot.mockReset();
+  mockLoadHistory.mockReset();
   mockCommandTurn.mockReset();
   mockCommandTurn.mockResolvedValue({
     kind: 'cancelled',
@@ -292,39 +298,78 @@ describe('cloud queue entry revisions (CAN-5841)', () => {
     },
   );
 
+  it.each(commands)(
+    "%s keeps a refused worktree's route code, so the page shows its copy (CAN-6924)",
+    async (name, params) => {
+      mockLoadSnapshot.mockResolvedValue(snapshotWith(queuedTurn()));
+      const { CloudWorktreeError, CLOUD_WORKTREE_ERROR_COPY } =
+        jest.requireActual<typeof import('@/lib/cloud/cloud-worktree-errors')>(
+          '@/lib/cloud/cloud-worktree-errors',
+        );
+      mockCommandTurn.mockRejectedValueOnce(
+        new CloudWorktreeError('cloud-worktree-changed'),
+      );
+      const answer = await outcome(handler(name).handle({ session, params }));
+      expect(answer).toMatchObject({
+        ok: false,
+        error: {
+          message: CLOUD_WORKTREE_ERROR_COPY['cloud-worktree-changed'],
+          details: { cloudCode: 'cloud-worktree-changed' },
+        },
+      });
+    },
+  );
+
   // CAN-7196 (SWAN 07:08, 07:46 GMT 19 Nov): Core checks an edit's replay
   // before its hold, and releases the hold in the edit's own commit, so an
   // ended hold on a replay proves the first attempt never landed and never
   // can. Only Core's exact code TURN_EDIT_HOLD_EXPIRED keeps today's answer
   // (failed_precondition, no retry) and adds that reason; any other code,
-  // and any words, carry no reason.
+  // and any words, never carry it. A code the route passes through rides as
+  // cloudCode, in the shared route-refusal shape every chat write answers
+  // (CAN-6924), so the page shows its copy.
   it.each([
     [
       'TURN_EDIT_HOLD_EXPIRED',
       'Queued turn edit protection is unavailable.',
       'turn_edit_hold_expired',
+      'TURN_EDIT_HOLD_EXPIRED',
     ],
     [
       'TURN_EDIT_HOLD_MISMATCH',
       'Queued turn edit protection is unavailable.',
       undefined,
+      'TURN_EDIT_HOLD_MISMATCH',
     ],
     [
       'TURN_EDIT_HELD',
       'Queued turn edit protection is unavailable.',
       undefined,
+      'TURN_EDIT_HELD',
     ],
-    ['AGENT_TURN_NOT_EDITABLE', 'The turn cannot be edited.', undefined],
-    ['CONVERSATION_COMMAND_FENCED', 'The command was fenced.', undefined],
-    ['SOME_FUTURE_CODE', 'Something new.', undefined],
+    [
+      'AGENT_TURN_NOT_EDITABLE',
+      'The turn cannot be edited.',
+      undefined,
+      undefined,
+    ],
+    [
+      'CONVERSATION_COMMAND_FENCED',
+      'The command was fenced.',
+      undefined,
+      // The route's answer for a fenced command (CAN-6856).
+      'message_supersede_pending',
+    ],
+    ['SOME_FUTURE_CODE', 'Something new.', undefined, undefined],
     [
       'TURN_EDIT_HOLD_MISMATCH',
       'TURN_EDIT_HOLD_EXPIRED: the hold expired',
       undefined,
+      'TURN_EDIT_HOLD_MISMATCH',
     ],
   ] as const)(
     "answers Core's 409 %s (%s) on a held edit with the ended-hold reason only for its exact code (CAN-7196)",
-    async (code, message, reason) => {
+    async (code, message, reason, cloudCode) => {
       mockLoadSnapshot.mockResolvedValue(snapshotWith(queuedTurn()));
       const { CoreApiError } = jest.requireActual<
         typeof import('@/lib/agentic-core/core-facade')
@@ -358,18 +403,18 @@ describe('cloud queue entry revisions (CAN-5841)', () => {
       const { error } = answer as {
         error: { details?: unknown; kind: string; retry: unknown };
       };
+      const detail = (key: string) =>
+        typeof error.details === 'object' && error.details !== null
+          ? Reflect.get(error.details, key)
+          : undefined;
       if (reason !== undefined)
         expect(error).toMatchObject({
           kind: 'failed_precondition',
           retry: { kind: 'never' },
           details: { reason },
         });
-      else
-        expect(
-          typeof error.details === 'object' && error.details !== null
-            ? Reflect.get(error.details, 'reason')
-            : undefined,
-        ).toBeUndefined();
+      else expect(detail('reason')).not.toBe('turn_edit_hold_expired');
+      expect(detail('cloudCode')).toBe(cloudCode);
       expect(mockCommandTurn).toHaveBeenCalledTimes(1);
     },
   );
@@ -1404,5 +1449,207 @@ describe("a chat's captured harness on its events (CAN-6777)", () => {
     expect(
       changes.filter((change) => change.type === 'tab.metadata_patched'),
     ).toEqual([]);
+  });
+});
+
+describe("a v2 chat's conversation, paged over the web core (CAN-6924)", () => {
+  const message = (index: number, bytes: number) => ({
+    id: `history-${index}`,
+    role: 'ASSISTANT',
+    content: [{ type: 'text', text: 'x'.repeat(bytes) }],
+    createdAt: '2026-11-14T10:00:00.000Z',
+  });
+  /** Core's snapshot of the newest `limit` messages, each `bytes` long. */
+  const core =
+    (bytes: number) => (_chat: unknown, options: { limit?: number }) =>
+      Promise.resolve({
+        snapshot: {
+          sessionId: 'session-1',
+          sessionStatus: 'RUNNING',
+          stateVersion: '7',
+          turns: [queuedTurn()],
+          messages: Array.from({ length: options.limit ?? 100 }, (_, index) =>
+            message(index, bytes),
+          ),
+        },
+        toolActivity: [],
+      });
+  const page = async (params: Record<string, unknown> = {}) =>
+    outcome(
+      WEB_CORE_CONVERSATION_PAGE_OPERATIONS[
+        'core.chat.conversation.page'
+      ].handle({ session, params: { scope, chatId: CHAT, ...params } }),
+    );
+
+  it("serves a chat too large for the snapshot's conversation at a smaller limit, the body REST answers for it", async () => {
+    // 100 messages of 60 KB is over the 4 MiB cap; 50 of them fit.
+    mockLoadSnapshot.mockImplementation(core(60_000));
+    const answer = await page();
+    if (!answer.ok) throw new Error('the page failed');
+    const result = CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS[
+      'core.chat.conversation.page'
+    ].result.parse(answer.result);
+    expect(result.limit).toBe(50);
+    expect(JSON.stringify(result.page).length).toBeLessThanOrEqual(
+      CORE_CHAT_SNAPSHOT_CONVERSATION_MAX_BYTES,
+    );
+    const { snapshot } = await core(60_000)(null, { limit: 50 });
+    expect(result.page).toEqual(
+      JSON.parse(
+        JSON.stringify({
+          ...snapshot,
+          toolActivity: [],
+          turnAuthors: {},
+          actor: { isOwner: true, capabilities: ['VIEW', 'PROMPT'] },
+          sharedSince: null,
+        }),
+      ),
+    );
+    const reads = mockLoadSnapshot.mock.calls.map(([, options]) => options);
+    expect(reads).toEqual([
+      { limit: 100, activityReads: expect.any(Map) },
+      { limit: 50, activityReads: expect.any(Map) },
+    ]);
+    // One store of tool reads across the retries, so each is read once.
+    expect(reads[1].activityReads).toBe(reads[0].activityReads);
+  });
+
+  it("refuses a single session's tool activity over the cap as tooLarge after one read, since no smaller window drops it", async () => {
+    mockLoadSnapshot.mockImplementation(async (chat, options) => ({
+      ...(await core(10)(chat, options)),
+      toolActivity: [{ kind: 'call', call: { output: 'x'.repeat(5 << 20) } }],
+    }));
+    const tooLarge = {
+      ok: false,
+      error: {
+        kind: 'resource_exhausted',
+        code: 'core.chat.conversation.page.tooLarge',
+      },
+    };
+    await expect(page()).resolves.toMatchObject(tooLarge);
+    // Every message is one session's: refused without halving.
+    const reads = mockLoadSnapshot.mock.calls.map(([, options]) => options);
+    expect(reads.map(({ limit }) => limit)).toEqual([100]);
+    // One message's ceiling never lets tool activity past the cap.
+    await expect(page({ limit: 1 })).resolves.toMatchObject(tooLarge);
+  });
+
+  it("serves a chained chat at the smaller window that drops an earlier session's tool activity", async () => {
+    mockLoadSnapshot.mockImplementation(async (chat, options) => {
+      const read = await core(10)(chat, options);
+      const limit = options.limit ?? 100;
+      // The newest 25 messages are this session's; older ones the earlier's.
+      return {
+        ...read,
+        snapshot: {
+          ...read.snapshot,
+          messages: read.snapshot.messages.map((entry, index) =>
+            index < limit - 25 ? { ...entry, historySegment: -1 } : entry,
+          ),
+        },
+        // The earlier session's tools come only with a window reaching it.
+        toolActivity:
+          (options.limit ?? 100) > 25
+            ? [{ kind: 'call', call: { output: 'x'.repeat(5 << 20) } }]
+            : [],
+      };
+    });
+    await expect(page()).resolves.toMatchObject({
+      ok: true,
+      result: { limit: 25 },
+    });
+  });
+
+  it('serves a single message over the cap alone, up to the page ceiling', async () => {
+    mockLoadSnapshot.mockImplementation(core(5 * 1024 * 1024));
+    // From two messages, so the fixture stays small.
+    const answer = await page({ limit: 2 });
+    expect(answer).toMatchObject({ ok: true, result: { limit: 1 } });
+  });
+
+  it('refuses a single message over the page ceiling as tooLarge, for the client to read that page over REST', async () => {
+    mockLoadSnapshot.mockImplementation(core(13 * 1024 * 1024));
+    await expect(page({ limit: 1 })).resolves.toMatchObject({
+      ok: false,
+      error: {
+        kind: 'resource_exhausted',
+        code: 'core.chat.conversation.page.tooLarge',
+      },
+    });
+  });
+
+  it('refuses a one-message window that also carries an open row as tooLarge over the cap, not under the single-message ceiling', async () => {
+    mockLoadSnapshot.mockImplementation(async (chat, options) => {
+      const read = await core(5 * 1024 * 1024)(chat, options);
+      // Core adds the queued turn's prompt beside the one history row.
+      return {
+        ...read,
+        snapshot: {
+          ...read.snapshot,
+          messages: [
+            ...read.snapshot.messages,
+            { ...message(99, 10), id: 'queued-prompt', role: 'USER' },
+          ],
+        },
+      };
+    });
+    await expect(page({ limit: 1 })).resolves.toMatchObject({
+      ok: false,
+      error: {
+        kind: 'resource_exhausted',
+        code: 'core.chat.conversation.page.tooLarge',
+      },
+    });
+  });
+
+  it('refuses a page that fits the cap but not the result schema as tooLarge, so the client reads it over REST', async () => {
+    // Small, but nested past the protocol's JSON depth.
+    let nested: unknown = 'deep';
+    for (let level = 0; level < 70; level += 1) nested = { nested };
+    mockLoadHistory.mockResolvedValue({
+      sessionId: 'session-1',
+      stateVersion: '7',
+      messages: [{ ...message(0, 10), metadata: nested }],
+      nextCursor: null,
+    });
+    await expect(page({ cursor: 'older', limit: 20 })).resolves.toMatchObject({
+      ok: false,
+      error: {
+        kind: 'resource_exhausted',
+        code: 'core.chat.conversation.page.tooLarge',
+      },
+    });
+  });
+
+  it("serves an older page for a cursor, as REST's history read", async () => {
+    const history = {
+      sessionId: 'session-1',
+      stateVersion: '7',
+      messages: [message(0, 10)],
+      nextCursor: null,
+    };
+    mockLoadHistory.mockResolvedValue(history);
+    await expect(page({ cursor: 'older', limit: 20 })).resolves.toEqual({
+      ok: true,
+      result: { page: history, limit: 20 },
+    });
+    expect(mockLoadHistory).toHaveBeenCalledWith(
+      expect.anything(),
+      { cursor: 'older', limit: 20 },
+      expect.any(Map),
+    );
+  });
+
+  it('refuses a chat the viewer cannot see, with no read', async () => {
+    mockHiddenChats.add(CHAT);
+    try {
+      await expect(page()).resolves.toMatchObject({
+        ok: false,
+        error: { kind: 'not_found' },
+      });
+    } finally {
+      mockHiddenChats.delete(CHAT);
+    }
+    expect(mockLoadSnapshot).not.toHaveBeenCalled();
   });
 });

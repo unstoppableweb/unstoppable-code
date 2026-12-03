@@ -15,14 +15,9 @@ import {
   RailIconButton,
   RailSectionHeader,
   WorkEntryRow,
-  type WorkEntryRowCompactAction,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
-import {
-  BulletListIcon,
-  EyeOffIcon,
-  PlusIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
+import { BulletListIcon, PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   BotsSectionMenu,
   botRowMenuItems,
@@ -32,13 +27,6 @@ import {
 import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
 const NO_PROJECTS: readonly BotsMenuProject[] = [];
-
-/** A section row's second hover action: it hides the row, never archives. */
-const HIDE_FROM_SIDEBAR_ACTION: WorkEntryRowCompactAction = {
-  label: BOTS_COPY.hideFromSidebar,
-  icon: EyeOffIcon,
-  testIdSuffix: '-hide-button',
-};
 
 /** A Bot row's live state, as on a Work Entry row. */
 export interface BotRowStatus {
@@ -70,6 +58,12 @@ export interface BotsSidebarSectionProps {
    * New Bot; like the Projects **+**, it shows without hover.
    */
   readonly onNewBot?: () => void;
+  /**
+   * Opens a Bot's settings, as the Bot page header's gear does. A row the
+   * person can edit (`actions` writable) then shows a Settings cog on hover
+   * and a Settings item first in its menu.
+   */
+  readonly onOpenBotSettings?: (botId: string) => void;
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /**
@@ -101,6 +95,8 @@ export interface BotSidebarRowProps {
   readonly projects?: readonly BotsMenuProject[];
   /** Set on a row pinned under this project (its menu unpins it there). */
   readonly pinnedProjectId?: string;
+  /** Opens this Bot's settings (`BotsSidebarSectionProps.onOpenBotSettings`). */
+  readonly onOpenBotSettings?: (botId: string) => void;
 }
 
 /**
@@ -118,6 +114,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   actions,
   projects = NO_PROJECTS,
   pinnedProjectId,
+  onOpenBotSettings,
 }: BotSidebarRowProps): JSX.Element {
   const open = useCallback(
     (): void =>
@@ -127,10 +124,15 @@ export const BotSidebarRow = memo(function BotSidebarRow({
     [bot, onOpenBot, pinnedProjectId],
   );
   const writable = actions?.writable === true;
-  const pending = actions?.pendingBotIds.has(bot.botId) === true;
-  // A section row's hover shows Pin to top and Hide from sidebar (hides the
-  // row only; the Bot keeps running; Archive is in its menu); a pinned
-  // copy under a project keeps only its menu.
+  // A row the person can edit opens its Bot's settings from its hover cog
+  // and the top of its menu, as the Bot page header's gear does.
+  const openSettings =
+    writable && onOpenBotSettings !== undefined
+      ? (): void => onOpenBotSettings(bot.botId)
+      : undefined;
+  // A section row's hover shows the Settings cog and Pin to top; Hide from
+  // sidebar (hides the row only; the Bot keeps running) and Archive are in
+  // its menu. A pinned copy under a project keeps only its menu.
   const sectionRow = writable && pinnedProjectId === undefined;
   const renderMenuItems =
     writable && actions !== undefined
@@ -142,6 +144,9 @@ export const BotSidebarRow = memo(function BotSidebarRow({
               projects,
               pinnedProjectId,
               testIdFor: menu.testIdFor,
+              ...(openSettings === undefined
+                ? {}
+                : { onOpenSettings: openSettings }),
             })}
             onSelect={(item): void => {
               menu.close();
@@ -156,7 +161,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       testId={`${testIdPrefix}${bot.botId}`}
       entryId={bot.botId}
       stickySelection={false}
-      leadingGlyph={<BotGlyph value={bot.glyph} size="xs" />}
+      leadingGlyph={<BotGlyph value={bot.glyph} size="xs" emojiTile={false} />}
       selected={selected}
       working={status?.working === true}
       hasUnread={!selected && status?.hasUnread === true}
@@ -169,11 +174,12 @@ export const BotSidebarRow = memo(function BotSidebarRow({
         ? {
             onTogglePin: (next: boolean): void =>
               actions.setPinnedToTop(bot, next),
-            onArchive: (): void => actions.hideFromSidebar(bot),
-            archiveAction: HIDE_FROM_SIDEBAR_ACTION,
-            ...(pending
-              ? { archiveDisabledReason: BOTS_COPY.writePending }
-              : {}),
+            ...(openSettings === undefined
+              ? {}
+              : {
+                  onOpenSettings: openSettings,
+                  openSettingsLabel: BOTS_COPY.openSettings,
+                }),
           }
         : {})}
       {...(renderMenuItems === undefined
@@ -197,6 +203,7 @@ export function BotsSidebarSection({
   onOpenBot,
   onOpenBotsList,
   onNewBot,
+  onOpenBotSettings,
   statusFor,
   renderBotChildren,
   actions,
@@ -299,6 +306,7 @@ export function BotsSidebarSection({
                 touch={touch}
                 actions={actions}
                 projects={projects}
+                onOpenBotSettings={onOpenBotSettings}
               />
               {renderBotChildren?.(bot.botId)}
             </div>

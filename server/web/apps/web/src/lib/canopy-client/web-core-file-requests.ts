@@ -36,6 +36,7 @@ import {
 } from '@canopy/ui-app/file-link-status';
 import { clientCloudErrorCode } from '@/lib/cloud-client/transport/send-error';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import { GENERIC_FAILURE_MESSAGE } from '@/components/chat/cloud-request-error';
 import { CloudFileRequestError } from './cloud-file-errors';
 
 /** A Cowork chat's only web core file root. */
@@ -104,6 +105,14 @@ export function cloudFileErrorFromWebCore(
   existsCode = 'FILE_CONFLICT',
 ): CloudFileRequestError {
   const details = isRecord(payload.details) ? payload.details : undefined;
+  // A refusal with no code shows REST's generic copy, as
+  // cloudRequestErrorFromWebCore does, so raw server text never shows: the
+  // dispatcher's catch-all for a failing handler is uncoded (CAN-6924). Any
+  // code (protocol, route, or one mapped here) marks authored text, kept.
+  const coded =
+    payload.code !== undefined || typeof details?.cloudCode === 'string';
+  const copy = (authored: boolean): string =>
+    authored ? payload.message : GENERIC_FAILURE_MESSAGE;
   if (details?.reason === 'sandbox_sleeping')
     return new CloudFileRequestError(
       409,
@@ -113,7 +122,7 @@ export function cloudFileErrorFromWebCore(
         ? details.cloudCode
         : 'SANDBOX_NOT_READY',
       { wakeAllowed: details.wakeAllowed === true },
-      payload.message,
+      copy(coded),
     );
   if (details?.reason === 'insufficient_credits')
     return new CloudFileRequestError(
@@ -122,7 +131,7 @@ export function cloudFileErrorFromWebCore(
         ? clientCloudErrorCode(details.cloudCode)
         : 'INSUFFICIENT_CREDITS',
       undefined,
-      payload.message,
+      copy(coded),
     );
   const code =
     payload.code === 'worker.filesystem.file.revisionConflict'
@@ -136,7 +145,7 @@ export function cloudFileErrorFromWebCore(
     STATUS_BY_KIND[payload.kind] ?? 500,
     code,
     payload.details,
-    payload.message,
+    copy(coded || code !== undefined),
   );
 }
 

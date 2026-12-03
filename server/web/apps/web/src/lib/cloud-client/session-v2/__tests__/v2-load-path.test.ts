@@ -23,7 +23,10 @@ import {
   CONVERSATION_DELIVERY_UNSAVED,
   holdsConversationBinding,
 } from '@/lib/cloud-client/session-v2/send-failure-notices';
-import { parseConversationSnapshot } from '@/lib/cloud/conversation-v2-wire';
+import {
+  parseConversationHistoryPage,
+  parseConversationSnapshot,
+} from '@/lib/cloud/conversation-v2-wire';
 import {
   ConversationTransportError,
   type ConversationBinding,
@@ -340,6 +343,10 @@ describe("a first open's account activation (CAN-6863)", () => {
   interface ThreadReads {
     readonly latest?: WebCoreBindingConversation | null;
     readonly reread?: WebCoreBindingConversation | null;
+    /** Pages over the web core (CAN-6924), by cursor ('' for the snapshot). */
+    readonly pages?: Readonly<Record<string, unknown>>;
+    /** The thread names the chat's session: the chat adopts it, and reads again when told. */
+    readonly named?: boolean;
   }
 
   function opened(
@@ -387,7 +394,12 @@ describe("a first open's account activation (CAN-6863)", () => {
       ...binding,
       bindingGeneration: ++generation,
     });
+    const named: { name?: (session: { sessionId: string }) => void } = {};
     const transport = {
+      adopt: () => {
+        calls.push('adopt');
+        return bind();
+      },
       discover: async (
         _chatId: string,
         beforeBind?: (metadata: {
@@ -431,7 +443,15 @@ describe("a first open's account activation (CAN-6863)", () => {
             // A thread that names no session yet: the chat binds over REST
             // discovery, and reads its snapshot through the thread.
             webCoreSession: {
-              observe: () => () => undefined,
+              observe: (listener) => {
+                named.name = (session) =>
+                  listener({
+                    ...session,
+                    runtimeStatus: 'idle',
+                    activeTurnId: null,
+                  });
+                return () => undefined;
+              },
               refresh: () => undefined,
               conversation: {
                 hold: () => {
@@ -448,10 +468,19 @@ describe("a first open's account activation (CAN-6863)", () => {
                   calls.push('thread reread');
                   return thread.reread ?? null;
                 },
+                ...(thread.pages === undefined
+                  ? {}
+                  : {
+                      page: async (cursor?: string) => {
+                        calls.push(`web core page ${cursor ?? ''}`.trim());
+                        return thread.pages?.[cursor ?? ''] ?? null;
+                      },
+                    }),
               },
             },
           }),
     });
+    if (thread?.named === true) named.name?.({ sessionId: SESSION });
     const heldBeforeOpen = holds;
     const open = resource.open().catch((error: unknown) => error);
     return {
@@ -640,6 +669,475 @@ describe("a first open's account activation (CAN-6863)", () => {
     await h.open;
     await flush();
     expect(h.calls).toContain('thread reread');
+    expect(h.calls).toContain('snapshot read');
+    expect(h.resource.getSnapshot().stateVersion).toBe('5');
+    h.resource.dispose();
+  });
+
+  it("opens a chat too large for the thread's snapshot paged over the web core, with no REST read, and loads older pages there too (CAN-6924)", async () => {
+    const h = opened(null, {
+      thread: {
+        latest: null,
+        reread: null,
+        pages: {
+          '': {
+            ...snapshot('9', [message('message-paged', 4, 'the newest page')]),
+            hasMoreHistory: true,
+            historyCursor: 'older-1',
+          },
+          'older-1': {
+            '@type': 'agent_conversation_history_page',
+            protocolVersion: 2,
+            sessionId: SESSION,
+            snapshotStateVersion: '9',
+            messageWatermark: '1',
+            eventAfter: '0',
+            messages: [message('message-older', 1, 'an older page')],
+            turns: [],
+            hasMoreHistory: false,
+            historyCursor: null,
+          },
+        },
+      },
+    });
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    expect(h.calls).toContain('web core page');
+    expect(h.resource.getSnapshot().stateVersion).toBe('9');
+    await h.resource.loadOlder();
+    await flush();
+    expect(h.calls).toContain('web core page older-1');
+    expect(h.calls).not.toContain('snapshot read');
+    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
+      'an older page',
+    );
+    h.resource.dispose();
+  });
+
+  it('pages back every row a capped snapshot leaves between it and the cached window (CAN-6924)', async () => {
+    const row = (seq: number) => message(`message-${seq}`, seq, `row ${seq}`);
+    const older = (rows: readonly number[], historyCursor: string | null) => ({
+      '@type': 'agent_conversation_history_page',
+      protocolVersion: 2,
+      sessionId: SESSION,
+      snapshotStateVersion: '9',
+      messageWatermark: String(rows[0]),
+      eventAfter: '0',
+      messages: rows.map(row),
+      turns: [],
+      hasMoreHistory: historyCursor !== null,
+      historyCursor,
+    });
+    const h = opened(
+      {
+        accountKey: ACCOUNT,
+        authGeneration: GENERATION,
+        chatId: CHAT,
+        // An earlier visit's window: rows 1 to 4.
+        state: reduceConversationV2(initialConversationV2State(binding), {
+          type: 'snapshot.install',
+          binding,
+          snapshot: parseConversationSnapshot(
+            snapshot('3', [1, 2, 3, 4].map(row)),
+          ),
+        }),
+        draftText: '',
+        updatedAtMs: 1,
+      },
+      {
+        thread: {
+          latest: null,
+          reread: null,
+          pages: {
+            // Capped to two rows: 5 and 6 lie between it and the cache.
+            '': {
+              ...snapshot('9', [7, 8].map(row)),
+              hasMoreHistory: true,
+              historyCursor: 'older-1',
+            },
+            'older-1': older([5, 6], 'older-2'),
+            'older-2': older([3, 4], 'older-3'),
+            'older-3': older([1, 2], null),
+          },
+        },
+      },
+    );
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    for (let page = 0; page < 3; page += 1) {
+      await h.resource.loadOlder();
+      await flush();
+    }
+    const transcript = JSON.stringify(h.resource.getSnapshot().transcript);
+    for (let seq = 1; seq <= 8; seq += 1)
+      expect(transcript).toContain(`row ${seq}`);
+    h.resource.dispose();
+  });
+
+  // Two turns, each a prompt (odd rows) and its reply.
+  const row = (seq: number) => ({
+    ...message(`message-${seq}`, seq, `row ${seq}`),
+    role: seq % 2 === 1 ? 'USER' : 'ASSISTANT',
+    turnId: `turn-${Math.ceil(seq / 2)}`,
+  });
+  const turn = (n: number) => ({
+    turnId: `turn-${n}`,
+    queueOrder: String(n),
+    clientRequestId: `request-turn-${n}`,
+    userMessageId: `message-${2 * n - 1}`,
+    inferenceRunId: `run-${n}`,
+    assistantMessageId: `message-${2 * n}`,
+    status: 'COMPLETED',
+  });
+  const older = (
+    rows: readonly number[],
+    turns: readonly number[],
+    historyCursor: string | null,
+  ) => ({
+    '@type': 'agent_conversation_history_page',
+    protocolVersion: 2,
+    sessionId: SESSION,
+    snapshotStateVersion: '9',
+    messageWatermark: String(rows[0]),
+    eventAfter: '0',
+    messages: rows.map(row),
+    turns: turns.map(turn),
+    hasMoreHistory: historyCursor !== null,
+    historyCursor,
+  });
+  /** Snapshot pages capped to one message: the last reply, without its prompt. */
+  const cappedPages = {
+    '': {
+      ...snapshot('9', []),
+      messages: [row(4)],
+      turns: [turn(2)],
+      hasMoreHistory: true,
+      historyCursor: 'older-1',
+    },
+    'older-1': older([3], [2], 'older-2'),
+    'older-2': older([1, 2], [1], null),
+  };
+  /** Rows 1 to 4 each show once, in order. */
+  const expectEveryRowOnce = (transcript: string): void => {
+    const at = [1, 2, 3, 4].map((seq) => transcript.indexOf(`row ${seq}`));
+    expect(at.every((index) => index >= 0)).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+    // One canonical message per id.
+    for (let seq = 1; seq <= 4; seq += 1)
+      expect(transcript.split(`"id":"message-${seq}",`)).toHaveLength(2);
+  };
+
+  it('pages back the prompt a capped snapshot splits from its cached reply, then every earlier row once (CAN-6924)', async () => {
+    const h = opened(
+      {
+        accountKey: ACCOUNT,
+        authGeneration: GENERATION,
+        chatId: CHAT,
+        state: reduceConversationV2(initialConversationV2State(binding), {
+          type: 'snapshot.install',
+          binding,
+          snapshot: parseConversationSnapshot({
+            ...snapshot('3', []),
+            messages: [1, 2, 3, 4].map(row),
+            turns: [1, 2].map(turn),
+          }),
+        }),
+        draftText: '',
+        updatedAtMs: 1,
+      },
+      { thread: { latest: null, reread: null, pages: cappedPages } },
+    );
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    for (let page = 0; page < 2; page += 1) {
+      await h.resource.loadOlder();
+      await flush();
+    }
+    expectEveryRowOnce(JSON.stringify(h.resource.getSnapshot().transcript));
+    h.resource.dispose();
+  });
+
+  /** Each id shows once, in this order. */
+  const expectInOrderOnce = (transcript: string, ids: readonly string[]) => {
+    const at = ids.map((id) => transcript.indexOf(`"id":"${id}",`));
+    expect(at.every((index) => index >= 0)).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+    for (const id of ids)
+      expect(transcript.split(`"id":"${id}",`)).toHaveLength(2);
+  };
+  /** A chat bound to the session its thread names, read over web core pages. */
+  const adopted = async (pages: Readonly<Record<string, unknown>>) => {
+    const h = opened(null, {
+      thread: { latest: null, reread: null, pages, named: true },
+    });
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    return h;
+  };
+  /** An earlier session's row. */
+  const earlier = (id: string, seq: number, role: string) => ({
+    ...message(id, seq, id),
+    role,
+    turnId: 'turn-prior',
+    historySegment: -1,
+  });
+  const priorTurn = {
+    ...turn(1),
+    turnId: 'turn-prior',
+    userMessageId: 'prior-prompt',
+    assistantMessageId: 'prior-reply',
+    historySegment: -1,
+  };
+
+  it("keeps a prompt Load older restored when the same capped window, ending an earlier session's turn, is read again at its version (CAN-6924)", async () => {
+    const h = await adopted({
+      '': {
+        ...snapshot('9', []),
+        messages: [
+          earlier('prior-reply', 2, 'ASSISTANT'),
+          message('current', 1, 'current'),
+        ],
+        turns: [priorTurn],
+        hasMoreHistory: true,
+        historyCursor: 'prior-page',
+      },
+      'prior-page': {
+        ...older([], [], null),
+        messageWatermark: '1',
+        messages: [earlier('prior-prompt', 1, 'USER')],
+        turns: [priorTurn],
+      },
+    });
+    await h.resource.loadOlder();
+    await flush();
+    // The thread reports a change; the same capped window comes back at its version.
+    h.resource.readWebCoreSnapshot?.();
+    await flush();
+    expect(h.calls.filter((call) => call === 'web core page')).toHaveLength(2);
+    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
+      'prior-prompt',
+      'prior-reply',
+      'current',
+    ]);
+    h.resource.dispose();
+  });
+
+  it("keeps every row when the same version is read again with a wider window that reaches an earlier session's (CAN-6924)", async () => {
+    const pages: Record<string, unknown> = { ...cappedPages };
+    // Version 9 capped to its last reply, with Load older left.
+    const h = await adopted(pages);
+    // Version 9 again, wider: every row, and an earlier session's before them.
+    pages[''] = {
+      ...snapshot('9', []),
+      messages: [
+        { ...message('prior', 1, 'prior'), historySegment: -1 },
+        ...[1, 2, 3, 4].map(row),
+      ],
+      turns: [1, 2].map(turn),
+    };
+    h.resource.readWebCoreSnapshot?.();
+    await flush();
+    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
+      'prior',
+      'message-1',
+      'message-2',
+      'message-3',
+      'message-4',
+    ]);
+    // Nothing is left to load, and nothing was lost.
+    await h.resource.loadOlder();
+    await flush();
+    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
+      'prior',
+      'message-1',
+      'message-2',
+      'message-3',
+      'message-4',
+    ]);
+    h.resource.dispose();
+  });
+
+  /** Version 9 capped beside an open prompt, with completed rows on both sides. */
+  const openPromptPages = {
+    '': {
+      ...snapshot('9', []),
+      messages: [
+        {
+          ...message('queued', 2, 'queued'),
+          role: 'USER',
+          turnId: 'turn-queued',
+        },
+        message('done-5', 5, 'done 5'),
+      ],
+      turns: [
+        {
+          turnId: 'turn-queued',
+          queueOrder: '1',
+          clientRequestId: 'request-queued',
+          userMessageId: 'queued',
+          inferenceRunId: null,
+          assistantMessageId: null,
+          status: 'QUEUED',
+        },
+      ],
+      pendingTurnCount: 1,
+      hasMoreHistory: true,
+      historyCursor: 'older-1',
+    },
+    'older-1': {
+      ...older([], [], null),
+      messageWatermark: '1',
+      messages: [
+        message('done-1', 1, 'done 1'),
+        message('done-4', 4, 'done 4'),
+      ],
+    },
+  };
+
+  it('brings back with Load older every completed row on both sides of an open prompt (CAN-6924)', async () => {
+    const h = opened(null, {
+      thread: { latest: null, reread: null, pages: openPromptPages },
+    });
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    await h.resource.loadOlder();
+    await flush();
+    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
+      'done-1',
+      'done-4',
+      'done-5',
+    ]);
+    h.resource.dispose();
+  });
+
+  it('keeps every completed row reachable when a chat loaded across an open prompt reopens from its cache at the same version (CAN-6924)', async () => {
+    // One page's real cache, kept across both visits.
+    const shared = createSharedConversationV2Persistence(() =>
+      createConversationV2Persistence({ indexedDB: undefined }),
+    );
+    const held = shared.lease();
+    held.acquire();
+    const visit = async () => {
+      const cache = shared.lease();
+      cache.acquire();
+      const h = opened(null, {
+        cache,
+        thread: { latest: null, reread: null, pages: openPromptPages },
+      });
+      await flush();
+      h.succeed();
+      await h.open;
+      await flush();
+      return h;
+    };
+    const first = await visit();
+    await first.resource.loadOlder();
+    await flush();
+    first.resource.dispose();
+    await flush();
+    // Reopened from the cache, then the same version is installed over it.
+    const second = await visit();
+    await second.resource.loadOlder();
+    await flush();
+    expectInOrderOnce(
+      JSON.stringify(second.resource.getSnapshot().transcript),
+      ['done-1', 'done-4', 'done-5'],
+    );
+    second.resource.dispose();
+    held.close();
+  });
+
+  it("clears an earlier session's tools-unavailable notice when the same version is read again with its tool details (CAN-6924)", async () => {
+    const window = (toolsMissing: boolean) => ({
+      ...snapshot('9', []),
+      messages: [
+        {
+          ...earlier('prior-reply', 2, 'ASSISTANT'),
+          ...(toolsMissing ? { historyToolActivityIncomplete: true } : {}),
+        },
+        message('current', 1, 'current'),
+      ],
+      turns: [priorTurn],
+    });
+    const pages: Record<string, unknown> = { '': window(true) };
+    const h = await adopted(pages);
+    const transcript = () =>
+      JSON.stringify(h.resource.getSnapshot().transcript);
+    expect(transcript()).toContain('history-tools-unavailable');
+    // The same version again, its earlier session's tool details read.
+    pages[''] = window(false);
+    h.resource.readWebCoreSnapshot?.();
+    await flush();
+    expect(transcript()).not.toContain('history-tools-unavailable');
+    expectInOrderOnce(transcript(), ['prior-reply', 'current']);
+    h.resource.dispose();
+  });
+
+  it("keeps a capped snapshot's cursor through the cache when the cached rows of the same version do not connect to it (CAN-6924)", async () => {
+    // One page's real cache, kept across three visits.
+    const shared = createSharedConversationV2Persistence(() =>
+      createConversationV2Persistence({ indexedDB: undefined }),
+    );
+    // Held for the whole page, so the cache outlives each visit's binding.
+    const held = shared.lease();
+    held.acquire();
+    const visit = async (pages: Readonly<Record<string, unknown>>) => {
+      const cache = shared.lease();
+      cache.acquire();
+      const h = opened(null, {
+        cache,
+        thread: { latest: null, reread: null, pages },
+      });
+      await flush();
+      h.succeed();
+      await h.open;
+      await flush();
+      return h;
+    };
+    // The first visit caches every row of version 9, with no more history.
+    const first = await visit({
+      '': {
+        ...snapshot('9', []),
+        messages: [1, 2, 3, 4].map(row),
+        turns: [1, 2].map(turn),
+      },
+    });
+    first.resource.dispose();
+    await flush();
+    // The next gets version 9 capped to the last reply, and caches it.
+    const second = await visit(cappedPages);
+    second.resource.dispose();
+    await flush();
+    // A reopen pages every row back from the cache.
+    const third = await visit(cappedPages);
+    for (let page = 0; page < 2; page += 1) {
+      await third.resource.loadOlder();
+      await flush();
+    }
+    expectEveryRowOnce(JSON.stringify(third.resource.getSnapshot().transcript));
+    third.resource.dispose();
+    held.close();
+  });
+
+  it('reads a page over REST when the web core gives none: one message over its ceiling, or an older server (CAN-6924)', async () => {
+    const h = opened(null, {
+      thread: { latest: null, reread: null, pages: {} },
+    });
+    await flush();
+    h.succeed();
+    await h.open;
+    await flush();
+    expect(h.calls).toContain('web core page');
     expect(h.calls).toContain('snapshot read');
     expect(h.resource.getSnapshot().stateVersion).toBe('5');
     h.resource.dispose();

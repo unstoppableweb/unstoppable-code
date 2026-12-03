@@ -516,12 +516,14 @@ export interface ChatViewer {
 /**
  * The chat when the caller holds `capability` on it, as the cloud routes
  * check, and it belongs to the task `scope` names; not_found otherwise.
+ * `anyTask` skips the task match, for a change that names the chat alone.
  */
 export async function chatInScope(
   session: ChatViewer,
   scope: { readonly workspaceId: string; readonly worktreeId: string },
   chatId: string,
   capability: 'VIEW' | 'PROMPT',
+  { anyTask = false }: { readonly anyTask?: boolean } = {},
 ): Promise<ChatInScope> {
   const access = isUuid(chatId)
     ? await resolveCloudChatAccess(session.user, chatId)
@@ -539,8 +541,9 @@ export async function chatInScope(
     !access.actor.capabilities.includes(capability) ||
     // Cloud ids are lowercase UUIDs; a client may send any case.
     access.chat.workspaceId !== scope.workspaceId.toLowerCase() ||
-    (row.taskChatExternalId ?? access.chat.chatId) !==
-      scope.worktreeId.toLowerCase()
+    (!anyTask &&
+      (row.taskChatExternalId ?? access.chat.chatId) !==
+        scope.worktreeId.toLowerCase())
   )
     throw refuse('not_found', 'The chat was not found.');
   return { ...access, createdAt: row.createdAt };
@@ -1422,11 +1425,13 @@ export async function sendWebCoreChatMessage(
       throw await attachmentRefusal(error);
     // Superseded (CAN-6856): only a settled supersede refuses for good. No
     // code: shipped clients check send errors against a closed code list, and
-    // an unknown one reads as an internal error that never retries.
+    // an unknown one reads as an internal error that never retries. REST's
+    // code rides in details, so the web keeps this copy (CAN-6924).
     if (error instanceof ChatSendSupersededError)
       throw refuse(
         'failed_precondition',
         'This message was replaced by a later send and was not sent.',
+        { details: { cloudCode: 'message_superseded' } },
       );
     // A supersede is running and may yet find this send applied: retry with
     // the same command, never treat it as refused.
@@ -1636,8 +1641,9 @@ async function ownedChatInScope(
   session: WebCoreSession,
   scope: { readonly workspaceId: string; readonly worktreeId: string },
   chatId: string,
+  options?: { readonly anyTask?: boolean },
 ): Promise<ChatInScope> {
-  const access = await chatInScope(session, scope, chatId, 'PROMPT');
+  const access = await chatInScope(session, scope, chatId, 'PROMPT', options);
   if (!access.actor.isOwner)
     throw refuse('not_found', 'The chat was not found.');
   return access;
@@ -1816,17 +1822,25 @@ async function queueCommand(
       error.code === 'TURN_EDIT_HOLD_EXPIRED' &&
       holdId !== undefined
     )
-      return translated(error, true, conversationRouteError).catch(
+      return translated(error, true, conversationRouteError, true).catch(
         (refusal: unknown) => {
-          throw refusal instanceof WebCoreError
-            ? new WebCoreError({
-                ...refusal.payload,
-                details: { reason: QUEUE_EDIT_HOLD_ENDED_REASON },
-              })
-            : refusal;
+          if (!(refusal instanceof WebCoreError)) throw refusal;
+          // The kept route code stays beside the ended-hold reason.
+          const { details } = refusal.payload;
+          throw new WebCoreError({
+            ...refusal.payload,
+            details: {
+              ...(typeof details === 'object' &&
+              details !== null &&
+              !Array.isArray(details)
+                ? details
+                : {}),
+              reason: QUEUE_EDIT_HOLD_ENDED_REASON,
+            },
+          });
         },
       );
-    return translated(error, true, conversationRouteError);
+    return translated(error, true, conversationRouteError, true);
   }
 }
 
@@ -2276,12 +2290,14 @@ interface LifecycleScope {
  * The owner's chat row in the scope's project and task, archived ones
  * included (archive and restore read archived chats); not_found otherwise.
  * Inside a transaction, read through it so the call holds one connection.
+ * `anyTask` skips the task match, for a close that names the chat alone.
  */
 async function ownedRowInScope(
   session: WebCoreSession,
   scope: LifecycleScope,
   chatId: string,
   db: Pick<Prisma.TransactionClient, 'cloudChat'> = prisma,
+  { anyTask = false }: { readonly anyTask?: boolean } = {},
 ): Promise<{
   readonly externalId: string;
   readonly taskChatExternalId: string | null;
@@ -2316,8 +2332,9 @@ async function ownedRowInScope(
       : null;
   if (
     row === null ||
-    (row.taskChatExternalId ?? row.externalId) !==
-      scope.worktreeId.toLowerCase()
+    (!anyTask &&
+      (row.taskChatExternalId ?? row.externalId) !==
+        scope.worktreeId.toLowerCase())
   )
     throw refuse('not_found', 'The chat was not found.');
   return row;
@@ -2574,7 +2591,7 @@ const archive = defineWebCoreOperation(
   },
 );
 
-const CLOSE_FIELDS = new Set(['type', 'tabId', 'mode']);
+const CLOSE_FIELDS = new Set(['type', 'tabId', 'mode', 'scope']);
 
 /**
  * One tab per call, as the REST chat DELETE takes it (CAN-6109): archive
@@ -2614,20 +2631,31 @@ const remove = defineWebCoreOperation(
     // lets a retry archive or discard a chat restored since; and each checks
     // under its lock that the chat is still in this project.
     const scope = { workspaceExternalId: params.projectId.toLowerCase() };
-    let retired: 'chat' | 'task' = 'task';
+    // A replay answers its stored receipt without the transaction below, so
+    // a tab-scoped close sets its cleanup scope here (CAN-6924).
+    let retired: 'chat' | 'task' = action.scope === 'tab' ? 'chat' : 'task';
     const changed = await withTransactionalIdempotency(
       session,
       operation,
       key,
       params,
       async (tx) => {
-        const row = await ownedRowInScope(session, params, action.tabId, tx);
+        // A tab-scoped close names the chat alone, as REST's scope=tab does:
+        // a close in flight may still name the task another close's
+        // promotion moved this tab out of (CAN-6924).
+        const row = await ownedRowInScope(session, params, action.tabId, tx, {
+          anyTask: action.scope === 'tab',
+        });
         if (action.mode === 'archive') {
           if (row.archivedAt !== null) return receipt(row.externalId, false);
-          // A tab closes on its own; the task's root archives the task.
-          retired = row.taskChatExternalId === null ? 'task' : 'chat';
+          // A tab closes on its own; the task's root archives the task,
+          // unless the close is tab-scoped (revision 2, CAN-6924).
+          retired =
+            row.taskChatExternalId === null && action.scope === undefined
+              ? 'task'
+              : 'chat';
           await (
-            row.taskChatExternalId === null
+            retired === 'task'
               ? setChatLifecycleIn(
                   tx,
                   session.user.id,
@@ -2748,7 +2776,11 @@ const update = defineWebCoreOperation(
         ...extraFields(action, SET_MODEL_FIELDS, 'action.'),
       ];
       if (unsupported.length > 0) throw unservedFields(unsupported);
-      const { chat } = await ownedChatInScope(session, scope, action.tabId);
+      // A model clear names the chat alone, as PATCH /cloud/chats/<id> does:
+      // another window's close may have moved it to a new task (CAN-6924).
+      const { chat } = await ownedChatInScope(session, scope, action.tabId, {
+        anyTask: action.model === null,
+      });
       // The change's own feed revision, so a client orders it among the
       // task's events (CAN-6346).
       const { summary, feedRevision } = await setChatModelInFeed(

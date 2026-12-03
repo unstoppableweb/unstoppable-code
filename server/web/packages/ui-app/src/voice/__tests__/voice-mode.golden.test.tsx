@@ -7,7 +7,9 @@
  * microphone's level, mute and Stop in place of Send; Esc ends it. A saved
  * voice turn renders as the person's bubble or the voice agent's reply with
  * the voice glyph. The Voice tab gains the voice agent's model, the
- * ask-first setting and the microphone.
+ * ask-first setting and the microphone. The model picker offers the host's
+ * Small tasks models, and a saved model they no longer include shows as
+ * unavailable with what to do (CAN-8635).
  */
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -60,7 +62,11 @@ interface FakeVoice extends VoiceFeaturesClient {
   readonly saved: Partial<VoicePreferences>[];
 }
 
-function fakeVoice(enabled: boolean, voiceModeAvailable = true): FakeVoice {
+function fakeVoice(
+  enabled: boolean,
+  voiceModeAvailable = true,
+  agentModel: string | null = null,
+): FakeVoice {
   const enabledListeners = new Set<() => void>();
   const listeners = new Set<() => void>();
   let on = enabled;
@@ -108,11 +114,25 @@ function fakeVoice(enabled: boolean, voiceModeAvailable = true): FakeVoice {
       interrupt: () => voice.calls.push('interrupt'),
       onHomeTurn: () => () => undefined,
       continueInNextChat: () => undefined,
+      reportHomeSend: () => undefined,
     },
     microphones: () =>
       Promise.resolve([{ id: 'mic-usb', label: 'USB microphone' }]),
-    agentModels: () =>
-      Promise.resolve([{ id: 'claude-haiku', label: 'Claude Haiku' }]),
+    agentModels: (saved) =>
+      Promise.resolve({
+        groups: [
+          {
+            label: 'Claude',
+            options: [{ id: 'claude-haiku', label: 'Claude Haiku' }],
+          },
+        ],
+        unavailable:
+          saved === 'claude-gone'
+            ? { id: 'claude-gone', label: 'Claude Gone', localModel: false }
+            : saved === 'ollama-gone'
+              ? { id: 'ollama-gone', label: 'Llama Gone', localModel: true }
+              : null,
+      }),
     model: {
       status: () => new Promise(() => undefined),
       install: () => new Promise(() => undefined),
@@ -124,7 +144,7 @@ function fakeVoice(enabled: boolean, voiceModeAvailable = true): FakeVoice {
         Promise.resolve({
           voice: 'af_heart',
           speed: 1,
-          agentModel: null,
+          agentModel,
           handoffAsksFirst: false,
           microphoneId: null,
         }),
@@ -394,5 +414,52 @@ describe('the Voice tab’s voice mode rows', () => {
     expect(
       byTestId('voice-handoff-asks-first')?.getAttribute('aria-checked'),
     ).toBe('true');
+  });
+
+  it('show a saved voice agent model that can’t run as unavailable, with what to do', async () => {
+    const voice = fakeVoice(true, true, 'claude-gone');
+    render(clientWith(true, voice), <VoiceSettingsSections />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(byTestId('voice-agent-model')?.textContent).toContain(
+      'Claude Gone (unavailable)',
+    );
+    const notice = byTestId('voice-agent-model-unavailable');
+    expect(notice?.textContent).toContain(
+      "Claude Gone isn't available on this computer right now",
+    );
+    expect(notice?.textContent).toContain(
+      "Voice mode can't answer until you choose another model.",
+    );
+    act(() => byTestId('voice-agent-model-unavailable-choose-model')?.click());
+    expect(byTestId('voice-agent-model')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+  });
+
+  it('say an unavailable Ollama model comes back when Ollama starts', async () => {
+    const voice = fakeVoice(true, true, 'ollama-gone');
+    render(clientWith(true, voice), <VoiceSettingsSections />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(byTestId('voice-agent-model-unavailable')?.textContent).toContain(
+      "Voice mode can't answer until you start Ollama or choose another model.",
+    );
+  });
+
+  it('show no warning for a model the host offers, or for the Small tasks model', async () => {
+    render(
+      clientWith(true, fakeVoice(true, true, 'claude-haiku')),
+      <VoiceSettingsSections />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(byTestId('voice-agent-model')?.textContent).toContain(
+      'Claude Haiku',
+    );
+    expect(byTestId('voice-agent-model-unavailable')).toBeNull();
   });
 });

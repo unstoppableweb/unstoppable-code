@@ -85,7 +85,7 @@ const MOBILE_INSTALL_PLATFORMS: readonly MobileInstallPlatform[] = [
 ];
 
 /** Discriminates the mobile first-launch beacon from a web download click. */
-const APP_FIRST_LAUNCH_SOURCE = 'app-first-launch';
+export const APP_FIRST_LAUNCH_SOURCE = 'app-first-launch';
 
 function isDownloadFeedPlatform(value: unknown): value is DownloadFeedPlatform {
   return (

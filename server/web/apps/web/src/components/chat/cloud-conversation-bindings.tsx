@@ -45,12 +45,17 @@ import {
   observeWebCoreCloudChatQuestions,
   observeWebCoreCloudChatQueue,
   observeWebCoreCloudChatRunning,
+  observeWebCoreCloudChatNotFound,
   observeWebCoreCloudChatSession,
   observeWebCoreCloudChatTurnSettled,
   holdWebCoreCloudChatConversation,
   latestWebCoreCloudChatConversation,
+  currentWebCoreCloudChatThread,
+  rebindWebCoreCloudChatThread,
+  revokeWebCoreCloudChatThread,
   refreshWebCoreCloudChatQueue,
   rereadWebCoreCloudChatConversation,
+  readWebCoreCloudChatConversationPage,
 } from '@/lib/web-core-client/cloud-chat-threads';
 import type {
   CloudChatCompactionRead,
@@ -85,6 +90,11 @@ interface CloudConversationBindingsProps {
   readonly onDiscoveredV2?: (chatId: string) => void;
   /** A chat the listing named v2 turned out v1 (CAN-6744). */
   readonly onListedV2Refused?: (chatId: string) => void;
+  /**
+   * Refreshes the listing and answers whether it still shares the chat with
+   * this recipient (CAN-6924): asked before a not-found revokes it.
+   */
+  readonly onRecheckShare?: (chatId: string) => Promise<boolean>;
   /**
    * Queued-message commands over the web core (CAN-6092, flag on). Must be
    * stable: a new one rebuilds every binding.
@@ -235,6 +245,7 @@ function CloudConversationBinding({
   discoveryOnlyChatIds,
   onDiscoveredV2,
   onListedV2Refused,
+  onRecheckShare,
   queueRoute,
   bindFromWebCoreThreads,
   client,
@@ -283,16 +294,9 @@ function CloudConversationBinding({
     mode.stopped();
     onDiscoveredV2?.(identity.localChatId);
   }, [identity.localChatId, mode, onDiscoveredV2]);
-  // A lease on the page's one cache (CAN-6863). It counts once taken after
-  // commit, here, before the binding opens; disposing the binding closes it.
-  const persistence = useMemo(
-    () => sharedPersistence.lease(),
-    [sharedPersistence],
-  );
-  useEffect(() => {
-    persistence.acquire();
-  }, [persistence]);
-  const disposalTokenRef = useRef<object | null>(null);
+  // The resource this row has mounted: a Strict Mode remount keeps it, a
+  // replacement or an unmount disposes it.
+  const mountedResourceRef = useRef<object | null>(null);
   // A chat opened in a pane when it binds confirms a listed v1 by discovery;
   // a background row trusts the listing (CAN-6744). Read once, at mount.
   const [trustsListedV1] = useState(
@@ -301,19 +305,37 @@ function CloudConversationBinding({
   // Read when the binding first opens, so a listing refresh never rebinds.
   const listedSessionRef = useRef(identity.listedSession);
   const onListedV2RefusedRef = useRef(onListedV2Refused);
-  const webCoreConnection = useContext(WebCoreCloudChatsContext)?.connection;
+  const onRecheckShareRef = useRef(onRecheckShare);
+  const webCoreChats = useContext(WebCoreCloudChatsContext);
+  const webCoreConnection = webCoreChats?.connection;
+  // A shared chat's recipient reads it from the web core once that serves it
+  // (CAN-6924); until then it stays on REST.
+  const fromWebCoreThreads =
+    bindFromWebCoreThreads === true &&
+    (!stableIdentity.sharedRecipient ||
+      webCoreChats?.scopeFor(stableIdentity.localChatId)?.recipient === true);
   // Whether a v2 chat on the web core waits for one that is offline: its
   // continuation is refused as its sends are (CAN-7248). Set once bound.
   const webCoreOfflineRef = useRef<() => boolean>(() => false);
+  // The connection a revoked recipient's thread stays closed over (CAN-6924).
+  const webCoreConnectionRef = useRef(webCoreConnection);
+  useEffect(() => {
+    webCoreConnectionRef.current = webCoreConnection;
+  }, [webCoreConnection]);
   useEffect(() => {
     listedSessionRef.current = identity.listedSession;
     onListedV2RefusedRef.current = onListedV2Refused;
-  }, [identity.listedSession, onListedV2Refused]);
-  const resource = useMemo(
-    () =>
-      createConversationHostBindingResource({
+    onRecheckShareRef.current = onRecheckShare;
+  }, [identity.listedSession, onListedV2Refused, onRecheckShare]);
+  // Each resource leases the page's one cache (CAN-6863), so disposing one
+  // a replacement abandoned closes only its own lease.
+  const { resource, persistence } = useMemo(() => {
+    const lease = sharedPersistence.lease();
+    return {
+      persistence: lease,
+      resource: createConversationHostBindingResource({
         identity: stableIdentity,
-        persistence,
+        persistence: lease,
         legacyAdapter,
         userMessageIdFor,
         notFoundMeansRevoked: stableIdentity.sharedRecipient,
@@ -325,14 +347,16 @@ function CloudConversationBinding({
         },
         onListedV2Refused: () =>
           onListedV2RefusedRef.current?.(stableIdentity.localChatId),
+        recheckShare: () =>
+          onRecheckShareRef.current?.(stableIdentity.localChatId) ??
+          Promise.resolve(false),
         ...(initialDiscoveryPriority === undefined
           ? {}
           : { initialDiscoveryPriority }),
         discoveryOnlyIfV2: mode.read,
         onDiscoveredV2: reportDiscoveredV2,
         ...(queueRoute === undefined ? {} : { queueRoute }),
-        // shortcut: shared chats stay on REST, remove with CAN-6046
-        ...(bindFromWebCoreThreads !== true || stableIdentity.sharedRecipient
+        ...(!fromWebCoreThreads
           ? {}
           : {
               webCoreSession: {
@@ -343,6 +367,26 @@ function CloudConversationBinding({
                   ),
                 refresh: () =>
                   refreshWebCoreCloudChatQueue(stableIdentity.externalChatId),
+                current: () =>
+                  currentWebCoreCloudChatThread(stableIdentity.localChatId),
+                rebind: (refused) =>
+                  rebindWebCoreCloudChatThread(
+                    stableIdentity.localChatId,
+                    refused,
+                  ),
+                revoke: () => {
+                  const connection = webCoreConnectionRef.current;
+                  if (connection !== undefined)
+                    revokeWebCoreCloudChatThread(
+                      connection,
+                      stableIdentity.localChatId,
+                    );
+                },
+                notFound: (listener) =>
+                  observeWebCoreCloudChatNotFound(
+                    stableIdentity.localChatId,
+                    listener,
+                  ),
                 // The store's snapshot reads are the thread's (CAN-6863).
                 conversation: {
                   hold: () =>
@@ -357,6 +401,11 @@ function CloudConversationBinding({
                     rereadWebCoreCloudChatConversation(
                       stableIdentity.localChatId,
                     ),
+                  page: (cursor) =>
+                    readWebCoreCloudChatConversationPage(
+                      stableIdentity.localChatId,
+                      cursor,
+                    ),
                 },
               },
             }),
@@ -370,21 +419,25 @@ function CloudConversationBinding({
             () => webCoreOfflineRef.current(),
           ),
       }),
-    [
-      identity.localChatId,
-      initialDiscoveryPriority,
-      onContinueSession,
-      mode,
-      reportDiscoveredV2,
-      queueRoute,
-      bindFromWebCoreThreads,
-      onTurnAccepted,
-      persistence,
-      stableIdentity,
-      trustsListedV1,
-      userMessageIdFor,
-    ],
-  );
+    };
+  }, [
+    identity.localChatId,
+    initialDiscoveryPriority,
+    onContinueSession,
+    mode,
+    reportDiscoveredV2,
+    queueRoute,
+    fromWebCoreThreads,
+    onTurnAccepted,
+    sharedPersistence,
+    stableIdentity,
+    trustsListedV1,
+    userMessageIdFor,
+  ]);
+  // A lease counts once taken after commit, here, before the binding opens.
+  useEffect(() => {
+    persistence.acquire();
+  }, [persistence]);
   // A discovery-only chat that opens gets a full binding: one that already
   // stopped at discovery opens again, now in full.
   useEffect(() => {
@@ -400,10 +453,7 @@ function CloudConversationBinding({
   const view = useConversationHostBinding(resource, {
     onOpenError: handleOpenError,
   });
-  const onWebCore =
-    bindFromWebCoreThreads === true &&
-    !stableIdentity.sharedRecipient &&
-    view.binding?.protocolVersion === 2;
+  const onWebCore = fromWebCoreThreads && view.binding?.protocolVersion === 2;
   useEffect(() => {
     webCoreOfflineRef.current = () => {
       const state = webCoreConnection?.getSnapshot().state;
@@ -563,21 +613,21 @@ function CloudConversationBinding({
     [identity.accountKey, identity.authGeneration, resource],
   );
   useEffect(() => {
-    const disposalToken = {};
-    disposalTokenRef.current = disposalToken;
+    mountedResourceRef.current = resource;
     return () => {
+      mountedResourceRef.current = null;
       onRemove(identity.localChatId, resource);
       queueMicrotask(() => {
-        if (disposalTokenRef.current !== disposalToken) return;
-        disposalTokenRef.current = null;
-        resource.dispose();
+        if (mountedResourceRef.current !== resource) resource.dispose();
       });
     };
   }, [identity.localChatId, onRemove, resource]);
   useEffect(() => () => bridge?.reset(), [bridge]);
   // Flag on, a v2 chat's binding never streams over REST (CAN-7248): one no
   // pane shows (a send in flight, the route chat) keeps a thread of its own.
-  return onWebCore ? (
+  // A recipient's binding opens with no pane (it is always bound): its thread
+  // binds first, so its first snapshot is the thread's, not REST's (CAN-6924).
+  return onWebCore || (fromWebCoreThreads && stableIdentity.sharedRecipient) ? (
     <KeptWebCoreCloudChatThread chatId={identity.localChatId} />
   ) : null;
 }
@@ -592,9 +642,16 @@ export function CloudConversationBindings(
       createConversationV2Persistence(),
     ),
   );
+  // A recipient's chat binds once the web core says whether it serves it.
+  const recipientsPending =
+    useContext(WebCoreCloudChatsContext)?.recipientsPending === true;
+  const bindings =
+    props.bindFromWebCoreThreads === true && recipientsPending
+      ? props.bindings.filter((identity) => !identity.sharedRecipient)
+      : props.bindings;
   return (
     <>
-      {props.bindings.map((identity) => (
+      {bindings.map((identity) => (
         <CloudConversationBinding
           key={identity.localChatId}
           {...props}

@@ -92,6 +92,14 @@ jest.mock('@/lib/cloud/cloud-lifecycle-service', () => ({
     scope: unknown,
   ) => mockWrite(tx, { userId, chatId, state }, scope),
 }));
+/** Each post-close delegate cleanup: its user, chat and scope. */
+const mockStops: unknown[][] = [];
+jest.mock('@/lib/cloud/cloud-managed-delegation', () => ({
+  ...jest.requireActual('@/lib/cloud/cloud-managed-delegation'),
+  stopDelegatesOfRetiredChat: async (...args: unknown[]) => {
+    mockStops.push(args);
+  },
+}));
 jest.mock('@/lib/cloud/cloud-service', () => ({
   ...jest.requireActual('@/lib/cloud/cloud-service'),
   closeChatTabIn: (
@@ -102,6 +110,7 @@ jest.mock('@/lib/cloud/cloud-service', () => ({
   ) => mockWrite(tx, { userId, chatId, closed: true }, scope),
 }));
 
+import { CORE_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { CloudLifecycleConflictError } from '@/lib/cloud/cloud-errors';
 import { WEB_CORE_CHAT_HANDLERS } from '../chat';
 import { outcome, webCoreTestSession } from './outcome';
@@ -148,6 +157,7 @@ beforeEach(() => {
   mockWrites.length = 0;
   mockReceipts.clear();
   mockRefusal = null;
+  mockStops.length = 0;
 });
 
 describe('core.chat.delete on the web core (CAN-6109)', () => {
@@ -270,6 +280,93 @@ describe('core.chat.delete on the web core (CAN-6109)', () => {
       },
     ]);
     expect(mockPlainReads).toEqual([]);
+  });
+
+  it("closes a task's first chat alone when the close is tab-scoped, as the REST DELETE's scope=tab does (CAN-6924)", async () => {
+    const params = (action: Record<string, unknown>, revision?: 2) =>
+      CORE_INSTRUCTION_DEFINITIONS['core.chat.delete'].params.safeParse({
+        projectId: PROJECT,
+        worktreeId: TASK,
+        commandId: 'tab-scope',
+        action: { type: 'chat.close_tab', tabId: TASK, ...action },
+        _meta: { idempotencyKey: 'tab-scope' },
+        ...(revision === undefined ? {} : { revision }),
+      }).success;
+    // Revision 2's, and only an archive.
+    expect(params({ mode: 'archive', scope: 'tab' })).toBe(false);
+    expect(params({ mode: 'discard', scope: 'tab' }, 2)).toBe(false);
+    expect(params({ mode: 'archive', scope: 'tab' }, 2)).toBe(true);
+    mockRow = root();
+    expect(
+      await remove({ mode: 'archive', scope: 'tab' }, 'tab-scope', {
+        revision: 2,
+      }),
+    ).toMatchObject({
+      ok: true,
+      result: { outcome: 'applied', entityId: TASK },
+    });
+    // The tab close, which promotes a remaining tab, not the task's archive.
+    expect(mockWrites).toEqual([
+      {
+        inReceipt: true,
+        userId: 7,
+        chatId: TASK,
+        closed: true,
+        scope: { workspaceExternalId: PROJECT },
+      },
+    ]);
+  });
+
+  it('closes the other tabs a concurrent close still names under the task it promoted away from', async () => {
+    // The task's first tab closed first and promoted SUCCESSOR to lead the
+    // task: its siblings now point at SUCCESSOR, and SUCCESSOR at nothing.
+    // Closes already in flight still name TASK, as REST's scope=tab, which
+    // names the chat alone, still closes them.
+    const SUCCESSOR = '00000000-0000-4000-8000-0000000000b3';
+    const tabClose = (tabId: string, key: string) =>
+      remove({ tabId, mode: 'archive', scope: 'tab' }, key, { revision: 2 });
+    mockRow = root({ externalId: TAB, taskChatExternalId: SUCCESSOR });
+    expect(await tabClose(TAB, 'sibling')).toMatchObject({
+      ok: true,
+      result: { outcome: 'applied', entityId: TAB },
+    });
+    mockRow = root({ externalId: SUCCESSOR });
+    expect(await tabClose(SUCCESSOR, 'successor')).toMatchObject({
+      ok: true,
+      result: { outcome: 'applied', entityId: SUCCESSOR },
+    });
+    expect(mockWrites).toEqual(
+      [TAB, SUCCESSOR].map((chatId) => ({
+        inReceipt: true,
+        userId: 7,
+        chatId,
+        closed: true,
+        scope: { workspaceExternalId: PROJECT },
+      })),
+    );
+    // A close that is not tab-scoped still names the chat's own task.
+    mockRow = root({ externalId: TAB, taskChatExternalId: SUCCESSOR });
+    expect(
+      await remove({ tabId: TAB, mode: 'archive' }, 'unscoped'),
+    ).toMatchObject({ ok: false, error: { kind: 'not_found' } });
+    expect(mockWrites).toHaveLength(2);
+  });
+
+  it("cleans up a replayed tab-scoped close at the chat's scope, as its first run did", async () => {
+    mockRow = root();
+    for (let run = 0; run < 2; run += 1)
+      expect(
+        await remove({ mode: 'archive', scope: 'tab' }, 'tab-replay', {
+          revision: 2,
+        }),
+      ).toMatchObject({ ok: true, result: { outcome: 'applied' } });
+    // The replay answers the stored receipt without its transaction, and its
+    // cleanup still stops only the closed chat's delegates.
+    expect(mockWrites).toHaveLength(1);
+    expect(mockStops).toEqual([
+      [7, TASK, 'chat'],
+      [7, TASK, 'chat'],
+    ]);
   });
 
   it('refuses what cloud chats do not serve, before any read or write', async () => {

@@ -70,6 +70,10 @@ export const BotOperationErrorDetailsSchema = z.strictObject({
     'storage_failed',
     'archive_incomplete',
     'archive_in_progress',
+    /** BOTS-27: a delete refused while the Bot has a running chat. */
+    'turns_running',
+    /** BOTS-27: the Bot is archived, but not every Task reached the archive. */
+    'tasks_incomplete',
   ]),
   /**
    * BOTS-56, `archive_incomplete` only: every step of the archive that was
@@ -94,6 +98,8 @@ const botErrorCodes = z.enum([
   'core.bots.storageFailed',
   'core.bots.archiveIncomplete',
   'core.bots.archiveInProgress',
+  'core.bots.turnsRunning',
+  'core.bots.tasksIncomplete',
 ]);
 
 export const BotQueryErrorSchema = CanopyErrorPayloadSchema.extend({

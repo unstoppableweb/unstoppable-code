@@ -105,6 +105,38 @@ export type VoiceHandoffReportParams = z.output<
 >;
 
 /**
+ * Follow a message the person already sent the chat as if the voice agent
+ * had handed it off: Home's first spoken turn, which Home sends as typed
+ * text to open the chat.
+ */
+export const VoiceHandoffFollowParamsSchema = z.strictObject({
+  target: VoiceChatTargetSchema,
+  sessionId: VoiceSessionIdSchema,
+  /** What the person said, as Home sent it. */
+  text: z.string().min(1).max(VOICE_TURN_MAX_CHARS),
+  /**
+   * When the person said it (epoch milliseconds): only a message sent at or
+   * after this is followed, never an older one with the same words.
+   */
+  sentAfter: z.number().int().nonnegative(),
+});
+export type VoiceHandoffFollowParams = z.output<
+  typeof VoiceHandoffFollowParamsSchema
+>;
+
+/**
+ * The handoff core now follows (status `sent`, its id the message's), the
+ * same handoff with its final status once this session finished following
+ * it, or null when the chat doesn't show the message yet.
+ */
+export const VoiceHandoffFollowResultSchema = z.strictObject({
+  handoff: VoiceAgentHandoffSchema.nullable(),
+});
+export type VoiceHandoffFollowResult = z.output<
+  typeof VoiceHandoffFollowResultSchema
+>;
+
+/**
  * Where a sent handoff stands now, and the line to speak when that changed
  * since the last report (null when nothing new happened).
  */

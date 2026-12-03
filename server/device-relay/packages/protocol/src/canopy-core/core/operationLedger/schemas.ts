@@ -49,6 +49,12 @@ export const OperationLedgerReceiptInputSchema = z.strictObject({
   idempotencyKey: id,
   /** A digest of the request parameters the key is bound to. */
   fingerprint: id,
+  /**
+   * One admission attempt's own token. The ledger keeps it with the row the
+   * attempt made, so after a lost reply a receipt lookup with the same token
+   * can tell that attempt's row from another sender's with the same key.
+   */
+  attemptToken: id.optional(),
 });
 
 export const OperationLedgerAcceptRequestSchema = z.strictObject({
@@ -193,6 +199,13 @@ export const CoreOperationLedgerLookupReceiptResultSchema = z.strictObject({
     z.strictObject({
       status: z.enum(['in-progress', 'replay', 'replay-expired']),
       operation: OperationRecordSchema,
+      /**
+       * Sent only to a lookup that carried an `attemptToken`, for work in
+       * progress: whether that attempt made the row.
+       */
+      ownAttempt: z.boolean().optional(),
+      /** With `ownAttempt`, the event that admitted the row, while kept. */
+      event: OperationLedgerEventSchema.optional(),
     }),
   ]),
 });

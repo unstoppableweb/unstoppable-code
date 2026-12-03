@@ -1,10 +1,12 @@
 const MOCK_CHAT = '00000000-0000-4000-8000-0000000000c1';
 const MOCK_WORKSPACE = '00000000-0000-4000-8000-0000000000a1';
+/** The task the chat's row names; null while the chat leads its own. */
+let mockTaskChat: string | null = null;
 jest.mock('@/lib/prisma', () => ({
   prisma: {
     cloudChat: {
       findUnique: async () => ({
-        taskChatExternalId: null,
+        taskChatExternalId: mockTaskChat,
         createdAt: new Date(Date.UTC(2026, 10, 1)),
       }),
       findMany: async () => [],
@@ -46,30 +48,36 @@ import { outcome, webCoreTestSession } from './outcome';
 const definition = CORE_INSTRUCTION_DEFINITIONS['core.chat.update'];
 const session = webCoreTestSession(1);
 
-function setModel() {
+function setModelParams(model: string | null, revision?: 2 | 3) {
+  return {
+    projectId: MOCK_WORKSPACE,
+    worktreeId: MOCK_CHAT,
+    commandId: 'command-1',
+    _meta: { idempotencyKey: 'command-1' },
+    ...(revision === undefined ? {} : { revision }),
+    action: {
+      type: 'chat.set_model' as const,
+      tabId: MOCK_CHAT,
+      model,
+      providerType: 'claude' as const,
+    },
+  };
+}
+
+function setModel(model: string | null = 'gateway-row-1', revision?: 2 | 3) {
   const operation = WEB_CORE_CHAT_HANDLERS['core.chat.update'];
   if (!operation) throw new Error('core.chat.update is not registered');
   return outcome(
     operation.handle({
       session,
-      params: {
-        projectId: MOCK_WORKSPACE,
-        worktreeId: MOCK_CHAT,
-        commandId: 'command-1',
-        _meta: { idempotencyKey: 'command-1' },
-        action: {
-          type: 'chat.set_model',
-          tabId: MOCK_CHAT,
-          model: 'gateway-row-1',
-          providerType: 'claude',
-        },
-      },
+      params: definition.params.parse(setModelParams(model, revision)),
     }),
   );
 }
 
 beforeEach(() => {
   mockSetModel.mockReset();
+  mockTaskChat = null;
 });
 
 describe('a cloud chat model change on core.chat.update (CAN-6092)', () => {
@@ -138,6 +146,45 @@ describe('a cloud chat model change on core.chat.update (CAN-6092)', () => {
     await expect(setModel()).resolves.toMatchObject({
       ok: true,
       result: { model: { id: null, thinkingLevel: null } },
+    });
+  });
+
+  it("clears the chat's model with a null model at revision 3, as the PATCH's null does (CAN-6924)", async () => {
+    // Revision 3 is the null model's: below it the request does not parse.
+    expect(definition.params.safeParse(setModelParams(null)).success).toBe(
+      false,
+    );
+    expect(definition.params.safeParse(setModelParams(null, 2)).success).toBe(
+      false,
+    );
+    mockSetModel.mockResolvedValue({
+      summary: { modelDefinitionId: null, thinkingLevel: null },
+      feedRevision: 4,
+    });
+    await expect(setModel(null, 3)).resolves.toMatchObject({
+      ok: true,
+      result: { revision: 4, model: { id: null, thinkingLevel: null } },
+    });
+    expect(mockSetModel).toHaveBeenCalledWith(session.user, MOCK_CHAT, null);
+  });
+
+  it('clears the model of a chat another close moved to a new task, as the PATCH names the chat alone', async () => {
+    // Another window closed the task's first tab: this chat now belongs to
+    // the task of the tab promoted to lead, while the request names the old.
+    mockTaskChat = '00000000-0000-4000-8000-0000000000c2';
+    mockSetModel.mockResolvedValue({
+      summary: { modelDefinitionId: null, thinkingLevel: null },
+      feedRevision: 5,
+    });
+    await expect(setModel(null, 3)).resolves.toMatchObject({
+      ok: true,
+      result: { revision: 5 },
+    });
+    expect(mockSetModel).toHaveBeenCalledWith(session.user, MOCK_CHAT, null);
+    // A model change still names the chat's own task.
+    await expect(setModel('gateway-row-1')).resolves.toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
     });
   });
 });

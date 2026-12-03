@@ -16,6 +16,8 @@ import {
   VoiceAgentReplyParamsSchema,
   VoiceAgentReplySchema,
   VoiceHandoffAnswerParamsSchema,
+  VoiceHandoffFollowParamsSchema,
+  VoiceHandoffFollowResultSchema,
   VoiceHandoffReportParamsSchema,
   VoiceHandoffReportSchema,
 } from './conversation';
@@ -125,6 +127,17 @@ export const VOICE_CONVERSATION_INSTRUCTION_DEFINITIONS =
       error: VoiceErrorSchema,
       params: VoiceHandoffAnswerParamsSchema,
       result: VoiceAgentReplySchema,
+    }),
+    'core.voice.handoff.follow': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'voice',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [VOICE_GRANTS.write],
+      error: VoiceErrorSchema,
+      params: VoiceHandoffFollowParamsSchema,
+      result: VoiceHandoffFollowResultSchema,
     }),
     'core.voice.handoff.report': defineCanopyInstruction({
       plane: 'core',

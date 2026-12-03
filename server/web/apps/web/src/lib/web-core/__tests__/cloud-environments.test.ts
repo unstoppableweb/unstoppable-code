@@ -368,6 +368,23 @@ describe("a person's Linear key for cloud runs", () => {
     expect(credentials.rows.size).toBe(0);
   });
 
+  // `configured` means the slot holds the value as entered, not a valid key.
+  it('accepts a whitespace-only key and stores it as entered, untrimmed', async () => {
+    await expect(
+      set({
+        session,
+        params: {
+          credentialKind: 'linear.apiToken',
+          secret: '   ',
+          _meta: { idempotencyKey: 'linear-blank' },
+        },
+      }),
+    ).resolves.toEqual({ credentialKind: 'linear.apiToken', configured: true });
+    await expect(
+      readCloudIntegrationCredential(credentials, 'u-1', 'linear.apiToken'),
+    ).resolves.toBe('   ');
+  });
+
   it('digests the same receipt for a retry across a master key rotation', async () => {
     const params = {
       credentialKind: 'linear.apiToken' as const,

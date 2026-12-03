@@ -33,6 +33,9 @@ import {
 export const WEB_MEMORY_WATCH_INTERVAL_MS = 30_000;
 
 const UNREACHABLE = "Couldn't reach memory. Try again.";
+/** Shown for a Bot scope, which the web never reads or watches. */
+const BOT_MEMORY_ON_ITS_COMPUTER =
+  'Bot memory is only on the computer the Bot runs on.';
 const CHAT_ON_ANOTHER_COMPUTER =
   'This chat is on the computer that saved this memory.';
 
@@ -160,8 +163,9 @@ export function createWebLocalMemoryClient(options?: {
 
   function scopeIdOf(scope: LocalMemoryScope): string {
     // Bot memory stays on its computer: the web has no Bot scope to serve,
-    // and must never read the user scope in its place.
-    if (scope.scope === 'bot') throw new Error(UNREACHABLE);
+    // and must never read the user scope in its place. Refused before any
+    // request is built.
+    if (scope.scope === 'bot') throw new Error(BOT_MEMORY_ON_ITS_COMPUTER);
     if (scope.scope === 'workspace') return scope.workspaceId;
     if (userScopeId === null) throw new Error(UNREACHABLE);
     return userScopeId;

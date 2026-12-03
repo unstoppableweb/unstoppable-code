@@ -328,6 +328,17 @@ function multiRepositoryUnsupported(): { ok: false; error: ToolError } {
 
 type DirectDiffSource = DiffResult['diffSource'];
 
+function refusedByComputer(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    // Not a listed path (CAN-8720), or an ignored file (CAN-8685).
+    (error.code === 'input.not_accepted' ||
+      error.code === 'input.remote_ignored_file_refused')
+  );
+}
+
 /** The roster `readDiff` lists for a source; combined lets uncommitted win. */
 function directRoster(
   files: HostedChangedFiles,
@@ -385,13 +396,24 @@ async function directDiffGet(
           break;
         }
         if (file.binary === true) continue;
-        const diff = await session.client.query('diff.read', {
-          workspaceId: target.localWorkspaceId,
-          worktreeId: localWorktreeId,
-          path: file.path,
-          source: input.diffSource,
-          ...(file.repoId === undefined ? {} : { repoId: file.repoId }),
-        });
+        // A file the computer refuses to show remotely (CAN-8720) is left
+        // out and marks the patch truncated; any other failure still fails.
+        const diff = await session.client
+          .query('diff.read', {
+            workspaceId: target.localWorkspaceId,
+            worktreeId: localWorktreeId,
+            path: file.path,
+            source: input.diffSource,
+            ...(file.repoId === undefined ? {} : { repoId: file.repoId }),
+          })
+          .catch((error: unknown) => {
+            if (refusedByComputer(error)) return null;
+            throw error;
+          });
+        if (diff === null) {
+          patchTruncated = true;
+          continue;
+        }
         if (diff.oversized === true) patchTruncated = true;
         const patch = diff.patch ?? '';
         if (patch.length === 0) continue;

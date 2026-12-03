@@ -139,6 +139,17 @@ const proposalProjectIdsSchema = z
   .refine(uniqueValues, 'Project IDs must be unique');
 
 /**
+ * Longest Bot instructions, in characters: the Bot settings editor's and the
+ * New Bot dialog's limit (CAN-7410), so a chat change can't save more.
+ */
+export const BOT_INSTRUCTIONS_MAX_LENGTH = 200_000;
+
+const instructionsTextSchema = z
+  .string()
+  .max(BOT_INSTRUCTIONS_MAX_LENGTH)
+  .refine((text) => text.trim().length > 0, 'Text must not be blank.');
+
+/**
  * A proposed new Bot: only the fields a person sets in New Bot today. No
  * approval mode, delegation, schedules or other security-bearing settings.
  */
@@ -149,7 +160,32 @@ export const botProposalDraftSchema = z.strictObject({
   pins: proposalProjectIdsSchema.optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
+  /** Starting instructions, as the New Bot dialog's instructions field. */
+  instructions: z.string().max(BOT_INSTRUCTIONS_MAX_LENGTH).optional(),
 });
+
+/**
+ * One change to a Bot's instructions (CAN-8696), applied to the text as it is
+ * when the change is saved: add text at the end, or replace or remove text
+ * that appears exactly once. Never a whole-file overwrite, so an edit made
+ * meanwhile in Bot settings is kept.
+ */
+export const botInstructionsEditSchema = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('append'), text: instructionsTextSchema }),
+  z.strictObject({
+    op: z.literal('replace'),
+    find: instructionsTextSchema,
+    replaceWith: instructionsTextSchema,
+  }),
+  z.strictObject({ op: z.literal('remove'), find: instructionsTextSchema }),
+]);
+
+/** The ID a saved instructions change returns, for its undo. */
+export const botInstructionsChangeIdSchema = z
+  .string()
+  .regex(
+    /^bot_instructions_change_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
 
 /** Pins a proposal adds or removes; pins it does not name stay as they are. */
 const botProposalPinChangeSchema = z
@@ -196,6 +232,18 @@ export const botsProposeActionSchema = z.discriminatedUnion('kind', [
     botId: botIdSchema,
     expectedRevision: z.number().int().nonnegative(),
     patch: botProposalPatchSchema,
+  }),
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('instructions'),
+    botId: botIdSchema,
+    edit: botInstructionsEditSchema,
+  }),
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('undo_instructions'),
+    botId: botIdSchema,
+    changeId: botInstructionsChangeIdSchema,
   }),
 ]);
 
@@ -260,6 +308,7 @@ export type BotsReadHistoryAction = z.output<
 >;
 export type BotProposalDraft = z.output<typeof botProposalDraftSchema>;
 export type BotProposalPatch = z.output<typeof botProposalPatchSchema>;
+export type BotInstructionsEdit = z.output<typeof botInstructionsEditSchema>;
 export type BotsProposeAction = z.output<typeof botsProposeActionSchema>;
 export type BotMonitorAction = z.output<typeof botMonitorActionSchema>;
 export type BotReadAction = z.output<typeof botReadActionSchema>;

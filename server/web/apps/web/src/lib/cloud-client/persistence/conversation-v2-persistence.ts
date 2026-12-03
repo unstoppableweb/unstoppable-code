@@ -2,7 +2,10 @@ import type {
   ConversationV2State,
   DeliveryOutboxEntry,
 } from '../session-v2/types';
-import { mergeSnapshotHistory } from '../session-v2/reducer';
+import {
+  disconnectsFromWindow,
+  mergeSnapshotHistory,
+} from '../session-v2/reducer';
 import {
   parseConversationChangedEvent,
   parseConversationSnapshot,
@@ -806,6 +809,9 @@ function richerHistoryState(
   canonical: ConversationV2State,
 ): ConversationV2State {
   const nonCanonical = canonical === current ? incoming : current;
+  // Rows that do not connect to a capped window go, with their cursor: the
+  // window's own cursor pages them in again (CAN-6924).
+  if (disconnectsFromWindow(nonCanonical, canonical)) return canonical;
   const { messages, turns } = mergeSnapshotHistory(
     nonCanonical,
     canonical.messages,

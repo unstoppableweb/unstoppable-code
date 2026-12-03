@@ -11,17 +11,18 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
+import { createHash } from 'node:crypto';
 import {
+  CORE_ARTIFACT_LIST_ORIGIN_REVISION,
   CORE_ARTIFACT_LIST_VERSION_REVISION,
   CORE_ARTIFACT_QUERY_DEFINITIONS,
+  type CORE_ARTIFACT_RECONCILE_STATES,
   type CoreArtifact,
   type CoreArtifactOwner,
 } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
-import type {
-  CoreDeliverableRef,
-  CoreWorkspaceFileRef,
-} from '@/lib/agentic-core/types';
+import type { CoreDeliverableRef } from '@/lib/agentic-core/types';
+import type { CloudWorkspaceFileRow } from '@/lib/cloud/cloud-workspace-files';
 import type { CoreSessionAttachment } from '@/lib/cloud/core-wire';
 import { workspaceFilesEnabled } from '@/lib/cloud/workspace-files-capability';
 import type { WebCoreSession } from '@/lib/web-core/connections';
@@ -48,9 +49,22 @@ export interface WebCoreArtifactSources {
   workspace(
     userId: number,
     workspaceId: string,
-  ): Promise<readonly CoreWorkspaceFileRef[] | null>;
+    options?: { readonly adopt?: boolean },
+  ): Promise<WebCoreWorkspaceFiles | null>;
   workspaceFilesEnabled(): boolean;
 }
+
+type Reconcile = (typeof CORE_ARTIFACT_RECONCILE_STATES)[number];
+
+export interface WebCoreWorkspaceFiles {
+  readonly items: readonly CloudWorkspaceFileRow[];
+  readonly reconcile: Reconcile;
+}
+
+const sourceUnavailable = (): WebCoreError =>
+  refuse('unavailable', 'The artifact source is unavailable.', {
+    retry: { kind: 'same_request' },
+  });
 
 const notFound = () =>
   refuse('not_found', 'The artifact or its owner was not found.', {
@@ -69,16 +83,18 @@ async function artifactsOf(
   sources: WebCoreArtifactSources,
   session: WebCoreSession,
   owner: CoreArtifactOwner,
-  /** List revision 2: each workspace file's current version id. */
-  versions = false,
-): Promise<CoreArtifact[]> {
+  /** The list revision asked for; `get` answers revision 1's rows. */
+  revision = 1,
+  /** Whether a workspace read advances adoption: a listing's first page. */
+  adopt = true,
+): Promise<{ artifacts: CoreArtifact[]; reconcile?: Reconcile }> {
   if (owner.revision !== undefined) throw unsupported('owner.revision');
   if (owner.digest !== undefined) throw unsupported('owner.digest');
   const base = { owner, availability: 'available', transfer: null } as const;
   if (owner.kind === 'chat') {
     const chat = await sources.chat(session.user.id, owner.id);
     if (chat === null) throw notFound();
-    return [
+    const artifacts: CoreArtifact[] = [
       ...chat.attachments.map((row) => {
         // Core sends it from agentic-core #457 on; never invent one.
         if (row.createdAt === undefined)
@@ -105,12 +121,21 @@ async function artifactsOf(
         createdAt: iso(row.createdAt),
       })),
     ];
+    return { artifacts };
   }
   if (owner.kind !== 'workspace' || !sources.workspaceFilesEnabled())
     throw unsupported('owner.kind');
-  const files = await sources.workspace(session.user.id, owner.id);
+  const files = await sources.workspace(session.user.id, owner.id, { adopt });
   if (files === null) throw notFound();
-  return files.map((row) => ({
+  const origins = revision >= CORE_ARTIFACT_LIST_ORIGIN_REVISION;
+  // Before revision 3 an unfinished adoption would list too few files, so it
+  // is refused; the next call retries it.
+  if (
+    !origins &&
+    (files.reconcile === 'partial' || files.reconcile === 'failed')
+  )
+    throw sourceUnavailable();
+  const artifacts: CoreArtifact[] = files.items.map((row) => ({
     ...base,
     artifactId: `wsf:${owner.id}:${row.id}`,
     kind: 'file' as const,
@@ -120,8 +145,81 @@ async function artifactsOf(
     sha256: row.version.contentSha256,
     createdAt: iso(row.createdAt),
     availability: row.removedAt === null ? 'available' : 'deleted',
-    ...(versions ? { versionId: row.version.id } : {}),
+    ...(revision >= CORE_ARTIFACT_LIST_VERSION_REVISION
+      ? { versionId: row.version.id }
+      : {}),
+    ...(origins
+      ? {
+          versionNumber: row.version.number,
+          originAgentSessionId: row.originAgentSessionId,
+          originChatId: row.originChatId,
+        }
+      : {}),
   }));
+  return origins ? { artifacts, reconcile: files.reconcile } : { artifacts };
+}
+
+/** Where a revision 3 page continues: the last row the previous page listed. */
+interface ListKey {
+  readonly createdAt: string;
+  readonly artifactId: string;
+}
+
+/** Newest first, then by id: the listing's order, which a cursor continues in. */
+const listOrder = (a: ListKey, b: ListKey): number =>
+  b.createdAt.localeCompare(a.createdAt) ||
+  a.artifactId.localeCompare(b.artifactId);
+
+const foreignCursor = () =>
+  refuse('invalid_argument', 'The cursor is not one this core issued.');
+
+/** The listing a cursor continues: its owner and filters, as a short hash. */
+const listingOf = ({ owner, kinds, states }: ListParams): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        owner?.kind,
+        owner?.id,
+        [...kinds].sort(),
+        [...states].sort(),
+      ]),
+    )
+    .digest('base64url')
+    .slice(0, 16);
+
+const keyCursor = (
+  { createdAt, artifactId }: ListKey,
+  listing: string,
+): string =>
+  Buffer.from(JSON.stringify([createdAt, artifactId, listing])).toString(
+    'base64url',
+  );
+
+/** A row's createdAt as the listing writes it (iso): a timestamp, exactly. */
+const isListedTime = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  !Number.isNaN(Date.parse(value)) &&
+  iso(value) === value;
+
+/** A cursor's key, refused unless this listing issued it. */
+function cursorKey(cursor: string, listing: string): ListKey {
+  let key: unknown;
+  try {
+    key = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw foreignCursor();
+  }
+  if (
+    !Array.isArray(key) ||
+    key.length !== 3 ||
+    !isListedTime(key[0]) ||
+    typeof key[1] !== 'string' ||
+    // Each listed id is `att:`, `dlv:` or `wsf:` and its owner and item.
+    !/^(?:att|dlv|wsf):/.test(key[1]) ||
+    key[2] !== listing
+  )
+    throw foreignCursor();
+  return { createdAt: key[0], artifactId: key[1] };
 }
 
 async function list(
@@ -130,39 +228,52 @@ async function list(
   params: ListParams,
 ): Promise<ListResult> {
   if (params.owner === null) throw unsupported('owner');
-  // shortcut: an offset over the owner's whole inventory, which shifts when
-  // artifacts are added; upgrade when Core pages artifacts itself.
-  const offset =
-    params.cursor === null
-      ? 0
-      : /^[1-9]\d{0,8}$/.test(params.cursor)
-        ? Number(params.cursor)
-        : -1;
-  if (offset < 0)
-    throw refuse('invalid_argument', 'The cursor is not one this core issued.');
-  const matching = (
-    await artifactsOf(
-      sources,
-      session,
-      params.owner,
-      params.revision === CORE_ARTIFACT_LIST_VERSION_REVISION,
-    )
-  )
+  // Each page reads the owner's whole inventory again. Before revision 3 the
+  // cursor is an offset into it. From revision 3 it is the last row listed,
+  // bound to this listing, and a page continues after it, so rows added or
+  // removed between pages, as Core's own reads can do, neither shift nor
+  // repeat one (CAN-6924).
+  const keyed = (params.revision ?? 1) >= CORE_ARTIFACT_LIST_ORIGIN_REVISION;
+  const listing = listingOf(params);
+  let after: ListKey | number = 0;
+  if (params.cursor !== null) {
+    if (keyed) after = cursorKey(params.cursor, listing);
+    else if (/^[1-9]\d{0,8}$/.test(params.cursor))
+      after = Number(params.cursor);
+    else throw foreignCursor();
+  }
+  const { artifacts, reconcile } = await artifactsOf(
+    sources,
+    session,
+    params.owner,
+    params.revision,
+    // Only the first page adopts older files, a pass of up to 15 seconds.
+    params.cursor === null,
+  );
+  const matching = artifacts
     .filter(
       (artifact) =>
         (params.kinds.length === 0 || params.kinds.includes(artifact.kind)) &&
         (params.states.length === 0 ||
           params.states.includes(artifact.availability)),
     )
-    .sort(
-      (a, b) =>
-        b.createdAt.localeCompare(a.createdAt) ||
-        a.artifactId.localeCompare(b.artifactId),
-    );
-  const end = offset + params.limit;
+    .sort(listOrder);
+  const start =
+    typeof after === 'number'
+      ? after
+      : matching.filter((row) => listOrder(after, row) >= 0).length;
+  const end = start + params.limit;
+  const page = matching.slice(start, end);
+  const last = page.at(-1);
   return {
-    artifacts: matching.slice(offset, end),
-    nextCursor: end < matching.length ? String(end) : null,
+    artifacts: page,
+    nextCursor:
+      end < matching.length && last !== undefined
+        ? keyed
+          ? keyCursor(last, listing)
+          : String(end)
+        : null,
+    ...(reconcile === undefined ? {} : { reconcile }),
   };
 }
 
@@ -181,17 +292,12 @@ async function get(
   if (kind === undefined || !ownerId || !itemId) throw notFound();
   const artifact = (
     await artifactsOf(sources, session, { kind, id: ownerId })
-  ).find((candidate) => candidate.artifactId === artifactId);
+  ).artifacts.find((candidate) => candidate.artifactId === artifactId);
   if (artifact === undefined) throw notFound();
   return artifact;
 }
 
 export const WEB_CORE_ARTIFACT_HANDLERS = { list, get };
-
-const sourceUnavailable = (): WebCoreError =>
-  refuse('unavailable', 'The artifact source is unavailable.', {
-    retry: { kind: 'same_request' },
-  });
 
 /** Typed, so the dispatcher answers the call instead of failing the POST. */
 function sourceFailure(error: unknown): WebCoreError {
@@ -239,25 +345,24 @@ export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
       throw sourceFailure(error);
     }
   },
-  async workspace(userId, workspaceId) {
+  async workspace(userId, workspaceId, { adopt } = {}) {
     const [{ CloudNotFoundError }, { listCloudWorkspaceFiles }] =
       await Promise.all([
         import('@/lib/cloud/cloud-service'),
         import('@/lib/cloud/cloud-workspace-files'),
       ]);
-    let listed: Awaited<ReturnType<typeof listCloudWorkspaceFiles>>;
     try {
       // As the REST GET does, this first reconciles historical attachments
-      // and deliverables into the workspace once.
-      listed = await listCloudWorkspaceFiles({ userId, workspaceId });
+      // and deliverables into the workspace once, unless `adopt` is false.
+      return await listCloudWorkspaceFiles({
+        userId,
+        workspaceId,
+        ...(adopt === undefined ? {} : { adopt }),
+      });
     } catch (error) {
       if (error instanceof CloudNotFoundError) return null;
       throw sourceFailure(error);
     }
-    // An unfinished reconcile would list too few files; the next call retries it.
-    if (listed.reconcile === 'partial' || listed.reconcile === 'failed')
-      throw sourceUnavailable();
-    return listed.items;
   },
   workspaceFilesEnabled,
 };

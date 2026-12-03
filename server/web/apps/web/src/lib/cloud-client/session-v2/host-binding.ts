@@ -24,6 +24,7 @@ import {
   type ConversationV2Transport,
 } from '../transport/conversation-v2-transport';
 import {
+  parseConversationHistoryPage,
   parseConversationSnapshot,
   type ConversationSendReceipt,
   type ConversationCommandInput,
@@ -47,6 +48,12 @@ export interface ConversationHostBindingResourceOptions {
   readonly userMessageIdFor?: (clientRequestId: string) => string | undefined;
   readonly onTurnAccepted?: (receipt: ConversationSendReceipt) => void;
   readonly notFoundMeansRevoked?: boolean;
+  /**
+   * Asked before a recipient's not-found revokes, once per thread scope:
+   * true when the listing still shares the chat (its task moved), so the
+   * thread reopens under its new scope instead (CAN-6924).
+   */
+  readonly recheckShare?: () => Promise<boolean>;
   /** Queued-turn commands over the web core (CAN-6092, flag on). */
   readonly queueRoute?: ConversationQueueRoute;
   readonly continueSession?: (
@@ -94,6 +101,23 @@ export interface ConversationHostBindingResourceOptions {
     ) => () => void;
     readonly refresh: () => void;
     /**
+     * The thread, by its scope, was refused as not found (CAN-6924); `thread`
+     * is its opaque identity.
+     */
+    readonly notFound?: (
+      listener: (scope: string, thread: object) => void,
+    ) => () => void;
+    /** The chat's current thread, or null. */
+    readonly current?: () => object | null;
+    /**
+     * Binds the chat's thread afresh while `refused` is still current: a
+     * recipient refused as not found whose share the recheck confirms gets a
+     * thread that reads again (CAN-6924). Returns the new thread.
+     */
+    readonly rebind?: (refused: object) => object | null;
+    /** Closes the chat's thread once a recipient's share is revoked (CAN-6924). */
+    readonly revoke?: () => void;
+    /**
      * The chat's v2 conversation through its web core thread (CAN-6863): the
      * thread's own snapshot reads carry it while held, so the store reads it
      * there, and over REST only when the thread gives none.
@@ -105,6 +129,12 @@ export interface ConversationHostBindingResourceOptions {
       readonly latest: () => WebCoreBindingConversation | null;
       /** Reads it through the thread again; null when that gave none. */
       readonly reread: () => Promise<WebCoreBindingConversation | null>;
+      /**
+       * A page of it over the web core (CAN-6924): the snapshot without a
+       * cursor, an older page with one, as REST answers them; null when the
+       * connection gives none, so that page is read over REST.
+       */
+      readonly page?: (cursor?: string) => Promise<unknown>;
     };
   };
 }
@@ -197,12 +227,17 @@ function defaultConversationV2Adapter(
   readSnapshot: (
     binding: ConversationBinding,
   ) => ReturnType<ConversationV2Transport['snapshot']>,
+  readOlder: (
+    binding: ConversationBinding,
+    cursor: string,
+  ) => ReturnType<ConversationV2Transport['snapshot']>,
 ): ConversationHostAdapterFactory {
   return (context) => {
     const store = createConversationV2Store({
       binding: context.binding,
       transport,
       readSnapshot,
+      readOlder,
       persistence: options.persistence,
       accountKey: context.identity.accountKey,
       isAccountAuthorized: context.isAccountAuthorized,
@@ -359,6 +394,29 @@ export function createConversationHostBindingResource(
    */
   let releaseConversation: (() => void) | undefined;
   /**
+   * A page of this binding's session over the web core (CAN-6924), or null
+   * when the connection gives none or names another session: the snapshot
+   * without a cursor, an older history page with one.
+   */
+  const readPage = async (
+    binding: ConversationBinding,
+    cursor?: string,
+  ): Promise<Awaited<
+    ReturnType<ConversationV2Transport['snapshot']>
+  > | null> => {
+    const page = await conversationSource?.page?.(cursor).catch(() => null);
+    if (page === undefined || page === null) return null;
+    try {
+      const value =
+        cursor === undefined
+          ? parseConversationSnapshot(page)
+          : parseConversationHistoryPage(page);
+      return value.sessionId === binding.sessionId ? { binding, value } : null;
+    } catch {
+      return null;
+    }
+  };
+  /**
    * One snapshot read: the web core thread's conversation for this binding's
    * session when it has one (the last, while fresh, unless `again`), else
    * REST (CAN-6863). A thread that names another session, carries none (an
@@ -382,13 +440,25 @@ export function createConversationHostBindingResource(
           // Unreadable: REST answers instead.
         }
       }
+      // None from the thread (one too large for its snapshot): paged over
+      // the web core, before REST (CAN-6924).
+      const paged = await readPage(binding);
+      if (paged !== null) {
+        confirmListed(binding);
+        return paged;
+      }
     }
     return transport.snapshot(binding.chatId, binding);
   };
   const v2Factory =
     options.conversationV2Adapter ??
-    defaultConversationV2Adapter(options, transport, (binding) =>
-      readSnapshot(binding, true),
+    defaultConversationV2Adapter(
+      options,
+      transport,
+      (binding) => readSnapshot(binding, true),
+      async (binding, cursor) =>
+        (await readPage(binding, cursor)) ??
+        transport.snapshot(binding.chatId, binding, cursor),
     );
 
   const publish = (next: ConversationPresentationView): void => {
@@ -478,6 +548,58 @@ export function createConversationHostBindingResource(
   const stopObservingSession = options.webCoreSession?.observe(
     observeWebCoreSession,
   );
+  // A shared chat's recipient whose thread is refused as not found lost the
+  // share: revoked, as a REST 404 says (CAN-6924). Unless the listing still
+  // shares it (its task moved), which rebinds its thread. A recheck answers
+  // only the thread it was asked for: a reconnect's replacement, or a newer
+  // refusal, drops it. The thread a recheck rebound is not asked again under
+  // its scope, so a server that keeps refusing it cannot loop.
+  let pendingRecheck: object | null = null;
+  let rebound: { readonly scope: string; readonly thread: object } | null =
+    null;
+  let shareRevoked = false;
+  const revokeShare = (): void => {
+    if (disposed) return;
+    operation += 1;
+    revokedGenerations.add(generationKey(identity));
+    detachCurrent();
+    transport.invalidate();
+    publish(emptyView(draft, 'revoked'));
+    // Its thread goes too, once, or its feed would run on for a chat it lost.
+    if (!shareRevoked) {
+      shareRevoked = true;
+      options.webCoreSession?.revoke?.();
+    }
+  };
+  // Heard only once a committed render opens the binding: one built in a
+  // render React drops never subscribes, so it never rechecks.
+  let stopObservingNotFound: (() => void) | undefined;
+  const observeNotFound = (): (() => void) | undefined =>
+    options.notFoundMeansRevoked === true
+      ? options.webCoreSession?.notFound?.((scope, thread) => {
+          const recheck = options.recheckShare;
+          if (
+            recheck === undefined ||
+            (rebound?.scope === scope && rebound.thread === thread)
+          )
+            return revokeShare();
+          pendingRecheck = thread;
+          const current = options.webCoreSession?.current;
+          // A thread a reconnect closed or replaced is no longer answered for.
+          const answers = (): boolean =>
+            !disposed &&
+            pendingRecheck === thread &&
+            (current === undefined || current() === thread);
+          const settle = (shared: boolean): void => {
+            if (!answers()) return;
+            pendingRecheck = null;
+            if (!shared) return revokeShare();
+            const next = options.webCoreSession?.rebind?.(thread) ?? null;
+            if (next !== null) rebound = { scope, thread: next };
+          };
+          void recheck().then(settle, () => settle(false));
+        })
+      : undefined;
 
   /**
    * Binds the chat: to the session its thread names, or, `fromRest` or with
@@ -485,6 +607,7 @@ export function createConversationHostBindingResource(
    */
   const openBinding = async (fromRest: boolean): Promise<void> => {
     if (disposed) return;
+    stopObservingNotFound ??= observeNotFound();
     releaseConversation ??= conversationSource?.hold();
     const attemptIdentity = identity;
     if (revokedGenerations.has(generationKey(attemptIdentity))) {
@@ -861,6 +984,7 @@ export function createConversationHostBindingResource(
       transport.invalidate();
       disposed = true;
       stopObservingSession?.();
+      stopObservingNotFound?.();
       releaseConversation?.();
       options.persistence.close();
       snapshot = emptyView(draft);

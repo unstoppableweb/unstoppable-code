@@ -49,7 +49,7 @@ import { openDirectSession } from './target';
  * refusal from a live read before sending.
  *
  * Queue steps (`portal.chat.queue.cancel`, `.edit`, `.force`): the computer
- * resolves these for every outcome, so the step itself confirms the change
+ * resolves these, or refuses one it didn't apply (CAN-8532), so the step confirms the change
  * with a live `session.snapshot` re-read of the chat on the same session, and
  * the receipt saves the confirmed outcome; a retry replays it and never reads
  * a queue that has moved on. The saved response is a
@@ -58,8 +58,14 @@ import { openDirectSession } from './target';
  * - cancel or force, entry gone: applied, `{ok: true, entry: 'gone'}`;
  * - edit, entry queued with the requested text: applied,
  *   `{ok: true, entry: 'edited'}`;
- * - otherwise a delivered refusal, `{ok: false, entry: 'queued' | 'gone'}`;
- * - a failed re-read: unknown, the step stays submitted for good.
+ * - otherwise, or when the computer refused, a delivered refusal,
+ *   `{ok: false, entry: 'queued' | 'gone'}`;
+ * - a failed re-read: unknown, the step stays submitted for good; after a
+ *   refusal, a delivered refusal `{ok: false, entry: 'unknown'}`.
+ *
+ * An edit the computer refuses because it would run with that computer's own
+ * trust (`input.remote_edit_refused`, CAN-8585) also saves
+ * `refusal: 'remote_edit_refused'`, which routes report as final (CAN-8717).
  *
  * An entry the computer sent on its own between the route's pre-read and the
  * step also reads as gone; the re-read cannot tell the two apart.
@@ -244,7 +250,10 @@ export type DirectArchiveStepResponse =
 /** What a queue step saved; see the module comment. */
 export type DirectQueueStepResponse =
   | { ok: true; entry: 'gone' | 'edited' }
-  | { ok: false; entry: 'queued' | 'gone' };
+  | (QueueRefusal & { ok: false; entry: 'queued' | 'gone' | 'unknown' });
+
+/** The refusal code a queue step keeps; `{}` for a changed entry. */
+type QueueRefusal = { refusal?: 'remote_edit_refused' };
 
 /** What one direct call settled to. */
 export type Dispatched =
@@ -331,20 +340,60 @@ async function rereadQueuedText(
   return entry === undefined ? null : entry.text;
 }
 
+/**
+ * A queue call that resolves is settled by the re-read. One the computer
+ * refused (CAN-8532) didn't apply: it settles refused, with the re-read
+ * only saying where the entry is. Any other failure may come after the
+ * entry left the queue, where the re-read can't tell a failed step from an
+ * applied one, so it settles as it would without one.
+ */
+async function queueCall(
+  session: HostedToolSession,
+  payload: QueueEntryPayload,
+  editedText: string | null,
+  call: () => Promise<void>,
+): Promise<Dispatched> {
+  try {
+    await call();
+  } catch (error) {
+    const refusal = queueRefusal(error);
+    if (refusal === null) return settleError(error);
+    return confirmQueueStep(session, payload, editedText, refusal);
+  }
+  return confirmQueueStep(session, payload, editedText, null);
+}
+
+/** A refusal from the computer, with its code; null for any other failure. */
+function queueRefusal(error: unknown): QueueRefusal | null {
+  if (hasCode(error, 'input.remote_edit_refused'))
+    return { refusal: 'remote_edit_refused' };
+  return hasCode(error, 'external.state_changed') ? {} : null;
+}
+
 /** Settles a queue step from its re-read; see the module comment. */
 async function confirmQueueStep(
   session: HostedToolSession,
   payload: QueueEntryPayload,
   editedText: string | null,
+  refusedByComputer: QueueRefusal | null,
 ): Promise<Dispatched> {
   let text: string | null;
   try {
     text = await rereadQueuedText(session, payload);
   } catch {
-    return { kind: 'unknown' };
+    // A refusal stands without knowing where the entry is.
+    const unread: DirectQueueStepResponse = {
+      ok: false,
+      entry: 'unknown',
+      ...refusedByComputer,
+    };
+    return refusedByComputer
+      ? { kind: 'refused', delivered: true, response: unread }
+      : { kind: 'unknown' };
   }
-  const confirmed: DirectQueueStepResponse | null =
-    editedText === null
+  const confirmed: DirectQueueStepResponse | null = refusedByComputer
+    ? null
+    : editedText === null
       ? text === null
         ? { ok: true, entry: 'gone' }
         : null
@@ -355,6 +404,7 @@ async function confirmQueueStep(
   const refused: DirectQueueStepResponse = {
     ok: false,
     entry: text === null ? 'gone' : 'queued',
+    ...refusedByComputer,
   };
   return { kind: 'refused', delivered: true, response: refused };
 }
@@ -610,13 +660,15 @@ export async function sendDirectWriteCommand(
       }
       case 'portal.chat.queue.cancel': {
         const payload = queueEntryPayload.parse(input.payload);
-        await session.host.cancelQueued(payload);
-        return confirmQueueStep(session, payload, null);
+        return queueCall(session, payload, null, () =>
+          session.host.cancelQueued(payload),
+        );
       }
       case 'portal.chat.queue.force': {
         const payload = queueEntryPayload.parse(input.payload);
-        await session.host.forceQueued(payload);
-        return confirmQueueStep(session, payload, null);
+        return queueCall(session, payload, null, () =>
+          session.host.forceQueued(payload),
+        );
       }
       case 'portal.chat.queue.edit': {
         const payload = queueEditPayload.parse(input.payload);
@@ -626,8 +678,9 @@ export async function sendDirectWriteCommand(
           chatId: payload.chatId,
           entryId: payload.entryId,
         };
-        await session.host.editQueued(entry, payload.text);
-        return confirmQueueStep(session, entry, payload.text);
+        return queueCall(session, entry, payload.text, () =>
+          session.host.editQueued(entry, payload.text),
+        );
       }
       case 'portal.chat.queue.steer': {
         const payload = queueSteerPayload.parse(input.payload);

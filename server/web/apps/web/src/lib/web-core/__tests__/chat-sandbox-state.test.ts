@@ -400,7 +400,7 @@ describe('core.chat.events revision 3 (CAN-6766)', () => {
     batches: readonly ChatFeedBatch[],
     asked: boolean[],
   ): ChatFeedSource => ({
-    authorize: async () => undefined,
+    authorize: async () => null,
     head: async () => 1,
     batches: async (_task, after) => (after >= 1 ? [] : batches),
     chats: async () =>

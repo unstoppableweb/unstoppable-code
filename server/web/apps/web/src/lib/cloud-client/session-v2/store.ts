@@ -205,6 +205,11 @@ export interface ConversationV2StoreOptions {
   readonly readSnapshot?: (
     binding: ConversationBinding,
   ) => ReturnType<ConversationV2Transport['snapshot']>;
+  /** An older history page, where it does not come from the transport (CAN-6924). */
+  readonly readOlder?: (
+    binding: ConversationBinding,
+    cursor: string,
+  ) => ReturnType<ConversationV2Transport['snapshot']>;
   readonly persistence: ConversationV2Persistence;
   readonly accountKey: string;
   readonly authGeneration: string;
@@ -1168,11 +1173,9 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     ) {
       return;
     }
-    const result = await this.options.transport.snapshot(
-      binding.chatId,
-      binding,
-      cursor,
-    );
+    const result = await (this.options.readOlder === undefined
+      ? this.options.transport.snapshot(binding.chatId, binding, cursor)
+      : this.options.readOlder(binding, cursor));
     if (
       this.disposed ||
       this.revoked ||

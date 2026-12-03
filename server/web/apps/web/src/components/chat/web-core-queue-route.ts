@@ -38,6 +38,7 @@ import {
 import { QUEUED_EDIT_HOLD_REJECTIONS } from '@/lib/cloud/queued-edit-hold-rejections';
 import { isQueueRetryExpired } from '@/lib/cloud/queue-retry-expired';
 import { isQueueEditHoldEnded } from '@/lib/cloud/queue-edit-hold-ended';
+import { GENERIC_FAILURE_MESSAGE } from './cloud-request-error';
 import {
   createKeyedWriteHistory,
   isUnknownKeyedWriteOutcome,
@@ -115,7 +116,14 @@ function transportError(
     typeof details === 'object' && details !== null
       ? Reflect.get(details, 'cloudCode')
       : undefined;
-  return new ConversationTransportError(payload.message, {
+  // A refusal with no code the composer reads shows REST's generic copy, as
+  // cloudRequestErrorFromWebCore does: raw server or Core text never shows
+  // (CAN-6924). A route code or Core's own error keeps its message.
+  const message =
+    typeof code === 'string' || coreError !== undefined
+      ? payload.message
+      : GENERIC_FAILURE_MESSAGE;
+  return new ConversationTransportError(message, {
     status,
     // Only a resend may follow; `after_refresh` reads the state again first.
     retryable:

@@ -38,6 +38,7 @@ import type {
   DirectState,
 } from '@/lib/remote-control-direct/protocol';
 import type { DirectSelection } from '@/lib/remote-control-direct/remote-control-mode';
+import type { QueuedMessageHeldOn } from '@canopy/ui-shared';
 import type * as AppAttachModule from '@/lib/remote-control-direct/app-attach';
 import {
   readDirectSelection,
@@ -176,6 +177,16 @@ export function useSelectedDirectComputerClient(): DirectRemoteControlAttach {
   return (
     useContext(DirectRemoteControlContext) ?? INACTIVE_DIRECT_REMOTE_CONTROL
   );
+}
+
+/**
+ * This browser controls the computer a chat runs on, so a queued row that
+ * computer holds after a restart can only be sent there (CAN-7947). Its name
+ * is this browser's own record of the selected computer.
+ */
+export function useQueuedHeldOn(): QueuedMessageHeldOn {
+  const name = useSelectedDirectComputerClient().selection?.name;
+  return useMemo(() => (name ? { hostLabel: name } : {}), [name]);
 }
 
 function useAppDirectRemoteControl({

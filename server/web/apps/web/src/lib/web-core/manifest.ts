@@ -26,17 +26,18 @@ import {
   type CoreRuntimeManifestOperation,
   CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
-  CORE_ARTIFACT_LIST_VERSION_REVISION,
+  CORE_ARTIFACT_LIST_ORIGIN_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION,
   CORE_CHAT_CREATE_SCHEMA_REVISION,
-  CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+  CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
   CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
   CORE_CHAT_QUEUE_ENTRY_FORCE_SEND_NOW_REVISION,
   CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,
   CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
+  CORE_CHAT_DELETE_TAB_SCOPE_REVISION,
   CORE_CHAT_FORK_SCHEMA_REVISION,
-  CORE_CHAT_UPDATE_SCHEMA_REVISION,
+  CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION,
   CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION,
   CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION,
   CORE_WORKSPACE_GET_SCHEMA_REVISION,
@@ -47,6 +48,7 @@ import {
   ORG_TRANSCRIPTS_GRANT,
   PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION,
   SHARED_ARTIFACT_GRANTS,
+  SHARED_WITH_ME_TASK_REVISION,
   SHARING_READ_GRANT,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WORKER_GIT_DIFF_SCHEMA_REVISION,
@@ -61,6 +63,7 @@ import { WEB_CORE_CHAT_TASK_OPERATIONS } from '@/lib/web-core/chat-tasks';
 import { WEB_CORE_CHAT_ATTACHMENT_OPERATIONS } from '@/lib/web-core/chat-attachments';
 import { WEB_CORE_CHAT_AGENT_TASK_OPERATIONS } from '@/lib/web-core/chat-agent-tasks';
 import { WEB_CORE_CHAT_HANDLERS } from '@/lib/web-core/chat';
+import { WEB_CORE_CONVERSATION_PAGE_OPERATIONS } from '@/lib/web-core/conversation-page';
 import { WEB_CORE_CLOUD_PIPELINE_RUN_OPERATIONS } from '@/lib/web-core/cloud-pipeline-runs';
 import { WEB_CORE_CLOUD_MODEL_OPERATIONS } from '@/lib/web-core/cloud-model-operations';
 import { WEB_CORE_CLOUD_ENVIRONMENT_OPERATIONS } from '@/lib/web-core/cloud-environment-operations';
@@ -157,6 +160,7 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_PROVIDER_KEY_OPERATIONS,
   ...WEB_CORE_CATALOG_HANDLERS,
   ...WEB_CORE_CHAT_HANDLERS,
+  ...WEB_CORE_CONVERSATION_PAGE_OPERATIONS,
   ...WEB_CORE_CHAT_EVENT_OPERATIONS,
   ...WEB_CORE_CHAT_LIVE_OPERATIONS,
   ...WEB_CORE_CHAT_TASK_OPERATIONS,
@@ -406,8 +410,9 @@ export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
   'core.approval.request.list': CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION,
   // An untitled task's empty name (CAN-6792).
   'core.archive.container.list': CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
-  // Each workspace file's current version id (CAN-7008).
-  'core.artifact.list': CORE_ARTIFACT_LIST_VERSION_REVISION,
+  // Each workspace file's current version id (CAN-7008), and its origin
+  // and the files' adoption state (CAN-6924).
+  'core.artifact.list': CORE_ARTIFACT_LIST_ORIGIN_REVISION,
   // The hosted model catalog (CAN-6093); revision 3 adds each desktop
   // server's servedBy (CAN-6659), revision 4 the plugins the calling
   // desktop uploaded (CAN-6725), revision 5 harness compatibility
@@ -419,9 +424,12 @@ export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
   // them, from the REST create's fields (CAN-6924).
   'core.chat.create': CORE_CHAT_CREATE_SCHEMA_REVISION,
   // Each assistant message's meter (CAN-6509); revision 3 adds
-  // sandbox.changed (CAN-6766), revision 5 agent_work.changed (CAN-6746).
-  'core.chat.events': CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+  // sandbox.changed (CAN-6766), revision 5 agent_work.changed (CAN-6746),
+  // revision 6 a shared chat's recipient stream (CAN-6924).
+  'core.chat.events': CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
   // The forked or continued chat, as the REST fork answers it (CAN-6924).
+  // A tab-scoped close, which keeps the task (CAN-6924).
+  'core.chat.delete': CORE_CHAT_DELETE_TAB_SCOPE_REVISION,
   'core.chat.fork': CORE_CHAT_FORK_SCHEMA_REVISION,
   'core.chat.live.events': CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   // Revision 3 binds a send to the account it was pressed under (CAN-6828);
@@ -434,12 +442,15 @@ export const WEB_CORE_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
   'core.chat.snapshot.get': CORE_CHAT_SNAPSHOT_GET_CONVERSATION_REVISION,
   // Meters, and the chat's latest compaction (CAN-6509).
   'core.chat.transcript.page': CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
-  'core.chat.update': CORE_CHAT_UPDATE_SCHEMA_REVISION,
+  // A chat's model cleared by a null set_model (CAN-6924).
+  'core.chat.update': CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION,
   // The single-fire guard of a moved schedule (CAN-6917).
   'core.pipeline.schedule.create': PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION,
   'core.pipeline.schedule.delete': PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION,
   'core.pipeline.schedule.get': PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION,
   'core.pullRequest.refresh': CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION,
+  // Each row's task, a recipient's chat scope (CAN-6924).
+  'core.sharing.chats.sharedWithMe.list': SHARED_WITH_ME_TASK_REVISION,
   // The project id claim (CAN-6093).
   'core.workspace.create': CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
   // The cloud Trash retention (CAN-6093).

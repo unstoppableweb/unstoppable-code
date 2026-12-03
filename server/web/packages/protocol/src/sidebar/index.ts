@@ -27,10 +27,8 @@ const SIDEBAR_NAV_ITEM_KEY_TUPLE = [
   // The global Ledger Feed; shown only while the Ledger is on.
   'feed',
   'remote-control',
-  // Overview through Audit Trail are Labs page experiments (CAN-3678): they
+  // Statistics and Audit Trail are Labs page experiments (CAN-3678): they
   // sit in main nav and render only while their experiment is on.
-  'overview',
-  'kanban',
   'statistics',
   'audit',
   'workers',

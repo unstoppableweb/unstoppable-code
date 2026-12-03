@@ -64,6 +64,27 @@ export type CoreArtifactOwner = z.output<typeof CoreArtifactOwnerSchema>;
  */
 export const CORE_ARTIFACT_LIST_VERSION_REVISION = 2;
 
+/**
+ * Revision 3 of core.artifact.list (CAN-6924): revision 2, and a workspace's
+ * files also carry `versionNumber` and where each came from
+ * (`originAgentSessionId`, null for an upload, and `originChatId`, null when
+ * no chat of the project still has that session). A workspace owner's list
+ * answers `reconcile`, its one-time adoption of older chats' files, and
+ * lists what it has while that adoption is partial or failed, where earlier
+ * revisions refuse it as unavailable. Its cursor is the last row a page
+ * listed, bound to the listing's owner and filters, and the next page
+ * continues after it in the listing's order, so rows added or removed between
+ * pages neither shift nor repeat a page.
+ */
+export const CORE_ARTIFACT_LIST_ORIGIN_REVISION = 3;
+
+export const CORE_ARTIFACT_RECONCILE_STATES = [
+  'done',
+  'partial',
+  'failed',
+  'not-needed',
+] as const;
+
 export const CoreArtifactSchema = z.strictObject({
   artifactId: id,
   owner: CoreArtifactOwnerSchema,
@@ -81,8 +102,12 @@ export const CoreArtifactSchema = z.strictObject({
       expiresAt: timestamp,
     })
     .nullable(),
-  /** A workspace file's current version; only at list revision 2. */
+  /** A workspace file's current version; from list revision 2. */
   versionId: id.optional(),
+  /** A workspace file's version number and origin; from list revision 3. */
+  versionNumber: z.number().int().min(1).optional(),
+  originAgentSessionId: id.nullable().optional(),
+  originChatId: id.nullable().optional(),
 });
 export type CoreArtifact = z.output<typeof CoreArtifactSchema>;
 
@@ -92,12 +117,19 @@ export const CoreArtifactListParamsSchema = z.strictObject({
   states: z.array(z.enum(CORE_ARTIFACT_STATES)),
   cursor: id.nullable(),
   limit: z.number().int().min(1).max(500),
-  revision: z.literal(CORE_ARTIFACT_LIST_VERSION_REVISION).optional(),
+  revision: z
+    .union([
+      z.literal(CORE_ARTIFACT_LIST_VERSION_REVISION),
+      z.literal(CORE_ARTIFACT_LIST_ORIGIN_REVISION),
+    ])
+    .optional(),
 });
 
 export const CoreArtifactListResultSchema = z.strictObject({
   artifacts: z.array(CoreArtifactSchema),
   nextCursor: id.nullable(),
+  /** A workspace owner's file adoption; only at list revision 3. */
+  reconcile: z.enum(CORE_ARTIFACT_RECONCILE_STATES).optional(),
 });
 
 export const CoreArtifactGetParamsSchema = z.strictObject({ artifactId: id });

@@ -57,7 +57,7 @@ export function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
-async function call(
+export async function requestArtifactOverWebCore(
   connection: WebCoreConnection,
   method: string,
   params: Record<string, unknown>,
@@ -102,7 +102,7 @@ export async function uploadArtifactOverWebCore(
   ).join('');
   args.signal?.throwIfAborted();
   const opened = WorkerArtifactUploadOpenResultSchema.parse(
-    await call(
+    await requestArtifactOverWebCore(
       connection,
       'worker.artifact.upload.open',
       {
@@ -125,7 +125,7 @@ export async function uploadArtifactOverWebCore(
   while (offset < bytes.byteLength) {
     args.signal?.throwIfAborted();
     offset = WorkerArtifactUploadWriteResultSchema.parse(
-      await call(
+      await requestArtifactOverWebCore(
         connection,
         'worker.artifact.upload.write',
         {
@@ -143,7 +143,7 @@ export async function uploadArtifactOverWebCore(
   // Not raced: commit can't be recalled once sent, so an abort still
   // answers the stored artifact, which the caller's abort path deletes.
   return WorkerArtifactSchema.parse(
-    await call(
+    await requestArtifactOverWebCore(
       connection,
       'worker.artifact.upload.commit',
       {
@@ -167,7 +167,7 @@ export async function openArtifactDownloadOverWebCore(
   signal?: AbortSignal,
 ): Promise<string> {
   return WorkerArtifactDownloadOpenResultSchema.parse(
-    await call(
+    await requestArtifactOverWebCore(
       connection,
       'worker.artifact.download.open',
       { artifactId, scope },
@@ -185,7 +185,7 @@ export async function deleteArtifactOverWebCore(
   fail: WebCoreArtifactFailure,
   signal?: AbortSignal,
 ): Promise<void> {
-  await call(
+  await requestArtifactOverWebCore(
     connection,
     'worker.artifact.delete',
     { artifactId, scope },

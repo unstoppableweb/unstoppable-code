@@ -55,6 +55,7 @@ const DEFAULT_ACTION_LABELS: Readonly<
   Record<WorkflowEditLabeledActionId, string>
 > = {
   save: 'Save',
+  discard: 'Discard changes',
   run: 'Run',
   share: 'Share',
   duplicate: 'Duplicate',
@@ -115,6 +116,8 @@ export interface WorkflowEditShellProps {
   /** Between the header and the tabs (a failed save, a review-needed state). */
   readonly notices?: ReactNode;
   readonly onSave?: () => void;
+  /** Restores the saved values in place, or the initial values of a new draft. */
+  readonly onDiscard?: () => void | Promise<void>;
   readonly onRun?: () => void;
   readonly onShare?: () => void;
   readonly onDuplicate?: () => void;
@@ -133,7 +136,7 @@ export interface WorkflowEditShellProps {
   /** Whether the item is turned on. `Off` shows beside the name when not. */
   readonly enabled?: boolean;
   readonly onToggleEnabled?: (next: boolean) => void;
-  /** Overrides `Save`, `Run`, `Share`, `Duplicate`, `Delete`. */
+  /** Overrides the labels of the shell's actions. */
   readonly actionLabels?: Partial<Record<WorkflowEditLabeledActionId, string>>;
   /**
    * Overrides `workflow-edit-{action}`, `workflow-edit-back` and
@@ -155,7 +158,7 @@ export interface WorkflowEditShellProps {
   readonly layout?: 'page' | 'fill';
 }
 
-interface DeleteConfirmation {
+interface ActionConfirmation {
   readonly busy: boolean;
   readonly error: string | null;
 }
@@ -274,6 +277,7 @@ export function WorkflowEditShell({
   secondaryActions,
   notices,
   onSave,
+  onDiscard,
   onRun,
   onShare,
   onDuplicate,
@@ -295,7 +299,10 @@ export function WorkflowEditShell({
   const contributedMore = useDetailMoreItemContributions();
   const visited = useVisitedSections(targetKey, section);
   const [confirmingDelete, setConfirmingDelete] =
-    useState<DeleteConfirmation | null>(null);
+    useState<ActionConfirmation | null>(null);
+  const [confirmingDiscard, setConfirmingDiscard] =
+    useState<ActionConfirmation | null>(null);
+  const [editRevision, setEditRevision] = useState(0);
   const [confirmingKey, setConfirmingKey] = useState(targetKey);
   // A confirmation belongs to the item it was opened on. Reset while
   // rendering, as `useVisitedSections` does, so a confirmation for the
@@ -303,7 +310,10 @@ export function WorkflowEditShell({
   if (confirmingKey !== targetKey) {
     setConfirmingKey(targetKey);
     setConfirmingDelete(null);
+    setConfirmingDiscard(null);
   }
+  if (unsavedPrompt && confirmingDiscard && !confirmingDiscard.busy)
+    setConfirmingDiscard(null);
   // A host's request opens the same confirmation as the menu's Delete; the
   // first number a host passes is where it starts, not a request.
   const [seenDeleteRequest, setSeenDeleteRequest] = useState(deleteRequest);
@@ -318,6 +328,8 @@ export function WorkflowEditShell({
       setConfirmingDelete({ busy: false, error: null });
   }
   const mountedRef = useRef(true);
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
   useEffect(() => {
     mountedRef.current = true;
     return (): void => {
@@ -325,11 +337,11 @@ export function WorkflowEditShell({
     };
   }, []);
 
-  // Focus lands on the heading when the shell opens on an item, never on a
-  // section change.
+  // After discard the toolbar action becomes disabled. Put focus on the
+  // heading, where it starts when an item opens.
   useEffect(() => {
     headingRef.current?.focus();
-  }, [targetKey]);
+  }, [targetKey, editRevision]);
 
   // Read through a ref so the key listener binds once per mount.
   const saveRef = useRef({ state: plan.actions.save, onSave });
@@ -380,7 +392,7 @@ export function WorkflowEditShell({
     busyActions?.[id] === true;
 
   const actionButton = (
-    id: 'save' | 'run' | 'duplicate',
+    id: 'save' | 'discard' | 'run' | 'duplicate',
     handler: (() => void) | undefined,
     variant: ButtonVariant,
     icon?: ReactNode,
@@ -420,6 +432,24 @@ export function WorkflowEditShell({
           });
         },
       );
+  };
+
+  const confirmDiscard = async (): Promise<void> => {
+    if (!onDiscard || confirmingDiscard?.busy) return;
+    setConfirmingDiscard({ busy: true, error: null });
+    try {
+      await onDiscard();
+      if (!mountedRef.current || targetKeyRef.current !== targetKey) return;
+      setEditRevision((revision) => revision + 1);
+      setConfirmingDiscard(null);
+    } catch (error: unknown) {
+      if (!mountedRef.current || targetKeyRef.current !== targetKey) return;
+      setConfirmingDiscard({
+        busy: false,
+        error:
+          error instanceof Error ? error.message : "Couldn't discard changes.",
+      });
+    }
   };
 
   const menuHandlers: Readonly<
@@ -478,6 +508,13 @@ export function WorkflowEditShell({
     plan.primary === 'duplicate'
       ? actionButton('duplicate', onDuplicate, 'primary')
       : actionButton('save', onSave, 'primary');
+  const discard = actionButton(
+    'discard',
+    onDiscard
+      ? (): void => setConfirmingDiscard({ busy: false, error: null })
+      : undefined,
+    'secondary',
+  );
   // A view toggle, not an action on the item: it keeps its label and holds
   // its hover look while the drawer shows (`aria-pressed`).
   const assistantToggle = assistant ? (
@@ -494,11 +531,12 @@ export function WorkflowEditShell({
     </Button>
   ) : null;
   const secondary =
-    secondaryActions || assistantToggle || run ? (
+    secondaryActions || assistantToggle || run || discard ? (
       <>
         {secondaryActions}
         {assistantToggle}
         {run}
+        {discard}
       </>
     ) : undefined;
   // Only a host that can turn the item on and off reports its state.
@@ -600,7 +638,9 @@ export function WorkflowEditShell({
         {WORKFLOW_EDIT_SECTIONS.filter((id) => visited.includes(id)).map(
           (id) => (
             <div
-              key={id}
+              // Reset field-local drafts without resetting the selected tab
+              // or the Runs section's search and paging.
+              key={id === 'runs' ? id : `${id}-${editRevision}`}
               data-testid={`workflow-edit-section-${id}`}
               hidden={id !== section}
               className={
@@ -635,6 +675,28 @@ export function WorkflowEditShell({
           confirmTestId={`${testId('delete')}-confirm`}
           onCancel={(): void => setConfirmingDelete(null)}
           onConfirm={confirmDelete}
+        />
+      ) : null}
+      {confirmingDiscard && onDiscard && !unsavedPrompt ? (
+        <ConfirmDialog
+          title="Discard changes?"
+          // The Assistant composer has its own draft and navigation guard.
+          message={
+            kind === 'pipeline'
+              ? "You'll lose your unsaved workflow edits and stay in the editor."
+              : "You'll lose your unsaved edits and stay in the editor."
+          }
+          confirmLabel={label('discard')}
+          confirmDisabled={plan.actions.discard.disabled}
+          busy={confirmingDiscard.busy}
+          busyLabel="Discarding…"
+          errorMessage={confirmingDiscard.error}
+          errorSource="workflow-discard"
+          destructive
+          dataTestId="workflow-edit-discard-dialog"
+          restoreFocusRef={headingRef}
+          onCancel={(): void => setConfirmingDiscard(null)}
+          onConfirm={confirmDiscard}
         />
       ) : null}
       {unsavedPrompt ? (

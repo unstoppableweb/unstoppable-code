@@ -62,6 +62,8 @@ import { authorizeConnectedChatCollection } from './collection-authorization';
  *
  * - cancel or interrupt, entry gone: `cancelled` or `interrupting`;
  * - edit, entry queued with the requested text: `edited`;
+ * - an edit the computer refused because it would run with that computer's
+ *   own trust: `remote_edit_refused`, final (CAN-8717);
  * - otherwise `failed_precondition`; a failed re-read is
  *   `host_outcome_unknown`.
  *
@@ -133,7 +135,9 @@ function isQueueStepResponse(value: unknown): value is DirectQueueStepResponse {
     typeof value.ok === 'boolean' &&
     (value.entry === 'gone' ||
       value.entry === 'edited' ||
-      value.entry === 'queued')
+      value.entry === 'queued' ||
+      value.entry === 'unknown') &&
+    (value.refusal === undefined || value.refusal === 'remote_edit_refused')
   );
 }
 
@@ -142,11 +146,21 @@ function refusedStepError(
   step: Extract<ConnectedWriteStep, { kind: 'failed' | 'undelivered' }>,
 ): ReturnType<typeof toolError> {
   if (step.kind === 'failed' && isQueueStepResponse(step.response)) {
+    // Final: the computer refuses this edit from any other computer.
+    if (!step.response.ok && step.response.refusal === 'remote_edit_refused')
+      return toolError(
+        'remote_edit_refused',
+        "This message can't be edited from another computer. Edit it on that computer.",
+      );
     return toolError(
       'failed_precondition',
       step.response.entry === 'gone'
-        ? 'The queued message was no longer queued, so it was not changed.'
-        : 'The computer left the queued message unchanged. It may have been busy; try again with a new idempotency key.',
+        ? // The refusal may have come after the row left the queue (a refused
+          // Run now), so never claim it was gone before (CAN-8699).
+          "The computer didn't make the change, and the message is no longer queued. It may not have been sent; read the chat before trying again."
+        : step.response.entry === 'unknown'
+          ? "The computer refused the change, and the queued message's current state couldn't be checked. Read the chat before trying again."
+          : 'The computer left the queued message unchanged. It may have been busy; try again with a new idempotency key.',
     );
   }
   // An older computer refuses a channel it doesn't know with

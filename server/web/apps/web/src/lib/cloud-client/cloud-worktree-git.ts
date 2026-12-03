@@ -33,6 +33,7 @@ import {
   type WorkerGitDiffGetResult,
 } from '@canopy/protocol/canopy-core';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import { GENERIC_FAILURE_MESSAGE } from '@/components/chat/cloud-request-error';
 import { CloudFileRequestError } from '@/lib/canopy-client/cloud-file-errors';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
@@ -611,7 +612,10 @@ export async function fetchCloudGitChangesOverWebCore(
     const code = routeCodeOf(read.error);
     // The route's first sandbox-level refusal decides the whole read.
     if (code === 'SANDBOX_NOT_READY') return { kind: 'sleeping' };
-    if (code === undefined || !code.startsWith('GIT_'))
+    // No route code: REST's generic copy, never raw text (CAN-6924).
+    if (code === undefined)
+      throw webCoreFailure(read.error, code, GENERIC_FAILURE_MESSAGE);
+    if (!code.startsWith('GIT_'))
       throw webCoreFailure(read.error, code, read.error.message);
     repositories.push({
       state: 'ERROR',

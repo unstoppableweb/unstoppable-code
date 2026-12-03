@@ -7,6 +7,7 @@ import {
 import {
   CardStateV2Schema,
   CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+  CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
   CORE_CHAT_EVENTS_INITIATED_REVISION,
   CORE_CHAT_EVENTS_SANDBOX_REVISION,
   CORE_CHAT_EVENTS_SCHEMA_REVISION,
@@ -295,16 +296,22 @@ const chatChange = z.discriminatedUnion('type', [
 export const CoreChatEventsParamsSchema = z.strictObject({
   scope: z.union([
     z.literal('all'),
-    z.strictObject({ projectId: id, worktreeId: id }),
+    z.strictObject({
+      projectId: id,
+      worktreeId: id,
+      /** Revision 6: the one chat of the task to stream; a recipient's must. */
+      chatId: id.optional(),
+    }),
   ]),
   cursor: CanopyStreamCursorSchema.nullable().optional(),
-  /** Revision 2, 3, 4 or 5 output, sent only when the runtime advertises it. */
+  /** Revision 2 to 6 output, sent only when the runtime advertises it. */
   revision: z
     .union([
       z.literal(CORE_CHAT_EVENTS_SCHEMA_REVISION),
       z.literal(CORE_CHAT_EVENTS_SANDBOX_REVISION),
       z.literal(CORE_CHAT_EVENTS_INITIATED_REVISION),
       z.literal(CORE_CHAT_EVENTS_AGENT_WORK_REVISION),
+      z.literal(CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION),
     ])
     .optional(),
 });

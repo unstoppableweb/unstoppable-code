@@ -18,6 +18,8 @@ import {
   CORE_CATALOG_SNAPSHOT_GET_SCHEMA_REVISION,
   CORE_CHAT_CREATE_SCHEMA_REVISION,
   CORE_CHAT_FORK_SCHEMA_REVISION,
+  CORE_CHAT_DELETE_TAB_SCOPE_REVISION,
+  CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION,
   CORE_CHAT_UPDATE_SCHEMA_REVISION,
   CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION,
   CatalogSnapshotGetResultSchema,
@@ -222,25 +224,40 @@ function chatCommand(
   });
 }
 
+/** Whether the connection clears a chat's model (`core.chat.update` revision 3). */
+export function servesChatModelClear(connection: WebCoreConnection): boolean {
+  return (
+    (connection.schemaRevision?.('core.chat.update') ?? 1) >=
+    CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION
+  );
+}
+
 /**
  * `PATCH /cloud/chats/<id>` with `{ modelDefinitionId }` through
  * `core.chat.update`, answering the model the chat now has, or null when the
- * answer carries none (as an unreadable `{ chat }`).
+ * answer carries none (as an unreadable `{ chat }`). A null model clears it,
+ * at revision 3: check `servesChatModelClear` first.
  */
 export async function setChatModelOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
-  model: string,
+  model: string | null,
   harness: string | undefined,
 ): Promise<CloudChatModelAnswer | null> {
-  const result = await chatCommand(connection, 'core.chat.update', target, {
-    type: 'chat.set_model',
-    model,
-    providerType:
-      harness !== undefined && SET_MODEL_PROVIDERS.has(harness)
-        ? harness
-        : 'claude',
-  });
+  const result = await chatCommand(
+    connection,
+    'core.chat.update',
+    target,
+    {
+      type: 'chat.set_model',
+      model,
+      providerType:
+        harness !== undefined && SET_MODEL_PROVIDERS.has(harness)
+          ? harness
+          : 'claude',
+    },
+    model === null ? { revision: CORE_CHAT_UPDATE_MODEL_CLEAR_REVISION } : {},
+  );
   const answer = isRecord(result) ? result.model : undefined;
   if (
     !isRecord(answer) ||
@@ -605,20 +622,37 @@ export async function renameChatOverWebCore(
   });
 }
 
+/** Whether the connection closes one tab of a task (`core.chat.delete` revision 2). */
+export function servesTabClose(connection: WebCoreConnection): boolean {
+  return (
+    (connection.schemaRevision?.('core.chat.delete') ?? 1) >=
+    CORE_CHAT_DELETE_TAB_SCOPE_REVISION
+  );
+}
+
 /**
  * `DELETE /cloud/chats/<id>?mode=` through `core.chat.delete`: the task
- * archived, or (`delete`) discarded to the Trash. A refusal rejects, as the
- * route's failure does.
+ * archived, or (`delete`) discarded to the Trash. `tab` is `?scope=tab`, the
+ * tab alone, at revision 2: check `servesTabClose` first. A refusal rejects,
+ * as the route's failure does.
  */
 export async function closeChatOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
-  mode: 'archive' | 'delete',
+  mode: 'archive' | 'delete' | 'tab',
 ): Promise<CloudWorktreeArchiveAnswer> {
-  const body = await chatCommand(connection, 'core.chat.delete', target, {
-    type: 'chat.close_tab',
-    mode: mode === 'delete' ? 'discard' : 'archive',
-  });
+  const body = await chatCommand(
+    connection,
+    'core.chat.delete',
+    target,
+    mode === 'tab'
+      ? { type: 'chat.close_tab', mode: 'archive', scope: 'tab' }
+      : {
+          type: 'chat.close_tab',
+          mode: mode === 'delete' ? 'discard' : 'archive',
+        },
+    mode === 'tab' ? { revision: CORE_CHAT_DELETE_TAB_SCOPE_REVISION } : {},
+  );
   return { body, retryAfterSeconds: null };
 }
 

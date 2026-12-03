@@ -14,7 +14,11 @@ import type {
   SettingsHeldChange,
 } from '@canopy/protocol/remote-control/shell';
 import { QueuedMessageActions } from './QueuedMessageActions';
-import { QueuedMessageContent } from './QueuedMessageReason';
+import {
+  QueuedMessageContent,
+  queuedMessageHeldElsewhereReason,
+  type QueuedMessageHeldOn,
+} from './QueuedMessageReason';
 import { hostMessagePresentation } from './SteeringRequestTitle';
 import { QueuedWatcherRow } from './QueuedWatcherRow';
 import {
@@ -36,6 +40,8 @@ export interface QueuedMessageBubbleMessage {
   readonly watcherFired?: ChatWatcherFiredInfo;
   readonly reason?: string;
   readonly waitingReason?: QueuedMessageWaitingReason;
+  /** A held remote row's sending computer (CAN-7947). */
+  readonly heldRemoteSenderLabel?: string;
   readonly editLocked?: boolean;
   /** The host cannot hold the row while editing, so double-click stays off. */
   readonly editLockAdvisory?: boolean;
@@ -68,6 +74,8 @@ export interface QueuedMessageBubbleProps {
    * only in `foreground`; `undefined` (an older host) keeps the earlier rule.
    */
   readonly turnPhase?: ChatTurnPhase;
+  /** The viewer controls the computer holding the row (CAN-7947). */
+  readonly heldOn?: QueuedMessageHeldOn;
 }
 
 export const QueuedMessageBubble = memo(function QueuedMessageBubble({
@@ -82,7 +90,13 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   onRunNow,
   steeringSupported = false,
   turnPhase,
+  heldOn,
 }: QueuedMessageBubbleProps): JSX.Element {
+  // Only the computer holding the row can send it (CAN-7947).
+  const heldElsewhere = queuedMessageHeldElsewhereReason(
+    message.waitingReason,
+    heldOn,
+  );
   const receivingContext = useAgentSentReceivingContext(explicitContext);
   // A delegate's steering request or a fired watcher arrives as a hidden
   // instruction block; show its readable part under its title instead.
@@ -99,9 +113,10 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
       placement="footer"
       turnPhase={turnPhase}
       onSteer={onSteer}
-      onInterrupt={onForce}
-      onRetry={onRetry}
-      onRunNow={onRunNow}
+      onInterrupt={heldElsewhere ? undefined : onForce}
+      onRetry={heldElsewhere ? undefined : onRetry}
+      onRunNow={heldElsewhere ? undefined : onRunNow}
+      runNowUnavailableReason={heldElsewhere}
       retryBlockedReason={message.retryBlockedReason}
       steeringSupported={steeringSupported}
       steerBlockedByCapabilityChange={message.steerBlockedByCapabilityChange}
@@ -157,6 +172,10 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
             <QueuedMessageContent
               reason={message.reason}
               waitingReason={message.waitingReason}
+              {...(message.heldRemoteSenderLabel
+                ? { senderLabel: message.heldRemoteSenderLabel }
+                : {})}
+              {...(heldOn ? { heldOn } : {})}
               heading={
                 <>
                   {message.agentSent && (

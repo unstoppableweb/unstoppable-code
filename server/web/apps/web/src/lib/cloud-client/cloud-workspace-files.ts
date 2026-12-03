@@ -2,7 +2,11 @@ import {
   CLOUD_ATTACHMENT_MAX_BYTES,
   isCloudAttachmentMediaType,
 } from '@canopy/protocol/cloud-attachments';
-import type { CoreWorkspaceFileRef } from '@/lib/agentic-core/types';
+import {
+  CORE_ARTIFACT_LIST_ORIGIN_REVISION,
+  CoreArtifactListResultSchema,
+} from '@canopy/protocol/canopy-core';
+import type { CoreWorkspaceFileVersion } from '@/lib/agentic-core/types';
 import { parseCoreWorkspaceFile } from '@/lib/cloud/core-wire';
 import { saveResponseAsDownload } from '@/lib/cloud/download-sandbox-file';
 import { isUuid } from '@/lib/uuid';
@@ -12,10 +16,20 @@ import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connectio
 import {
   deleteArtifactOverWebCore,
   openArtifactDownloadOverWebCore,
+  requestArtifactOverWebCore,
   uploadArtifactOverWebCore,
 } from './web-core-artifacts';
-export interface CloudWorkspaceFile extends CoreWorkspaceFileRef {
+/** What the page shows of a workspace file, from the route or the web core. */
+export interface CloudWorkspaceFile {
+  readonly id: string;
+  readonly name: string;
+  /** Null for an upload. */
+  readonly originAgentSessionId: string | null;
   readonly originChatId: string | null;
+  readonly version: Pick<
+    CoreWorkspaceFileVersion,
+    'id' | 'number' | 'mediaType'
+  >;
 }
 export type CloudWorkspaceFilesReconcile =
   | 'done'
@@ -176,13 +190,24 @@ async function checked(response: Response): Promise<Response> {
       : undefined;
   throw failure(response.status, code);
 }
+/**
+ * Through `core.artifact.list` revision 3 when `webCore` serves it
+ * (CAN-6924); the route otherwise.
+ */
 export async function listCloudWorkspaceFiles(args: {
   workspaceId: string;
   signal?: AbortSignal;
+  webCore?: WebCoreConnection | null;
 }): Promise<{
   items: readonly CloudWorkspaceFile[];
   reconcile: CloudWorkspaceFilesReconcile;
 }> {
+  if (
+    args.webCore &&
+    (args.webCore.schemaRevision?.('core.artifact.list') ?? 1) >=
+      CORE_ARTIFACT_LIST_ORIGIN_REVISION
+  )
+    return listOverWebCore(args.webCore, args.workspaceId, args.signal);
   const response = await checked(
     await fetchBackendUrl(filesUrl(args.workspaceId), {
       method: 'GET',
@@ -208,6 +233,76 @@ export async function listCloudWorkspaceFiles(args: {
     );
   return { items: body.items.map(parseRow), reconcile: body.reconcile };
 }
+const invalidFiles = (): CloudWorkspaceFileRequestError =>
+  new CloudWorkspaceFileRequestError(502, 'Invalid workspace file response');
+
+/** The workspace's files are its `wsf:<workspaceId>:<fileId>` artifacts. */
+async function listOverWebCore(
+  webCore: WebCoreConnection,
+  workspaceLocalId: string,
+  signal: AbortSignal | undefined,
+): Promise<{
+  items: readonly CloudWorkspaceFile[];
+  reconcile: CloudWorkspaceFilesReconcile;
+}> {
+  const workspaceId = workspaceIdOf(workspaceLocalId);
+  const prefix = `wsf:${workspaceId}:`;
+  const items: CloudWorkspaceFile[] = [];
+  let cursor: string | null = null;
+  let reconcile: CloudWorkspaceFilesReconcile = 'not-needed';
+  // The web core's 2000-file bound is 4 pages of 500.
+  for (let page = 0; page < 4; page += 1) {
+    const parsed = CoreArtifactListResultSchema.safeParse(
+      await requestArtifactOverWebCore(
+        webCore,
+        'core.artifact.list',
+        {
+          owner: { kind: 'workspace', id: workspaceId },
+          kinds: [],
+          states: [],
+          cursor,
+          limit: 500,
+          revision: CORE_ARTIFACT_LIST_ORIGIN_REVISION,
+        },
+        webCoreFailure,
+        signal,
+      ),
+    );
+    if (!parsed.success || parsed.data.reconcile === undefined)
+      throw invalidFiles();
+    // Only the first page adopts, so its state is the listing's.
+    if (page === 0) reconcile = parsed.data.reconcile;
+    for (const artifact of parsed.data.artifacts) {
+      const id = artifact.artifactId.slice(prefix.length);
+      const { versionId, versionNumber, originAgentSessionId, originChatId } =
+        artifact;
+      if (
+        !artifact.artifactId.startsWith(prefix) ||
+        !isUuid(id) ||
+        versionId === undefined ||
+        versionNumber === undefined ||
+        originAgentSessionId === undefined ||
+        originChatId === undefined
+      )
+        throw invalidFiles();
+      items.push({
+        id,
+        name: artifact.name,
+        originAgentSessionId,
+        originChatId,
+        version: {
+          id: versionId,
+          number: versionNumber,
+          mediaType: artifact.mediaType,
+        },
+      });
+    }
+    cursor = parsed.data.nextCursor;
+    if (cursor === null) return { items, reconcile };
+  }
+  throw invalidFiles();
+}
+
 export async function downloadCloudWorkspaceFile(args: {
   workspaceId: string;
   file: CloudWorkspaceFile;

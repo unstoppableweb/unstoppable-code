@@ -22,6 +22,8 @@ export interface BotsPinnedRowsProps {
   readonly projectId: string;
   readonly selectedBotId: string | null;
   readonly onOpenBot: (botId: string, origin?: BotOpenOrigin) => void;
+  /** Opens a Bot's settings; a row the person can edit lists Settings first in its menu. */
+  readonly onOpenBotSettings?: (botId: string) => void;
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /** Placement writes; each row's menu then offers Unpin from this project. */
   readonly actions?: BotsSidebarActions;
@@ -40,6 +42,7 @@ export function BotsPinnedRows({
   projectId,
   selectedBotId,
   onOpenBot,
+  onOpenBotSettings,
   statusFor,
   actions,
   touch = false,
@@ -67,6 +70,7 @@ export function BotsPinnedRows({
           touch={touch}
           actions={actions}
           pinnedProjectId={projectId}
+          onOpenBotSettings={onOpenBotSettings}
         />
       ))}
       {capped && (

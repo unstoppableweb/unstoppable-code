@@ -3,11 +3,13 @@
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type JSX,
   type ReactNode,
 } from 'react';
 import type {
+  VoiceAgentModelChoices,
   VoiceChoiceOption,
   VoiceFeaturesClient,
   VoicePreferences,
@@ -15,12 +17,16 @@ import type {
 import type { VoiceModelStatus } from '@canopy/protocol/canopy-core';
 import {
   Button,
+  MODEL_REPLACED_CHOOSE_MODEL_LABEL,
+  Notice,
+  NoticeButton,
   ProgressBar,
   SegmentedControl,
   SettingsRowsGroup,
   SettingsRowsRow,
   SettingsRowsSection,
   SettingsSelect,
+  type SettingsSelectItem,
   StatusLabel,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
@@ -232,15 +238,87 @@ function VoiceModelRow({
 }
 
 /**
+ * The voice and speed. A change shows and saves at once; when its save
+ * fails, the controls go back to what is stored and `saveFailed` is set
+ * until the next change. `whenSaved` resolves once every change so far
+ * settled: true when none of them failed meanwhile.
+ */
+function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
+  readonly preferences: VoicePreferences | null;
+  readonly saveFailed: boolean;
+  readonly save: (patch: Partial<VoicePreferences>) => void;
+  readonly whenSaved: () => Promise<boolean>;
+} {
+  const [preferences, setPreferences] = useState<VoicePreferences | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const saves = useRef<Promise<void>>(Promise.resolve());
+  const changes = useRef(0);
+  const failures = useRef(0);
+  /** A save failed while a later change was still saving. */
+  const stale = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void voice.preferences.get().then((next) => {
+      if (!cancelled) setPreferences(next);
+    });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [voice]);
+
+  const save = useCallback(
+    (patch: Partial<VoicePreferences>): void => {
+      changes.current += 1;
+      const change = changes.current;
+      setPreferences((current) =>
+        current ? { ...current, ...patch } : current,
+      );
+      setSaveFailed(false);
+      /** Shows what is stored, once the last change settled. */
+      const showStored = async (): Promise<void> => {
+        if (change !== changes.current) return;
+        stale.current = false;
+        const stored = await voice.preferences.get().catch(() => null);
+        if (stored && change === changes.current) setPreferences(stored);
+      };
+      const saved = voice.preferences.set(patch).then(
+        async () => {
+          if (stale.current) await showStored();
+        },
+        async () => {
+          failures.current += 1;
+          stale.current = true;
+          setSaveFailed(true);
+          await showStored();
+        },
+      );
+      saves.current = Promise.all([saves.current, saved]).then(() => undefined);
+    },
+    [voice],
+  );
+
+  const whenSaved = useCallback(async (): Promise<boolean> => {
+    const before = failures.current;
+    await saves.current;
+    return failures.current === before;
+  }, []);
+
+  return { preferences, saveFailed, save, whenSaved };
+}
+
+/**
  * The voice picker with Preview, and the speaking speed. A change saves at
- * once, so Preview always plays what the next read aloud will.
+ * once, and Preview waits for it: main reads the voice when a session
+ * starts, so Preview plays what the next read aloud will.
  */
 function ReadAloudRows({
   voice,
 }: {
   readonly voice: VoiceFeaturesClient;
 }): JSX.Element {
-  const [preferences, setPreferences] = useState<VoicePreferences | null>(null);
+  const { preferences, saveFailed, save, whenSaved } =
+    useSavedVoicePreferences(voice);
   const [voices, setVoices] = useState<
     readonly { readonly id: string; readonly label: string }[]
   >([]);
@@ -248,9 +326,6 @@ function ReadAloudRows({
 
   useEffect(() => {
     let cancelled = false;
-    void voice.preferences.get().then((next) => {
-      if (!cancelled) setPreferences(next);
-    });
     void voice.model.status().then((status) => {
       if (!cancelled && status.model) setVoices(status.model.voices);
     });
@@ -259,11 +334,17 @@ function ReadAloudRows({
     };
   }, [voice]);
 
-  const save = (patch: Partial<VoicePreferences>): void => {
-    setPreferences((current) => (current ? { ...current, ...patch } : current));
-    void voice.preferences.set(patch);
-  };
   const previewing = preview.phase !== 'idle' && preview.phase !== 'failed';
+  const togglePreview = (): void => {
+    if (previewing) {
+      voice.readAloud.toggle(PREVIEW_KEY, PREVIEW_TEXT);
+      return;
+    }
+    // A failed save shows its message instead of playing the old voice.
+    void whenSaved().then((saved) => {
+      if (saved) voice.readAloud.toggle(PREVIEW_KEY, PREVIEW_TEXT);
+    });
+  };
 
   return (
     <>
@@ -272,7 +353,11 @@ function ReadAloudRows({
         htmlFor="settings-voice-picker"
         dataTestId="voice-picker-row"
         description={
-          preview.phase === 'failed' ? (
+          saveFailed ? (
+            <StatusLabel tone="attention" data-testid="voice-save-error">
+              Couldn't save that change. Choose it again.
+            </StatusLabel>
+          ) : preview.phase === 'failed' ? (
             <StatusLabel tone="attention">{preview.message}</StatusLabel>
           ) : preview.phase === 'preparing' ? (
             preview.percent === null ? (
@@ -289,7 +374,7 @@ function ReadAloudRows({
             <Button
               size="compact"
               variant="secondary"
-              onClick={() => voice.readAloud.toggle(PREVIEW_KEY, PREVIEW_TEXT)}
+              onClick={togglePreview}
               disabled={preferences === null}
               data-testid="voice-preview"
             >
@@ -340,6 +425,64 @@ function ReadAloudRows({
 /** The Default choice's value in Settings' voice mode pickers. */
 const DEFAULT_CHOICE = 'default';
 
+type UnavailableAgentModel = NonNullable<VoiceAgentModelChoices['unavailable']>;
+
+/**
+ * The voice agent model picker's items (CAN-8635): a saved model the host
+ * no longer offers, shown as unavailable as Settings, Models shows one,
+ * then the Small tasks model and the host's models by provider.
+ */
+function agentModelItems(
+  choices: VoiceAgentModelChoices | null,
+  unavailable: UnavailableAgentModel | null,
+): SettingsSelectItem[] {
+  return [
+    ...(unavailable
+      ? [{ value: unavailable.id, label: `${unavailable.label} (unavailable)` }]
+      : []),
+    // The same name Settings gives the model this follows.
+    { value: DEFAULT_CHOICE, label: 'Small tasks model' },
+    ...(choices?.groups ?? []).map((group) => ({
+      label: group.label,
+      options: group.options.map(({ id, label }) => ({ value: id, label })),
+    })),
+  ];
+}
+
+/**
+ * Under the voice agent model row while its saved model can't run. Voice
+ * mode never answers with another model in its place, so the warning says
+ * it can't answer, and Choose a model opens the picker.
+ */
+function UnavailableAgentModelNotice({
+  model,
+  onChooseModel,
+}: {
+  readonly model: UnavailableAgentModel;
+  readonly onChooseModel: () => void;
+}): JSX.Element {
+  return (
+    <Notice
+      intent="attention"
+      title={`${model.label} isn't available on this computer right now`}
+      data-testid="voice-agent-model-unavailable"
+      actions={
+        <NoticeButton
+          variant="secondary"
+          onClick={onChooseModel}
+          data-testid="voice-agent-model-unavailable-choose-model"
+        >
+          {MODEL_REPLACED_CHOOSE_MODEL_LABEL}
+        </NoticeButton>
+      }
+    >
+      {model.localModel
+        ? "Voice mode can't answer until you start Ollama or choose another model."
+        : "Voice mode can't answer until you choose another model."}
+    </Notice>
+  );
+}
+
 /**
  * Voice mode's settings (CAN-8468): the voice agent's model (the quick-tasks
  * model unless the person picks another), whether it asks before handing
@@ -351,18 +494,28 @@ function VoiceModeRows({
   readonly voice: VoiceFeaturesClient;
 }): JSX.Element {
   const [preferences, setPreferences] = useState<VoicePreferences | null>(null);
-  const [models, setModels] = useState<readonly VoiceChoiceOption[]>([]);
+  const [models, setModels] = useState<VoiceAgentModelChoices | null>(null);
   const [microphones, setMicrophones] = useState<readonly VoiceChoiceOption[]>(
     [],
   );
+  const modelPickerRef = useRef<HTMLButtonElement>(null);
+  const savedModel = preferences?.agentModel ?? null;
+
+  // Read again for each saved model: the host says whether it still offers it.
+  useEffect(() => {
+    let cancelled = false;
+    void voice.agentModels(savedModel).then((next) => {
+      if (!cancelled) setModels(next);
+    });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [voice, savedModel]);
 
   useEffect(() => {
     let cancelled = false;
     void voice.preferences.get().then((next) => {
       if (!cancelled) setPreferences(next);
-    });
-    void voice.agentModels().then((next) => {
-      if (!cancelled) setModels(next);
     });
     void voice.microphones().then(
       (next) => {
@@ -379,6 +532,12 @@ function VoiceModeRows({
     setPreferences((current) => (current ? { ...current, ...patch } : current));
     void voice.preferences.set(patch);
   };
+  // Only the answer for the model saved now: a reply for the one before
+  // may still be showing.
+  const unavailable =
+    models?.unavailable && models.unavailable.id === savedModel
+      ? models.unavailable
+      : null;
 
   return (
     <>
@@ -389,13 +548,10 @@ function VoiceModeRows({
         description="Answers you in voice mode and reads the chat's recent messages to do it. Real work goes to the chat's own agent."
         control={
           <SettingsSelect
+            ref={modelPickerRef}
             id="settings-voice-agent-model"
             aria-label="Voice agent model"
-            options={[
-              // The same name Settings gives the model this follows.
-              { value: DEFAULT_CHOICE, label: 'Small tasks model' },
-              ...models.map(({ id, label }) => ({ value: id, label })),
-            ]}
+            options={agentModelItems(models, unavailable)}
             value={
               preferences === null
                 ? null
@@ -408,7 +564,17 @@ function VoiceModeRows({
             data-testid="voice-agent-model"
           />
         }
-      />
+      >
+        {unavailable ? (
+          <UnavailableAgentModelNotice
+            model={unavailable}
+            onChooseModel={(): void => {
+              modelPickerRef.current?.focus();
+              modelPickerRef.current?.click();
+            }}
+          />
+        ) : null}
+      </SettingsRowsRow>
       <SettingsRowsRow
         label="Ask before handing off"
         htmlFor="settings-voice-handoff-asks-first"

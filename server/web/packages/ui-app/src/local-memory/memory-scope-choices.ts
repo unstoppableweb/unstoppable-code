@@ -25,7 +25,9 @@ export interface MemoryScopeChoices {
 export const USER_MEMORY_CHOICE = 'user';
 
 /** A Bot's memory as the Memory panel lists it, named by the Bot. */
-export function botMemoryScope(bot: MemoryScopeBot): MemoryPanelScope {
+export function botMemoryScope(
+  bot: Pick<MemoryScopeBot, 'botId' | 'name'>,
+): MemoryPanelScope {
   return {
     scope: { scope: 'bot', botId: bot.botId },
     label: bot.name,

@@ -1044,7 +1044,7 @@ export function RemoteControlPanelGrid({
           worktreeLocalId: context.target.worktreeLocalId,
         })}
         worktreeId={context.target.worktreeLocalId}
-        hostState={{ viewMode: 'list', viewModeReady: true }}
+        hostState={{ viewModeReady: true }}
         includeAuxWindowContent={false}
         addMenuExcludeKinds={addMenuExcludeKinds}
         auxLayoutKeys={[]}

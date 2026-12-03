@@ -22,6 +22,7 @@ import {
   SPOKEN_TRUNCATED_NOTE,
   SPOKEN_UTTERANCE_MAX,
   SPOKEN_UTTERANCES_MAX,
+  joinShortUtterances,
   toSpokenUtterances,
 } from '@canopy/app-core/conversation';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
@@ -126,9 +127,10 @@ function fakeVoice(enabled: boolean): FakeVoice {
       interrupt: () => undefined,
       onHomeTurn: () => () => undefined,
       continueInNextChat: () => undefined,
+      reportHomeSend: () => undefined,
     },
     microphones: () => Promise.resolve([]),
-    agentModels: () => Promise.resolve([]),
+    agentModels: () => Promise.resolve({ groups: [], unavailable: null }),
     preferences: {
       get: () =>
         Promise.resolve({
@@ -323,6 +325,28 @@ describe('a reply as spoken sentences', () => {
     ]);
   });
 
+  it('skips a fence indented under a list item, then keeps reading the list', () => {
+    expect(
+      toSpokenUtterances(
+        [
+          '1. Install it:',
+          '',
+          '    ```bash',
+          '    npm install --global canopy',
+          '    ```',
+          '',
+          '    Then open a new terminal.',
+          '2. Run it.',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      'Install it:',
+      SPOKEN_CODE_NOTE,
+      'Then open a new terminal.',
+      'Run it.',
+    ]);
+  });
+
   it('breaks a long sentence without dropping a word, and caps a very long reply', () => {
     const long = `${'word, '.repeat(120)}end.`;
     const utterances = toSpokenUtterances(long);
@@ -340,6 +364,30 @@ describe('a reply as spoken sentences', () => {
       SPOKEN_CODE_NOTE,
     ]);
     expect(toSpokenUtterances('   ')).toEqual([]);
+  });
+
+  it('joins short sentences to a neighbor without running a line or a long sentence into the next', () => {
+    expect(
+      joinShortUtterances(
+        toSpokenUtterances(
+          [
+            'Got it. I will take a look.',
+            '',
+            '- First item',
+            '    continued detail',
+            '',
+            `${'word, '.repeat(60)}end. Done.`,
+          ].join('\n'),
+        ),
+      ),
+    ).toEqual([
+      // "continued detail" has no full stop, so nothing runs into it.
+      'Got it. I will take a look. First item. continued detail',
+      // Pieces of a long sentence stay apart; its short successor joins.
+      'word, '.repeat(23).trim(),
+      'word, '.repeat(23).trim(),
+      `${'word, '.repeat(14)}end. Done.`,
+    ]);
   });
 
   it('reads code names, acronyms and versions as words', () => {
@@ -447,7 +495,86 @@ describe('the Voice settings sections', () => {
         ) as HTMLButtonElement
       ).click(),
     );
+    await flush();
     expect(voice.toggles).toHaveLength(1);
     expect(voice.toggles[0]?.[0]).toBe('voice-settings-preview');
+  });
+
+  it('preview waits for the voice to save, and a failed save says so instead of playing the old voice', async () => {
+    const voice = fakeVoice(true);
+    voice.status = statusOf('installed');
+    // A store that keeps what a save wrote once that save succeeds.
+    let stored = await voice.preferences.get();
+    voice.preferences.get = (): Promise<VoicePreferences> =>
+      Promise.resolve(stored);
+    const pending: {
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }[] = [];
+    voice.preferences.set = (patch): Promise<void> => {
+      voice.saved.push(patch);
+      return new Promise<void>((resolve, reject) =>
+        pending.push({
+          resolve: () => {
+            stored = { ...stored, ...patch };
+            resolve();
+          },
+          reject,
+        }),
+      );
+    };
+    renderSettings(voice);
+    await flush();
+    const preview = (): HTMLButtonElement =>
+      container.querySelector(
+        '[data-testid="voice-preview"]',
+      ) as HTMLButtonElement;
+    const pick = (speed: string): void =>
+      act(() =>
+        (
+          container.querySelector(
+            `[data-testid="voice-speed-${speed}"]`,
+          ) as HTMLButtonElement
+        ).click(),
+      );
+
+    pick('1.5');
+    act(() => preview().click());
+    await flush();
+    // Main reads the voice when a session starts: nothing plays until the
+    // change is saved.
+    expect(voice.toggles).toHaveLength(0);
+    act(() => pending[0]?.resolve());
+    await flush();
+    expect(voice.toggles).toHaveLength(1);
+
+    pick('2');
+    act(() => preview().click());
+    act(() => pending[1]?.reject(new Error('disk full')));
+    await flush();
+    expect(voice.toggles).toHaveLength(1);
+    expect(
+      container.querySelector('[data-testid="voice-save-error"]')?.textContent,
+    ).toBe("Couldn't save that change. Choose it again.");
+    // The control goes back to what is saved, not the change that failed.
+    const selected = (speed: string): boolean => {
+      const option = container.querySelector(
+        `[data-testid="voice-speed-${speed}"]`,
+      );
+      return (
+        (option?.getAttribute('aria-checked') ??
+          option?.getAttribute('aria-pressed')) === 'true'
+      );
+    };
+    expect(selected('2')).toBe(false);
+    expect(selected('1.5')).toBe(true);
+
+    // The next change that saves clears the message.
+    pick('1');
+    act(() => pending[2]?.resolve());
+    await flush();
+    expect(
+      container.querySelector('[data-testid="voice-save-error"]'),
+    ).toBeNull();
   });
 });

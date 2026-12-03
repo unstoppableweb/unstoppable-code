@@ -3,6 +3,7 @@ import { CANOPY_CONNECTION_DEFAULTS } from '@canopy/core-client';
 import {
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
+  CORE_SHARING_QUERIES,
   CORE_STREAM_DEFINITIONS,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
@@ -111,6 +112,12 @@ function harness(
                 live.opens.push(params);
                 return { revision: 1 };
               },
+              'core.sharing.chats.sharedWithMe.list': (
+                params: Record<string, unknown>,
+              ) => {
+                live.opens.push(params);
+                return { chats: [], nextCursor: null };
+              },
             }),
       },
       initialize: {
@@ -121,7 +128,12 @@ function harness(
             'core.client.lease.release',
             'core.test.echo',
             'core.events.ack',
-            ...(live === undefined ? [] : ['core.chat.snapshot.get']),
+            ...(live === undefined
+              ? []
+              : [
+                  'core.chat.snapshot.get',
+                  'core.sharing.chats.sharedWithMe.list',
+                ]),
           ],
           events: [],
           streams: [
@@ -172,6 +184,10 @@ function harness(
                   ...CANONICAL_DEFINITIONS.queries,
                   'core.chat.snapshot.get':
                     CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
+                  'core.sharing.chats.sharedWithMe.list':
+                    CORE_SHARING_QUERIES[
+                      'core.sharing.chats.sharedWithMe.list'
+                    ],
                 },
                 streams: {
                   ...CANONICAL_DEFINITIONS.streams,
@@ -417,6 +433,30 @@ describe('browser web core connection (CAN-6091)', () => {
       );
       await stream.close();
     }
+  });
+
+  it("asks for chat events revision 6 when a shared chat's recipient names their chat, and the shared-with-me list's tasks at revision 2 (CAN-6924)", async () => {
+    const scope = { projectId: 'ws-1', worktreeId: 'task-1', chatId: 'c-1' };
+    const opens: Record<string, unknown>[] = [];
+    const owner = harness({
+      opens,
+      schemaRevisions: {
+        'core.chat.events': 6,
+        'core.sharing.chats.sharedWithMe.list': 2,
+      },
+    }).open();
+    await until(owner, (s) => s.state === 'online');
+    const stream = await owner.invoker.openStream('core.chat.events', {
+      scope,
+    });
+    await owner.invoker.request('core.sharing.chats.sharedWithMe.list', {
+      organizationId: '00000000-0000-4000-8000-0000000000e1',
+    });
+    expect(opens).toEqual([
+      { scope, revision: 6 },
+      { organizationId: '00000000-0000-4000-8000-0000000000e1', revision: 2 },
+    ]);
+    await stream.close();
   });
 
   it("asks for snapshot revision 2, the chat's Core session, only when the web core advertises it (CAN-6509)", async () => {

@@ -147,12 +147,6 @@ export const SCRIPT_ACTION_RESERVED_SHORTCUTS = [
     other: 'Control+Shift+G',
   },
   {
-    id: 'navigate-overview',
-    title: 'Open Overview',
-    darwin: 'Command+1',
-    other: 'Control+1',
-  },
-  {
     id: 'navigate-worktrees',
     title: 'navigate worktrees',
     darwin: 'Command+2',

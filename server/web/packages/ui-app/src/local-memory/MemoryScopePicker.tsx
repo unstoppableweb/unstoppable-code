@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, type JSX } from 'react';
+import type { LocalMemoryClient } from '@canopy/app-core/local-memory';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import { SettingsSelect } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -10,20 +11,37 @@ import type {
 } from './memory-scope-choices';
 
 /**
- * The live Bots whose memory the scope picker lists, read from the host's
- * Bot registry client and read again on its change events (Bots turned on
- * or off in Labs, the window shown again). `null` while the host lists no
- * Bots: no `bots` client, Bots off in Labs, or a failed read. Rows are names
- * only; main checks each Bot again before it reads any memory.
+ * What the host says about the Bots whose memory the Memory panel lists.
+ * `listed`: the memory client's `listBotScopes` (`core.memory.scopes.list`),
+ * the one source of that list, named and ordered by the host's Bot
+ * registry. `none`: the host lists no Bots: no `client` (the caller needs
+ * none), a client without `listBotScopes` (the web), no `bots` client, Bots
+ * off in Labs, or a failed registry read. `unavailable`: the scope list
+ * itself could not be read, with the registry's live rows when it read, so
+ * a caller can tell this apart from Bots off instead of showing no Bot
+ * memory. Both are read again on the registry's change events (Bots turned
+ * on or off in Labs, the window shown again). Rows are names only; main
+ * checks each Bot again before it reads any memory.
  */
-export function useMemoryScopeBots(): readonly MemoryScopeBot[] | null {
+export type MemoryScopeBotsState =
+  | { readonly status: 'listed'; readonly bots: readonly MemoryScopeBot[] }
+  | { readonly status: 'none' }
+  | {
+      readonly status: 'unavailable';
+      readonly registry: readonly MemoryScopeBot[];
+    };
+
+const NO_SCOPE_BOTS: MemoryScopeBotsState = { status: 'none' };
+
+export function useMemoryScopeBotsState(
+  client: LocalMemoryClient | null,
+): MemoryScopeBotsState {
   const bots = useOptionalCanopyClient()?.bots;
-  const [records, setRecords] = useState<readonly MemoryScopeBot[] | null>(
-    null,
-  );
+  const [state, setState] = useState<MemoryScopeBotsState>(NO_SCOPE_BOTS);
   useEffect(() => {
-    if (!bots) {
-      setRecords(null);
+    const listBotScopes = client?.listBotScopes?.bind(client);
+    if (!bots || !listBotScopes) {
+      setState(NO_SCOPE_BOTS);
       return undefined;
     }
     let live = true;
@@ -31,13 +49,29 @@ export function useMemoryScopeBots(): readonly MemoryScopeBot[] | null {
     const read = (): void => {
       generation += 1;
       const current = generation;
-      void bots.list().then(
-        (snapshot) => {
+      void Promise.allSettled([bots.list(), listBotScopes()]).then(
+        ([snapshot, botIds]) => {
           if (!live || current !== generation) return;
-          setRecords(snapshot.status === 'ready' ? snapshot.bots : null);
-        },
-        () => {
-          if (live && current === generation) setRecords(null);
+          const registry =
+            snapshot.status === 'fulfilled' && snapshot.value.status === 'ready'
+              ? snapshot.value.bots
+              : null;
+          if (botIds.status === 'rejected') {
+            setState({
+              status: 'unavailable',
+              registry: (registry ?? []).filter((bot) => !bot.deletedAt),
+            });
+            return;
+          }
+          if (registry === null || botIds.value.length === 0) {
+            setState(NO_SCOPE_BOTS);
+            return;
+          }
+          const listed = new Set<string>(botIds.value);
+          setState({
+            status: 'listed',
+            bots: registry.filter((bot) => listed.has(bot.botId)),
+          });
         },
       );
     };
@@ -47,8 +81,19 @@ export function useMemoryScopeBots(): readonly MemoryScopeBot[] | null {
       live = false;
       unsubscribe();
     };
-  }, [bots]);
-  return records;
+  }, [bots, client]);
+  return state;
+}
+
+/**
+ * The live Bots whose memory the Memory panel lists, from
+ * {@link useMemoryScopeBotsState}; `null` unless the host listed them.
+ */
+export function useMemoryScopeBots(
+  client: LocalMemoryClient | null,
+): readonly MemoryScopeBot[] | null {
+  const state = useMemoryScopeBotsState(client);
+  return state.status === 'listed' ? state.bots : null;
 }
 
 export interface MemoryScopePickerProps {

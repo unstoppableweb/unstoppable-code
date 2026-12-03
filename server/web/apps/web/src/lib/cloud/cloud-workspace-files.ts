@@ -86,13 +86,17 @@ export async function listCloudWorkspaceFiles(args: {
   userId: number;
   workspaceId: string;
   core?: CoreFacade;
+  /** False lists without advancing adoption: a paged listing's later pages. */
+  adopt?: boolean;
 }): Promise<{ items: readonly CloudWorkspaceFileRow[]; reconcile: Reconcile }> {
   const workspace = await getOwnedWorkspace(args.userId, args.workspaceId);
   if (workspace.coreSandboxId === null)
     return { items: [], reconcile: 'not-needed' };
   const core = args.core ?? getCoreFacade();
   let reconcile: Reconcile = 'not-needed';
-  if (workspace.workspaceFilesReconciledAt == null) {
+  if (workspace.workspaceFilesReconciledAt == null && args.adopt === false)
+    reconcile = 'partial';
+  else if (workspace.workspaceFilesReconciledAt == null) {
     try {
       reconcile = await reconcileHistoricalFiles(
         { ...workspace, coreSandboxId: workspace.coreSandboxId },

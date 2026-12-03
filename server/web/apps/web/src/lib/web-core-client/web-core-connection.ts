@@ -49,6 +49,7 @@ import {
   CORE_CHAT_SEND_SUPERSEDE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_AGENT_TASK_QUERY_DEFINITIONS,
   CORE_CHAT_EVENTS_AGENT_WORK_REVISION,
+  CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION,
   CORE_CHAT_EVENTS_SCHEMA_REVISION,
   CORE_CHAT_LIVE_EVENTS_SCHEMA_REVISION,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
@@ -58,6 +59,7 @@ import {
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
   CORE_CHAT_SECRET_QUERY_DEFINITIONS,
   CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
   CORE_CHAT_TASK_QUERY_DEFINITIONS,
@@ -75,6 +77,7 @@ import {
   CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION,
   CORE_QUERY_DEFINITIONS,
   CORE_SHARING_QUERIES,
+  SHARED_WITH_ME_TASK_REVISION,
   CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
@@ -133,6 +136,8 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
     ...CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS,
     // Cloud chat reads (CAN-6092).
     'core.chat.snapshot.get': CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'],
+    // A v2 chat's conversation and older history, paged (CAN-6924).
+    ...CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
     'core.chat.transcript.page':
       CORE_QUERY_DEFINITIONS['core.chat.transcript.page'],
     // Background cowork chats' rail state, and the cloud listing (CAN-6092).
@@ -536,6 +541,18 @@ export function webCoreUnlessRefused(
     : connection;
 }
 
+/** Online, or never will be again: closed, or offline after a final failure. */
+export function webCoreSettled({
+  state,
+  error,
+}: WebCoreConnectionSnapshot): boolean {
+  return (
+    state === 'online' ||
+    state === 'closed' ||
+    (state === 'offline' && error !== null && endsConnection(error))
+  );
+}
+
 /**
  * Settles once `connection` is online or will never be again: closed, or
  * offline after a failure it does not retry. A caller with a route to fall
@@ -544,14 +561,7 @@ export function webCoreUnlessRefused(
 export function webCoreOnlineOrEnded(
   connection: WebCoreConnection,
 ): Promise<void> {
-  const done = (): boolean => {
-    const { state, error } = connection.getSnapshot();
-    return (
-      state === 'online' ||
-      state === 'closed' ||
-      (state === 'offline' && error !== null && endsConnection(error))
-    );
-  };
+  const done = (): boolean => webCoreSettled(connection.getSnapshot());
   return new Promise((resolve) => {
     if (done()) return resolve();
     const stop = connection.subscribe(() => {
@@ -585,6 +595,8 @@ const READ_REVISIONS: Readonly<Record<string, number>> = {
   'core.chat.snapshot.get': CORE_CHAT_SNAPSHOT_GET_SCHEMA_REVISION,
   'core.chat.transcript.page': CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION,
   'core.pullRequest.refresh': CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION,
+  // Each shared chat's task, the scope its recipient's reads take (CAN-6924).
+  'core.sharing.chats.sharedWithMe.list': SHARED_WITH_ME_TASK_REVISION,
   'worker.git.commit': WORKER_GIT_COMMIT_SCHEMA_REVISION,
   'worker.git.diff.get': WORKER_GIT_DIFF_SCHEMA_REVISION,
 };
@@ -642,6 +654,16 @@ function withRevision(
     advertised >= READ_REVISION_FLOORS[method]
   )
     revision = Math.min(revision, advertised);
+  // A shared chat's recipient names their chat in the task scope, which only
+  // revision 6 takes; the thread asks for it only once it is advertised.
+  const scope: unknown = sent.scope;
+  if (
+    method === 'core.chat.events' &&
+    typeof scope === 'object' &&
+    scope !== null &&
+    'chatId' in scope
+  )
+    revision = CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION;
   return revision !== undefined && advertised >= revision
     ? { ...sent, revision }
     : sent;

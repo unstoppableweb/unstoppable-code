@@ -422,7 +422,15 @@ class FakeComputer implements RemoteIpcTransport {
    * What the queue channels do: apply the change, change nothing (they still
    * resolve, as on the desktop), or find the entry already sent.
    */
-  queueBehavior: 'apply' | 'ignore' | 'drain' = 'apply';
+  queueBehavior:
+    | 'apply'
+    | 'ignore'
+    | 'drain'
+    | 'refuse'
+    | 'refuse-unread'
+    | 'refuse-gone'
+    | 'refuse-edit'
+    | 'fail' = 'apply';
   /** Which chat holds {@link queue}: the worktree chat or the Work Entry's. */
   queueChat: 'worktree' | 'standalone' = 'worktree';
   /** `hook:change-pause`'s reply; computed from the request when null. */
@@ -445,6 +453,8 @@ class FakeComputer implements RemoteIpcTransport {
   worktreeCreatedAt: string | undefined = undefined;
   /** The next archive call rejects with this error, after archiving when `archiveApplies`. */
   archiveThrows: Error | null = null;
+  /** Rejects `activity:file-diff` for this path with this error (CAN-8720). */
+  fileDiffThrows: { path: string; error: Error } | null = null;
   archiveApplies = false;
   /** The next session snapshot fails. */
   snapshotFailsNext = false;
@@ -477,6 +487,12 @@ class FakeComputer implements RemoteIpcTransport {
       this.disconnectCommand = undefined;
       return Promise.reject(new RemoteTransportDisconnectedError(channel));
     }
+    if (
+      channel === 'activity:file-diff' &&
+      this.fileDiffThrows !== null &&
+      envelope.filePath === this.fileDiffThrows.path
+    )
+      return Promise.reject(this.fileDiffThrows.error);
     if (this.unavailableAt === channel) {
       this.unavailableAt = null;
       return Promise.reject(
@@ -877,13 +893,46 @@ class FakeComputer implements RemoteIpcTransport {
       case HOSTED_TASK_CHANNELS.chatQueueForce: {
         const request = isRecord(arg) ? arg : {};
         if (this.queueBehavior === 'ignore') return undefined;
+        // The computer refuses an entry that's gone, such as a Run now
+        // whose send was refused after the row left the queue (CAN-8532).
+        if (this.queueBehavior === 'refuse-gone') {
+          this.queue = this.queue.filter(
+            (entry) => entry.id !== request.entryId,
+          );
+          throw Object.assign(
+            new Error('The queued message changed. Refresh and try again.'),
+            { code: 'external.state_changed' },
+          );
+        }
+        // The computer refuses another computer's edit that would run with
+        // its own trust (CAN-8585), however often it is sent.
+        if (this.queueBehavior === 'refuse-edit')
+          throw Object.assign(
+            new Error("This message can't be edited from another computer."),
+            { code: 'input.remote_edit_refused' },
+          );
+        // The computer refuses an entry that changed (CAN-8532), and with
+        // `refuse-unread` the queue re-read after it is lost.
+        if (this.queueBehavior === 'refuse-unread')
+          this.disconnectAt = 'desktop:session-snapshot';
+        if (
+          this.queueBehavior === 'refuse' ||
+          this.queueBehavior === 'refuse-unread'
+        )
+          throw Object.assign(
+            new Error('The queued message changed. Refresh and try again.'),
+            { code: 'external.state_changed' },
+          );
         if (
           this.queueBehavior === 'drain' ||
+          this.queueBehavior === 'fail' ||
           channel !== HOSTED_TASK_CHANNELS.chatQueueEdit
         ) {
           this.queue = this.queue.filter(
             (entry) => entry.id !== request.entryId,
           );
+          // The row left the queue, then its send failed.
+          if (this.queueBehavior === 'fail') throw new Error('Send failed.');
           return undefined;
         }
         this.queue = this.queue.map((entry) =>
@@ -2134,7 +2183,15 @@ describe('direct tool paths', () => {
         localWorktreeId: WT,
         localChatId: CHAT,
       }),
-      localIds: ['queued-1', 'queued-2', 'queued-3', 'queued-4'],
+      localIds: [
+        'queued-1',
+        'queued-2',
+        'queued-3',
+        'queued-4',
+        'queued-5',
+        'queued-6',
+        'queued-7',
+      ],
     });
     for (const [localId, action, outcome] of [
       ['queued-1', 'edit', 'edited'],
@@ -2159,6 +2216,86 @@ describe('direct tool paths', () => {
       );
       expect(updated.ok && updated.output.outcome).toBe(outcome);
     }
+    // A refused Run now whose queue re-read is lost is still a refusal, not
+    // an outdated computer, and a retry says the same (CAN-8532).
+    computer.queue = [{ id: 'queued-5', text: 'Later' }];
+    computer.queueBehavior = 'refuse-unread';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refused = await connectedTaskChatQueueUpdateRoute.connected(
+        {
+          host,
+          taskId: ids.taskId,
+          chatId: ids.chatId,
+          queuedMessageId: queuedIds.get('queued-5') ?? '',
+          idempotencyKey: 'queue-refused-unread',
+          action: 'interrupt',
+        },
+        toolCtx,
+        toolRemote,
+      );
+      expect(!refused.ok && refused.error).toMatchObject({
+        code: 'failed_precondition',
+        message:
+          "The computer refused the change, and the queued message's current state couldn't be checked. Read the chat before trying again.",
+      });
+    }
+    // A Run now refused after its row left the queue never reads as a row
+    // that was already gone: it may not have been sent (CAN-8699).
+    computer.queue = [{ id: 'queued-6', text: 'Later' }];
+    computer.queueBehavior = 'refuse-gone';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refused = await connectedTaskChatQueueUpdateRoute.connected(
+        {
+          host,
+          taskId: ids.taskId,
+          chatId: ids.chatId,
+          queuedMessageId: queuedIds.get('queued-6') ?? '',
+          idempotencyKey: 'queue-refused-gone',
+          action: 'interrupt',
+        },
+        toolCtx,
+        toolRemote,
+      );
+      expect(!refused.ok && refused.error).toMatchObject({
+        code: 'failed_precondition',
+        message:
+          "The computer didn't make the change, and the message is no longer queued. It may not have been sent; read the chat before trying again.",
+      });
+    }
+    // An edit the computer refuses because it would run with that computer's
+    // own trust is final: the agent is told to edit it there, never to retry,
+    // and a retry with the same key replays that answer unsent (CAN-8717).
+    computer.queue = [{ id: 'queued-7', text: 'Later' }];
+    computer.queueBehavior = 'refuse-edit';
+    const editsSent = computer.invoked.filter(
+      (channel) => channel === 'chat:queue-edit',
+    ).length;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refused = await connectedTaskChatQueueUpdateRoute.connected(
+        {
+          host,
+          taskId: ids.taskId,
+          chatId: ids.chatId,
+          queuedMessageId: queuedIds.get('queued-7') ?? '',
+          idempotencyKey: 'queue-edit-refused',
+          action: 'edit',
+          text: 'Sooner',
+        },
+        toolCtx,
+        toolRemote,
+      );
+      expect(!refused.ok && refused.error).toMatchObject({
+        kind: 'permission_denied',
+        code: 'remote_edit_refused',
+        retry: 'never',
+        message:
+          "This message can't be edited from another computer. Edit it on that computer.",
+      });
+    }
+    expect(
+      computer.invoked.filter((channel) => channel === 'chat:queue-edit'),
+    ).toHaveLength(editsSent + 1);
+    computer.queueBehavior = 'apply';
     computer.queue = [];
     const renamed = await connectedTaskUpdateRoute.connected(
       {
@@ -2266,6 +2403,61 @@ describe('direct tool paths', () => {
       if (channel === HOSTED_IDENTITY_CHANNEL) continue;
       expect([channel, used.has(channel)]).toEqual([channel, true]);
     }
+  });
+
+  // A file the computer refuses to show remotely, unlisted (CAN-8720) or
+  // ignored (CAN-8685), is left out of the task diff, which flags its patch
+  // as truncated; any other failure still fails the whole diff.
+  it('leaves a refused file out of a task diff and keeps the rest', async () => {
+    const computer = new FakeComputer();
+    const { session } = hostedSession(computer);
+    const toolCtx = toolContext();
+    const toolRemote = directRemote(session);
+    const ids = await directIds(toolCtx, toolRemote);
+    const read = (): ReturnType<typeof connectedTaskDiffGetRoute.connected> =>
+      connectedTaskDiffGetRoute.connected(
+        {
+          host: toolRemote.hostCode,
+          taskId: ids.taskId,
+          diffSource: 'combined',
+          noCache: false,
+        },
+        toolCtx,
+        toolRemote,
+      );
+    for (const code of [
+      'input.not_accepted',
+      'input.remote_ignored_file_refused',
+    ]) {
+      computer.fileDiffThrows = {
+        path: 'src/b.ts',
+        error: Object.assign(new Error('This file is not shown remotely'), {
+          code,
+        }),
+      };
+      const refused = await read();
+      expect({
+        code,
+        ok: refused.ok,
+        files: refused.ok && refused.output.files.map((file) => file.path),
+        keepsOther:
+          refused.ok && refused.output.patch.includes('+++ b/src/a.ts'),
+        dropsRefused: refused.ok && !refused.output.patch.includes('src/b.ts'),
+        truncated: refused.ok && refused.output.patchTruncated,
+      }).toEqual({
+        code,
+        ok: true,
+        files: ['src/a.ts', 'src/b.ts'],
+        keepsOther: true,
+        dropsRefused: true,
+        truncated: true,
+      });
+    }
+    computer.fileDiffThrows = {
+      path: 'src/b.ts',
+      error: new Error('The diff failed.'),
+    };
+    expect((await read()).ok).toBe(false);
   });
 
   it('reads a project with one lean scoped snapshot and the same result', async () => {
@@ -4014,6 +4206,88 @@ describe('direct write steps', () => {
         expected: { kind: 'completed', response: { ok: true, entry: 'gone' } },
       },
       {
+        name: 'cancel refused by the computer, entry still queued',
+        type: 'portal.chat.queue.cancel',
+        queued: 'Run it',
+        behavior: 'refuse',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: { ok: false, entry: 'queued' },
+        },
+      },
+      {
+        name: 'edit refused by the computer, entry still queued',
+        type: 'portal.chat.queue.edit',
+        text: 'Run the tests',
+        queued: 'Run it',
+        behavior: 'refuse',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: { ok: false, entry: 'queued' },
+        },
+      },
+      {
+        name: 'interrupt refused by the computer, entry still queued',
+        type: 'portal.chat.queue.force',
+        queued: 'Run it',
+        behavior: 'refuse',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: { ok: false, entry: 'queued' },
+        },
+      },
+      {
+        // CAN-8717: the refusal's code is saved, so routes report it as final.
+        name: "edit refused because it would run with that computer's trust",
+        type: 'portal.chat.queue.edit',
+        text: 'Run the tests',
+        queued: 'Run it',
+        behavior: 'refuse-edit',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: {
+            ok: false,
+            entry: 'queued',
+            refusal: 'remote_edit_refused',
+          },
+        },
+      },
+      {
+        name: 'interrupt refused after the entry left the queue',
+        type: 'portal.chat.queue.force',
+        queued: 'Run it',
+        behavior: 'refuse-gone',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: { ok: false, entry: 'gone' },
+        },
+      },
+      {
+        // A cancel the computer refused because the row was gone: failed,
+        // not completed, since this cancel removed nothing.
+        name: 'cancel refused by the computer, entry gone',
+        type: 'portal.chat.queue.cancel',
+        queued: 'Run it',
+        behavior: 'refuse-gone',
+        expected: {
+          kind: 'failed',
+          delivered: true,
+          response: { ok: false, entry: 'gone' },
+        },
+      },
+      {
+        name: 'interrupt failed after the entry left the queue',
+        type: 'portal.chat.queue.force',
+        queued: 'Run it',
+        behavior: 'fail',
+        expected: { kind: 'pending', outcomeUnknown: true },
+      },
+      {
         name: 'interrupt, entry still queued',
         type: 'portal.chat.queue.force',
         queued: 'Run it',
@@ -4069,6 +4343,31 @@ describe('direct write steps', () => {
       outcomeUnknown: true,
     });
     expect(callsTo(computer, 'chat:queue-cancel')).toBe(1);
+    // A refusal stays a refusal when the re-read fails (CAN-8532).
+    const refusing = new FakeComputer();
+    refusing.queue = [{ id: 'queued-1', text: 'Run it' }];
+    refusing.queueBehavior = 'refuse';
+    refusing.disconnectAt = 'desktop:session-snapshot';
+    const refusedRemote = directRemote(hostedSession(refusing).session);
+    const refusedContext = toolContext();
+    const refusedInput = taskStep('queue-refused', 'portal.chat.queue.force', {
+      ...entry,
+      entryId: 'queued-1',
+    });
+    const refused = await runDirectWriteStep(
+      refusedContext,
+      refusedRemote,
+      refusedInput,
+    );
+    expect(refused).toMatchObject({
+      kind: 'failed',
+      delivered: true,
+      response: { ok: false, entry: 'unknown' },
+    });
+    expect(
+      await runDirectWriteStep(refusedContext, refusedRemote, refusedInput),
+    ).toEqual(refused);
+    expect(callsTo(refusing, 'chat:queue-force')).toBe(1);
     // A Work Entry's chat is standalone: the re-read finds it there.
     const workEntry = new FakeComputer();
     workEntry.queueChat = 'standalone';

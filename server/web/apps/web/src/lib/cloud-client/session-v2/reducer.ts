@@ -235,23 +235,60 @@ function withHistoryCompleteness(
     : { ...state, historyIncomplete, messages };
 }
 
+/** Whether two parsed rows hold the same values, whatever their key order. */
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right))
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameJson(item, right[index]))
+    );
+  if (
+    typeof left !== 'object' ||
+    typeof right !== 'object' ||
+    left === null ||
+    right === null
+  )
+    return false;
+  const keys = (value: object) =>
+    Object.keys(value).filter((key) => Reflect.get(value, key) !== undefined);
+  const leftKeys = keys(left);
+  return (
+    leftKeys.length === keys(right).length &&
+    leftKeys.every((key) =>
+      sameJson(Reflect.get(left, key), Reflect.get(right, key)),
+    )
+  );
+}
+
 /** Refresh the chain without rolling back same-version current-session streams. */
 function withSameVersionSnapshotHistory(
   state: ConversationV2State,
   snapshot: ConversationSnapshot,
   historyWasIncomplete: boolean,
 ): ConversationV2State {
+  const heldMessages = new Map(
+    state.messages.map((message) => [message.id, message]),
+  );
+  const heldTurns = new Map(state.turns.map((turn) => [turn.turnId, turn]));
+  const recoveredRows =
+    snapshot.messages.some((message) => !heldMessages.has(message.id)) ||
+    snapshot.turns.some((turn) => !heldTurns.has(turn.turnId));
+  // An earlier session's rows are the read's: its tool details can load on a
+  // later read at the same version (CAN-6924).
   const earlierMessages = snapshot.messages.filter(
     (message) => historySegmentOf(message) < 0,
   );
   const earlierTurns = snapshot.turns.filter(
     (turn) => historySegmentOf(turn) < 0,
   );
-  const messageIds = new Set(state.messages.map((message) => message.id));
-  const turnIds = new Set(state.turns.map((turn) => turn.turnId));
-  const recoveredRows =
-    earlierMessages.some((message) => !messageIds.has(message.id)) ||
-    earlierTurns.some((turn) => !turnIds.has(turn.turnId));
+  const refreshed =
+    earlierMessages.some(
+      (message) => !sameJson(message, heldMessages.get(message.id)),
+    ) ||
+    earlierTurns.some((turn) => !sameJson(turn, heldTurns.get(turn.turnId)));
   // A recovered or exhausted chain needs the fresh read's cursor. A bounded
   // reread of rows already loaded must keep any deeper paging progress.
   const rebaseCursor =
@@ -260,23 +297,26 @@ function withSameVersionSnapshotHistory(
       (!state.hasMoreHistory ||
         !snapshot.hasMoreHistory ||
         state.historySnapshotStateVersion !== snapshot.stateVersion));
-  if (
-    earlierMessages.length === 0 &&
-    earlierTurns.length === 0 &&
-    !rebaseCursor
-  ) {
-    return state;
-  }
-  const { messages, turns } = mergeSnapshotHistory(
-    state,
-    [
-      ...earlierMessages,
-      ...state.messages.filter((message) => historySegmentOf(message) === 0),
-    ],
-    [
-      ...earlierTurns,
-      ...state.turns.filter((turn) => historySegmentOf(turn) === 0),
-    ],
+  if (!rebaseCursor && !refreshed) return state;
+  // The same version: nothing the server holds changed, so the read only
+  // adds the rows it holds that the tab lacks, a wider window's included,
+  // and a held row wins, live or restored by Load older, except an earlier
+  // session's row the read carries (CAN-6924). Every row of the window is
+  // then held, so its cursor passes none uninstalled.
+  const messages = sortedMessages(
+    new Map(
+      [...snapshot.messages, ...state.messages, ...earlierMessages].map(
+        (message) => [message.id, message],
+      ),
+    ).values(),
+  );
+  const turns = sortedTurns(
+    new Map(
+      [...snapshot.turns, ...state.turns, ...earlierTurns].map((turn) => [
+        turn.turnId,
+        turn,
+      ]),
+    ).values(),
   );
   return {
     ...state,
@@ -704,6 +744,64 @@ function withoutUncoveredEarlierRows(
     : { state, dropped };
 }
 
+/**
+ * A fresh snapshot with history before it may not connect to the rows held:
+ * a page the web core capped, or more new turns than one window. Its window
+ * can start after every held row, or inside a held turn, whose earlier rows
+ * the merge drops. Either way rows would be lost, since Load older places
+ * only rows older than the oldest held. So the held rows go, and the
+ * snapshot's own cursor pages them in again (CAN-6924).
+ */
+function withoutRowsBeforeWindow(
+  pruned: { readonly state: ConversationV2State; readonly dropped: boolean },
+  snapshot: ConversationSnapshot,
+): { readonly state: ConversationV2State; readonly dropped: boolean } {
+  return disconnectsFromWindow(pruned.state, snapshot)
+    ? { state: { ...pruned.state, messages: [], turns: [] }, dropped: true }
+    : pruned;
+}
+
+/**
+ * Whether `held` rows lose some of themselves merged under `window`, which
+ * has history before it: its window starts after them, or inside a held turn
+ * whose earlier rows the merge drops. Shared with the persistence merge, which
+ * then keeps the window's own cursor (CAN-6924).
+ */
+export function disconnectsFromWindow(
+  held: ConversationV2State,
+  window: {
+    readonly messages: readonly ConversationMessage[];
+    readonly turns: readonly ConversationTurn[];
+    readonly hasMoreHistory: boolean;
+  },
+): boolean {
+  const newest = held.messages.at(-1);
+  const oldest = sortedMessages(window.messages)[0];
+  if (!window.hasMoreHistory || newest === undefined || oldest === undefined)
+    return false;
+  const kept = new Set(
+    mergeSnapshotHistory(held, window.messages, window.turns).messages.map(
+      (message) => message.id,
+    ),
+  );
+  // A dropped completed row the window lacks, even one newer than its
+  // oldest (Load older keeps rows beside an open prompt), is lost too. A
+  // pending turn's row may just be gone, as a cancelled prompt is.
+  const pendingTurnIds = new Set(
+    held.turns.filter(isPendingTurn).map((turn) => turn.turnId),
+  );
+  return (
+    precedesMessage(newest, oldest) ||
+    held.messages.some(
+      (message) =>
+        !kept.has(message.id) &&
+        (precedesMessage(message, oldest) ||
+          message.turnId === null ||
+          !pendingTurnIds.has(message.turnId)),
+    )
+  );
+}
+
 function applyToolFrame(
   state: ConversationV2State,
   frame: ConversationStreamFrame & { event: 'tool.call' | 'tool.result' },
@@ -1072,10 +1170,11 @@ function reduceConversationV2Event(
           withHistory.messages,
         );
       }
-      const pruned =
+      const uncovered =
         state.status === 'cached' && event.cached !== true
           ? withoutUncoveredEarlierRows(withAccessMetadata, event.snapshot)
           : { state: withAccessMetadata, dropped: false };
+      const pruned = withoutRowsBeforeWindow(uncovered, event.snapshot);
       const buffered = state.recovery?.buffered.filter(
         (change) =>
           compareDecimal(change.stateVersion, event.snapshot.stateVersion) > 0,
@@ -1209,11 +1308,11 @@ function reduceConversationV2Event(
           )
           .map((turn) => turn.turnId),
       );
-      const oldest = state.messages[0];
+      // By id, whatever the open rows outside the window: a completed row
+      // newer than an open prompt is still the page's to bring (CAN-6924).
       for (const message of event.page.messages) {
         if (
           !messages.has(message.id) &&
-          (oldest === undefined || precedesMessage(message, oldest)) &&
           (message.turnId === null || !excludedTurns.has(message.turnId))
         ) {
           messages.set(message.id, message);

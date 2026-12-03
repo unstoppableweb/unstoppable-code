@@ -9583,6 +9583,11 @@ export interface RemoteControlQueuedMessage {
   /** Transient: why the host is holding this row. Absent on older hosts. */
   waitingReason?: QueuedMessageWaitingReason;
   /**
+   * With `waitingReason: 'remote_held'`: the name of the computer that sent
+   * the held row, from the host's pairing record. Display only (CAN-7947).
+   */
+  heldRemoteSenderLabel?: string;
+  /**
    * Transient: sending this row now would wait for background work, because
    * these settings differ from the ones it runs with; empty when the host
    * cannot name them. Absent when it would not wait or the host cannot tell.

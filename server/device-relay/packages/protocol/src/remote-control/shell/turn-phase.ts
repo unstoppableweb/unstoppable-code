@@ -14,7 +14,10 @@ export type QueuedMessageRetryBlockedReason = 'insufficient_credits';
 export type QueuedMessageWaitingReason =
   | 'steer_unavailable'
   | 'background_work'
-  | 'settings_change';
+  | 'settings_change'
+  // Sent from a paired computer before a restart; only a send from this
+  // computer releases it (CAN-7947).
+  | 'remote_held';
 
 /**
  * The kinds of setting a held send can wait to apply, in display order.

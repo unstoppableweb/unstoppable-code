@@ -26,6 +26,20 @@ export const SharedChatListParamsSchema = z.strictObject({
 });
 export type SharedChatListParams = z.output<typeof SharedChatListParamsSchema>;
 
+/**
+ * Revision 2 of `core.sharing.chats.sharedWithMe.list` (CAN-6924): each row
+ * also names the chat's task, the scope the recipient's chat operations take.
+ */
+export const SHARED_WITH_ME_TASK_REVISION = 2;
+
+export const SharedWithMeChatListParamsSchema =
+  SharedChatListParamsSchema.extend({
+    revision: z.literal(SHARED_WITH_ME_TASK_REVISION).optional(),
+  });
+export type SharedWithMeChatListParams = z.output<
+  typeof SharedWithMeChatListParamsSchema
+>;
+
 /** A chat shared with the caller, as the recipient's chat list shows it. */
 export const SharedWithMeChatSchema = z.strictObject({
   containerId: z.uuid(),
@@ -46,6 +60,8 @@ export const SharedWithMeChatSchema = z.strictObject({
   }),
   /** The owner's project the chat belongs to. */
   workspace: z.strictObject({ id: z.uuid(), name: z.string() }).optional(),
+  /** Revision 2: the chat's task (its root chat), as chat scopes name it. */
+  worktreeId: z.uuid().optional(),
   /** The chat's Core session; null until Core provisions it. */
   sessionId: z.string().min(1).nullable(),
   protocolVersion: z.union([z.literal(1), z.literal(2)]),
@@ -98,7 +114,7 @@ export const CORE_SHARING_QUERIES = defineCanopyQueryRegistry('core', {
     ...BASE,
     requiredGrants: ['core.sharing.read'],
     idempotency: 'inherent',
-    params: SharedChatListParamsSchema,
+    params: SharedWithMeChatListParamsSchema,
     result: SharedWithMeChatsListResultSchema,
     error: inherentOperationErrorSchema([SHARING_ERROR_CODES.storeUnavailable]),
   }),

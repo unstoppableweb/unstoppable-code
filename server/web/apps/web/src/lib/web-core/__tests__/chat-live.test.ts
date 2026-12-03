@@ -575,16 +575,27 @@ describe('core.chat.live.events (CAN-5984)', () => {
       expect(mockStreamEvents).not.toHaveBeenCalled();
     });
 
-    it('a shared viewer is refused, as core.chat.events refuses them', async () => {
-      mockChatInScope.mockResolvedValue({ chat, actor: { isOwner: false } });
-      const opened = await outcome(
-        open(CLOUD_CHAT_LIVE, SESSION, { scope: SCOPE }),
-      );
-      expect(opened).toMatchObject({
-        ok: false,
-        error: { kind: 'not_found', code: 'core.chat.notFound' },
+    it("the owner's items carry no recheck", async () => {
+      mockChatInScope.mockResolvedValue({ chat, actor: { isOwner: true } });
+      mockSnapshot.mockResolvedValue({
+        snapshot: {
+          streamResume: TURN.resume,
+          activeExecution: {
+            turnId: 'turn-1',
+            sourceKey: SOURCE_KEY,
+            userMessageId: 'prompt-1',
+          },
+        },
       });
-      expect(mockStreamEvents).not.toHaveBeenCalled();
+      const core = coreStream();
+      mockStreamEvents.mockResolvedValue(new Response(core.body));
+      const live = run(CLOUD_CHAT_LIVE, new AbortController().signal);
+      const opening = await after(live, 60, () =>
+        core.send('message.delta', { sourceKey: SOURCE_KEY, textDelta: 'Hi' }),
+      );
+      expect(opening.value).toMatchObject({ kind: 'item' });
+      expect(opening.value).not.toHaveProperty('ready');
+      await live.return(undefined);
     });
 
     it("the owner's running turn attaches at the snapshot's stream resume", async () => {

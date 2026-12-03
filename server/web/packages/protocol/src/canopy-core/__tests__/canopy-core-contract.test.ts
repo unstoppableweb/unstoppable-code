@@ -2556,6 +2556,7 @@ describe('common request and error contracts', () => {
       // CAN-8468.
       'core.voice.agent.reply',
       'core.voice.handoff.answer',
+      'core.voice.handoff.follow',
       'core.voice.handoff.report',
       // CAN-8467.
       'core.voice.model.install',

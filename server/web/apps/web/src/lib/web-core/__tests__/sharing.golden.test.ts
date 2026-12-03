@@ -143,6 +143,12 @@ const session = {
 };
 const params = { organizationId: ORG_EXTERNAL_ID };
 
+type ListRequest = {
+  organizationId: string;
+  cursor?: string;
+  revision?: number;
+};
+
 const WITH_ME = 'core.sharing.chats.sharedWithMe.list';
 const BY_ME = 'core.sharing.chats.sharedByMe.list';
 
@@ -152,7 +158,7 @@ const BY_ME = 'core.sharing.chats.sharedByMe.list';
  */
 function call(
   method: typeof WITH_ME | typeof BY_ME,
-  request: { organizationId: string; cursor?: string } = params,
+  request: ListRequest = params,
   caller: WebCoreSession = session,
 ) {
   return callWebCoreOperation(
@@ -165,9 +171,7 @@ function call(
   );
 }
 
-async function withMe(
-  request: { organizationId: string; cursor?: string } = params,
-) {
+async function withMe(request: ListRequest = params) {
   return SharedWithMeChatsListResultSchema.parse(await call(WITH_ME, request));
 }
 
@@ -292,6 +296,44 @@ describe('core.sharing.chats.sharedWithMe.list', () => {
     // One batched read each for the page, never one per row.
     expect(mockCloudChatFindMany).toHaveBeenCalledTimes(1);
     expect(mockOrganizationUserFindMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('names each chat’s task at revision 2 only, the scope a recipient’s chat operations take (CAN-6924)', async () => {
+    const tab = '10000000-0000-4000-8000-000000000002';
+    const root = '10000000-0000-4000-8000-000000000009';
+    mockGrantFindMany.mockResolvedValue([grant(1), grant(2)]);
+    mockCloudChatFindMany.mockResolvedValue([
+      {
+        externalId: '10000000-0000-4000-8000-000000000001',
+        coreAgentSessionId: 'session-1',
+        protocolVersion: 2,
+        taskChatExternalId: null,
+      },
+      {
+        externalId: tab,
+        coreAgentSessionId: 'session-2',
+        protocolVersion: 2,
+        taskChatExternalId: root,
+      },
+    ]);
+    const tasks = async (request: ListRequest) =>
+      Object.fromEntries(
+        (await withMe(request)).chats.map((chat) => [
+          chat.chatId,
+          chat.worktreeId,
+        ]),
+      );
+    // A root chat is its own task; a tab names its root.
+    expect(await tasks({ ...params, revision: 2 })).toEqual({
+      '10000000-0000-4000-8000-000000000001':
+        '10000000-0000-4000-8000-000000000001',
+      [tab]: root,
+    });
+    // Revision 1 rows are unchanged, so a reader before it still parses them.
+    expect(await tasks(params)).toEqual({
+      '10000000-0000-4000-8000-000000000001': undefined,
+      [tab]: undefined,
+    });
   });
 
   it('lists a PROMPT grant as VIEW while sharing is off or the owner has background tasks on', async () => {

@@ -16,11 +16,15 @@ export {
 export {
   MemoryScopePicker,
   useMemoryScopeBots,
+  useMemoryScopeBotsState,
+  type MemoryScopeBotsState,
   type MemoryScopePickerProps,
 } from './MemoryScopePicker';
 export {
+  botMemoryScope,
   chosenMemoryScope,
   memoryScopeChoices,
+  type MemoryScopeBot,
   type MemoryScopeChoice,
   type MemoryScopeChoices,
 } from './memory-scope-choices';

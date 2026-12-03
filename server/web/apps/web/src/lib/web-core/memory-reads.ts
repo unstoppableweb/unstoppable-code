@@ -20,6 +20,18 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A pinned project's memory is a desktop Bot's read (BOTS-25 phase 03); the
+ * web has no Bots, so a `projectId` is refused before any admission or read,
+ * the same way as another scope it cannot serve.
+ */
+function refuseOtherProject(projectId: string | undefined): void {
+  if (projectId !== undefined)
+    throw refuse('failed_precondition', 'This memory scope is unavailable.', {
+      code: 'core.memory.scopeUnavailable',
+    });
+}
+
 export const WEB_CORE_MEMORY_READ_OPERATIONS = {
   'core.memory.search': defineWebCoreOperation(
     'core.memory.search',
@@ -38,14 +50,28 @@ export const WEB_CORE_MEMORY_READ_OPERATIONS = {
     'core.memory.entry.get',
     Q['core.memory.entry.get'],
     ({ session, params }) =>
-      guarded(() =>
-        readCloudMemory(
+      guarded(() => {
+        refuseOtherProject(params.projectId);
+        return readCloudMemory(
           { session, scope: params.scope },
           cloudMemoryKind(params.memory),
           params.fileKey,
           params.cursor,
-        ),
-      ),
+        );
+      }),
     (session) => cloudMemoryOperationAvailable(session, 'reads'),
+  ),
+  // The memory Explorer's Bot scopes are on the desktop the Bots run on.
+  'core.memory.scopes.list': defineWebCoreOperation(
+    'core.memory.scopes.list',
+    Q['core.memory.scopes.list'],
+    async () => {
+      throw refuse(
+        'capability_unavailable',
+        'Bot memory scopes are served by the desktop core.',
+        { retry: { kind: 'never' } },
+      );
+    },
+    () => false,
   ),
 };

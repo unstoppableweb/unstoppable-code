@@ -2770,6 +2770,32 @@ model DownloadAttributionEvent {
   @@map("download_attribution_events")
 }
 
+/// Which `/api/download/track` report a `DownloadDailyCount` row totals.
+enum DownloadDailyCountKind {
+  DOWNLOAD_CLICK
+  MOBILE_INSTALL
+}
+
+/// Every download click and mobile first launch `/api/download/track` accepts,
+/// per UTC day, brand, kind, platform and source (CAN-8394). Totals only: no
+/// IP, cookie, user or visit column; `id` is a surrogate row key. Incremented
+/// only by one raw `INSERT ... ON CONFLICT`, which bypasses `@updatedAt` and
+/// sets `updated_at` itself.
+model DownloadDailyCount {
+  id        Int                    @id @default(autoincrement())
+  day       DateTime               @db.Date
+  brandId   String                 @map("brand_id") @db.VarChar(64)
+  kind      DownloadDailyCountKind
+  platform  String                 @db.VarChar(32)
+  source    String                 @db.VarChar(32)
+  count     Int                    @default(0)
+  createdAt DateTime               @default(now()) @map("created_at")
+  updatedAt DateTime               @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([day, brandId, kind, platform, source])
+  @@map("download_daily_counts")
+}
+
 model SignupAttributionEvent {
   id                          BigInt   @id @default(autoincrement())
   occurredAt                  DateTime @default(now()) @map("occurred_at")

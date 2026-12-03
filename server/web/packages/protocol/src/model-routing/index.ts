@@ -35,13 +35,15 @@ export type ModelExecutionLane = 'provider_subscription' | 'ai_credits';
  * payload, fetched 2026-10-27. The three approved non-OpenAI additions use
  * Gateway rates fetched 2026-10-29, including Mercury 3 launch pricing.
  * GPT-6.2 Astra and Sol use the OpenAI API Standard rates fetched 2026-11-17.
- * Gemini 4 Carbon, Neon and Hydrogen use Gateway rates fetched 2026-11-23,
- * including Carbon's introductory pricing.
+ * Gemini 4 Neon and Hydrogen use Gateway rates fetched 2026-11-23. Gemini 4
+ * Carbon (its introductory price ended 2026-11-30), GLM 5.4 and Ergo 1.0 use
+ * Gateway rates fetched 2026-12-02; the `approved` date names the latest of
+ * these fetches, because the revision column holds at most 64 characters.
  * Updating rates must change this revision so
  * persisted estimates retain their historical basis.
  */
 export const MODEL_ROUTING_PRICING_REVISION =
-  'gateway:2026-10-07+openai:2026-11-17+approved:2026-10-29+11-23' as const;
+  'gateway:2026-10-07+openai:2026-11-17+approved:2026-12-02' as const;
 
 export interface ModelRoutingUsage {
   input: number;
@@ -221,13 +223,11 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     cacheReadInput: 0.00000001,
     cacheCreationInput: 0.0000001,
   },
-  // Introductory price; from 2026-12-01 Google charges $4 input / $20 output
-  // per 1M, which needs a new pricing revision.
   'google/gemini-4-carbon': {
-    input: 0.000002,
-    output: 0.00001,
-    cacheReadInput: 0.0000001,
-    cacheCreationInput: 0.000002,
+    input: 0.000004,
+    output: 0.00002,
+    cacheReadInput: 0.0000002,
+    cacheCreationInput: 0.000004,
   },
   'google/gemini-4-neon': {
     input: 0.000003,
@@ -240,6 +240,20 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     output: 0.0000075,
     cacheReadInput: 0.000000075,
     cacheCreationInput: 0.0000015,
+  },
+  // No explicit caching on Gateway, so a cache write costs plain input.
+  'zai/glm-5.4': {
+    input: 0.0000014,
+    output: 0.0000044,
+    cacheReadInput: 0.00000014,
+    cacheCreationInput: 0.0000014,
+  },
+  // Gateway's regional US rates are 10% higher; Auto prices the global rates.
+  'amazon/ergo-1.0': {
+    input: 0.000001,
+    output: 0.000003,
+    cacheReadInput: 0.00000003,
+    cacheCreationInput: 0.00000125,
   },
   'openai/gpt-6.1-terra': {
     input: 0.000001,
@@ -350,6 +364,8 @@ const MODEL_ROUTING_PRICING_ALIASES: Readonly<Record<string, string>> = {
   'gemini-4-carbon': 'google/gemini-4-carbon',
   'gemini-4-neon': 'google/gemini-4-neon',
   'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
+  'glm-5.4': 'zai/glm-5.4',
+  'ergo-1.0': 'amazon/ergo-1.0',
   'claude-fable-5-1': 'anthropic/claude-fable-5.1',
   'claude-fable-5.1': 'anthropic/claude-fable-5.1',
   'claude-fable-5': 'anthropic/claude-fable-5',

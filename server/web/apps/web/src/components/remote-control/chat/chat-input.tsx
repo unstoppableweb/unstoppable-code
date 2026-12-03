@@ -75,6 +75,7 @@ import {
   INSERT_CHAT_TEXT_EVENT,
   insertChatTextIsFor,
   isInsertChatTextDetail,
+  PlanApprovalOutcomeError,
 } from '@canopy/app-core';
 import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import dynamic from 'next/dynamic';
@@ -134,7 +135,6 @@ export interface WebComposerRecoveryHost {
   onRestored?: (userMessageId: string) => void;
 }
 import { AttachmentSendDiscardedError } from '@/lib/remote-control/attachment-send-identity';
-import { PlanApprovalOutcomeError } from '@/lib/remote-control/plan-review';
 import type {
   RemoteControlAskUserQuestion,
   RemoteControlAskUserQuestionAnswer,

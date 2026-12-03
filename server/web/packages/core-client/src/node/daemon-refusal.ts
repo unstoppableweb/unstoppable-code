@@ -74,6 +74,9 @@ const LAUNCH_NATIVE_STAGES = ['load_failed', 'native_unknown'] as const;
 /** Why a startup claim was ambiguous, carried beside `details.claim`. */
 const CLAIM_CAUSES = ['stale_guard', 'guard_io', 'record_io'] as const;
 export type CanopyClaimCause = (typeof CLAIM_CAUSES)[number];
+/** What held the startup guard when a `stale_guard` wait ran out (CAN-8679). */
+const GUARD_HOLDERS = ['live', 'unknown', 'legacy', 'unreadable'] as const;
+export type CanopyGuardHolder = (typeof GUARD_HOLDERS)[number];
 /**
  * Which discovery step failed. Closed and content-free; a wrapper sets its
  * own operation after spreading the inner details, so the outer step wins.
@@ -119,6 +122,7 @@ export type CanopyLaunchDetails = {
   readonly signal?: (typeof LAUNCH_SIGNALS)[number];
   readonly nativeStage?: (typeof LAUNCH_NATIVE_STAGES)[number];
   readonly cause?: CanopyClaimCause;
+  readonly guardHolder?: CanopyGuardHolder;
   readonly operation?: CanopyLaunchOperation;
   /** Set only by a private-path check; its own step then wins over a wrapper's. */
   readonly privacy?: CanopyPrivacyCause;
@@ -150,6 +154,7 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
   const signal = allowed(LAUNCH_SIGNALS, own(source, 'signal'));
   const nativeStage = allowed(LAUNCH_NATIVE_STAGES, own(source, 'nativeStage'));
   const cause = allowed(CLAIM_CAUSES, own(source, 'cause'));
+  const guardHolder = allowed(GUARD_HOLDERS, own(source, 'guardHolder'));
   const operation = allowed(LAUNCH_OPERATIONS, own(source, 'operation'));
   const privacy = allowed(PRIVACY_CAUSES, own(source, 'privacy'));
   const portKind = allowed(CANOPY_ERROR_KINDS, own(source, 'portKind'));
@@ -164,6 +169,7 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
     ...(signal ? { signal } : {}),
     ...(nativeStage ? { nativeStage } : {}),
     ...(cause ? { cause } : {}),
+    ...(guardHolder ? { guardHolder } : {}),
     ...(operation ? { operation } : {}),
     ...(privacy ? { privacy } : {}),
     ...(portKind ? { portKind } : {}),

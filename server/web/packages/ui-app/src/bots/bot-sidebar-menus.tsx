@@ -19,6 +19,7 @@ import {
   FolderIcon,
   MoreHorizontalIcon,
   PinIcon,
+  SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { BOTS_COPY, BOTS_WRITE_FAILURE_COPY } from './bots-copy';
 
@@ -29,6 +30,7 @@ export interface BotsMenuProject {
 }
 
 type BotRowMenuKey =
+  | 'settings'
   | 'pin-to-top'
   | 'pin-to-project'
   | 'hide-from-sidebar'
@@ -45,10 +47,16 @@ export interface BotRowMenuInput {
   readonly pinnedProjectId?: string;
   /** The row's automation id for a menu suffix (`testIdFor`). */
   readonly testIdFor: (suffix: string) => string;
+  /**
+   * Opens this Bot's settings. Omitted, the menu has no Settings item. It
+   * stays enabled while a placement write is in flight: it writes nothing.
+   */
+  readonly onOpenSettings?: () => void;
 }
 
 /**
- * The placement menu of a Bot row (BOTS-08). In the Bots section: Pin to
+ * The placement menu of a Bot row (BOTS-08), led by Settings when the host
+ * passes `onOpenSettings`. In the Bots section: Pin to
  * top, Pin to project and Hide from sidebar, which hides the section row
  * only: the Bot keeps running, and it never deletes the Bot or archives its
  * primary chat. Then Archive (BOTS-56) for a custom Bot when the host offers
@@ -64,14 +72,28 @@ export function botRowMenuItems({
   projects,
   pinnedProjectId,
   testIdFor,
+  onOpenSettings,
 }: BotRowMenuInput): ActionMenuItem<BotRowMenuKey>[] {
   const pending = actions.pendingBotIds.has(bot.botId);
   const disabled = pending || !actions.writable;
   const tooltip = pending ? BOTS_COPY.writePending : undefined;
   const pinned = new Set(bot.pins.map((pin) => pin.projectId));
   const { archive } = actions;
+  const settingsItems: ActionMenuItem<BotRowMenuKey>[] =
+    onOpenSettings === undefined
+      ? []
+      : [
+          {
+            key: 'settings',
+            label: BOTS_COPY.openSettings,
+            icon: <SettingsIcon />,
+            testId: testIdFor('-settings'),
+            onSelect: onOpenSettings,
+          },
+        ];
   if (pinnedProjectId !== undefined) {
     return [
+      ...settingsItems,
       {
         key: 'unpin-from-project',
         label: BOTS_COPY.unpinFromProject,
@@ -105,6 +127,7 @@ export function botRowMenuItems({
           onSelect: (): void => actions.togglePin(bot, project.id),
         }));
   return [
+    ...settingsItems,
     {
       key: 'pin-to-top',
       label: bot.pinnedToTop ? BOTS_COPY.unpinFromTop : BOTS_COPY.pinToTop,

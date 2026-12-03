@@ -379,7 +379,7 @@ describe('web core transcript agent tasks (CAN-5976)', () => {
     const feed = (): ChatFeedSource => {
       let read = 0;
       return {
-        authorize: async () => undefined,
+        authorize: async () => null,
         head: async () => pages.length,
         batches: async (_task, after) =>
           after >= pages.length

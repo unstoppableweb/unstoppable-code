@@ -5,3 +5,4 @@ export * from './schemas';
 export * from './cloud-model-preflight';
 export * from './schedules';
 export * from './cloud-run-start';
+export * from './definition-revisions';

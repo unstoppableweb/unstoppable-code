@@ -969,6 +969,11 @@ export interface CloudChatSummary {
     readonly containerId: string;
     readonly owner: { readonly name: string; readonly image?: string };
     readonly workspace?: { readonly id: string; readonly name: string };
+    /**
+     * The chat's task (its root chat), as the web core's shared-with-me list
+     * names it: with `workspace`, the scope its web core reads take (CAN-6924).
+     */
+    readonly task?: string;
     /** Recipient grant capabilities used before the first snapshot arrives. */
     readonly capabilities?: readonly SharedContainerCapability[];
   };
@@ -12666,6 +12671,7 @@ export async function listChatToolActivity(
 export async function readForkSourceToolActivity(
   chat: OwnedChat,
   chainSessionIds: readonly string[],
+  activityReads?: ChatActivityReads,
 ): Promise<readonly CloudChatToolActivity[]> {
   if (chat.continuedFromCoreSessionId == null) return [];
   const read = new Set(chainSessionIds);
@@ -12679,7 +12685,7 @@ export async function readForkSourceToolActivity(
         if (hop === undefined || read.has(hop)) break;
         hops.push(hop);
       }
-      const activity = await listChatActivity(chat, sessionId);
+      const activity = await chatActivity(chat, sessionId, activityReads);
       return activity.toolActivity.flatMap((entry) => asCopied(entry, hops));
     }),
   );
@@ -12726,6 +12732,25 @@ export interface ChatToolActivityRead {
 }
 
 /**
+ * Each session's activity, read once while a caller keeps the map: a page
+ * read again at a smaller limit reuses it rather than walk the event log
+ * again (CAN-6924).
+ */
+export type ChatActivityReads = Map<string, Promise<CloudChatActivity>>;
+
+function chatActivity(
+  chat: OwnedChat,
+  sessionId: string,
+  activityReads: ChatActivityReads | undefined,
+): Promise<CloudChatActivity> {
+  const kept = activityReads?.get(sessionId);
+  if (kept !== undefined) return kept;
+  const read = listChatActivity(chat, sessionId);
+  activityReads?.set(sessionId, read);
+  return read;
+}
+
+/**
  * The tool activity of `sessionIds`, oldest session first, and which of them
  * could not be read whole, so a caller can say so rather than show their
  * tool calls without details (REG-3022 C3).
@@ -12733,11 +12758,12 @@ export interface ChatToolActivityRead {
 export async function readChatToolActivity(
   chat: OwnedChat,
   sessionIds: readonly string[],
+  activityReads?: ChatActivityReads,
 ): Promise<ChatToolActivityRead> {
   const reads = await Promise.all(
     sessionIds.map(async (sessionId) => ({
       sessionId,
-      read: await listChatActivity(chat, sessionId),
+      read: await chatActivity(chat, sessionId, activityReads),
     })),
   );
   // Sessions come oldest first, and each one's compactions in event order.

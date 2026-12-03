@@ -245,6 +245,7 @@ import { CloudBackgroundWorkCapNotice } from '@/components/chat/cloud-background
 import { useCloudComposerQuestion } from '@/components/chat/use-cloud-composer-question';
 import type { ChatSelectionChangeHandler } from './chat-selection-change';
 import { provisionalWorktreeChatId } from './provisional-chat-id';
+import { useQueuedHeldOn } from '@/components/chat/direct-remote-control-provider';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
 
 /**
@@ -3415,6 +3416,7 @@ function RemoteControlStandaloneChatView({
   onSendCommand,
   pendingSend,
 }: RemoteControlStandaloneChatViewProps): ReactNode {
+  const queuedHeldOn = useQueuedHeldOn();
   const brand = useBrandOptional();
   const router = useRouter();
   const composerContainer = useRef<HTMLDivElement>(null);
@@ -4261,6 +4263,7 @@ function RemoteControlStandaloneChatView({
                         standaloneChat.steeringCapabilities?.steer === true
                       }
                       turnPhase={message.turnPhase}
+                      heldOn={queuedHeldOn}
                       onCancel={() => {
                         if (queueTarget)
                           runQueueAction(() =>

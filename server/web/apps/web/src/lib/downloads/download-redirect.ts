@@ -11,6 +11,7 @@ import {
 import { isWindowsDownloadEnabledForAnonymous } from '@/lib/feature-flags/windows-download';
 import { downloadFunnel } from '@/hosted/registry';
 import { parseDownloadTrackPayload } from './download-contract';
+import { recordDownloadDailyCount } from './download-daily-count';
 
 /** Native-link counterpart to the beacon. Never accepts a caller-supplied URL. */
 export async function handleDownloadRedirect(
@@ -54,7 +55,8 @@ export async function handleDownloadRedirect(
     request.method === 'GET' &&
     shouldRecordHumanView(request.headers)
   ) {
-    // Observability never blocks the destination; the port never rejects.
+    // Observability never blocks the destination; neither call rejects.
+    after((): Promise<void> => recordDownloadDailyCount(brand.id, payload));
     after(
       (): Promise<void> =>
         downloadFunnel.onDownloadStart(request, {
