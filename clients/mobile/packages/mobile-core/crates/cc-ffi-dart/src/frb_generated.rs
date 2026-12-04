@@ -13514,6 +13514,20 @@ impl SseDecode for Vec<crate::api::computers::SetupRow> {
     }
 }
 
+impl SseDecode for Vec<crate::api::overview::SkippedWorktreeView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::overview::SkippedWorktreeView>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::chats::StepCountView> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -15083,6 +15097,8 @@ impl SseDecode for crate::api::overview::OverviewView {
         let mut var_session = <Option<u64>>::sse_decode(deserializer);
         let mut var_catalogCurrent = <bool>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
+        let mut var_errorCode = <Option<String>>::sse_decode(deserializer);
+        let mut var_errorChannel = <Option<String>>::sse_decode(deserializer);
         let mut var_hasInventory = <bool>::sse_decode(deserializer);
         let mut var_refreshes = <u64>::sse_decode(deserializer);
         let mut var_projects = <Vec<crate::api::overview::ProjectView>>::sse_decode(deserializer);
@@ -15100,6 +15116,8 @@ impl SseDecode for crate::api::overview::OverviewView {
         let mut var_recents = <Vec<crate::api::overview::RecentsView>>::sse_decode(deserializer);
         let mut var_notificationSpaces =
             <Vec<crate::api::overview::NotificationSpaceView>>::sse_decode(deserializer);
+        let mut var_skippedWorktrees =
+            <Vec<crate::api::overview::SkippedWorktreeView>>::sse_decode(deserializer);
         return crate::api::overview::OverviewView {
             revision: var_revision,
             loading: var_loading,
@@ -15107,6 +15125,8 @@ impl SseDecode for crate::api::overview::OverviewView {
             session: var_session,
             catalog_current: var_catalogCurrent,
             error: var_error,
+            error_code: var_errorCode,
+            error_channel: var_errorChannel,
             has_inventory: var_hasInventory,
             refreshes: var_refreshes,
             projects: var_projects,
@@ -15121,6 +15141,7 @@ impl SseDecode for crate::api::overview::OverviewView {
             has_recents: var_hasRecents,
             recents: var_recents,
             notification_spaces: var_notificationSpaces,
+            skipped_worktrees: var_skippedWorktrees,
         };
     }
 }
@@ -16934,6 +16955,18 @@ impl SseDecode for crate::api::auth::SignedInView {
             user_json: var_userJson,
             account_changed: var_accountChanged,
             has_account: var_hasAccount,
+        };
+    }
+}
+
+impl SseDecode for crate::api::overview::SkippedWorktreeView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_projectId = <String>::sse_decode(deserializer);
+        let mut var_index = <u32>::sse_decode(deserializer);
+        return crate::api::overview::SkippedWorktreeView {
+            project_id: var_projectId,
+            index: var_index,
         };
     }
 }
@@ -22744,6 +22777,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::overview::OverviewView {
             self.session.into_into_dart().into_dart(),
             self.catalog_current.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
+            self.error_code.into_into_dart().into_dart(),
+            self.error_channel.into_into_dart().into_dart(),
             self.has_inventory.into_into_dart().into_dart(),
             self.refreshes.into_into_dart().into_dart(),
             self.projects.into_into_dart().into_dart(),
@@ -22758,6 +22793,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::overview::OverviewView {
             self.has_recents.into_into_dart().into_dart(),
             self.recents.into_into_dart().into_dart(),
             self.notification_spaces.into_into_dart().into_dart(),
+            self.skipped_worktrees.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -25062,6 +25098,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::auth::SignedInView>
     for crate::api::auth::SignedInView
 {
     fn into_into_dart(self) -> crate::api::auth::SignedInView {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::overview::SkippedWorktreeView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.project_id.into_into_dart().into_dart(),
+            self.index.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::overview::SkippedWorktreeView
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::overview::SkippedWorktreeView>
+    for crate::api::overview::SkippedWorktreeView
+{
+    fn into_into_dart(self) -> crate::api::overview::SkippedWorktreeView {
         self
     }
 }
@@ -30059,6 +30116,16 @@ impl SseEncode for Vec<crate::api::computers::SetupRow> {
     }
 }
 
+impl SseEncode for Vec<crate::api::overview::SkippedWorktreeView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::overview::SkippedWorktreeView>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::chats::StepCountView> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -31274,6 +31341,8 @@ impl SseEncode for crate::api::overview::OverviewView {
         <Option<u64>>::sse_encode(self.session, serializer);
         <bool>::sse_encode(self.catalog_current, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
+        <Option<String>>::sse_encode(self.error_code, serializer);
+        <Option<String>>::sse_encode(self.error_channel, serializer);
         <bool>::sse_encode(self.has_inventory, serializer);
         <u64>::sse_encode(self.refreshes, serializer);
         <Vec<crate::api::overview::ProjectView>>::sse_encode(self.projects, serializer);
@@ -31292,6 +31361,10 @@ impl SseEncode for crate::api::overview::OverviewView {
         <Vec<crate::api::overview::RecentsView>>::sse_encode(self.recents, serializer);
         <Vec<crate::api::overview::NotificationSpaceView>>::sse_encode(
             self.notification_spaces,
+            serializer,
+        );
+        <Vec<crate::api::overview::SkippedWorktreeView>>::sse_encode(
+            self.skipped_worktrees,
             serializer,
         );
     }
@@ -32641,6 +32714,14 @@ impl SseEncode for crate::api::auth::SignedInView {
         <String>::sse_encode(self.user_json, serializer);
         <bool>::sse_encode(self.account_changed, serializer);
         <bool>::sse_encode(self.has_account, serializer);
+    }
+}
+
+impl SseEncode for crate::api::overview::SkippedWorktreeView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.project_id, serializer);
+        <u32>::sse_encode(self.index, serializer);
     }
 }
 

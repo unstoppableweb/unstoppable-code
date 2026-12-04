@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'overview.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `overviewed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< OverviewService>>
 abstract class OverviewService implements RustOpaqueInterface {
@@ -371,6 +371,14 @@ class OverviewView {
   /// The catalog completed a successful read in this session.
   final bool catalogCurrent;
   final String? error;
+
+  /// `error`'s code: the transport's, or for a reply that arrived but
+  /// could not be read `incompatible_reply` (the desktop is newer than
+  /// this core), `invalid_message` or `unreadable`.
+  final String? errorCode;
+
+  /// The desktop channel whose reply could not be read, for logs.
+  final String? errorChannel;
   final bool hasInventory;
 
   /// How many refreshes started: hosts that read beside the overview
@@ -396,6 +404,12 @@ class OverviewView {
   /// snapshot (the search catalog does not carry them).
   final List<NotificationSpaceView> notificationSpaces;
 
+  /// The latest roster's `projects:load` worktree rows left out because
+  /// they could not be read, for logs only: the roster that loaded shows
+  /// without an error, whatever the desktop's protocol. Cleared with the
+  /// roster.
+  final List<SkippedWorktreeView> skippedWorktrees;
+
   const OverviewView({
     required this.revision,
     required this.loading,
@@ -403,6 +417,8 @@ class OverviewView {
     this.session,
     required this.catalogCurrent,
     this.error,
+    this.errorCode,
+    this.errorChannel,
     required this.hasInventory,
     required this.refreshes,
     required this.projects,
@@ -417,6 +433,7 @@ class OverviewView {
     required this.hasRecents,
     required this.recents,
     required this.notificationSpaces,
+    required this.skippedWorktrees,
   });
 
   @override
@@ -427,6 +444,8 @@ class OverviewView {
       session.hashCode ^
       catalogCurrent.hashCode ^
       error.hashCode ^
+      errorCode.hashCode ^
+      errorChannel.hashCode ^
       hasInventory.hashCode ^
       refreshes.hashCode ^
       const DeepCollectionEquality().hash(projects) ^
@@ -440,7 +459,8 @@ class OverviewView {
       const DeepCollectionEquality().hash(cowork) ^
       hasRecents.hashCode ^
       const DeepCollectionEquality().hash(recents) ^
-      const DeepCollectionEquality().hash(notificationSpaces);
+      const DeepCollectionEquality().hash(notificationSpaces) ^
+      const DeepCollectionEquality().hash(skippedWorktrees);
 
   @override
   bool operator ==(Object other) =>
@@ -453,6 +473,8 @@ class OverviewView {
           session == other.session &&
           catalogCurrent == other.catalogCurrent &&
           error == other.error &&
+          errorCode == other.errorCode &&
+          errorChannel == other.errorChannel &&
           hasInventory == other.hasInventory &&
           refreshes == other.refreshes &&
           const DeepCollectionEquality().equals(projects, other.projects) &&
@@ -475,6 +497,10 @@ class OverviewView {
           const DeepCollectionEquality().equals(
             notificationSpaces,
             other.notificationSpaces,
+          ) &&
+          const DeepCollectionEquality().equals(
+            skippedWorktrees,
+            other.skippedWorktrees,
           );
 }
 
@@ -663,6 +689,27 @@ class RecentsView {
           runtimeType == other.runtimeType &&
           owner == other.owner &&
           const DeepCollectionEquality().equals(chats, other.chats);
+}
+
+/// A `projects:load` worktree row the roster left out.
+class SkippedWorktreeView {
+  final String projectId;
+
+  /// The row's position in the project's `worktrees`.
+  final int index;
+
+  const SkippedWorktreeView({required this.projectId, required this.index});
+
+  @override
+  int get hashCode => projectId.hashCode ^ index.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SkippedWorktreeView &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          index == other.index;
 }
 
 class WorktreeChatsView {

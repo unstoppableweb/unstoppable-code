@@ -93,6 +93,8 @@ enum Slot {
         /// Its connect's generation, as [`Inner::newest`] numbers it.
         generation: u64,
         commands: mpsc::UnboundedSender<Command>,
+        /// The remote protocol its hello negotiated.
+        protocol: u64,
         task: JoinHandle<()>,
         /// Set when the session ended in a way that also closed Dart's relay
         /// channel for the computer (relay closed, computer offline or
@@ -406,6 +408,25 @@ async fn dispatch(
             // The session answers through its responder, in its own order.
             Queued::Sent => {}
         }
+    }
+}
+
+/// One session's writer and the remote protocol its hello negotiated.
+pub(crate) struct Writer {
+    /// Its session's connect generation ([`Inner::writes_to`]).
+    pub(crate) generation: u64,
+    commands: mpsc::UnboundedSender<Command>,
+    surface: &'static str,
+    pub(crate) protocol: u64,
+}
+impl Writer {
+    /// Sends `channel` on this session only, as [`Inner::request`].
+    pub(crate) fn request(
+        &self,
+        channel: &str,
+        args: Vec<Value>,
+    ) -> Result<oneshot::Receiver<Result<Value>>> {
+        Inner::send_request(&self.commands, self.surface, channel, args)
     }
 }
 
@@ -883,6 +904,7 @@ impl Inner {
                 Slot::Connected {
                     generation,
                     commands,
+                    protocol,
                     mut task,
                     released,
                     relay,
@@ -904,6 +926,7 @@ impl Inner {
                         Slot::Connected {
                             generation,
                             commands,
+                            protocol,
                             task,
                             released,
                             relay,
@@ -934,6 +957,35 @@ impl Inner {
     /// sessions only after the scope ended, so the session found here is
     /// the scope's own, never one the next account opened on the same
     /// computer.
+    /// `peer`'s current session writer, for reads whose requests must all
+    /// reach that one session ([`Inner::session_in`]'s rules): once it is
+    /// replaced, its requests fail instead of reaching the next session.
+    pub(crate) fn writer(&self, peer: &Peer) -> Result<Writer> {
+        let sessions = lock(&self.sessions);
+        peer.scope.check()?;
+        match sessions.get(&peer.computer) {
+            Some(Slot::Connected {
+                generation,
+                commands,
+                protocol,
+                ..
+            }) => Ok(Writer {
+                generation: *generation,
+                commands: commands.clone(),
+                surface: peer.surface,
+                protocol: *protocol,
+            }),
+            _ => Err(no_session()),
+        }
+    }
+    /// Whether `generation`'s session still holds `peer`'s slot: a read
+    /// settling after its writer was replaced must not apply.
+    pub(crate) fn writes_to(&self, peer: &Peer, generation: u64) -> bool {
+        matches!(
+            lock(&self.sessions).get(&peer.computer),
+            Some(Slot::Connected { generation: g, .. }) if *g == generation
+        )
+    }
     fn session_in(&self, peer: &Peer) -> Result<mpsc::UnboundedSender<Command>> {
         let sessions = lock(&self.sessions);
         peer.scope.check()?;
@@ -1075,6 +1127,7 @@ impl Inner {
                                 Slot::Connected {
                                     generation,
                                     commands,
+                                    protocol: version,
                                     task,
                                     released,
                                     relay: Arc::downgrade(&relay),

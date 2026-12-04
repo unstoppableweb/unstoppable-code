@@ -3,7 +3,9 @@
 //! values. Each decoder keeps the Dart reader's strictness: what Dart
 //! rejects with `deviceLinkObject`/`deviceLinkString` fails
 //! [`Unreadable::Invalid`], a failed cast fails [`Unreadable::Unexpected`],
-//! and what Dart reads leniently stays lenient.
+//! and what Dart reads leniently stays lenient. One exception: an
+//! unreadable `projects:load` worktree row is skipped and reported in
+//! [`Inventory::skipped`] instead of failing the whole roster.
 use cc_domain::overview::{
     Catalog, CatalogWorkspace, ChatRef, ChatSummary, Execution, MergeQueue, Owner, PrStatus,
     Project, RecentSnapshot, ScopeQuestion, ScopeSnapshot, ScopeTab, SnapshotWorkspace,
@@ -21,6 +23,18 @@ pub enum Unreadable {
     Unexpected,
 }
 type Read<T> = Result<T, Unreadable>;
+
+/// An unreadable reply and the channel that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableReply {
+    pub channel: &'static str,
+    pub error: Unreadable,
+}
+
+/// Names the channel of a decoder's failure.
+fn on_channel(channel: &'static str) -> impl Fn(Unreadable) -> UnreadableReply {
+    move |error| UnreadableReply { channel, error }
+}
 
 /// The fallback words decoders put in names and titles.
 #[derive(Debug, Clone)]
@@ -236,10 +250,6 @@ fn worktree_id_field(row: &Map<String, Value>) -> &'static str {
 fn worktree_id(row: &Map<String, Value>) -> Read<String> {
     link_string(row, worktree_id_field(row))
 }
-/// A worktree row's ID as Dart interpolates it into a key; never fails.
-fn worktree_key(row: &Map<String, Value>) -> String {
-    interpolated(get(row, worktree_id_field(row)))
-}
 
 // ---- Inventory (`worktrees/repository.dart` `refresh`) ----
 
@@ -250,6 +260,26 @@ pub struct Inventory {
     pub projects: Vec<Project>,
     pub worktrees: Vec<Worktree>,
     pub code_project_ids: Vec<String>,
+    /// Worktree rows left out because they could not be read.
+    pub skipped: Vec<SkippedRow>,
+}
+
+/// A `projects:load` worktree row the roster left out. A row without a
+/// usable ID is never listed: requests about it would name a guessed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub project_id: String,
+    /// The row's position in the project's `worktrees`.
+    pub index: usize,
+    pub error: Unreadable,
+}
+
+/// What a listed worktree row needs: its ID, saved status and seen
+/// pipeline runs.
+fn worktree_entry(row: &Value) -> Read<(&Map<String, Value>, String, Option<String>)> {
+    let row = object(row)?;
+    cast_list(get(row, "seenPipelineExecutionIds"))?;
+    Ok((row, worktree_id(row)?, cast_string(get(row, "status"))?))
 }
 
 /// The session snapshot's owner union (`_ownerContext`): absent is
@@ -293,22 +323,26 @@ pub fn inventory(
     cached: &HashMap<String, WorktreeChats>,
     instance: u64,
     fallbacks: &Fallbacks,
-) -> Read<Inventory> {
+) -> Result<Inventory, UnreadableReply> {
+    let loaded = on_channel("projects:load");
+    let snapshot_read = on_channel("desktop:session-snapshot");
     let projects = resolve(projects);
     let snapshot = snapshot.map(resolve).unwrap_or(Value::Null);
     let executions = executions.map(resolve).unwrap_or(Value::Null);
-    let result = object(&projects)?;
+    let result = object(&projects).map_err(&loaded)?;
     let empty = Map::new();
     let snapshot = map(&snapshot).unwrap_or(&empty);
     let mut owners: HashMap<String, WorkspaceRow> = HashMap::new();
-    for row in cast_list(get(snapshot, "workspaces"))?
+    for row in cast_list(get(snapshot, "workspaces"))
+        .map_err(&snapshot_read)?
         .iter()
         .filter_map(map)
     {
         owners.insert(interpolated(get(row, "localId")), workspace_row(row));
     }
     let mut projections: HashMap<String, &Map<String, Value>> = HashMap::new();
-    for row in cast_list(get(snapshot, "worktrees"))?
+    for row in cast_list(get(snapshot, "worktrees"))
+        .map_err(&snapshot_read)?
         .iter()
         .filter_map(map)
     {
@@ -322,7 +356,9 @@ pub fn inventory(
     let executions = map(&executions).unwrap_or(&empty);
     let mut runs = Vec::new();
     if get(executions, "success") == &Value::Bool(true) {
-        for row in cast_list(get(executions, "data"))?.iter().filter_map(map) {
+        let data =
+            cast_list(get(executions, "data")).map_err(on_channel("pipelines:list-executions"))?;
+        for row in data.iter().filter_map(map) {
             if let (Some(project_id), Some(worktree_id), Some(id)) = (
                 string(get(row, "project_id")),
                 string(get(row, "worktree_id")),
@@ -337,24 +373,31 @@ pub fn inventory(
             }
         }
     }
-    let items = list(get(result, "items"))?;
-    let items: Vec<&Map<String, Value>> = items.iter().map(object).collect::<Read<_>>()?;
+    let items = list(get(result, "items")).map_err(&loaded)?;
+    let items: Vec<&Map<String, Value>> = items
+        .iter()
+        .map(object)
+        .collect::<Read<_>>()
+        .map_err(&loaded)?;
     let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
     for project in &items {
-        for row in cast_list(get(project, "worktrees"))?.iter().filter_map(map) {
-            let key = format!("{}/{}", interpolated(get(project, "id")), worktree_key(row));
-            let ids = cast_list(get(row, "seenPipelineExecutionIds"))?
-                .iter()
-                .filter_map(string)
-                .collect();
-            seen.insert(key, ids);
+        let rows = cast_list(get(project, "worktrees")).map_err(&loaded)?;
+        for row in rows {
+            // Only rows the roster can list: a skipped row's runs must not
+            // reach a listed row's badge through a shared key.
+            let Ok((row, worktree_id, _)) = worktree_entry(row) else {
+                continue;
+            };
+            let ids = cast_list(get(row, "seenPipelineExecutionIds")).unwrap_or(&[]);
+            let key = format!("{}/{worktree_id}", interpolated(get(project, "id")));
+            seen.insert(key, ids.iter().filter_map(string).collect());
         }
     }
     let pipelines = pipeline_statuses(&runs, &seen);
     let mut code_project_ids = Vec::new();
     for project in &items {
         if get(project, "type").as_str() != Some("cowork") {
-            let id = link_string(project, "id")?;
+            let id = link_string(project, "id").map_err(&loaded)?;
             if !code_project_ids.contains(&id) {
                 code_project_ids.push(id);
             }
@@ -372,13 +415,15 @@ pub fn inventory(
         if workspace.is_some_and(|w| w.placeholder || w.hidden) {
             continue;
         }
-        let id = link_string(project, "id")?;
-        let name = link_string(project, "name")?;
+        let id = link_string(project, "id").map_err(&loaded)?;
+        let name = link_string(project, "name").map_err(&loaded)?;
         inventory.projects.push(Project {
             id: id.clone(),
             name: name.clone(),
-            kind: cast_string(get(project, "type"))?.unwrap_or_else(|| "single-repo".into()),
-            color: cast_string(get(project, "color"))?,
+            kind: cast_string(get(project, "type"))
+                .map_err(&loaded)?
+                .unwrap_or_else(|| "single-repo".into()),
+            color: cast_string(get(project, "color")).map_err(&loaded)?,
             temporary: get(project, "temporary") == &Value::Bool(true),
             always_show: get(project, "alwaysShow") != &Value::Bool(false),
             // An absent owner in a legacy workspace row is Personal; an
@@ -388,12 +433,22 @@ pub fn inventory(
                 .and_then(|w| w.order)
                 .or_else(|| finite(get(project, "order"))),
         });
-        for row in cast_list(get(project, "worktrees"))? {
-            let row = object(row)?;
-            if !get(row, "archivedAt").is_null() {
+        let rows = cast_list(get(project, "worktrees")).map_err(&loaded)?;
+        for (index, row) in rows.iter().enumerate() {
+            if map(row).is_some_and(|row| !get(row, "archivedAt").is_null()) {
                 continue;
             }
-            let worktree_id = worktree_id(row)?;
+            let (row, worktree_id, saved_status) = match worktree_entry(row) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    inventory.skipped.push(SkippedRow {
+                        project_id: id.clone(),
+                        index,
+                        error,
+                    });
+                    continue;
+                }
+            };
             let key = format!("{id}/{worktree_id}");
             let projection = projections.get(&key).copied();
             let field = |key: &str| projection.map_or(&Value::Null, |p| get(p, key));
@@ -439,7 +494,7 @@ pub fn inventory(
                 project_name: name.clone(),
                 id: worktree_id,
                 name: worktree_name,
-                saved_status: cast_string(get(row, "status"))?,
+                saved_status,
                 order,
                 hidden,
                 pipeline_status,
@@ -666,11 +721,19 @@ pub fn cowork_scope(reply: &Value, fallbacks: &Fallbacks) -> Option<(i64, ScopeS
 
 /// The live chats of `chat-search:catalog` and the workspaces of
 /// `chat-project:list`.
-pub fn catalog(entries: &Value, projects: &Value, fallbacks: &Fallbacks) -> Read<Catalog> {
+/// A failure names the channel whose reply could not be read.
+pub fn catalog(
+    entries: &Value,
+    projects: &Value,
+    fallbacks: &Fallbacks,
+) -> Result<Catalog, UnreadableReply> {
+    let chats = catalog_chats(entries, fallbacks).map_err(on_channel("chat-search:catalog"))?;
+    let workspaces = catalog_workspaces(projects).map_err(on_channel("chat-project:list"))?;
+    Ok(Catalog { chats, workspaces })
+}
+fn catalog_chats(entries: &Value, fallbacks: &Fallbacks) -> Read<Vec<ChatRef>> {
     let entries = resolve(entries);
-    let projects = resolve(projects);
     let result = object(&entries)?;
-    let projects = object(&projects)?;
     let mut chats = Vec::new();
     for entry in list(get(result, "entries"))? {
         let entry = object(entry)?;
@@ -688,6 +751,11 @@ pub fn catalog(entries: &Value, projects: &Value, fallbacks: &Fallbacks) -> Read
             title: nonempty(get(entry, "title")).unwrap_or_else(|| fallbacks.chat.clone()),
         });
     }
+    Ok(chats)
+}
+fn catalog_workspaces(projects: &Value) -> Read<Vec<CatalogWorkspace>> {
+    let projects = resolve(projects);
+    let projects = object(&projects)?;
     let mut workspaces = Vec::new();
     for project in list(get(projects, "projects"))? {
         let project = object(project)?;
@@ -696,7 +764,7 @@ pub fn catalog(entries: &Value, projects: &Value, fallbacks: &Fallbacks) -> Read
             name: link_string(project, "name")?,
         });
     }
-    Ok(Catalog { chats, workspaces })
+    Ok(workspaces)
 }
 
 // ---- Recents (`desktop:session-snapshot` with chat summaries) ----

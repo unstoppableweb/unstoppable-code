@@ -21,9 +21,12 @@ const _session = 'test-session';
 /// Everything above the session's envelopes is real: the core, its chat
 /// services, and the Rust-backed view models the app composes.
 final class RustTestComputer {
-  RustTestComputer._(this.computer, this._directory);
+  RustTestComputer._(this.computer, this._directory, this.protocolVersion);
 
   final FakeDesktopComputer computer;
+
+  /// The remote protocol the desktop's hello announces.
+  final int protocolVersion;
   final Directory _directory;
   late final ComputerConnectCore core;
   late final RustComputerAccount account;
@@ -37,9 +40,12 @@ final class RustTestComputer {
 
   /// Opens a core over [computer] and connects it. A setup that fails
   /// releases what it acquired before it rethrows.
-  static Future<RustTestComputer> connect(FakeDesktopComputer computer) async {
+  static Future<RustTestComputer> connect(
+    FakeDesktopComputer computer, {
+    int protocolVersion = 7,
+  }) async {
     final directory = await Directory.systemTemp.createTemp('rust-computer-');
-    final test = RustTestComputer._(computer, directory);
+    final test = RustTestComputer._(computer, directory, protocolVersion);
     test._releases.add(() => directory.delete(recursive: true));
     try {
       await test._connect();
@@ -118,7 +124,7 @@ final class RustTestComputer {
   Future<Object?> _answer(Object? method, Object? params) async =>
       switch ((method, params)) {
         ('session.hello', _) => {
-          'version': {'protocolVersion': 7, 'appVersion': 'test'},
+          'version': {'protocolVersion': protocolVersion, 'appVersion': 'test'},
           'name': 'Test computer',
         },
         (

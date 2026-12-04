@@ -3,10 +3,12 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile/device_link/desktop/ipc.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
 
 import '../support/device_chat_harness.dart';
 import '../support/fake_desktop_computer.dart';
+import '../support/rust_test_computer.dart';
 
 // Golden: a Computer connect chat on a connected computer shows the chat's
 // transcript and its sibling chats, a sent message reaches the computer and
@@ -15,7 +17,70 @@ import '../support/fake_desktop_computer.dart';
 // question tool asks shows its card and a question row, and answering it
 // writes one answer. The production Rust core
 // connects to a scripted desktop that supplies the replies and pushes.
+//
+// CAN-8980: the protocol a desktop's hello announces reaches the overview. A
+// Projects roster that cannot be read asks for a phone update only from a
+// desktop newer than the core was checked against; a refusal keeps its own
+// message.
 void main() {
+  group('Computer connect overview against a newer desktop', () {
+    const update =
+        "Couldn't read this computer. Its desktop app is newer than this "
+        "phone's app, so update the app on your phone.";
+    const unreadable =
+        "Couldn't read this computer's reply. If this keeps happening, send "
+        'feedback from Settings.';
+
+    Future<String?> rosterError(
+      int protocolVersion,
+      Object? Function(List<Object?>) roster,
+    ) async {
+      final rust = await RustTestComputer.connect(
+        FakeDesktopComputer(
+          answers: {...fakeInventoryAnswers(), 'projects:load': roster},
+        ),
+        protocolVersion: protocolVersion,
+      );
+      try {
+        final controller = rust.account.sessions.selected!;
+        await controller.refresh();
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((controller.overview.loading || rust.inFlight > 0) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        return controller.overview.error;
+      } finally {
+        await rust.dispose();
+      }
+    }
+
+    Object? broken(List<Object?> _) => {'items': 'not a list'};
+
+    test(
+      'an unreadable roster from a newer desktop asks for an update',
+      () async {
+        expect(await rosterError(32, broken), update);
+      },
+    );
+
+    test('an unreadable roster from a checked desktop says so', () async {
+      expect(await rosterError(31, broken), unreadable);
+      expect(await rosterError(7, broken), unreadable);
+    });
+
+    test('a refusal from a newer desktop keeps its own message', () async {
+      final error = await rosterError(
+        32,
+        (_) => throw const DesktopIpcRefusal(
+          'Projects are unavailable.',
+          code: 'projects_unavailable',
+        ),
+      );
+      expect(error, 'Projects are unavailable.');
+    });
+  });
+
   for (final mode in [ThemeMode.light, ThemeMode.dark]) {
     group('Computer connect chat ($mode)', () {
       late DeviceChatHarness harness;

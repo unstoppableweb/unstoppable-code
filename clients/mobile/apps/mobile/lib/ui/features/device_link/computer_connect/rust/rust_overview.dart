@@ -14,6 +14,7 @@ import 'package:mobile/device_link/worktrees/models.dart';
 
 import '../../chats_view_model.dart';
 import '../overview_model.dart';
+import 'overview_failure_log.dart';
 import 'same_name.dart';
 
 /// One computer's overview over the Rust core's [OverviewService]. The core
@@ -39,6 +40,7 @@ final class RustComputerOverview extends ChangeNotifier
   @override
   VoidCallback? onRefreshStarted;
 
+  final _failureLog = OverviewFailureLog();
   var _catalog = const <DeviceChatRef>[];
   var _projects = const <DeviceProject>[];
   var _worktrees = const <DeviceWorktree>[];
@@ -56,6 +58,7 @@ final class RustComputerOverview extends ChangeNotifier
       return;
     }
     _view = view;
+    _failureLog.lines(view).forEach(debugPrint);
     _projects = [for (final p in view.projects) _project(p)];
     final byId = {for (final p in view.projects) p.id: p.name};
     _worktrees = [

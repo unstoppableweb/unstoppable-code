@@ -89,8 +89,8 @@ pub use overview::{
     AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView, ChatRefView,
     ContextScopeView, CoworkChatView, CoworkScopeView, MergeQueueView, NotificationSpaceView,
     OverviewService, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-    RecentChatView, RecentsView, WorktreeChatsView, WorktreeLoad, WorktreeRowView, WorktreeStatus,
-    WorktreeView,
+    RecentChatView, RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeLoad,
+    WorktreeRowView, WorktreeStatus, WorktreeView,
 };
 pub use pipelines::{
     ChatActivityView, ChatActivityViews, DispatchFormView, FormRulesView, PipelineAction,

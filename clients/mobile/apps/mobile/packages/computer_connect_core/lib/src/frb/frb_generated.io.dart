@@ -1500,6 +1500,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   List<SetupRow> dco_decode_list_setup_row(dynamic raw);
 
   @protected
+  List<SkippedWorktreeView> dco_decode_list_skipped_worktree_view(dynamic raw);
+
+  @protected
   List<StepCountView> dco_decode_list_step_count_view(dynamic raw);
 
   @protected
@@ -2109,6 +2112,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   SignedInView dco_decode_signed_in_view(dynamic raw);
+
+  @protected
+  SkippedWorktreeView dco_decode_skipped_worktree_view(dynamic raw);
 
   @protected
   SourceScopeView dco_decode_source_scope_view(dynamic raw);
@@ -3936,6 +3942,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   List<SetupRow> sse_decode_list_setup_row(SseDeserializer deserializer);
 
   @protected
+  List<SkippedWorktreeView> sse_decode_list_skipped_worktree_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<StepCountView> sse_decode_list_step_count_view(
     SseDeserializer deserializer,
   );
@@ -4733,6 +4744,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   SignedInView sse_decode_signed_in_view(SseDeserializer deserializer);
+
+  @protected
+  SkippedWorktreeView sse_decode_skipped_worktree_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SourceScopeView sse_decode_source_scope_view(SseDeserializer deserializer);
@@ -7038,6 +7054,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_list_setup_row(List<SetupRow> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_skipped_worktree_view(
+    List<SkippedWorktreeView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_step_count_view(
     List<StepCountView> self,
     SseSerializer serializer,
@@ -8059,6 +8081,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_signed_in_view(SignedInView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_skipped_worktree_view(
+    SkippedWorktreeView self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_source_scope_view(

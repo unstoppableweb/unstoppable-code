@@ -10899,6 +10899,14 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  List<SkippedWorktreeView> dco_decode_list_skipped_worktree_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_skipped_worktree_view)
+        .toList();
+  }
+
+  @protected
   List<StepCountView> dco_decode_list_step_count_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_step_count_view).toList();
@@ -11813,8 +11821,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   OverviewView dco_decode_overview_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 20)
-      throw Exception('unexpected arr length: expect 20 but see ${arr.length}');
+    if (arr.length != 23)
+      throw Exception('unexpected arr length: expect 23 but see ${arr.length}');
     return OverviewView(
       revision: dco_decode_CastedPrimitive_u_64(arr[0]),
       loading: dco_decode_bool(arr[1]),
@@ -11822,20 +11830,23 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       session: dco_decode_opt_CastedPrimitive_u_64(arr[3]),
       catalogCurrent: dco_decode_bool(arr[4]),
       error: dco_decode_opt_String(arr[5]),
-      hasInventory: dco_decode_bool(arr[6]),
-      refreshes: dco_decode_CastedPrimitive_u_64(arr[7]),
-      projects: dco_decode_list_project_view(arr[8]),
-      worktrees: dco_decode_list_worktree_view(arr[9]),
-      codeProjectIds: dco_decode_list_String(arr[10]),
-      hasUnknownOwners: dco_decode_bool(arr[11]),
-      scopes: dco_decode_list_context_scope_view(arr[12]),
-      catalogRevision: dco_decode_CastedPrimitive_u_64(arr[13]),
-      catalog: dco_decode_list_chat_ref_view(arr[14]),
-      catalogWorkspaces: dco_decode_list_catalog_workspace_view(arr[15]),
-      cowork: dco_decode_list_cowork_scope_view(arr[16]),
-      hasRecents: dco_decode_bool(arr[17]),
-      recents: dco_decode_list_recents_view(arr[18]),
-      notificationSpaces: dco_decode_list_notification_space_view(arr[19]),
+      errorCode: dco_decode_opt_String(arr[6]),
+      errorChannel: dco_decode_opt_String(arr[7]),
+      hasInventory: dco_decode_bool(arr[8]),
+      refreshes: dco_decode_CastedPrimitive_u_64(arr[9]),
+      projects: dco_decode_list_project_view(arr[10]),
+      worktrees: dco_decode_list_worktree_view(arr[11]),
+      codeProjectIds: dco_decode_list_String(arr[12]),
+      hasUnknownOwners: dco_decode_bool(arr[13]),
+      scopes: dco_decode_list_context_scope_view(arr[14]),
+      catalogRevision: dco_decode_CastedPrimitive_u_64(arr[15]),
+      catalog: dco_decode_list_chat_ref_view(arr[16]),
+      catalogWorkspaces: dco_decode_list_catalog_workspace_view(arr[17]),
+      cowork: dco_decode_list_cowork_scope_view(arr[18]),
+      hasRecents: dco_decode_bool(arr[19]),
+      recents: dco_decode_list_recents_view(arr[20]),
+      notificationSpaces: dco_decode_list_notification_space_view(arr[21]),
+      skippedWorktrees: dco_decode_list_skipped_worktree_view(arr[22]),
     );
   }
 
@@ -13175,6 +13186,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       userJson: dco_decode_String(arr[1]),
       accountChanged: dco_decode_bool(arr[2]),
       hasAccount: dco_decode_bool(arr[3]),
+    );
+  }
+
+  @protected
+  SkippedWorktreeView dco_decode_skipped_worktree_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return SkippedWorktreeView(
+      projectId: dco_decode_String(arr[0]),
+      index: dco_decode_u_32(arr[1]),
     );
   }
 
@@ -19077,6 +19100,20 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  List<SkippedWorktreeView> sse_decode_list_skipped_worktree_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <SkippedWorktreeView>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_skipped_worktree_view(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<StepCountView> sse_decode_list_step_count_view(
     SseDeserializer deserializer,
   ) {
@@ -20591,6 +20628,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_session = sse_decode_opt_CastedPrimitive_u_64(deserializer);
     var var_catalogCurrent = sse_decode_bool(deserializer);
     var var_error = sse_decode_opt_String(deserializer);
+    var var_errorCode = sse_decode_opt_String(deserializer);
+    var var_errorChannel = sse_decode_opt_String(deserializer);
     var var_hasInventory = sse_decode_bool(deserializer);
     var var_refreshes = sse_decode_CastedPrimitive_u_64(deserializer);
     var var_projects = sse_decode_list_project_view(deserializer);
@@ -20609,6 +20648,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_notificationSpaces = sse_decode_list_notification_space_view(
       deserializer,
     );
+    var var_skippedWorktrees = sse_decode_list_skipped_worktree_view(
+      deserializer,
+    );
     return OverviewView(
       revision: var_revision,
       loading: var_loading,
@@ -20616,6 +20658,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       session: var_session,
       catalogCurrent: var_catalogCurrent,
       error: var_error,
+      errorCode: var_errorCode,
+      errorChannel: var_errorChannel,
       hasInventory: var_hasInventory,
       refreshes: var_refreshes,
       projects: var_projects,
@@ -20630,6 +20674,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       hasRecents: var_hasRecents,
       recents: var_recents,
       notificationSpaces: var_notificationSpaces,
+      skippedWorktrees: var_skippedWorktrees,
     );
   }
 
@@ -22159,6 +22204,16 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       accountChanged: var_accountChanged,
       hasAccount: var_hasAccount,
     );
+  }
+
+  @protected
+  SkippedWorktreeView sse_decode_skipped_worktree_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_projectId = sse_decode_String(deserializer);
+    var var_index = sse_decode_u_32(deserializer);
+    return SkippedWorktreeView(projectId: var_projectId, index: var_index);
   }
 
   @protected
@@ -27858,6 +27913,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_list_skipped_worktree_view(
+    List<SkippedWorktreeView> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_skipped_worktree_view(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_step_count_view(
     List<StepCountView> self,
     SseSerializer serializer,
@@ -29238,6 +29305,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_opt_CastedPrimitive_u_64(self.session, serializer);
     sse_encode_bool(self.catalogCurrent, serializer);
     sse_encode_opt_String(self.error, serializer);
+    sse_encode_opt_String(self.errorCode, serializer);
+    sse_encode_opt_String(self.errorChannel, serializer);
     sse_encode_bool(self.hasInventory, serializer);
     sse_encode_CastedPrimitive_u_64(self.refreshes, serializer);
     sse_encode_list_project_view(self.projects, serializer);
@@ -29255,6 +29324,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       self.notificationSpaces,
       serializer,
     );
+    sse_encode_list_skipped_worktree_view(self.skippedWorktrees, serializer);
   }
 
   @protected
@@ -30473,6 +30543,16 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_String(self.userJson, serializer);
     sse_encode_bool(self.accountChanged, serializer);
     sse_encode_bool(self.hasAccount, serializer);
+  }
+
+  @protected
+  void sse_encode_skipped_worktree_view(
+    SkippedWorktreeView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.projectId, serializer);
+    sse_encode_u_32(self.index, serializer);
   }
 
   @protected

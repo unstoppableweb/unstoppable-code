@@ -217,6 +217,12 @@ pub struct OverviewView {
     /// The catalog completed a successful read in this session.
     pub catalog_current: bool,
     pub error: Option<String>,
+    /// `error`'s code: the transport's, or for a reply that arrived but
+    /// could not be read `incompatible_reply` (the desktop is newer than
+    /// this core), `invalid_message` or `unreadable`.
+    pub error_code: Option<String>,
+    /// The desktop channel whose reply could not be read, for logs.
+    pub error_channel: Option<String>,
     pub has_inventory: bool,
     /// How many refreshes started: hosts that read beside the overview
     /// (clone jobs) re-read on each.
@@ -237,6 +243,17 @@ pub struct OverviewView {
     /// Cowork chats' Work Entry notification spaces, from the session
     /// snapshot (the search catalog does not carry them).
     pub notification_spaces: Vec<NotificationSpaceView>,
+    /// The latest roster's `projects:load` worktree rows left out because
+    /// they could not be read, for logs.
+    pub skipped_worktrees: Vec<SkippedWorktreeView>,
+}
+
+/// A `projects:load` worktree row the roster left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedWorktreeView {
+    pub project_id: String,
+    /// The row's position in the project's `worktrees`.
+    pub index: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +520,8 @@ impl From<cc_core::OverviewView> for OverviewView {
             session: v.session,
             catalog_current: v.catalog_current,
             error: v.error,
+            error_code: v.error_code,
+            error_channel: v.error_channel,
             has_inventory: v.has_inventory,
             refreshes: v.refreshes,
             projects: v.projects.into_iter().map(Into::into).collect(),
@@ -522,6 +541,14 @@ impl From<cc_core::OverviewView> for OverviewView {
                 .map(|n| NotificationSpaceView {
                     chat_id: n.chat_id,
                     space_id: n.space_id,
+                })
+                .collect(),
+            skipped_worktrees: v
+                .skipped_worktrees
+                .into_iter()
+                .map(|s| SkippedWorktreeView {
+                    project_id: s.project_id,
+                    index: s.index,
                 })
                 .collect(),
         }

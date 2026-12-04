@@ -17,10 +17,10 @@ use crate::{
         AccountView, AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView,
         ChatRefView, ContextScopeView, CoworkChatView, CoworkScopeView, LinkPhase, MergeQueueView,
         NotificationSpaceView, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-        RecentChatView, RecentsView, WorktreeChatsView, WorktreeRowView, WorktreeStatus,
-        WorktreeView,
+        RecentChatView, RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeRowView,
+        WorktreeStatus, WorktreeView,
     },
-    bridge::{Inner, shutdown_failure},
+    bridge::{Inner, Writer, shutdown_failure},
     chats::Peer,
     copy::overview::{self as copy, CopyKey},
     error::{Error, Result},
@@ -34,7 +34,8 @@ use cc_domain::overview::{
 };
 use cc_protocol::{
     FailureKind,
-    desktop::{self, Fallbacks, Unreadable},
+    desktop::{self, Fallbacks, SkippedRow, UnreadableReply},
+    rpc::ReplyFailure,
 };
 use futures_util::future::join3;
 use serde_json::{Value, json};
@@ -141,19 +142,16 @@ pub(crate) enum LoadPurpose {
     Explicit,
 }
 
-/// Why a read failed.
+/// Why a read failed: the transport, or a reply that arrived and could
+/// not be read.
 pub(crate) enum ReadError {
     Rpc(Error),
-    Unreadable(Unreadable),
+    /// With the remote protocol the replying session's hello negotiated.
+    Unreadable(UnreadableReply, Option<u64>),
 }
 impl From<Error> for ReadError {
     fn from(e: Error) -> Self {
         Self::Rpc(e)
-    }
-}
-impl From<Unreadable> for ReadError {
-    fn from(e: Unreadable) -> Self {
-        Self::Unreadable(e)
     }
 }
 /// The account stream publishes connection loss independently of RPC replies.
@@ -167,15 +165,34 @@ fn rpc_session_lost(error: &Error) -> bool {
             && matches!(error.code.as_str(), "session_ended" | "not_connected"))
 }
 
-/// `_describe`: a transport failure reads as its Dart message; anything
-/// else is generic.
-fn describe(error: &ReadError) -> String {
+/// A failure as the overview shows it.
+#[derive(Clone)]
+struct Shown {
+    message: String,
+    code: String,
+    /// The channel whose reply could not be read.
+    channel: Option<&'static str>,
+}
+
+/// `_describe`: a transport failure reads as its Dart message, else
+/// generic. A reply that could not be read asks for an app update only
+/// when its session's protocol is newer than this core was checked against.
+fn describe(error: &ReadError) -> Shown {
     match error {
-        ReadError::Rpc(e) => {
-            failures::read_failure(e).unwrap_or_else(|| copy::text(CopyKey::ReadFailed).into())
+        ReadError::Rpc(e) => Shown {
+            message: failures::read_failure(e)
+                .unwrap_or_else(|| copy::text(CopyKey::ReadFailed).into()),
+            code: e.code.clone(),
+            channel: None,
+        },
+        ReadError::Unreadable(reply, protocol) => {
+            let failure = ReplyFailure::of(reply.error, *protocol);
+            Shown {
+                message: failure.message().into(),
+                code: failure.code().into(),
+                channel: Some(reply.channel),
+            }
         }
-        ReadError::Unreadable(Unreadable::Invalid) => copy::text(CopyKey::InvalidMessage).into(),
-        ReadError::Unreadable(Unreadable::Unexpected) => copy::text(CopyKey::ReadFailed).into(),
     }
 }
 
@@ -200,6 +217,9 @@ pub(crate) enum Msg {
         projects: Result<Value>,
         snapshot: Option<Value>,
         executions: Option<Value>,
+        /// The protocol and generation of the session that answered.
+        protocol: Option<u64>,
+        writer: Option<u64>,
     },
     Loaded {
         version: WorktreeReadVersion,
@@ -218,6 +238,8 @@ pub(crate) enum Msg {
     },
     Catalog {
         flow: u64,
+        /// The generation of the session that answered.
+        writer: Option<u64>,
         result: std::result::Result<Catalog, ReadError>,
     },
     Recents {
@@ -332,12 +354,9 @@ impl Handle {
             match read_catalog(&inner, &self.computer).await {
                 Ok(catalog) => Ok(catalog_view(&catalog)),
                 Err(ReadError::Rpc(e)) => Err(e),
-                Err(ReadError::Unreadable(Unreadable::Invalid)) => Err(Error::local(
-                    "invalid_message",
-                    copy::text(CopyKey::InvalidMessage),
-                )),
-                Err(ReadError::Unreadable(Unreadable::Unexpected)) => {
-                    Err(Error::local("unreadable", copy::text(CopyKey::ReadFailed)))
+                Err(error @ ReadError::Unreadable(..)) => {
+                    let shown = describe(&error);
+                    Err(Error::local(&shown.code, &shown.message))
                 }
             }
         };
@@ -350,12 +369,45 @@ async fn call(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
     rx.await
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
 }
+/// [`call`] on one session writer: a request sent after that session was
+/// replaced fails instead of reaching the next one.
+async fn call_on(writer: &Writer, channel: &str, args: Vec<Value>) -> Result<Value> {
+    let rx = writer.request(channel, args)?;
+    rx.await
+        .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
+}
 
-/// `readDeviceChatCatalog`: the catalog, then the chat workspaces.
-async fn read_catalog(inner: &Inner, computer: &Peer) -> std::result::Result<Catalog, ReadError> {
-    let entries = call(inner, computer, "chat-search:catalog", vec![]).await?;
-    let projects = call(inner, computer, "chat-project:list", vec![]).await?;
-    Ok(desktop::catalog(&entries, &projects, &copy::fallbacks())?)
+/// `readDeviceChatCatalog`: the catalog, then the chat workspaces, both
+/// from one session: replies of two sessions never form one catalog, and
+/// an unreadable reply is judged by the protocol of the session that sent
+/// it.
+/// A read that settles after its session lost the computer's slot fails
+/// `session_ended`, even with every reply in hand.
+pub(crate) async fn read_catalog(
+    inner: &Inner,
+    computer: &Peer,
+) -> std::result::Result<Catalog, ReadError> {
+    read_catalog_on(inner, computer).await.1
+}
+/// [`read_catalog`] and its session's generation.
+async fn read_catalog_on(
+    inner: &Inner,
+    computer: &Peer,
+) -> (Option<u64>, std::result::Result<Catalog, ReadError>) {
+    let writer = match inner.writer(computer) {
+        Ok(writer) => writer,
+        Err(error) => return (None, Err(error.into())),
+    };
+    let read = async {
+        let entries = call_on(&writer, "chat-search:catalog", vec![]).await?;
+        let projects = call_on(&writer, "chat-project:list", vec![]).await?;
+        if !inner.writes_to(computer, writer.generation) {
+            return Err(cc_protocol::rpc::ended("session_ended").into());
+        }
+        desktop::catalog(&entries, &projects, &copy::fallbacks())
+            .map_err(|reply| ReadError::Unreadable(reply, Some(writer.protocol)))
+    };
+    (Some(writer.generation), read.await)
 }
 
 /// `readRecentInventory`: the complete snapshot, or after a refusal the
@@ -502,7 +554,7 @@ struct Actor {
     refresh_generation: u64,
     loading: bool,
     scope_pending: bool,
-    error: Option<String>,
+    error: Option<Shown>,
     refresh_again: bool,
     refreshes: u64,
     timer: u64,
@@ -520,6 +572,7 @@ struct Actor {
     projects: Vec<Project>,
     worktrees: Vec<Worktree>,
     code_project_ids: Vec<String>,
+    skipped: Vec<SkippedRow>,
     /// The latest roster's chat state by key; kept across invalidation.
     cached: HashMap<String, WorktreeChats>,
     code_graph: Vec<String>,
@@ -576,6 +629,7 @@ impl Actor {
             projects: Vec::new(),
             worktrees: Vec::new(),
             code_project_ids: Vec::new(),
+            skipped: Vec::new(),
             cached: HashMap::new(),
             code_graph: Vec::new(),
             worktree_flows: HashMap::new(),
@@ -638,6 +692,26 @@ impl Actor {
 
     fn inner(&self) -> Option<Arc<Inner>> {
         self.inner.upgrade()
+    }
+
+    /// `result` as applied now: `session_ended` once the session that
+    /// answered (`writer`) no longer holds the computer's slot.
+    fn settled<T, E: From<Error>>(
+        &self,
+        writer: Option<u64>,
+        result: std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        match writer {
+            Some(generation)
+                if result.is_ok()
+                    && !self
+                        .inner()
+                        .is_some_and(|inner| inner.writes_to(&self.computer, generation)) =>
+            {
+                Err(cc_protocol::rpc::ended("session_ended").into())
+            }
+            _ => result,
+        }
     }
 
     /// Runs `read` on the runtime and posts its message.
@@ -705,7 +779,12 @@ impl Actor {
                 projects,
                 snapshot,
                 executions,
-            } => self.inventory(flow, projects, snapshot, executions, &mut done),
+                protocol,
+                writer,
+            } => {
+                let projects = self.settled(writer, projects);
+                self.inventory(flow, projects, snapshot, executions, protocol, &mut done);
+            }
             Msg::Loaded {
                 version,
                 project_id,
@@ -765,7 +844,12 @@ impl Actor {
                     None => self.scope_read(&chat.scope_key(), None, &mut done),
                 }
             }
-            Msg::Catalog { flow, result } => {
+            Msg::Catalog {
+                flow,
+                writer,
+                result,
+            } => {
+                let result = self.settled(writer, result);
                 if self.online
                     && flow == self.refresh_generation
                     && result.as_ref().is_err_and(session_lost)
@@ -971,6 +1055,7 @@ impl Actor {
         self.worktrees.clear();
         self.worktree_reads.clear();
         self.code_project_ids.clear();
+        self.skipped.clear();
     }
 
     fn invalidate_cowork(&mut self) {
@@ -1186,9 +1271,11 @@ impl Actor {
         );
         self.reload_worktrees(WorktreesFor::Full(flow));
         self.spawn(move |inner, computer| async move {
+            let (writer, result) = read_catalog_on(&inner, &computer).await;
             Msg::Catalog {
                 flow,
-                result: read_catalog(&inner, &computer).await,
+                writer,
+                result,
             }
         });
     }
@@ -1272,16 +1359,25 @@ impl Actor {
             },
         );
         self.spawn(move |inner, computer| async move {
-            // Optional reads: older hosts may refuse or lack them.
-            let optional = |channel: &'static str| {
-                let inner = inner.clone();
-                let computer = computer.clone();
-                async move { call(&inner, &computer, channel, vec![]).await }
+            // All three from one session, judged by its protocol.
+            let writer = match inner.writer(&computer) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    return Msg::Inventory {
+                        flow,
+                        projects: Err(error),
+                        snapshot: None,
+                        executions: None,
+                        protocol: None,
+                        writer: None,
+                    };
+                }
             };
+            // Optional reads: older hosts may refuse or lack them.
             let (projects, snapshot, executions) = join3(
-                call(&inner, &computer, "projects:load", vec![]),
-                optional("desktop:session-snapshot"),
-                optional("pipelines:list-executions"),
+                call_on(&writer, "projects:load", vec![]),
+                call_on(&writer, "desktop:session-snapshot", vec![]),
+                call_on(&writer, "pipelines:list-executions", vec![]),
             )
             .await;
             let lost_session = [&snapshot, &executions]
@@ -1293,6 +1389,8 @@ impl Actor {
                 projects: lost_session.map_or(projects, |error| Err(error.clone())),
                 snapshot: snapshot.ok(),
                 executions: executions.ok(),
+                protocol: Some(writer.protocol),
+                writer: Some(writer.generation),
             }
         });
     }
@@ -1326,6 +1424,7 @@ impl Actor {
         projects: Result<Value>,
         snapshot: Option<Value>,
         executions: Option<Value>,
+        protocol: Option<u64>,
         done: &mut Vec<Waiter>,
     ) {
         let projects = match projects {
@@ -1360,7 +1459,7 @@ impl Actor {
         let mut inventory = match read {
             Ok(inventory) => inventory,
             Err(error) => {
-                self.worktrees_ended(flow, Err(ReadError::Unreadable(error)), done);
+                self.worktrees_ended(flow, Err(ReadError::Unreadable(error, protocol)), done);
                 return;
             }
         };
@@ -1376,6 +1475,7 @@ impl Actor {
             .map(|row| ((row.key(), row.instance), WorktreeReads::default()))
             .collect();
         self.code_project_ids = inventory.code_project_ids;
+        self.skipped = inventory.skipped;
         self.has_inventory = true;
         self.cached = self
             .worktrees
@@ -1735,6 +1835,7 @@ impl Actor {
             add(&workspace.owner);
         }
         let building: HashSet<&str> = self.code_graph.iter().map(String::as_str).collect();
+        let shown = self.error.as_ref().filter(|_| !self.session_ended);
         OverviewView {
             revision: self.revision,
             loading: self.loading,
@@ -1745,11 +1846,9 @@ impl Actor {
                 .filter(|_| self.online)
                 .map(|connection| connection.session),
             catalog_current: self.catalog_current && !self.session_ended,
-            error: if self.session_ended {
-                None
-            } else {
-                self.error.clone()
-            },
+            error: shown.map(|e| e.message.clone()),
+            error_code: shown.map(|e| e.code.clone()),
+            error_channel: shown.and_then(|e| e.channel).map(str::to_owned),
             has_inventory: self.has_inventory,
             refreshes: self.refreshes,
             projects: self.projects.iter().map(project_view).collect(),
@@ -1854,6 +1953,14 @@ impl Actor {
                     })
                     .collect()
             }),
+            skipped_worktrees: self
+                .skipped
+                .iter()
+                .map(|row| SkippedWorktreeView {
+                    project_id: row.project_id.clone(),
+                    index: u32::try_from(row.index).unwrap_or(u32::MAX),
+                })
+                .collect(),
         }
     }
 }

@@ -1,11 +1,19 @@
 //! RPC rules of a desktop session (`desktop/session.dart`, `version.dart`):
 //! frame envelopes, the hello and version negotiation, refusal mapping and
 //! the failures a session reports, with the Dart transport's wording.
-use crate::{FailureKind as Kind, Result, RpcFailure as Error, v8};
+use crate::{FailureKind as Kind, Result, RpcFailure as Error, desktop::Unreadable, v8};
 use serde_json::{Value, json};
 
 /// The lowest desktop protocol version this client speaks.
 pub const MIN_PROTOCOL: u64 = 7;
+/// The newest desktop remote protocol (`REMOTE_PROTOCOL_VERSION` in
+/// `packages/protocol/src/remote-control/session.ts`) whose replies this
+/// core was checked against. A desktop above it may send shapes this core
+/// predates. `the_core_is_checked_against_the_desktop_protocol` in
+/// `tests/desktop_worktree_rows_golden.rs` fails when the desktop's
+/// recorded contract moves past it: check the mobile-read channels, then
+/// raise it.
+pub const TESTED_PROTOCOL: u64 = 31;
 /// `appVersion` in the session hello and the relay registration.
 pub const APP_VERSION: &str = "mobile-prototype";
 pub const ENDED: &str = "The connection to the computer ended.";
@@ -110,6 +118,49 @@ pub fn read_version(hello: &Value) -> Result<u64> {
     }
     Ok(version)
 }
+/// A desktop reply the core could not decode, as the person reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyFailure {
+    /// The desktop runs a protocol newer than [`TESTED_PROTOCOL`]: the
+    /// phone's app is the one to update.
+    Incompatible,
+    /// A reply without the shape the reader requires, from a desktop this
+    /// core was checked against.
+    Invalid,
+    /// Any other unreadable reply from such a desktop.
+    Unexpected,
+}
+
+impl ReplyFailure {
+    /// How a reply that failed to decode reads, given the protocol the
+    /// desktop's hello announced (`None` when unknown).
+    pub fn of(error: Unreadable, desktop_protocol: Option<u64>) -> Self {
+        match error {
+            _ if desktop_protocol.is_some_and(|v| v > TESTED_PROTOCOL) => Self::Incompatible,
+            Unreadable::Invalid => Self::Invalid,
+            Unreadable::Unexpected => Self::Unexpected,
+        }
+    }
+    /// The failure's code. Never a transport code: the reply arrived.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Incompatible => "incompatible_reply",
+            Self::Invalid => "invalid_message",
+            Self::Unexpected => "unreadable",
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Incompatible => {
+                "Couldn't read this computer. Its desktop app is newer than this phone's app, so update the app on your phone."
+            }
+            Self::Invalid | Self::Unexpected => {
+                "Couldn't read this computer's reply. If this keeps happening, send feedback from Settings."
+            }
+        }
+    }
+}
+
 pub fn check_version(hello: &Value, expected: u64) -> Result<()> {
     if read_version(hello)? != expected {
         return Err(Error::local(
