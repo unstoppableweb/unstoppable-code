@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
+  CanopyServerStatus,
   GitHubCliStatus,
   LinearStatus,
+  ModelGatewayCredentialValidation,
 } from '@canopy/desktop-shared/types';
 import {
   GITHUB_CLI_INTEGRATION_ID,
@@ -32,9 +34,11 @@ import {
   createCoreIntegrationInstructionHandlers,
   type CoreIntegrationHandlers,
   type CoreIntegrationHost,
+  type CloudAccountCredentialPort,
   type CoreIntegrationInstructionHandlers,
   type GitHubRepositoryTarget,
   type LinearIntegrationPort,
+  type ModelGatewayCredentialPort,
 } from '@canopy/core-runtime/node/github';
 import { BRAND } from '@canopy/brand/current';
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
@@ -169,6 +173,48 @@ const desktopLinearIntegrationPort: LinearIntegrationPort = {
   },
 };
 
+/** One projected call's capture of the legacy value its credential probe made. */
+interface CredentialCapture {
+  canopyCloud?: CanopyServerStatus;
+  modelGateway?: ModelGatewayCredentialValidation;
+}
+
+const credentialCapture = new AsyncLocalStorage<CredentialCapture>();
+
+/*
+ * The Cloud and gateway probes behind `core.integration.credential.validate`,
+ * each loaded on first use. The Settings owners keep the probes; inside a
+ * projection each port captures the legacy value its probe made. A cancelled
+ * call captures nothing: an aborted gateway probe reads as unreachable, and
+ * the legacy channel must keep answering a shutdown with its cancellation.
+ */
+const desktopCloudAccountCredentialPort: CloudAccountCredentialPort = {
+  // The probe keeps its own request deadline, as the legacy channel did.
+  validate: async (secret, { signal }) => {
+    const { probeCanopyCloudApiKey } = await import('../ipc/settings');
+    const { legacy, outcome } = await probeCanopyCloudApiKey(secret, signal);
+    signal.throwIfAborted();
+    const capture = credentialCapture.getStore();
+    if (capture) capture.canopyCloud = legacy;
+    return outcome;
+  },
+};
+
+const desktopModelGatewayCredentialPort: ModelGatewayCredentialPort = {
+  validate: async ({ organizationId, baseUrl, secret }, { signal }) => {
+    const { probeModelGatewayCredentialOutcome } =
+      await import('../ipc/settings');
+    const { legacy, outcome } = await probeModelGatewayCredentialOutcome(
+      { organizationId, baseUrl, apiKey: secret },
+      signal,
+    );
+    signal.throwIfAborted();
+    const capture = credentialCapture.getStore();
+    if (capture && legacy) capture.modelGateway = legacy;
+    return outcome;
+  },
+};
+
 // The annotated alias: the generated per-brand module infers a narrow `web`
 // shape that omits `marketing` for brands that do not declare it.
 const brand: DesktopBrandRuntime = BRAND;
@@ -206,6 +252,8 @@ export const desktopCoreIntegrationHost: CoreIntegrationHost = {
   ),
   starRepository: starGitHubRepositoryWithCli,
   linear: desktopLinearIntegrationPort,
+  cloudAccount: desktopCloudAccountCredentialPort,
+  modelGateway: desktopModelGatewayCredentialPort,
 };
 
 /** `core.integration.*` handlers over the desktop host. */
@@ -277,5 +325,31 @@ export async function captureLinearForLegacyIpc<
   const legacy = capture[key];
   if (legacy === undefined)
     throw new Error('Linear projection was not captured.');
+  return legacy;
+}
+
+/**
+ * Runs one credential validate projection's dispatch and returns the legacy
+ * value its probe captured, as the Linear projections do. A typed error after
+ * the probe still answers the captured value; without one the error is
+ * rethrown for the caller to unwrap.
+ */
+export async function captureCredentialForLegacyIpc<
+  Key extends keyof CredentialCapture,
+>(
+  key: Key,
+  dispatch: () => Promise<unknown>,
+): Promise<NonNullable<CredentialCapture[Key]>> {
+  const capture: CredentialCapture = {};
+  try {
+    await credentialCapture.run(capture, dispatch);
+  } catch (error) {
+    const legacy = capture[key];
+    if (legacy !== undefined) return legacy;
+    throw error;
+  }
+  const legacy = capture[key];
+  if (legacy === undefined)
+    throw new Error('Credential validate projection was not captured.');
   return legacy;
 }

@@ -65,6 +65,8 @@ import {
   getChatSessionLiveness,
   getSessionPluginSelections,
   getSessionGlobalPluginDefaultsRevision,
+  getSessionTurnSettings,
+  getSessionDeferredToolsAllowed,
   chatHasNativeBackgroundWork,
   subscribeChatSessionActivity,
   subscribeGlobalPluginDefaultsRevision,
@@ -125,6 +127,7 @@ import {
   ChatDispatchOutcomeError,
   ChatSendAuthorizationRevokedError,
   ChatSendPromptWithdrawnError,
+  TerminalDeliveryRefusedError,
   getChatDispatchAuthorization,
   getChatDispatchOutcomeAction,
   type AuthorizedChatDispatch,
@@ -173,6 +176,13 @@ export type ChatQueueDispatchOptions = Pick<
    * Run now answers applied only for a send that was handed off.
    */
   reportHandoff?: (handedOff: boolean) => void;
+  /** Host-only: whether a Stop cancelled this queued send (CAN-8630). */
+  isStopped?: () => boolean;
+  /**
+   * Host-only: the request its caller queued, when the dispatch sends a
+   * copy; the caller's options are keyed by that request (CAN-8798).
+   */
+  callerRequest?: ChatSendMessageRequest;
 };
 
 /**
@@ -241,6 +251,25 @@ const QUEUE_RESTORE_WAIT_RETRY_MS = 50;
 const QUEUE_RESTORE_WAIT_MAX_MS = 30_000;
 /** A restore found the queue held by another operation (CAN-8517). */
 export const QUEUE_BUSY_MESSAGE = 'Another message operation is in progress';
+
+type CommittedPluginSelections = Pick<
+  ChatSendMessageRequest,
+  'pluginSelections' | 'deferredToolsAllowed'
+>;
+
+export async function readCommittedPluginSelections(
+  target: ChatQueueTarget,
+): Promise<CommittedPluginSelections | undefined> {
+  const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
+  const { tabs } = await readChatTabsFile(target.projectId, target.worktreeId);
+  const tab = tabs.find((candidate) => candidate.id === target.chatId);
+  return (
+    tab && {
+      pluginSelections: tab.pluginSelections,
+      deferredToolsAllowed: tab.deferredToolsAllowed,
+    }
+  );
+}
 
 async function readExistingTabComposerOptions(
   target: ChatQueueTarget,
@@ -392,6 +421,8 @@ export type ChatQueuePersistenceMutation =
       type: 'cancel';
       request: ChatSendMessageRequest;
       lastErrorMessage?: string;
+      /** The row is retired, but its prompt stays as a failed turn. */
+      keepPromptAsFailed?: true;
       agentSendRefusalCode?: AgentSendRefusalCode;
       commandResult?: ChatQueueCommandResult;
     }
@@ -593,6 +624,8 @@ interface ChatQueueEntry {
   revivalTerminalReleaseRootId?: string;
   /** Selection snapshot captured when the currently running turn was accepted. */
   activePluginSelections?: ChatTabPluginSelections;
+  /** Whether that turn allows deferred tools; unknown counts as allowed (CAN-8830). */
+  activeDeferredToolsAllowed?: boolean;
   activeGlobalPluginDefaultsRevision?: number;
   currentGlobalPluginDefaultsRevision?: number;
   drainTimer?: ReturnType<typeof setTimeout>;
@@ -707,6 +740,10 @@ export interface ChatQueueServiceDependencies {
   getActiveProviderPluginDefaultsRevision?(
     target: ChatQueueTarget,
   ): number | undefined;
+  /** Whether the active provider session allows deferred tools (CAN-8830). */
+  getActiveProviderDeferredToolsAllowed?(
+    target: ChatQueueTarget,
+  ): boolean | undefined;
   getCurrentPluginDefaultsRevision?(
     target: ChatQueueTarget,
   ): number | undefined;
@@ -731,6 +768,10 @@ export interface ChatQueueServiceDependencies {
     target: ChatQueueTarget,
     decision: TurnSessionReuseDecision,
   ): boolean;
+  /** The chat tab's committed plugins; undefined without a tab (CAN-8630). */
+  readCommittedPluginSelections?(
+    target: ChatQueueTarget,
+  ): Promise<CommittedPluginSelections | undefined>;
   /** Persisted, user-editable tab options only; never transcript/generated metadata. */
   readPersistedTabOptions?(
     target: ChatQueueTarget,
@@ -891,6 +932,15 @@ function hasTrackedWatcherDelivery(
       message.watcherParts?.some(
         (part) => part.userMessageId === userMessageId,
       ) === true,
+  );
+}
+
+/** A row an agent here sent, which runs with its sender's authority. */
+function agentSentRow(request: ChatSendMessageRequest): boolean {
+  return (
+    request.agentSent !== undefined ||
+    request.agentSenderProvenance !== undefined ||
+    request.hiddenContext?.kind === 'agent-sender-context'
   );
 }
 
@@ -1242,6 +1292,21 @@ function canSteerQueuedMessage(
   );
 }
 
+/**
+ * Whether the chat's provider session allows deferred tools: the registered
+ * session's own setting, which a revived session keeps without a turn-settings
+ * overlay, else the overlay's (CAN-8830).
+ */
+export function activeProviderDeferredToolsAllowed(
+  target: ChatQueueTarget,
+): boolean | undefined {
+  const { projectId, worktreeId, chatId } = target;
+  return (
+    getSessionDeferredToolsAllowed(projectId, worktreeId, chatId) ??
+    getSessionTurnSettings(projectId, worktreeId, chatId)?.deferredToolsAllowed
+  );
+}
+
 function steerBlockedByCapabilityChange(
   entry: ChatQueueEntry,
   message: HostQueuedMessage,
@@ -1256,7 +1321,11 @@ function steerBlockedByCapabilityChange(
       !pluginSelectionsEqual(
         entry.activePluginSelections,
         normalizePluginSelections(message.request.pluginSelections),
-      ))
+      ) ||
+      // A row with deferred tools off never joins a turn that allows them
+      // (CAN-8830).
+      (message.request.deferredToolsAllowed === false &&
+        entry.activeDeferredToolsAllowed !== false))
   );
 }
 
@@ -1640,6 +1709,7 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
       target.worktreeId,
       target.chatId,
     ),
+  getActiveProviderDeferredToolsAllowed: activeProviderDeferredToolsAllowed,
   getCurrentPluginDefaultsRevision: (target) =>
     chatSurfaceUsesGlobalPluginDefaults(target.projectId)
       ? getInheritedPluginDefaultsRevision(target)
@@ -1708,6 +1778,15 @@ export class ChatQueueService {
   private readonly editLockSaves = new WeakMap<
     HostQueuedMessage,
     Promise<void>
+  >();
+  /**
+   * A queued request's rewritten copies, each to the caller's own request:
+   * the caller's host-only options are keyed by it (CAN-8798). A pending
+   * save may still hold the earlier request, so it is never changed.
+   */
+  private readonly callerRequests = new WeakMap<
+    ChatSendMessageRequest,
+    ChatSendMessageRequest
   >();
   private readonly activeInputHydrations = new Map<string, number>();
   private readonly generatedSubmissions = new Map<string, Promise<void>>();
@@ -2087,6 +2166,7 @@ export class ChatQueueService {
       entry.discardedForDeletion !== true &&
       entry.authenticationPause === undefined &&
       this.getTurnPhase(target, entry) === 'foreground' &&
+      !this.awaitsUserDecision(target) &&
       // An overflow row waits for the next turn instead of retrying this one.
       !isCurrentTurnBindingFull(target) &&
       !steerBlockedByCapabilityChange(
@@ -2138,12 +2218,24 @@ export class ChatQueueService {
       entry.discardedForDeletion !== true &&
       entry.authenticationPause === undefined &&
       this.getTurnPhase(target, entry) === 'foreground' &&
+      !this.awaitsUserDecision(target) &&
       !steerBlockedByCapabilityChange(
         entry,
         message,
         this.getTurnPhase(target, entry),
       )
     );
+  }
+
+  /**
+   * A turn blocked on a question or a tool approval reads steered input only
+   * after the person answers, and steered input that is pending when the app
+   * quits is left uncertain and never resent. Automatic steering therefore
+   * leaves generated input queued for the next turn. The person's own Steer
+   * is not gated here.
+   */
+  private awaitsUserDecision(target: ChatQueueTarget): boolean {
+    return this.dependencies.hasPendingUserDecision?.(target) === true;
   }
 
   /**
@@ -3839,6 +3931,7 @@ export class ChatQueueService {
       entry.discardedForDeletion === true ||
       entry.authenticationPause !== undefined ||
       this.getTurnPhase(request, entry) !== 'foreground' ||
+      this.awaitsUserDecision(request) ||
       hasTrackedWatcherDelivery(entry, request) ||
       isCurrentTurnBindingFull(request)
     ) {
@@ -3881,6 +3974,7 @@ export class ChatQueueService {
       entry.discardedForDeletion !== true &&
       entry.authenticationPause === undefined &&
       this.getTurnPhase(request, entry) === 'foreground' &&
+      !this.awaitsUserDecision(request) &&
       !hasTrackedWatcherDelivery(entry, request) &&
       !steerBlockedByCapabilityChange(
         entry,
@@ -4027,6 +4121,8 @@ export class ChatQueueService {
       this.armTurnGate(request, entry, 'adopted-provider-activity');
       entry.activePluginSelections =
         this.dependencies.getActiveProviderPluginSelections?.(request);
+      entry.activeDeferredToolsAllowed =
+        this.dependencies.getActiveProviderDeferredToolsAllowed?.(request);
       entry.activeGlobalPluginDefaultsRevision =
         this.dependencies.getActiveProviderPluginDefaultsRevision?.(request);
     }
@@ -4561,6 +4657,9 @@ export class ChatQueueService {
     entry.activePluginSelections =
       this.dependencies.getActiveProviderPluginSelections?.(target) ??
       entry.activePluginSelections;
+    // Never the stopped turn's: unknown counts as allowed (CAN-8830).
+    entry.activeDeferredToolsAllowed =
+      this.dependencies.getActiveProviderDeferredToolsAllowed?.(target);
     entry.activeGlobalPluginDefaultsRevision =
       this.dependencies.getActiveProviderPluginDefaultsRevision?.(target) ??
       entry.activeGlobalPluginDefaultsRevision;
@@ -4623,10 +4722,13 @@ export class ChatQueueService {
     )
       return 'busy';
     // An automation's write grant stays with its row, so another computer's
-    // text never runs under it (CAN-8585).
+    // text never runs under it (CAN-8585), and an agent's row keeps its
+    // sender's authority, so it never carries another computer's text
+    // (CAN-8824).
     if (
       request.remoteInput === true &&
-      carriesAutomationGrant(message.request.automationDispatch)
+      (carriesAutomationGrant(message.request.automationDispatch) ||
+        agentSentRow(message.request))
     )
       throw remoteEditRefused();
     const restoredAsyncQuestionId = message.request.asyncQuestionId;
@@ -6051,7 +6153,8 @@ export class ChatQueueService {
     if (
       locked &&
       canCommit &&
-      carriesAutomationGrant(message.request.automationDispatch)
+      (carriesAutomationGrant(message.request.automationDispatch) ||
+        agentSentRow(message.request))
     )
       throw remoteEditRefused();
     if (locked && this.isEffectivelyLocked(message)) {
@@ -6248,6 +6351,42 @@ export class ChatQueueService {
    * in-flight turn retains its immutable snapshot, while every prompt that
    * has not dispatched yet must use the newly approved selections.
    */
+  /**
+   * The plugins and deferred-tools setting a routed or live-settings turn was
+   * sent with, for steering (CAN-8630, CAN-8830).
+   */
+  public notePluginSelectionsSent(
+    target: ChatQueueTarget,
+    userMessageId: string,
+    /** `null`: unknown, so nothing steers into the turn. */
+    pluginSelections: ChatSendMessageRequest['pluginSelections'] | null,
+    deferredToolsAllowed: ChatSendMessageRequest['deferredToolsAllowed'],
+  ): void {
+    const entry = this.entries.get(chatQueueKey(target));
+    // A dequeued turn, or an immediate one while it holds the gate.
+    if (
+      !entry ||
+      (entry.dispatching?.request.userMessageId !== userMessageId &&
+        entry.activeTurnUserMessageId !== userMessageId)
+    )
+      return;
+    entry.activePluginSelections =
+      pluginSelections === null
+        ? undefined
+        : normalizePluginSelections(pluginSelections);
+    entry.activeDeferredToolsAllowed = deferredToolsAllowed;
+  }
+
+  /** A copy of `request` with `changes`, still naming its caller's request. */
+  private rewriteRequest(
+    request: ChatSendMessageRequest,
+    changes: Partial<ChatSendMessageRequest>,
+  ): ChatSendMessageRequest {
+    const next = { ...request, ...changes };
+    this.callerRequests.set(next, this.callerRequests.get(request) ?? request);
+    return next;
+  }
+
   public updateQueuedPluginSelections(
     target: ChatQueueTarget,
     pluginSelections: ChatSendMessageRequest['pluginSelections'],
@@ -6270,17 +6409,16 @@ export class ChatQueueService {
       });
       return;
     }
-    // In place: a row's edit-lock owner and saves are keyed by the row, so a
-    // copy could never be unlocked by the acquisition that locked it.
+    // Rows in place: a row's edit-lock owner and saves are keyed by the row,
+    // so a copy could never be unlocked by the acquisition that locked it.
     for (const message of entry.queue) {
       if (isGeneratedInputRequest(message.request)) continue;
-      message.request = {
-        ...message.request,
+      message.request = this.rewriteRequest(message.request, {
         pluginSelections,
         ...(typeof deferredToolsAllowed === 'boolean'
           ? { deferredToolsAllowed }
           : {}),
-      };
+      });
     }
     this.clearBackgroundWorkHold(entry);
     this.broadcastBestEffort(target, entry);
@@ -6968,6 +7106,7 @@ export class ChatQueueService {
     entry.activePluginSelections = normalizePluginSelections(
       message.request.pluginSelections,
     );
+    entry.activeDeferredToolsAllowed = message.request.deferredToolsAllowed;
     entry.activeGlobalPluginDefaultsRevision =
       entry.currentGlobalPluginDefaultsRevision;
     entry.dispatchInFlight = true;
@@ -7032,6 +7171,10 @@ export class ChatQueueService {
             this.dependencies.getActiveProviderPluginSelections?.(
               message.request,
             );
+          entry.activeDeferredToolsAllowed =
+            this.dependencies.getActiveProviderDeferredToolsAllowed?.(
+              message.request,
+            );
           entry.activeGlobalPluginDefaultsRevision =
             this.dependencies.getActiveProviderPluginDefaultsRevision?.(
               message.request,
@@ -7057,6 +7200,20 @@ export class ChatQueueService {
         await revalidateAgentSenderRequest(message.request);
       if (message.request.watcherFired && message.request.watcherDeliveryId)
         await this.assertWatcherIngress(message.request);
+      // The chat's committed plugins, never the row's own: a lost rewrite, a
+      // restart or a Run now ahead of the rewrite can leave a removed plugin
+      // on the row (CAN-8630).
+      const committed =
+        isGeneratedInputRequest(message.request) ||
+        // A turn's own authorized plugins, applied before it was queued.
+        message.request.turnOverride?.pluginSelections !== undefined
+          ? undefined
+          : await (this.dependencies.readCommittedPluginSelections?.(
+              message.request,
+            ) ?? readCommittedPluginSelections(message.request));
+      // A Stop during that read cancelled this send: settle it as stopped.
+      if (isTurnPreparationCancelled(preparation))
+        throw new Error('Stopped before the send reached the provider');
       // Published only once admitted, so a blocked dequeue never flaps wake.
       const authorization = this.registerDispatchOwner(
         message.request,
@@ -7065,12 +7222,22 @@ export class ChatQueueService {
         message.request.userMessageId,
         canDispatch,
       );
+      // The running turn's plugin snapshot follows what is sent.
+      if (committed) {
+        message.request = this.rewriteRequest(message.request, committed);
+        entry.activePluginSelections = normalizePluginSelections(
+          message.request.pluginSelections,
+        );
+        entry.activeDeferredToolsAllowed = message.request.deferredToolsAllowed;
+      }
       entry.creditRetryCandidate = message;
       providerDispatchStarted = true;
       const dispatchRequest: ChatSendMessageRequest =
         message.liveSessionSettings === true
           ? { ...message.request, useLiveSessionSettings: true }
           : message.request;
+      const callerRequest =
+        this.callerRequests.get(message.request) ?? message.request;
       // The one place a credit-refused row gets its new-attempt key, for Run
       // now and for the drain that released the hold alike. The prompt was
       // accepted once, so without the key the send is taken as already done.
@@ -7083,9 +7250,11 @@ export class ChatQueueService {
           ? { creditRetryAttemptId: this.dependencies.createId() }
           : {}),
         ...(acceptanceReceipt ? { acceptanceReceipt } : {}),
+        isStopped: (): boolean => isTurnPreparationCancelled(preparation),
         reportHandoff: (reported: boolean): void => {
           handoffReported = reported;
         },
+        ...(callerRequest === dispatchRequest ? {} : { callerRequest }),
       };
       const dispatchNow = (): ReturnType<
         ChatQueueServiceDependencies['dispatch']
@@ -7278,6 +7447,49 @@ export class ChatQueueService {
         this.releaseWatcherAuthority(message.request);
         return 'refused';
       }
+      // Delivery refused another computer's implementation (CAN-8775): retire
+      // the row, keeping its prompt as a failed turn with the reason.
+      if (
+        error instanceof TerminalDeliveryRefusedError &&
+        entry.discardedForDeletion !== true
+      ) {
+        // Until the keep saves, the row stays durable as in flight: a queue
+        // save in between must not drop it (the keep's own save retires it).
+        entry.dispatching = message;
+        const kept = await this.persistRestoredQueueUntilDurable(
+          message.request,
+          entry,
+          {
+            type: 'cancel',
+            request: message.request,
+            lastErrorMessage: error.message,
+            keepPromptAsFailed: true,
+          },
+          message.canCommit &&
+            ((): void => {
+              // A revoked sender's row retires unkept: no later save holds it.
+              if (
+                message.canCommit?.() === false &&
+                entry.dispatching === message
+              )
+                delete entry.dispatching;
+              assertChatPairingAuthorized(message.canCommit);
+            }),
+        );
+        // The keep didn't save (a chat deletion froze the queue, even if it
+        // has rolled back since) and the chat lives: the row goes back, to be
+        // refused and kept. A committed deletion has dropped the entry.
+        const back =
+          !kept && this.entries.get(chatQueueKey(message.request)) === entry;
+        if (entry.dispatching === message) delete entry.dispatching;
+        if (back) {
+          restore();
+          this.scheduleDrain(message.request, entry, 0);
+          return 'restored';
+        }
+        this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
       // A replay of a send whose prompt was withdrawn can never be sent:
       // cancel it with its message rather than retry and park it.
       if (
@@ -7311,6 +7523,29 @@ export class ChatQueueService {
         refusedByGateway ||
         autoModelApplyFailed ||
         refusedByBackgroundWork;
+      // Stop cancelled this send before it reached the provider (CAN-8630).
+      if (
+        (autoModelRoutingInProgress !== undefined ||
+          !providerDispatchStarted) &&
+        isTurnPreparationCancelled(preparation) &&
+        entry.discardedForDeletion !== true
+      ) {
+        // As after a hand-off: Stop's own terminal releases the gate.
+        if ((entry.untaggedTerminals ?? 0) === untaggedTerminalsAtStart)
+          entry.reservation = {
+            kind: 'stop',
+            owner: Symbol('chat-queue-stop'),
+          };
+        await this.settleCancelledHandoffUntilDurable(
+          message.request,
+          entry,
+          message.request.userMessageId,
+        );
+        this.removeDispatchOwners(message.request, entry, {
+          token: dispatchOwner,
+        });
+        return 'cancelled';
+      }
       let shouldRestore =
         (!providerDispatchStarted ||
           waitsForExternalRetryTrigger ||
@@ -7537,18 +7772,39 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     mutation?: ChatQueuePersistenceMutation,
+    /** The sender's pairing check for a cancel that keeps its prompt. */
+    keptPromptPairing?: () => void,
   ): Promise<boolean> {
     let retryDelayMs = QUEUE_PERSISTENCE_RETRY_MIN_MS;
+    let save = mutation;
+    let beforePublish = keptPromptPairing;
     while (
       this.entries.get(chatQueueKey(target)) === entry &&
       entry.frozenForDeletion !== true &&
       entry.discardedForDeletion !== true
     ) {
       try {
-        const persistence = this.broadcast(target, entry, mutation);
+        const persistence = this.broadcast(target, entry, save, beforePublish);
         if (persistence) await persistence;
         return true;
       } catch (error) {
+        // A kept prompt is held to its sender's pairing (CAN-8775): once that
+        // is gone, the row retires without writing the prompt.
+        if (
+          beforePublish &&
+          save?.type === 'cancel' &&
+          error instanceof ChatSendAuthorizationRevokedError
+        ) {
+          save = {
+            type: 'cancel',
+            request: save.request,
+            ...(save.lastErrorMessage === undefined
+              ? {}
+              : { lastErrorMessage: save.lastErrorMessage }),
+          };
+          beforePublish = undefined;
+          continue;
+        }
         logMainProcessWarn(
           '[chat-queue] Retrying durable queued-input settlement:',
           error,
@@ -7644,6 +7900,8 @@ export class ChatQueueService {
         this.armTurnGate(request, entry, 'adopted-provider-activity');
         entry.activePluginSelections =
           this.dependencies.getActiveProviderPluginSelections?.(request);
+        entry.activeDeferredToolsAllowed =
+          this.dependencies.getActiveProviderDeferredToolsAllowed?.(request);
         entry.activeGlobalPluginDefaultsRevision =
           this.dependencies.getActiveProviderPluginDefaultsRevision?.(request);
       }
@@ -7718,6 +7976,8 @@ export class ChatQueueService {
           }
           entry.activePluginSelections =
             this.dependencies.getActiveProviderPluginSelections?.(request);
+          entry.activeDeferredToolsAllowed =
+            this.dependencies.getActiveProviderDeferredToolsAllowed?.(request);
           entry.activeGlobalPluginDefaultsRevision =
             this.dependencies.getActiveProviderPluginDefaultsRevision?.(
               request,
@@ -7768,6 +8028,7 @@ export class ChatQueueService {
       entry.activePluginSelections = normalizePluginSelections(
         request.pluginSelections,
       );
+      entry.activeDeferredToolsAllowed = request.deferredToolsAllowed;
       entry.activeGlobalPluginDefaultsRevision =
         entry.currentGlobalPluginDefaultsRevision;
       const acceptance = this.acceptanceMutation(request, 'started');
@@ -8697,22 +8958,24 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     mutation?: ChatQueuePersistenceMutation,
+    beforePublish?: () => void,
   ): void | Promise<void> {
     return entry.guardedSave
-      ? this.saveAfterGuardedSaves(target, entry, mutation)
-      : this.saveSnapshot(target, entry, mutation);
+      ? this.saveAfterGuardedSaves(target, entry, mutation, beforePublish)
+      : this.saveSnapshot(target, entry, mutation, beforePublish);
   }
 
   private async saveAfterGuardedSaves(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     mutation: ChatQueuePersistenceMutation | undefined,
+    beforePublish?: () => void,
   ): Promise<void> {
     entry.pendingQueuePersistenceCount =
       (entry.pendingQueuePersistenceCount ?? 0) + 1;
     try {
       while (entry.guardedSave) await entry.guardedSave;
-      await this.saveSnapshot(target, entry, mutation);
+      await this.saveSnapshot(target, entry, mutation, beforePublish);
     } finally {
       this.finishQueuePersistence(entry);
     }

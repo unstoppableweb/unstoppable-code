@@ -11,6 +11,7 @@ import {
   OrchestratorPluginsSheet,
   PipelineTargetSheet,
 } from './componentsLabSharedA';
+import { ArchiveScheduleSection } from './componentsLabArchiveSchedule';
 import { MenusSheet } from './componentsLabMenus';
 import {
   BackgroundWorkCapSheet,
@@ -313,6 +314,15 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: `${SRC}/{ActiveItemsSummary,SkillUpdateNotice,UninstallConfirmDialog,UpdateMarker}.tsx`,
     prs: [],
     View: CustomizeStatusSpecimen,
+  },
+  {
+    id: 'archive-schedule-warning',
+    name: 'Archive schedule warning',
+    group: 'Unified',
+    note: 'The warning before a close, archive or removal breaks an enabled schedule, inline and as its confirmation dialog, with and without a workflow editor.',
+    source: `${SRC}/ArchiveScheduleWarning.tsx`,
+    prs: [],
+    View: ArchiveScheduleSection,
   },
   {
     id: 'usage',

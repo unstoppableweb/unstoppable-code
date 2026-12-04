@@ -1,4 +1,15 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
+import { isPathCaseInsensitiveAt } from '@canopy/desktop-shared/node/approvals/paths';
 import {
   FAIL_CLOSED_MESSAGE,
   POLICY_DENIED_FALLBACK_MESSAGE,
@@ -320,5 +331,158 @@ describe('approval session over the core broker', () => {
     expect(
       mockRequestApprovalDecision.mock.calls[1]?.[0].event.details,
     ).toEqual(only.display.details);
+  });
+});
+
+describe('an Auto session asks before an agent writes its workspace CLAUDE.md (CAN-4735)', () => {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  let root = '';
+  let workspace = '';
+
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'approval-claude-md-')));
+    process.env.CANOPY_DATA_DIR = root;
+    workspace = join(root, 'workspaces', 'project-claude-md');
+    mkdirSync(join(workspace, 'notes'), { recursive: true });
+  });
+
+  afterAll(() => {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    mockRequestApprovalDecision.mockReset();
+    rmSync(join(workspace, 'CLAUDE.md'), { force: true });
+  });
+
+  function autoSession(): ApprovalSessionHandle {
+    session = createApprovalSession({
+      sessionKey: 'session-claude-md',
+      projectId: 'project-claude-md',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      provider: 'claude',
+      workspaceRoot: workspace,
+      mode: 'auto',
+      sessionRules: [],
+      getWindow: () => null,
+      trackChatTurn: false,
+    });
+    return session;
+  }
+
+  /**
+   * What the live session does with the write: asks the person (the card is
+   * refused), allows it without asking, or anything else.
+   */
+  async function decide(
+    handle: ApprovalSessionHandle,
+    path: string,
+    extra: { callerNamePath?: string; isGrant?: true } = {},
+  ): Promise<'asks' | 'allows' | 'other'> {
+    mockRequestApprovalDecision.mockReset();
+    bridgeResolves({ kind: 'policy_denied' });
+    const check: ApprovalCheck = {
+      kind: 'file-write',
+      path,
+      ...(extra.callerNamePath === undefined
+        ? {}
+        : { resolvedNamePath: extra.callerNamePath }),
+      ...(extra.isGrant ? { isGrant: true } : {}),
+    };
+    const outcome = await handle.check(check, {
+      title: 'Write a file',
+      details: check,
+    });
+    const asked = mockRequestApprovalDecision.mock.calls.length;
+    if (outcome.decision === 'deny' && asked === 1) return 'asks';
+    if (outcome.decision === 'allow' && asked === 0) return 'allows';
+    return 'other';
+  }
+
+  it('asks for a case variant of the name where the volume ignores case', async () => {
+    writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
+    const handle = autoSession();
+    const caseInsensitive = await isPathCaseInsensitiveAt(workspace);
+    // A case-sensitive volume holds claude.md as another file, which Auto allows.
+    expect(await decide(handle, join(workspace, 'claude.md'))).toBe(
+      caseInsensitive ? 'asks' : 'allows',
+    );
+    expect(await decide(handle, join(workspace, 'notes', 'plain.md'))).toBe(
+      'allows',
+    );
+  });
+
+  it('asks for a write through a link to the workspace folder', async () => {
+    writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
+    const alias = join(root, 'workspace-alias');
+    symlinkSync(workspace, alias);
+    const handle = autoSession();
+    expect(await decide(handle, join(alias, 'CLAUDE.md'))).toBe('asks');
+    expect(await decide(handle, join(alias, 'notes', 'plain.md'))).toBe(
+      'allows',
+    );
+  });
+
+  it('still asks for a write through CLAUDE.md after its link is pointed elsewhere mid-session', async () => {
+    const first = join(workspace, 'notes', 'first.md');
+    const second = join(workspace, 'notes', 'second.md');
+    writeFileSync(first, 'first');
+    writeFileSync(second, 'second');
+    symlinkSync(first, join(workspace, 'CLAUDE.md'));
+    const handle = autoSession();
+    expect(await decide(handle, join(workspace, 'CLAUDE.md'))).toBe('asks');
+    rmSync(join(workspace, 'CLAUDE.md'));
+    symlinkSync(second, join(workspace, 'CLAUDE.md'));
+    expect(await decide(handle, join(workspace, 'CLAUDE.md'))).toBe('asks');
+  });
+
+  it('still asks for a write grant naming CLAUDE.md after its link is pointed elsewhere mid-session', async () => {
+    const first = join(workspace, 'notes', 'first.md');
+    const second = join(workspace, 'notes', 'second.md');
+    writeFileSync(first, 'first');
+    writeFileSync(second, 'second');
+    symlinkSync(first, join(workspace, 'CLAUDE.md'));
+    const handle = autoSession();
+    const claudeMd = join(workspace, 'CLAUDE.md');
+    expect(await decide(handle, claudeMd, { isGrant: true })).toBe('asks');
+    rmSync(claudeMd);
+    symlinkSync(second, claudeMd);
+    expect(await decide(handle, claudeMd, { isGrant: true })).toBe('asks');
+  });
+
+  it('ignores a caller-supplied link-name path, which can neither add nor remove a match', async () => {
+    const first = join(workspace, 'notes', 'first.md');
+    const second = join(workspace, 'notes', 'second.md');
+    writeFileSync(first, 'first');
+    writeFileSync(second, 'second');
+    symlinkSync(first, join(workspace, 'CLAUDE.md'));
+    const handle = autoSession();
+    expect(
+      await decide(handle, join(workspace, 'notes', 'plain.md'), {
+        callerNamePath: join(workspace, 'CLAUDE.md'),
+      }),
+    ).toBe('allows');
+    rmSync(join(workspace, 'CLAUDE.md'));
+    symlinkSync(second, join(workspace, 'CLAUDE.md'));
+    expect(
+      await decide(handle, join(workspace, 'CLAUDE.md'), {
+        callerNamePath: join(workspace, 'notes', 'plain.md'),
+      }),
+    ).toBe('asks');
+  });
+
+  it('allows a CLAUDE.md in a subfolder of the workspace', async () => {
+    writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
+    writeFileSync(join(workspace, 'notes', 'CLAUDE.md'), 'notes');
+    const handle = autoSession();
+    expect(await decide(handle, join(workspace, 'notes', 'CLAUDE.md'))).toBe(
+      'allows',
+    );
+    expect(await decide(handle, join(workspace, 'CLAUDE.md'))).toBe('asks');
   });
 });

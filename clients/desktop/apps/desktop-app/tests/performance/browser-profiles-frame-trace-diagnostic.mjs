@@ -375,7 +375,6 @@ export async function validateProductionArchive(archive) {
   const entries = [];
   const ordinary = new Set();
   const metadata = [];
-  const metadataValidations = [];
   let payloadFiles = 0;
   let failure;
   const fail = (error) => {
@@ -383,7 +382,7 @@ export async function validateProductionArchive(archive) {
   };
   await listTar({
     file: archive,
-    onentry(entry) {
+    async onEntry(entry) {
       try {
         const metadataTarget = appleDoubleTarget(entry);
         if (!metadataTarget) {
@@ -399,37 +398,15 @@ export async function validateProductionArchive(archive) {
           `Unsupported AppleDouble entry type ${entry.type}: ${name}`,
         );
         metadata.push({ name, target: metadataTarget });
-        metadataValidations.push(
-          new Promise((resolve) => {
-            let header = Buffer.alloc(0);
-            let finished = false;
-            const finish = (error) => {
-              if (finished) return;
-              finished = true;
-              if (error) fail(error);
-              resolve();
-            };
-            entry.on('data', (chunk) => {
-              if (header.length < 8)
-                header = Buffer.concat([header, chunk]).subarray(0, 8);
-            });
-            entry.once('end', () => {
-              try {
-                assertAppleDoubleHeader(header, name);
-                finish();
-              } catch (error) {
-                finish(error);
-              }
-            });
-            entry.once('error', finish);
-          }),
+        assertAppleDoubleHeader(
+          Buffer.from(await entry.bytes()).subarray(0, 8),
+          name,
         );
       } catch (error) {
         fail(error);
       }
     },
   });
-  await Promise.all(metadataValidations);
   if (failure) throw failure;
   assert(
     payloadFiles > 0,

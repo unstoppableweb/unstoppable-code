@@ -8,6 +8,7 @@ import {
   EmptyStateRow,
   ErrorBanner,
   Notice,
+  OverlayScrollArea,
   PageSearchField,
   PageSearchRow,
   SearchEmptyState,
@@ -17,7 +18,18 @@ import {
   SETTINGS_CARD_ROW_CLASS,
   SettingsCard,
   SettingsCardSwitch,
+  type SettingsCardProps,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
+import {
+  RecommendedConnectorPicker,
+  RecommendedConnectorRows,
+} from '../../../capability/project-setup/RecommendedConnectorPicker';
+import {
+  organizationRecommendationsWith,
+  organizationRecommendationRows,
+  recommendationListFull,
+} from '../../../capability/project-setup/recommended-connectors-model';
+import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import {
   CAPABILITY_SETUP_INVALID_ITEM_CODE,
@@ -31,9 +43,14 @@ import {
   type KnownSettingsError,
   type SettingsFailure,
 } from '../../errors';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
 import type {
   CapabilitySetupConnectorRef,
+  CapabilitySetupRecommendedConnectorItem,
+  CapabilitySetupRecommendedConnectorRef,
   CapabilitySetupItemRef,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -104,7 +121,7 @@ function shownKinds(
  * default for every project in the organization, new ones included. Owners
  * and admins change them; members read them. The server decides `canEdit`
  * and re-checks every save. A page search row narrows every card at once by
- * name or description, as the organization's other searched lists do.
+ * name, description or sharer, as the organization's other searched lists do.
  */
 export function ProjectDefaultsSection({
   detail,
@@ -154,6 +171,7 @@ export function ProjectDefaultsSection({
           candidates: result.candidates,
           canEdit: result.canEdit,
           connectors: result.connectors ?? null,
+          recommendedConnectors: result.recommendedConnectors,
         });
         setLoadError(null);
         setStale(false);
@@ -177,12 +195,13 @@ export function ProjectDefaultsSection({
     write: {
       readonly items: CapabilitySetupItemRef[];
       readonly connectors?: CapabilitySetupConnectorRef[];
+      readonly recommendedConnectors?: CapabilitySetupRecommendedConnectorRef[];
     },
   ): Promise<void> => {
-    if (state === null || pending !== null) return;
+    if (state === null || pending !== null || stale || !state.canEdit) return;
     setPending({ key, on });
     setSaveError(null);
-    const readAt = generation.current;
+    const readAt = ++generation.current;
     try {
       const saved = await client.write(
         'organization.settings.projectDefaults.update',
@@ -193,13 +212,15 @@ export function ProjectDefaultsSection({
           idempotencyKey: crypto.randomUUID(),
         },
       );
-      if (readAt === generation.current)
+      if (readAt === generation.current) {
         setState((previous) =>
           previous === null
             ? previous
             : {
                 ...previous,
                 revision: saved.revision,
+                recommendedConnectors:
+                  saved.recommendedConnectors ?? previous.recommendedConnectors,
                 items: saved.items,
                 connectors:
                   previous.connectors === null || !saved.connectors
@@ -207,6 +228,10 @@ export function ProjectDefaultsSection({
                     : { ...previous.connectors, items: saved.connectors.items },
               },
         );
+        // Refresh candidates and attribution from the read endpoint after a
+        // successful save; update outcomes intentionally omit attribution.
+        reload();
+      }
     } catch (error) {
       setSaveError(
         errorCopy.actionFailure(error, {
@@ -385,9 +410,27 @@ export function ProjectDefaultsSection({
           )}
         </div>
       )}
-      {state.connectors !== null && (
+      {(state.connectors !== null ||
+        state.recommendedConnectors !== undefined) && (
         <ProjectDefaultConnectorsCard
-          rows={projectDefaultConnectorRows(state.connectors).map((row) =>
+          client={client}
+          orgId={orgId}
+          canEdit={state.canEdit}
+          recommendations={state.recommendedConnectors?.items ?? []}
+          canRecommend={state.recommendedConnectors !== undefined}
+          onRecommendationChange={(ref, on) =>
+            void save(`recommended:${ref.serverKey}`, on, {
+              items: availableDefaultRefs(state.items),
+              recommendedConnectors: organizationRecommendationsWith(
+                state.recommendedConnectors?.items ?? [],
+                ref,
+                on,
+              ),
+            })
+          }
+          rows={projectDefaultConnectorRows(
+            state.connectors ?? { items: [], candidates: [] },
+          ).map((row) =>
             pending?.key === row.key ? { ...row, isDefault: pending.on } : row,
           )}
           disabled={busy}
@@ -408,14 +451,29 @@ function ProjectDefaultConnectorsCard({
   disabled,
   pendingKey,
   onToggle,
+  client,
+  orgId,
+  recommendations,
+  canRecommend,
+  canEdit,
+  onRecommendationChange,
 }: {
+  client: AccountOrganizationSettingsClient;
+  orgId: string;
+  recommendations: readonly CapabilitySetupRecommendedConnectorItem[];
+  canRecommend: boolean;
+  canEdit: boolean;
+  onRecommendationChange: (
+    ref: CapabilitySetupRecommendedConnectorRef,
+    on: boolean,
+  ) => void;
   rows: readonly ProjectDefaultConnectorRow[];
   disabled: boolean;
   pendingKey: string | null;
   onToggle: (row: ProjectDefaultConnectorRow, on: boolean) => void;
 }): JSX.Element {
   return (
-    <SettingsCard
+    <ScrollableProjectDefaultsCard
       title="Connectors"
       subtitle="A connector that is on is in every project, including new ones. Only people added to a project can use it there."
       testId="organization-project-defaults-connectors"
@@ -439,14 +497,27 @@ function ProjectDefaultConnectorsCard({
                 >
                   {row.name}
                 </p>
+                {/* Who the service sees acting. A person is the usual case, so
+                    only a bot is marked. */}
+                {row.available && row.identityKind === 'bot' && (
+                  <Badge>Bot</Badge>
+                )}
                 {!row.available && <Badge>Unavailable</Badge>}
                 {row.needsSignIn && <Badge tone="warning">Needs sign-in</Badge>}
               </div>
-              {!row.available && (
+              {!row.available ? (
                 <p className="text-xs text-pretty fg-secondary">
                   It was deleted from the organization.
                 </p>
-              )}
+              ) : row.connectedBy !== null ? (
+                <p
+                  className="text-xs text-pretty fg-tertiary"
+                  data-testid={`organization-project-default-connected-by-${row.key}`}
+                >
+                  Connected by{' '}
+                  <span className={REPLAY_BLOCK_CLASS}>{row.connectedBy}</span>
+                </p>
+              ) : null}
             </div>
             <SettingsCardSwitch
               checked={row.isDefault}
@@ -459,7 +530,29 @@ function ProjectDefaultConnectorsCard({
           </div>
         ))
       )}
-    </SettingsCard>
+      <RecommendedConnectorRows
+        rows={organizationRecommendationRows(recommendations)}
+        organizationDefaults
+        canEdit={canEdit}
+        disabled={disabled}
+        onChange={(row, on) => onRecommendationChange(row.ref, on)}
+      />
+      <RecommendedConnectorPicker
+        key={orgId}
+        client={client}
+        scope={{ kind: 'organization', organizationId: orgId }}
+        // Each organization connection already has its own switch above.
+        connections={[]}
+        canEditConnections={false}
+        canEditRecommendations={canEdit && canRecommend}
+        excluded={recommendations.map((item) => item.ref)}
+        atLimit={recommendationListFull(
+          recommendations.map((item) => item.ref),
+        )}
+        disabled={disabled}
+        onAddRecommendation={(item) => onRecommendationChange(item.ref, true)}
+      />
+    </ScrollableProjectDefaultsCard>
   );
 }
 
@@ -510,7 +603,7 @@ function ProjectDefaultsCard({
 }): JSX.Element {
   const copy = CARD_COPY[kind];
   return (
-    <SettingsCard
+    <ScrollableProjectDefaultsCard
       title={copy.title}
       subtitle={copy.subtitle}
       testId={`organization-project-defaults-${kind}s`}
@@ -531,6 +624,25 @@ function ProjectDefaultsCard({
           />
         ))
       )}
+    </ScrollableProjectDefaultsCard>
+  );
+}
+
+function ScrollableProjectDefaultsCard({
+  children,
+  title,
+  ...card
+}: SettingsCardProps & { title: string }): JSX.Element {
+  return (
+    <SettingsCard {...card} title={title}>
+      <OverlayScrollArea
+        className="-mx-4 max-h-88"
+        contentClassName="px-4"
+        edgeFadeSize={24}
+        keyboardScrollLabel={title}
+      >
+        {children}
+      </OverlayScrollArea>
     </SettingsCard>
   );
 }
@@ -567,11 +679,24 @@ function ProjectDefaultRowView({
           <p className="text-xs text-pretty fg-secondary">
             It was deleted or is no longer shared with this organization.
           </p>
-        ) : row.description !== null ? (
-          <p className="line-clamp-2 text-xs text-pretty fg-secondary">
-            {row.description}
-          </p>
-        ) : null}
+        ) : (
+          <>
+            {row.description !== null && (
+              <p className="line-clamp-2 text-xs text-pretty fg-secondary">
+                {row.description}
+              </p>
+            )}
+            {row.sharedBy !== null && (
+              <p
+                className="text-xs text-pretty fg-tertiary"
+                data-testid={`organization-project-default-shared-by-${testKey}`}
+              >
+                Shared by{' '}
+                <span className={REPLAY_BLOCK_CLASS}>{row.sharedBy}</span>
+              </p>
+            )}
+          </>
+        )}
       </div>
       <SettingsCardSwitch
         checked={row.isDefault}
@@ -598,18 +723,21 @@ const SAMPLE_STATE: ProjectDefaultsState = {
       ref: { kind: 'skill', id: 'sample-skill-1' },
       name: 'Sample skill',
       description: 'What the skill does, in a sentence.',
+      sharedBy: { name: 'Alex Morgan' },
       available: true,
     },
     {
       ref: { kind: 'skill', id: 'sample-skill-2' },
       name: 'Another skill',
       description: 'What the skill does, in a sentence.',
+      sharedBy: { name: 'Alex Morgan' },
       available: true,
     },
     {
       ref: { kind: 'plugin', id: 'sample-plugin-1' },
       name: 'Sample plugin',
       description: 'What the plugin does, in a sentence.',
+      sharedBy: { name: 'Alex Morgan' },
       available: true,
     },
   ],

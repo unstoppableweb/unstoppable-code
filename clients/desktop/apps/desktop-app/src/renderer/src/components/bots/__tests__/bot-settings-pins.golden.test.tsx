@@ -179,19 +179,31 @@ describe('Bot settings show the pin and sidebar choice and only turn it off (CAN
     container.remove();
   });
 
-  function show(enabled: boolean | null, onTurnOff: () => void): HTMLElement {
+  function show(
+    enabled: boolean | null,
+    onTurnOff: (scope: string) => void,
+    scope = 'placement',
+  ): HTMLElement {
     act(() => {
       root.render(
         <BotProposalAutoApplySetting
-          enabled={enabled}
-          saving={false}
-          failed={false}
+          enabled={
+            enabled === null
+              ? null
+              : {
+                  placement: enabled,
+                  instructions: enabled,
+                  details: false,
+                }
+          }
+          saving={null}
+          failed={null}
           onTurnOff={onTurnOff}
         />,
       );
     });
     const control = container.querySelector<HTMLElement>(
-      '[data-testid="bot-settings-proposal-auto-apply"]',
+      `[data-testid="bot-settings-proposal-auto-apply-${scope}"]`,
     );
     if (control === null) throw new Error('no switch');
     return control;
@@ -211,6 +223,28 @@ describe('Bot settings show the pin and sidebar choice and only turn it off (CAN
       on.click();
     });
     expect(turnOff).toHaveBeenCalledTimes(1);
+    expect(turnOff).toHaveBeenLastCalledWith('placement');
+
+    // CAN-8925: each kind has its own row; instructions turn off alone.
+    const instructions = show(true, turnOff, 'instructions');
+    expect(container.textContent).toContain(
+      'Apply instruction changes without asking',
+    );
+    expect(container.textContent).toContain(
+      'Apply name, description and avatar changes without asking',
+    );
+    expect(
+      container
+        .querySelector(
+          '[data-testid="bot-settings-proposal-auto-apply-details"]',
+        )
+        ?.getAttribute('aria-checked'),
+    ).toBe('false');
+    act(() => {
+      instructions.click();
+    });
+    expect(turnOff).toHaveBeenCalledTimes(2);
+    expect(turnOff).toHaveBeenLastCalledWith('instructions');
 
     const off = show(false, turnOff);
     expect(off.getAttribute('aria-checked')).toBe('false');
@@ -221,6 +255,6 @@ describe('Bot settings show the pin and sidebar choice and only turn it off (CAN
     act(() => {
       off.click();
     });
-    expect(turnOff).toHaveBeenCalledTimes(1);
+    expect(turnOff).toHaveBeenCalledTimes(2);
   });
 });

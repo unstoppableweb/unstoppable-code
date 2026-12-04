@@ -398,6 +398,7 @@ const USAGE_LIMIT = {
   type: 'token',
   provider: 'token',
   resetsAt: 'number',
+  detectedAt: 'timestamp',
 } as const satisfies Census<AiCreditsUsageLimitEventData>;
 
 const NO_BILLING_SOURCE = {

@@ -58,7 +58,10 @@ import {
   pruneClosedChatNotice,
   withCommandFailedNotice,
 } from '../chat-state-notices';
+import { canonicalTurnStateFor } from '../turn-confirmation';
 import {
+  CHAT_PLAN_APPROVE_FAILED_TITLE,
+  CHAT_PLAN_START_FAILED_TITLE,
   CHAT_READ_STATE_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
   CHAT_STATE_UNCONFIRMED_NOTICE,
@@ -312,6 +315,27 @@ export function rollbackOptimisticTabClose(
   if (removed) getController().forceRefresh(projectId, worktreeId);
 }
 
+/**
+ * A chat's plan approval failure goes once a turn runs on it, whatever
+ * started it (CAN-8569): the work the notice asked for is under way.
+ */
+function withoutApprovalNoticeOnTurn(
+  notices: ChatState['chatStateNotices'],
+  key: string,
+  runtimes: ChatState['runtimeByChatId'],
+): ChatState['chatStateNotices'] {
+  const notice = notices[key];
+  if (
+    notice?.chatId === undefined ||
+    (notice.title !== CHAT_PLAN_APPROVE_FAILED_TITLE &&
+      notice.title !== CHAT_PLAN_START_FAILED_TITLE) ||
+    canonicalTurnStateFor(runtimes[notice.chatId]) !== 'active'
+  )
+    return notices;
+  const rest = { ...notices };
+  delete rest[key];
+  return rest;
+}
 function enqueuePendingUnread(
   projectId: string,
   worktreeId: string,
@@ -887,7 +911,15 @@ function installSnapshotIntoStore(
               message: snapshot.recoveryError,
             },
           }
-        : pruneClosedChatNotice(current.chatStateNotices, key, chatState.tabs),
+        : withoutApprovalNoticeOnTurn(
+            pruneClosedChatNotice(
+              current.chatStateNotices,
+              key,
+              chatState.tabs,
+            ),
+            key,
+            runtimeByChatId,
+          ),
     };
   });
   recoverUntrackedPlanProposals(projectId, worktreeId);
@@ -1051,10 +1083,14 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
       runtimeByChatId: next.runtimeByChatId,
       pendingQuestions: next.pendingQuestions,
       unreadWorktreeKeys,
-      chatStateNotices: pruneClosedChatNotice(
-        current.chatStateNotices,
+      chatStateNotices: withoutApprovalNoticeOnTurn(
+        pruneClosedChatNotice(
+          current.chatStateNotices,
+          key,
+          next.chatState.tabs,
+        ),
         key,
-        next.chatState.tabs,
+        next.runtimeByChatId,
       ),
     };
   });

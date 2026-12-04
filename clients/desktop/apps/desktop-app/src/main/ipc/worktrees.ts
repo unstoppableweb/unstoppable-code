@@ -181,8 +181,16 @@ export function registerWorktreeHandlers(
       Pick<DesktopCanopyDispatcher, 'instruction'>;
     resolveCaller: DesktopIpcCallerResolver;
     daemonGitRoute?: () => DaemonGitRoute;
+    /** A window's branch writes' dispatcher (CAN-4731); in process without it. */
+    gitWriteDispatcher?: (
+      event: Parameters<DesktopIpcCallerResolver>[0],
+    ) => WorkerGitWriteDispatcher;
   },
 ): void {
+  const branchWrites = (
+    event: Parameters<DesktopIpcCallerResolver>[0],
+  ): WorkerGitWriteDispatcher =>
+    runtime.gitWriteDispatcher?.(event) ?? runtime.dispatcher;
   const guardedCommands = (
     event: Parameters<DesktopIpcCallerResolver>[0],
   ): ProjectedWorkspaceGuardedCommands =>
@@ -659,7 +667,7 @@ export function registerWorktreeHandlers(
         }).renameBranch(target, () =>
           renameWorktreeBranch(
             { source: 'desktop', ...target },
-            worktreeBranchRenameGit(runtime.dispatcher, () =>
+            worktreeBranchRenameGit(branchWrites(event), () =>
               runtime.resolveCaller(event),
             ),
           ),
@@ -706,7 +714,7 @@ export function registerWorktreeHandlers(
       request: SwitchBranchRequest,
     ): Promise<SwitchBranchResponse> => {
       const response = await switchWorktreeBranch(
-        runtime.dispatcher,
+        branchWrites(event),
         () => runtime.resolveCaller(event),
         request,
         usesExactWorktreeBaseCatalogue(event.sender),
@@ -724,7 +732,7 @@ export function registerWorktreeHandlers(
       request: CreateBranchRequest,
     ): Promise<CreateBranchResponse> => {
       const response = await createWorktreeBranch(
-        runtime.dispatcher,
+        branchWrites(event),
         () => runtime.resolveCaller(event),
         request,
       );

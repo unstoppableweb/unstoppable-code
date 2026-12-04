@@ -4,6 +4,7 @@ import { isSharedConnectionWriteList } from '@canopy/desktop-shared/lib/automati
 import {
   TrackedPlanImplementationInputSchema,
   ChatPlanReviewApprovalSchema,
+  isDeliveryEditToken,
   isSendWhileRunning,
   parseChatAgentSentInfo,
   STEER_TURN_ID_MAX_LENGTH,
@@ -81,6 +82,8 @@ import {
 import { isCodexContextWindowSetting } from '@canopy/execution-engine/lib/codex-context-window';
 import { isChatTabPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { registerIpcHandler } from './register';
+import { serveChatAttachmentPreview } from './chat-attachment-preview-ipc';
+import type { RemoteControlAttachmentPreviewReply } from '@canopy/protocol/remote-control/attachment-preview';
 import {
   createChatCommandDispatchOptions,
   dispatchChatCommandForLegacyIpc,
@@ -90,6 +93,7 @@ import {
   remoteBridgeCommitGuard,
   remoteBridgeHoldOwner,
   remoteBridgeIsOneWindow,
+  resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
 import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
 import {
@@ -736,6 +740,7 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'rowRevision',
     'action',
     'text',
+    'editToken',
   ]),
   'chat.answer_question': new Set(['type', 'chatId', 'questionId', 'answers']),
   'chat.dismiss_question': new Set(['type', 'chatId', 'questionId']),
@@ -1402,6 +1407,12 @@ function validateCommand(
       failInvalidRequest('Unknown input delivery action.');
     if (command.text !== undefined && typeof command.text !== 'string')
       failInvalidRequest('command.text must be text.');
+    // Invalid input, not a stale refusal; the value never reaches a message.
+    if (
+      command.editToken !== undefined &&
+      !isDeliveryEditToken(command.editToken)
+    )
+      failInvalidRequest('command.editToken must be a UUID.');
   }
   if (commandType === 'chat.close_tabs') {
     if (!Array.isArray(command.targets) || command.targets.length === 0) {
@@ -3538,6 +3549,40 @@ export function registerChatStateHandlers(
   registerIpcHandler<[unknown], RemoteControlTranscriptReadReply>(
     IPC_CHANNELS.chatReadDelegationBlocks,
     delegationRead('blocks'),
+  );
+  // A paired phone's attachment pictures (PM 262), for a tracked Remote
+  // Control bridge only: the local renderer reads its own previews through
+  // `file:read-preview`, and any sender that is not a paired controller's
+  // bridge is refused before the request is looked at.
+  registerIpcHandler<[unknown], RemoteControlAttachmentPreviewReply>(
+    IPC_CHANNELS.chatReadAttachmentPreview,
+    async (event, value) => {
+      const peer = resolveRemoteBridgeSender(event.sender);
+      const stillAllowed = remoteBridgeCommitGuard(event.sender);
+      if (peer === null || stillAllowed === undefined)
+        return { ok: false, reason: 'refused' };
+      // Aborted when this handler set is removed or the calling window (a
+      // controller's bridge, destroyed when its session ends) goes away.
+      const controller = new AbortController();
+      const cancel = (): void => controller.abort();
+      activeDelegationReads.add(controller);
+      event.sender.once('destroyed', cancel);
+      try {
+        return await serveChatAttachmentPreview(
+          value,
+          (params, signal) =>
+            runtime.dispatcher.query(
+              'core.chat.attachmentPreview.read',
+              params,
+              { caller: runtime.resolveCaller(event), signal },
+            ),
+          { bridge: { peer, stillAllowed }, signal: controller.signal },
+        );
+      } finally {
+        event.sender.removeListener('destroyed', cancel);
+        activeDelegationReads.delete(controller);
+      }
+    },
   );
   // Interface projection policy (cadence and per-window routing) for this
   // legacy push only; the stream and its other clients are unchanged.

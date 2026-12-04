@@ -1,6 +1,7 @@
 import {
   accountMcpAccountName,
   isDefaultAccountMcpConnection,
+  withPersonalMcpAccount,
   type AccountMcpConnection,
   type McpServerIndexEntry,
 } from '@canopy/protocol/mcp-servers';
@@ -253,9 +254,10 @@ export function withoutMcpServerRef<
  * connector's other accounts (CAN-6229): a project or chat that picks an
  * account uses that one, not two at once. `otherAccountConfigIds` are the
  * configurations of the person's other accounts of `ref.serverId`; a
- * connector held once passes none and this is {@link withMcpServerRef}. A
- * stored `default` ref of the connector goes too, since it reaches the
- * default account. The same object comes back when nothing changes.
+ * connector held once passes none and this is {@link withMcpServerRef}. One
+ * implementation with desktop main's guarded add
+ * (`withPersonalMcpAccount`), which never touches an organization's
+ * connection. The same object comes back when nothing changes.
  */
 export function withMcpServerAccount<
   T extends { mcpServerRefs?: readonly McpServerSelectionRef[] },
@@ -264,20 +266,7 @@ export function withMcpServerAccount<
   ref: McpServerSelectionRef,
   otherAccountConfigIds: readonly string[],
 ): T {
-  const others = new Set(
-    otherAccountConfigIds.filter((configId) => configId !== ref.configId),
-  );
-  // A connector held more than once also drops a stored `default` ref: with
-  // no account under that config it stands for the default account, another
-  // account than the one picked.
-  if (others.size > 0 && ref.configId !== 'default') others.add('default');
-  const refs = selections.mcpServerRefs ?? [];
-  const kept = refs.filter(
-    (existing): boolean =>
-      existing.serverId !== ref.serverId || !others.has(existing.configId),
-  );
-  if (kept.length === refs.length) return withMcpServerRef(selections, ref);
-  return withMcpServerRef({ ...selections, mcpServerRefs: kept }, ref);
+  return withPersonalMcpAccount(selections, ref, otherAccountConfigIds);
 }
 
 /**

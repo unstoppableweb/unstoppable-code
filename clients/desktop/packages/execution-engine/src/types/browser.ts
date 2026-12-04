@@ -16,6 +16,7 @@
 // Core types
 // ---------------------------------------------------------------------------
 
+import { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
 import type {
   BrowserProfileBinding,
   BrowserProfileSelection,
@@ -253,7 +254,7 @@ export interface BrowserCreateRequest {
 
 /** App-owned, transient sign-in views. Never restored as workspace browsers. */
 export const MCP_OAUTH_BROWSER_SCOPE = {
-  projectId: 'app-oauth',
+  projectId: APP_SCOPE_PROJECT_IDS.appOAuth,
   worktreeId: 'mcp',
 } as const;
 
@@ -265,6 +266,18 @@ export function isMcpOAuthBrowserScope(
     projectId === MCP_OAUTH_BROWSER_SCOPE.projectId &&
     worktreeId === MCP_OAUTH_BROWSER_SCOPE.worktreeId
   );
+}
+
+/**
+ * A paired computer's preview tabs (CAN-8762): their worktree id is that
+ * computer's device id. They load through its preview proxy, its remote
+ * window hosts them, and they are never saved or given to agents.
+ */
+export const REMOTE_PREVIEW_BROWSER_PROJECT_ID =
+  APP_SCOPE_PROJECT_IDS.remotePreview;
+
+export function isRemotePreviewBrowserScope(projectId: string): boolean {
+  return projectId === REMOTE_PREVIEW_BROWSER_PROJECT_ID;
 }
 
 /** Explicitly selects or clears the saved active browser for one worktree. */
@@ -627,6 +640,43 @@ export interface BrowserAnswerAuthRequestRequest {
   /** For `sign_in`: the user's credentials, passed on and never kept. */
   username?: string;
   password?: string;
+}
+
+/**
+ * A paired computer's local server presented a certificate this computer
+ * doesn't trust, on a preview tab's page (CAN-8745). Held for the person in
+ * that computer's main window, who may trust it until the preview closes.
+ * One shows per computer at a time; agents never see or answer it.
+ */
+export interface BrowserCertificateRequest {
+  id: string;
+  browserId: string;
+  /** The page's origin, `https://localhost:5173`. */
+  origin: string;
+  /** The certificate's SHA-256 fingerprint, colon-separated hex. */
+  fingerprint: string;
+  /** The certificate's subject and issuer common names, as it states them. */
+  subject: string;
+  issuer: string;
+  /** Cancelled then, as Cancel would. */
+  expiresAt: number;
+}
+
+export interface BrowserAnswerCertificateRequestRequest {
+  browserId: string;
+  certificateRequestId: string;
+  answer: 'trust' | 'cancel';
+}
+
+/** What a certificate answer did. */
+export interface BrowserAnswerCertificateRequestResult {
+  /**
+   * `trusted`: the prompting tab reopens, trusting it, and the computer's
+   * other preview tabs close; `limit`: the
+   * preview trusted too many certificates this app run; `stale`: the prompt
+   * had already ended.
+   */
+  outcome: 'trusted' | 'cancelled' | 'limit' | 'unavailable' | 'stale';
 }
 
 export interface BrowserAnswerFileChooserRequest {
@@ -1103,6 +1153,23 @@ export type BrowserEvent = (
   | { type: 'snapshot'; browserId: string; snapshot: BrowserSessionSnapshot }
   | {
       /**
+       * Main opened a paired computer's preview tab (CAN-8744), for a link
+       * clicked in that computer's window, which shows it in its preview dock.
+       */
+      type: 'remote-preview-opened';
+      browserId: string;
+      snapshot: BrowserSessionSnapshot;
+    }
+  | {
+      /**
+       * That computer's preview ended (turned off, revoked, or the session
+       * ended without it); its preview tabs are closing.
+       */
+      type: 'remote-preview-closed';
+      deviceId: string;
+    }
+  | {
+      /**
        * Main is creating a new session for an agent `browser.open` under this
        * pre-allocated id. The renderer places the tab (URL prefilled) right
        * away; `open-requested` follows on success, `destroyed` on failure.
@@ -1197,6 +1264,15 @@ export type BrowserEvent = (
       type: 'print-request';
       browserId: string;
       request: BrowserPrintRequest | null;
+    }
+  | {
+      /**
+       * A paired computer's certificate prompt for its window to show, or
+       * none (`null`) once it ends (CAN-8745).
+       */
+      type: 'remote-preview-certificate';
+      deviceId: string;
+      request: BrowserCertificateRequest | null;
     }
   | {
       /** The browser's pending sign-in opened, or ended (`null`). */
@@ -1608,6 +1684,13 @@ export interface BrowserApi {
   answerAuthRequest(
     request: BrowserAnswerAuthRequestRequest,
   ): Promise<{ ok: boolean }>;
+  /**
+   * The person's answer to a paired computer's certificate prompt, from
+   * that computer's main window only (CAN-8745).
+   */
+  answerCertificateRequest(
+    request: BrowserAnswerCertificateRequestRequest,
+  ): Promise<BrowserAnswerCertificateRequestResult>;
   onEvent(listener: (event: BrowserServiceEvent) => void): () => void;
 }
 export interface BrowserProfileSwitchResult {

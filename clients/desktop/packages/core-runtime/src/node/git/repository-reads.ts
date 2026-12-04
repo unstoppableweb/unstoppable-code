@@ -1,5 +1,6 @@
 import type { GitIgnoreHostFailureCode } from '../filesystem/read-only-directory-inputs';
 import type { GitChangeSetRead } from './change-set';
+import type { GitReviewFingerprintRead } from './review-fingerprint-reads';
 
 /** The conventional default branches, checked in this order. */
 export const GIT_CONVENTIONAL_DEFAULT_BRANCHES = [
@@ -41,6 +42,8 @@ export type GitRepositoryRead =
     }
   /** `rev-parse --is-inside-work-tree` */
   | { readonly kind: 'inside-work-tree' }
+  /** The `core.review.get` fingerprint reads (CAN-8939); macOS and Linux only. */
+  | GitReviewFingerprintRead
   /**
    * The `worker.git.diff.get` change-set reads: the first repository reads
    * that take arguments, which are only `HEAD` and object ids.

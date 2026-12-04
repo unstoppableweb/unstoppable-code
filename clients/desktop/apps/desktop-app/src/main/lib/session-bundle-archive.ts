@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
 import * as tar from 'tar';
 
 const DEFAULT_EXTRACTION_LIMITS = {
@@ -9,41 +8,28 @@ const DEFAULT_EXTRACTION_LIMITS = {
   maxExpandedBytes: 512 * 1024 * 1024,
 } as const;
 
+// Deflate cannot pass about 1032:1, so tar's default of 1000:1 can refuse a
+// gzip export holding a long run of one character. The entry and
+// expanded-size limits bound real entries; this cap only bounds the work of
+// a stream in another format tar detects, such as zstd, which compresses far
+// further.
+const MAX_DECOMPRESSION_RATIO = 4096;
+
 type ExtractionLimits = {
   maxEntries: number;
   maxExpandedBytes: number;
 };
 
-function createArchiveResourceGuard(limits: ExtractionLimits): {
-  guardEntry: (entry: tar.ReadEntry) => void;
-  guardIgnoredEntry: (entry: tar.ReadEntry) => void;
-  guardMetadata: (metadata: string) => void;
-} {
+function createArchiveResourceGuard(
+  limits: ExtractionLimits,
+): (entry: tar.ReadEntry, parsedBytes?: number) => void {
   let entryCount = 0;
   let expandedBytes = 0;
 
-  const countRecord = (size: number, description: string): void => {
-    entryCount += 1;
-    if (entryCount > limits.maxEntries) {
-      throw new Error(
-        `Session bundle archive exceeds the ${limits.maxEntries} entry limit.`,
-      );
-    }
-
-    if (!Number.isSafeInteger(size) || size < 0) {
-      throw new Error(
-        `Session bundle archive contains an invalid ${description} size.`,
-      );
-    }
-    expandedBytes += size;
-    if (expandedBytes > limits.maxExpandedBytes) {
-      throw new Error(
-        `Session bundle archive exceeds the ${limits.maxExpandedBytes} byte expanded-size limit.`,
-      );
-    }
-  };
-
-  const guardEntry = (entry: tar.ReadEntry): void => {
+  // tar does not surface PAX and GNU long-name records as entries. The
+  // validation pass passes the parser offset, which counts those records and
+  // skipped bodies, so they stay inside the expanded-size limit.
+  return (entry, parsedBytes = 0): void => {
     if (entry.type === 'Link' || entry.type === 'SymbolicLink') {
       const linkType = entry.type === 'Link' ? 'hard link' : 'symbolic link';
       throw new Error(
@@ -51,64 +37,77 @@ function createArchiveResourceGuard(limits: ExtractionLimits): {
       );
     }
 
-    countRecord(entry.size, `entry (${entry.path})`);
-  };
+    entryCount += 1;
+    if (entryCount > limits.maxEntries) {
+      throw new Error(
+        `Session bundle archive exceeds the ${limits.maxEntries} entry limit.`,
+      );
+    }
 
-  return {
-    guardEntry,
-    guardIgnoredEntry: (entry): void => {
-      if (entry.meta) {
-        countRecord(entry.size, 'metadata record');
-        return;
-      }
-      guardEntry(entry);
-    },
-    guardMetadata: (metadata): void => {
-      countRecord(Buffer.byteLength(metadata), 'metadata record');
-    },
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0) {
+      throw new Error(
+        `Session bundle archive contains an invalid entry (${entry.path}) size.`,
+      );
+    }
+    expandedBytes += entry.size;
+    if (
+      Math.max(expandedBytes, parsedBytes + entry.size) >
+      limits.maxExpandedBytes
+    ) {
+      throw new Error(
+        `Session bundle archive exceeds the ${limits.maxExpandedBytes} byte expanded-size limit.`,
+      );
+    }
   };
 }
 
-async function readArchiveWithGuard(
+async function validateArchive(
   gzPath: string,
-  reader: tar.Parser,
   limits: ExtractionLimits,
-  resumeEntries: boolean,
 ): Promise<void> {
-  const { guardEntry, guardIgnoredEntry, guardMetadata } =
-    createArchiveResourceGuard(limits);
-  reader.on('entry', (entry: tar.ReadEntry) => {
-    try {
-      guardEntry(entry);
-    } catch (error) {
-      reader.abort(
-        error instanceof Error ? error : new Error('Invalid session bundle'),
-      );
-      return;
-    }
-    if (resumeEntries) {
-      entry.resume();
-    }
+  const guardEntry = createArchiveResourceGuard(limits);
+  const reader = new tar.TarReader(createReadStream(gzPath), {
+    strict: true,
+    maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
   });
-  reader.on('meta', (metadata: string) => {
-    try {
-      guardMetadata(metadata);
-    } catch (error) {
-      reader.abort(
-        error instanceof Error ? error : new Error('Invalid session bundle'),
+  // The parser offset counts every block it consumed: headers, entry bodies,
+  // metadata and ignored records, and the end-of-archive block. Each record
+  // starts with one header block, so the blocks outside yielded entry bodies
+  // bound the record count, including the records the reader never yields.
+  let bodyBlocks = 0;
+  const guardRecords = (endBlocks: number): void => {
+    const parsedBytes = reader.parser.offset;
+    if (parsedBytes > limits.maxExpandedBytes) {
+      throw new Error(
+        `Session bundle archive exceeds the ${limits.maxExpandedBytes} byte expanded-size limit.`,
       );
     }
-  });
-  reader.on('ignoredEntry', (entry: tar.ReadEntry) => {
-    try {
-      guardIgnoredEntry(entry);
-    } catch (error) {
-      reader.abort(
-        error instanceof Error ? error : new Error('Invalid session bundle'),
+    if (parsedBytes / 512 - bodyBlocks - endBlocks > limits.maxEntries) {
+      throw new Error(
+        `Session bundle archive exceeds the ${limits.maxEntries} entry limit.`,
       );
     }
-  });
-  await pipeline(createReadStream(gzPath), reader);
+  };
+  // Iterating the reader would parse every metadata record before the next
+  // entry. poll() parses only the input already read, and fill() reads one
+  // chunk of at most 64 KiB, so checking after each step stops the read
+  // within one chunk of a limit.
+  try {
+    for (;;) {
+      const entry = reader.poll();
+      if (entry) {
+        guardEntry(entry, reader.parser.offset);
+        guardRecords(0);
+        bodyBlocks += Math.ceil(entry.size / 512);
+        continue;
+      }
+      guardRecords(1);
+      if (entry === null) break;
+      await reader.fill();
+    }
+  } finally {
+    await reader.return();
+  }
 }
 
 export async function packSessionBundle(
@@ -144,22 +143,16 @@ export async function unpackSessionBundle(
   // Validate the complete archive before writing any attacker-controlled data
   // to disk. The extraction pass repeats the guard so a changed archive cannot
   // bypass the limits between validation and extraction.
-  await readArchiveWithGuard(
-    gzPath,
-    new tar.Parser({
-      strict: true,
-    }),
-    limits,
-    true,
-  );
-  await readArchiveWithGuard(
-    gzPath,
-    new tar.Unpack({
-      strict: true,
-      preservePaths: false,
-      cwd: destDir,
-    }),
-    limits,
-    false,
-  );
+  await validateArchive(gzPath, limits);
+  const guardEntry = createArchiveResourceGuard(limits);
+  await tar.extract({
+    file: gzPath,
+    cwd: destDir,
+    strict: true,
+    maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
+    preservePaths: false,
+    onEntry: (entry) => {
+      guardEntry(entry);
+    },
+  });
 }

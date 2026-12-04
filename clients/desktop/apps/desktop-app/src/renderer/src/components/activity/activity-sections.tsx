@@ -407,7 +407,9 @@ export const ACTIVITY_SECTIONS: readonly ActivitySectionDefinition[] = [
     id: 'summary',
     title: 'Summary',
     icon: <SummaryIcon />,
-    render: (): JSX.Element => <SummarySection />,
+    render: (props: ActivitySectionRenderProps): JSX.Element => (
+      <SummarySection {...props} />
+    ),
   },
   {
     id: 'changed-files',

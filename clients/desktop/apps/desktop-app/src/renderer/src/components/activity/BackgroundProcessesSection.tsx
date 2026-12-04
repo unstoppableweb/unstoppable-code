@@ -9,6 +9,8 @@ import {
 } from '@canopy/ui-app';
 import { backgroundProcessToTask } from '@/lib/background-tasks';
 import { useBackgroundTaskActions } from './useBackgroundTaskActions';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { usePairedActivityReads } from './usePairedActivityReads';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { useEarlyAccessTitle } from '@/lib/earlyAccessTitles';
@@ -18,11 +20,27 @@ import {
   selectedBackgroundProcessTaskId,
 } from '@/lib/current-ui-state/backgroundProcessesUiState';
 
+/**
+ * A paired task's processes come from its transcripts only, so their counts
+ * would claim too much: its computer's live status doesn't reach these rows
+ * yet, and an older computer serves none (CAN-7777, CAN-8856).
+ */
+const PAIRED_HEADER_CHROME = {
+  update: { subtitle: 'Update needed', collapsedIconColor: 'muted' },
+  transcript: {
+    subtitle: 'Live status not available yet',
+    collapsedIconColor: 'muted',
+  },
+} as const;
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function useBackgroundProcessesHeaderChrome(
   processes: readonly BackgroundProcess[],
+  projectId: string,
 ): { subtitle: string; collapsedIconColor: CollapsedIconColor } {
-  return backgroundTasksHeaderChrome(processes);
+  const reads = usePairedActivityReads(projectId);
+  if (reads === 'local') return backgroundTasksHeaderChrome(processes);
+  return PAIRED_HEADER_CHROME[reads === 'update' ? 'update' : 'transcript'];
 }
 
 /** Owns the `chat.backgroundProcesses` App Advisor slice while the section body is mounted. */
@@ -109,7 +127,8 @@ export function BackgroundProcessesSection({
   worktreeId: string;
   processes: BackgroundProcess[];
 }): JSX.Element {
-  const headerChrome = useBackgroundProcessesHeaderChrome(processes);
+  const headerChrome = useBackgroundProcessesHeaderChrome(processes, projectId);
+  const needsUpdate = usePairedActivityReads(projectId) === 'update';
   const title = useEarlyAccessTitle('Agent Background Processes');
   const model = useBackgroundProcessesSectionHostModel({
     projectId,
@@ -123,8 +142,14 @@ export function BackgroundProcessesSection({
       subtitle={headerChrome.subtitle}
       collapsedIconColor={headerChrome.collapsedIconColor}
     >
-      <BackgroundTasksList tasks={model.tasks} actions={model.actions} />
-      {model.supplementaryContent}
+      {needsUpdate ? (
+        <PairedActivityUpdateNotice projectId={projectId} />
+      ) : (
+        <>
+          <BackgroundTasksList tasks={model.tasks} actions={model.actions} />
+          {model.supplementaryContent}
+        </>
+      )}
     </ActivitySection>
   );
 }

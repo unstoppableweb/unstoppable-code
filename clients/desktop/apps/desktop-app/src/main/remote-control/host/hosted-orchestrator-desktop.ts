@@ -657,33 +657,6 @@ export async function readChatTurnStatus(
 }
 
 /**
- * Where one Orchestrator turn stands, read from the named Work Entry's chat
- * state: the turn a voice call's handoff started, which the phone sent with
- * the handoff ID as its `userMessageId`. Read-only.
- */
-export async function readOrchestratorTurnStatus(
-  port: HostedOrchestratorChatReads,
-  request: {
-    readonly entryId: string;
-    readonly chatId: string;
-    readonly userMessageId: string;
-  },
-): Promise<HostedSlackTurnStatus['state']> {
-  const state = await port.getState({
-    projectId: APP_ADVISOR_PROJECT_ID,
-    worktreeId: request.entryId,
-  });
-  const status = await turnStatusIn(
-    port,
-    state,
-    request.entryId,
-    request.chatId,
-    request.userMessageId,
-  );
-  return status?.state ?? 'not_found';
-}
-
-/**
  * Where the turn a Slack message started stands, read from its tab
  * in the Slack conversations entry, or in an earlier one the person deleted
  * since (CAN-7604). Only a Slack session reads it.

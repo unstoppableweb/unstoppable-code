@@ -13,6 +13,11 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { McpServerRef } from '@canopy/execution-engine/types/mcp-servers';
 import {
+  selectsPersonalMcpAccount,
+  withPersonalMcpAccount,
+} from '@canopy/protocol/mcp-servers';
+import { hasLegacyAccountMcpRefs } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
   rewriteMcpSelections,
   rewriteMcpTombstones,
   type McpServerRefMatcher,
@@ -78,6 +83,8 @@ export type WorkspacePluginsSource =
   | 'project_settings'
   /** `recommended-plugins:apply`. */
   | 'recommended_plugins'
+  /** `workspace:add-mcp-account`: Needs you's Use here (CAN-8460). */
+  | 'recommended_connectors'
   /** `mcp-servers:rewrite-refs`. */
   | 'mcp_server_move'
   /** `plugins:removeMarketplace` and `portal.marketplace.remove`. */
@@ -129,12 +136,34 @@ export type WorkspacePluginsChange =
   | {
       kind: 'removeSelections';
       selections: readonly RecommendedPluginSelection[];
+    }
+  /**
+   * Add one of the person's own accounts of a connector and drop their other
+   * accounts of it (CAN-6229), never an organization's connection. With
+   * `onlyIfNoneSelected`, defaults that already pick one of their accounts of
+   * the server are left as they are (CAN-8460): the check reads the manifest
+   * inside the write queue, so every attempt and stale-file retry rechecks.
+   */
+  | {
+      kind: 'addMcpAccount';
+      ref: { readonly serverId: string; readonly configId: string };
+      replaceConfigIds: readonly string[];
+      onlyIfNoneSelected: boolean;
+      /**
+       * The organization project the caller read the recommendation for; a
+       * workspace bound to another owner since is skipped. Without a
+       * project, no desktop workspace matches: each is bound to one.
+       */
+      expectedOwner?: {
+        readonly organizationId: string;
+        readonly projectId?: string;
+      };
     };
 
 /** The user changes, which take an optional revision and key. */
 export type WorkspacePluginsUserChange = Extract<
   WorkspacePluginsChange,
-  { kind: 'setDefaults' | 'selectRecommended' }
+  { kind: 'setDefaults' | 'selectRecommended' | 'addMcpAccount' }
 >;
 
 export interface WorkspacePluginsUpdateRequest {
@@ -183,6 +212,11 @@ export interface WorkspacePluginsUpdateOutcome {
   defaultPluginSelections?: ChatTabPluginSelections;
   /** The recommendation opt-outs after the change, sorted; absent likewise. */
   recommendedPluginOptOutKeys?: string[];
+  /**
+   * An `addMcpAccount` with `onlyIfNoneSelected` found one of the person's
+   * accounts of the server already selected and wrote nothing.
+   */
+  skipped?: 'alreadySelected' | 'ownerChanged' | 'unresolvedSelection';
 }
 
 const outcomeSchema = z.object({
@@ -190,6 +224,9 @@ const outcomeSchema = z.object({
   written: z.boolean(),
   defaultPluginSelections: z.unknown().optional(),
   recommendedPluginOptOutKeys: z.array(z.string()).optional(),
+  skipped: z
+    .enum(['alreadySelected', 'ownerChanged', 'unresolvedSelection'])
+    .optional(),
 });
 
 /**
@@ -451,7 +488,65 @@ function applyChange(
       return replaceMcpServerRefs(config, change);
     case 'removeSelections':
       return removeSelections(config, change);
+    case 'addMcpAccount':
+      return addMcpAccount(config, change);
   }
+}
+
+/**
+ * Why an `addMcpAccount` leaves the manifest as it is: the workspace is no
+ * longer the organization project it was read for, or (with
+ * `onlyIfNoneSelected`) it already picks one of the person's accounts of the
+ * server. Null when it applies.
+ */
+function skipsAddMcpAccount(
+  config: WorkspaceConfigFile,
+  change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
+): 'alreadySelected' | 'ownerChanged' | 'unresolvedSelection' | null {
+  if (change.kind !== 'addMcpAccount') return null;
+  const expected = change.expectedOwner;
+  if (
+    expected !== undefined &&
+    (config.owner?.type !== 'organization' ||
+      config.owner.organizationId.toLowerCase() !==
+        expected.organizationId.toLowerCase() ||
+      config.owner.projectId !== expected.projectId)
+  )
+    return 'ownerChanged';
+  if (!change.onlyIfNoneSelected) return null;
+  if (
+    selectsPersonalMcpAccount(
+      config.defaultPluginSelections,
+      change.ref.serverId,
+    )
+  )
+    return 'alreadySelected';
+  // A legacy `account:<connectionId>` ref the read couldn't resolve may be
+  // one of their accounts of this server: never add a second beside it, and
+  // say so rather than call it a selection of this one.
+  return hasLegacyAccountMcpRefs(config.defaultPluginSelections)
+    ? 'unresolvedSelection'
+    : null;
+}
+
+function addMcpAccount(
+  config: WorkspaceConfigFile,
+  change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
+): boolean {
+  if (skipsAddMcpAccount(config, change) !== null) return false;
+  // The stored selections, not a rebuilt copy: every other field they hold
+  // (unresolved capabilities included) is kept as it is.
+  const current =
+    config.defaultPluginSelections ??
+    normalizeDefaultPluginSelections(undefined);
+  const next = withPersonalMcpAccount(
+    current,
+    change.ref,
+    change.replaceConfigIds,
+  );
+  if (next === current) return false;
+  config.defaultPluginSelections = next;
+  return true;
 }
 
 function validateChange(change: WorkspacePluginsChange): void {
@@ -477,6 +572,40 @@ function validateChange(change: WorkspacePluginsChange): void {
     case 'replaceMcpServerRefs':
     case 'removeSelections':
       return;
+    case 'addMcpAccount': {
+      const ids = [
+        change.ref.serverId,
+        change.ref.configId,
+        ...change.replaceConfigIds,
+        ...(change.expectedOwner === undefined
+          ? []
+          : [
+              change.expectedOwner.organizationId,
+              ...(change.expectedOwner.projectId === undefined
+                ? []
+                : [change.expectedOwner.projectId]),
+            ]),
+      ];
+      const { serverId } = change.ref;
+      const refIds = [
+        serverId,
+        change.ref.configId,
+        ...change.replaceConfigIds,
+      ];
+      if (
+        !ids.every((id) => typeof id === 'string' && id.trim().length > 0) ||
+        // Saved selections trim ids and drop a server id that is a path
+        // segment, so neither would match what is stored.
+        !refIds.every((id) => id === id.trim()) ||
+        serverId === '.' ||
+        serverId === '..' ||
+        serverId.startsWith('account:') ||
+        /[/\\\0]/.test(serverId) ||
+        typeof change.onlyIfNoneSelected !== 'boolean'
+      )
+        throw invalid;
+      return;
+    }
     case 'pruneMarketplace':
       if (change.marketplaceId.length === 0) throw invalid;
       return;
@@ -549,18 +678,25 @@ async function updatePluginsConfig(
         read: WorkspaceConfigUpdateRead,
       ): Promise<WorkspacePluginsUpdateOutcome> => {
         if (read.authority === 'absent') throw notFound(workspaceId);
+        const skipped = skipsAddMcpAccount(config, change);
         const written = applyChange(config, change);
         if (written) await validateCurrent?.();
         return {
           workspaceId,
           written,
+          ...(skipped === null ? {} : { skipped }),
           ...(config.defaultPluginSelections
             ? { defaultPluginSelections: config.defaultPluginSelections }
             : {}),
           recommendedPluginOptOutKeys: sortedOptOutKeys(config),
         };
       },
-      { shouldWrite: (result): boolean => result.written },
+      {
+        shouldWrite: (result): boolean => result.written,
+        // A change landed after this read refuses the commit as stale; the
+        // decision-only retry applies the change again to the new manifest.
+        commitAgainstRead: true,
+      },
     );
   } catch (error) {
     if (error instanceof WorkspaceConfigUnreadableError) {
@@ -593,6 +729,22 @@ function pluginsRunner(
  * with the default selections in their persisted shape.
  */
 function userChangeParameters(change: WorkspacePluginsUserChange): unknown {
+  if (change.kind === 'addMcpAccount') {
+    return {
+      kind: change.kind,
+      ref: { serverId: change.ref.serverId, configId: change.ref.configId },
+      replaceConfigIds: [...change.replaceConfigIds],
+      onlyIfNoneSelected: change.onlyIfNoneSelected,
+      ...(change.expectedOwner === undefined
+        ? {}
+        : {
+            expectedOwner: {
+              organizationId: change.expectedOwner.organizationId,
+              projectId: change.expectedOwner.projectId,
+            },
+          }),
+    };
+  }
   if (change.kind === 'setDefaults') {
     return {
       kind: change.kind,

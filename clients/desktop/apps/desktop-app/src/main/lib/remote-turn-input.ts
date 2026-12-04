@@ -244,7 +244,8 @@ function newlyMarked(
  *
  * - a committed user message marked `remoteInput` (live or archived), a
  *   question another computer answered, or a queued row another computer
- *   edited sets it;
+ *   edited sets it, except a refused prompt the queue keeps unsent
+ *   (`unsentRemoteInputId`, CAN-8775);
  * - the commit that binds a turn's first input (as the turn starts, or
  *   later for a turn that started unbound) clears it only when that input
  *   is an unmarked input of the chat's own that started this turn (an
@@ -265,6 +266,8 @@ export function withRemoteTurnLatch(
   current: CanonicalChatState,
   mutations: readonly ChatCoreMutation[],
   terminalPrompt?: TerminalPromptLatch,
+  /** A refused remote prompt the queue keeps unsent (CAN-8775). */
+  unsentRemoteInputId?: string,
 ): ChatCoreMutation[] {
   const latch = new Map<string, string | null>();
   // A newly set latch drops a pending bind: a deferred clear never lands
@@ -308,7 +311,8 @@ export function withRemoteTurnLatch(
     for (const message of messages) {
       if (message.role !== 'user') continue;
       byId.set(message.id, message);
-      if (message.remoteInput !== true) continue;
+      if (message.remoteInput !== true || message.id === unsentRemoteInputId)
+        continue;
       // An unknown prior row sets it too: setting never fails open.
       const before = loaded(chatId, message.id);
       if (before === 'unknown' || before?.remoteInput !== true)

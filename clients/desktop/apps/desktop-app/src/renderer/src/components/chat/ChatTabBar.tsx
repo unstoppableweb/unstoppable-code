@@ -1,3 +1,4 @@
+import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import {
   Fragment,
   memo,
@@ -200,12 +201,69 @@ export const ChatTabBar = memo(function ChatTabBar({
     [switchTabAction, scope],
   );
   const closeTab = useCallback(
-    (tabId: string): void =>
-      closeTabAction(tabId, scope ? { ...scope } : undefined),
+    (tabId: string): void => {
+      const target = scope ?? useChatStore.getState().selectedWorktree;
+      const tab =
+        target &&
+        useChatStore
+          .getState()
+          .worktreeChats[
+            `${target.projectId}/${target.worktreeId}`
+          ]?.tabs.find(({ id }) => id === tabId);
+      const close = (): void => closeTabAction(tabId, target ?? undefined);
+      if (
+        target &&
+        tab &&
+        tab.kind !== 'file' &&
+        checkArchiveSchedules({ ...target, chatIds: [tabId] }, close)
+      )
+        return;
+      close();
+    },
     [closeTabAction, scope],
   );
   const closeTabs = useCallback(
-    (targetIds: string[]): void => closeTabsAction(targetIds, scope),
+    (targetIds: string[]): void => {
+      const target = scope ?? useChatStore.getState().selectedWorktree;
+      if (!target) {
+        closeTabsAction(targetIds, scope);
+        return;
+      }
+      const tabs =
+        useChatStore.getState().worktreeChats[
+          `${target.projectId}/${target.worktreeId}`
+        ]?.tabs ?? [];
+      const chatIds = tabs
+        .filter(
+          (tab) =>
+            tab.kind !== 'file' &&
+            targetIds.includes(tab.id) &&
+            getChatTabCloseBlocker(tab, target.projectId, target.worktreeId) ===
+              null,
+        )
+        .map((tab) => tab.id);
+      // After a check, close only the chats it covered (and the file tabs):
+      // a chat that was busy then was never checked, so it stays open.
+      const checkedIds = targetIds.filter(
+        (id) =>
+          chatIds.includes(id) ||
+          tabs.find((tab) => tab.id === id)?.kind === 'file',
+      );
+      if (
+        chatIds.length > 0 &&
+        checkArchiveSchedules({ ...target, chatIds }, () =>
+          closeTabsAction(checkedIds, target),
+        )
+      ) {
+        // The busy chats are refused now, while they are still busy, so
+        // the store says why they stay open; they are never closed later
+        // without their own check.
+        const busyIds = targetIds.filter((id) => !checkedIds.includes(id));
+        if (busyIds.length > 0) closeTabsAction(busyIds, target);
+        return;
+      }
+      closeTabsAction(targetIds, scope);
+    },
     [closeTabsAction, scope],
   );
   const createTab = useCallback(

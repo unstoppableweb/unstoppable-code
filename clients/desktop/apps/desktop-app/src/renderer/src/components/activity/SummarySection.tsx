@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { useEffect, type JSX } from 'react';
 import { ActivitySection } from './ActivitySection';
 import { SummarySectionBody } from '@canopy/ui-app';
 import { RefreshButton } from '@canopy/ui-shared/components';
@@ -10,6 +10,26 @@ import {
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { formatRelativeTime } from '@/lib/format';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { usePairedActivityReads } from './usePairedActivityReads';
+
+/**
+ * Reads a paired task's summary from its computer once that computer serves
+ * it, and again on reconnect (CAN-7777); a local task's loads elsewhere.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function usePairedSummaryLoad(
+  projectId: string,
+  worktreeId: string,
+): void {
+  const reads = usePairedActivityReads(projectId);
+  const loadWorktreeSummary = useActivityStore(
+    (state) => state.loadWorktreeSummary,
+  );
+  useEffect(() => {
+    if (reads === 'served') void loadWorktreeSummary(projectId, worktreeId);
+  }, [reads, projectId, worktreeId, loadWorktreeSummary]);
+}
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function useSummaryHeaderChrome(scope?: {
@@ -30,17 +50,31 @@ export function useSummaryHeaderChrome(scope?: {
   const generating = useActivityStore((state) =>
     key ? state.summaryGenerating[key] === true : false,
   );
+  // An older paired computer serves no summary yet (CAN-7777).
+  const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  if (reads === 'update')
+    return { subtitle: 'Update needed', collapsedIconColor: 'muted' };
   return {
-    subtitle: summary
-      ? `Updated ${formatRelativeTime(summary.generatedAt)}`
-      : generating
+    // A paired task shows no busy Refresh, so its header says it's generating.
+    subtitle:
+      generating && reads !== 'local'
         ? 'Generating…'
-        : 'No summary yet',
+        : summary
+          ? `Updated ${formatRelativeTime(summary.generatedAt)}`
+          : generating
+            ? 'Generating…'
+            : 'No summary yet',
     collapsedIconColor: summary ? 'blue' : 'muted',
   };
 }
 
-export function SummarySection(): JSX.Element {
+export function SummarySection({
+  projectId,
+  worktreeId,
+}: {
+  readonly projectId?: string;
+  readonly worktreeId?: string;
+} = {}): JSX.Element {
   const chrome = useActivitySectionChrome();
   const frameless = chrome === 'frameless';
   const sectionClassName = frameless ? 'flex min-h-0 flex-1 flex-col' : '';
@@ -49,7 +83,16 @@ export function SummarySection(): JSX.Element {
   // would duplicate the id.
   const sectionTestId =
     chrome === 'body-only' ? undefined : 'activity-summary-section';
-  const selectedWorktree = useChatStore((state) => state.selectedWorktree);
+  // A card names its task; a paired task's isn't the selected worktree.
+  const storedWorktree = useChatStore((state) => state.selectedWorktree);
+  const selectedWorktree =
+    projectId && worktreeId ? { projectId, worktreeId } : storedWorktree;
+  // A paired task's summary is read-only here (CAN-8903), read by its card too.
+  const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
+  usePairedSummaryLoad(
+    selectedWorktree?.projectId ?? '',
+    selectedWorktree?.worktreeId ?? '',
+  );
   const worktreeSummaryEnabled = useActivityStore(
     (state) => state.worktreeSummaryEnabled,
   );
@@ -66,7 +109,8 @@ export function SummarySection(): JSX.Element {
   const generating = useActivityStore((state) =>
     summaryKey ? state.summaryGenerating[summaryKey] === true : false,
   );
-  const headerChrome = useSummaryHeaderChrome();
+  const headerChrome = useSummaryHeaderChrome(selectedWorktree ?? undefined);
+  const refreshEnabled = worktreeSummaryEnabled && reads === 'local';
   if (!selectedWorktree) {
     return (
       <div data-testid={sectionTestId} className={sectionClassName}>
@@ -88,7 +132,7 @@ export function SummarySection(): JSX.Element {
   };
 
   const headerAction =
-    worktreeSummaryEnabled || generating ? (
+    reads === 'local' && (worktreeSummaryEnabled || generating) ? (
       <RefreshButton
         onClick={handleRefresh}
         disabled={!worktreeSummaryEnabled}
@@ -97,7 +141,7 @@ export function SummarySection(): JSX.Element {
       />
     ) : null;
 
-  if (!summary) {
+  if (reads === 'update' || !summary) {
     return (
       <div data-testid={sectionTestId} className={sectionClassName}>
         <ActivitySection
@@ -106,7 +150,13 @@ export function SummarySection(): JSX.Element {
           subtitle={headerChrome.subtitle}
           collapsedIconColor={headerChrome.collapsedIconColor}
           headerAction={headerAction}
-        />
+        >
+          {reads === 'update' ? (
+            <PairedActivityUpdateNotice
+              projectId={selectedWorktree.projectId}
+            />
+          ) : null}
+        </ActivitySection>
       </div>
     );
   }
@@ -123,7 +173,7 @@ export function SummarySection(): JSX.Element {
         <SummarySectionBody
           summary={summary}
           generating={generating}
-          refreshEnabled={worktreeSummaryEnabled}
+          refreshEnabled={refreshEnabled}
           onRefresh={handleRefresh}
         />
       </ActivitySection>

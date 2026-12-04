@@ -5,12 +5,14 @@
  * desktop command catalog without widening or casting the shared exports.
  */
 import {
+  getPanelCommand,
   PANEL_COMMANDS as SHARED_PANEL_COMMANDS,
   runPanelCommand as runSharedPanelCommand,
   type PanelCommandId,
 } from '@canopy/ui-app/panel-commands';
 import type { CommandId } from '@/lib/keyboardShortcuts';
 import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
+import { closePanelGroup } from '@/lib/panels/chat-panel-sync';
 import {
   getPanelLayoutViewModel,
   usePanelLayoutStore,
@@ -43,7 +45,23 @@ export function runPanelCommand(
   id: PanelCommandId,
   worktreeKey: string,
 ): boolean {
-  if (id === 'panel-close-group' && closesPairedChat(worktreeKey)) return false;
+  if (id === 'panel-close-group') {
+    if (closesPairedChat(worktreeKey)) return false;
+    // The grid's own Close group: it keeps busy chats and checks the
+    // schedules its chats author first.
+    const viewModel = getPanelLayoutViewModel(worktreeKey);
+    const groupId = viewModel?.activeGroupId;
+    if (
+      viewModel === null ||
+      viewModel === undefined ||
+      groupId === null ||
+      groupId === undefined ||
+      getPanelCommand(id)?.isAvailable(viewModel, worktreeKey) !== true
+    )
+      return false;
+    closePanelGroup(worktreeKey, groupId);
+    return true;
+  }
   return runSharedPanelCommand(id, worktreeKey);
 }
 

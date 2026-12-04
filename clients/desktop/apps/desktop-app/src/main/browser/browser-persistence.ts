@@ -26,7 +26,10 @@ import {
 import { withArchivedWorkspaceOperationLock } from '../lib/archived-containers';
 import { touchWorkspaceTargetWithoutOperationLock } from '../lib/workspace-activity';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
-import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
+import {
+  isMcpOAuthBrowserScope,
+  isRemotePreviewBrowserScope,
+} from '@canopy/execution-engine/types/browser';
 
 const CURRENT_BROWSER_STATE_VERSION = 2;
 const SAFE_BROWSER_STATE_ID = /^[a-z0-9][a-z0-9-]*$/;
@@ -534,7 +537,11 @@ export async function saveWorktreeBrowserState(
 ): Promise<void> {
   // Authorization URLs contain transient state. Sign-in views have no
   // workspace activity and must not be saved or resurrected on restart.
-  if (isMcpOAuthBrowserScope(request.projectId, request.worktreeId)) return;
+  if (
+    isMcpOAuthBrowserScope(request.projectId, request.worktreeId) ||
+    isRemotePreviewBrowserScope(request.projectId)
+  )
+    return;
   const filePath = getWorktreeBrowserStateFilePath(
     request.projectId,
     request.worktreeId,

@@ -29,8 +29,10 @@ import {
 } from './helpers/chat-writer-child';
 
 // A child cold-starts in about 11 s (its loader transpiles the main graph)
-// and in about 4 s once its cache is warm.
-jest.setTimeout(60_000);
+// and in about 4 s once its cache is warm, but several times slower on a
+// contended CI shard. The budget only bounds a hang; the helper's hard
+// timeout must stay above it.
+jest.setTimeout(120_000);
 
 const root = useR0Root();
 let expected: Observed[] | undefined;

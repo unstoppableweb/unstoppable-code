@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { CursorCapabilityProjection } from '../../lib/cursor-capabilities';
@@ -7,6 +8,25 @@ import { readAntigravityAttachments } from './prompt';
 
 // Skill payloads have a separate aggregate budget from user attachments.
 const MAX_SKILL_PROMPT_BYTES = 4 * 1024 * 1024;
+
+async function normalizeStagingNotices(
+  notices: string[],
+  root: string,
+): Promise<string[]> {
+  if (notices.length === 0) return notices;
+  // File-copy errors may name either spelling of this turn's private directory.
+  const canonical = await realpath(root).catch(() => root);
+  const roots = [canonical, root].sort((a, b) => b.length - a.length);
+  return notices.map((notice) => {
+    let text = notice;
+    for (const directory of roots)
+      text = text.split(directory).join('<selected capabilities>');
+    return text.replace(
+      /(<selected capabilities>[/\\]skills[/\\])\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=[/\\'"]|$)/g,
+      '$1<staging>',
+    );
+  });
+}
 
 /** Host projection delivers selected content explicitly; native discovery is separate (CAP-02). */
 export async function prepareAntigravityCapabilities(input: {
@@ -37,9 +57,7 @@ export async function prepareAntigravityCapabilities(input: {
   const commands = input.projection.commands.filter((command) =>
     prepared.commandIds.includes(command.id),
   );
-  const notices = prepared.warnings.map((warning) =>
-    warning.split('Cursor').join('Antigravity'),
-  );
+  const notices = [...prepared.warnings];
   const skillContent: string[] = [];
   const deliveredSkillIds: string[] = [];
   let remaining = MAX_SKILL_PROMPT_BYTES;
@@ -94,7 +112,9 @@ export async function prepareAntigravityCapabilities(input: {
       .update(prepared.fingerprint)
       .update(instructions)
       .digest('hex'),
-    notices,
+    notices: (await normalizeStagingNotices(notices, input.root)).map(
+      (notice) => notice.split('Cursor').join('Antigravity'),
+    ),
     skillIds: deliveredSkillIds,
     commandIds: commands.map((command) => command.id),
     expandPrompt: (text) => expandLeadingCursorCommand(text, commands),

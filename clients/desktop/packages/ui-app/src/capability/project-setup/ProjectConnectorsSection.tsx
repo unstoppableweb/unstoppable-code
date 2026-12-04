@@ -13,6 +13,8 @@ import {
   CAPABILITY_SETUP_CONNECTOR_TOOL_LIMIT,
   type CapabilitySetupConnectorItem,
   type CatalogProjectConnectorSetup,
+  type CatalogProjectRecommendedConnectorSetup,
+  type CapabilitySetupRecommendedConnectorRef,
   type SharedConnectionOwn,
   type SharedConnectionTool,
 } from '@canopy/protocol/canopy-core';
@@ -24,12 +26,7 @@ import {
   DialogModal,
   EmptyStateRow,
   ErrorBanner,
-  Picker,
   Notice,
-  PickerSearchList,
-  PickerOptionContent,
-  PickerOptionDescription,
-  PickerOptionLabel,
   Skeleton,
 } from '@canopy/ui-shared/components';
 import {
@@ -65,6 +62,15 @@ import {
   useReadAgainOnReturn,
 } from '../../settings/organization/settings/shared-connection-display';
 import { PROJECT_SETUP_SOURCE_LABEL } from './project-setup-model';
+import {
+  RecommendedConnectorPicker,
+  RecommendedConnectorRows,
+} from './RecommendedConnectorPicker';
+import {
+  liveRecommendationSwitchOffs,
+  recommendationListFull,
+  recommendedConnectorRows,
+} from './recommended-connectors-model';
 import { ShareYourConnectors } from './ShareYourConnectors';
 
 /** The pending-save key of the Connectors add picker. */
@@ -83,6 +89,12 @@ export interface ProjectConnectorsSectionProps {
   readonly organizationId: string;
   readonly projectId: string;
   readonly connectors: CatalogProjectConnectorSetup;
+  readonly recommendedConnectors?: CatalogProjectRecommendedConnectorSetup;
+  readonly onRecommendationChange: (
+    ref: CapabilitySetupRecommendedConnectorRef,
+    on: boolean,
+    source: 'organization' | 'project',
+  ) => void;
   /**
    * Whether the caller may change the project's other items. Someone who may
    * not change its connections but may change the rest is told who can.
@@ -122,6 +134,8 @@ export function ProjectConnectorsSection({
   organizationId,
   projectId,
   connectors,
+  recommendedConnectors,
+  onRecommendationChange,
   setupCanEdit,
   disabled,
   pendingKey,
@@ -299,7 +313,9 @@ export function ProjectConnectorsSection({
             openTestId="project-setup-connector-reconnect-open-sign-in"
           />
         )}
-        {rows.length === 0 ? (
+        {rows.length === 0 &&
+        (recommendedConnectors === undefined ||
+          recommendedConnectorRows(recommendedConnectors).length === 0) ? (
           <EmptyStateRow
             title="No connectors in this project yet"
             testId="project-setup-section-connectors-empty"
@@ -329,14 +345,43 @@ export function ProjectConnectorsSection({
             />
           ))
         )}
-        {canEdit && (
-          <AddConnectorRow
-            offered={projectConnectorCandidates(connectors)}
+        {recommendedConnectors !== undefined && (
+          <RecommendedConnectorRows
+            rows={recommendedConnectorRows(recommendedConnectors)}
+            canEdit={recommendedConnectors.canEdit}
             disabled={disabled}
-            busy={pendingKey === PROJECT_CONNECTOR_ADD_KEY}
-            onAdd={onAdd}
+            removedAtLimit={recommendationListFull(
+              liveRecommendationSwitchOffs(recommendedConnectors),
+            )}
+            onChange={(row, on) =>
+              onRecommendationChange(row.ref, on, row.source)
+            }
           />
         )}
+        <RecommendedConnectorPicker
+          key={projectId}
+          client={client}
+          scope={{ kind: 'project', projectId }}
+          connections={projectConnectorCandidates(connectors)}
+          canEditConnections={canEdit}
+          canEditRecommendations={recommendedConnectors?.canEdit === true}
+          excluded={
+            recommendedConnectors === undefined
+              ? []
+              : recommendedConnectorRows(recommendedConnectors).map(
+                  (row) => row.ref,
+                )
+          }
+          atLimit={recommendationListFull(
+            recommendedConnectors?.added.map((item) => item.ref) ?? [],
+          )}
+          disabled={disabled}
+          busy={pendingKey === PROJECT_CONNECTOR_ADD_KEY}
+          onAddConnection={onAdd}
+          onAddRecommendation={(item) =>
+            onRecommendationChange(item.ref, true, 'project')
+          }
+        />
         {canEdit && openSignIn !== undefined && onShared !== undefined && (
           <ShareYourConnectors
             client={client}
@@ -542,83 +587,6 @@ function ProjectConnectorRowView({
           </Button>
         ) : null}
       </div>
-    </div>
-  );
-}
-
-function AddConnectorRow({
-  offered,
-  disabled,
-  busy,
-  onAdd,
-}: {
-  offered: readonly CapabilitySetupConnectorItem[];
-  disabled: boolean;
-  busy: boolean;
-  onAdd: (item: CapabilitySetupConnectorItem) => void;
-}): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef<HTMLButtonElement>(null);
-  return (
-    <div className={SETTINGS_CARD_ROW_CLASS}>
-      <p
-        className="text-xs text-pretty fg-secondary"
-        data-testid="project-setup-add-connector-note"
-      >
-        {offered.length === 0
-          ? // No navigation from here: the panel opens in desktop project
-            // settings too, where the organization's pages are elsewhere.
-            'No other connections to add. Connect one in the organization’s Connectors settings.'
-          : 'Add one of the organization’s connections for everyone in this project.'}
-      </p>
-      <Button
-        ref={anchorRef}
-        variant="secondary"
-        size="compact"
-        disabled={disabled || offered.length === 0}
-        aria-busy={busy}
-        aria-expanded={open}
-        data-testid="project-setup-add-connector"
-        onClick={() => setOpen((current) => !current)}
-      >
-        Add connector
-      </Button>
-      <Picker
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={anchorRef}
-        placement="bottom-right"
-        role="dialog"
-        aria-label="Add connector"
-      >
-        <PickerSearchList
-          items={offered}
-          getKey={(item) => item.ref.id}
-          getLabel={(item) => item.name}
-          searchLabel="Search connectors"
-          listLabel="Add connector"
-          emptyLabel="No matches."
-          listMaxHeight="md"
-          optionTestId={(item) => `project-setup-add-option-${item.ref.id}`}
-          onPick={(item) => {
-            setOpen(false);
-            onAdd(item);
-          }}
-          renderItem={(item) => {
-            const status = sharedConnectionStatus(item.status)?.label;
-            return (
-              <PickerOptionContent>
-                <PickerOptionLabel>
-                  <span className={REPLAY_MASK_CLASS}>{item.name}</span>
-                </PickerOptionLabel>
-                {status !== undefined ? (
-                  <PickerOptionDescription>{status}</PickerOptionDescription>
-                ) : null}
-              </PickerOptionContent>
-            );
-          }}
-        />
-      </Picker>
     </div>
   );
 }

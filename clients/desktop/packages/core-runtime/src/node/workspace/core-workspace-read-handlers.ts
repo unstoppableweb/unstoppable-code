@@ -45,6 +45,8 @@ import {
   type CoreReadSnapshotStore,
 } from './core-workspace-read-snapshots';
 import { createW5CoreWorkspaceProjectionReads } from './core-workspace-w5-reads';
+import type { WorkspaceCheckoutReads } from './workspace-checkout-reads';
+import type { WorkspaceConfigNormalizer } from './workspace-config-normalizer';
 
 /*
  * The daemon's `core.workspace.*` / `core.worktree.*` list and get
@@ -75,6 +77,10 @@ type Pinned =
 export interface CoreWorkspaceReadsOptions extends W5DaemonReadModelOptions {
   /** The daemon's own authority; a scope naming another is refused. */
   readonly authorityId: string;
+  /** The manifest normalizer Electron main reads with (CAN-8809). */
+  readonly normalizer: WorkspaceConfigNormalizer;
+  /** The checkout reads a listing and the source overlay need (CAN-8809). */
+  readonly checkout?: WorkspaceCheckoutReads;
 }
 
 export interface CoreWorkspaceReads {
@@ -117,7 +123,10 @@ export function createCoreWorkspaceReads(
     createCoreReadSnapshotStore<Pinned>();
 
   const reads = (view: W5DaemonReadView): CoreWorkspaceProjectionReads =>
-    createW5CoreWorkspaceProjectionReads(view.readers, view);
+    createW5CoreWorkspaceProjectionReads(view.readers, view, {
+      normalizer: options.normalizer,
+      checkout: options.checkout,
+    });
 
   /** One projected item, read and published from one view. */
   const item = <Item extends object>(

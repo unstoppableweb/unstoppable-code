@@ -1638,6 +1638,9 @@ export const createMessagingSlice: StateCreator<
               sel.worktreeId,
               chatId,
               set,
+              // A terminal turn raises no usage-limit notice of its own (main
+              // reads no limit from the terminal), so it ends any notice.
+              { kind: 'turn_started', turnId: undefined },
             );
             const watcherFired = options?.watcherFired;
             if (watcherFired) {
@@ -2141,6 +2144,9 @@ export const createMessagingSlice: StateCreator<
               sel.worktreeId,
               chatId,
               set,
+              // A terminal turn raises no usage-limit notice of its own (main
+              // reads no limit from the terminal), so it ends any notice.
+              { kind: 'turn_started', turnId: undefined },
             );
             options?.onDispatchAccepted?.();
             return;
@@ -2615,6 +2621,7 @@ export const createMessagingSlice: StateCreator<
             sel.worktreeId,
             chatId,
             set,
+            { kind: 'turn_started', turnId: userMessageId },
           );
           options?.onDispatchAccepted?.();
           // The host queue -- not this send -- now represents the message, so
@@ -3520,6 +3527,7 @@ export const createMessagingSlice: StateCreator<
         sel.worktreeId,
         chatId,
         set,
+        { kind: 'turn_started', turnId: userMsg.id },
       );
       if (currentTab?.pendingSystemInstructions?.length) {
         set((state) => {

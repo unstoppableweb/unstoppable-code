@@ -11,6 +11,10 @@ import {
   validateCanopyCloudApiKeyForWindow,
 } from '../../ipc/settings';
 import {
+  openDesktopCredentialRuntime,
+  type DesktopCredentialRuntime,
+} from '../../__tests__/helpers/credential-validate-harness';
+import {
   clearCanopyCloudAccount,
   loadCanopyCloudAccountPublicState,
 } from '../../lib/canopy-cloud-account-store';
@@ -101,19 +105,19 @@ function respond(authenticated: boolean): jest.SpyInstance {
   );
 }
 
+// The Cloud validate channel projects the desktop runtime's
+// core.integration registration (CAN-8608).
+let credentialRuntime: DesktopCredentialRuntime;
+beforeAll(async () => {
+  credentialRuntime = await openDesktopCredentialRuntime();
+});
+afterAll(async () => {
+  await credentialRuntime.close();
+});
+
 beforeEach(async () => {
   jest.mocked(registerIpcHandler).mockClear();
-  registerSettingsHandlers({
-    dispatcher: {
-      query: (): Promise<never> =>
-        Promise.reject(new Error('Unexpected dispatch')),
-      instruction: (): Promise<never> =>
-        Promise.reject(new Error('Unexpected dispatch')),
-    },
-    resolveCaller: () => {
-      throw new Error('Unexpected caller');
-    },
-  });
+  registerSettingsHandlers(credentialRuntime.settings);
   await clearCanopyCloudAccount();
   mockSignIns.length = 0;
   mockCancels = 0;

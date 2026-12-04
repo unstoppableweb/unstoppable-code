@@ -47,8 +47,8 @@ export function PipelineDispatchedTime({
         dateTime={startedAt}
         className={
           variant === 'menu'
-            ? 'pl-4 text-3xs fg-secondary'
-            : 'text-2xs fg-secondary/60'
+            ? 'pl-4 text-xs fg-secondary'
+            : 'text-xs fg-tertiary'
         }
         data-testid={testId}
       >

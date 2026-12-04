@@ -138,6 +138,12 @@ interface AiCreditsUsageLimitBannerProps {
   /** Worktree-only "Schedule Resume" support. Omit to hide the button. */
   scheduleResume?: UsageLimitScheduleResume;
   /**
+   * The notice says to send a message after the reset (CAN-8555), as
+   * `usageLimitNoticeSendsToContinue` decided for the chat: an Orchestrator
+   * or Bot chat whose notice offers no Resume, in a tab that can send.
+   */
+  sendToContinue?: boolean;
+  /**
    * Whether the chat's effective billing is AI Credits, from the shared billing
    * resolver. An explicit subscription choice outranks the live routing bit,
    * which can stay true after a finished credits turn (CAN-4759). Omit when the
@@ -196,6 +202,7 @@ function AiCreditsUsageLimitBannerContent({
   onUseJustThisTime,
   onUseCreditsForThisChat,
   scheduleResume,
+  sendToContinue = false,
   billsToAiCredits,
   aiCreditsCardVisible = false,
   onContinueAfterUsingCredits,
@@ -780,6 +787,8 @@ function AiCreditsUsageLimitBannerContent({
     // Only a host that can wait for usage names the unknown reset; the
     // mirror keeps the generic message.
     USAGE_LIMIT_RESUME_COPY.unknownReset(providerName)
+  ) : sendToContinue ? (
+    USAGE_LIMIT_RESUME_COPY.noResumeGuidance(resetsLabel)
   ) : (
     usageLimitMessage(resetsLabel ?? undefined)
   );

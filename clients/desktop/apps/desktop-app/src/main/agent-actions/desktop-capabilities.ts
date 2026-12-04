@@ -11,6 +11,7 @@ import {
   PIPELINE_EXECUTIONS_ACTION_TYPES,
   PIPELINES_ACTION_TYPES,
   PULL_REQUEST_REVIEW_ACTION_TYPES,
+  SHARED_ARTIFACT_ACTION_TYPES,
   SHARED_RUN_COMMENT_ACTION_TYPES,
   SEARCHABLE_WATCHER_TRIGGERS,
   SETTINGS_ACTION_TYPES,
@@ -46,6 +47,9 @@ export function desktopActionTypes(): readonly string[] {
     ...PIPELINE_EXECUTIONS_ACTION_TYPES,
     ...BROWSER_ACTION_TYPES,
     ...PULL_REQUEST_REVIEW_ACTION_TYPES,
+    // Every chat lists it; only an automation's own turn holds the grant
+    // (CAN-8019), so any other call answers grantRequired.
+    ...SHARED_ARTIFACT_ACTION_TYPES,
     ...SHARED_RUN_COMMENT_ACTION_TYPES,
     ...DESKTOP_LEGACY_ACTION_TYPES,
   ];

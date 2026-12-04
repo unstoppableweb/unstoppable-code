@@ -73,8 +73,12 @@ export type PreferencesDocumentEvent =
 export interface PreferencesDocumentRoute {
   readonly clientInstanceId: string;
   readonly ownerClientInstanceId?: string;
+  /**
+   * The live interface session, compared by identity, or null with none: a
+   * cached read stands only while the session it came over lives (CAN-8593).
+   */
+  session(): object | null;
   get(): Promise<ConfigDocumentGetResult>;
-  legacyClientLocal(): Promise<ConfigLegacyClientLocalGetResult>;
   update(
     params: ConfigDocumentUpdateParams,
     options: CanopyClientInstructionOptions,
@@ -97,6 +101,17 @@ export interface DaemonForeignCommit<T> {
   /** Increases with every commit this process applies; never reused. */
   readonly revision: number;
   readonly changedKeys: ReadonlySet<string>;
+  /**
+   * False while saves are queued over it: approval authority stays
+   * unconfirmed. Asked when the commit applies, since a save may queue
+   * between hand-over and apply.
+   */
+  readonly confirmsAuthority?: () => boolean;
+  /**
+   * The latest document when the commit applies: it can wait behind this
+   * process's own saves, so `next` may predate them.
+   */
+  readonly latest?: () => T;
 }
 
 /** The repository hooks an own save runs, in the repository's order. */
@@ -135,14 +150,45 @@ export interface DaemonPreferencesClientOptions<T extends object> {
   ) => Promise<void>;
   /** The host's own paths for the recovery notice; the daemon's are path-free. */
   readonly paths: { readonly document: string; readonly lastGood: string };
+  /**
+   * After the re-read that follows the daemon's `writesOpened` notice, or a
+   * resync that may have missed it: the outbox sends the saves the daemon
+   * refused as held (CAN-8593).
+   */
+  readonly onWritesOpened?: () => void;
+  /**
+   * After each serial task that replaced the cached document or its verdict,
+   * keys changed or not: the first read, a resync, an own commit (CAN-8593).
+   */
+  readonly onSnapshotChanged?: () => void;
   readonly log: { error(message: string, error?: unknown): void };
 }
 
 export interface DaemonPreferencesClient<
   T extends object,
 > extends PreferencesPort<T> {
+  /**
+   * Reads are unproven, as under a latched recovery, but a save is sent and
+   * the daemon holds it instead of it being refused (CAN-8593): a last-good
+   * restore served before saves open (`restoreHeld`).
+   */
+  holdsSaves(): boolean;
+  /** Whether the cache came over the session that is live now (CAN-8593). */
+  isLive(): boolean;
+  /** The stored record the daemon last answered; null before any read. */
+  acknowledged(): T | null;
   /** Stops following the daemon's events. */
   dispose(): void;
+}
+
+/**
+ * An unknown outcome that names the patch sent (CAN-8593): the outbox sends a
+ * restricting one again, without its privacy opt-ins.
+ */
+export class DaemonPreferencesSendInDoubtError extends CanopyOutcomeUnknownError {
+  public constructor(public readonly sent: Record<string, unknown>) {
+    super();
+  }
 }
 
 /** Updater runs per save: the first, plus re-runs after a revision conflict. */
@@ -168,9 +214,31 @@ interface Snapshot<T> {
   /** The stored record (the persisted view); the runtime view projects it. */
   readonly stored: T;
   readonly loadError: ConfigDocumentLoadError | null;
+  /** The verdict on the read `stored` came from, never another read's. */
   readonly legacy: ConfigLegacyClientLocalGetResult;
   /** A primary or last-good copy exists, so authority reads are `ok`. */
   readonly persisted: boolean;
+  /** Unproven as `pending` is, but a save is sent: the daemon holds it. */
+  readonly savesHeld: boolean;
+  /** The session the read went over; null when none was open. */
+  readonly session: object | null;
+}
+
+/**
+ * The verdict a document read carries on itself (CAN-8593). One that carries
+ * none proves nothing; a held restore is never proven, whatever it says.
+ */
+function verdictOf(
+  document: ConfigDocumentGetResult,
+): ConfigLegacyClientLocalGetResult {
+  const verdict = document.legacyClientLocal;
+  if (verdict === undefined) return { kind: 'pending', served: {} };
+  if (document.restoreHeld !== true || verdict.kind === 'pending')
+    return verdict;
+  return {
+    kind: 'pending',
+    served: verdict.kind === 'read' ? verdict.values : {},
+  };
 }
 
 /** As the repository's refusal: callers match its `code`. */
@@ -202,14 +270,23 @@ function changedKeys(previous: object, next: object): string[] {
  * out; the daemon keeps their stored copy anyway. The legacy terminal
  * settings intent goes as sent: one key of it alone would be dropped.
  * JSON has no `undefined`, so a key cleared with it goes as `null`, which
- * the codec normalizes as it would the absent key.
+ * the codec normalizes as it would the absent key. Over an `unproven` copy
+ * (a held restore) a clear goes even when the copy lacks the key, and a
+ * flow turned off even when the copy has it off: the document the daemon
+ * saves it over may not (CAN-8593).
  */
-function patchToSend(latest: object, patch: object): Record<string, unknown> {
+function patchToSend(
+  latest: object,
+  patch: object,
+  unproven: boolean,
+): Record<string, unknown> {
   const entries = Object.entries(patch).flatMap(
     ([key, value]): Array<[string, unknown]> => {
       if (CLIENT_LOCAL_KEYS.has(key)) return [];
       if (value !== undefined) return [[key, value]];
-      return Reflect.get(latest, key) === undefined ? [] : [[key, null]];
+      return Reflect.get(latest, key) === undefined && !unproven
+        ? []
+        : [[key, null]];
     },
   );
   if (isLegacyTerminalSettingsSave(patch)) return Object.fromEntries(entries);
@@ -218,7 +295,8 @@ function patchToSend(latest: object, patch: object): Record<string, unknown> {
     const stored: unknown = Reflect.get(latest, key);
     if (key === 'usageData' && isRecord(value) && isRecord(stored)) {
       const flows = Object.entries(value).filter(
-        ([flow, choice]) => !sameValue(choice, stored[flow]),
+        ([flow, choice]) =>
+          (unproven && choice === false) || !sameValue(choice, stored[flow]),
       );
       if (flows.length > 0) sent[key] = Object.fromEntries(flows);
     } else if (!sameValue(value, stored)) {
@@ -280,13 +358,21 @@ export function createDaemonPreferencesClient<T extends object>(
   let pendingEchoes: string[] = [];
   /** Another client's change found since the last emission, and what it changed. */
   let discovered: { previous: T; keys: Set<string> } | null = null;
+  /** The daemon may have opened writes since the last serial task ended. */
+  let writesOpened = false;
+  /** The snapshot `onSnapshotChanged` last announced. */
+  let announced: Snapshot<T> | null = null;
 
   // Own writes, event handling and the first load, in one order: a commit
   // event is only handled once the own write before it has adopted its reply.
   let serialTail: Promise<void> = Promise.resolve();
   let writesTail: Promise<void> = Promise.resolve();
   function runSerial<R>(task: () => Promise<R>): Promise<R> {
-    const run = serialTail.then(task).finally(emitDiscovered);
+    const run = serialTail.then(task).finally(() => {
+      emitDiscovered();
+      emitWritesOpened();
+      emitSnapshotChanged();
+    });
     serialTail = run.then(noop, noop);
     return run;
   }
@@ -297,19 +383,32 @@ export function createDaemonPreferencesClient<T extends object>(
   const decode = (document: ConfigDocumentGetResult): T =>
     codec.normalize(document.stored ?? document.value, 'persisted');
 
+  /** One daemon read: the document and the verdict on that same read. */
   async function fetchSnapshot(): Promise<Snapshot<T>> {
-    const [document, legacy] = await Promise.all([
-      route.get(),
-      route.legacyClientLocal(),
-    ]);
+    // Taken before the read: a session that ends during it is re-read next.
+    const session = route.session();
+    const document = await route.get();
+    const legacy = verdictOf(document);
     return {
       revision: document.revision,
       stored: decode(document),
       loadError: document.loadError,
       legacy,
       persisted: legacy.kind !== 'missing',
+      savesHeld: document.restoreHeld === true,
+      session,
     };
   }
+
+  /**
+   * The cache, while its session lives: the commit events that keep it
+   * current reach only that session. Otherwise a read must reach the daemon,
+   * which with no session refuses as `unavailable`, never the warm copy.
+   */
+  const live = (cached: Snapshot<T> | null): cached is Snapshot<T> =>
+    cached !== null &&
+    cached.session !== null &&
+    cached.session === route.session();
 
   function adopt(next: Snapshot<T>, origin: 'own' | 'discovered'): void {
     const before = snapshot;
@@ -355,6 +454,7 @@ export function createDaemonPreferencesClient<T extends object>(
       next,
       revision: foreignCommitSequence,
       changedKeys: found.keys,
+      latest: () => snapshot?.stored ?? next,
     };
     apply(commit).catch((error: unknown) =>
       log.error(
@@ -364,15 +464,34 @@ export function createDaemonPreferencesClient<T extends object>(
     );
   }
 
+  function emitWritesOpened(): void {
+    if (!writesOpened) return;
+    writesOpened = false;
+    options.onWritesOpened?.();
+  }
+
+  function emitSnapshotChanged(): void {
+    if (snapshot === announced) return;
+    announced = snapshot;
+    try {
+      options.onSnapshotChanged?.();
+    } catch (error) {
+      log.error('The preferences host settings could not be updated.', error);
+    }
+  }
+
   /** Inside a serial task only. */
   async function current(): Promise<Snapshot<T>> {
-    if (snapshot !== null) return snapshot;
-    snapshot = await fetchSnapshot();
-    return snapshot;
+    if (live(snapshot)) return snapshot;
+    const next = await fetchSnapshot();
+    // A re-read on a new session finds what changed while it was away.
+    if (snapshot === null) snapshot = next;
+    else adopt(next, 'discovered');
+    return next;
   }
 
   function loaded(): Promise<Snapshot<T>> {
-    if (snapshot !== null) return Promise.resolve(snapshot);
+    if (live(snapshot)) return Promise.resolve(snapshot);
     // A failed load is not kept: the next read tries again.
     loading ??= runSerial(current).finally(() => {
       loading = null;
@@ -380,9 +499,13 @@ export function createDaemonPreferencesClient<T extends object>(
     return loading;
   }
 
-  /** Re-reads the document after the current task; finds what changed. */
-  function queueResync(): void {
+  /**
+   * Re-reads the document after the current task; finds what changed. With
+   * `opened`, the held saves are sent after it, whether or not it succeeds.
+   */
+  function queueResync(opened = false): void {
     runSerial(async () => {
+      if (opened) writesOpened = true;
       if (snapshot !== null) adopt(await fetchSnapshot(), 'discovered');
     }).catch((error: unknown) =>
       log.error('Preferences could not be re-read from the daemon.', error),
@@ -413,7 +536,8 @@ export function createDaemonPreferencesClient<T extends object>(
       );
       return;
     }
-    queueResync();
+    // A resync may have missed the notice that opened writes.
+    queueResync(event.name === 'resync' || event.payload.writesOpened === true);
   }
   const unsubscribe = route.subscribe(onEvent);
 
@@ -492,7 +616,7 @@ export function createDaemonPreferencesClient<T extends object>(
             isUnknownKeyedWriteOutcome(error.payload))
         ) {
           markUncertain();
-          throw new CanopyOutcomeUnknownError();
+          throw new DaemonPreferencesSendInDoubtError(sent);
         }
         throw error;
       }
@@ -509,6 +633,8 @@ export function createDaemonPreferencesClient<T extends object>(
           loadError: document.loadError,
           legacy: base.legacy,
           persisted: true,
+          savesHeld: base.savesHeld,
+          session: base.session,
         },
         'own',
       );
@@ -554,13 +680,20 @@ export function createDaemonPreferencesClient<T extends object>(
     }
     let base = await current();
     for (let attempt = 1; ; attempt += 1) {
-      if (base.legacy.kind === 'pending')
+      // A held save is sent: the daemon's write latch holds it.
+      if (base.legacy.kind === 'pending' && !base.savesHeld)
         throw new DaemonPreferencesRecoveryRequiredError();
       const previous = base.stored;
       const patch = await updater(previous);
+      // Over a held restore, `previous` is a domain document no read proved.
       if (patch === null && updateOptions.isClientOnly?.() === true)
-        return { previous, next: previous };
-      const sent = patch === null ? {} : patchToSend(previous, patch);
+        return base.legacy.kind === 'pending'
+          ? { previous, next: previous, unread: true }
+          : { previous, next: previous };
+      const sent =
+        patch === null
+          ? {}
+          : patchToSend(previous, patch, base.legacy.kind === 'pending');
       if (Object.keys(sent).length > 0 && patch !== null) {
         const outcome = await send(base, patch, sent, updateOptions.route);
         if (outcome.kind === 'committed') {
@@ -669,6 +802,9 @@ export function createDaemonPreferencesClient<T extends object>(
     // Unknown until the first read: unproven, so treated as latched.
     isRecoveryLatched: () =>
       snapshot === null || snapshot.legacy.kind === 'pending',
+    holdsSaves: () => snapshot?.savesHeld === true,
+    isLive: () => live(snapshot),
+    acknowledged: () => snapshot?.stored ?? null,
     peekLoadError: () =>
       snapshot?.loadError ? projectLoadError(snapshot.loadError) : null,
     acknowledgeLoadError: () => {
@@ -688,6 +824,8 @@ export function createDaemonPreferencesClient<T extends object>(
       migrationTimestamp = undefined;
       pendingEchoes = [];
       discovered = null;
+      writesOpened = false;
+      announced = null;
     },
     readLegacyClientLocal: async (): Promise<LegacyClientLocalRead> => {
       let state: Snapshot<T>;

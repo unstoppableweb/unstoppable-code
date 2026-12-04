@@ -7,10 +7,12 @@
  * (this computer's windows and Remote Control) and every new tab, over a
  * disposable data directory with the real Bot registry, chat state and Work
  * Entries:
- * - Bots on: a send to the current Primary is admitted.
- * - Any other chat in the Primary scope, a send without a chat and a new tab
- *   there are refused, also before the Primary exists.
- * - Bots off: the named Primary is refused like any other chat there.
+ * - Bots on: a send to the current Primary is admitted, and so are a new
+ *   chat tab beside it and a send to that live tab (owner decision
+ *   2026-12-03, CAN-8872).
+ * - A chat ID with no tab in the Primary scope, a file tab there and a send
+ *   without a chat are refused; before the Primary exists, a new tab is too.
+ * - Bots off: the named Primary and the tabs beside it are refused.
  * - The Orchestrator's Work Entries admit sends and new tabs as before.
  */
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -34,13 +36,17 @@ import {
   BOT_PRIMARY_SCOPE_ID,
 } from '@canopy/protocol/chat-targets';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import { createPersistedChatTab } from '@canopy/desktop-shared/persisted-chat-state';
+import {
+  createPersistedChatTab,
+  createPersistedFileTab,
+} from '@canopy/desktop-shared/persisted-chat-state';
 import { assertBotChatScope } from '../bot-chat-scope';
 import { captureLocalBotEffectAdmission } from '../bot-effect-admission';
 import { ensureBotPrimaryReady } from '../primary-provisioning';
 import { getBotRegistryStore } from '../registry-store';
 import { getChatStateService } from '../../services/chat-state-service';
 import { createWorkEntry } from '../../lib/cowork-work-entries';
+import { readChatTabsFile } from '../../lib/chat-tabs-reader';
 
 const REFUSED = "This Bot's Primary chat is not available here.";
 
@@ -97,12 +103,15 @@ const scopeCheck = (
   assertBotChatScope({ projectId: APP_ADVISOR_PROJECT_ID, ...target }, effect);
 
 describe("A person sends to the Orchestrator's Primary only with Bots on (CAN-7420, BOTS-20 slice 2)", () => {
-  it('admits a send to the current Primary only while Bots are on, and refuses every other chat or new tab in its scope', async () => {
+  it('admits the current Primary and live chat tabs beside it only while Bots are on, and refuses a chat with no tab there', async () => {
     await seedWorkEntry();
     gate.enabled = true;
-    // Before the Primary exists, its scope admits nothing.
+    // Before the Primary exists, its scope admits nothing, not even a new tab.
     await expect(
       scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'not-yet-named' }),
+    ).rejects.toThrow(REFUSED);
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID }, 'create'),
     ).rejects.toThrow(REFUSED);
 
     await ensureBotPrimaryReady(
@@ -126,25 +135,65 @@ describe("A person sends to the Orchestrator's Primary only with Bots on (CAN-74
       scopeCheck({ worktreeId: 'entry-recent' }, 'create'),
     ).resolves.toBeUndefined();
 
-    // Any other chat in the Primary scope, and any new tab there, is refused.
+    // A new chat tab beside the Primary is admitted (+ or Cmd/Ctrl+T), and
+    // once it is written, a send to it is too (CAN-8872).
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID }, 'create'),
+    ).resolves.toBeUndefined();
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'chat-extra' }),
+    ).rejects.toThrow(REFUSED);
+    const home = await readChatTabsFile(
+      APP_ADVISOR_PROJECT_ID,
+      BOT_PRIMARY_SCOPE_ID,
+    );
+    await getChatStateService().replaceCompatibilityTabs(
+      { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: BOT_PRIMARY_SCOPE_ID },
+      {
+        version: 1,
+        tabs: [
+          ...home.tabs,
+          createPersistedChatTab({
+            id: 'chat-extra',
+            createdAt: '2026-12-03T00:00:00.000Z',
+          }),
+          createPersistedFileTab({
+            id: 'file-extra',
+            filePath: 'notes.md',
+            createdAt: '2026-12-03T00:00:00.000Z',
+          }),
+        ],
+        activeTabId: 'chat-extra',
+      },
+      { changedTabIds: ['chat-extra', 'file-extra'] },
+    );
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'chat-extra' }),
+    ).resolves.toBeUndefined();
+
+    // A chat with no tab in the Primary scope (another scope's chat), a file
+    // tab there and a send without a chat are refused.
     await expect(
       scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'chat-recent' }),
     ).rejects.toThrow(REFUSED);
     await expect(
-      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID }),
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'file-extra' }),
     ).rejects.toThrow(REFUSED);
     await expect(
-      scopeCheck(
-        { worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: primaryChatId },
-        'create',
-      ),
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID }),
     ).rejects.toThrow(REFUSED);
 
-    // Bots off: the named Primary is refused like any other chat there, and
-    // the Work Entries keep admitting sends.
+    // Bots off: the named Primary and the tab beside it are refused, no new
+    // tab is admitted there, and the Work Entries keep admitting sends.
     gate.enabled = false;
     await expect(
       scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: primaryChatId }),
+    ).rejects.toThrow(REFUSED);
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'chat-extra' }),
+    ).rejects.toThrow(REFUSED);
+    await expect(
+      scopeCheck({ worktreeId: BOT_PRIMARY_SCOPE_ID }, 'create'),
     ).rejects.toThrow(REFUSED);
     await expect(
       scopeCheck({ worktreeId: 'entry-recent', chatId: 'chat-recent' }),

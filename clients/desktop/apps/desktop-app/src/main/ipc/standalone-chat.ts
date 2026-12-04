@@ -511,6 +511,8 @@ function sanitizeResumedTab(
     sdkSessionId: undefined,
     claudeForkSessionOnNextSend: undefined,
     pendingPlanExit: undefined,
+    // Its request goes with the plan, so no resolution can answer it (CAN-8732).
+    pendingPlanExitRequestId: undefined,
     trackedPlanId: undefined,
     trackedPlanSource: undefined,
     trackedPlanReviewStatus: undefined,

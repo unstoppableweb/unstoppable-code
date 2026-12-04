@@ -361,6 +361,35 @@ export function recordScriptReadRoute(
   counters.route.add(`scripts.${operation}.${outcome}`, 1);
 }
 
+/** A routed script definition read (CAN-7973). */
+export type ScriptDefinitionReadRouteOperation = 'list' | 'get';
+
+/**
+ * Where one routed script definition read ran, counted once per read
+ * (CAN-7973), with the same outcomes as the script run reads.
+ */
+export function recordScriptDefinitionReadRoute(
+  operation: ScriptDefinitionReadRouteOperation,
+  outcome: 'daemon.served' | 'daemon.refused' | 'daemon.fallback' | 'direct',
+): void {
+  counters.route.add(`scriptDefinitions.${operation}.${outcome}`, 1);
+}
+
+/** A routed script definition write (CAN-7973). */
+export type ScriptDefinitionWriteRouteOperation = 'upsert' | 'delete';
+
+/**
+ * Where one routed script definition write ran, counted once per write
+ * (CAN-7973). A selected write is served or failed on the daemon; only an
+ * unselected one runs in process (`direct`).
+ */
+export function recordScriptDefinitionWriteRoute(
+  operation: ScriptDefinitionWriteRouteOperation,
+  outcome: 'daemon.served' | 'daemon.failed' | 'direct',
+): void {
+  counters.route.add(`scriptDefinitions.${operation}.${outcome}`, 1);
+}
+
 /** Where a user's Stop of an orphaned script run ran. */
 export type ScriptStopRouteOutcome =
   | 'daemon.served'
@@ -381,7 +410,7 @@ export function recordScriptStopRoute(outcome: ScriptStopRouteOutcome): void {
 }
 
 /** A `worker.pipeline.execution` read Electron main routes (CAN-7874). */
-export type PipelineReadRouteOperation = 'get';
+export type PipelineReadRouteOperation = 'get' | 'list';
 
 /**
  * Where one routed pipeline execution read ran, counted once per read

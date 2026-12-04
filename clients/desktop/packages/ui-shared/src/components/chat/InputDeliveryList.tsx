@@ -47,6 +47,28 @@ const LABELS = {
 };
 
 const DRAFT_REVISION_TIMEOUT_MS = 10_000;
+// A Save or Close the host didn't confirm keeps the editor read-only until a
+// row update shows whether it was applied, at most this long.
+const UNCONFIRMED_OUTCOME_WAIT_MS = 10_000;
+
+/**
+ * Why a host refused a delivery row's action, for a surface that can tell
+ * (CAN-8838). `stale`: the row changed there since the text's base, so
+ * pressing again replaces it. `unconfirmed`: no answer came, so the editor
+ * waits for the row to show the outcome. Any other failure keeps the base.
+ */
+export class InputDeliveryRefusal extends Error {
+  override readonly name = 'InputDeliveryRefusal';
+  constructor(
+    message: string,
+    readonly reason: 'stale' | 'unconfirmed',
+  ) {
+    super(message);
+  }
+}
+// An Edit that settles without opening the row (one that timed out resolves
+// too) stops waiting for it after this long.
+const EDIT_CLAIM_TIMEOUT_MS = 5_000;
 
 export interface InputDeliveryListProps {
   receivingContext?: AgentSentReceivingContext;
@@ -59,6 +81,25 @@ export interface InputDeliveryListProps {
     action: ChatInputDeliveryAction,
     text?: string,
   ) => Promise<void>;
+  /**
+   * The actions this surface may take, for every row or per row; others
+   * aren't offered. Omitted, every action is (a paired computer's chat takes
+   * only some, CAN-8532).
+   */
+  actions?:
+    | ReadonlySet<ChatInputDeliveryAction>
+    | ((row: ChatInputDeliveryView) => ReadonlySet<ChatInputDeliveryAction>);
+  /**
+   * A row opened for editing elsewhere takes neither focus nor a draft from
+   * this surface until it presses Edit on that row.
+   */
+  requireLocalEdit?: boolean;
+  /**
+   * Edit opens a session under a token minted here, which the editor's
+   * writes carry (CAN-8815). The row is this surface's while it shows that
+   * token, so its draft saves while typing; a reopen elsewhere ends it.
+   */
+  editTokens?: boolean;
 }
 
 interface InputDeliveryRowProps {
@@ -68,6 +109,9 @@ interface InputDeliveryRowProps {
   /** Reports an action's outcome so the list can outlive a removed row. */
   onActionSettled: (rowId: string, error: string) => void;
   reportErrorInHost: boolean;
+  actions?: ReadonlySet<ChatInputDeliveryAction>;
+  requireLocalEdit: boolean;
+  editTokens: boolean;
 }
 
 const InputDeliveryRow = memo(function InputDeliveryRow({
@@ -76,7 +120,12 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
   receivingContext: explicitContext,
   onActionSettled,
   reportErrorInHost,
+  actions,
+  requireLocalEdit,
+  editTokens,
 }: InputDeliveryRowProps): JSX.Element {
+  const offers = (action: ChatInputDeliveryAction): boolean =>
+    actions === undefined || actions.has(action);
   const receivingContext = useAgentSentReceivingContext(explicitContext);
   const botTint = useAgentSentBotTint(row.agentSent);
   const agentTitle = row.agentSent ? (
@@ -85,7 +134,13 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       receivingContext={receivingContext}
     />
   ) : null;
-  const [draft, setDraft] = useState(row.draft ?? row.text);
+  // The editor's text and the revision it's based on, set together so a Save
+  // or Close never pairs text from one revision with another (CAN-8838).
+  const [edit, setEdit] = useState({
+    text: row.draft ?? row.text,
+    base: row.revision,
+  });
+  const draft = edit.text;
   const [acting, setBusy] = useState(false);
   // A saved draft bumps the row revision on the host. Hold every action until
   // that revision arrives so none is sent with the one the draft replaced.
@@ -95,6 +150,23 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     draftSave !== undefined &&
     row.revision <= draftSave.revision;
   const busy = acting || awaitingDraftRevision;
+  // Text typed after Save or Close is pressed would never be sent.
+  const [closing, setClosing] = useState(false);
+  // An unconfirmed Save or Close may still be applied there: the revision it
+  // was sent at, until the row moves on.
+  const [awaitingOutcome, setAwaitingOutcome] = useState<number>();
+  useEffect(() => {
+    if (awaitingOutcome === undefined) return;
+    if (row.revision !== awaitingOutcome || row.state !== 'editing') {
+      setAwaitingOutcome(undefined);
+      return;
+    }
+    const timer = setTimeout(
+      () => setAwaitingOutcome(undefined),
+      UNCONFIRMED_OUTCOME_WAIT_MS,
+    );
+    return (): void => clearTimeout(timer);
+  }, [awaitingOutcome, row.revision, row.state]);
   const [error, setError] = useState('');
   const [resendWarningOpen, setResendWarningOpen] = useState(false);
   useEffect(() => {
@@ -109,6 +181,44 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     return (): void => clearTimeout(timer);
   }, [awaitingDraftRevision, draftSave]);
   const pendingAction = useRef(false);
+  // An Edit pressed here waits ('pending') until it succeeds ('settled'), and
+  // the row is this surface's ('owned') only once it is open after that.
+  // Only an owned row takes focus and drafts here: one opened while the Edit
+  // is in flight, or after it failed, never is.
+  const editClaim = useRef<'pending' | 'settled' | 'owned' | null>(null);
+  const editClaimTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // Where drafts don't save here, Save and Close send the revision the local
+  // text is based on, so a newer draft saved elsewhere refuses them instead
+  // of being replaced. It follows the row while nothing is typed here.
+  const holdsBase = requireLocalEdit && !offers('save-draft');
+  // The sessions this surface's Edits asked for (CAN-8815), one live while
+  // the row shows it. An unconfirmed Edit's stays through a retry, as that
+  // computer may hold it (CAN-8910). Without one the editor's writes hold
+  // their base as above.
+  const editTokenSet = useRef<readonly string[]>([]);
+  const session = (): string | undefined =>
+    editTokens &&
+    row.state === 'editing' &&
+    row.editToken !== undefined &&
+    editTokenSet.current.includes(row.editToken)
+      ? row.editToken
+      : undefined;
+  // Once the row shows one of them, the others can no longer open it.
+  useEffect(() => {
+    if (row.editToken && editTokenSet.current.includes(row.editToken))
+      editTokenSet.current = [row.editToken];
+  }, [row.editToken]);
+  const owns = (): boolean =>
+    editTokens ? session() !== undefined : editClaim.current === 'owned';
+  // After a stale Save or Close, only a press sends again: the base moved to
+  // the newer draft, which typed text must not reach on its own (CAN-8815).
+  const staleHold = useRef(false);
+  useEffect(() => {
+    if (row.state === 'editing') {
+      if (editClaim.current === 'settled') editClaim.current = 'owned';
+    } else if (editClaim.current !== 'pending') editClaim.current = null;
+  }, [row.state, row.revision]);
+  useEffect(() => (): void => clearTimeout(editClaimTimer.current), []);
   const editFocus = useRef<{ allowed: boolean; dispose: () => void } | null>(
     null,
   );
@@ -132,11 +242,21 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     currentAction.current = { row, onAction };
   }, [row, onAction]);
   useEffect(() => {
+    if (row.state !== 'editing') staleHold.current = false;
     if (row.state !== 'editing' || !localDraft.current) {
-      setDraft(row.draft ?? row.text);
+      setEdit({ text: row.draft ?? row.text, base: row.revision });
       localDraft.current = false;
+    } else if (
+      // This surface's own draft, shown back (CAN-8815): typed text goes on
+      // from it. A draft saved elsewhere never moves the base.
+      editTokens &&
+      saveRevision.current?.revision === row.revision - 1 &&
+      saveRevision.current.draft === row.draft
+    ) {
+      const base = row.revision;
+      setEdit((current) => ({ ...current, base }));
     }
-  }, [row.draft, row.text, row.state]);
+  }, [row.draft, row.text, row.state, row.revision, editTokens]);
   useEffect(() => {
     if (row.state !== 'uncertain') setResendWarningOpen(false);
   }, [row.state]);
@@ -153,7 +273,12 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       returnEditFocus.current =
         element?.contains(element.ownerDocument.activeElement) ?? false;
     }
+    const minted = editTokens && action === 'edit' ? crypto.randomUUID() : '';
+    if (minted)
+      editTokenSet.current = [...editTokenSet.current, minted].slice(-4);
     if (action === 'edit') {
+      clearTimeout(editClaimTimer.current);
+      editClaim.current = 'pending';
       editFocus.current?.dispose();
       const document = rowRef.current?.ownerDocument;
       const attempt = {
@@ -168,14 +293,96 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     }
     pendingAction.current = true;
     setBusy(true);
+    setClosing(action === 'save' || action === 'close-editor');
     setError('');
     try {
-      await onAction(row, action, text);
+      const token = action === 'edit' ? minted || undefined : session();
+      const closes = action === 'save' || action === 'close-editor';
+      await onAction(
+        {
+          ...row,
+          revision:
+            closes && (holdsBase || editTokens) ? edit.base : row.revision,
+          // Only this surface's session crosses, never one shown from
+          // elsewhere.
+          editToken: action === 'edit' || closes ? token : undefined,
+        },
+        action,
+        text,
+      );
+      const opened = currentAction.current.row;
+      if (action === 'edit' && editClaim.current === 'pending') {
+        if (
+          opened.state === 'editing' &&
+          (!editTokens || opened.editToken === minted)
+        ) {
+          // Already open for this Edit: it takes focus now.
+          editClaim.current = 'owned';
+          // Only where the row's opening didn't focus it already, and only
+          // if nothing else took focus since Edit was pressed.
+          const input = editorRef.current;
+          if (
+            input &&
+            requireLocalEdit &&
+            editFocus.current?.allowed === true
+          ) {
+            input.focus({ preventScroll: true });
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+          editFocus.current?.dispose();
+          editFocus.current = null;
+        } else {
+          editClaim.current = 'settled';
+          editClaimTimer.current = setTimeout(() => {
+            if (editClaim.current === 'settled') editClaim.current = null;
+          }, EDIT_CLAIM_TIMEOUT_MS);
+        }
+      }
       onActionSettled(row.id, '');
     } catch (failure) {
+      // Only a stale refusal shows the change, so pressing again replaces it.
+      // Any other failure keeps the base: a retry can't pass a newer draft.
+      if (
+        (action === 'save' || action === 'close-editor') &&
+        failure instanceof InputDeliveryRefusal &&
+        failure.reason === 'stale'
+      ) {
+        const latest = currentAction.current.row.revision;
+        staleHold.current = editTokens;
+        setEdit((current) =>
+          latest > current.base ? { ...current, base: latest } : current,
+        );
+      }
+      if (
+        (action === 'save' || action === 'close-editor') &&
+        failure instanceof InputDeliveryRefusal &&
+        failure.reason === 'unconfirmed'
+      )
+        setAwaitingOutcome(row.revision);
       if (action === 'edit') {
-        editFocus.current?.dispose();
-        editFocus.current = null;
+        // A refused Edit opens nothing here, even a row already open. It
+        // never focused the editor (only a confirmed Edit does), so focus
+        // stays where the user or another accepted Edit put it (CAN-8845).
+        editClaim.current = null;
+        // Unconfirmed, that computer may hold it: the row decides, and focus
+        // the user moved since stays theirs.
+        if (
+          !(
+            editTokens &&
+            failure instanceof InputDeliveryRefusal &&
+            failure.reason === 'unconfirmed'
+          )
+        ) {
+          editTokenSet.current = editTokenSet.current.filter(
+            (token) => token !== minted,
+          );
+          // An earlier Edit that computer may still confirm keeps the guard,
+          // so focus the user moved since stays theirs (CAN-8910).
+          if (editTokenSet.current.length === 0) {
+            editFocus.current?.dispose();
+            editFocus.current = null;
+          }
+        }
       }
       const message =
         failure instanceof Error
@@ -186,10 +393,20 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     } finally {
       pendingAction.current = false;
       setBusy(false);
+      setClosing(false);
     }
   };
   useEffect(() => {
-    if (row.state !== 'editing' || busy || draft === (row.draft ?? row.text))
+    if (
+      row.state !== 'editing' ||
+      busy ||
+      draft === (row.draft ?? row.text) ||
+      (actions !== undefined && !actions.has('save-draft')) ||
+      (requireLocalEdit && !owns()) ||
+      // A draft saved elsewhere moved the row: nothing typed here goes over
+      // it (CAN-8815).
+      (editTokens && (edit.base !== row.revision || staleHold.current))
+    )
       return;
     if (
       saveRevision.current?.revision === row.revision &&
@@ -203,7 +420,11 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       saveRevision.current = { revision: row.revision, draft };
       const current = currentAction.current;
       void current
-        .onAction(current.row, 'save-draft', draft)
+        .onAction(
+          { ...current.row, editToken: editTokens ? session() : undefined },
+          'save-draft',
+          draft,
+        )
         .then((): void => setDraftSave({ revision: current.row.revision }))
         .catch((failure: unknown) => {
           setError(
@@ -218,10 +439,22 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
         });
     }, 250);
     return (): void => clearTimeout(timer);
-  }, [row.state, row.revision, row.draft, row.text, draft, busy]);
+  }, [
+    row.state,
+    row.revision,
+    row.draft,
+    row.text,
+    draft,
+    busy,
+    actions,
+    requireLocalEdit,
+    row.editToken,
+    edit.base,
+    editTokens,
+  ]);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    if (row.state !== 'editing') return;
+    if (row.state !== 'editing' || (requireLocalEdit && !owns())) return;
     const attempt = editFocus.current;
     attempt?.dispose();
     editFocus.current = null;
@@ -229,7 +462,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     if (!input || attempt?.allowed === false) return;
     input.focus({ preventScroll: true });
     input.setSelectionRange(input.value.length, input.value.length);
-  }, [row.state]);
+  }, [row.state, requireLocalEdit, row.editToken]);
   useEffect(() => {
     if (row.state !== 'cancelled' || busy || !returnEditFocus.current) return;
     returnEditFocus.current = false;
@@ -262,7 +495,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
   const editable =
     ((row.state === 'pending' && row.canWithdraw) ||
       row.state === 'cancelled') &&
-    !row.generated;
+    !row.generated &&
+    offers('edit');
   const steeringRequest = hostMessagePresentation(shownText);
   // A fired watcher's message reads as the wake row it becomes, not an info
   // bubble (chat-blocks.md, Watchers): its delivery state is the row's status,
@@ -276,75 +510,79 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     <>
       {((row.state === 'pending' && row.canWithdraw) ||
         row.state === 'cancelled' ||
-        row.state === 'uncertain') && (
-        // The resend warning only follows these actions (it needs the
-        // uncertain state), so they share one group.
-        <Stack gap="inline">
-          <div className="flex flex-wrap justify-end gap-2">
-            {(row.state === 'cancelled' || row.state === 'uncertain') && (
-              <Button
-                ref={row.state === 'uncertain' ? resendButtonRef : undefined}
-                variant="secondary"
-                size="compact"
-                data-testid="input-delivery-resend"
-                disabled={busy}
-                onClick={() => {
-                  if (row.state === 'uncertain') {
-                    setResendWarningOpen(true);
-                  } else {
-                    void act('resend');
-                  }
-                }}
-              >
-                Resend
-              </Button>
-            )}
-            {row.state !== 'uncertain' && (
-              <Button
-                variant="secondary"
-                size="compact"
-                data-testid="input-delivery-queue"
-                disabled={busy}
-                onClick={() => void act('queue')}
-              >
-                Queue
-              </Button>
-            )}
-          </div>
-          {row.state === 'uncertain' && resendWarningOpen && (
-            <div
-              data-testid="input-delivery-resend-warning"
-              className="flex flex-wrap items-center justify-end gap-2 text-3xs fg-secondary"
-              role="status"
-              aria-live="polite"
-            >
-              <span>Send again? It may arrive twice.</span>
-              <Button
-                variant="secondary"
-                size="compact"
-                data-testid="input-delivery-resend-confirm"
-                disabled={busy}
-                onClick={() => void act('resend')}
-              >
-                Send again
-              </Button>
-              <Button
-                ref={resendKeepButtonRef}
-                variant="secondary"
-                size="compact"
-                data-testid="input-delivery-resend-keep"
-                disabled={busy}
-                onClick={() => {
-                  setResendWarningOpen(false);
-                  resendButtonRef.current?.focus();
-                }}
-              >
-                Keep
-              </Button>
+        row.state === 'uncertain') &&
+        (offers('resend') || offers('queue')) && (
+          // The resend warning only follows these actions (it needs the
+          // uncertain state), so they share one group.
+          <Stack gap="inline">
+            <div className="flex flex-wrap justify-end gap-2">
+              {(row.state === 'cancelled' || row.state === 'uncertain') &&
+                offers('resend') && (
+                  <Button
+                    ref={
+                      row.state === 'uncertain' ? resendButtonRef : undefined
+                    }
+                    variant="secondary"
+                    size="compact"
+                    data-testid="input-delivery-resend"
+                    disabled={busy}
+                    onClick={() => {
+                      if (row.state === 'uncertain') {
+                        setResendWarningOpen(true);
+                      } else {
+                        void act('resend');
+                      }
+                    }}
+                  >
+                    Resend
+                  </Button>
+                )}
+              {row.state !== 'uncertain' && offers('queue') && (
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  data-testid="input-delivery-queue"
+                  disabled={busy}
+                  onClick={() => void act('queue')}
+                >
+                  Queue
+                </Button>
+              )}
             </div>
-          )}
-        </Stack>
-      )}
+            {row.state === 'uncertain' && resendWarningOpen && (
+              <div
+                data-testid="input-delivery-resend-warning"
+                className="flex flex-wrap items-center justify-end gap-2 text-3xs fg-secondary"
+                role="status"
+                aria-live="polite"
+              >
+                <span>Send again? It may arrive twice.</span>
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  data-testid="input-delivery-resend-confirm"
+                  disabled={busy}
+                  onClick={() => void act('resend')}
+                >
+                  Send again
+                </Button>
+                <Button
+                  ref={resendKeepButtonRef}
+                  variant="secondary"
+                  size="compact"
+                  data-testid="input-delivery-resend-keep"
+                  disabled={busy}
+                  onClick={() => {
+                    setResendWarningOpen(false);
+                    resendButtonRef.current?.focus();
+                  }}
+                >
+                  Keep
+                </Button>
+              </div>
+            )}
+          </Stack>
+        )}
     </>
   );
   return (
@@ -365,12 +603,24 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
             inputTestId="input-delivery-editor"
             ariaLabel="Edit pending message"
             value={draft}
+            // Text this surface can't save or keep isn't typed into.
+            readOnly={
+              closing ||
+              awaitingOutcome !== undefined ||
+              (!offers('save') &&
+                !offers('save-draft') &&
+                !offers('close-editor'))
+            }
             onChange={(text) => {
               localDraft.current = true;
-              setDraft(text);
+              setEdit((current) => ({ ...current, text }));
             }}
             onKeyDown={(event) => {
-              if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+              if (
+                event.key === 'Escape' &&
+                !event.nativeEvent.isComposing &&
+                offers('close-editor')
+              ) {
                 event.preventDefault();
                 event.stopPropagation();
                 void act('close-editor', draft);
@@ -378,7 +628,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
             }}
             actions={
               <>
-                {row.editResubmits && (
+                {row.editResubmits && offers('resend-original') && (
                   <Button
                     variant="ghost"
                     disabled={busy}
@@ -387,20 +637,24 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                     Cancel edits and resend original
                   </Button>
                 )}
-                <Button
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() => void act('close-editor', draft)}
-                >
-                  Close
-                </Button>
-                <Button
-                  variant="primary"
-                  disabled={busy || !draft.trim()}
-                  onClick={() => void act('save', draft)}
-                >
-                  {row.editResubmits ? 'Save and resend' : 'Save'}
-                </Button>
+                {offers('close-editor') && (
+                  <Button
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => void act('close-editor', draft)}
+                  >
+                    Close
+                  </Button>
+                )}
+                {offers('save') && (
+                  <Button
+                    variant="primary"
+                    disabled={busy || !draft.trim()}
+                    onClick={() => void act('save', draft)}
+                  >
+                    {row.editResubmits ? 'Save and resend' : 'Save'}
+                  </Button>
+                )}
               </>
             }
             childrenGap="tight"
@@ -416,11 +670,10 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 className="text-s fg-secondary"
                 role={error ? 'alert' : undefined}
               >
-                {error ? (
-                  <span className={REPLAY_BLOCK_CLASS}>{error}</span>
-                ) : (
-                  row.reason
-                )}
+                {/* Either can name the other computer's files. */}
+                <span className={REPLAY_BLOCK_CLASS}>
+                  {error || row.reason}
+                </span>
               </p>
             )}
           </MessageEditCard>
@@ -436,7 +689,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
             </span>
           }
           actions={
-            row.state === 'pending' && row.canWithdraw ? (
+            row.state === 'pending' && row.canWithdraw && offers('cancel') ? (
               <Button
                 variant="ghost"
                 size="compact"
@@ -448,7 +701,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
               >
                 <TrashIcon size="sm" aria-hidden="true" />
               </Button>
-            ) : row.state === 'cancelled' || row.state === 'uncertain' ? (
+            ) : (row.state === 'cancelled' || row.state === 'uncertain') &&
+              offers('dismiss') ? (
               <Button
                 variant="ghost"
                 size="compact"
@@ -514,7 +768,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                       onEdit={() => act('edit')}
                     />
                   )}
-                  {row.state === 'pending' && (
+                  {row.state === 'pending' && offers('cancel') && (
                     <Button
                       variant="secondary"
                       size="compact"
@@ -527,7 +781,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                       <TrashIcon size="sm" aria-hidden="true" />
                     </Button>
                   )}
-                  {row.state === 'cancelled' && (
+                  {row.state === 'cancelled' && offers('dismiss') && (
                     <Tooltip label="Dismiss message">
                       <Button
                         variant="secondary"
@@ -544,7 +798,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                   )}
                 </div>
               )}
-              {row.state === 'uncertain' && (
+              {row.state === 'uncertain' && offers('dismiss') && (
                 <div className="absolute -right-2 -top-2 z-10 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:right-0 pointer-coarse:top-0 pointer-coarse:opacity-100">
                   <Tooltip label="Dismiss message">
                     <Button
@@ -577,7 +831,9 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                   ) : (
                     steeringRequest?.title
                   )}
-                  <div className="whitespace-pre-wrap break-words">
+                  <div
+                    className={`whitespace-pre-wrap break-words ${REPLAY_BLOCK_CLASS}`}
+                  >
                     {steeringRequest?.text ?? shownText}
                   </div>
                 </div>
@@ -589,7 +845,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 )}
                 {detail && (
                   <p
-                    className="text-3xs fg-secondary"
+                    // A refusal can name the other computer's files.
+                    className={`text-3xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
                     role={error ? 'alert' : undefined}
                   >
                     {detail}
@@ -611,6 +868,9 @@ export const InputDeliveryList = memo(function InputDeliveryList({
   onAction,
   onFocusedRowRemoved,
   onError,
+  actions,
+  requireLocalEdit = false,
+  editTokens = false,
 }: InputDeliveryListProps): JSX.Element {
   const focusedRow = useRef<{ id: string; document: Document } | null>(null);
   const [failure, setFailure] = useState<{
@@ -680,6 +940,9 @@ export const InputDeliveryList = memo(function InputDeliveryList({
           onActionSettled={onActionSettled}
           reportErrorInHost={onError !== undefined}
           receivingContext={receivingContext}
+          actions={typeof actions === 'function' ? actions(row) : actions}
+          requireLocalEdit={requireLocalEdit}
+          editTokens={editTokens}
         />
       ))}
     </Stack>

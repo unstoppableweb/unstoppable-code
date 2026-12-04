@@ -102,15 +102,14 @@ export const REMOTE_READ_ONLY_CHAT_REFUSAL = 'This chat is read-only.';
 /**
  * A remote controller's approving resolution is refused for a plan that
  * can't take it (CAN-8569): an OpenCode plan approves through its own atomic
- * send, and a Cursor plan can't consume its proposal on approval. A
- * read-only chat takes no resolution at all. Every other plan resolves as it
- * did, and dismissals pass.
+ * send, and a Cursor plan can't consume its proposal on approval. Every other
+ * plan resolves as it did, and dismissals pass. A read-only chat's refusal
+ * covers every remote resolution, in the chat state service (CAN-8726).
  */
 export function remotePlanApprovalRefusal(
   tab: PersistedChatTab,
   patch: ChatTabSettingsPatch,
 ): string | null {
-  if (tab.readOnly === true) return REMOTE_READ_ONLY_CHAT_REFUSAL;
   if (patch.trackedPlanReviewStatus !== 'approved') return null;
   const source = tab.pendingPlanExit?.source;
   return source === 'opencode' || source === 'cursor'

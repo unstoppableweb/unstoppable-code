@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
   assertHostBuildStorageStartup,
@@ -271,10 +272,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   if (closureReceipt) lifetime.requestClosureReceipt();
   if (gitReceipt) lifetime.requestGitReceipt();
   const stops = listenForStopSignals(process);
-  const { claimHandle, ownerSecret } = await consumeDaemonHandoff({
+  const handoff = await consumeDaemonHandoff({
     env: process.env,
     openStream: () => process.stdin,
   });
+  const { claimHandle, ownerSecret, ownerProcess } = handoff;
   const cloudEndpoint = readDaemonCloudEndpoint(
     e2eCloudEndpoint() ??
       (typeof __CANOPY_DAEMON_CLOUD_ENDPOINT__ === 'undefined'
@@ -311,15 +313,19 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         : '',
     ...(claimHandle && { claimHandle }),
     ...(ownerSecret && { ownerSecret }),
+    ...(ownerProcess && { ownerProcess }),
     ...(hostPlatformOperatingSystem() === 'win32' && {
       windowsProcessPath: isSea()
-        ? join(dirname(process.execPath), WINDOWS_PROCESS_FILE)
-        : resolve(
-            import.meta.dirname,
-            '../../..',
-            '.cache/bin/win32-x64',
-            WINDOWS_PROCESS_FILE,
-          ),
+        ? join(dirname(realpathSync(process.execPath)), WINDOWS_PROCESS_FILE)
+        : process.arch === 'x64' || process.arch === 'arm64'
+          ? resolve(
+              import.meta.dirname,
+              '../../..',
+              '.cache/bin',
+              process.arch === 'arm64' ? 'win32-arm64' : 'win32-x64',
+              WINDOWS_PROCESS_FILE,
+            )
+          : '',
     }),
     pipeSecurityModule: join(
       dirname(process.execPath),

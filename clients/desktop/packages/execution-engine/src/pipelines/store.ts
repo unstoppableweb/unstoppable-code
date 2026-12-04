@@ -108,6 +108,8 @@ export const {
   saveStoredPipeline,
   writeStoredPipelineRemoteMetadata,
   clearStoredPipelineRemoteMetadataByRemoteId,
+  setStoredPipelineRemoteLink,
+  clearStoredPipelineRemoteLinks,
   readStoredPipelineRevision,
   removeStoredPipeline,
   deleteStoredPipeline,

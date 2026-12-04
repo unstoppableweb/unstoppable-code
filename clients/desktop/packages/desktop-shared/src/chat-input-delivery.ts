@@ -1,4 +1,5 @@
 import {
+  isDeliveryEditToken,
   parseChatAgentSentInfo,
   parseChatWatcherFiredInfo,
 } from '@canopy/protocol/remote-control/shell';
@@ -129,6 +130,28 @@ function isChatSendMessagePayload(
   );
 }
 
+/**
+ * A message an agent, automation or watcher on this computer sent, or one
+ * carrying its hidden context: another computer may only dismiss or cancel
+ * it, never change or resend it (CAN-8710).
+ */
+export function isHostOnlyInputRequest(
+  request: Pick<
+    ChatSendMessageRequest,
+    | 'agentSenderProvenance'
+    | 'nativeAutomationRunInputId'
+    | 'watcherFired'
+    | 'hiddenContext'
+  >,
+): boolean {
+  return (
+    request.agentSenderProvenance !== undefined ||
+    request.nativeAutomationRunInputId !== undefined ||
+    request.watcherFired !== undefined ||
+    request.hiddenContext !== undefined
+  );
+}
+
 /** Unknown versions and malformed identities survive storage but remain inert. */
 export function isInputLedger(value: unknown): value is InputLedger {
   if (
@@ -182,6 +205,7 @@ export function isInputLedger(value: unknown): value is InputLedger {
           !row.ordinaryContinuation.attemptId ||
           !nonnegativeInteger(row.ordinaryContinuation.epoch))) ||
       (row.ordinaryOnly !== undefined && row.ordinaryOnly !== true) ||
+      (row.hostOnly !== undefined && row.hostOnly !== true) ||
       (row.notDelivered !== undefined &&
         (!record(row.notDelivered) ||
           typeof row.notDelivered.attemptId !== 'string' ||
@@ -381,6 +405,11 @@ export function inputDeliveryViews(
           ? { notDelivered: true }
           : {}),
         ...(isGeneratedInputRequest(row.payload) ? { generated: true } : {}),
+        ...(row.hostOnly === true ? { hostOnly: true } : {}),
+        // A malformed stored token is no session; it never hides the row.
+        ...(isDeliveryEditToken(row.editToken)
+          ? { editToken: row.editToken }
+          : {}),
       };
     });
 }

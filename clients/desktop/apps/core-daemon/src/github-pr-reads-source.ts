@@ -2,9 +2,18 @@ import {
   GitHubRequestError,
   type GitHubCredentialDescription,
   type GitHubPullRequestRecord,
+  type GitHubRepositoryRef,
   type GitHubRequestErrorCode,
   type GitHubRequestHandle,
 } from '@canopy/core-runtime/node/github';
+import type { RuntimeModule } from '@canopy/core-runtime';
+import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
+import type { GitHubCredentialAuthority } from '@canopy/core-runtime/node/vault';
+import {
+  createDaemonPullRequestHost,
+  createRecordedGitHubRepositories,
+} from '@canopy/core-runtime/node/github/daemon-pull-request-host';
+import { createCorePullRequestReadModule } from '@canopy/core-runtime/node/github/pull-request-read-module';
 import {
   createDaemonGitHubBroker,
   type DaemonGitHubBroker,
@@ -21,12 +30,15 @@ import {
   GITHUB_PULL_REQUEST_READ_DOCUMENTS,
   listGitHubPullRequestProjections,
   readGitHubPullRequestProjection,
+  resetGitHubPullRequestReadModel,
   type GitHubPullRequestProjection,
 } from '@canopy/desktop-shared/node/github/github-pr-read-model';
 import {
   GITHUB_MERGE_QUEUE_READ_DOCUMENT,
   getGitHubMergeQueue,
+  resetGitHubMergeQueueReadModel,
 } from '@canopy/desktop-shared/node/github/merge-queue-read-model';
+import { createDaemonGitHubReadTransport } from './github-read-transport';
 
 /**
  * The GitHub queries the daemon's read lease serves, by operation: the
@@ -116,6 +128,9 @@ function toRecord(
   };
 }
 
+/** Exactly `owner/repo`: the one shape the merge queue's repository may take. */
+const REPOSITORY = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/;
+
 function readsOnly(): Promise<never> {
   return Promise.reject(
     new GitHubRequestError(
@@ -133,18 +148,58 @@ function readsOnly(): Promise<never> {
 export function createDaemonGitHubRequestHandle(options: {
   broker: DaemonGitHubBroker;
   describe: () => Promise<GitHubCredentialDescription>;
+  /** Whether a recorded workspace's origin names the repository. */
+  isRecordedRepository: (ref: GitHubRepositoryRef) => Promise<boolean>;
+  /**
+   * Changes whenever the GitHub credential is set, replaced or removed; `null`
+   * when there is none. Never the credential itself.
+   */
+  credentialEpoch: () => Promise<string | null>;
 }): GitHubRequestHandle {
   setGitHubBrokerProvider(() => options.broker.current());
-  const dispatched = <T>(
+  // A cached read is answered without a lease, so nothing read under another
+  // credential may be served: a changed or absent credential drops it all.
+  let servedEpoch: string | null = null;
+  const forgetOtherCredentials = async (): Promise<void> => {
+    let epoch: string | null;
+    try {
+      epoch = await options.credentialEpoch();
+    } catch {
+      epoch = null;
+    }
+    if (epoch === null || epoch !== servedEpoch) {
+      resetGitHubPullRequestReadModel();
+      resetGitHubMergeQueueReadModel();
+    }
+    servedEpoch = epoch;
+  };
+  const dispatched = async <T>(
     operation: GitHubReadOperation,
     read: () => Promise<T>,
-  ): Promise<T> => translated(() => options.broker.dispatch(operation, read));
+  ): Promise<T> => {
+    await forgetOtherCredentials();
+    return translated(() => options.broker.dispatch(operation, read));
+  };
   return {
     describe: options.describe,
-    getMergeQueue: (params) =>
-      dispatched('core.pullRequest.mergeQueue.get', () =>
-        getGitHubMergeQueue(params),
-      ),
+    // The merge queue names its repository itself: the daemon reads only one
+    // a recorded workspace's origin names, the reach get and list have, and
+    // refuses any other before a lease is minted.
+    getMergeQueue: async (params) => {
+      const parsed = REPOSITORY.exec(params.repository);
+      const ref = parsed
+        ? { owner: parsed[1] ?? '', repo: parsed[2] ?? '' }
+        : null;
+      if (ref === null || !(await options.isRecordedRepository(ref)))
+        throw new GitHubRequestError(
+          'not_found',
+          'The daemon reads the merge queue only of a repository recorded in a workspace.',
+        );
+      const repository = `${ref.owner}/${ref.repo}`;
+      return dispatched('core.pullRequest.mergeQueue.get', () =>
+        getGitHubMergeQueue({ ...params, repository }),
+      );
+    },
     getPullRequest: (ref, readOptions) =>
       dispatched('core.pullRequest.get', async () =>
         toRecord(
@@ -177,5 +232,86 @@ export function createDaemonGitHubRequestHandle(options: {
     createPullRequest: readsOnly,
     findOpenPullRequest: readsOnly,
     updatePullRequest: readsOnly,
+  };
+}
+
+/**
+ * The credential epoch the daemon's pull request reads compare (CAN-4109):
+ * the legacy PAT generation, which every desktop save and removal changes
+ * first, and a count of the sets and clears made through the daemon itself,
+ * which any token holder may call. `authority` is the credential authority
+ * those calls must use; a set or clear that throws counts too. `null` while
+ * there is no legacy PAT.
+ */
+export function createGitHubCredentialEpoch(options: {
+  readonly authority: GitHubCredentialAuthority;
+  readonly legacyGeneration: () => Promise<string | null>;
+}): {
+  readonly authority: GitHubCredentialAuthority;
+  readonly epoch: () => Promise<string | null>;
+} {
+  let mutations = 0;
+  const counted = async <T>(write: () => Promise<T>): Promise<T> => {
+    mutations += 1;
+    try {
+      return await write();
+    } finally {
+      mutations += 1;
+    }
+  };
+  const { authority } = options;
+  return {
+    authority: {
+      resolve: (purpose) => authority.resolve(purpose),
+      set: (input) => counted(() => authority.set(input)),
+      clear: () => counted(() => authority.clear()),
+      importIfAbsent: (input) => counted(() => authority.importIfAbsent(input)),
+    },
+    epoch: async () => {
+      const generation = await options.legacyGeneration();
+      return generation === null ? null : `${mutations}:${generation}`;
+    },
+  };
+}
+
+/**
+ * The daemon's `core.pullRequest` read module (CAN-4109): the recorded
+ * repository's checkout names the GitHub repository, and every GitHub request
+ * goes through the read transport under a single-use `github-api` lease.
+ */
+export function createDaemonPullRequestReads(options: {
+  readonly leases: GitHubCredentialLeasePort;
+  readonly dataRoot: string;
+  readonly readOriginUrl: (repoPath: string) => Promise<string>;
+  /** See {@link createDaemonGitHubRequestHandle}'s `credentialEpoch`. */
+  readonly credentialEpoch: () => Promise<string | null>;
+  readonly log: (message: string) => void;
+  readonly fetch?: typeof fetch;
+}): { readonly module: RuntimeModule; shutdown(): void } {
+  const broker = createDaemonGitHubReadBroker({
+    transport: createDaemonGitHubReadTransport({
+      leases: options.leases,
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+    }),
+    log: options.log,
+  });
+  const github = createDaemonGitHubRequestHandle({
+    broker,
+    describe: readsOnly,
+    credentialEpoch: options.credentialEpoch,
+    isRecordedRepository: createRecordedGitHubRepositories({
+      dataRoot: options.dataRoot,
+      readOriginUrl: options.readOriginUrl,
+    }),
+  });
+  return {
+    module: createCorePullRequestReadModule(
+      createDaemonPullRequestHost({
+        github,
+        dataRoot: options.dataRoot,
+        readOriginUrl: options.readOriginUrl,
+      }),
+    ),
+    shutdown: () => broker.shutdown(),
   };
 }

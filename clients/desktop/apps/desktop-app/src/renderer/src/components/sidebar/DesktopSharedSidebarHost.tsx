@@ -1,5 +1,9 @@
+import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import { useDesktopAutoDeleteAttention } from '@/components/worktree/useDesktopAutoDeleteAttention';
-import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
+import {
+  DesktopBotsProjectGlyph,
+  DesktopBotsProjectUnpinMenuItems,
+} from '@/components/bots/DesktopBotsProjectGlyph';
 import { DesktopAutoDeleteAttention } from '@/components/worktree/DesktopAutoDeleteAttention';
 import { inlineFailureText } from '@/lib/inline-app-error';
 import {
@@ -1370,9 +1374,18 @@ export function DesktopSharedSidebarHost({
       return true;
     }
     if (mode === 'delete' && inputs.deleteAction === 'delete') {
-      model.onArchiveWorktree(workspaceId, worktreeId, {
-        deleteWithoutRetentionIfMissing: true,
-      });
+      const remove = (): void =>
+        model.onArchiveWorktree(workspaceId, worktreeId, {
+          deleteWithoutRetentionIfMissing: true,
+        });
+      if (
+        !checkArchiveSchedules(
+          { projectId: workspaceId, worktreeId },
+          remove,
+          'delete',
+        )
+      )
+        remove();
       return true;
     }
     setRemovalConfirm({
@@ -3240,6 +3253,15 @@ export function DesktopSharedSidebarHost({
                     <span className="truncate">Link to cloud…</span>
                   </MenuItem>
                 ) : null}
+                {/* Unpin each Bot pinned here, while Bots show (CAN-8938). */}
+                <DesktopBotsProjectUnpinMenuItems
+                  projectId={project.id}
+                  onSelect={(item): void => {
+                    if (item.disabled === true || !item.onSelect) return;
+                    close();
+                    item.onSelect();
+                  }}
+                />
               </ActionMenuRowStyle>
               <SidebarSortMenuItems
                 mode={project.itemSortMode}
@@ -3372,10 +3394,13 @@ export function DesktopSharedSidebarHost({
             />
           ) : null;
         }}
-        // Bots pinned to a project (BOTS-08), under its header while Bots
-        // show; the legacy ProjectSection lists them the same way.
-        renderWorkspaceLeadingRows={(workspaceId) => (
-          <DesktopBotsPinnedRows projectId={workspaceId} />
+        // The first Bot pinned to a project replaces its icon (CAN-8938);
+        // the project's menu unpins each Bot.
+        renderWorkspaceIcon={(workspaceId, fallback) => (
+          <DesktopBotsProjectGlyph
+            projectId={workspaceId}
+            fallback={fallback}
+          />
         )}
         archivedCount={(workspaceId) =>
           desktopArchivedCount(model.sortedProjects, workspaceId)

@@ -81,7 +81,7 @@ export const BotProposalToolCard = memo(function BotProposalToolCard({
       sending.current = true;
       setLocal((current) => ({ ...current, pending: answer }));
       // CAN-8702: the checkbox goes only with Apply; main allows it only for
-      // a pins and sidebar change.
+      // a change of one standing scope (CAN-8925), never a new Bot.
       window.api.botProposals
         .answer(
           answer === 'accept'

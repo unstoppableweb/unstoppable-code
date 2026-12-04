@@ -27,6 +27,20 @@ export const BOT_PROPOSAL_REFUSAL_REASONS = [
 export type BotProposalRefusalReason =
   (typeof BOT_PROPOSAL_REFUSAL_REASONS)[number];
 
+/**
+ * The kinds of change a person may stop being asked about, per Bot
+ * (CAN-8702, CAN-8925): `placement` its pins and sidebar placement,
+ * `instructions` its instructions, `details` its name, description and
+ * avatar. A new Bot, and a change mixing placement with details, always ask.
+ */
+export const BOT_PROPOSAL_STANDING_SCOPES = [
+  'placement',
+  'instructions',
+  'details',
+] as const;
+export type BotProposalStandingScope =
+  (typeof BOT_PROPOSAL_STANDING_SCOPES)[number];
+
 /** An instructions change as its card shows it (CAN-8696). */
 export type BotProposalInstructionsEdit =
   | { op: 'append'; text: string }
@@ -59,8 +73,8 @@ export interface BotProposalView {
   /** Why the last accept was refused, while it still applies. */
   refusal: BotProposalRefusalReason | null;
   /**
-   * CAN-8702: applied at once because the person chose not to be asked again
-   * about this Bot's pin and sidebar changes.
+   * CAN-8702, CAN-8925: applied at once because the person chose not to be
+   * asked again about this kind of change to this Bot.
    */
   appliedWithoutAsking?: boolean;
   /**
@@ -78,8 +92,9 @@ export interface BotProposalGetRequest {
 
 /**
  * The person's answer from the card in the chat that made it.
- * `dontAskAgain` (CAN-8702): the card's checkbox, only with Apply on a pins
- * and sidebar change; later such proposals for that Bot apply at once.
+ * `dontAskAgain` (CAN-8702, CAN-8925): the card's checkbox, only with Apply
+ * on a change of one standing scope; later proposals of that kind for that
+ * Bot apply at once.
  */
 export type BotProposalAnswerRequest =
   | {
@@ -218,10 +233,11 @@ export interface BotSettingsView {
   autoArchiveDays: number | null;
   pluginSelections: ChatTabPluginSelections;
   /**
-   * CAN-8702: agents' pin and sidebar proposals for this Bot apply without
-   * asking. Turned on only from a proposal card; Bot settings turn it off.
+   * CAN-8702, CAN-8925: per kind, whether agents' proposals of that kind for
+   * this Bot apply without asking. Turned on only from a proposal card; Bot
+   * settings turn each off.
    */
-  proposalAutoApply: boolean;
+  proposalAutoApply: Record<BotProposalStandingScope, boolean>;
 }
 
 /** One part of a custom Bot's settings, saved on its own. */
@@ -239,7 +255,12 @@ export type BotSettingsSaveRequest =
       pluginSelections: ChatTabPluginSelections;
     }
   /** CAN-8702: Ask again. Turning it on is only the proposal card's. */
-  | { botId: string; kind: 'proposal_auto_apply'; enabled: false };
+  | {
+      botId: string;
+      kind: 'proposal_auto_apply';
+      scope: BotProposalStandingScope;
+      enabled: false;
+    };
 
 export type BotSettingsSaveResponse =
   | { kind: 'instructions'; revision: string }
@@ -249,7 +270,11 @@ export type BotSettingsSaveResponse =
       autoArchiveDays: number | null;
     }
   | { kind: 'plugins'; pluginSelections: ChatTabPluginSelections }
-  | { kind: 'proposal_auto_apply'; enabled: boolean };
+  | {
+      kind: 'proposal_auto_apply';
+      scope: BotProposalStandingScope;
+      enabled: boolean;
+    };
 
 export interface BotsApi extends BotsEventsApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */

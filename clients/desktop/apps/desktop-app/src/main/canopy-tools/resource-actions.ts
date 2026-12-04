@@ -22,6 +22,7 @@ import {
   type PipelinePackageRef,
   type WorkflowCreatedByFilter,
   type WorkflowCreatedByRow,
+  type WorkflowProvenanceAuthor,
   type WorkflowProvenanceChat,
 } from '@canopy/protocol/pipelines';
 import type { CommittedScheduleProvenance } from '../automations/service';
@@ -274,6 +275,12 @@ export interface AgentResourceActionRuntime {
   signal?: AbortSignal;
   /** CAN-7370: how an agent's schedule change asks the person first. */
   scheduleChangeAsk?: AgentScheduleChangeAskContext;
+  /**
+   * Host-only, never from tool input: the person started the workflow
+   * assistant turn making this call, so a schedule it creates or updates is
+   * theirs and records no agent author. Its history still names the chat.
+   */
+  personTurn?: true;
 }
 
 /** CAN-7370: the calling turn's facts for a schedule change's approval card. */
@@ -321,6 +328,21 @@ function agentAuthorForRuntime(
       chatId: runtime.chatId,
     },
     recordedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * The author a schedule write records: the agent's, or none in a turn the
+ * person started, with the history naming the chat either way.
+ */
+function scheduleWriteAuthor(runtime: AgentResourceActionRuntime): {
+  agentAuthor: PipelineAgentAuthor | null;
+  provenance: WorkflowProvenanceAuthor;
+} {
+  const author = agentAuthorForRuntime(runtime);
+  return {
+    agentAuthor: runtime.personTurn ? null : author,
+    provenance: workflowAuthorForAgentChat(author.chat),
   };
 }
 
@@ -2584,7 +2606,7 @@ async function automationAction(
         createInput,
         {
           authorize,
-          agentAuthor: agentAuthorForRuntime(runtime),
+          ...scheduleWriteAuthor(runtime),
           ...(owner === undefined ? {} : { owner }),
           botScheduleLimit: true,
         },
@@ -2696,7 +2718,7 @@ async function automationAction(
         {
           authorize,
           ...(callerContext ? { callerContext } : {}),
-          agentAuthor: agentAuthorForRuntime(runtime),
+          ...scheduleWriteAuthor(runtime),
           botScheduleLimit: true,
           // Converting back writes an Orchestrator prompt natively, which
           // needs the caller's Orchestrator access, as a native create does.

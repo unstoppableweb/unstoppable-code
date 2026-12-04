@@ -27,6 +27,8 @@ interface SpeechModelStatus {
     | 'verifying'
     | 'installed'
     | 'failed';
+  /** The model this build uses; null when unsupported. */
+  readonly model: { readonly sizeBytes: number } | null;
   readonly progress: {
     readonly receivedBytes: number;
     readonly totalBytes: number;
@@ -118,13 +120,56 @@ const QUIET_ENDS: ReadonlySet<VoiceCallEndReason> = new Set([
   'session_closed',
 ]);
 
-function percentOf(status: SpeechModelStatus): number | null {
+/**
+ * The models' downloads as one, so the composer counts to 100% once across
+ * them instead of once per model.
+ */
+interface DownloadPlan {
+  /** Each model's bytes, in order; 0 for a model already installed. */
+  readonly sizes: readonly number[];
+  /**
+   * What the missing models add up to. Null when one's size is unknown:
+   * each download then counts on its own.
+   */
+  readonly totalBytes: number | null;
+  /** The bytes of the models downloaded so far. */
+  doneBytes: number;
+}
+
+/** As main's `SpeechModelPreparer` sizes a model, so both count alike. */
+function sizeOf(status: SpeechModelStatus): number {
+  return status.model?.sizeBytes ?? status.progress?.totalBytes ?? 0;
+}
+
+function downloadPlan(statuses: readonly SpeechModelStatus[]): DownloadPlan {
+  const sizes = statuses.map((status) =>
+    status.state === 'installed' ? 0 : sizeOf(status),
+  );
+  const missing = sizes.filter(
+    (_, index) => statuses[index]?.state !== 'installed',
+  );
+  return {
+    sizes,
+    totalBytes: missing.every((size) => size > 0)
+      ? missing.reduce((sum, size) => sum + size, 0)
+      : null,
+    doneBytes: 0,
+  };
+}
+
+/** `sizeBytes` is the model's share of `plan`: 0 when the plan didn't count it. */
+function percentOf(
+  status: SpeechModelStatus,
+  sizeBytes: number,
+  plan: DownloadPlan,
+): number | null {
   const progress = status.progress;
   if (!progress || progress.totalBytes <= 0) return null;
-  return Math.min(
-    100,
-    Math.floor((progress.receivedBytes / progress.totalBytes) * 100),
-  );
+  const [received, total] =
+    plan.totalBytes === null || sizeBytes === 0
+      ? [progress.receivedBytes, progress.totalBytes]
+      : [plan.doneBytes + progress.receivedBytes, plan.totalBytes];
+  return Math.min(100, Math.floor((received / total) * 100));
 }
 
 class ModelUnavailableError extends Error {}
@@ -224,7 +269,8 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
 
   const onEvent = (event: VoiceCallEvent): void => {
     const current = session;
-    if (!current) return;
+    // Phones' download progress; voice mode downloads the models itself.
+    if (!current || event.kind === 'speech-models') return;
     if (current.callId === null) {
       // The call's greeting can arrive before `start` returns its ID; an
       // earlier call's late end must not name this one.
@@ -284,13 +330,23 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
   const wait = (ms: number): Promise<void> =>
     new Promise((resolve) => timers.setTimeout(resolve, ms));
 
-  /** Downloads `api`'s model when it is missing, reporting progress. */
+  /**
+   * Downloads `api`'s model when it is missing, reporting progress. Its
+   * `sizeBytes` in `plan` count as done once it is installed.
+   */
   const ensureModel = async (
     api: SpeechModelApi,
+    sizeBytes: number,
+    plan: DownloadPlan,
     owns: () => boolean,
   ): Promise<void> => {
+    // Read now, not with the plan: the download before this one can take
+    // minutes, and the model may have been removed or installed meanwhile.
     let status = await api.status();
-    if (status.state === 'installed') return;
+    if (status.state === 'installed') {
+      plan.doneBytes += sizeBytes;
+      return;
+    }
     if (status.state === 'unsupported')
       throw new ModelUnavailableError('Voice mode is off.');
     if (status.state !== 'downloading' && status.state !== 'verifying')
@@ -299,10 +355,11 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       if (!owns()) return;
       switch (status.state) {
         case 'installed':
+          plan.doneBytes += sizeBytes;
           return;
         case 'downloading':
         case 'verifying':
-          publish({ percent: percentOf(status) });
+          publish({ percent: percentOf(status, sizeBytes, plan) });
           break;
         case 'failed':
           throw new ModelUnavailableError(
@@ -326,9 +383,14 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     const owns = (): boolean => session === current;
     try {
       publish({ phase: 'preparing', percent: null });
-      await ensureModel(deps.models.speechModel, owns);
+      const { speechModel, voiceModel } = deps.models;
+      const plan = downloadPlan(
+        await Promise.all([speechModel.status(), voiceModel.status()]),
+      );
       if (!owns()) return;
-      await ensureModel(deps.models.voiceModel, owns);
+      await ensureModel(speechModel, plan.sizes[0] ?? 0, plan, owns);
+      if (!owns()) return;
+      await ensureModel(voiceModel, plan.sizes[1] ?? 0, plan, owns);
       if (!owns()) return;
       publish({ phase: 'starting', percent: null });
       current.audible = true;

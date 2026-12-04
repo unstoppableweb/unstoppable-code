@@ -1,3 +1,4 @@
+import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import { ControlButton } from '@canopy/ui-shared/components';
 import {
   useCallback,
@@ -1601,7 +1602,19 @@ function WorktreeItemContent({
         // single worktree removal path. Delete lands the retained container
         // in the retention countdown. Archive is a durable state choice, so it
         // still confirms even when Delete is safe to perform immediately.
-        onArchive(worktree.uuid, { deleteWithoutRetentionIfMissing: true });
+        const remove = (): void =>
+          onArchive(worktree.uuid, { deleteWithoutRetentionIfMissing: true });
+        if (
+          !checkArchiveSchedules(
+            {
+              projectId: currentArchiveTarget.workspaceId,
+              worktreeId: worktree.uuid,
+            },
+            remove,
+            'delete',
+          )
+        )
+          remove();
         return;
       }
       setArchiveConfirmationTarget(currentArchiveTarget);

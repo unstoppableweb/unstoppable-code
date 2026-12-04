@@ -353,9 +353,20 @@ export function useChatEventSubscriptions(): void {
           .getState()
           .setRoutingActive(target, event.data.active);
       } else if (isAiCreditsUsageLimitEventData(event.data)) {
+        const interruptedTurnId = isRecord(data)
+          ? data.canopy_turn_user_message_id
+          : undefined;
         useAiCreditsBannerStore.getState().setUsageLimit(target, {
           provider: event.data.provider,
           resetsAt: event.data.resetsAt,
+          // Main's identity for this interruption (CAN-8555).
+          ...(typeof interruptedTurnId === 'string'
+            ? { interruptedTurnId }
+            : {}),
+          ...(typeof event.data.detectedAt === 'number' &&
+          Number.isFinite(event.data.detectedAt)
+            ? { detectedAt: event.data.detectedAt }
+            : {}),
         });
         // Credits were just exhausted for this provider — drop all three cached
         // AI Credits reads so they re-fetch immediately instead of showing stale

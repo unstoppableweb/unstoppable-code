@@ -40,7 +40,6 @@ import {
   type InstalledItemSnapshotState,
   type McpDeleteCleanupIncomplete,
 } from '@canopy/ui-shared/lib';
-import { useCustomizeDiscoveryEnabled } from './CustomizeDiscoveryProvider';
 
 const repairRequested = 'canopy:mcp-removal-repair-requested';
 
@@ -240,7 +239,6 @@ export function McpRemovalRepair({
   pageKey,
   serverNames,
   pageServerId = null,
-  showWhenIdle = true,
 }: {
   readonly client: CanopyClient | null;
   /**
@@ -252,11 +250,6 @@ export function McpRemovalRepair({
   readonly serverNames?: ReadonlyMap<string, string>;
   /** The device server this page shows; Repair starts with it chosen. */
   readonly pageServerId?: string | null;
-  /**
-   * Off New Customize, whether this page shows Repair before a deletion asks
-   * for it (the MCP server pages do). A request shows it on any page.
-   */
-  readonly showWhenIdle?: boolean;
 }): JSX.Element {
   const id = useId();
   const bodyId = useId();
@@ -267,9 +260,8 @@ export function McpRemovalRepair({
   const [repairRequest, setRepairRequest] = useState(0);
   // The person asked to type an ID instead of choosing a listed server.
   const [typingId, setTypingId] = useState(false);
-  // New Customize hides this recovery tool until a deletion has failed; the
-  // failure opens it already pointed at that server. Off, it always shows.
-  const discoveryEnabled = useCustomizeDiscoveryEnabled();
+  // Hidden until a failed deletion, or its cleanup notice, asks for it; the
+  // request opens it already pointed at that server.
   const [revealed, setRevealed] = useState(false);
   // The server a failed deletion asked to repair.
   const [requestedServerId, setRequestedServerId] = useState<string | null>(
@@ -549,7 +541,7 @@ export function McpRemovalRepair({
       if (activePort.current === port) setBusy(false);
     }
   };
-  if ((discoveryEnabled || !showWhenIdle) && !revealed) return <></>;
+  if (!revealed) return <></>;
   // Servers whose cleanup is incomplete lead the list: they need repair.
   const listed = candidates
     ? [...candidates.candidates].sort(
@@ -561,10 +553,8 @@ export function McpRemovalRepair({
   // the check and outcome below say what's left; the delete error and cleanup
   // notice carry the warning. Only the name: the host's names include account
   // rows, so the ID that tells device servers apart shows on the chosen row.
-  const requested = revealed && requestedServerId !== null;
-  const requestedTitle = !requested
-    ? "Can't delete an MCP server?"
-    : requestedServerName !== undefined
+  const requestedTitle =
+    requestedServerName !== undefined
       ? `Deleting ${requestedServerName} didn't finish`
       : "Deleting an MCP server didn't finish";
   const chooseServer = (id: string, typed: boolean): void => {
@@ -580,13 +570,12 @@ export function McpRemovalRepair({
       <Notice
         intent="neutral"
         surface="none"
-        // Idle, the banner is part of the page; a request announces it.
-        role={revealed ? 'status' : 'none'}
+        role="status"
         liveRegionScope="content"
         title={requestedTitle}
         actions={
           <NoticeButton
-            variant={requested && !open ? 'primary' : 'secondary'}
+            variant={open ? 'secondary' : 'primary'}
             aria-expanded={open}
             aria-controls={bodyId}
             onClick={(): void => setOpen((current) => !current)}
@@ -595,19 +584,14 @@ export function McpRemovalRepair({
             {open ? 'Close repair' : 'Open repair'}
           </NoticeButton>
         }
-        {...(discoveryEnabled
-          ? {
-              onDismiss: hide,
-              dismissLabel: 'Dismiss repair',
-              dismissTestId: 'mcp-removal-repair-dismiss',
-              dismissDisabled: busy,
-            }
-          : {})}
+        onDismiss={hide}
+        dismissLabel="Dismiss repair"
+        dismissTestId="mcp-removal-repair-dismiss"
+        dismissDisabled={busy}
       >
-        {requested
-          ? // Names no button: which steps show depends on what the check finds.
-            'Check the server to see whether anything is left to remove, and follow any step it shows.'
-          : "You only need repair when deleting a server from this device fails or doesn't finish."}
+        {/* Names no button: which steps show depends on what the check finds. */}
+        Check the server to see whether anything is left to remove, and follow
+        any step it shows.
       </Notice>
       {open && (
         <PackageProblemSection id={bodyId} small>

@@ -45,6 +45,12 @@ import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperimen
 import { useChatStore } from '@/stores/chatStore';
 import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  applyBotOpeningWindowState,
+  beginBotOpening,
+  type BotOpening,
+  UNTRACKED_BOT_OPENING,
+} from '@/stores/botOpeningStore';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import { normalizeAppAdvisorPluginSelections } from '@/lib/appAdvisorPluginSelections';
 
@@ -258,16 +264,32 @@ function markAppAdvisorReadIfFocused(focused: boolean): void {
     return;
   }
 
-  const chatStore = useChatStore.getState();
   for (const projectId of botProjectIdsReadOnFocus()) {
-    const prefix = `${projectId}/`;
-    for (const key of Object.keys(chatStore.worktreeChats)) {
-      if (!key.startsWith(prefix)) continue;
-      chatStore.markTargetRead(projectId, key.slice(prefix.length), {
-        allTabs: true,
-      });
-    }
+    markBotProjectRead(projectId);
   }
+}
+
+/** Clears unread across every hydrated chat slice of one Bot project. */
+function markBotProjectRead(projectId: string): void {
+  const chatStore = useChatStore.getState();
+  const prefix = `${projectId}/`;
+  for (const key of Object.keys(chatStore.worktreeChats)) {
+    if (!key.startsWith(prefix)) continue;
+    chatStore.markTargetRead(projectId, key.slice(prefix.length), {
+      allTabs: true,
+    });
+  }
+}
+
+/**
+ * Main renderer: the custom Bot the Bot renderer shows is in view while that
+ * window is focused, so its chats in this renderer's mirror are read too, as
+ * the Orchestrator's are (CAN-8950). The Bot renderer, the single writer,
+ * issues the canonical read itself; here the guard keeps it in memory.
+ */
+export function markMirroredCustomBotReadIfFocused(projectId: string): void {
+  if (!useNavigationStore.getState().appAdvisorFocused) return;
+  markBotProjectRead(projectId);
 }
 
 /**
@@ -288,6 +310,15 @@ function initialAppAdvisorLayout(): AppAdvisorWindowLayout {
   const api =
     typeof window !== 'undefined' ? window.api?.appAdvisor : undefined;
   return api?.initialLayout ?? 'full';
+}
+
+/**
+ * Tracks an open of a Bot alone (a Bot row's click) as opening; an open of a
+ * chat, Task or settings is never ignored or shown as opening. Null means the
+ * Bot is already opening and this open does nothing.
+ */
+function startBotOpening(botId: string | undefined): BotOpening | null {
+  return botId === undefined ? UNTRACKED_BOT_OPENING : beginBotOpening(botId);
 }
 
 export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
@@ -362,6 +393,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     }
   },
   syncWindowState: (state): void => {
+    applyBotOpeningWindowState(state);
     const layout = state.layout ?? 'full';
     set({
       open: state.open,
@@ -551,6 +583,10 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
         request.newWorkEntry === undefined &&
         request.openSettings === undefined &&
         request.archivedOverview === undefined);
+    // A Bot row's open shows the Bot as opening until its chat shows, and a
+    // repeat click meanwhile does nothing (CAN-8917).
+    const opening = startBotOpening(opensBotOnly ? request?.botId : undefined);
+    if (opening === null) return;
     void window.api.appAdvisor
       .openWindow({
         ...request,
@@ -558,8 +594,12 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
         focus: true,
         focusComposer: opensBotOnly,
       })
-      .then((state) => get().syncWindowState(state))
+      .then((state) => {
+        get().syncWindowState(state);
+        opening.settled(state);
+      })
       .catch((error: unknown) => {
+        opening.failed();
         reportClientAppError(error);
       });
   },
@@ -584,6 +624,8 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       options.chatId === undefined &&
       options.workEntryId === undefined &&
       options.openSettings !== true;
+    const opening = startBotOpening(opensBotOnly ? botId : undefined);
+    if (opening === null) return;
     void window.api.appAdvisor
       .openWindow({
         botId,
@@ -592,8 +634,12 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
         focus: true,
         focusComposer: opensBotOnly,
       })
-      .then((state) => get().syncWindowState(state))
+      .then((state) => {
+        get().syncWindowState(state);
+        opening.settled(state);
+      })
       .catch((error: unknown) => {
+        opening.failed();
         reportClientAppError(error);
       });
   },

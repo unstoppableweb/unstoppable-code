@@ -217,6 +217,7 @@ function navigationTargetKeys(
     case 'capability_entry':
     case 'external_url':
     case 'pipeline_execution':
+    case 'worktree_chat':
     case 'github_workflow_run':
       return [];
   }

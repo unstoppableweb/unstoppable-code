@@ -25,6 +25,8 @@ export interface ChatComposerPlusItemsOptions {
   /** Opens the plugins dialog, when the chat's selections can change. */
   onOpenPlugins?: () => void;
   hasPluginSelections: boolean;
+  /** Recommendations the chat doesn't turn on yet; the Plugins row counts them. */
+  recommendedOff?: number;
   /** Plan mode, when the chat's harness supports it. */
   plan?: {
     on: boolean;
@@ -55,6 +57,7 @@ const CHAT_INTERFACE_MODE_ICONS: Record<ChatInterfaceMode, JSX.Element> = {
 export function buildChatComposerPlusItems({
   onOpenPlugins,
   hasPluginSelections,
+  recommendedOff = 0,
   plan,
   onSchedule,
   interfaceModes,
@@ -67,6 +70,15 @@ export function buildChatComposerPlusItems({
       icon: <PluginsIcon size="sm" />,
       onSelect: onOpenPlugins,
       ariaChecked: hasPluginSelections,
+      // Recommended tools this chat doesn't turn on yet (CAN-8460 phase 05a).
+      ...(recommendedOff > 0
+        ? {
+            description:
+              recommendedOff === 1
+                ? '1 recommended tool isn’t on'
+                : `${recommendedOff} recommended tools aren’t on`,
+          }
+        : {}),
       dataTestId: 'chat-plugins-button',
     });
   }

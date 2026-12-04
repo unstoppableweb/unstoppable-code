@@ -8,8 +8,14 @@
  */
 import { useEffect } from 'react';
 import { useActiveBotProjectId } from '@/lib/bots/active-bot';
-import { markShownBotReadIfFocused } from '@/stores/appAdvisorStore';
-import { useChatSidebarStore } from '@/stores/chatSidebarStore';
+import {
+  markMirroredCustomBotReadIfFocused,
+  markShownBotReadIfFocused,
+} from '@/stores/appAdvisorStore';
+import {
+  useChatSidebarStore,
+  type ChatSidebarState,
+} from '@/stores/chatSidebarStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
 /**
@@ -29,6 +35,19 @@ function loadedSliceCount(
   return count;
 }
 
+/** Whether any loaded chat slice of `botProjectId` has an unread tab. */
+function hasUnreadSlice(
+  worktrees: ChatSidebarState['worktrees'],
+  botProjectId: string,
+): boolean {
+  const prefix = `${botProjectId}/`;
+  for (const [key, worktree] of Object.entries(worktrees)) {
+    if (!key.startsWith(prefix)) continue;
+    if (worktree.tabs.some((tab) => tab.unread === true)) return true;
+  }
+  return false;
+}
+
 export function useShownBotReadWhileFocused(): void {
   const shownBot = useActiveBotProjectId();
   const focused = useNavigationStore(
@@ -40,4 +59,31 @@ export function useShownBotReadWhileFocused(): void {
   useEffect(() => {
     if (focused) markShownBotReadIfFocused();
   }, [focused, shownBot, loadedSlices]);
+}
+
+/**
+ * Main renderer: reads the mirror's chats of the custom Bot the Bot renderer
+ * shows while that window is focused, when the Bot or its focus changes and
+ * when a slice of it loads later, so its sidebar row's unread dot clears as
+ * the Orchestrator's does (CAN-8950). `null` while no custom Bot shows.
+ */
+export function useMirroredShownCustomBotRead(
+  botProjectId: string | null,
+): void {
+  const focused = useNavigationStore(
+    (state) => state.appAdvisorOpen && state.appAdvisorFocused,
+  );
+  const loadedSlices = useChatSidebarStore((state) =>
+    botProjectId === null ? 0 : loadedSliceCount(state.worktrees, botProjectId),
+  );
+  // A hydration that lands after the slice exists can still bring an unread.
+  const anyUnread = useChatSidebarStore(
+    (state) =>
+      botProjectId !== null && hasUnreadSlice(state.worktrees, botProjectId),
+  );
+  useEffect(() => {
+    if (focused && botProjectId !== null) {
+      markMirroredCustomBotReadIfFocused(botProjectId);
+    }
+  }, [focused, botProjectId, loadedSlices, anyUnread]);
 }

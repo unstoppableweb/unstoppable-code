@@ -8,6 +8,8 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import * as childProcess from 'node:child_process';
@@ -93,6 +95,8 @@ jest.mock('../ipc/register', () => ({
 // CAN-8685: a passthrough, so a test can list a folder the way APFS or NTFS
 // does when another spelling opens the same file.
 let mockReaddir: ((dir: string) => Promise<string[]>) | undefined;
+// CAN-8867: lets a test change a folder just before a path is resolved.
+let mockBeforeRealpath: (() => void) | undefined;
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
   const readdir = (
@@ -101,7 +105,13 @@ jest.mock('node:fs/promises', () => {
     mockReaddir && args[1] === undefined && typeof args[0] === 'string'
       ? mockReaddir(args[0])
       : actual.readdir(...args);
-  return { ...actual, readdir };
+  const realpath = (
+    ...args: Parameters<typeof actual.realpath>
+  ): ReturnType<typeof actual.realpath> => {
+    mockBeforeRealpath?.();
+    return actual.realpath(...args);
+  };
+  return { ...actual, readdir, realpath };
 });
 
 // CAN-8378: a passthrough, so the cancel rows can see and stub Git's helper
@@ -159,6 +169,7 @@ import { diffScopeAdmitted } from '../lib/worktree-health';
 import {
   checkoutDetachedRef,
   cloneRepoWithLiveProgress,
+  cleanupPersistedTurnDiffTreeRefs,
   cloneRepoWithProgress,
   getChangedFilesList,
   getFileDiffUncommitted,
@@ -166,6 +177,7 @@ import {
   listUntrackedFilesStrict,
   materializeGitCommitRaw,
   moveWorktree,
+  persistTurnDiffTreeRef,
   remoteReadPin,
   removeWorktree,
   withWorkingTreePin,
@@ -2284,15 +2296,17 @@ describe('activity:file-diff', () => {
         toIpcRejection(IPC_CHANNELS.activityFileDiff, thrown).message,
       );
       expect(converted).toHaveProperty('appError.code', 'input.not_accepted');
-      // A committed diff reads only Git's history, never the working tree,
-      // so it isn't refused (review 2).
+      // A committed diff of it is refused too: it isn't in the committed
+      // change set (CAN-7777), though it would read only Git's history.
       expect(
         await ipc(
           IPC_CHANNELS.activityFileDiff,
           { ...request, source: 'committed' },
           remoteEvent,
         ),
-      ).toEqual(await fileDiff({ ...request, source: 'committed' }));
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
       // A file Git doesn't ignore still reads remotely.
       expect(
         await ipc(
@@ -2486,16 +2500,27 @@ describe('activity:file-diff', () => {
         return JSON.stringify(remote) === JSON.stringify(local);
       };
       const [nul] = await remoteRead(SINGLE_WS, 'untracked.txt\0.env');
-      const [backslash] = await remoteRead(POSIX_WS, 'b\\slash.txt');
+      // A name Git would quote, committed on this branch, read combined.
+      const backslashRequest = {
+        projectId: POSIX_WS,
+        worktreeId: diffGoldenWorktreeUuid(POSIX_WS),
+        filePath: 'b\\slash.txt',
+        source: 'combined',
+      };
+      const backslash = await ipc(
+        IPC_CHANNELS.activityFileDiff,
+        backslashRequest,
+        remoteEvent,
+      );
       // Each case on its own line, so a failure names every one that broke.
       expect({
         stagedDeletion: await same(SINGLE_WS, 'keep.txt'),
-        // A backslash is an ordinary name character here, but Changed Files
-        // lists the name in Git's quoted form, so the listed-path gate
-        // refuses it before the ignore check (CAN-8763).
+        // A backslash is an ordinary name character here, and the gate lists
+        // the exact name, not Git's quoted form (CAN-8823, CAN-8763).
         backslashName:
-          'error' in backslash &&
-          backslash.error.message === 'This file is not shown remotely',
+          'result' in backslash &&
+          JSON.stringify(backslash) ===
+            JSON.stringify(await fileDiff(backslashRequest)),
         leadingSpace: await same(POSIX_WS, ' lead.txt'),
         // A NUL would split one path into several ignore records.
         nulRefused:
@@ -2611,11 +2636,209 @@ describe('activity:file-diff', () => {
     }
   });
 
+  // A remote committed diff reads only a path in the committed change set:
+  // never an unchanged tracked file's history. This computer's own windows
+  // read any path (CAN-7777, #11592 review 5).
+  it('reads a remote committed diff only for a changed path', async () => {
+    const unchanged = {
+      projectId: MANY_WS,
+      worktreeId: diffGoldenWorktreeUuid(MANY_WS),
+      filePath: 'README.md',
+      source: 'committed',
+    };
+    const changed = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath: 'copy-src.txt',
+      source: 'committed',
+    };
+    expect(
+      await ipc(IPC_CHANNELS.activityFileDiff, unchanged, remoteEvent),
+    ).toMatchObject({ error: { message: 'This file is not shown remotely' } });
+    expect(await fileDiff(unchanged)).toMatchObject({
+      result: { oldValue: 'many\n', newValue: 'many\n' },
+    });
+    expect(
+      await ipc(IPC_CHANNELS.activityFileDiff, changed, remoteEvent),
+    ).toEqual(await fileDiff(changed));
+    // A path changed only in the working tree has no committed change, so
+    // its committed diff is refused too (review 6); locally it reads.
+    const workingTreeOnly = { ...changed, filePath: 'uncommitted-edit.txt' };
+    expect(
+      await ipc(IPC_CHANNELS.activityFileDiff, workingTreeOnly, remoteEvent),
+    ).toMatchObject({ error: { message: 'This file is not shown remotely' } });
+    expect(await fileDiff(workingTreeOnly)).toHaveProperty('result');
+    expect(JSON.stringify(await fileDiff(changed))).toContain('copy tail');
+  });
+
   // A listed file reads remotely whatever spelling its folder lists, and a
   // deletion under a folder replaced by a file shows Git's side (CAN-8713).
   // The stubbed listing stands in for APFS: an NFC folder listed in NFD, a
   // name listed in another case. An unlisted alias of an ignored file is
   // refused by the listed-path gate.
+  // The gate lists Git's exact paths: a changed name with a trailing space
+  // never admits its unchanged twin. It lists no more than Changed Files
+  // (CAN-8823).
+  posixIt('lists exact paths for the remote gate', async () => {
+    const many = fixture.worktreePath(MANY_WS);
+    const read = (
+      projectId: string,
+      filePath: string,
+      source: string,
+    ): Record<string, string> => ({
+      projectId,
+      worktreeId: diffGoldenWorktreeUuid(projectId),
+      filePath,
+      source,
+    });
+    const shown = async (
+      args: Record<string, string>,
+    ): Promise<{ remote: boolean; local: boolean }> => ({
+      remote:
+        'result' in
+        (await ipc(IPC_CHANNELS.activityFileDiff, args, remoteEvent)),
+      local: 'result' in (await fileDiff(args)),
+    });
+    // An untracked `README.md ` beside the unchanged, tracked `README.md`.
+    await writeFile(join(many, 'README.md '), 'twin\n');
+    try {
+      expect({
+        twin: await shown(read(MANY_WS, 'README.md', 'uncommitted')),
+        exact: await shown(read(MANY_WS, 'README.md ', 'uncommitted')),
+      }).toEqual({
+        twin: { remote: false, local: true },
+        exact: { remote: true, local: true },
+      });
+      // Committed on the branch instead, as the committed list's last row:
+      // Changed Files trims it and shows `README.md`, so the gate admits
+      // neither name (#11786 review 5).
+      git(many, ['add', 'README.md ']);
+      git(many, ['commit', '-q', '-m', 'twin', '--only', 'README.md ']);
+      try {
+        expect({
+          twin: await shown(read(MANY_WS, 'README.md', 'combined')),
+          exact: await shown(read(MANY_WS, 'README.md ', 'combined')),
+        }).toEqual({
+          twin: { remote: false, local: true },
+          exact: { remote: false, local: true },
+        });
+      } finally {
+        git(many, ['reset', '-q', '--soft', 'HEAD~1']);
+        git(many, ['rm', '-q', '--cached', 'README.md ']);
+      }
+    } finally {
+      await rm(join(many, 'README.md '), { force: true });
+    }
+    // Changed Files lists only the first 200 untracked files, so the gate
+    // admits no more: one past them is refused remotely (#11786 review 1).
+    expect({
+      first: await shown(read(MANY_WS, 'u-000.txt', 'uncommitted')),
+      pastCap: await shown(read(MANY_WS, 'u-204.txt', 'uncommitted')),
+    }).toEqual({
+      first: { remote: true, local: true },
+      pastCap: { remote: false, local: true },
+    });
+    // Changed Files trims its listing, so a whitespace-only first name isn't
+    // listed or counted: the gate counts the same 200 (#11786 review 4).
+    await writeFile(join(many, ' '), 'space\n');
+    try {
+      expect({
+        space: await shown(read(MANY_WS, ' ', 'uncommitted')),
+        lastListed: await shown(read(MANY_WS, 'u-199.txt', 'uncommitted')),
+        pastCap: await shown(read(MANY_WS, 'u-200.txt', 'uncommitted')),
+      }).toEqual({
+        space: { remote: false, local: true },
+        lastListed: { remote: true, local: true },
+        pastCap: { remote: false, local: true },
+      });
+    } finally {
+      await rm(join(many, ' '), { force: true });
+    }
+    // A first name the trim only shortens: Changed Files shows `a` in its
+    // place and counts it, so the gate admits neither name and still stops
+    // at Changed Files' 200th file (#11786 review 5).
+    await writeFile(join(many, '  a'), 'shortened\n');
+    try {
+      expect({
+        shortened: await shown(read(MANY_WS, '  a', 'uncommitted')),
+        lastListed: await shown(read(MANY_WS, 'u-198.txt', 'uncommitted')),
+        pastCap: await shown(read(MANY_WS, 'u-199.txt', 'uncommitted')),
+      }).toEqual({
+        shortened: { remote: false, local: true },
+        lastListed: { remote: true, local: true },
+        pastCap: { remote: false, local: true },
+      });
+    } finally {
+      await rm(join(many, '  a'), { force: true });
+    }
+    // Untracked names whose quoted listing passes 8 MiB (about 4 MiB as
+    // Git's raw names): Changed Files drops the whole list, and the gate
+    // admits none of it (#11786 review 3).
+    const quoted = Array.from(
+      { length: 17_300 },
+      (_, index) => `${String(index).padStart(5, '0')}${'\\'.repeat(240)}`,
+    );
+    // In batches, under a low open-file limit.
+    const eachName = async (
+      act: (path: string) => Promise<unknown>,
+    ): Promise<void> => {
+      for (let start = 0; start < quoted.length; start += 100)
+        await Promise.all(
+          quoted.slice(start, start + 100).map((name) => act(join(many, name))),
+        );
+    };
+    await eachName((path) => writeFile(path, ''));
+    try {
+      const listing = await changedFilesResult({
+        projectId: MANY_WS,
+        worktreeId: diffGoldenWorktreeUuid(MANY_WS),
+      });
+      expect(
+        listing.uncommitted.filter((file) => file.status === 'untracked'),
+      ).toEqual([]);
+      // The gate's own refusal, for the first and the last name alike
+      // (review 4); this computer's own windows read both.
+      for (const name of [quoted[0] ?? '', quoted.at(-1) ?? '']) {
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            read(MANY_WS, name, 'uncommitted'),
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+        expect(await shown(read(MANY_WS, name, 'uncommitted'))).toEqual({
+          remote: false,
+          local: true,
+        });
+      }
+    } finally {
+      await eachName((path) => rm(path, { force: true }));
+    }
+    // A staged rename's prior path isn't listed: on a case-insensitive
+    // checkout it could name another file (#11786 review 1, CAN-8839).
+    const renamedFrom = read(SINGLE_WS, 'staged-rename.txt', 'uncommitted');
+    expect(await shown(renamedFrom)).toEqual({ remote: false, local: true });
+    // An untracked name that isn't UTF-8 reaches the gate decoded with
+    // U+FFFD, which could be another file's name: never listed. APFS refuses
+    // such a name (EILSEQ), so this row runs on Linux only.
+    if (process.platform === 'linux') {
+      const badPath = Buffer.concat([
+        Buffer.from(`${many}/`),
+        Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]),
+      ]);
+      await writeFile(badPath, 'undecodable\n');
+      try {
+        expect(
+          await shown(read(MANY_WS, 'bad\uFFFD.txt', 'uncommitted')),
+        ).toEqual({ remote: false, local: true });
+      } finally {
+        await rm(badPath, { force: true });
+      }
+    }
+  });
+
   posixIt('reads listed files whatever their on-disk spelling', async () => {
     const single = fixture.worktreePath(SINGLE_WS);
     const exclude = resolve(
@@ -2685,6 +2908,156 @@ describe('activity:file-diff', () => {
       await rm(join(single, 'Readme-Case.md'), { force: true });
       await rm(join(single, '.env'), { force: true });
       await writeFile(exclude, saved);
+    }
+  });
+
+  // A listed deletion's file is gone to Git. On a case-insensitive checkout
+  // another, unlisted file can answer to its name, so a remote read opens it
+  // only under its exact name, else shows Git's side alone (CAN-8867). Here
+  // `v.txt` sorts past Changed Files' 200 untracked files, and the folder
+  // lists it as `V.txt`, the way APFS or NTFS list a file stored that way.
+  posixIt('opens a listed deletion only under its exact name', async () => {
+    const many = fixture.worktreePath(MANY_WS);
+    const exclude = resolve(
+      many,
+      git(many, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const saved = await readFile(exclude, 'utf8').catch(() => '');
+    const { readdir: listed } =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const request = {
+      projectId: MANY_WS,
+      worktreeId: diffGoldenWorktreeUuid(MANY_WS),
+      filePath: 'v.txt',
+      source: 'uncommitted',
+    };
+    await writeFile(join(many, 'v.txt'), 'committed\n');
+    git(many, ['add', 'v.txt']);
+    git(many, ['commit', '-q', '-m', 'v', '--only', 'v.txt']);
+    git(many, ['rm', '-q', 'v.txt']);
+    await writeFile(join(many, 'v.txt'), 'secret\n');
+    try {
+      // Spelled exactly on disk, the entry found reads as before.
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        result: { oldValue: 'committed\n', newValue: 'secret\n' },
+      });
+      mockReaddir = async (dir): Promise<string[]> =>
+        (await listed(dir)).map((name) => (name === 'v.txt' ? 'V.txt' : name));
+      expect({
+        remote: await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+        local: await fileDiff(request),
+      }).toMatchObject({
+        remote: { result: { oldValue: 'committed\n', newValue: '' } },
+        local: { result: { oldValue: 'committed\n', newValue: 'secret\n' } },
+      });
+      // In every mode: a combined diff, which reads the working tree, shows
+      // Git's side only too. A committed diff, held to the committed changes,
+      // reads Git's history alone (here the commit that added `v.txt`), never
+      // the working-tree file.
+      expect({
+        combined: await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, source: 'combined' },
+          remoteEvent,
+        ),
+        committed: await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, source: 'committed' },
+          remoteEvent,
+        ),
+      }).toMatchObject({
+        combined: { result: { newValue: '' } },
+        committed: { result: { oldValue: '', newValue: 'committed\n' } },
+      });
+      // A file swapped in under the exact name for the check, with the pinned
+      // file put back before the read, still shows Git's side only (#11821
+      // review 2).
+      const exact = join(many, 'v.txt');
+      const held = join(many, '.v-held');
+      const restore = (): void => {
+        mockBeforeRealpath = undefined;
+        if (!existsSync(held)) return;
+        rmSync(exact, { force: true });
+        renameSync(held, exact);
+      };
+      mockReaddir = async (dir): Promise<string[]> => {
+        if (!existsSync(held) && realpathSync(dir) === realpathSync(many)) {
+          renameSync(exact, held);
+          writeFileSync(exact, 'decoy\n');
+          mockBeforeRealpath = restore;
+        }
+        return listed(dir);
+      };
+      try {
+        expect(
+          await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+        ).toMatchObject({
+          result: { oldValue: 'committed\n', newValue: '' },
+        });
+      } finally {
+        mockReaddir = undefined;
+        restore();
+      }
+      // Ignored as well, it is still refused whole
+      // (input.remote_ignored_file_refused), never shown as Git's side
+      // alone (#11821 review 1).
+      await writeFile(exclude, `${saved}\n/v.txt\n`);
+      for (const source of ['uncommitted', 'combined'])
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            { ...request, source },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'Ignored files are not shown remotely' },
+        });
+      expect(
+        await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, source: 'committed' },
+          remoteEvent,
+        ),
+      ).toMatchObject({ result: { newValue: 'committed\n' } });
+    } finally {
+      mockReaddir = undefined;
+      await writeFile(exclude, saved);
+      git(many, ['reset', '-q', '--soft', 'HEAD~1']);
+      await rm(join(many, 'v.txt'), { force: true });
+    }
+  });
+
+  // A file deleted on the branch and added back is no deletion: its
+  // working-tree side reads under any spelling, as for any listed file
+  // (#11821 review 1).
+  posixIt('reads a re-added file as listed whatever its spelling', async () => {
+    const many = fixture.worktreePath(MANY_WS);
+    const { readdir: listed } =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const request = {
+      projectId: MANY_WS,
+      worktreeId: diffGoldenWorktreeUuid(MANY_WS),
+      filePath: 'README.md',
+      source: 'combined',
+    };
+    git(many, ['rm', '-q', 'README.md']);
+    git(many, ['commit', '-q', '-m', 'drop readme']);
+    await writeFile(join(many, 'README.md'), 'added back\n');
+    try {
+      mockReaddir = async (dir): Promise<string[]> =>
+        (await listed(dir)).map((name) =>
+          name === 'README.md' ? 'readme.md' : name,
+        );
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({ result: { newValue: 'added back\n' } });
+    } finally {
+      mockReaddir = undefined;
+      git(many, ['reset', '-q', '--soft', 'HEAD~1']);
+      git(many, ['reset', '-q', '--', 'README.md']);
+      git(many, ['checkout', '-q', '--', 'README.md']);
     }
   });
 
@@ -3082,6 +3455,242 @@ describe('activity:turn-file-diff', () => {
       ).toMatchSnapshot(
         `${filePath} ${start === startTree ? 'start' : start === endTree ? 'end' : start === startCommit ? 'commit' : 'absent'}..${end === endTree ? 'end' : 'start'}`,
       );
+  });
+
+  // A remote caller reads a turn diff only between two snapshots this host
+  // captured for the task (its turn refs), and only a file the host's own
+  // diff of them names: never another tree in the object store, whatever a
+  // chat record claims (CAN-8806). This computer's own windows read any.
+  posixIt(
+    'reads a remote turn diff only between captured snapshots',
+    async () => {
+      const single = fixture.worktreePath(SINGLE_WS);
+      const { startTree, endTree } = fixture.turn;
+      const worktreeId = diffGoldenWorktreeUuid(SINGLE_WS);
+      const request = (
+        filePath: string,
+        start: string = startTree,
+        end: string = endTree,
+      ): Record<string, string> => ({
+        projectId: SINGLE_WS,
+        worktreeId,
+        filePath,
+        startTree: start,
+        endTree: end,
+      });
+      // A tree another branch could hold, and the tree of a stash: real
+      // objects, but no snapshot this host captured.
+      const gitWith = (args: string[], input: string): string =>
+        childProcess
+          .execFileSync('git', ['-C', single, ...args], {
+            input,
+            encoding: 'utf8',
+          })
+          .trim();
+      const blob = gitWith(['hash-object', '-w', '--stdin'], 'secret\n');
+      const otherTree = gitWith(['mktree'], `100644 blob ${blob}\tedit.txt\n`);
+      const stashTree = git(single, [
+        'rev-parse',
+        `${git(single, ['stash', 'create'])}^{tree}`,
+      ]);
+      const remote = (args: Record<string, string>): Promise<Outcome> =>
+        ipc(IPC_CHANNELS.activityTurnFileDiff, args, remoteEvent);
+      const shown = (outcome: Outcome): boolean => 'result' in outcome;
+      const rows = {
+        changed: request('edit.txt'),
+        renamedFrom: request('rename-src.txt'),
+        otherBranch: request('edit.txt', startTree, otherTree),
+        stash: request('edit.txt', startTree, stashTree),
+        unchanged: request('keep.txt'),
+      };
+      const outcomes = async (): Promise<{
+        remote: Record<string, boolean>;
+        local: Record<string, boolean>;
+      }> => {
+        const remoteShown: Record<string, boolean> = {};
+        const localShown: Record<string, boolean> = {};
+        for (const [name, args] of Object.entries(rows)) {
+          remoteShown[name] = shown(await remote(args));
+          localShown[name] = shown(await turnFileDiff(args));
+        }
+        return { remote: remoteShown, local: localShown };
+      };
+      // Before capture, as with a chat record naming trees the host never
+      // captured, nothing reads remotely.
+      expect((await outcomes()).remote).toEqual({
+        changed: false,
+        renamedFrom: false,
+        otherBranch: false,
+        stash: false,
+        unchanged: false,
+      });
+      await persistTurnDiffTreeRef(single, SINGLE_WS, worktreeId, startTree);
+      await persistTurnDiffTreeRef(single, SINGLE_WS, worktreeId, endTree, [
+        startTree,
+      ]);
+      let posingBranch = '';
+      let replaced = '';
+      try {
+        const { remote: remoteShown, local: localShown } = await outcomes();
+        expect(remoteShown).toEqual({
+          changed: true,
+          renamedFrom: true,
+          otherBranch: false,
+          stash: false,
+          unchanged: false,
+        });
+        // This computer's own windows are unchanged.
+        expect(Object.values(localShown).every(Boolean)).toBe(true);
+        // A captured turn's file reads remotely exactly as locally.
+        expect(await remote(rows.changed)).toEqual(
+          await turnFileDiff(rows.changed),
+        );
+        expect(await remote(rows.stash)).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+        // A replacement ref for the recorded end tree never swaps in the
+        // other tree's contents: a remote read uses the recorded objects
+        // (review 4).
+        const recorded = await remote(rows.changed);
+        replaced = `refs/replace/${endTree}`;
+        git(single, ['update-ref', replaced, otherTree]);
+        expect(await remote(rows.changed)).toEqual(recorded);
+        git(single, ['update-ref', '-d', replaced]);
+        replaced = '';
+        // A branch named after a pair ref with the other tree, pointing at a
+        // commit of that tree, never counts as a captured pair: only the
+        // exact ref does (review 2).
+        const pairRef = git(single, [
+          'for-each-ref',
+          '--format=%(refname)',
+          `--points-at=${endTree}`,
+          'refs/app/turn-diff-pairs/',
+        ]);
+        posingBranch = `refs/heads/${pairRef.slice(0, -endTree.length)}${otherTree}`;
+        git(single, [
+          'update-ref',
+          posingBranch,
+          git(single, ['commit-tree', otherTree, '-m', 'posing']),
+        ]);
+        expect(await remote(rows.otherBranch)).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+        expect(shown(await turnFileDiff(rows.otherBranch))).toBe(true);
+        // A second captured turn, after an edit made between the turns. Its
+        // own pair reads, but turn 1's start with turn 2's end, both
+        // captured snapshots, never pairs up (review 3).
+        const withFile = (tree: string, name: Buffer, body: string): string => {
+          const object = gitWith(['hash-object', '-w', '--stdin'], body);
+          const entries = childProcess.execFileSync('git', [
+            '-C',
+            single,
+            'ls-tree',
+            '-z',
+            tree,
+          ]);
+          return childProcess
+            .execFileSync('git', ['-C', single, 'mktree', '-z'], {
+              input: Buffer.concat([
+                entries,
+                Buffer.from(`100644 blob ${object}\t`),
+                name,
+                Buffer.from('\0'),
+              ]),
+              encoding: 'utf8',
+            })
+            .trim();
+        };
+        const secondStart = withFile(
+          endTree,
+          Buffer.from('between.txt'),
+          'edited between turns\n',
+        );
+        const turnEnd = withFile(
+          withFile(secondStart, Buffer.from('turn2.txt'), 'turn 2\n'),
+          // A name that isn't valid UTF-8: Git reports it decoded with U+FFFD.
+          Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]),
+          'undecodable\n',
+        );
+        await persistTurnDiffTreeRef(
+          single,
+          SINGLE_WS,
+          worktreeId,
+          secondStart,
+        );
+        await persistTurnDiffTreeRef(single, SINGLE_WS, worktreeId, turnEnd, [
+          secondStart,
+        ]);
+        const secondTurn = {
+          ownPair: shown(
+            await remote(request('turn2.txt', secondStart, turnEnd)),
+          ),
+          crossTurn: shown(
+            await remote(request('between.txt', startTree, turnEnd)),
+          ),
+          replacementName: shown(
+            await remote(request('bad\uFFFD.txt', secondStart, turnEnd)),
+          ),
+        };
+        expect(secondTurn).toEqual({
+          ownPair: true,
+          crossTurn: false,
+          replacementName: false,
+        });
+        expect(
+          shown(await turnFileDiff(request('between.txt', startTree, turnEnd))),
+        ).toBe(true);
+      } finally {
+        if (posingBranch) git(single, ['update-ref', '-d', posingBranch]);
+        if (replaced) git(single, ['update-ref', '-d', replaced]);
+        await cleanupPersistedTurnDiffTreeRefs(single, SINGLE_WS, worktreeId);
+      }
+    },
+  );
+
+  // A pair ref only lets a remote caller read a turn: when it can't be
+  // written, the turn's own tree ref still is, and capture goes on, with the
+  // pair refused remotely (#11775 review 4).
+  posixIt('records a turn when its pair ref cannot be written', async () => {
+    const single = fixture.worktreePath(SINGLE_WS);
+    const { startTree, endTree } = fixture.turn;
+    const worktreeId = diffGoldenWorktreeUuid(SINGLE_WS);
+    const refsAt = (prefix: string): string =>
+      git(single, ['for-each-ref', '--format=%(refname)', prefix]);
+    await persistTurnDiffTreeRef(single, SINGLE_WS, worktreeId, endTree, [
+      startTree,
+    ]);
+    const pairRef = refsAt('refs/app/turn-diff-pairs/');
+    await cleanupPersistedTurnDiffTreeRefs(single, SINGLE_WS, worktreeId);
+    // A ref where the pair ref's folder goes blocks its write.
+    const blocking = pairRef.slice(0, pairRef.lastIndexOf('/'));
+    git(single, ['update-ref', blocking, endTree]);
+    try {
+      await expect(
+        persistTurnDiffTreeRef(single, SINGLE_WS, worktreeId, endTree, [
+          startTree,
+        ]),
+      ).resolves.toBeUndefined();
+      expect({
+        treeRef: refsAt('refs/app/turn-diff-trees/').endsWith(endTree),
+        remote: await ipc(
+          IPC_CHANNELS.activityTurnFileDiff,
+          {
+            projectId: SINGLE_WS,
+            worktreeId,
+            filePath: 'edit.txt',
+            startTree,
+            endTree,
+          },
+          remoteEvent,
+        ),
+      }).toMatchObject({
+        treeRef: true,
+        remote: { error: { message: 'This file is not shown remotely' } },
+      });
+    } finally {
+      git(single, ['update-ref', '-d', blocking]);
+      await cleanupPersistedTurnDiffTreeRefs(single, SINGLE_WS, worktreeId);
+    }
   });
 
   it('keeps tree and path validation messages', async () => {

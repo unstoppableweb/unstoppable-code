@@ -12,7 +12,7 @@
  *   as it does the Orchestrator's, so the next reply alerts again instead of
  *   counting as already unread. A chat of that Bot that loads, or a Bot the
  *   window switches to, while the window is focused is read as well.
- * - A reply while the Bot window is focused raises none.
+ * - A reply while the focused Bot window shows its Bot raises none.
  */
 import type { Root } from 'react-dom/client';
 import type { BotsSnapshot } from '@canopy/app-core';
@@ -31,6 +31,7 @@ import type * as ChatStoreModule from '@/stores/chatStore';
 import type * as NavigationStoreModule from '@/stores/navigationStore';
 import type * as AppAdvisorStoreModule from '@/stores/appAdvisorStore';
 import type * as StandaloneChatStoreModule from '@/stores/standaloneChatStore';
+import type * as CurrentUiStateStoreModule from '@/stores/currentUiStateStore';
 import type * as ShownBotReadModule from '@/lib/bots/shown-bot-read';
 import type * as ReactModule from 'react';
 import type * as ReactDomClientModule from 'react-dom/client';
@@ -71,6 +72,7 @@ interface Renderer {
   readonly navigation: (typeof NavigationStoreModule)['useNavigationStore'];
   readonly appAdvisor: (typeof AppAdvisorStoreModule)['useAppAdvisorStore'];
   readonly standalone: (typeof StandaloneChatStoreModule)['useStandaloneChatStore'];
+  readonly uiState: (typeof CurrentUiStateStoreModule)['useCurrentUiStateStore'];
   readonly shownBotRead: typeof ShownBotReadModule;
   readonly toasts: jest.Mock;
   /** This window's React, which its hooks run on. */
@@ -109,6 +111,9 @@ function loadRenderer(surface: 'main' | 'bot'): Renderer {
     const { useStandaloneChatStore } = jest.requireActual<
       typeof StandaloneChatStoreModule
     >('@/stores/standaloneChatStore');
+    const { useCurrentUiStateStore } = jest.requireActual<
+      typeof CurrentUiStateStoreModule
+    >('@/stores/currentUiStateStore');
     const shownBotRead = jest.requireActual<typeof ShownBotReadModule>(
       '@/lib/bots/shown-bot-read',
     );
@@ -198,6 +203,15 @@ function loadRenderer(surface: 'main' | 'bot'): Renderer {
       useStandaloneChatStore.setState({
         scopedWorkspaceId: surface === 'bot' ? BOT : null,
       });
+      // The Bot window reports the custom Bot it shows to the main window
+      // (`appAdvisor.window`), which reads a reply of that Bot as in view
+      // (CAN-8950).
+      useCurrentUiStateStore
+        .getState()
+        .updateSlice(
+          'appAdvisor.window',
+          surface === 'main' ? { botId: BOT_ID } : null,
+        );
     };
     loaded = {
       reset,
@@ -206,6 +220,7 @@ function loadRenderer(surface: 'main' | 'bot'): Renderer {
       navigation: useNavigationStore,
       appAdvisor: useAppAdvisorStore,
       standalone: useStandaloneChatStore,
+      uiState: useCurrentUiStateStore,
       shownBotRead,
       toasts,
       react,
@@ -303,6 +318,21 @@ function alerts(): string[] {
       return `${renderer.surface}: ${meta.title ?? meta.workspaceName ?? ''} | ${String(call[0])}`;
     }),
   );
+}
+
+/** The Bot window shows `projectId`'s Bot and reports it to the main window. */
+function showBot(projectId: string): void {
+  botWindow.react.act(() => {
+    botWindow.standalone.setState({ scopedWorkspaceId: projectId });
+  });
+  main.react.act(() => {
+    main.uiState
+      .getState()
+      .updateSlice(
+        'appAdvisor.window',
+        projectId === BOT ? { botId: BOT_ID } : null,
+      );
+  });
 }
 
 function botWindowUnread(projectId: string): boolean | undefined {
@@ -421,16 +451,12 @@ describe('the Bot window marks the shown Bot read while focused', () => {
 
   it('reads the Bot the focused window switches to', () => {
     mountShownBotRead();
-    botWindow.react.act(() => {
-      botWindow.standalone.setState({ scopedWorkspaceId: ORCHESTRATOR });
-    });
+    showBot(ORCHESTRATOR);
     windowState({ layout: 'full' });
     reply(BOT);
     windowState({ layout: 'full', focused: true });
     expect(botWindowUnread(BOT)).toBe(true);
-    botWindow.react.act(() => {
-      botWindow.standalone.setState({ scopedWorkspaceId: BOT });
-    });
+    showBot(BOT);
     expect(botWindowUnread(BOT)).toBe(false);
   });
 });

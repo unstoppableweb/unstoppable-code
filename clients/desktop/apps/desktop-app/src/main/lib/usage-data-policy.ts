@@ -31,6 +31,7 @@ import {
   USAGE_DATA_KEYS,
   type OrgProhibitableUsageDataKey,
   type PreferencesData,
+  type UsageDataKey,
   type UsageDataPolicySnapshot,
   type UsageDataPreferences,
 } from '@canopy/desktop-shared/types';
@@ -418,6 +419,36 @@ export function getUsageDataPolicy(): UsageDataPolicy {
 
 export function getEffectiveUsageDataPolicy(): UsageDataPreferences {
   return getUsageDataPolicy().getEffectiveUsageDataPolicy();
+}
+
+/**
+ * Turns `denied` off in the live policy's stored choices. Consent and every
+ * other choice stand, so this never turns a flow on. Unreadable choices stay
+ * unreadable unless a denied flow is one they leave on (CAN-8593).
+ */
+export function denyStoredUsageData(denied: readonly UsageDataKey[]): void {
+  const policy = getUsageDataPolicy();
+  const { preferences, prohibitedBy, effective } =
+    policy.getUsageDataPolicySnapshot();
+  const unreadable =
+    prohibitedBy.productAnalytics?.preferencesUnreadable === true;
+  if (unreadable && denied.every((key) => !effective[key])) return;
+  for (const key of denied) preferences[key] = false;
+  policy.setPreferences(preferences);
+}
+
+/**
+ * Withdraws consent in the live policy, so nothing sends; the stored choices
+ * stand. Unreadable choices become the snapshot's, since consent decides
+ * nothing over unreadable ones (CAN-8593).
+ */
+export function withdrawStoredUsageDataConsent(): void {
+  const policy = getUsageDataPolicy();
+  if (policy.isConsentPending()) return;
+  policy.setStored(policy.getUsageDataPolicySnapshot().preferences, {
+    accepted: false,
+    analyticsDeclinedAtOnboarding: policy.wasAnalyticsDeclinedAtOnboarding(),
+  });
 }
 
 /**

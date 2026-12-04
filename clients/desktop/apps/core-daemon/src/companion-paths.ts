@@ -17,14 +17,23 @@ export const daemonHostLocation = (): DaemonLocation => ({
   argv1: process.argv[1],
 });
 
+function isWindowsLocalDrivePath(value: string | undefined): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z]:\\/.test(value) &&
+    !Array.from(value).some((character) => character.charCodeAt(0) < 32)
+  );
+}
+
 /** The executable's folder, or the entry script's in a bundled run. */
 export const companionDirectory = (
   paths: PlatformPath,
   location: DaemonLocation,
-): string =>
-  location.isSea
-    ? paths.dirname(location.execPath)
-    : paths.dirname(paths.resolve(location.argv1 ?? ''));
+): string => {
+  if (location.isSea) return paths.dirname(location.execPath);
+  if (!location.argv1 || !paths.isAbsolute(location.argv1)) return '';
+  return paths.dirname(paths.normalize(location.argv1));
+};
 
 /** win32: the fully qualified owned-child addon beside the daemon; absent elsewhere. */
 export function daemonOwnedChildAddon(
@@ -32,8 +41,10 @@ export function daemonOwnedChildAddon(
   location = daemonHostLocation(),
 ): string | undefined {
   if (os !== 'win32') return undefined;
+  const anchor = location.isSea ? location.execPath : location.argv1;
+  if (!isWindowsLocalDrivePath(anchor)) return undefined;
   return win32.join(
-    companionDirectory(win32, location),
+    win32.dirname(win32.normalize(anchor)),
     DAEMON_W5_CONFINEMENT_ADDON_FILE,
   );
 }

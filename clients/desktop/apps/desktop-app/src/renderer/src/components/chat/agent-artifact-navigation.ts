@@ -7,6 +7,8 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
 import { readRemoteControlContext } from '@/stores/remoteControlStore';
+import { useChatStore } from '@/stores/chatStore';
+import { openChatTurnDestination } from '@/components/automations/resolveAutomationRunDestination';
 
 export async function openAgentArtifactNavigation(
   target: AgentArtifactNavigationRequest,
@@ -76,6 +78,23 @@ export async function openAgentArtifactNavigation(
           owner: { projectId: target.projectId, worktreeId: target.worktreeId },
           ...(target.jobId ? { target: { jobId: target.jobId } } : {}),
         });
+        return;
+      case 'worktree_chat':
+        // Opens what main's artifact route dispatches for a card in the
+        // Orchestrator view: the named chat, or the Task on the main page.
+        if (target.chatId !== undefined) {
+          const result = await openChatTurnDestination({
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+          });
+          if (!result.ok) throw new Error(result.error);
+          return;
+        }
+        navigation.navigate('main');
+        useChatStore
+          .getState()
+          .selectWorktree(target.projectId, target.worktreeId);
         return;
       case 'installed_skill':
         navigation.openSkillViewer({

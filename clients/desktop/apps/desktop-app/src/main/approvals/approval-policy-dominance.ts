@@ -176,7 +176,8 @@ const withBehavior = (
  * - every browser upload grant the target holds, whatever the bound's mode,
  *   the bound holds for the same origin, for every file or the same path,
  *   in the same root (in any root for a Full Access bound);
- * - every policy file the bound always asks about, the target asks about;
+ * - every policy file the bound always asks about, the target asks about,
+ *   and so does every file it asks before writing;
  * - every deny the bound holds, the target holds at the same absolute path
  *   or a broader one (an upload deny: the same origin, for every file in
  *   any root or the same path in the same root).
@@ -208,6 +209,9 @@ export function isApprovalPolicyWithin(
       !allowsHeld ||
       !bound.protectedFileWritePaths.every((protectedPath) =>
         target.protectedFileWritePaths.includes(protectedPath),
+      ) ||
+      !bound.protectedFileWriteOnlyPaths.every((protectedPath) =>
+        target.protectedFileWriteOnlyPaths.includes(protectedPath),
       )
     ) {
       return false;

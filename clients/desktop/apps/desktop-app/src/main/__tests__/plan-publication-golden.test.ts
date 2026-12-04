@@ -77,6 +77,19 @@ jest.setTimeout(60_000);
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
 const handlers = new Map<string, Handler>();
+// No daemon in this test: tracked plan reads run in process.
+jest.mock('../lib/daemon-plan-read-route', () => ({
+  listPlansInDaemon: (
+    scope: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+  getPlanInDaemon: (
+    scope: unknown,
+    planId: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+}));
+
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);

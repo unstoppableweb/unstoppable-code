@@ -35,6 +35,7 @@ import {
   useState,
   type JSX,
 } from 'react';
+import { isBotTaskResultMessageId } from '@/lib/bot-task-results';
 import { ChatBlockRenderer } from './ChatBlockRenderer';
 import { CollapsibleUserMessageContent } from './CollapsibleUserMessageContent';
 import { MemoryUsedButton } from './MemoryUsedDialog';
@@ -117,6 +118,9 @@ export const UserBubble = memo(function UserBubble({
   // sender marker always shows.
   const agentSent = message.agentSent;
   const botTint = useAgentSentBotTint(agentSent);
+  // A Bot-started task's result posted into this Bot chat (CAN-8875) reads
+  // in full, like a reply.
+  const isTaskResult = isBotTaskResultMessageId(message.id);
   const steeringRequest = useMemo(() => {
     const textBlockIndex = message.blocks.findIndex(
       (block) => block.type === 'text',
@@ -324,7 +328,7 @@ export const UserBubble = memo(function UserBubble({
             />
           ) : (
             <CollapsibleUserMessageContent
-              forceExpanded={forceExpanded}
+              forceExpanded={forceExpanded || isTaskResult}
               measurementKey={message.id}
             >
               {message.blocks.map((block, i) => (

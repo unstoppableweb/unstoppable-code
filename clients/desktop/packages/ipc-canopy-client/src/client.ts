@@ -19,6 +19,11 @@
  * `docs/planning/2026-11-07-web-remote-control-direct/parity-map.md`).
  */
 import {
+  ArchiveScheduleImpactListSchema,
+  type ArchiveScheduleImpact,
+  type ArchiveScheduleTarget,
+} from '@canopy/protocol/automations';
+import {
   OrganizationOperationFailure,
   FileSaveConflictError,
   type CanopyCapabilities,
@@ -469,6 +474,13 @@ class PortableIpcCanopyClient implements CanopyClient {
    * announcement first; this sets no capability.
    */
   readonly bots?: BotsClient;
+  /** The paired computer's archive schedule impact read, when announced. */
+  readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
+  /**
+   * This computer's capabilities, with `chatDeliveryEditTokens` while its
+   * open session checks a delivery editor's session (CAN-8815).
+   */
+  readonly capabilitiesFor?: (localId: string) => CanopyCapabilities;
 
   private readonly channels: ChannelClient;
   private readonly ports: IpcCanopyClientPorts;
@@ -537,6 +549,27 @@ class PortableIpcCanopyClient implements CanopyClient {
           ? { botsArchiveSupport: ports.botsArchiveSupport }
           : {}),
       });
+    const editTokensSupported = ports.deliveryEditTokensSupported;
+    if (editTokensSupported !== undefined) {
+      const tokened = { ...ports.capabilities, chatDeliveryEditTokens: true };
+      this.capabilitiesFor = (): CanopyCapabilities =>
+        editTokensSupported() ? tokened : ports.capabilities;
+    }
+    const archiveImpactSupported = ports.archiveScheduleImpactSupported;
+    if (archiveImpactSupported !== undefined)
+      this.archiveScheduleImpact = {
+        supports: (): boolean => archiveImpactSupported(),
+        list: async (
+          target: ArchiveScheduleTarget,
+        ): Promise<ArchiveScheduleImpact[]> =>
+          ArchiveScheduleImpactListSchema.parse(
+            await channels.invoke(
+              C.automationsListArchiveImpact,
+              anyReply<unknown>(),
+              target,
+            ),
+          ),
+      };
     // Only under the capability (gap 1 of CAN-6718): a host without it has
     // no harness setup rows to drive.
     if (ports.capabilities.harnessSetup === true)
@@ -1608,6 +1641,9 @@ class PortableIpcCanopyClient implements CanopyClient {
               rowRevision: args.rowRevision,
               action: args.action,
               ...(args.text !== undefined ? { text: args.text } : {}),
+              ...(args.editToken !== undefined
+                ? { editToken: args.editToken }
+                : {}),
             },
           },
           'The message action could not be confirmed',

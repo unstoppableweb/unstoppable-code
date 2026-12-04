@@ -1,4 +1,14 @@
 import {
+  createWorkspaceConfigNormalizer,
+  normalizeStringList,
+  type WorkspaceConfigDetail,
+} from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+
+export {
+  normalizeCoworkSettings,
+  type StoredWorkspaceManifestFields,
+} from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import {
   captureWorktreeKeys,
   runWithCapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
@@ -23,7 +33,6 @@ import {
 } from './sidebar-item-groups';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { z } from 'zod';
 import { markForeignPipelineResultsSeen } from '../services/foreign-activity-sources';
 import {
   normalizeWorkspaceOwner,
@@ -31,29 +40,19 @@ import {
   normalizeWorkspaceOwnershipTransfer,
 } from '@canopy/desktop-shared/lib/workspace-owner';
 import type {
-  ChatHookAction,
   ChatTabPluginSelections,
-  CommandHookAction,
-  CoworkWorkspaceSettings,
-  HookAction,
   HookOverrides,
-  PipelineHookAction,
   PluginSelectionTombstones,
-  StandaloneProjectPreset,
   WorkspaceConfigFile,
   WorkspaceOwnerBinding,
   WorkspaceOwnershipTransfer,
   WorkspaceDetachedOwner,
-  WorkspaceRepoData,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { isThinkingLevel } from '@canopy/desktop-shared/types';
 import { normalizeHookInputMap } from '@canopy/desktop-shared/hooks';
 import { normalizeWorkspacePlanDetection } from '@canopy/protocol/plan-detection';
-import {
-  CloudProjectBindingSchema,
-  type CloudProjectBinding,
-} from '@canopy/protocol/memory-sync';
+import { normalizeSuppressedRepoIds } from '@canopy/core-runtime/node/workspace/source-overlay';
+import { CloudProjectBindingSchema } from '@canopy/protocol/memory-sync';
 import type { WorkspaceCloudBindingCompare } from './worktree-record-decisions';
 import {
   isChatTabPluginSelections,
@@ -65,16 +64,14 @@ import {
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizeScriptInputMap } from '@canopy/desktop-shared/scripts';
-import { validateWorkspaceTemplateStarterPrompts } from '@canopy/protocol/workspace-templates';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
 import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core';
 import {
   WORKSPACE_MANIFEST_KEYS,
   WORKSPACE_MANIFEST_REPOSITORY_KEYS,
-  type WorkspaceManifestKey,
-  type WorkspaceManifestRepositoryKey,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/manifest-keys';
 import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { W5FileWriteRefusedError } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import {
   w5RecordReadPaths,
@@ -83,7 +80,6 @@ import {
   getWorkspacesRootDir,
   getWorktreeDiscoveryFilePath,
 } from './paths';
-import { normalizeLegacyScriptFields } from './script-config';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { publishWorktreeListWrite } from './worktree-lifecycle-signals';
 import { desktopW5FileStore } from './w5-commit-log-file-store';
@@ -135,13 +131,21 @@ import {
   recordMcpRefRewriteFailure,
 } from '../mcp/server-ref-rewrite-outcome';
 
+/** Main's composition of the shared manifest normalizer (CAN-8809). */
+export const desktopWorkspaceConfigNormalizer = createWorkspaceConfigNormalizer(
+  {
+    normalizeHookInputMap,
+    normalizePluginSelections,
+    isChatTabPluginSelections,
+  },
+);
+const { normalizeWorkspaceConfig, isStoredHookAction } =
+  desktopWorkspaceConfigNormalizer;
+export { isStoredHookAction };
+
 export { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
 export { WorktreeRegistryUnreadableError } from './worktree-list-repository';
 export type { PersistedFileAuthority } from './w5-file-store';
-
-type RawWorkspaceRepoData = Partial<
-  Record<WorkspaceManifestRepositoryKey, unknown>
->;
 
 export interface WorktreeRegistryWriteOptions {
   /** Decide this list replacement under the existing lock, before post-write effects. */
@@ -192,8 +196,6 @@ export function setWorktreeRegistryReconciler(
 ): void {
   worktreeRegistryReconciler = reconciler;
 }
-
-type RawWorkspaceConfigFile = Partial<Record<WorkspaceManifestKey, unknown>>;
 
 const recordImages = createW5RecordImageRepositories({
   root: getWorkspacesRootDir,
@@ -769,32 +771,6 @@ export async function readWorkspaceConfig(
   return (await readWorkspaceConfigDetailed(workspaceId)).config;
 }
 
-const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfigFile = {
-  version: 1,
-  type: 'multi-repo',
-  repos: [],
-  alwaysShow: true,
-};
-
-/**
- * The `core.workspace.update` manifest fields as stored, before the read
- * replaces a missing or malformed value with its default.
- */
-export type StoredWorkspaceManifestFields = Readonly<
-  Partial<Record<'itemSortMode' | 'alwaysShow' | 'startPage', unknown>>
->;
-
-interface WorkspaceConfigDetail {
-  config: WorkspaceConfigFile;
-  authority: PersistedFileAuthority;
-  ownerMalformed: boolean;
-  memoryMalformed: boolean;
-  /** Present only when `authority` is `ok`. */
-  storedFields?: StoredWorkspaceManifestFields;
-  /** The named reason an unreadable manifest could not be read (CAN-5531, CAN-5542). */
-  unserved?: W5NamedUnreadableError;
-}
-
 /** {@link readWorkspaceConfig} plus read authority and owner validity. */
 export async function readWorkspaceConfigDetailed(
   workspaceId: string,
@@ -826,197 +802,6 @@ async function readWorkspaceConfigState(workspaceId: string): Promise<{
         ? { ...detail, config: await withAccountMcpRefs(detail.config) }
         : detail,
     manifest,
-  };
-}
-
-function normalizeWorkspaceConfig(
-  manifest: WorkspaceManifestRead,
-): WorkspaceConfigDetail {
-  if (manifest.authority !== 'ok') {
-    const unserved =
-      manifest.authority === 'unreadable'
-        ? w5NamedUnreadable(manifest.error)
-        : undefined;
-    return {
-      config: { ...DEFAULT_WORKSPACE_CONFIG, repos: [] },
-      authority: manifest.authority,
-      ownerMalformed: false,
-      memoryMalformed: false,
-      ...(unserved ? { unserved } : {}),
-    };
-  }
-  try {
-    const parsed: RawWorkspaceConfigFile = manifest.document;
-    {
-      const type = normalizeWorkspaceType(parsed);
-      const config: WorkspaceConfigFile = {
-        ...(typeof parsed.privateMemory === 'boolean'
-          ? { privateMemory: parsed.privateMemory }
-          : {}),
-        privateMemoryManagedBy:
-          parsed.privateMemoryManagedBy === 'organization'
-            ? 'organization'
-            : undefined,
-        version: 1,
-        personalCatalogId:
-          typeof parsed.personalCatalogId === 'string' &&
-          personalCatalogIdSchema.safeParse(parsed.personalCatalogId).success
-            ? parsed.personalCatalogId
-            : undefined,
-        cloudBinding: readCloudBinding(manifest.document),
-        type,
-        repoPath:
-          typeof parsed.repoPath === 'string' ? parsed.repoPath : undefined,
-        repos: Array.isArray(parsed.repos)
-          ? parsed.repos
-              .map((repo) => normalizeWorkspaceRepo(repo))
-              .filter((repo): repo is WorkspaceRepoData => repo !== null)
-          : [],
-        // Manual order is the default; only an explicit opt-in to recency is
-        // persisted, so a missing value (including every workspace written
-        // while recency was the default) reads as manual.
-        itemSortMode:
-          parsed.itemSortMode === 'last-updated' ? 'last-updated' : 'manual',
-        externalPath:
-          typeof parsed.externalPath === 'string'
-            ? parsed.externalPath
-            : typeof parsed.folderPath === 'string'
-              ? parsed.folderPath
-              : undefined,
-        cowork:
-          type === 'cowork'
-            ? normalizeCoworkSettings(parsed.cowork)
-            : undefined,
-        defaultPluginSelections:
-          parsed.defaultPluginSelections === undefined
-            ? undefined
-            : normalizePluginSelections(parsed.defaultPluginSelections),
-        sharedTemplatePublicationKey:
-          typeof parsed.sharedTemplatePublicationKey === 'string' &&
-          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-            parsed.sharedTemplatePublicationKey,
-          )
-            ? parsed.sharedTemplatePublicationKey
-            : undefined,
-        sharedTemplateExternalId:
-          typeof parsed.sharedTemplateExternalId === 'string' &&
-          parsed.sharedTemplateExternalId.trim().length > 0
-            ? parsed.sharedTemplateExternalId
-            : undefined,
-        sharedTemplateContentHash:
-          typeof parsed.sharedTemplateContentHash === 'string' &&
-          /^[a-f0-9]{64}$/.test(parsed.sharedTemplateContentHash)
-            ? parsed.sharedTemplateContentHash
-            : undefined,
-        installedFromTemplateExternalId:
-          typeof parsed.installedFromTemplateExternalId === 'string' &&
-          parsed.installedFromTemplateExternalId.trim().length > 0
-            ? parsed.installedFromTemplateExternalId
-            : undefined,
-        installedFromTemplateContentHash:
-          typeof parsed.installedFromTemplateContentHash === 'string' &&
-          /^[a-f0-9]{64}$/.test(parsed.installedFromTemplateContentHash)
-            ? parsed.installedFromTemplateContentHash
-            : undefined,
-        // Curated Blueprint seed provenance. Unlike an install it carries no
-        // content hash: a seed is a one-time copy, not a tracked lineage.
-        seededFromBlueprintExternalId:
-          typeof parsed.seededFromBlueprintExternalId === 'string' &&
-          parsed.seededFromBlueprintExternalId.trim().length > 0
-            ? parsed.seededFromBlueprintExternalId
-            : undefined,
-        disabledGlobalPluginSelections: normalizePluginSelectionTombstones(
-          parsed.disabledGlobalPluginSelections,
-        ),
-        sourceRepoPath:
-          typeof parsed.sourceRepoPath === 'string'
-            ? parsed.sourceRepoPath
-            : undefined,
-        scripts: normalizeLegacyScriptFields(parsed),
-        hooks: normalizeUnknownHookMap(parsed.hooks),
-        suppressedRepoIds: normalizeSuppressedRepoIds(parsed.suppressedRepoIds),
-        // Retirement requires explicit true to keep an empty temporary
-        // combination. Preserve absence here instead of reviving it on read.
-        alwaysShow:
-          typeof parsed.alwaysShow === 'boolean'
-            ? parsed.alwaysShow
-            : type === 'multi-repo' && parsed.temporary === true
-              ? undefined
-              : true,
-        owner: normalizeWorkspaceOwner(parsed.owner),
-        detachedOwner: normalizeWorkspaceDetachedOwner(parsed.detachedOwner),
-        ownershipTransfer: normalizeWorkspaceOwnershipTransfer(
-          parsed.ownershipTransfer,
-        ),
-        recommendedPluginOptOutKeys: normalizeStringList(
-          parsed.recommendedPluginOptOutKeys,
-        ),
-        temporary:
-          type === 'multi-repo' && typeof parsed.temporary === 'boolean'
-            ? parsed.temporary
-            : undefined,
-        planDetection: normalizeWorkspacePlanDetection(parsed.planDetection),
-        archiveRetentionDays:
-          parsed.archiveRetentionDays === null ||
-          (typeof parsed.archiveRetentionDays === 'number' &&
-            Number.isInteger(parsed.archiveRetentionDays) &&
-            parsed.archiveRetentionDays >= 0 &&
-            parsed.archiveRetentionDays <= MAX_ARCHIVE_RETENTION_DAYS)
-            ? parsed.archiveRetentionDays
-            : undefined,
-        autoArchiveDays:
-          parsed.autoArchiveDays === null ||
-          (typeof parsed.autoArchiveDays === 'number' &&
-            Number.isInteger(parsed.autoArchiveDays) &&
-            parsed.autoArchiveDays >= 1 &&
-            parsed.autoArchiveDays <= MAX_ARCHIVE_RETENTION_DAYS)
-            ? parsed.autoArchiveDays
-            : undefined,
-        autoArchiveDeleteBranch:
-          typeof parsed.autoArchiveDeleteBranch === 'boolean'
-            ? parsed.autoArchiveDeleteBranch
-            : undefined,
-        ...(parsed.startPage === null || isProjectStartPage(parsed.startPage)
-          ? { startPage: parsed.startPage }
-          : {}),
-        ...(type === 'multi-repo'
-          ? {
-              temporarySourceWorkspaceIds: normalizeStringList(
-                parsed.temporarySourceWorkspaceIds,
-              ),
-              temporaryRepoIdentityKeys: normalizeStringList(
-                parsed.temporaryRepoIdentityKeys,
-              ),
-            }
-          : {}),
-      };
-      return {
-        config,
-        authority: 'ok',
-        ownerMalformed:
-          parsed.owner !== undefined && config.owner === undefined,
-        memoryMalformed:
-          (parsed.privateMemory !== undefined &&
-            typeof parsed.privateMemory !== 'boolean') ||
-          (parsed.privateMemoryManagedBy !== undefined &&
-            parsed.privateMemoryManagedBy !== 'organization') ||
-          (parsed.privateMemoryManagedBy === 'organization' &&
-            typeof parsed.privateMemory !== 'boolean'),
-        storedFields: {
-          itemSortMode: parsed.itemSortMode,
-          alwaysShow: parsed.alwaysShow,
-          startPage: parsed.startPage,
-        },
-      };
-    }
-  } catch {
-    // A shape the normalizers reject: the default, reported as unreadable.
-  }
-  return {
-    config: { ...DEFAULT_WORKSPACE_CONFIG, repos: [] },
-    authority: 'unreadable',
-    ownerMalformed: false,
-    memoryMalformed: false,
   };
 }
 
@@ -1070,8 +855,6 @@ async function withAccountMcpRefs(
     return config;
   }
 }
-
-const personalCatalogIdSchema = z.string().uuid();
 
 /**
  * How a config write treats `owner` and `ownershipTransfer`. Ownership is
@@ -1252,19 +1035,6 @@ export async function updateWorkspaceOwnership(
 }
 
 /**
- * `cloudBinding` (CAN-5190) is deliberately not a known manifest key: every
- * config writer, of this version or any other, keeps it exactly as stored, and
- * only {@link updateWorkspaceCloudBinding} changes it. A value this version
- * cannot parse reads as unbound and is still kept.
- */
-function readCloudBinding(
-  document: Readonly<Record<string, unknown>>,
-): CloudProjectBinding | undefined {
-  const parsed = CloudProjectBindingSchema.safeParse(document.cloudBinding);
-  return parsed.success ? parsed.data : undefined;
-}
-
-/**
  * The single writer of a workspace's `cloudBinding` (CAN-5190). `decide` sees
  * the authoritative manifest inside the per-workspace write queue and returns
  * the replacement binding (`undefined` removes it), or `null` to leave the
@@ -1427,6 +1197,12 @@ export async function updateWorkspaceConfig<T>(
      * and a missing workspace, untouched.
      */
     shouldWrite?: (result: T) => boolean;
+    /**
+     * Commit against the manifest `update` was given, not a later read: a
+     * change landed in between refuses the write as stale, for the caller's
+     * retry to apply again, instead of being overwritten.
+     */
+    commitAgainstRead?: boolean;
   },
 ): Promise<T> {
   return serializeWorkspaceConfig(workspaceId, async (): Promise<T> => {
@@ -1444,6 +1220,7 @@ export async function updateWorkspaceConfig<T>(
       workspaceId,
       config,
       options?.ownership ?? 'preserve',
+      options?.commitAgainstRead === true ? manifest : undefined,
     );
     return result;
   });
@@ -1483,14 +1260,30 @@ function writeWorkspaceConfigSerialized(
   );
 }
 
+function sameManifestRead(
+  left: WorkspaceManifestRead,
+  right: WorkspaceManifestRead,
+): boolean {
+  if (left.authority !== right.authority) return false;
+  return left.authority !== 'ok' || right.authority !== 'ok'
+    ? true
+    : left.raw === right.raw;
+}
+
 async function writeAdmittedWorkspaceConfig(
   workspaceId: string,
   config: WorkspaceConfigFile,
   ownership: WorkspaceConfigOwnershipWrite,
+  readFrom?: WorkspaceManifestRead,
 ): Promise<void> {
   const filePath = w5RecordReadPaths.manifest(workspaceId);
   const { detail: previous, manifest } =
     await readWorkspaceConfigState(workspaceId);
+  // Built from an earlier read that another writer has since changed: never
+  // commit (or skip as unchanged) against the newer file; refuse as stale
+  // for the caller's retry to apply its change again.
+  if (readFrom !== undefined && !sameManifestRead(readFrom, manifest))
+    throw new W5FileWriteRefusedError(filePath);
   // An atomic replace needs no read permission, so nothing else stops a
   // write over a file this process cannot read. Whatever the caller built,
   // it was not built from that file: replacing it would drop every field
@@ -1649,28 +1442,6 @@ async function writeAdmittedWorkspaceConfig(
       }),
     );
   }
-}
-
-function normalizeStringList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-
-  const entries: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of value) {
-    if (typeof entry !== 'string') {
-      continue;
-    }
-    const normalized = entry.trim();
-    if (!normalized || seen.has(normalized)) {
-      continue;
-    }
-    seen.add(normalized);
-    entries.push(normalized);
-  }
-
-  return entries.length > 0 ? entries : undefined;
 }
 
 export async function readWorkspaceWorktrees(
@@ -2301,231 +2072,4 @@ export async function removeWorkspaceWorktrees(
 
     return removedWorktrees;
   });
-}
-
-function normalizeWorkspaceRepo(repo: unknown): WorkspaceRepoData | null {
-  if (!isRecord(repo)) {
-    return null;
-  }
-
-  const rawRepo: RawWorkspaceRepoData = repo;
-  if (
-    typeof rawRepo.id !== 'string' ||
-    typeof rawRepo.name !== 'string' ||
-    typeof rawRepo.repoPath !== 'string'
-  ) {
-    return null;
-  }
-
-  const source =
-    rawRepo.source === 'local' || rawRepo.source === 'manifest'
-      ? rawRepo.source
-      : undefined;
-
-  return {
-    id: rawRepo.id,
-    name: rawRepo.name,
-    repoPath: rawRepo.repoPath,
-    source,
-    manifestUrl:
-      typeof rawRepo.manifestUrl === 'string' ? rawRepo.manifestUrl : undefined,
-    scripts: normalizeLegacyScriptFields(rawRepo),
-    hooks: normalizeUnknownHookMap(rawRepo.hooks),
-  };
-}
-
-function normalizeSuppressedRepoIds(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-
-  const repoIds = value.filter((repoId): repoId is string => {
-    return typeof repoId === 'string' && repoId.length > 0;
-  });
-
-  return repoIds.length > 0 ? repoIds : undefined;
-}
-
-function normalizeWorkspaceType(
-  config: RawWorkspaceConfigFile,
-): WorkspaceConfigFile['type'] {
-  if (
-    config.type === 'single-repo' ||
-    config.type === 'multi-repo' ||
-    config.type === 'cowork'
-  ) {
-    return config.type;
-  }
-
-  if (typeof config.repoPath === 'string') {
-    return 'single-repo';
-  }
-
-  return 'multi-repo';
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * Normalizes an untrusted `unknown` value into a {@link CoworkWorkspaceSettings}
- * object, keeping only recognized/well-typed fields. Exported so callers
- * outside this module (e.g. the standalone-chat export/import-project bundle
- * reshape) can validate a portable `cowork-workspace.json` manifest's
- * `cowork` block the same way `readWorkspaceConfig` validates the persisted
- * `workspace.json` field.
- */
-export function normalizeCoworkSettings(
-  value: unknown,
-): CoworkWorkspaceSettings | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-
-  const settings: CoworkWorkspaceSettings = {};
-  if (typeof value.createdAt === 'string') {
-    settings.createdAt = value.createdAt;
-  }
-  if (typeof value.description === 'string') {
-    settings.description = value.description;
-  }
-  if (typeof value.defaultModel === 'string') {
-    settings.defaultModel = value.defaultModel;
-  }
-  if (typeof value.defaultPresetId === 'string') {
-    settings.defaultPresetId = value.defaultPresetId;
-  }
-  if (Array.isArray(value.presets)) {
-    settings.presets = value.presets.filter(isStandaloneProjectPreset);
-  }
-  // Absent stays absent (the composer falls back to the generic pool) while an
-  // explicit `[]` is preserved as a deliberate "show no starters"; the two are
-  // not collapsed. Dropping the key here silently reverted every seeded and
-  // hand-edited starter set on the next read-modify-write.
-  if (value.starterPrompts !== undefined) {
-    const parsed = validateWorkspaceTemplateStarterPrompts(
-      value.starterPrompts,
-    );
-    if (parsed.ok) {
-      settings.starterPrompts = parsed.starterPrompts;
-    }
-  }
-  if (isProjectStartPage(value.startPage)) {
-    settings.startPage = value.startPage;
-  }
-  // Legacy keys (`projectPinnedContext`, `ui`, `searchIndexingEnabled`) may
-  // still exist in persisted files; they are intentionally ignored here.
-  if (value.archiveRetentionDays === null) {
-    settings.archiveRetentionDays = null;
-  } else if (
-    typeof value.archiveRetentionDays === 'number' &&
-    Number.isInteger(value.archiveRetentionDays) &&
-    value.archiveRetentionDays >= 0 &&
-    value.archiveRetentionDays <= MAX_ARCHIVE_RETENTION_DAYS
-  ) {
-    settings.archiveRetentionDays = value.archiveRetentionDays;
-  }
-  if (value.autoArchiveDays === null) {
-    settings.autoArchiveDays = null;
-  } else if (
-    typeof value.autoArchiveDays === 'number' &&
-    Number.isInteger(value.autoArchiveDays) &&
-    value.autoArchiveDays >= 1 &&
-    value.autoArchiveDays <= MAX_ARCHIVE_RETENTION_DAYS
-  ) {
-    settings.autoArchiveDays = value.autoArchiveDays;
-  }
-  return settings;
-}
-
-function isStandaloneProjectPreset(
-  value: unknown,
-): value is StandaloneProjectPreset {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    typeof value.name === 'string' &&
-    isRecord(value.pluginSelections)
-  );
-}
-
-function isCommandHookAction(value: unknown): value is CommandHookAction {
-  return (
-    isRecord(value) &&
-    value.type === 'command' &&
-    typeof value.command === 'string'
-  );
-}
-
-function isChatHookAction(value: unknown): value is ChatHookAction {
-  return (
-    isRecord(value) &&
-    value.type === 'chat' &&
-    typeof value.prompt === 'string' &&
-    value.prompt.trim().length > 0 &&
-    (value.model === undefined || typeof value.model === 'string') &&
-    (value.thinking === undefined ||
-      (typeof value.thinking === 'string' &&
-        isThinkingLevel(value.thinking))) &&
-    (value.pluginSelections === undefined ||
-      isChatTabPluginSelections(value.pluginSelections)) &&
-    (value.allowChatConcurrency === undefined ||
-      typeof value.allowChatConcurrency === 'boolean')
-  );
-}
-
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return (
-    isRecord(value) &&
-    Object.entries(value).every(
-      ([key, entry]) => key.trim().length > 0 && typeof entry === 'string',
-    )
-  );
-}
-
-function isPipelineHookAction(value: unknown): value is PipelineHookAction {
-  return (
-    isRecord(value) &&
-    value.type === 'pipeline' &&
-    (value.source === 'bundled' ||
-      value.source === 'local' ||
-      value.source === 'project' ||
-      value.source === 'curated') &&
-    typeof value.id === 'string' &&
-    value.id.trim().length > 0 &&
-    (value.inputs === undefined || isStringRecord(value.inputs)) &&
-    (value.allowPipelineConcurrency === undefined ||
-      typeof value.allowPipelineConcurrency === 'boolean')
-  );
-}
-
-/** A hook action the stored read keeps. */
-export function isStoredHookAction(action: unknown): action is HookAction {
-  return (
-    isCommandHookAction(action) ||
-    isChatHookAction(action) ||
-    isPipelineHookAction(action)
-  );
-}
-
-function normalizeUnknownHookMap(value: unknown): HookOverrides | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-
-  const hooks: Record<string, HookAction[] | null | undefined> = {};
-  for (const [triggerName, rawActions] of Object.entries(value)) {
-    if (rawActions === null || rawActions === undefined) {
-      hooks[triggerName] = rawActions;
-      continue;
-    }
-    if (!Array.isArray(rawActions)) {
-      continue;
-    }
-
-    hooks[triggerName] = rawActions.filter(isStoredHookAction);
-  }
-
-  return normalizeHookInputMap(hooks);
 }

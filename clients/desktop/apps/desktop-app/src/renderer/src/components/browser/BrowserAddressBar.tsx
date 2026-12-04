@@ -1,6 +1,9 @@
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
 import { useCallback, useId, useRef, useState, type JSX } from 'react';
-import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
+import {
+  isMcpOAuthBrowserScope,
+  isRemotePreviewBrowserScope,
+} from '@canopy/execution-engine/types/browser';
 import type { BrowserSessionSnapshot } from '@canopy/desktop-shared/types';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import {
@@ -75,10 +78,14 @@ export function BrowserAddressBar({
     setProfileOpen(open);
   }, []);
   const moreRef = useRef<HTMLButtonElement | null>(null);
-  const fullTools = !isMcpOAuthBrowserScope(
-    snapshot.projectId,
-    snapshot.worktreeId,
-  );
+  // Sign-in pages and a paired computer's preview tabs (CAN-8744) keep to
+  // navigation: no profiles, picking, recording, downloads or sharing.
+  const fullTools =
+    !isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) &&
+    !isRemotePreviewBrowserScope(snapshot.projectId);
+  // A preview tab's localhost is the paired computer's: this computer's
+  // browser would open the wrong one.
+  const externalOpen = !isRemotePreviewBrowserScope(snapshot.projectId);
 
   // At rest the field shows only where the page is (the host); focusing it
   // shows the full address to edit. An edit in progress or an error keeps
@@ -250,22 +257,26 @@ export function BrowserAddressBar({
                   }}
                 />
               ) : null}
-              <MenuItem
-                data-testid="browser-more-open-external"
-                disabled={!actions.canOpenExternally}
-                onClick={(): void => {
-                  closeMenu();
-                  actions.openExternally();
-                }}
-              >
-                <MenuItemIcon>
-                  <ExternalIcon />
-                </MenuItemIcon>
-                <span className="min-w-0 flex-1 truncate">
-                  Open in external browser
-                </span>
-              </MenuItem>
-              <MenuDivider />
+              {externalOpen ? (
+                <>
+                  <MenuItem
+                    data-testid="browser-more-open-external"
+                    disabled={!actions.canOpenExternally}
+                    onClick={(): void => {
+                      closeMenu();
+                      actions.openExternally();
+                    }}
+                  >
+                    <MenuItemIcon>
+                      <ExternalIcon />
+                    </MenuItemIcon>
+                    <span className="min-w-0 flex-1 truncate">
+                      Open in external browser
+                    </span>
+                  </MenuItem>
+                  <MenuDivider />
+                </>
+              ) : null}
               <NestedMenuFlyout
                 label="Appearance"
                 leading={

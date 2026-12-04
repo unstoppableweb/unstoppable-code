@@ -19,6 +19,7 @@ import type {
   CanopyInstructionHandler,
   CanopyQueryHandler,
 } from '@canopy/protocol/canopy-core';
+import { withDaemonAnnotationReads } from '../lib/daemon-annotation-reads-route';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import { getDataDir, getFileAnnotationsStateFilePath } from '../lib/paths';
 import { isWritableScope } from '../lib/read-only-scope';
@@ -188,7 +189,7 @@ export function createCoreAnnotationAdapter({
     }
     return result;
   };
-  return {
+  const adapter: CoreAnnotationAdapter = {
     queries: {
       'core.annotation.document.get': (params) => resolve().getDocument(params),
       'core.annotation.thread.get': (params) => resolve().getThread(params),
@@ -205,4 +206,8 @@ export function createCoreAnnotationAdapter({
         committed(params.scope, resolve().replyToThread(params)),
     },
   };
+  // CAN-4735: the desktop store's reads are routed to the daemon where selected.
+  return operations === getDesktopAnnotationOperations
+    ? withDaemonAnnotationReads(adapter, readAnnotationFileRoots)
+    : adapter;
 }

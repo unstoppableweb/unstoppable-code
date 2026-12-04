@@ -527,6 +527,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatReadToolOutput: 'tunnel',
     chatCancelToolOutput: 'tunnel',
     chatReadVisual: 'tunnel',
+    // A paired phone's attachment pictures (PM 262): a compatibility
+    // projection over `core.chat.attachmentPreview.read`, served only for a
+    // file the named message lists. The local renderer never calls it.
+    chatReadAttachmentPreview: 'tunnel',
     // Delegate transcript reads that exist for controllers (CAN-7432): a
     // compatibility projection over `core.chat.transcript.page`,
     // `core.chat.content.read` and `core.chat.transcript.blocks.page`,
@@ -1121,36 +1125,47 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     browserSwitchProfile: 'blocked',
     // in-app browser native view not available remotely
     browserCreate: 'blocked',
-    // in-app browser native view not available remotely
-    browserDestroy: 'blocked',
-    // in-app browser native view not available remotely
-    browserDisposeLiveView: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserDestroy: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserDisposeLiveView: 'local',
     // in-app browser native view not available remotely
     browserLoadWorktreeState: 'blocked',
     // in-app browser native view not available remotely
     browserSaveWorktreeState: 'blocked',
-    // in-app browser native view not available remotely
-    browserSetActive: 'blocked',
-    // in-app browser native view not available remotely
-    browserSetBounds: 'blocked',
-    // in-app browser native view not available remotely
-    browserSetVisible: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserSetActive: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserSetBounds: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserSetVisible: 'local',
     // native overlay layer views are local window presentation
     overlayLayerSetBounds: 'blocked',
     // native overlay layer views are local window presentation
     overlayLayerFocus: 'blocked',
-    // in-app browser native view not available remotely
-    browserNavigate: 'blocked',
-    // in-app browser native view not available remotely
-    browserBack: 'blocked',
-    // in-app browser native view not available remotely
-    browserForward: 'blocked',
-    // in-app browser native view not available remotely
-    browserReload: 'blocked',
-    // in-app browser native view not available remotely
-    browserStop: 'blocked',
-    // in-app browser native view not available remotely
-    browserSetTheme: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserNavigate: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserBack: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserForward: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserReload: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserStop: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserSetTheme: 'local',
     // in-app browser native view not available remotely
     browserSetPickMode: 'blocked',
     // in-app browser native view not available remotely
@@ -1169,26 +1184,31 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     browserGetConsole: 'blocked',
     // in-app browser native view not available remotely
     browserGetNetwork: 'blocked',
-    // in-app browser native view not available remotely
-    browserScreenshot: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserScreenshot: 'local',
     // in-app browser native view not available remotely
     browserInputSnapshot: 'blocked',
     // in-app browser native view not available remotely
     browserInspect: 'blocked',
-    // in-app browser native view not available remotely
-    browserGetDialog: 'blocked',
-    // in-app browser native view not available remotely
-    browserHandleDialog: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserGetDialog: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserHandleDialog: 'local',
     // in-app browser native view not available remotely
     browserAutomation: 'blocked',
     // in-app browser native view not available remotely
     browserStartRecording: 'blocked',
     // in-app browser native view not available remotely
     browserStopRecording: 'blocked',
-    // in-app browser native view not available remotely
-    browserFindInPage: 'blocked',
-    // in-app browser native view not available remotely
-    browserStopFindInPage: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserFindInPage: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserStopFindInPage: 'local',
     // in-app browser native view not available remotely
     browserClearRecording: 'blocked',
     // in-app browser native view not available remotely
@@ -1199,25 +1219,40 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     browserTransferCommand: 'blocked',
     // in-app browser native view not available remotely
     browserSaveDownload: 'blocked',
-    // in-app browser native view not available remotely
-    browserAnswerFileChooser: 'blocked',
-    // in-app browser native view not available remotely
-    browserGetFileChooser: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserAnswerFileChooser: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserGetFileChooser: 'local',
     // in-app browser native view not available remotely
     browserSavePdf: 'blocked',
-    // in-app browser native view not available remotely
-    browserGetPrintRequest: 'blocked',
-    // in-app browser native view not available remotely
-    browserAnswerPrintRequest: 'blocked',
-    // in-app browser native view not available remotely
-    browserGetAuthRequest: 'blocked',
-    // in-app browser native view not available remotely
-    browserAnswerAuthRequest: 'blocked',
-    // in-app browser native view not available remotely
-    browserEvent: 'blocked',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserGetPrintRequest: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserAnswerPrintRequest: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserGetAuthRequest: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserAnswerAuthRequest: 'local',
+    // a paired computer's certificate prompt in this computer's dock
+    // (CAN-8745); main takes it only from that computer's main window
+    browserAnswerCertificateRequest: 'local',
+    // a paired computer's preview tab in this computer's dock (CAN-8744);
+    // main allows only that computer's preview tabs (ipc/browser.ts)
+    browserEvent: 'local',
     // The organization layer a remote-controlled renderer's pickers show (CAN-6237).
     organizationCapabilitiesGetLayer: 'tunnel',
     organizationCapabilitiesLayerChanged: 'tunnel',
+    recommendedConnectorsList: 'local',
+    recommendedConnectorsDismiss: 'local',
+    // Use here writes this computer's project defaults for the signed-in
+    // account's Needs you (CAN-8460); a paired browser's Use here is 04c.
+    recommendedConnectorsUseHere: 'local',
     // CAN-8133: answering a Bot proposal acts as this computer's person, so
     // only this computer's own windows reach it; main refuses bridges too.
     botProposalGet: 'blocked',
@@ -1377,6 +1412,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     pipelineEditorToolRequest: 'blocked',
     pipelineEditorToolResponse: 'blocked',
     automationsList: 'tunnel',
+    // A paired desktop controller already reads every schedule through
+    // `automationsList`; this narrower projection adds nothing it can't see.
+    // Browsers get it only by the hello feature and an exact-shape policy.
+    automationsListArchiveImpact: 'tunnel',
     automationsListRuns: 'tunnel',
     automationsCreate: 'tunnel',
     automationsUpdate: 'tunnel',

@@ -94,6 +94,8 @@ jest.mock('../../ledger/lifecycle', () => ({
   captureLedgerWorkspaceIncarnations: jest.fn(() => Promise.resolve(null)),
   notifyLedgerWorkspaceDeleted: jest.fn(),
   notifyLedgerContainerArchived: jest.fn(),
+  // Composing the desktop runtime registers the ledger caches (CAN-4097 L5-2a).
+  registerLedgerLifecycleCaches: jest.fn(),
 }));
 import type * as TsxWorkerThreads from '../../ledger/__tests__/fixtures/tsx-worker-threads';
 jest.mock('node:worker_threads', () =>
@@ -8935,6 +8937,17 @@ describe('CAN-6478 lifecycle retention', () => {
 
 describe('CAN-6776 Git snapshot refusals', () => {
   const checkout = (): string => join(root, 'a', 'worktrees', 'one');
+  // A restore's worktree add dispatches on the registered desktop runtime
+  // (CAN-4097 L5-2a), composed once the fixture's data dir is in place.
+  let gitRuntime: { shutdown(): Promise<void> } | undefined;
+  beforeEach(async () => {
+    const { createDesktopRuntime } =
+      await import('../../canopy-runtime/desktop-runtime');
+    gitRuntime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
+  });
+  afterEach(async () => {
+    await gitRuntime?.shutdown();
+  });
   const git = (cwd: string, ...args: string[]): string =>
     execFileSync(
       'git',

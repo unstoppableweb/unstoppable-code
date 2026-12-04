@@ -676,6 +676,8 @@ const MAX_CONSECUTIVE_APPROVAL_RESYNCS = 1;
 export interface PairedComputersSidebarFollowerOptions {
   readonly approvalJournalLimit?: number;
   readonly approvalReadTimeoutMs?: number;
+  /** A session its host ended, which only the person's Reconnect reopens. */
+  readonly isSessionEnded?: (deviceId: string) => boolean;
 }
 
 const MAX_APPROVAL_ID_LENGTH = 256;
@@ -916,6 +918,7 @@ export class PairedComputersSidebarFollower {
 
   private readonly approvalJournalLimit: number;
   private readonly approvalReadTimeoutMs: number;
+  private readonly isSessionEnded: (deviceId: string) => boolean;
   private readonly offAvailabilityTarget: () => void;
 
   constructor(
@@ -932,6 +935,7 @@ export class PairedComputersSidebarFollower {
       1,
       options?.approvalReadTimeoutMs ?? DEFAULT_APPROVAL_READ_TIMEOUT_MS,
     );
+    this.isSessionEnded = options?.isSessionEnded ?? ((): boolean => false);
     // A paired chat opening on a held, connected computer reads its task.
     const onTarget = (deviceId: string): void => {
       const entry = this.followed.get(deviceId);
@@ -977,7 +981,7 @@ export class PairedComputersSidebarFollower {
     writeComputers(new Map());
   }
 
-  private start(computer: PairedComputerToFollow): void {
+  private start(computer: PairedComputerToFollow, joinOnly = false): void {
     const { deviceId } = computer;
     const entry: Followed = {
       name: computer.name,
@@ -1022,7 +1026,10 @@ export class PairedComputersSidebarFollower {
       offState();
       offUpdate();
     };
-    this.api.hold(deviceId).then(
+    (joinOnly
+      ? this.api.hold(deviceId, { joinOnly })
+      : this.api.hold(deviceId)
+    ).then(
       (result) => {
         if (entry.stopped || entry.dropped) {
           this.releaseHold(result.holdId);
@@ -1063,7 +1070,8 @@ export class PairedComputersSidebarFollower {
     if (entry === undefined) return;
     this.followed.delete(deviceId);
     entry.stopped = true;
-    if (!entry.dropped) this.letGo(entry);
+    if (entry.dropped) entry.unsubscribe();
+    else this.letGo(entry);
     updateComputer(deviceId, () => null);
     publishPairedComputerProviderAvailability(deviceId, undefined);
     forgetPairedTaskCatalogs(deviceId);
@@ -1076,6 +1084,15 @@ export class PairedComputersSidebarFollower {
     updateComputer(deviceId, () => null);
     publishPairedComputerProviderAvailability(deviceId, undefined);
     forgetPairedTaskCatalogs(deviceId);
+    // Still paired, so it is followed again once connected, by joining the
+    // hold someone else took: main refuses the join, opening nothing,
+    // unless that hold keeps a live session, so a session never reopens.
+    entry.unsubscribe = this.api.onStateChanged(deviceId, (state) => {
+      if (state.status !== 'connected' || this.isSessionEnded(deviceId)) return;
+      entry.unsubscribe();
+      this.followed.delete(deviceId);
+      this.start({ deviceId, name: entry.name }, true);
+    });
   }
 
   private applyState(

@@ -37,6 +37,13 @@ export function selectW5ConfinementAddon(
   return host.os === 'win32' ? selectOwnedChildAddon(host) : undefined;
 }
 
+const WINDOWS_ADDON_TARGET_BY_ARCH: Readonly<
+  Record<string, 'win32-x64' | 'win32-arm64'>
+> = {
+  x64: 'win32-x64',
+  arm64: 'win32-arm64',
+};
+
 /**
  * The owned-child addon on any host OS, found as
  * {@link selectW5ConfinementAddon} finds it on win32: under
@@ -47,10 +54,16 @@ export function selectOwnedChildAddon(
 ): string | undefined {
   if (host.os === null) return undefined;
   const path = host.os === 'win32' ? win32 : posix;
-  if (host.runtimeMode === 'dev')
-    return host.sourceDirectory === undefined
+  if (host.runtimeMode === 'dev') {
+    if (host.sourceDirectory === undefined) return undefined;
+    const target =
+      host.os === 'win32'
+        ? WINDOWS_ADDON_TARGET_BY_ARCH[host.arch]
+        : `${host.os}-${host.arch}`;
+    return target === undefined
       ? undefined
-      : path.join(host.sourceDirectory, `${host.os}-${host.arch}`, ADDON);
+      : path.join(host.sourceDirectory, target, ADDON);
+  }
   return host.resourcesPath === undefined
     ? undefined
     : path.join(host.resourcesPath, 'cli', ADDON);
@@ -64,6 +77,21 @@ export function hostW5ConfinementAddon(): string | undefined {
 /** This process's addon location; see {@link selectOwnedChildAddon}. */
 export function hostOwnedChildAddon(): string | undefined {
   return selectOwnedChildAddon(currentAddonHost());
+}
+
+/**
+ * Electron main addon selection keyed strictly on `app.isPackaged`, never on
+ * compiled release flavor (`getCanopyRuntimeMode()`), so unpackaged `rc`
+ * launches load the checkout-staged addon instead of `resources/cli`.
+ */
+export function selectElectronOwnedChildAddon(
+  isPackaged: boolean,
+  host: Omit<W5ConfinementAddonHost, 'runtimeMode'> = currentAddonHost(),
+): string | undefined {
+  return selectOwnedChildAddon({
+    ...host,
+    runtimeMode: isPackaged ? 'prod' : 'dev',
+  });
 }
 
 function currentAddonHost(): W5ConfinementAddonHost {

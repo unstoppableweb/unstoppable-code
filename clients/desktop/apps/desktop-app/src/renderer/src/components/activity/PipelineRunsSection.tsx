@@ -193,8 +193,15 @@ export function PipelineRunsSection({
   }, [failedQueuedExecutionsByWorktree, selectedWorktree]);
   const rawAddToast = useGitHubStore((s) => s.addToast);
   const addToast = useCallback(
-    (message: string, type: 'error' | 'info' | 'success'): void => {
-      rawAddToast(message, type, undefined, { category: 'Pipeline' });
+    (
+      message: string,
+      type: 'error' | 'info' | 'success',
+      copyDetails?: string,
+    ): void => {
+      rawAddToast(message, type, undefined, {
+        category: 'Pipeline',
+        copyDetails,
+      });
     },
     [rawAddToast],
   );
@@ -342,8 +349,8 @@ export function PipelineRunsSection({
   const handleToggleHidden = useCallback(
     async (executionId: string, hidden: boolean): Promise<void> => {
       const result = await setExecutionHidden(executionId, hidden);
-      if (!result.success) {
-        addToast(result.error ?? 'Failed to update hidden state', 'error');
+      if (!result.success && result.error !== undefined) {
+        addToast(result.error, 'error', result.details);
       }
     },
     [addToast, setExecutionHidden],

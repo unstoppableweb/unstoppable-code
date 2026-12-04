@@ -21,16 +21,28 @@ export type PipelineEditorSaveOutcome =
   | { ok: false; error: string };
 
 /**
+ * An unattended turn's save would be an agent's write with no agent marker
+ * to restrict its runs (a marker naming the assistant chat is read as the
+ * person's), so only a turn the person started saves.
+ */
+export const UNATTENDED_ASSISTANT_SAVE_REFUSED =
+  'The workflow assistant saves only in a turn the person started from its chat. The changes stay in the editor; ask the person to review and save them.';
+
+/**
  * CAN-5822: saves the draft a Pipeline Editor holds, exactly as its Save
  * button does, from main. A stored pipeline goes through
  * `core.pipeline.definition.upsert` with the revision the editor loaded, so
  * an agent's save never overwrites a newer definition; a shared one goes
- * back to its share.
+ * back to its share. `personTurn`: the person started the assistant's turn,
+ * so the save is theirs; any other turn's save is refused and writes nothing.
  */
 export async function savePipelineEditorSnapshot(
   snapshot: PipelineEditorSaveSnapshot,
   chat?: WorkflowProvenanceChat,
+  personTurn = false,
 ): Promise<PipelineEditorSaveOutcome> {
+  if (!personTurn)
+    return { ok: false, error: UNATTENDED_ASSISTANT_SAVE_REFUSED };
   const { target, pipeline } = snapshot;
   // Deferred: the pipeline handlers pull in the whole pipeline service graph.
   const { saveEditorPipeline, updateSharedPipelineFromEditor } =
@@ -50,7 +62,9 @@ export async function savePipelineEditorSnapshot(
     target.persistedId && target.source === 'user'
       ? (target.revision ?? 0)
       : undefined;
-  // The assistant's save is an agent's write, never a person's (CAN-7228).
+  // In a turn the person started, the assistant's save is theirs: it takes
+  // the runs over and approves, as their Save does. The history names the
+  // assistant.
   const result = await saveEditorPipeline(
     {
       ...(target.persistedId ? { id: target.persistedId } : {}),
@@ -60,7 +74,7 @@ export async function savePipelineEditorSnapshot(
       icon: pipeline.icon ?? '',
       content: pipeline,
     },
-    'agent',
+    'person',
     chat && workflowAuthorForAgentChat(chat),
   );
   if (!result.success)

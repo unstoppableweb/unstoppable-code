@@ -7,10 +7,20 @@ import {
   isHostedId,
   isHostedPluginSelections,
 } from '@canopy/protocol/remote-control/channels';
-import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
+import {
+  isDeliveryEditToken,
+  type RemoteControlChatTabPluginSelections,
+} from '@canopy/protocol/remote-control/shell';
+import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { isWorkflowLaunchReceipt } from '@canopy/desktop-shared/lib/workflow-receipt';
+import {
+  isHostOnlyInputRequest,
+  isInputLedger,
+  type InputLedger,
+} from '@canopy/desktop-shared/chat-input-delivery';
+import { isInternalChatRequest } from '@canopy/desktop-shared/lib/internal-chat-row';
 import type {
   ApprovalAutoResolvedEvent,
   ApprovalFileChange,
@@ -1039,6 +1049,91 @@ function copyOwnPatchField<K extends keyof ChatTabMetadataPatch>(
 }
 
 /**
+ * A paired chat's delivery list (CAN-8532), with only what its rows show and
+ * its actions name. That computer's attachment paths, hidden context, sender
+ * provenance, settings and session targets stay there, and a delegation's
+ * delivery to its parent never crosses.
+ */
+function sanitizePairedInputDelivery(value: unknown): InputLedger | undefined {
+  if (!isInputLedger(value)) return undefined;
+  const rows = value.rows.filter(
+    (row) =>
+      !isInternalChatRequest(row.payload) &&
+      !row.attempts.some(
+        (attempt) =>
+          attempt.payloadSnapshot !== undefined &&
+          isInternalChatRequest(attempt.payloadSnapshot),
+      ),
+  );
+  return {
+    version: 1,
+    epoch: value.epoch,
+    rows: rows.map(({ payload, ...row }) => ({
+      id: row.id,
+      revision: row.revision,
+      createdAt: row.createdAt,
+      state: row.state,
+      text: row.text,
+      settingsKey: '',
+      ...(row.currentAttemptId !== undefined
+        ? { currentAttemptId: row.currentAttemptId }
+        : {}),
+      ...(row.draft !== undefined ? { draft: row.draft } : {}),
+      ...(row.editResubmits !== undefined
+        ? { editResubmits: row.editResubmits }
+        : {}),
+      ...(row.reason !== undefined ? { reason: row.reason } : {}),
+      ...(row.dismissedAt !== undefined
+        ? { dismissedAt: row.dismissedAt }
+        : {}),
+      ...(row.notDelivered !== undefined
+        ? { notDelivered: { ...row.notDelivered } }
+        : {}),
+      // What marks it stays there; only the answer crosses.
+      ...(isHostOnlyInputRequest(payload) ? { hostOnly: true as const } : {}),
+      // The open editor's session (CAN-8815), only as that computer's guard
+      // issued it.
+      ...(isDeliveryEditToken(row.editToken)
+        ? { editToken: row.editToken }
+        : {}),
+      payload: {
+        projectId: payload.projectId,
+        worktreeId: payload.worktreeId,
+        chatId: payload.chatId,
+        userMessageId: payload.userMessageId,
+        text: payload.text,
+        ...(payload.agentSent !== undefined
+          ? { agentSent: payload.agentSent }
+          : {}),
+        ...(payload.watcherFired !== undefined
+          ? { watcherFired: payload.watcherFired }
+          : {}),
+        ...(payload.asyncQuestionId !== undefined
+          ? { asyncQuestionId: payload.asyncQuestionId }
+          : {}),
+        ...(payload.initiationSource !== undefined
+          ? { initiationSource: payload.initiationSource }
+          : {}),
+        // Read as text where it's classified; anything else stays there.
+        ...(typeof payload.automationName === 'string'
+          ? { automationName: payload.automationName }
+          : {}),
+        // The count shows; the paths are that computer's.
+        ...(payload.attachmentPaths?.length
+          ? { attachmentPaths: payload.attachmentPaths.map(() => '') }
+          : {}),
+      },
+      attempts: row.attempts.map((attempt) => ({
+        id: attempt.id,
+        generation: attempt.generation,
+        provider: attempt.provider,
+        createdAt: attempt.createdAt,
+      })),
+    })),
+  };
+}
+
+/**
  * The plan card's fields from another computer (CAN-8569), each parsed: a
  * waiting plan's text, source and review mode only, its request, the
  * tracked plan's id, source and review, and whether a proposal is
@@ -1098,7 +1193,24 @@ function isPairedIdText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256;
 }
 
-function pairedPlanFields(value: Record<string, unknown>): PairedPlanFields {
+/**
+ * A plan id from that computer, scoped to it. One that can't carry a scope
+ * (with `:` or `/`, such as an imported plan's) is left out, never kept
+ * unscoped (CAN-8739).
+ */
+function scopedPairedPlanId(
+  deviceId: string,
+  value: unknown,
+): string | undefined {
+  return isPairedIdText(value) && !/[:/]/.test(value)
+    ? qualifyPairedId(deviceId, value)
+    : undefined;
+}
+
+function pairedPlanFields(
+  deviceId: string,
+  value: Record<string, unknown>,
+): PairedPlanFields {
   const fields: PairedPlanFields = {};
   const exit = value.pendingPlanExit;
   if (isPlainRecord(exit)) {
@@ -1114,10 +1226,15 @@ function pairedPlanFields(value: Record<string, unknown>): PairedPlanFields {
       plan.reviewMode = exit.reviewMode;
     fields.pendingPlanExit = plan;
   }
-  if (isPairedIdText(value.pendingPlanExitRequestId))
-    fields.pendingPlanExitRequestId = value.pendingPlanExitRequestId;
-  if (isPairedIdText(value.trackedPlanId))
-    fields.trackedPlanId = value.trackedPlanId;
+  // Scoped to that computer, like its other ids, so its plan never answers
+  // to a local plan's request or tracked plan (CAN-8739).
+  const requestId = scopedPairedPlanId(
+    deviceId,
+    value.pendingPlanExitRequestId,
+  );
+  if (requestId !== undefined) fields.pendingPlanExitRequestId = requestId;
+  const trackedPlanId = scopedPairedPlanId(deviceId, value.trackedPlanId);
+  if (trackedPlanId !== undefined) fields.trackedPlanId = trackedPlanId;
   const source = oneOf(PAIRED_TRACKED_PLAN_SOURCES, value.trackedPlanSource);
   if (source !== undefined) fields.trackedPlanSource = source;
   const review = oneOf(
@@ -1185,11 +1302,20 @@ function sanitizePairedTabMetadataPatch(
   copyOwnPatchField(patch, sanitized, 'interruptedTurns');
   copyOwnPatchField(patch, sanitized, 'lastAcceptedUserMessageId');
   copyOwnPatchField(patch, sanitized, 'latestRevisionNumber');
+  if (patch.inputDelivery === null) sanitized.inputDelivery = null;
+  else {
+    const inputDelivery = sanitizePairedInputDelivery(patch.inputDelivery);
+    if (inputDelivery !== undefined) sanitized.inputDelivery = inputDelivery;
+  }
   if (isPlainRecord(patch)) {
-    Object.assign(sanitized, pairedPlanFields(patch));
+    Object.assign(sanitized, pairedPlanFields(deviceId, patch));
     // A cleared field stays cleared, so a resolved plan's card goes away.
     for (const key of PAIRED_PLAN_KEYS)
       if (patch[key] === null) sanitized[key] = null;
+    // A plan id left out clears the one this window holds (CAN-8739).
+    for (const key of ['pendingPlanExitRequestId', 'trackedPlanId'] as const)
+      if (typeof patch[key] === 'string' && sanitized[key] === undefined)
+        sanitized[key] = null;
   }
   return sanitized;
 }
@@ -1259,7 +1385,10 @@ export function qualifyPersistedTab(
   for (const key of PAIRED_TAB_PASSTHROUGH_KEYS) {
     copyOwnTabField(tab, qualified, key);
   }
-  if (isPlainRecord(tab)) Object.assign(qualified, pairedPlanFields(tab));
+  const inputDelivery = sanitizePairedInputDelivery(tab.inputDelivery);
+  if (inputDelivery !== undefined) qualified.inputDelivery = inputDelivery;
+  if (isPlainRecord(tab))
+    Object.assign(qualified, pairedPlanFields(deviceId, tab));
   return qualified;
 }
 
@@ -2298,6 +2427,21 @@ export function buildOneWindowModelChangeRequest(input: {
       : { executionHarness: input.executionHarness }),
     ...(input.providerSwitchConfirmed ? { providerSwitchConfirmed: true } : {}),
   };
+}
+
+/**
+ * A paired plan approval in that computer's own ids (CAN-8739): the card's
+ * request and tracked plan are scoped to the device that sent them.
+ */
+export function pairedPlanApprovalIds(
+  deviceId: string,
+  approval: ChatPlanReviewApproval,
+): ChatPlanReviewApproval {
+  const request = pairedComputerAddress(approval.requestId);
+  const plan = pairedComputerAddress(approval.planId);
+  if (request?.deviceId !== deviceId || plan?.deviceId !== deviceId)
+    throw new Error('Expected paired-computer plan ids for the same device.');
+  return { ...approval, requestId: request.localId, planId: plan.localId };
 }
 
 /** A paired tool approval's answer (CAN-8566), in that computer's ids. */

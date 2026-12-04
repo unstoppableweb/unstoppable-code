@@ -177,13 +177,8 @@ export function useResumeInterruptedTurnOnAiCredits(
       }
       // The dispatch normally clears the record already. Clear it here only
       // when it is still the one this send answered, never a newer limit the
-      // resent turn hit.
-      if (
-        useAiCreditsBannerStore.getState().usageLimitByChat[key] ===
-        recordBefore
-      ) {
-        clearResumedChatUsageLimitBanner(target);
-      }
+      // resent turn hit (CAN-8555 I3).
+      clearResumedChatUsageLimitBanner(target, recordBefore);
     } finally {
       setSending(key, false);
     }

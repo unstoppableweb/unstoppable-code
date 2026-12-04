@@ -13,6 +13,7 @@ import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { DESKTOP_SCHEDULE_AUTHOR } from './schedule-provenance';
 import { isDeepStrictEqual } from 'node:util';
+import { isWorkflowAssistantChat } from '../lib/workflow-assistant-authorship';
 import { isInstalledSharedDefinition } from '@canopy/desktop-shared/lib/automation-install';
 import {
   ownedPipelineToChatAction,
@@ -106,11 +107,15 @@ async function projected(
     : response;
 }
 
-/** Converts a saved native automation; a failure keeps the native save. */
+/**
+ * Converts a saved native automation; a failure keeps the native save.
+ * `provenance` names the writer in the new workflow's history.
+ */
 async function convertSaved(
   saved: AutomationMutationResponse,
   service: AutomationsService,
   committed?: ScheduledActivity,
+  provenance?: WorkflowProvenanceAuthor,
 ): Promise<AutomationMutationResponse> {
   if (!saved.ok || !saved.activity) return saved;
   const activity = committed ?? saved.activity;
@@ -119,7 +124,7 @@ async function convertSaved(
   // contain a newer revision when the grant request outlives the save.
   const converted = await service.replaceWithOwnedPipeline(
     activity.id,
-    saveOwnedChatPipeline,
+    (fresh) => saveOwnedChatPipeline(fresh, undefined, provenance),
     { expectedUpdatedAt: activity.updatedAt },
   );
   if (converted.ok) return converted;
@@ -163,7 +168,11 @@ interface UpdateWriter {
 
 /** An agent's write, which may also have to be allowed a native action. */
 interface AgentUpdateWriter extends UpdateWriter {
-  agentAuthor: PipelineAgentAuthor;
+  /**
+   * `null`: the workflow assistant in a turn the person started, whose write
+   * is the person's (see {@link updateAutomationForAgent}).
+   */
+  agentAuthor: PipelineAgentAuthor | null;
   botScheduleLimit: true;
   /**
    * Whether the agent may write `action` as a native action, checked before
@@ -526,7 +535,12 @@ export async function createAutomationForAgent(
   const created = await service.create(request, trusted);
   if (!created.ok || !created.activity) return created;
   if (!convertsToOwnedChatPipeline(created.activity)) return created;
-  return convertSaved(created, service);
+  return convertSaved(
+    created,
+    service,
+    undefined,
+    trusted.provenance ?? undefined,
+  );
 }
 
 export const AUTOMATION_CHANGED_MEANWHILE =
@@ -546,20 +560,76 @@ export const OWNED_PIPELINE_HAND_EDITED =
  * its runs, it converts back to the native action and the pipeline is
  * deleted. Its chat action is the one sent, else the one its pipeline stands
  * for, with the grant's settings in place of whatever a hand edit set.
+ *
+ * The workflow assistant's update in a turn the person started
+ * (`agentAuthor: null`) is the person's. It clears an author that names a
+ * workflow assistant chat, and keeps another agent's, as a person's own
+ * Trigger tab edit keeps it (CAN-5782): only their workflow save takes an
+ * agent's runs over. An author that changed before the write lands is
+ * refused, never cleared or kept by mistake.
  */
 export async function updateAutomationForAgent(
   request: AutomationUpdateRequest,
   writer: AgentUpdateWriter,
   service: AutomationsService = getAutomationsService(),
 ): Promise<AutomationMutationResponse> {
+  if (writer.agentAuthor !== null)
+    return updateAutomationAs(request, writer, service);
+  const snapshot = writer.callerContext
+    ? await service.listForContext(writer.callerContext)
+    : await service.list();
+  const stored = snapshot.activities.find((entry) => entry.id === request.id);
+  const storedAuthor = stored?.agentAuthor;
+  const keepsAuthor =
+    storedAuthor !== undefined && !isWorkflowAssistantChat(storedAuthor.chat);
+  let authorChanged = false;
+  const { authorize } = writer;
+  const personWriter = {
+    ...writer,
+    agentAuthor: keepsAuthor ? undefined : null,
+    authorize: async (fresh: ScheduledActivity): Promise<boolean> => {
+      if (!isDeepStrictEqual(fresh.agentAuthor, storedAuthor)) {
+        authorChanged = true;
+        return false;
+      }
+      return authorize ? authorize(fresh) : true;
+    },
+  };
+  // As the person's Trigger tab edit does: another agent's converted
+  // schedule regenerates its workflow only when the edit sends an action,
+  // so a rename or a new time keeps its workflow and the grant bound to it.
+  const response =
+    keepsAuthor &&
+    stored !== undefined &&
+    ownedPipelineId(stored) !== undefined &&
+    request.action === undefined
+      ? await writeUpdate(request, personWriter, service)
+      : await updateAutomationAs(request, personWriter, service);
+  return authorChanged
+    ? { ok: false, error: AUTOMATION_CHANGED_MEANWHILE }
+    : response;
+}
+
+async function updateAutomationAs(
+  request: AutomationUpdateRequest,
+  writer: Omit<AgentUpdateWriter, 'agentAuthor'> & {
+    agentAuthor: PipelineAgentAuthor | null | undefined;
+  },
+  service: AutomationsService,
+): Promise<AutomationMutationResponse> {
   // What the agent may see: its caller's context, not the selected one.
   const snapshot = writer.callerContext
     ? await service.listForContext(writer.callerContext)
     : await service.list();
   const stored = snapshot.activities.find((entry) => entry.id === request.id);
-  // The update makes the agent its author, so the target it keeps, when it
-  // sends none, must declare `dispatch` too.
-  const refused = agentTargetRefusal(request.action ?? stored?.action);
+  // The update makes the agent its author, or keeps one, so the target it
+  // keeps, when it sends none, must declare `dispatch` too. A person's write
+  // through the workflow assistant that clears the author takes the
+  // person's trigger rules instead.
+  const refused =
+    writer.agentAuthor === null
+      ? null
+      : agentTargetRefusal(request.action ?? stored?.action);
   if (refused) return refused;
   const owned = stored ? ownedPipelineId(stored) : undefined;
   if (
@@ -575,7 +645,7 @@ export async function updateAutomationForAgent(
       updated.activity &&
       convertsToOwnedChatPipeline(updated.activity)
     )
-      return convertSaved(updated, service);
+      return convertSaved(updated, service, undefined, writer.provenance);
     return updated;
   }
   // CAN-5782: while other schedules share the pipeline, a chat action would

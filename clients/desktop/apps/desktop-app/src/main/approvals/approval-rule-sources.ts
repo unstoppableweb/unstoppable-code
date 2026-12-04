@@ -25,8 +25,14 @@ import {
   createPreferencesLastGoodPath,
   preferencesBackupPathPattern,
 } from '../lib/preferences-file-paths';
-import { getMigrationsFilePath, preferencesReadPaths } from '../lib/paths';
+import {
+  getMigrationsFilePath,
+  getWorkspaceClaudeMdPath,
+  getWorkspaceDir,
+  preferencesReadPaths,
+} from '../lib/paths';
 import { operationLedgerProtectedEntries } from '../lib/operation-ledger-protected-paths';
+import { PREFERENCE_OUTBOX_FILE_NAME } from '../lib/preference-outbox';
 import {
   createMigrationsLastGoodPath,
   migrationsDamagedPathPattern,
@@ -154,6 +160,9 @@ function withConfirmedAllows(
  * folders beside them, whose files sit one level down (CAN-7924). Their
  * folders, and `storage-records` and `backups`, count as files: a file there
  * makes the records unreadable, and moving one away loses them.
+ *
+ * Also the preference outbox beside the document, whose drain sends each
+ * queued save on the route it stores, owner writes included (CAN-8593).
  */
 export async function protectedApprovalFileWritePaths(
   workspaceId: string,
@@ -177,6 +186,10 @@ export async function protectedApprovalFileWritePaths(
     ),
     resolveExistingAncestorPath(
       createPreferencesGenerationPath(preferencesPath),
+      basePath,
+    ),
+    resolveExistingAncestorPath(
+      join(dirname(preferencesPath), PREFERENCE_OUTBOX_FILE_NAME),
       basePath,
     ),
     resolveExistingAncestorPath(migrationsPath, basePath),
@@ -216,6 +229,34 @@ export async function protectedApprovalFileWritePaths(
       ),
     ),
   ]);
+  return Array.from(
+    new Set(paths.filter((path): path is string => path !== undefined)),
+  );
+}
+
+/**
+ * The workspace's own `CLAUDE.md` and its `AGENTS.md` alias, which the app
+ * saves under its own lock and ownership check (CAN-4735): an agent asks
+ * before writing them, but reads and searches them freely. Each is named
+ * under its resolved folder, which a save keeps when it replaces a link, and
+ * as the file a link there points to now. A repository's `CLAUDE.md` is
+ * another path and stays unprotected.
+ */
+export async function protectedApprovalWriteOnlyPaths(
+  workspaceId: string,
+  basePath: string,
+): Promise<string[]> {
+  const paths = await Promise.all(
+    [
+      getWorkspaceClaudeMdPath(workspaceId),
+      join(getWorkspaceDir(workspaceId), 'AGENTS.md'),
+    ].flatMap((path) => [
+      resolveExistingAncestorPath(dirname(path), basePath).then((folder) =>
+        folder === undefined ? undefined : join(folder, basename(path)),
+      ),
+      resolveExistingAncestorPath(path, basePath),
+    ]),
+  );
   return Array.from(
     new Set(paths.filter((path): path is string => path !== undefined)),
   );

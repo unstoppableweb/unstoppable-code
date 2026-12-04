@@ -300,8 +300,29 @@ export const SHARED_ARTIFACT_COPY = {
   // Interrupted replacements leave the previous grant refused until a new choice.
   autoUpdateReselectAfterFailure:
     'The automation saved. To finish setting up artifact updates, choose the artifact again and save.',
+  // CAN-8019: the person who set this up rarely knows why an agent's change
+  // matters, so the message says what happened and what fixes it. The
+  // workflow editor offers the fix as one button beside it.
   autoUpdateWorkflowAgentWritten:
-    'The automation saved, but an agent last changed this workflow. Save the workflow yourself, then turn this on again.',
+    "Your schedule saved, but it can't update the artifact yet. An agent made the last change to this workflow, so you need to make it yours first.",
+  autoUpdateWorkflowMakeMine: 'Make workflow mine and turn on updates',
+  // Beside the button: it approves the agent's steps as a person's save does.
+  autoUpdateWorkflowMakeMineApproves:
+    "This approves the workflow's current steps as yours, the same as saving it.",
+  autoUpdateWorkflowSaveAgain: 'Save again to turn on updates.',
+  // The takeover landed, but saving the schedules afterwards didn't.
+  autoUpdateWorkflowMineSaveAgain:
+    'The workflow is yours now. Save again to turn on updates.',
+  autoUpdateWorkflowReopen:
+    'This workflow changed since you opened it. Reopen it, then try again.',
+  // Saving the steps is the person's takeover, and the schedules save with it.
+  autoUpdateWorkflowSaveChangesFirst:
+    'Save your changes to the workflow. Saving makes it yours and turns on updates.',
+  // Approve for schedules refuses a workflow whose runs keep an agent's grant.
+  autoUpdateWorkflowAgentGranted:
+    "An agent's settings run this workflow. Save its steps to make it yours, then choose the artifact again.",
+  autoUpdateWorkflowMakeMineFailed:
+    "Couldn't make this workflow yours. Try again.",
   autoUpdateWorkflowAuthorshipUnreadable:
     'The automation saved, but the app couldn’t tell who last changed this workflow. Save again to try again.',
   autoUpdateWorkflowAuthorshipReselect:

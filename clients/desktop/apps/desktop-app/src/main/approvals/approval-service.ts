@@ -44,6 +44,7 @@ import {
   approvalPolicyWorkspaceId,
   isPathCaseInsensitiveAt,
   protectedApprovalFileWritePaths,
+  protectedApprovalWriteOnlyPaths,
   readGlobalApprovalRuleTier,
   readWorkspaceApprovalRuleTier,
   resolveExistingAncestorPath as resolveExistingAncestorPathFrom,
@@ -371,14 +372,17 @@ export function createApprovalSession(
    * a decision about fixing it would rest on.
    */
   const staleDenyObservedRequestIds = new Set<string>();
-  const { canonicalizeCheck, canonicalProtectedFileWritePaths } =
-    createApprovalCanonicalizer(
-      ctx.workspaceRoot,
-      () =>
-        protectedApprovalFileWritePaths(policyWorkspaceId, ctx.workspaceRoot),
-      resolveExistingAncestorPathFrom,
-      isPathCaseInsensitiveAt,
-    );
+  const {
+    canonicalizeCheck,
+    canonicalProtectedFileWritePaths,
+    canonicalProtectedFileWriteOnlyPaths,
+  } = createApprovalCanonicalizer(
+    ctx.workspaceRoot,
+    () => protectedApprovalFileWritePaths(policyWorkspaceId, ctx.workspaceRoot),
+    resolveExistingAncestorPathFrom,
+    isPathCaseInsensitiveAt,
+    () => protectedApprovalWriteOnlyPaths(policyWorkspaceId, ctx.workspaceRoot),
+  );
 
   async function loadProjectRules(): Promise<RuleCacheEntry> {
     for (;;) {
@@ -587,14 +591,21 @@ export function createApprovalSession(
     let globalRules: RuleCacheEntry;
     let canonical: Awaited<ReturnType<typeof canonicalizeCheck>>;
     let protectedFileWritePaths: string[];
+    let protectedFileWriteOnlyPaths: string[];
     for (;;) {
-      [projectRules, globalRules, canonical, protectedFileWritePaths] =
-        await Promise.all([
-          loadProjectRules(),
-          loadGlobalRules(),
-          canonicalizeCheck(approvalCheck),
-          canonicalProtectedFileWritePaths(),
-        ]);
+      [
+        projectRules,
+        globalRules,
+        canonical,
+        protectedFileWritePaths,
+        protectedFileWriteOnlyPaths,
+      ] = await Promise.all([
+        loadProjectRules(),
+        loadGlobalRules(),
+        canonicalizeCheck(approvalCheck),
+        canonicalProtectedFileWritePaths(),
+        canonicalProtectedFileWriteOnlyPaths(),
+      ]);
       if (
         projectRules.revision ===
           getWorkspaceApprovalRulesRevision(policyWorkspaceId) &&
@@ -629,6 +640,7 @@ export function createApprovalSession(
         workspaceRoot: canonical.workspaceRoot,
         pathCaseInsensitive: canonical.pathCaseInsensitive,
         protectedFileWritePaths,
+        protectedFileWriteOnlyPaths,
       }),
       rules,
       evaluatedMode,

@@ -1,18 +1,16 @@
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { visibleMessageRawText } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import { finalAssistantMessageInTurn } from '../project-discovery/reads/last-message';
 import type { HostedOrchestratorChatReads } from '../remote-control/host/hosted-orchestrator-desktop';
 
 /**
  * Read only the handed-off turn's final reply through the core transcript
- * port: a phone call's Orchestrator handoff, or a voice mode handoff in any
- * chat (CAN-8468).
+ * port: a voice agent handoff in any chat, from voice mode (CAN-8468) or a
+ * phone call (CAN-8781).
  */
 export async function readHandoffReply(
   port: Pick<HostedOrchestratorChatReads, 'transcriptPage'>,
   target: {
-    /** Absent: an Orchestrator chat. */
-    projectId?: string;
+    projectId: string;
     worktreeId: string;
     chatId: string;
     userMessageId: string;
@@ -22,7 +20,7 @@ export async function readHandoffReply(
   let transcriptRevision: number | undefined;
   for (let index = 0; index < 40; index += 1) {
     const page = await port.transcriptPage({
-      projectId: target.projectId ?? APP_ADVISOR_PROJECT_ID,
+      projectId: target.projectId,
       worktreeId: target.worktreeId,
       chatId: target.chatId,
       view: 'turns',

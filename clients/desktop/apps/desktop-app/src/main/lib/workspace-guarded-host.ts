@@ -211,17 +211,30 @@ function pluginsResult(
 function pluginsChange(
   change: CoreWorkspaceHostPluginsChange,
 ): WorkspacePluginsUserChange {
-  return change.kind === 'setDefaults'
-    ? {
+  switch (change.kind) {
+    case 'setDefaults':
+      return {
         kind: 'setDefaults',
         defaultPluginSelections: change.defaultPluginSelections,
-      }
-    : {
+      };
+    case 'selectRecommended':
+      return {
         kind: 'selectRecommended',
         selections: change.selections,
         optOutKeys: change.optOutKeys,
         clearOptOutKeys: change.clearOptOutKeys,
       };
+    case 'addMcpAccount':
+      return {
+        kind: 'addMcpAccount',
+        ref: change.ref,
+        replaceConfigIds: change.replaceConfigIds,
+        onlyIfNoneSelected: change.onlyIfNoneSelected,
+        ...(change.expectedOwner === undefined
+          ? {}
+          : { expectedOwner: change.expectedOwner }),
+      };
+  }
 }
 
 /**
@@ -424,7 +437,11 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
     if (projection) {
       const outcome = await runWorkspaceMetadataProjection(projection);
       // The IPC caller keeps the full host outcome, including legacy selections.
-      return { workspaceId: outcome.workspaceId, written: outcome.written };
+      return {
+        workspaceId: outcome.workspaceId,
+        written: outcome.written,
+        ...(outcome.skipped === undefined ? {} : { skipped: outcome.skipped }),
+      };
     }
     return pluginsResult(
       await wireRefusals(() =>

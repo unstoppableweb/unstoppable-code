@@ -64,9 +64,12 @@ jest.mock('@/lib/remote-control/in-app-browser-availability', () => ({
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-import { act, createElement, type JSX } from 'react';
+import { act, createElement, Fragment, useEffect, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import {
+  POSTHOG_REPLAY_BLOCK_CLASS,
+  POSTHOG_REPLAY_MASK_CLASS,
+} from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
 import { BackgroundTasksList, RemoteControlModelPicker } from '@canopy/ui-app';
 import { backgroundProcessToTask } from '@/lib/background-tasks';
@@ -230,7 +233,15 @@ import {
   startStaleChatCatchUp,
   type StaleChatCatchUpHost,
 } from '../../stale-catch-up';
-import { startChatPrefetch } from '../../chat-prefetch';
+import { noteChatIntent, startChatPrefetch } from '../../chat-prefetch';
+import { getPlanExitTarget } from '../../plan-utils';
+import { composerRecoveryStore } from '@/stores/composerRecoveryStore';
+import {
+  ensureHydratedAndReplayPendingEvents,
+  hydratedKeys,
+  queuePendingHydrationEvent,
+} from '../../hydration';
+import { clearPairedComputers } from '@/lib/paired-teardown';
 import { usePairedApprovalModeDefault } from '@/components/chat/usePairedApprovalModeDefault';
 import {
   qualifyActiveSessions,
@@ -247,16 +258,34 @@ import { isUserCancellationTerminal } from '../../turn-events';
 import { isTurnDiffEventData } from '../../turn-diffs';
 import { hasPairedComputerTarget } from '../../../../../../shared/paired-computer-target';
 import { useActivityStore } from '@/stores/activityStore';
+import { BackgroundProcessesSection } from '@/components/activity/BackgroundProcessesSection';
+import { SummarySection } from '@/components/activity/SummarySection';
+import { deriveNativeTaskStopTarget } from '@/components/chat/native-task-stop';
+import {
+  liveBackgroundTaskKey,
+  selectChatProviderBlocksClose,
+  selectChatTabProviderBlocksClose,
+  selectWorkspaceProviderBlocksClose,
+  selectWorktreeProviderBlocksClose,
+  useLiveBackgroundTaskStore,
+} from '@/stores/liveBackgroundTaskStore';
 import { setChatInterestRedeclareHandler } from '@/lib/chat-interest/redeclare';
 import { PairedChatPluginsPicker } from '@/paired-computers/PairedChatPluginsPicker';
 import {
   announcedPairedComputerScopeOptions,
   localComposerPluginControls,
+  PAIRED_DELIVERY_ROW_ACTIONS,
+  PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
   pairedComputerScopeCapabilities,
+  holdsQueuedInput,
   pairedPlanCard,
   readOnlyPlanHoldsComposer,
 } from '@/lib/paired-computer-scope-capabilities';
 import { resolveComposerPendingPlanExit } from '@/components/chat/resolveComposerPendingPlanExit';
+import { PlanApprovalPrompt } from '@/components/chat/PlanApprovalPrompt';
+import { composerTurnActivity } from '@/stores/chat/turn-activity';
+import { PlanApprovalOutcomeError } from '@canopy/app-core';
+import { PAIRED_SESSION_REFRESH_RESOURCE } from '@canopy/protocol/remote-control';
 import { createDesktopLedgerFeedAnswerActions } from '@/lib/ledger/ledger-feed-answers';
 import {
   createDesktopLedgerLiveStateSource,
@@ -264,8 +293,6 @@ import {
 } from '@/lib/ledger/ledger-live-state';
 import type { LedgerChatTarget, LedgerLiveWait } from '@canopy/app-core';
 import type { LedgerViewOpenResult } from '@canopy/protocol/ledger-view';
-import { PlanApprovalPrompt } from '@/components/chat/PlanApprovalPrompt';
-import { composerTurnActivity } from '@/stores/chat/turn-activity';
 import { resolveTurnFileLocations } from '@/lib/turn-file-locations';
 import { canTransferChatSession } from '@/lib/session-transfer-eligibility';
 import {
@@ -279,15 +306,30 @@ import {
 } from '@/stores/remoteControlStore';
 import {
   acknowledgeWorktreeChatPageEntry,
+  chatRenderStores,
   initializeVisibleContextSync,
   useChatStore,
 } from '@/stores/chatStore';
 import { composerEffortControl } from '@/components/chat/composerEffortControl';
+import { toActiveComposerView } from '@/components/chat/types';
+import { composerInterfaceMode } from '@/components/chat/useWorktreeChatSurfaceState';
 import { getEffectiveSupportedThinkingLevelsForModel } from '@canopy/desktop-shared/types';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { pendingPairedUnread } from '../../paired-unread-holds';
 import { refreshChatScopeRevisioned } from '../../slices/revisioned';
 import { runPairedQueueAction } from '../../slices/queue';
+import {
+  InputDeliveryList,
+  InputDeliveryRefusal,
+} from '@canopy/ui-shared/components';
+import type {
+  ChatInputDeliveryAction,
+  ChatInputDeliveryView,
+} from '@canopy/protocol/remote-control/shell';
+import {
+  inputDeliveryViews,
+  isInputLedger,
+} from '@canopy/desktop-shared/chat-input-delivery';
 import { createAppError } from '@canopy/protocol/app-errors';
 
 /** What main sends for a paired call past its deadline (CAN-8536). */
@@ -335,6 +377,7 @@ import {
 } from '@/stores/activityCardStore';
 import {
   advancePairedDeviceReadFence,
+  advancePairedReadFence,
   isPairedAccountUnconfirmed,
   setPairedAccountUnconfirmed,
   waitForPairedAccountSettled,
@@ -501,7 +544,17 @@ function makeFakePairedComputersApi(options?: {
           new Error(`Channel ${channel} is outside one-window allowlist`),
         );
       }
-      if (!oneWindowInvocationAllowed(channel, args)) {
+      // Held to what that computer announced, as its host holds it.
+      const announced = stateByDevice.get(deviceId) ?? initialState;
+      if (
+        !oneWindowInvocationAllowed(
+          channel,
+          args,
+          new Set(
+            announced.status === 'connected' ? announced.capabilities : [],
+          ),
+        )
+      ) {
         return Promise.reject(
           new Error(
             `Invocation ${channel} failed one-window allowlist: ${JSON.stringify(args)}`,
@@ -2916,8 +2969,8 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     });
     expect(snap.tabsFile.tabs[0]).toMatchObject({
       pendingPlanExit: { plan: '# Peer plan', source: 'codex' },
-      pendingPlanExitRequestId: 'plan-req-1',
-      trackedPlanId: 'plan-1',
+      pendingPlanExitRequestId: qMac('plan-req-1'),
+      trackedPlanId: qMac('plan-1'),
       trackedPlanReviewStatus: 'pending',
       hasOutstandingProposal: true,
     });
@@ -2989,6 +3042,15 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
                 hasOutstandingProposal: true,
               },
             },
+            // Plan ids no scope can carry clear this window's (CAN-8739).
+            {
+              type: 'tab.metadata_patched',
+              tabId: 'chat-1',
+              patch: {
+                pendingPlanExitRequestId: 'request:3',
+                trackedPlanId: 'imported/roadmap',
+              },
+            },
           ],
         },
       ],
@@ -3003,10 +3065,17 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
         plan: '# Live peer plan',
         source: 'codex',
       });
-      expect(patchChange.patch.pendingPlanExitRequestId).toBe('plan-req-2');
-      expect(patchChange.patch.trackedPlanId).toBe('plan-2');
+      expect(patchChange.patch.pendingPlanExitRequestId).toBe(
+        qMac('plan-req-2'),
+      );
+      expect(patchChange.patch.trackedPlanId).toBe(qMac('plan-2'));
       expect(patchChange.patch.hasOutstandingProposal).toBe(true);
     }
+    const unscopable = stateEvents[0]?.changes[1];
+    expect(unscopable).toMatchObject({
+      type: 'tab.metadata_patched',
+      patch: { pendingPlanExitRequestId: null, trackedPlanId: null },
+    });
 
     // 2. Multi-device pendingRequests reconciles a cancellation on MAC arriving while LINUX read is still pending.
     const pendingBatch = core.backend.approvals.pendingRequests();
@@ -7843,6 +7912,43 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     expect(localCallsWithPairedIds).toEqual([]);
   });
 
+  it("empties a paired chat's render stores once its computer is unpaired, because the chat store drops its chats (CAN-8307)", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const chatId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (!chatId) throw new Error('No paired tab');
+    const chatTab = chatRenderStores.chatTab(key, chatId);
+    const tabStrip = chatRenderStores.tabStrip(key);
+    const stripTab = chatRenderStores.stripTabById(chatId);
+    // Rendered: each has a subscriber, as a mounted component does.
+    const unsubscribe = [chatTab, tabStrip, stripTab].map((store) =>
+      store.subscribe(() => undefined),
+    );
+    try {
+      await settle(() => chatTab.getState().tab !== undefined);
+      expect(tabStrip.getState().length).toBeGreaterThan(0);
+      expect(stripTab.getState()).toBeDefined();
+      useRemoteControlStore.setState({
+        state: { ...pairedWithMac, hosts: [] },
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(chatTab.getState().tab).toBeUndefined();
+      expect(tabStrip.getState()).toEqual([]);
+      expect(stripTab.getState()).toBeUndefined();
+    } finally {
+      for (const stop of unsubscribe) stop();
+    }
+  });
+
   it("clears a paired chat's toast, notification history entry and pending OS notification, and closes its shown banner but never a local chat's, when another account signs in or its computer is unpaired", async () => {
     const categories = {
       chat: true,
@@ -11218,6 +11324,198 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     }
   });
 
+  it("drops an unpaired computer's held pushes, so pairing it again before the account check ends never replays them (CAN-8307)", async () => {
+    let unconfirmed = false;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => fake.api,
+      isAccountUnconfirmed: () => unconfirmed,
+    });
+    const delivered: unknown[] = [];
+    const offQueue = core.backend.chat.onChatQueueUpdated((event) => {
+      delivered.push(event);
+    });
+    const declare = async (): Promise<void> => {
+      await core.backend.chat.setStateScopes({
+        kind: 'scopes',
+        scopes: [{ projectId: qMac('proj-1'), worktreeId: qMac('wt-1') }],
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+    };
+    try {
+      await declare();
+      unconfirmed = true;
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:queue-updated',
+        args: [
+          {
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            queue: [],
+          },
+        ],
+      });
+      // Unpaired, then paired again and its chat open before the check ends.
+      core.forgetDevice(MAC);
+      await declare();
+      unconfirmed = false;
+      core.releaseHeldUpdates();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(delivered).toEqual([]);
+    } finally {
+      offQueue();
+      core.closeAll();
+    }
+  });
+
+  it("drops an unpaired computer's chat events held for its load, so a later load of that scope never replays them (CAN-8307)", async () => {
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const replayed: string[] = [];
+    const handleChatQueueUpdated =
+      useChatStore.getState().handleChatQueueUpdated;
+    queuePendingHydrationEvent(key, {
+      kind: 'chat-queue',
+      event: {
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+        chatId: qMac('chat-1'),
+        queue: [],
+      },
+    });
+    clearPairedComputers({ deviceIds: new Set([MAC]) });
+    // Paired again: the scope loads and replays what it holds.
+    useChatStore.setState((state) => ({
+      worktreeChats: {
+        ...state.worktreeChats,
+        [key]: { tabs: [], activeTabId: '' },
+      },
+      handleChatQueueUpdated: (event): void => {
+        replayed.push(event.chatId);
+      },
+    }));
+    hydratedKeys.add(key);
+    try {
+      ensureHydratedAndReplayPendingEvents(qMac('proj-1'), qMac('wt-1'));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(replayed).toEqual([]);
+    } finally {
+      clearPairedComputers({ deviceIds: new Set([MAC]) });
+      useChatStore.setState({ handleChatQueueUpdated });
+    }
+  });
+
+  it("stops an unpaired computer's stale-chat catch-up and forgets its state, so it reads nothing more (CAN-8307)", async () => {
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: qMac('chat-1'),
+    };
+    let flushed = (): void => undefined;
+    const reading = catchUpStaleChat(
+      target,
+      () =>
+        new Promise<void>((resolve) => {
+          flushed = resolve;
+        }),
+    ).catch(() => undefined);
+    expect(isStaleChatCatchUpRunning(target)).toBe(true);
+    expect(getStaleChatCatchUpState(target).loading).toBe(true);
+    clearPairedComputers({ deviceIds: new Set([MAC]) });
+    expect(isStaleChatCatchUpRunning(target)).toBe(false);
+    expect(getStaleChatCatchUpState(target)).toEqual({
+      loading: false,
+      error: null,
+    });
+    const hydrate = jest.spyOn(
+      useChatStore.getState(),
+      'hydrateChatScopeRevisioned',
+    );
+    try {
+      flushed();
+      await reading;
+      expect(hydrate).not.toHaveBeenCalled();
+      expect(getStaleChatCatchUpState(target).loading).toBe(false);
+    } finally {
+      hydrate.mockRestore();
+    }
+  });
+
+  it("forgets an unpaired computer's sent composer text, keeping a local chat's (CAN-8307)", () => {
+    const paired = `${qMac('proj-1')}/${qMac('wt-1')}/${qMac('chat-1')}`;
+    const local = 'proj-local/wt-local/chat-local';
+    for (const key of [paired, local]) {
+      composerRecoveryStore.record(key, {
+        editorValue: [],
+        reservedInputs: { attachments: [], selections: [] },
+        outboundText: 'secret prompt',
+        userMessageId: `${key}-user`,
+        priorLastUserMessageId: null,
+        composerCleared: true,
+      });
+    }
+    try {
+      clearPairedComputers({ deviceIds: new Set([MAC]) });
+      expect(composerRecoveryStore.get(paired)).toBeUndefined();
+      expect(composerRecoveryStore.keys()).not.toContain(paired);
+      expect(composerRecoveryStore.get(local)?.submission.outboundText).toBe(
+        'secret prompt',
+      );
+    } finally {
+      composerRecoveryStore.forget(paired);
+      composerRecoveryStore.forget(local);
+    }
+  });
+
+  it("drops a pending prefetch of an unpaired computer's chat, so it reads nothing (CAN-8307)", async () => {
+    const hydrate = jest.fn(() => Promise.resolve('installed' as const));
+    const stopPrefetch = startChatPrefetch({
+      getState: () => useChatStore.getState(),
+      subscribe: () => (): void => undefined,
+      focused: () => [],
+      isCatchingUp: () => false,
+      hydrate,
+      warmUp: () => Promise.resolve(),
+      catchUp: () => Promise.resolve(),
+      flush: () => Promise.resolve(),
+      scheduleIdle: () => (): void => undefined,
+      readAheadCloudTask: () => null,
+    });
+    try {
+      // The pointer rests on the paired chat's row; its dwell is pending.
+      noteChatIntent(
+        {
+          kind: 'chat',
+          projectId: qMac('proj-9'),
+          worktreeId: qMac('wt-9'),
+          chatId: qMac('chat-9'),
+        },
+        'pointer',
+      );
+      clearPairedComputers({ deviceIds: new Set([MAC]) });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      });
+      expect(hydrate).not.toHaveBeenCalled();
+    } finally {
+      stopPrefetch();
+    }
+  });
+
   it('holds no undeclared push and keeps the held pushes within their size bound, reading a scope again whose push it dropped', async () => {
     let unconfirmed = false;
     const reconnected: string[][] = [];
@@ -14469,7 +14767,15 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
      * chat's bridge serves runs as it does, a subscription (`on…`) returns
      * its unsubscribe, and any other resolves with nothing.
      */
-    function recording(base: unknown, path: string): unknown {
+    function recording(
+      base: unknown,
+      path: string,
+      // One proxy per member, as the real bridge has one object per member:
+      // the paired backend keeps a hold only while its API is the same one.
+      members = new Map<string, unknown>(),
+    ): unknown {
+      const known = members.get(path);
+      if (known !== undefined) return known;
       const call = (...args: unknown[]): unknown => {
         calls.push({ path, args });
         if (typeof base === 'function')
@@ -14478,17 +14784,20 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           ? (): void => undefined
           : Promise.resolve(undefined);
       };
-      return new Proxy(call, {
-        get: (_target, key) =>
+      const proxy = new Proxy(call, {
+        get: (_target, key): unknown =>
           typeof key === 'string' && key !== 'then'
             ? recording(
                 typeof base === 'object' && base !== null
                   ? Reflect.get(base, key)
                   : undefined,
                 `${path}.${key}`,
+                members,
               )
             : undefined,
       });
+      members.set(path, proxy);
+      return proxy;
     }
 
     /** Recorded calls that name the paired computer, besides its own bridge. */
@@ -14527,8 +14836,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     }
 
     /** Opens the paired task as the sidebar does, behind a recording bridge. */
-    async function openPairedTask(): Promise<void> {
-      const fake = pairedFake();
+    async function openPairedTask(fake = pairedFake()): Promise<void> {
       await setOneWindowSwitchForTest(true, fake.api);
       guardLocalBridge(hostBridge);
       await resetAccountBaseline();
@@ -14804,8 +15112,12 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     });
 
     describe('its Activity (CAN-7777)', () => {
-      /** The sections its chats carry, which read nothing on that computer. */
-      const SERVED = ['todo'];
+      /**
+       * The sections its chats carry, which read nothing on that computer,
+       * and its background processes, whose live status that computer serves
+       * under `activityReads` (part 4b; an older one says to update it).
+       */
+      const SERVED = ['summary', 'todo', 'background-processes'];
 
       const pairedCapabilities = (): ReturnType<
         typeof pairedComputerScopeCapabilities
@@ -15125,13 +15437,17 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           });
           // Titles follow the window's title case, so compare in lower case.
           const text = (container.textContent ?? '').toLowerCase();
-          // Its processes' status lives only on that computer until it is
-          // served (PR 4), so none shows here as running.
-          expect(text).not.toContain('agent background processes');
+          // Its processes' status lives only on that computer, which here
+          // doesn't announce `activityReads`: the section says to update it
+          // and none shows as running (part 4b).
+          expect(text).toContain('agent background processes');
+          expect(text).toContain('update mac to see this here');
           expect(text).not.toContain('pnpm run dev on the other computer');
+          // Its summary, likewise served from that computer, shows as
+          // needing the same update (part 4b-2).
+          expect(text).toContain('summary');
           for (const title of [
             'Changed Files',
-            'Summary',
             'Plans',
             'Pull Request',
             'Scripts',
@@ -15163,6 +15479,1531 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
             writable: true,
           });
         }
+      });
+
+      // CAN-7777 part 4b: a computer that announces `activityReads` serves
+      // its task's summary and its chats' live background tasks; this
+      // window reads them over Remote Control, never from this computer.
+      describe('read from that computer (activityReads)', () => {
+        const runningProcess = (
+          id: string,
+          taskId: string,
+          description: string,
+        ): BackgroundProcess => ({
+          id,
+          chatId: qMac('chat-1'),
+          toolUseId: `tool-${id}`,
+          taskId,
+          toolName: 'Bash',
+          kind: 'bash',
+          description,
+          status: 'running',
+          startedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          outputLines: [],
+          canStop: false,
+        });
+
+        /** CONNECTED_FULL's capabilities, which predate `activityReads`. */
+        const OLDER_HOST = [
+          'approvals',
+          'chats',
+          'composer',
+          'send',
+          'sidebar',
+        ];
+
+        function activityFake(
+          onInvoke: (channel: string, args: unknown[]) => unknown,
+          capabilities: readonly string[] = [...OLDER_HOST, 'activityReads'],
+        ): FakePairedComputersApi {
+          return makeFakePairedComputersApi({
+            initialState: {
+              status: 'connected',
+              version: { protocolVersion: 26, appVersion: '1.25.0' },
+              capabilities: [...capabilities],
+            },
+            onInvoke: (_deviceId, channel, args) => {
+              if (channel === 'chat:get-state') return makeWireSnapshot();
+              if (channel === 'model-registry:get')
+                return REMOTE_MODEL_SNAPSHOT;
+              if (channel === 'approval:pending-requests') return [];
+              if (channel === 'approval:resolved-default') return 'ask';
+              return onInvoke(channel, args);
+            },
+          });
+        }
+
+        async function renderActivity(): Promise<{
+          readonly text: () => string;
+          readonly masked: () => (string | null)[];
+          readonly unmount: () => void;
+        }> {
+          const container = document.createElement('div');
+          document.body.append(container);
+          const root: Root = createRoot(container);
+          await act(async () => {
+            root.render(
+              createElement(CanopyClientProvider, {
+                client: createDesktopCanopyClient(),
+                children: (
+                  <SharedActivityPanelAdapter
+                    worktreeSelection={{
+                      projectId: PAIRED_PROJECT,
+                      worktreeId: PAIRED_WORKTREE,
+                    }}
+                  />
+                ),
+              }),
+            );
+            await Promise.resolve();
+          });
+          return {
+            text: () => (container.textContent ?? '').toLowerCase(),
+            masked: () =>
+              Array.from(
+                container.querySelectorAll(`.${POSTHOG_REPLAY_MASK_CLASS}`),
+                (node) => node.textContent,
+              ),
+            unmount: () => {
+              act(() => root.unmount());
+              container.remove();
+            },
+          };
+        }
+
+        const activityReads = (
+          fake: FakePairedComputersApi,
+          channels: readonly string[] = [
+            'worktree-summary:load',
+            'activity:list-live-bg-tasks',
+            'tracked-plans:list',
+          ],
+        ): InvokeCall[] =>
+          fake.invokes.filter((call) => channels.includes(call.channel));
+        /** Each read names the task by that computer's own ids, and only it. */
+        const TASK_READ = {
+          deviceId: MAC,
+          args: [{ projectId: 'proj-1', worktreeId: 'wt-1' }],
+        };
+
+        it("shows its background processes from its transcripts, takes that computer's live tasks only into the mirror, and polls nothing here", async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          // Its reply is untrusted: an extra field, an oversized text, too
+          // many tasks, a malformed chat and another computer's chat id.
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks'
+              ? {
+                  chats: {
+                    'chat-1': {
+                      sessionActive: true,
+                      liveTasks: [
+                        {
+                          taskId: 'task-1',
+                          status: 'running',
+                          description: 'x'.repeat(10_000),
+                          outputFile: '/etc/passwd',
+                        },
+                        ...Array.from({ length: 300 }, (_, index) => ({
+                          taskId: `extra-${index}`,
+                        })),
+                      ],
+                      injected: true,
+                    },
+                    'chat-x': 'not a chat',
+                    [qLinux('chat-9')]: { sessionActive: true, liveTasks: [] },
+                  },
+                }
+              : undefined,
+          );
+          // Earlier tests' paired processes would be read again on connect.
+          useActivityStore.setState({ bgProcesses: {} });
+          await openPairedTask(fake);
+          useActivityStore.setState({
+            bgProcesses: {
+              [PAIRED_KEY]: [
+                runningProcess('bg-1', 'task-1', 'pnpm run dev there'),
+                runningProcess('bg-2', 'task-2', 'pnpm test there'),
+              ],
+            },
+          });
+          calls.length = 0;
+          const view = await renderActivity();
+          try {
+            // Its chats' transcripts rebuilt both as running. That computer
+            // says only task-1 still runs: the mirror takes it, these rows
+            // don't, and nothing it sends adds a row.
+            await act(async () => {
+              await useActivityStore
+                .getState()
+                .resolveBackgroundProcesses(PAIRED_PROJECT, PAIRED_WORKTREE, [
+                  qMac('chat-1'),
+                ]);
+            });
+            const rows = (): [string, string][] =>
+              (useActivityStore.getState().bgProcesses[PAIRED_KEY] ?? []).map(
+                (row) => [row.id, row.status],
+              );
+            const TRANSCRIPT_ROWS = [
+              ['bg-1', 'running'],
+              ['bg-2', 'running'],
+            ];
+            expect(rows()).toEqual(TRANSCRIPT_ROWS);
+            // Only its own fields cross, bounded; malformed or foreign chats
+            // are dropped.
+            const mirror = useLiveBackgroundTaskStore.getState().byChat;
+            const chat1 =
+              mirror[
+                liveBackgroundTaskKey(
+                  PAIRED_PROJECT,
+                  PAIRED_WORKTREE,
+                  qMac('chat-1'),
+                )
+              ];
+            expect(chat1?.liveTasks).toHaveLength(200);
+            expect(chat1?.liveTasks[0]).toEqual({
+              taskId: 'task-1',
+              status: 'running',
+              description: 'x'.repeat(512),
+            });
+            expect(
+              Object.keys(mirror).filter((key) => key.includes(LINUX)),
+            ).toEqual([]);
+            expect(
+              Object.keys(mirror).filter((key) => key.includes('chat-x')),
+            ).toEqual([]);
+            expect(view.text()).toContain('agent background processes');
+            expect(view.text()).toContain('pnpm run dev there');
+            expect(view.text()).toContain('live status not available yet');
+            expect(
+              activityReads(fake, ['activity:list-live-bg-tasks']),
+            ).toContainEqual({
+              ...TASK_READ,
+              channel: 'activity:list-live-bg-tasks',
+            });
+            for (const call of activityReads(fake))
+              expect(call).toEqual({ ...TASK_READ, channel: call.channel });
+            // A push for another chat, a task this window didn't declare or a
+            // malformed one changes nothing here.
+            for (const push of [
+              {
+                projectId: 'proj-1',
+                worktreeId: 'wt-1',
+                chatId: 'chat-2',
+                sessionActive: false,
+                liveTasks: [],
+              },
+              {
+                projectId: 'proj-1',
+                worktreeId: 'wt-other',
+                chatId: 'chat-1',
+                sessionActive: true,
+                liveTasks: [{ taskId: 'task-9' }],
+              },
+            ])
+              act(() =>
+                fake.emitUpdate(MAC, {
+                  type: 'push',
+                  channel: 'activity:live-bg-tasks-changed',
+                  args: [push],
+                }),
+              );
+            act(() =>
+              fake.emitUpdate(MAC, {
+                type: 'push',
+                channel: 'activity:live-bg-tasks-changed',
+                args: [
+                  { projectId: 'proj-1', worktreeId: 'wt-1', chatId: 'chat-1' },
+                ],
+              }),
+            );
+            expect(rows()).toEqual(TRANSCRIPT_ROWS);
+            expect(
+              Object.keys(useLiveBackgroundTaskStore.getState().byChat).filter(
+                (key) => key.includes('wt-other'),
+              ),
+            ).toEqual([]);
+            // Its push ends the chat's session: the mirror drops it, and the
+            // rows stay as the transcript left them.
+            act(() =>
+              fake.emitUpdate(MAC, {
+                type: 'push',
+                channel: 'activity:live-bg-tasks-changed',
+                args: [
+                  {
+                    projectId: 'proj-1',
+                    worktreeId: 'wt-1',
+                    chatId: 'chat-1',
+                    sessionActive: false,
+                    liveTasks: [],
+                  },
+                ],
+              }),
+            );
+            expect(
+              useLiveBackgroundTaskStore.getState().byChat[
+                liveBackgroundTaskKey(
+                  PAIRED_PROJECT,
+                  PAIRED_WORKTREE,
+                  qMac('chat-1'),
+                )
+              ],
+            ).toBeUndefined();
+            expect(rows()).toEqual(TRANSCRIPT_ROWS);
+            // No output polling, observability read or live-task read here
+            // with its ids.
+            expect(callsNamingThePairedComputer()).toEqual([]);
+            expect(localCallsWithPairedIds).toEqual([]);
+            // Its live tasks leave this window with its pairing or account.
+            act(() =>
+              fake.emitUpdate(MAC, {
+                type: 'push',
+                channel: 'activity:live-bg-tasks-changed',
+                args: [
+                  {
+                    projectId: 'proj-1',
+                    worktreeId: 'wt-1',
+                    chatId: 'chat-1',
+                    sessionActive: true,
+                    liveTasks: [{ taskId: 'task-3' }],
+                  },
+                ],
+              }),
+            );
+            const pairedLiveKeys = (): string[] =>
+              Object.keys(useLiveBackgroundTaskStore.getState().byChat).filter(
+                (key) => key.includes(MAC),
+              );
+            expect(pairedLiveKeys()).not.toEqual([]);
+            expect(rows()).toEqual(TRANSCRIPT_ROWS);
+            clearPairedComputers('every-computer');
+            expect(pairedLiveKeys()).toEqual([]);
+            // So do its Activity rows, and nothing else of its Activity stays.
+            const activity = useActivityStore.getState();
+            for (const record of [
+              activity.bgProcesses,
+              activity.toolUses,
+              activity.changedFiles,
+              activity.worktreeSummaries,
+            ])
+              expect(
+                Object.keys(record).filter((key) => key.includes(MAC)),
+              ).toEqual([]);
+          } finally {
+            view.unmount();
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        /** A reply the test settles when it chooses. */
+        function deferred(): {
+          readonly promise: Promise<unknown>;
+          readonly resolve: (value: unknown) => void;
+        } {
+          let resolve: (value: unknown) => void = () => undefined;
+          const promise = new Promise<unknown>((done) => {
+            resolve = done;
+          });
+          return { promise, resolve };
+        }
+        const liveChat = (
+          ...taskIds: string[]
+        ): {
+          sessionActive: boolean;
+          liveTasks: { taskId: string; taskType: string; status: string }[];
+        } => ({
+          sessionActive: true,
+          liveTasks: taskIds.map((taskId) => ({
+            taskId,
+            taskType: 'local_agent',
+            status: 'running',
+          })),
+        });
+        const pairedChatKey = (chatId: string): string =>
+          liveBackgroundTaskKey(PAIRED_PROJECT, PAIRED_WORKTREE, qMac(chatId));
+        const pairedMirrorKeys = (): string[] =>
+          Object.keys(useLiveBackgroundTaskStore.getState().byChat).filter(
+            (key) => key.startsWith(`${PAIRED_PROJECT}/${PAIRED_WORKTREE}/`),
+          );
+        const readPaired = (): Promise<unknown> =>
+          useLiveBackgroundTaskStore
+            .getState()
+            .refreshWorktree(PAIRED_PROJECT, PAIRED_WORKTREE);
+        const pushLive = (
+          fake: FakePairedComputersApi,
+          push: Record<string, unknown>,
+        ): void =>
+          act(() =>
+            fake.emitUpdate(MAC, {
+              type: 'push',
+              channel: 'activity:live-bg-tasks-changed',
+              args: [{ projectId: 'proj-1', worktreeId: 'wt-1', ...push }],
+            }),
+          );
+
+        it('keeps its live tasks as that computer reports them, and they never hold a close here', async () => {
+          let reply: unknown = {
+            chats: {
+              'chat-1': liveChat('task-1'),
+              'chat-2': liveChat('task-2'),
+            },
+          };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          expect(pairedMirrorKeys().sort()).toEqual(
+            [pairedChatKey('chat-1'), pairedChatKey('chat-2')].sort(),
+          );
+          // chat-2's session ended there, and task-3 starts while the next
+          // read is out: the older reply neither keeps chat-2 nor hides task-3.
+          const late = deferred();
+          reply = late.promise;
+          const read = readPaired();
+          pushLive(fake, { chatId: 'chat-1', ...liveChat('task-1', 'task-3') });
+          late.resolve({ chats: { 'chat-1': liveChat('task-1') } });
+          await act(async () => {
+            await read;
+          });
+          const state = useLiveBackgroundTaskStore.getState();
+          expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+          expect(
+            state.byChat[pairedChatKey('chat-1')]?.liveTasks.map(
+              (task) => task.taskId,
+            ),
+          ).toEqual(['task-1', 'task-3']);
+          // Its agents run on that computer: nothing here waits on them.
+          expect(
+            state.hydratedWorktrees[`${PAIRED_PROJECT}/${PAIRED_WORKTREE}`],
+          ).toBeUndefined();
+          expect(
+            selectChatProviderBlocksClose(
+              state,
+              PAIRED_PROJECT,
+              PAIRED_WORKTREE,
+              qMac('chat-1'),
+            ),
+          ).toBe(false);
+          expect(
+            selectWorktreeProviderBlocksClose(
+              state,
+              PAIRED_PROJECT,
+              PAIRED_WORKTREE,
+            ),
+          ).toBe(false);
+          expect(
+            selectWorkspaceProviderBlocksClose(state, PAIRED_PROJECT),
+          ).toBe(false);
+          // Nor its tab: the tab keeps its close button.
+          expect(selectChatTabProviderBlocksClose(state, qMac('chat-1'))).toBe(
+            false,
+          );
+          expect(callsNamingThePairedComputer()).toEqual([]);
+          expect(localCallsWithPairedIds).toEqual([]);
+        });
+
+        it('drops a reply that comes back after unpairing or another account', async () => {
+          // Each late reply goes to the one read it was made for.
+          let late: ReturnType<typeof deferred> | null = null;
+          const fake = activityFake((channel) => {
+            if (channel !== 'activity:list-live-bg-tasks') return undefined;
+            const reply = late?.promise ?? { chats: {} };
+            late = null;
+            return reply;
+          });
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          for (const retire of [
+            (): void => advancePairedDeviceReadFence(MAC),
+            advancePairedReadFence,
+          ]) {
+            const reply = deferred();
+            late = reply;
+            const read = readPaired();
+            retire();
+            reply.resolve({ chats: { 'chat-1': liveChat('task-1') } });
+            await act(async () => {
+              await read;
+            });
+            expect(pairedMirrorKeys()).toEqual([]);
+          }
+        });
+
+        it('keeps nothing from a read that a teardown overtook after that computer answered, and reads a new pairing as usual', async () => {
+          let reply: unknown = { chats: {} };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          for (const retire of [
+            // Another account signs in.
+            (): void => {
+              advancePairedReadFence();
+              clearPairedComputers('every-computer');
+            },
+            // That computer is unpaired.
+            (): void => {
+              advancePairedDeviceReadFence(MAC);
+              clearPairedComputers({ deviceIds: new Set([MAC]) });
+            },
+          ]) {
+            // The teardown lands once its answer has passed the fences.
+            reply = {
+              get chats(): unknown {
+                retire();
+                return { 'chat-1': liveChat('task-1') };
+              },
+            };
+            await act(async () => {
+              await readPaired();
+            });
+            expect(pairedMirrorKeys()).toEqual([]);
+            // The fence holds that read only: a new pairing reads as usual.
+            reply = { chats: { 'chat-2': liveChat('task-2') } };
+            await openPairedTask(fake);
+            await act(async () => {
+              await readPaired();
+            });
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-2')]);
+          }
+        });
+
+        it('drops a bad chat id alone, and keeps no more of its chats than one reply carries', async () => {
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks'
+              ? {
+                  chats: {
+                    'chat-a/b': liveChat('task-0'),
+                    ['c'.repeat(257)]: liveChat('task-0'),
+                    'chat-1': liveChat('task-1'),
+                  },
+                }
+              : undefined,
+          );
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+          pushLive(fake, { chatId: 'chat-c/d', ...liveChat('task-0') });
+          pushLive(fake, { chatId: 'c'.repeat(257), ...liveChat('task-0') });
+          expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+          for (let index = 0; index < 250; index += 1)
+            pushLive(fake, { chatId: `chat-p${index}`, ...liveChat('task-p') });
+          expect(pairedMirrorKeys()).toHaveLength(200);
+          // A chat it already has still changes.
+          pushLive(fake, {
+            chatId: 'chat-1',
+            sessionActive: false,
+            liveTasks: [],
+          });
+          expect(pairedMirrorKeys()).toHaveLength(199);
+        });
+
+        describe('says when a capped read may be missing live tasks (CAN-8846)', () => {
+          const chatsOf = (
+            count: number,
+            tasksEach = 1,
+          ): Record<string, ReturnType<typeof liveChat>> =>
+            Object.fromEntries(
+              Array.from({ length: count }, (_, chat) => [
+                `chat-${chat}`,
+                liveChat(
+                  ...Array.from(
+                    { length: tasksEach },
+                    (_, task) => `task-${chat}-${task}`,
+                  ),
+                ),
+              ]),
+            );
+          const readTyped = (): ReturnType<
+            ReturnType<
+              typeof useLiveBackgroundTaskStore.getState
+            >['refreshWorktree']
+          > =>
+            useLiveBackgroundTaskStore
+              .getState()
+              .refreshWorktree(PAIRED_PROJECT, PAIRED_WORKTREE);
+
+          it("marks a reply that reaches this window's caps, and leaves one below them unmarked", async () => {
+            let reply: unknown = { chats: chatsOf(201) };
+            const fake = activityFake((channel) =>
+              channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+            );
+            await openPairedTask(fake);
+            // More than 200 chats: a chat it dropped may still run there.
+            const pastChats = await act(() => readTyped());
+            expect(pastChats).toMatchObject({ truncatedChats: true });
+            // Exactly 200 entries, one of them malformed: 199 chats are kept,
+            // and that computer may have stopped its list at 200.
+            reply = { chats: { ...chatsOf(199), 'chat-bad': 'not a chat' } };
+            const atChats = await act(() => readTyped());
+            expect(atChats).toMatchObject({ truncatedChats: true });
+            // 200 tasks in one chat: only that chat is marked.
+            reply = { chats: { 'chat-1': chatsOf(1, 200)['chat-0'] } };
+            const atTasks = await act(() => readTyped());
+            expect(atTasks).not.toHaveProperty('truncatedChats');
+            expect(atTasks).toMatchObject({
+              chats: { [qMac('chat-1')]: { truncated: true } },
+            });
+            // Below both caps nothing is marked.
+            reply = {
+              chats: {
+                ...chatsOf(198),
+                'chat-busy': chatsOf(1, 199)['chat-0'],
+              },
+            };
+            const belowCaps = await act(() => readTyped());
+            expect(belowCaps).not.toHaveProperty('truncatedChats');
+            expect(
+              Object.values(belowCaps?.chats ?? {}).filter(
+                (chat) => chat.truncated !== undefined,
+              ),
+            ).toEqual([]);
+          });
+
+          it("marks a read whose merge reaches this window's own bounds", async () => {
+            // A push during the read takes a 199-chat reply to 200 chats.
+            const late = deferred();
+            let reply: unknown = late.promise;
+            const fake = activityFake((channel) =>
+              channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+            );
+            await openPairedTask(fake);
+            // Start from an empty mirror for this task.
+            reply = { chats: {} };
+            await act(() => readTyped());
+            reply = late.promise;
+            const pending = readTyped();
+            pushLive(fake, { chatId: 'chat-new', ...liveChat('task-new') });
+            late.resolve({ chats: chatsOf(199) });
+            const atChats = await act(() => pending);
+            expect(pairedMirrorKeys()).toHaveLength(200);
+            expect(atChats).toMatchObject({ truncatedChats: true });
+            // Five full chats reach the 1,000-task bound exactly.
+            reply = { chats: chatsOf(5, 200) };
+            const atTasks = await act(() => readTyped());
+            expect(pairedMirrorKeys()).toHaveLength(5);
+            expect(atTasks).toMatchObject({ truncatedChats: true });
+            // Below it, a sixth chat that would pass it is dropped.
+            reply = { chats: chatsOf(6, 199) };
+            const dropped = await act(() => readTyped());
+            expect(pairedMirrorKeys()).toHaveLength(5);
+            expect(dropped).toMatchObject({ truncatedChats: true });
+            // A read below every bound is unmarked.
+            reply = { chats: chatsOf(3, 2) };
+            const below = await act(() => readTyped());
+            expect(below).not.toHaveProperty('truncatedChats');
+          });
+
+          it("never marks this computer's own read, which no cap here limits", async () => {
+            const local = {
+              chats: {
+                ...chatsOf(250),
+                'chat-busy': chatsOf(1, 300)['chat-0'],
+              },
+            };
+            guardLocalBridge({
+              ...hostBridge,
+              activity: { listLiveBgTasks: () => Promise.resolve(local) },
+            });
+            const previous = useLiveBackgroundTaskStore.getState();
+            try {
+              const read = await act(() =>
+                useLiveBackgroundTaskStore
+                  .getState()
+                  .refreshWorktree('proj-local', 'wt-local'),
+              );
+              // Every chat as main reported it: no flag on the reply or on
+              // any chat, and nothing dropped.
+              expect(read).toEqual(local);
+            } finally {
+              useLiveBackgroundTaskStore.setState({
+                byChat: previous.byChat,
+                hydratedWorktrees: previous.hydratedWorktrees,
+              });
+            }
+          });
+        });
+
+        it('reads its live tasks again after a reconnect, even with no Activity row', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          useActivityStore.setState({ bgProcesses: {} });
+          let reply: unknown = { chats: { 'chat-1': liveChat('task-1') } };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          try {
+            await act(async () => {
+              await readPaired();
+            });
+            // Its live task is in the mirror only.
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+            expect(useActivityStore.getState().bgProcesses[PAIRED_KEY]).toBe(
+              undefined,
+            );
+            // Its session there ended while this window was cut off.
+            reply = { chats: {} };
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            await settle(() => pairedMirrorKeys().length === 0);
+          } finally {
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it('reads its live tasks again once the account is confirmed after a reconnect during the check, and only while that computer is connected', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          useActivityStore.setState({ bgProcesses: {} });
+          let reply: unknown = { chats: { 'chat-1': liveChat('task-1') } };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          const idle = (): Promise<void> =>
+            act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            });
+          const { refreshWorktree } = useLiveBackgroundTaskStore.getState();
+          const reread = jest.spyOn(
+            useLiveBackgroundTaskStore.getState(),
+            'refreshWorktree',
+          );
+          try {
+            await act(async () => {
+              await readPaired();
+            });
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+            // It reconnects while the account is being checked, and its
+            // session there had ended: that reread is dropped.
+            setPairedAccountUnconfirmed(true);
+            reply = { chats: {} };
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            await idle();
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+            // The same account is confirmed: it's read again.
+            act(() => setPairedAccountUnconfirmed(false));
+            await settle(() => pairedMirrorKeys().length === 0);
+            // One back during a check but cut off again by the time the
+            // account is confirmed is not read.
+            reply = { chats: { 'chat-1': liveChat('task-1') } };
+            await act(async () => {
+              await readPaired();
+            });
+            setPairedAccountUnconfirmed(true);
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            act(() => fake.emitState(MAC, { status: 'connecting' }));
+            reread.mockClear();
+            act(() => setPairedAccountUnconfirmed(false));
+            await idle();
+            expect(reread).not.toHaveBeenCalled();
+          } finally {
+            reread.mockRestore();
+            // The store copied the spy into every later state.
+            useLiveBackgroundTaskStore.setState({ refreshWorktree });
+            setPairedAccountUnconfirmed(false);
+            // That computer is back, so later cases find it connected.
+            act(() =>
+              fake.emitState(MAC, {
+                status: 'connected',
+                version: { protocolVersion: 26, appVersion: '1.25.0' },
+                capabilities: [...OLDER_HOST, 'activityReads'],
+              }),
+            );
+            await idle();
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it('lets the reread after the account check replace the pushes held during it', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          useActivityStore.setState({ bgProcesses: {} });
+          let reply: unknown = { chats: { 'chat-1': liveChat('task-1') } };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          try {
+            await act(async () => {
+              await readPaired();
+            });
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+            // Back during the account check, with a push from before its
+            // task ended held meanwhile; that computer now reports none.
+            setPairedAccountUnconfirmed(true);
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            pushLive(fake, { chatId: 'chat-1', ...liveChat('task-1') });
+            reply = { chats: {} };
+            // Its held pushes replay first, then the reread replaces them.
+            act(() => setPairedAccountUnconfirmed(false));
+            await settle(() => pairedMirrorKeys().length === 0);
+            await act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            });
+            expect(pairedMirrorKeys()).toEqual([]);
+          } finally {
+            setPairedAccountUnconfirmed(false);
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it('reads its live tasks again once the account is confirmed when a push held during the check was dropped', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          useActivityStore.setState({ bgProcesses: {} });
+          let reply: unknown = { chats: { 'chat-1': liveChat('task-1') } };
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          try {
+            await act(async () => {
+              await readPaired();
+            });
+            expect(pairedMirrorKeys()).toEqual([pairedChatKey('chat-1')]);
+            // Connected throughout, but during the account check its
+            // session-ended push is held and then dropped under 2,000 more.
+            reply = { chats: {} };
+            setPairedAccountUnconfirmed(true);
+            act(() => {
+              const ended = { sessionActive: false, liveTasks: [] };
+              fake.emitUpdate(MAC, {
+                type: 'push',
+                channel: 'activity:live-bg-tasks-changed',
+                args: [
+                  {
+                    projectId: 'proj-1',
+                    worktreeId: 'wt-1',
+                    chatId: 'chat-1',
+                    ...ended,
+                  },
+                ],
+              });
+              for (let index = 0; index < 2_000; index += 1)
+                fake.emitUpdate(MAC, {
+                  type: 'push',
+                  channel: 'activity:live-bg-tasks-changed',
+                  args: [
+                    {
+                      projectId: 'proj-1',
+                      worktreeId: 'wt-1',
+                      chatId: 'chat-x',
+                      ...ended,
+                    },
+                  ],
+                });
+            });
+            act(() => setPairedAccountUnconfirmed(false));
+            await settle(() => pairedMirrorKeys().length === 0);
+          } finally {
+            setPairedAccountUnconfirmed(false);
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        /** A summary as that computer sends it, with `fields` over it. */
+        const hostSummary = (
+          fields: Record<string, unknown> = {},
+        ): Record<string, unknown> => ({
+          title: 'Wire the paired summary',
+          description: 'What this task did.',
+          highlights: ['Reads it from that computer'],
+          generatedAt: '2026-12-03T00:00:00.000Z',
+          turnCountAtGeneration: 3,
+          lastFullRefreshAt: '2026-12-03T00:00:00.000Z',
+          lastFullRefreshTurnCount: 3,
+          ...fields,
+        });
+        const storedSummary = (): unknown =>
+          useActivityStore.getState().worktreeSummaries[PAIRED_KEY];
+        const pushSummary = (
+          fake: FakePairedComputersApi,
+          channel: string,
+          fields: Record<string, unknown>,
+        ): void =>
+          act(() =>
+            fake.emitUpdate(MAC, {
+              type: 'push',
+              channel,
+              args: [{ projectId: 'proj-1', worktreeId: 'wt-1', ...fields }],
+            }),
+          );
+        const resetSummaries = (): void =>
+          useActivityStore.setState({
+            worktreeSummaries: {},
+            summaryGenerating: {},
+          });
+
+        it('reads its summary from that computer, bounded, keeps it current from its pushes, and offers no Refresh', async () => {
+          resetSummaries();
+          const fake = activityFake((channel) =>
+            channel === 'worktree-summary:load'
+              ? hostSummary({
+                  title: 't'.repeat(600),
+                  description: 'd'.repeat(5_000),
+                  highlights: Array.from({ length: 60 }, (_, i) => `h${i}`),
+                  repos: [{ name: 'canopy', description: 'app', extra: 1 }],
+                  secret: 'kept there',
+                })
+              : undefined,
+          );
+          await openPairedTask(fake);
+          calls.length = 0;
+          const view = await renderActivity();
+          try {
+            // Opening its Activity reads it, by that computer's own ids.
+            await settle(() => storedSummary() !== undefined);
+            expect(
+              activityReads(fake, ['worktree-summary:load'])[0],
+            ).toMatchObject(TASK_READ);
+            expect(storedSummary()).toEqual({
+              ...hostSummary(),
+              title: 't'.repeat(512),
+              description: 'd'.repeat(4_000),
+              highlights: Array.from({ length: 50 }, (_, i) => `h${i}`),
+              repos: [{ name: 'canopy', description: 'app' }],
+            });
+            // The Activity panel shows it.
+            await settle(() => view.text().includes('t'.repeat(40)));
+            // Read-only: no Refresh or Generate, and none goes out.
+            expect(
+              document.querySelector('[aria-label="Refresh summary"]'),
+            ).toBeNull();
+            expect(
+              document.querySelector(
+                '[data-testid="activity-summary-generate"]',
+              ),
+            ).toBeNull();
+            const invokes = fake.invokes.length;
+            await act(async () => {
+              await useActivityStore
+                .getState()
+                .refreshWorktreeSummary(PAIRED_PROJECT, PAIRED_WORKTREE);
+            });
+            expect(fake.invokes.length).toBe(invokes);
+            // Nor does this computer's own summary IPC run for it.
+            expect(
+              calls.filter((call) =>
+                /(load|refresh)WorktreeSummar/.test(call.path),
+              ),
+            ).toEqual([]);
+            // Its pushes keep it current; a foreign or malformed one is dropped.
+            pushSummary(fake, 'worktree-summary:updated', {
+              summary: hostSummary({ title: 'Newer' }),
+            });
+            expect(storedSummary()).toMatchObject({ title: 'Newer' });
+            pushSummary(fake, 'worktree-summary:updated', {
+              summary: { title: 3 },
+            });
+            pushSummary(fake, 'worktree-summary:updated', {
+              worktreeId: 'wt-other',
+              summary: hostSummary({ title: 'Not this task' }),
+            });
+            expect(storedSummary()).toMatchObject({ title: 'Newer' });
+            expect(
+              Object.keys(useActivityStore.getState().worktreeSummaries),
+            ).toEqual([PAIRED_KEY]);
+            pushSummary(fake, 'worktree-summary:generating', {
+              generating: true,
+            });
+            expect(
+              useActivityStore.getState().summaryGenerating[PAIRED_KEY],
+            ).toBe(true);
+            // Read-only while that computer generates: no Refresh, idle or
+            // busy, and its header says it's generating.
+            await settle(() => view.text().includes('generating…'));
+            expect(
+              document.querySelector('[aria-label^="Refresh"]'),
+            ).toBeNull();
+            // With no summary saved yet, its first generation shows too.
+            act(() => resetSummaries());
+            await settle(() => !view.text().includes('generating…'));
+            pushSummary(fake, 'worktree-summary:generating', {
+              generating: true,
+            });
+            await settle(() => view.text().includes('generating…'));
+            expect(
+              document.querySelector('[aria-label^="Refresh"]'),
+            ).toBeNull();
+          } finally {
+            view.unmount();
+            resetSummaries();
+          }
+        });
+
+        it('keeps nothing from a summary read a teardown overtook, and reads it again after a reconnect or the account check, only while connected', async () => {
+          resetSummaries();
+          let reply: unknown = hostSummary({ title: 'A' });
+          const fake = activityFake((channel) =>
+            channel === 'worktree-summary:load' ? reply : undefined,
+          );
+          await openPairedTask(fake);
+          const { loadWorktreeSummary } = useActivityStore.getState();
+          const load = (): Promise<void> =>
+            act(async () => {
+              await useActivityStore
+                .getState()
+                .loadWorktreeSummary(PAIRED_PROJECT, PAIRED_WORKTREE);
+            });
+          const idle = (): Promise<void> =>
+            act(async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            });
+          try {
+            await load();
+            expect(storedSummary()).toMatchObject({ title: 'A' });
+            // That computer is unpaired once its answer passed the fences.
+            reply = {
+              ...hostSummary({ title: 'B' }),
+              get highlights(): unknown {
+                advancePairedDeviceReadFence(MAC);
+                clearPairedComputers({ deviceIds: new Set([MAC]) });
+                return [];
+              },
+            };
+            await load();
+            expect(storedSummary()).toBeUndefined();
+            // A new pairing reads it as usual, and again after a reconnect.
+            reply = hostSummary({ title: 'C' });
+            await openPairedTask(fake);
+            // A generating flag for a summary not read yet is cleared on a
+            // reconnect too, when the disconnect lost its end.
+            pushSummary(fake, 'worktree-summary:generating', {
+              generating: true,
+            });
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            expect(
+              useActivityStore.getState().summaryGenerating[PAIRED_KEY],
+            ).toBe(false);
+            await load();
+            expect(storedSummary()).toMatchObject({ title: 'C' });
+            // A read that a newer push from it overtook writes nothing.
+            const late = deferred();
+            reply = late.promise;
+            const pending = useActivityStore
+              .getState()
+              .loadWorktreeSummary(PAIRED_PROJECT, PAIRED_WORKTREE);
+            pushSummary(fake, 'worktree-summary:updated', {
+              summary: hostSummary({ title: 'Pushed' }),
+            });
+            late.resolve(hostSummary({ title: 'Older' }));
+            await act(async () => {
+              await pending;
+            });
+            expect(storedSummary()).toMatchObject({ title: 'Pushed' });
+            // Of two reads out at once, only the later one writes, whichever
+            // reply comes back last.
+            const first = deferred();
+            const second = deferred();
+            reply = first.promise;
+            const earlier = useActivityStore
+              .getState()
+              .loadWorktreeSummary(PAIRED_PROJECT, PAIRED_WORKTREE);
+            await idle();
+            reply = second.promise;
+            const later = useActivityStore
+              .getState()
+              .loadWorktreeSummary(PAIRED_PROJECT, PAIRED_WORKTREE);
+            await idle();
+            second.resolve(hostSummary({ title: 'Later' }));
+            await act(async () => {
+              await later;
+            });
+            first.resolve(hostSummary({ title: 'Earlier' }));
+            await act(async () => {
+              await earlier;
+            });
+            expect(storedSummary()).toMatchObject({ title: 'Later' });
+            // A generating flag whose end a disconnect lost is cleared when
+            // it's read again.
+            pushSummary(fake, 'worktree-summary:generating', {
+              generating: true,
+            });
+            reply = hostSummary({ title: 'D' });
+            act(() => fake.emitUpdate(MAC, { type: 'reconnected' }));
+            await settle(
+              () => (storedSummary() as { title?: string })?.title === 'D',
+            );
+            expect(
+              useActivityStore.getState().summaryGenerating[PAIRED_KEY],
+            ).toBe(false);
+            // A read refused during the account check is read again once
+            // the same account is confirmed.
+            // A generating push held during the check keeps its flag once
+            // replayed: the reread then doesn't clear it.
+            setPairedAccountUnconfirmed(true);
+            pushSummary(fake, 'worktree-summary:generating', {
+              generating: true,
+            });
+            reply = hostSummary({ title: 'E' });
+            await load();
+            expect(storedSummary()).toMatchObject({ title: 'D' });
+            act(() => setPairedAccountUnconfirmed(false));
+            await settle(
+              () => (storedSummary() as { title?: string })?.title === 'E',
+            );
+            expect(
+              useActivityStore.getState().summaryGenerating[PAIRED_KEY],
+            ).toBe(true);
+            // Not while that computer is cut off.
+            act(() => fake.emitState(MAC, { status: 'connecting' }));
+            reply = hostSummary({ title: 'F' });
+            const reread = jest.spyOn(
+              useActivityStore.getState(),
+              'loadWorktreeSummary',
+            );
+            setPairedAccountUnconfirmed(true);
+            act(() => setPairedAccountUnconfirmed(false));
+            await idle();
+            expect(reread).not.toHaveBeenCalled();
+            expect(storedSummary()).toMatchObject({ title: 'E' });
+          } finally {
+            // The store copied any spy into every later state.
+            useActivityStore.setState({ loadWorktreeSummary });
+            setPairedAccountUnconfirmed(false);
+            act(() =>
+              fake.emitState(MAC, {
+                status: 'connected',
+                version: { protocolVersion: 26, appVersion: '1.25.0' },
+                capabilities: [...OLDER_HOST, 'activityReads'],
+              }),
+            );
+            await idle();
+            resetSummaries();
+          }
+        });
+
+        it('reads its summary on its standalone Summary card too, with no Activity panel open', async () => {
+          resetSummaries();
+          const fake = activityFake((channel) =>
+            channel === 'worktree-summary:load' ? hostSummary() : undefined,
+          );
+          await openPairedTask(fake);
+          const container = document.createElement('div');
+          document.body.append(container);
+          const root: Root = createRoot(container);
+          try {
+            await act(async () => {
+              root.render(
+                <SummarySection
+                  projectId={PAIRED_PROJECT}
+                  worktreeId={PAIRED_WORKTREE}
+                />,
+              );
+              await Promise.resolve();
+            });
+            await settle(() =>
+              (container.textContent ?? '').includes('Wire the paired summary'),
+            );
+            expect(
+              container.querySelector('[aria-label="Refresh summary"]'),
+            ).toBeNull();
+          } finally {
+            act(() => root.unmount());
+            container.remove();
+            resetSummaries();
+          }
+        });
+
+        it('says an older computer needs an update on its Summary, in the panel and on its standalone card', async () => {
+          resetSummaries();
+          const fake = activityFake(() => undefined, OLDER_HOST);
+          await openPairedTask(fake);
+          const view = await renderActivity();
+          const container = document.createElement('div');
+          document.body.append(container);
+          const root: Root = createRoot(container);
+          try {
+            await act(async () => {
+              root.render(
+                <SummarySection
+                  projectId={PAIRED_PROJECT}
+                  worktreeId={PAIRED_WORKTREE}
+                />,
+              );
+              await Promise.resolve();
+            });
+            const card = (container.textContent ?? '').toLowerCase();
+            for (const text of [view.text(), card]) {
+              expect(text).toContain('update needed');
+              expect(text).toContain('update mac to see this here');
+            }
+            // It's asked nothing.
+            expect(activityReads(fake, ['worktree-summary:load'])).toEqual([]);
+          } finally {
+            act(() => root.unmount());
+            container.remove();
+            view.unmount();
+          }
+        });
+
+        /** A fake whose next live-task reply is the one the test sets. */
+        function lateReplyFake(): {
+          readonly fake: FakePairedComputersApi;
+          readonly next: () => ReturnType<typeof deferred>;
+        } {
+          let late: ReturnType<typeof deferred> | null = null;
+          const fake = activityFake((channel) => {
+            if (channel !== 'activity:list-live-bg-tasks') return undefined;
+            const reply = late?.promise ?? { chats: {} };
+            late = null;
+            return reply;
+          });
+          return {
+            fake,
+            next: () => {
+              late = deferred();
+              return late;
+            },
+          };
+        }
+        it('keeps no more than 200 chats once pushes during a read are merged, and drops a read its pushes overran', async () => {
+          const { fake, next } = lateReplyFake();
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          const replyChats = (
+            prefix: string,
+            count: number,
+          ): Record<string, unknown> =>
+            Object.fromEntries(
+              Array.from({ length: count }, (_, index) => [
+                `${prefix}${index}`,
+                liveChat('task-r'),
+              ]),
+            );
+          // A 200-chat reply, and a new chat pushed while it was out.
+          let reply = next();
+          let read = readPaired();
+          pushLive(fake, { chatId: 'chat-new', ...liveChat('task-n') });
+          reply.resolve({ chats: replyChats('chat-r', 200) });
+          await act(async () => {
+            await read;
+          });
+          expect(pairedMirrorKeys()).toHaveLength(200);
+          // The newer pushed chat is the one the cap keeps.
+          expect(pairedMirrorKeys()).toContain(pairedChatKey('chat-new'));
+          // Pushes for 201 chats while a read is out: that reply is dropped.
+          for (const chatId of pairedMirrorKeys())
+            pushLive(fake, {
+              chatId: chatId.split(':').pop(),
+              sessionActive: false,
+              liveTasks: [],
+            });
+          reply = next();
+          read = readPaired();
+          for (let index = 0; index < 201; index += 1)
+            pushLive(fake, {
+              chatId: `chat-x${index}`,
+              sessionActive: false,
+              liveTasks: [],
+            });
+          reply.resolve({ chats: { 'chat-late': liveChat('task-l') } });
+          await act(async () => {
+            await read;
+          });
+          expect(pairedMirrorKeys()).toEqual([]);
+        });
+
+        it('writes nothing for a read that a teardown fenced off', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          useActivityStore.setState({ bgProcesses: {} });
+          const { fake, next } = lateReplyFake();
+          await openPairedTask(fake);
+          try {
+            const reply = next();
+            let resolved: Promise<void> = Promise.resolve();
+            act(() => {
+              resolved = useActivityStore
+                .getState()
+                .resolveBackgroundProcesses(PAIRED_PROJECT, PAIRED_WORKTREE, [
+                  qMac('chat-1'),
+                ]);
+            });
+            advancePairedDeviceReadFence(MAC);
+            clearPairedComputers('every-computer');
+            reply.resolve({ chats: { 'chat-1': liveChat('task-1') } });
+            await act(async () => {
+              await resolved;
+            });
+            expect(
+              Object.keys(useActivityStore.getState().bgProcesses).filter(
+                (key) => key.includes(MAC),
+              ),
+            ).toEqual([]);
+          } finally {
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it('says the same on its standalone Background Processes card, served or from an older computer', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          const rows = [
+            runningProcess('bg-1', 'task-1', 'pnpm run dev there'),
+            runningProcess('bg-2', 'task-2', 'pnpm test there'),
+          ];
+          try {
+            for (const [capabilities, says, hides] of [
+              [
+                [...OLDER_HOST, 'activityReads'],
+                ['live status not available yet', 'pnpm run dev there'],
+                '2 active',
+              ],
+              [
+                OLDER_HOST,
+                ['update needed', 'update mac to see this here'],
+                'pnpm run dev there',
+              ],
+            ] as const) {
+              await openPairedTask(activityFake(() => undefined, capabilities));
+              useActivityStore.setState({
+                bgProcesses: { ...previous, [PAIRED_KEY]: rows },
+              });
+              const container = document.createElement('div');
+              document.body.append(container);
+              const root: Root = createRoot(container);
+              await act(async () => {
+                root.render(
+                  <BackgroundProcessesSection
+                    projectId={PAIRED_PROJECT}
+                    worktreeId={PAIRED_WORKTREE}
+                    processes={rows}
+                  />,
+                );
+                await Promise.resolve();
+              });
+              const text = (container.textContent ?? '').toLowerCase();
+              act(() => root.unmount());
+              container.remove();
+              for (const line of says) expect(text).toContain(line);
+              expect(text).not.toContain(hides);
+            }
+          } finally {
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it('keeps no more than 1,000 of its live tasks, from replies or pushes', async () => {
+          const ids = (prefix: string, count: number): string[] =>
+            Array.from({ length: count }, (_, index) => `${prefix}${index}`);
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks'
+              ? {
+                  chats: Object.fromEntries(
+                    Array.from({ length: 8 }, (_, index) => [
+                      `chat-${index}`,
+                      liveChat(...ids(`task-${index}-`, 150)),
+                    ]),
+                  ),
+                }
+              : undefined,
+          );
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          const heldTasks = (): number =>
+            Object.entries(useLiveBackgroundTaskStore.getState().byChat)
+              .filter(([key]) => key.startsWith(`${PAIRED_KEY}/`))
+              .reduce((total, [, entry]) => total + entry.liveTasks.length, 0);
+          // Six chats of 150 fit; the seventh and eighth would pass 1,000.
+          expect(pairedMirrorKeys()).toHaveLength(6);
+          expect(heldTasks()).toBe(900);
+          // A push past the budget is refused; what's held stays.
+          pushLive(fake, { chatId: 'chat-x', ...liveChat(...ids('x-', 150)) });
+          expect(pairedMirrorKeys()).not.toContain(pairedChatKey('chat-x'));
+          pushLive(fake, { chatId: 'chat-y', ...liveChat(...ids('y-', 100)) });
+          expect(pairedMirrorKeys()).toContain(pairedChatKey('chat-y'));
+          expect(heldTasks()).toBe(1_000);
+        });
+
+        it("holds no more than 1,000 of its live tasks in a read's pushes either, and none for a chat that ended", async () => {
+          const ids = (prefix: string, count: number): string[] =>
+            Array.from({ length: count }, (_, index) => `${prefix}${index}`);
+          const sortedKeys = (...chatIds: string[]): string[] =>
+            chatIds.map(pairedChatKey).sort();
+          const { fake, next } = lateReplyFake();
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          // Pushes while a read is out pass 1,000 tasks: a second read
+          // emptied the mirror between them, so each push fit there.
+          let reply = next();
+          let read = readPaired();
+          for (let index = 0; index < 6; index += 1)
+            pushLive(fake, {
+              chatId: `chat-d${index}`,
+              ...liveChat(...ids(`d${index}-`, 150)),
+            });
+          await act(async () => {
+            await readPaired();
+          });
+          expect(pairedMirrorKeys()).toEqual([]);
+          for (const chatId of ['chat-e0', 'chat-e1'])
+            pushLive(fake, { chatId, ...liveChat(...ids(`${chatId}-`, 150)) });
+          reply.resolve({ chats: { 'chat-late': liveChat('task-l') } });
+          await act(async () => {
+            await read;
+          });
+          // That read is dropped, and the pushes stand.
+          expect(pairedMirrorKeys().sort()).toEqual(
+            sortedKeys('chat-e0', 'chat-e1'),
+          );
+          // Chats that ended carry no tasks into a read's pushes, whatever
+          // that computer sends with them.
+          reply = next();
+          read = readPaired();
+          for (let index = 0; index < 6; index += 1)
+            pushLive(fake, {
+              chatId: `chat-z${index}`,
+              sessionActive: false,
+              liveTasks: liveChat(...ids(`z${index}-`, 200)).liveTasks,
+            });
+          pushLive(fake, { chatId: 'chat-y', ...liveChat('task-y') });
+          reply.resolve({ chats: { 'chat-late': liveChat('task-l') } });
+          await act(async () => {
+            await read;
+          });
+          expect(pairedMirrorKeys().sort()).toEqual(
+            sortedKeys('chat-late', 'chat-y'),
+          );
+        });
+
+        it('offers no Stop in its transcript, which only its own computer could act on', () => {
+          const target = {
+            projectId: PAIRED_PROJECT,
+            worktreeId: PAIRED_WORKTREE,
+            chatId: qMac('chat-1'),
+          };
+          expect(
+            deriveNativeTaskStopTarget({
+              readOnly: false,
+              target,
+              lockedHarness: 'claude',
+            }),
+          ).toBeNull();
+          // A local task's Stop is unchanged.
+          const local = {
+            projectId: 'proj-local',
+            worktreeId: 'wt-local',
+            chatId: 'chat-1',
+          };
+          expect(
+            deriveNativeTaskStopTarget({
+              readOnly: false,
+              target: local,
+              lockedHarness: 'claude',
+            }),
+          ).toEqual(local);
+        });
+
+        it('offers App Advisor no Stop for its background work, which only its own computer could act on', async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          const fake = activityFake((channel) =>
+            channel === 'activity:list-live-bg-tasks'
+              ? { chats: { 'chat-2': liveChat('task-live') } }
+              : undefined,
+          );
+          await openPairedTask(fake);
+          await act(async () => {
+            await readPaired();
+          });
+          useActivityStore.setState({
+            bgProcesses: {
+              ...previous,
+              [PAIRED_KEY]: [
+                {
+                  ...runningProcess('bg-1', 'task-1', 'pnpm run dev there'),
+                  canStop: true,
+                },
+              ],
+            },
+          });
+          try {
+            const scope = {
+              projectId: PAIRED_PROJECT,
+              worktreeId: PAIRED_WORKTREE,
+            };
+            const listed = await dispatchAppAction({
+              requestId: 'list-paired-background-work',
+              source: 'assistant',
+              action: {
+                type: 'worktree-chat.list_background_processes',
+                ...scope,
+              },
+            });
+            expect(listed).toMatchObject({
+              ok: true,
+              result: {
+                processes: [
+                  { taskId: 'task-1', canStop: false },
+                  { taskId: 'task-live', canStop: false },
+                ],
+              },
+            });
+            for (const [chatId, taskId] of [
+              [qMac('chat-1'), 'task-1'],
+              [qMac('chat-2'), 'task-live'],
+            ]) {
+              const stopped = await dispatchAppAction({
+                requestId: `stop-paired-${taskId}`,
+                source: 'assistant',
+                action: {
+                  type: 'worktree-chat.stop_background_process',
+                  ...scope,
+                  chatId,
+                  taskId,
+                },
+              });
+              expect(stopped).toMatchObject({
+                ok: false,
+                error: { code: 'surface_unavailable' },
+              });
+            }
+          } finally {
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
+
+        it("asks an older computer nothing and says to update it, by this computer's name for it", async () => {
+          const previous = useActivityStore.getState().bgProcesses;
+          const fake = activityFake(() => undefined, OLDER_HOST);
+          await openPairedTask(fake);
+          // Its transcript shows a process, whose status this window can't know.
+          useActivityStore.setState({
+            bgProcesses: {
+              ...previous,
+              [PAIRED_KEY]: [
+                runningProcess('bg-1', 'task-1', 'pnpm run dev there'),
+              ],
+            },
+          });
+          calls.length = 0;
+          const view = await renderActivity();
+          try {
+            expect(view.text()).toContain('agent background processes');
+            expect(view.text()).toContain('update mac to see this here');
+            expect(view.text()).toContain('update needed');
+            // Its name, from its hostname, stays out of session replay.
+            expect(view.masked()).toContain('Mac');
+            expect(view.text()).not.toContain('1 active');
+            expect(activityReads(fake)).toEqual([]);
+            expect(callsNamingThePairedComputer()).toEqual([]);
+            expect(localCallsWithPairedIds).toEqual([]);
+          } finally {
+            view.unmount();
+            useActivityStore.setState({ bgProcesses: previous });
+          }
+        });
       });
     });
 
@@ -18387,6 +20228,1279 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
     });
   });
 
+  describe("a paired chat's plan approval (CAN-8569)", () => {
+    const WITH_PLAN_REVIEW: PairedComputerState = {
+      ...CONNECTED_FULL,
+      capabilities: [
+        ...CONNECTED_FULL.capabilities,
+        'planResolution',
+        'planReview',
+      ],
+    };
+    // The waiting plan as that computer saved it, with a field the card
+    // never needs, and the chat in that computer's Claude Code terminal.
+    const WAITING = {
+      pendingPlanExit: {
+        plan: '# Ship it',
+        source: 'claude',
+        reviewMode: 'manual',
+        hostPath: '/Users/me/.claude/plans/ship.md',
+      },
+      pendingPlanExitRequestId: 'plan-req-1',
+      planMode: true,
+      trackedPlanId: 'plan-1',
+      trackedPlanSource: 'claude',
+      trackedPlanReviewStatus: 'pending',
+      latestRevisionNumber: 2,
+      hasOutstandingProposal: true,
+      interfaceMode: 'claude-code',
+    };
+    // The shared handler names its implementation message by a digest, as
+    // the renderer's Web Crypto does; jsdom has no subtle crypto.
+    beforeAll(() => {
+      if (crypto.subtle === undefined)
+        Object.defineProperty(crypto, 'subtle', {
+          value: jest.requireActual<{ webcrypto: Crypto }>('node:crypto')
+            .webcrypto.subtle,
+          configurable: true,
+        });
+    });
+    const planChannels = new Set(['chat:command', 'tracked-plans:update']);
+    const writes = (fake: FakePairedComputersApi, from = 0): InvokeCall[] =>
+      fake.invokes.slice(from).filter((call) => planChannels.has(call.channel));
+
+    function planHost(options?: {
+      readonly state?: PairedComputerState;
+      readonly onWrite?: (channel: string, args: unknown[]) => unknown;
+      readonly waiting?: Record<string, unknown>;
+      /** A revise turn running on that computer, the plan still waiting. */
+      readonly runningTurn?: string;
+      /** The snapshot's revision, 1 unless a later one is served. */
+      readonly revision?: number;
+    }): FakePairedComputersApi {
+      return makeFakePairedComputersApi({
+        initialState: options?.state ?? WITH_PLAN_REVIEW,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') {
+            const snapshot = makeWireSnapshot({
+              ...(options?.runningTurn === undefined
+                ? {}
+                : { activeTurnUserMessageId: options.runningTurn }),
+              ...(options?.revision === undefined
+                ? {}
+                : { revision: options.revision }),
+            });
+            snapshot.tabsFile.tabs = snapshot.tabsFile.tabs.map((tab) => ({
+              ...tab,
+              ...((options?.waiting ?? WAITING) as Partial<typeof tab>),
+            }));
+            return snapshot;
+          }
+          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          const answered = options?.onWrite?.(channel, args);
+          if (answered !== undefined) return answered;
+          if (channel === 'tracked-plans:update')
+            return {
+              id: 'plan-1',
+              projectId: 'proj-1',
+              worktreeId: 'wt-1',
+              reviewStatus: 'approved',
+            };
+          if (channel === 'chat:command') {
+            const envelope = args[0] as ChatCommandEnvelope;
+            return {
+              commandId: envelope.commandId,
+              revision: 3,
+              outcome: 'applied',
+            };
+          }
+          return undefined;
+        },
+      });
+    }
+
+    async function openWaitingPlan(fake: FakePairedComputersApi): Promise<{
+      readonly key: string;
+      readonly target: {
+        readonly projectId: string;
+        readonly worktreeId: string;
+        readonly chatId: string;
+      };
+      readonly tab: ChatTab | undefined;
+    }> {
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      const opened = await openPairedChatTab();
+      const tab = useChatStore
+        .getState()
+        .worktreeChats[
+          opened.key
+        ]?.tabs.find((entry) => entry.id === opened.target.chatId);
+      return { ...opened, tab };
+    }
+
+    // The tab as ChatInput receives it: the composer projection ChatContent
+    // builds, not the store's tab.
+    const composerView = (
+      tab: ChatTab | undefined,
+    ): ReturnType<typeof toActiveComposerView> | null =>
+      tab === undefined ? null : toActiveComposerView(tab);
+
+    const caps = (
+      announced: readonly string[],
+    ): ReturnType<typeof pairedComputerScopeCapabilities> =>
+      pairedComputerScopeCapabilities(
+        createDesktopCanopyClient().capabilities,
+        announcedPairedComputerScopeOptions((capability) =>
+          announced.includes(capability),
+        ),
+      );
+
+    it('shows the card for a computer that serves planReview, carrying only what it needs and the chat interface mode', async () => {
+      const { target, tab } = await openWaitingPlan(
+        planHost({ waiting: { ...WAITING, interfaceMode: 'canopy' } }),
+      );
+      expect(tab?.pendingPlanExit).toEqual({
+        plan: '# Ship it',
+        source: 'claude',
+        reviewMode: 'manual',
+      });
+      expect(tab?.interfaceMode).toBe('canopy');
+      expect(
+        caps(WITH_PLAN_REVIEW.capabilities).chatWorkflows?.planReview,
+      ).toBe(true);
+      const exit = resolveComposerPendingPlanExit(tab, target, {});
+      expect(exit).toMatchObject({
+        requestId: qMac('plan-req-1'),
+        chatId: target.chatId,
+        source: 'claude',
+      });
+      // Approve offered; Open plan, which reads this computer's plans, never.
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: exit?.source,
+          tab: composerView(tab),
+        }),
+      ).toEqual({ openPlan: false });
+      expect(
+        pairedPlanCard({
+          paired: false,
+          planReview: true,
+          source: 'claude',
+          tab: composerView(tab),
+        }).openPlan,
+      ).toBe(true);
+    });
+
+    it("keeps that computer's interface mode, whatever this computer's Claude Code setting", async () => {
+      const { target, tab } = await openWaitingPlan(planHost());
+      const mode = composerInterfaceMode(
+        target.projectId,
+        tab?.interfaceMode,
+        false,
+      );
+      expect(mode).toBe('claude-code');
+      // So a plan in that computer's terminal chat isn't implemented from here.
+      expect(
+        deriveChatWorkflowCapabilities({
+          resolvedProvider: 'claude',
+          interfaceMode: mode,
+          target: 'worktree',
+          capabilities: caps(WITH_PLAN_REVIEW.capabilities),
+        }).planImplementation,
+      ).toBe(false);
+      // This computer's own chats still follow the setting.
+      expect(composerInterfaceMode('local-project', 'claude-code', false)).toBe(
+        'canopy',
+      );
+    });
+
+    it('keeps Stop and hides the card while a revise turn runs on that computer', async () => {
+      const { key, target, tab } = await openWaitingPlan(
+        planHost({ runningTurn: 'revise-1' }),
+      );
+      // The exit still resolves from the tab; the turn is running.
+      expect(resolveComposerPendingPlanExit(tab, target, {})).not.toBeNull();
+      const activity = composerTurnActivity(
+        { status: tab?.status ?? 'idle', sendingLease: tab?.sendingLease },
+        useChatStore.getState().runtimeByChatId[target.chatId],
+        Date.now(),
+      );
+      expect(activity).toBe('active');
+      // The composer reads the card's decision: hidden, so Stop stays.
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: 'claude',
+          turnActive: activity !== 'idle',
+          tab: composerView(tab),
+        }),
+      ).toMatchObject({ hidden: true });
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    });
+
+    it("offers no approval in that computer's terminal-backed chat, whose implementation can't start from here", async () => {
+      for (const interfaceMode of ['claude-code', 'auto'] as const) {
+        const { target, tab } = await openWaitingPlan(
+          planHost({ waiting: { ...WAITING, interfaceMode } }),
+        );
+        const exit = resolveComposerPendingPlanExit(tab, target, {});
+        expect(exit?.source).toBe('claude');
+        expect(
+          pairedPlanCard({
+            paired: true,
+            planReview: true,
+            source: exit?.source,
+            tab: composerView(tab),
+          }).readOnlyHint,
+        ).toBe('Approve on the paired computer.');
+        await setOneWindowSwitchForTest(false, undefined);
+        closePairedComputerChats();
+        useChatStore.setState({ worktreeChats: {} });
+      }
+    });
+
+    it('offers Approve on a Codex plan only where that computer holds its revision to a new proposal, and never on Cursor or Antigravity (CAN-8901)', async () => {
+      // What each computer announces: an older one has planReview alone.
+      const revises = (announced: readonly string[]): boolean =>
+        caps(announced).chatWorkflows?.revisionRequiresProposal === true;
+      const older = WITH_PLAN_REVIEW.capabilities;
+      const current = [...older, 'planRevise'];
+      expect(revises(older)).toBe(false);
+      expect(revises(current)).toBe(true);
+      for (const [source, approvableOnOlder, approvableOnCurrent] of [
+        ['claude', true, true],
+        ['ollama', true, true],
+        ['codex', false, true],
+        ['cursor', false, false],
+        ['antigravity', false, false],
+      ] as const) {
+        const { tab } = await openWaitingPlan(
+          planHost({
+            waiting: {
+              ...WAITING,
+              interfaceMode: 'canopy',
+              pendingPlanExit: { plan: '# Ship it', source },
+              trackedPlanSource: source,
+            },
+          }),
+        );
+        for (const [announced, approvable] of [
+          [older, approvableOnOlder],
+          [current, approvableOnCurrent],
+        ] as const) {
+          const card = pairedPlanCard({
+            paired: true,
+            planReview: true,
+            revisionRequiresProposal: revises(announced),
+            source,
+            tab: composerView(tab),
+          });
+          expect([source, announced.length, card.readOnlyHint]).toEqual([
+            source,
+            announced.length,
+            approvable ? undefined : 'Approve on the paired computer.',
+          ]);
+        }
+        await setOneWindowSwitchForTest(false, undefined);
+        closePairedComputerChats();
+        useChatStore.setState({ worktreeChats: {} });
+      }
+    });
+
+    it('offers no approval in a chat that now runs on Cursor, which that computer refuses to implement in (CAN-8901)', async () => {
+      for (const source of ['codex', 'claude'] as const) {
+        for (const route of [
+          { providerType: 'cursor' },
+          { executionHarness: 'cursor' },
+        ]) {
+          const { tab } = await openWaitingPlan(
+            planHost({
+              waiting: {
+                ...WAITING,
+                interfaceMode: 'canopy',
+                pendingPlanExit: { plan: '# Ship it', source },
+                trackedPlanSource: source,
+                ...route,
+              },
+            }),
+          );
+          expect([
+            source,
+            route,
+            pairedPlanCard({
+              paired: true,
+              planReview: true,
+              revisionRequiresProposal: true,
+              source,
+              tab: composerView(tab),
+            }).readOnlyHint,
+          ]).toEqual([source, route, 'Approve on the paired computer.']);
+          await setOneWindowSwitchForTest(false, undefined);
+          closePairedComputerChats();
+          useChatStore.setState({ worktreeChats: {} });
+        }
+      }
+    });
+
+    it("offers no approval while that computer's chat holds queued input, which it would send first", async () => {
+      const fake = planHost({
+        waiting: { ...WAITING, interfaceMode: 'canopy' },
+      });
+      const { target, tab } = await openWaitingPlan(fake);
+      const card = (): ReturnType<typeof pairedPlanCard> =>
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: 'claude',
+          tab: composerView(tab),
+          queuedInput: holdsQueuedInput(
+            useChatStore.getState().runtimeByChatId[target.chatId],
+          ),
+        });
+      // Nothing queued there: Approve is offered.
+      expect(card()).toEqual({ openPlan: false });
+      // A message queued on that computer, pushed as the window's chat
+      // subscription applies it.
+      const stop = pairedComputerChatBackend().chat.onStateChanged((event) =>
+        useChatStore.getState().handleChatStateChanged(event),
+      );
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:state-changed',
+        args: [
+          {
+            schemaVersion: 1,
+            eventId: 'ev-plan-queued',
+            occurredAt: '2026-12-01T10:01:00Z',
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            baseRevision: 1,
+            revision: 2,
+            changes: [
+              {
+                type: 'runtime.patched',
+                chatId: 'chat-1',
+                runtime: { status: 'queued', queuedMessageIds: ['queued-1'] },
+              },
+            ],
+          },
+        ],
+      });
+      await settle(
+        () =>
+          useChatStore.getState().runtimeByChatId[target.chatId]?.status ===
+          'queued',
+      );
+      stop();
+      expect(card().readOnlyHint).toBe('Approve on the paired computer.');
+      // A send that computer is still admitting: its row is queued before its
+      // status or queued IDs change.
+      expect(
+        holdsQueuedInput({
+          status: 'idle',
+          queuedMessageIds: [],
+          queuedMessages: [
+            {
+              id: 'admitting-1',
+              origin: 'desktop',
+              enqueuedAtMs: 1_700_000_001_000,
+              admitting: true,
+              request: {
+                projectId: 'proj-1',
+                worktreeId: 'wt-1',
+                chatId: 'chat-1',
+                userMessageId: 'admitting-1-message',
+                text: 'One more thing',
+              },
+            },
+          ],
+        }),
+      ).toBe(true);
+      expect(holdsQueuedInput({ status: 'idle', queuedMessageIds: [] })).toBe(
+        false,
+      );
+    });
+
+    it("approves only the paired chat the card shows, never this computer's request of the same ID", async () => {
+      const fake = planHost({
+        waiting: { ...WAITING, interfaceMode: 'canopy' },
+      });
+      const { target, tab } = await openWaitingPlan(fake);
+      const requestId = tab?.pendingPlanExitRequestId ?? '';
+      // This computer has a live plan request with the same ID.
+      useChatStore.setState((state) => ({
+        pendingPlanExits: {
+          ...state.pendingPlanExits,
+          [requestId]: {
+            requestId,
+            projectId: 'local-project',
+            worktreeId: 'local-worktree',
+            chatId: 'local-chat',
+            source: 'claude',
+            toolInput: {},
+          },
+        },
+        worktreeChats: {
+          ...state.worktreeChats,
+          'local-project/local-worktree': {
+            tabs: [
+              {
+                ...(tab as ChatTab),
+                id: 'local-chat',
+                pendingPlanExitRequestId: requestId,
+              },
+            ],
+            activeTabId: 'local-chat',
+          },
+        },
+      }));
+      try {
+        const shown = {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+        };
+        // Without the card's chat the ID resolves to this computer's request;
+        // with it, to nothing.
+        expect(
+          getPlanExitTarget(requestId, useChatStore.getState())?.projectId,
+        ).toBe('local-project');
+        expect(
+          getPlanExitTarget(requestId, useChatStore.getState(), shown),
+        ).toBeNull();
+        await act(async () => {
+          await useChatStore.getState().approvePlanExit(requestId, shown);
+        });
+        // Nothing approved here or there.
+        expect(
+          useChatStore.getState().pendingPlanExits[requestId],
+        ).toBeDefined();
+        expect(writes(fake)).toEqual([]);
+        expect(localCallsWithPairedIds).toEqual([]);
+      } finally {
+        // Later cases approve this ID with no chat named.
+        useChatStore.setState((state) => {
+          const pendingPlanExits = { ...state.pendingPlanExits };
+          delete pendingPlanExits[requestId];
+          const worktreeChats = { ...state.worktreeChats };
+          delete worktreeChats['local-project/local-worktree'];
+          return { pendingPlanExits, worktreeChats };
+        });
+      }
+    });
+
+    it('offers no approval for a plan source the shared approval refuses, such as Antigravity', async () => {
+      const { target, tab } = await openWaitingPlan(
+        planHost({
+          waiting: {
+            ...WAITING,
+            pendingPlanExit: { plan: '# Ship it', source: 'antigravity' },
+            trackedPlanSource: 'antigravity',
+          },
+        }),
+      );
+      const exit = resolveComposerPendingPlanExit(tab, target, {});
+      expect(exit?.source).toBe('antigravity');
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: exit?.source,
+          tab: composerView(tab),
+        }).readOnlyHint,
+      ).toBe('Approve on the paired computer.');
+    });
+
+    it('offers no approval until the plan request, tracked plan and revision have arrived', async () => {
+      for (const missing of [
+        'pendingPlanExitRequestId',
+        'trackedPlanId',
+        'latestRevisionNumber',
+      ] as const) {
+        const waiting: Record<string, unknown> = { ...WAITING };
+        delete waiting[missing];
+        const { target, tab } = await openWaitingPlan(planHost({ waiting }));
+        const exit = resolveComposerPendingPlanExit(tab, target, {});
+        expect(exit?.source).toBe('claude');
+        expect(
+          pairedPlanCard({
+            paired: true,
+            planReview: true,
+            source: exit?.source,
+            tab: composerView(tab),
+          }).readOnlyHint,
+        ).toBe('Approve on the paired computer.');
+        await setOneWindowSwitchForTest(false, undefined);
+        closePairedComputerChats();
+        useChatStore.setState({ worktreeChats: {} });
+      }
+    });
+
+    it('lets an open question be answered while a read-only plan card waits', async () => {
+      const { tab } = await openWaitingPlan(
+        planHost({ state: CONNECTED_FULL }),
+      );
+      const planReadOnlyHint = pairedPlanCard({
+        paired: true,
+        planReview: false,
+        source: 'claude',
+        tab: composerView(tab),
+      }).readOnlyHint;
+      expect(planReadOnlyHint).toBe('Approve on the paired computer.');
+      // A question asks before a plan: it keeps its send and its answer.
+      expect(
+        readOnlyPlanHoldsComposer({
+          planCardOpen: true,
+          questionPromptOpen: true,
+          planReadOnlyHint,
+        }),
+      ).toBe(false);
+      // With no question open, the read-only card takes no note.
+      expect(
+        readOnlyPlanHoldsComposer({
+          planCardOpen: true,
+          questionPromptOpen: false,
+          planReadOnlyHint,
+        }),
+      ).toBe(true);
+    });
+
+    it('offers no approval for a restored plan whose own source is missing', async () => {
+      const { target, tab } = await openWaitingPlan(
+        planHost({
+          waiting: { ...WAITING, pendingPlanExit: { plan: '# Ship it' } },
+        }),
+      );
+      // The composer reads it as Claude's; the shared approval refuses it.
+      const exit = resolveComposerPendingPlanExit(tab, target, {});
+      expect(exit?.source).toBe('claude');
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: exit?.source,
+          tab: composerView(tab),
+        }).readOnlyHint,
+      ).toBe('Approve on the paired computer.');
+    });
+
+    it('offers no approval for an OpenCode plan, a plan out of plan mode, or a tracked plan of another source, nor without send', async () => {
+      for (const { source, waiting } of [
+        // OpenCode approves through its own atomic send (CAN-8661).
+        {
+          source: 'opencode',
+          waiting: {
+            pendingPlanExit: { plan: '# Ship it', source: 'opencode' },
+            trackedPlanSource: 'opencode',
+          },
+        },
+        { source: 'claude', waiting: { planMode: false } },
+        { source: 'claude', waiting: { trackedPlanSource: 'codex' } },
+      ]) {
+        const { tab } = await openWaitingPlan(
+          planHost({ waiting: { ...WAITING, ...waiting } }),
+        );
+        expect(
+          pairedPlanCard({
+            paired: true,
+            planReview: true,
+            source,
+            tab: composerView(tab),
+          }).readOnlyHint,
+        ).toBe('Approve on the paired computer.');
+        await setOneWindowSwitchForTest(false, undefined);
+        closePairedComputerChats();
+        useChatStore.setState({ worktreeChats: {} });
+      }
+      // planReview approves only with send, which carries the approval's
+      // implementation turn.
+      expect(
+        caps(
+          WITH_PLAN_REVIEW.capabilities.filter(
+            (capability) => capability !== 'send',
+          ),
+        ).chatWorkflows?.planReview,
+      ).toBe(false);
+    });
+
+    it("offers no approval for a Claude plan whose tracked plan wasn't saved", async () => {
+      for (const unsaved of [
+        { trackedPlanId: undefined, trackedPlanSource: undefined },
+        { trackedPlanReviewStatus: 'approved' },
+      ]) {
+        const { target, tab } = await openWaitingPlan(
+          planHost({ waiting: { ...WAITING, ...unsaved } }),
+        );
+        const exit = resolveComposerPendingPlanExit(tab, target, {});
+        expect(exit).not.toBeNull();
+        expect(
+          pairedPlanCard({
+            paired: true,
+            planReview: true,
+            source: exit?.source,
+            tab: composerView(tab),
+          }).readOnlyHint,
+        ).toBe('Approve on the paired computer.');
+        await setOneWindowSwitchForTest(false, undefined);
+        closePairedComputerChats();
+        useChatStore.setState({ worktreeChats: {} });
+      }
+    });
+
+    it('shows a read-only card with no answers for a computer that predates planReview, and sends nothing', async () => {
+      const fake = planHost({ state: CONNECTED_FULL });
+      const { tab } = await openWaitingPlan(fake);
+      expect(caps(CONNECTED_FULL.capabilities).chatWorkflows?.planReview).toBe(
+        false,
+      );
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: false,
+          source: 'claude',
+          tab: composerView(tab),
+        }),
+      ).toEqual({
+        readOnlyHint: 'Approve on the paired computer.',
+        openPlan: false,
+      });
+      // An OpenCode plan's atomic approval isn't sent from here either
+      // (CAN-8661).
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: 'opencode',
+          tab: composerView(tab),
+        }).readOnlyHint,
+      ).toBeDefined();
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      expect(writes(fake)).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+
+      // The card as the composer mounts it read-only: the notice, Copy and
+      // close, and no revise row, since a note can't be sent from here.
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      act(() => {
+        root.render(
+          createElement(PlanApprovalPrompt, {
+            options: [],
+            readOnlyHint: 'Approve on the paired computer.',
+            planCopy: { status: 'ready', markdown: '# Ship it' },
+            onClose: (): void => undefined,
+            // The composer's editor, which the text row would hold.
+            children: createElement('textarea', { 'aria-label': 'Message' }),
+          }),
+        );
+      });
+      try {
+        const card = container.querySelector(
+          '[data-testid="chat-plan-approval"]',
+        );
+        expect(
+          card?.querySelector('[data-testid="chat-plan-approval-notice"]')
+            ?.textContent,
+        ).toContain('Approve on the paired computer.');
+        expect(
+          card?.querySelector('[data-testid="chat-plan-approval-close"]'),
+        ).not.toBeNull();
+        expect(
+          card?.querySelector('[data-testid="chat-plan-copy"]'),
+        ).not.toBeNull();
+        expect(card?.querySelector('textarea, [role="textbox"]')).toBeNull();
+        expect(
+          card?.querySelector('[data-testid="composer-prompt-pen"]'),
+        ).toBeNull();
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+      }
+    });
+
+    it('drops a superseded approval that fails late, leaving the later approval that started the work', async () => {
+      // That computer's plan, revised while the first approval waits.
+      const waiting = { ...WAITING };
+      let rejectFirst: ((error: Error) => void) | undefined;
+      let commands = 0;
+      const fake = planHost({
+        waiting,
+        onWrite: (channel) => {
+          if (channel !== 'chat:command') return undefined;
+          commands += 1;
+          // Attempt 1's resolution patch stays open until released.
+          if (commands > 1) return undefined;
+          return new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        },
+      });
+      const { key, target, tab } = await openWaitingPlan(fake);
+      let first: Promise<void> | undefined;
+      act(() => {
+        first = useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      for (let turn = 0; turn < 40 && rejectFirst === undefined; turn += 1)
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        });
+      expect(rejectFirst).toBeDefined();
+      try {
+        // A newer request arrives, here and there, and attempt 2 approves it.
+        waiting.pendingPlanExitRequestId = 'plan-req-2';
+        useChatStore.setState((state) => {
+          const scope = state.worktreeChats[key];
+          if (scope === undefined) return state;
+          return {
+            worktreeChats: {
+              ...state.worktreeChats,
+              [key]: {
+                ...scope,
+                tabs: scope.tabs.map((entry) =>
+                  entry.id === target.chatId
+                    ? { ...entry, pendingPlanExitRequestId: qMac('plan-req-2') }
+                    : entry,
+                ),
+              },
+            },
+          };
+        });
+        const before = fake.invokes.length;
+        await act(async () => {
+          await useChatStore.getState().approvePlanExit(qMac('plan-req-2'));
+        });
+        // Attempt 2 started the work.
+        expect(writes(fake, before).map((call) => call.channel)).toEqual([
+          'chat:command',
+          'tracked-plans:update',
+          'chat:command',
+        ]);
+        expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+        // Attempt 1 now fails; it says nothing over attempt 2's outcome.
+        await act(async () => {
+          rejectFirst?.(new Error('The paired call failed.'));
+          await first;
+        });
+        expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+      } finally {
+        // Attempt 1's call is held open on purpose: release it even when an
+        // assertion fails, so no later test joins its approval in flight.
+        await act(async () => {
+          rejectFirst?.(new Error('The paired call failed.'));
+          await first?.catch(() => undefined);
+        });
+      }
+    });
+
+    it('clears Work not started once a new turn runs on that chat', async () => {
+      const fake = planHost({
+        // The plan's approval doesn't come back approved: nothing starts.
+        onWrite: (channel) =>
+          channel === 'tracked-plans:update'
+            ? { id: 'plan-1', reviewStatus: 'pending' }
+            : undefined,
+      });
+      const { key, tab } = await openWaitingPlan(fake);
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      expect(useChatStore.getState().chatStateNotices[key]?.title).toBe(
+        'Work not started',
+      );
+      // That computer starts a turn on the chat (a send from there or here),
+      // pushed as the window's chat subscription applies it.
+      const stop = pairedComputerChatBackend().chat.onStateChanged((event) =>
+        useChatStore.getState().handleChatStateChanged(event),
+      );
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:state-changed',
+        args: [
+          {
+            schemaVersion: 1,
+            eventId: 'ev-plan-turn',
+            occurredAt: '2026-12-01T10:01:00Z',
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            baseRevision: 1,
+            revision: 2,
+            changes: [
+              {
+                type: 'runtime.patched',
+                chatId: 'chat-1',
+                runtime: {
+                  status: 'streaming',
+                  activeTurn: {
+                    userMessageId: 'user-started-1',
+                    startedAt: 1_700_000_000_900,
+                  },
+                  queuedMessageIds: [],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      await settle(
+        () =>
+          useChatStore.getState().runtimeByChatId[tab?.id ?? '']?.status ===
+          'streaming',
+      );
+      stop();
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    });
+
+    it("says nothing when the approval's send fails after that computer has started the turn", async () => {
+      let rejectSend: ((error: Error) => void) | undefined;
+      let commands = 0;
+      const fake = planHost({
+        onWrite: (channel) => {
+          if (channel !== 'chat:command') return undefined;
+          commands += 1;
+          // The implementation send stays open until released.
+          if (commands < 2) return undefined;
+          return new Promise((_resolve, reject) => {
+            rejectSend = reject;
+          });
+        },
+      });
+      const { key, tab } = await openWaitingPlan(fake);
+      let approval: Promise<void> | undefined;
+      act(() => {
+        approval = useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      await settle(() => rejectSend !== undefined);
+      // The send reached that computer and its turn runs, but the reply is
+      // lost: the window hears of the turn first.
+      const stop = pairedComputerChatBackend().chat.onStateChanged((event) =>
+        useChatStore.getState().handleChatStateChanged(event),
+      );
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:state-changed',
+        args: [
+          {
+            schemaVersion: 1,
+            eventId: 'ev-plan-turn-late',
+            occurredAt: '2026-12-01T10:01:00Z',
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            baseRevision: 1,
+            revision: 2,
+            changes: [
+              {
+                type: 'runtime.patched',
+                chatId: 'chat-1',
+                runtime: {
+                  status: 'streaming',
+                  activeTurn: {
+                    userMessageId: 'user-started-1',
+                    startedAt: 1_700_000_000_900,
+                  },
+                  queuedMessageIds: [],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      await settle(
+        () =>
+          useChatStore.getState().runtimeByChatId[tab?.id ?? '']?.status ===
+          'streaming',
+      );
+      stop();
+      await act(async () => {
+        rejectSend?.(new Error('The paired call failed.'));
+        await approval;
+      });
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    });
+
+    it('clears Work not started when a refreshed snapshot shows the turn running there', async () => {
+      const options: {
+        runningTurn?: string;
+        revision?: number;
+        onWrite: (channel: string) => unknown;
+      } = {
+        // The plan's approval doesn't come back approved: nothing starts.
+        onWrite: (channel) =>
+          channel === 'tracked-plans:update'
+            ? { id: 'plan-1', reviewStatus: 'pending' }
+            : undefined,
+      };
+      const fake = planHost(options);
+      const { key, target } = await openWaitingPlan(fake);
+      const tabId = target.chatId;
+      await act(async () => {
+        await useChatStore.getState().approvePlanExit(qMac('plan-req-1'));
+      });
+      expect(useChatStore.getState().chatStateNotices[key]?.title).toBe(
+        'Work not started',
+      );
+      // A reconnect's snapshot of that computer shows a turn running there.
+      options.runningTurn = 'user-started-1';
+      options.revision = 2;
+      act(() => {
+        useChatStore
+          .getState()
+          .recoverChatScopeAfterReconnect(target.projectId, target.worktreeId);
+      });
+      await settle(
+        () =>
+          useChatStore.getState().runtimeByChatId[tabId]?.activeTurn !==
+          undefined,
+      );
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    });
+
+    it('clears a failed approval notice once a retry starts the work, and keeps others', async () => {
+      let answer: 'conflict' | 'applied' = 'conflict';
+      const fake = planHost({
+        onWrite: (channel, args) =>
+          channel === 'chat:command' && answer === 'conflict'
+            ? {
+                commandId: (args[0] as ChatCommandEnvelope).commandId,
+                revision: 3,
+                outcome: 'conflict',
+              }
+            : undefined,
+      });
+      const { key, tab } = await openWaitingPlan(fake);
+      const approve = (): Promise<void> =>
+        act(async () => {
+          await useChatStore
+            .getState()
+            .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+        });
+      await approve();
+      expect(useChatStore.getState().chatStateNotices[key]?.title).toBe(
+        'Plan not approved',
+      );
+      answer = 'applied';
+      await approve();
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+      // Another notice on the chat stays through a later approval.
+      const other = {
+        kind: 'command_failed' as const,
+        title: 'Model not changed',
+        message: 'That computer refused it.',
+        chatId: tab?.id,
+      };
+      useChatStore.setState((state) => ({
+        chatStateNotices: { ...state.chatStateNotices, [key]: other },
+      }));
+      await approve();
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual(other);
+    });
+
+    it('approves on that computer with the three fenced calls in order, and none on this one', async () => {
+      const fake = planHost();
+      const { key, tab } = await openWaitingPlan(fake);
+      const before = fake.invokes.length;
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      const sent = fake.invokes.slice(before);
+      expect(sent.map((call) => call.channel)).toEqual([
+        'chat:get-state',
+        'chat:command',
+        'tracked-plans:update',
+        'chat:command',
+      ]);
+      expect(
+        (sent[1]?.args[0] as ChatCommandEnvelope | undefined)?.command,
+      ).toMatchObject({
+        type: 'chat.patch_tab_settings',
+        expectedPendingPlanExitRequestId: 'plan-req-1',
+      });
+      expect(sent[2]?.args[0]).toMatchObject({
+        planId: 'plan-1',
+        reviewStatus: 'approved',
+      });
+      expect(
+        (sent[3]?.args[0] as ChatCommandEnvelope | undefined)?.command,
+      ).toMatchObject({
+        type: 'chat.send_message',
+        text: 'Approved',
+        trackedPlanImplementation: { planId: 'plan-1', revisionNumber: 2 },
+      });
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('keeps a paired plan apart from a local plan with the same request id, and sends that computer its own ids (CAN-8739)', async () => {
+      const fake = planHost({
+        waiting: { ...WAITING, interfaceMode: 'canopy' },
+      });
+      const { key, tab } = await openWaitingPlan(fake);
+      // The paired chat's request and tracked plan are scoped to its computer.
+      expect(tab).toMatchObject({
+        pendingPlanExitRequestId: qMac('plan-req-1'),
+        trackedPlanId: qMac('plan-1'),
+      });
+      // Its card still offers Approve: that computer's own ids fit the
+      // approval. Ids from two computers, or unscoped ones, don't.
+      const card = (ids: Partial<ChatTab>): ReturnType<typeof pairedPlanCard> =>
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: 'claude',
+          tab: composerView(tab === undefined ? undefined : { ...tab, ...ids }),
+        });
+      expect(card({})).toEqual({ openPlan: false });
+      expect(card({ trackedPlanId: qLinux('plan-1') }).readOnlyHint).toBe(
+        'Approve on the paired computer.',
+      );
+      expect(
+        card({
+          pendingPlanExitRequestId: 'plan-req-1',
+          trackedPlanId: 'plan-1',
+        }).readOnlyHint,
+      ).toBe('Approve on the paired computer.');
+      // A local chat waits on a plan whose request id is the same raw text.
+      const localKey = 'local-project/local-wt';
+      if (tab === undefined) throw new Error('Expected the paired chat.');
+      const localTab: ChatTab = {
+        ...tab,
+        id: 'local-chat',
+        title: 'Local',
+        messages: [],
+        pendingPlanExit: { plan: '# Ship it', source: 'claude' },
+        pendingPlanExitRequestId: 'plan-req-1',
+        trackedPlanId: undefined,
+        trackedPlanSource: undefined,
+        trackedPlanReviewStatus: undefined,
+      };
+      act(() => {
+        useChatStore.setState((state) => ({
+          worktreeChats: {
+            ...state.worktreeChats,
+            [localKey]: {
+              ...state.worktreeChats[key],
+              activeTabId: 'local-chat',
+              tabs: [localTab],
+            },
+          },
+        }));
+      });
+      // Each plan's approval finds its own chat.
+      expect(
+        getPlanExitTarget('plan-req-1', useChatStore.getState()),
+      ).toMatchObject({ key: localKey, targetChatId: 'local-chat' });
+      expect(
+        getPlanExitTarget(qMac('plan-req-1'), useChatStore.getState()),
+      ).toMatchObject({ key, targetChatId: tab?.id });
+      // The Feed lists the local plan by its own id.
+      const live = createDesktopLedgerLiveStateSource({
+        chatStore: {
+          getState: (): LedgerLiveChatState => useChatStore.getState(),
+          subscribe: (): (() => void) => (): void => undefined,
+        },
+      });
+      expect(
+        live
+          .getSnapshot({})
+          .waits.filter((entry) => entry.kind === 'plan')
+          .map((entry) => [entry.chatId, entry.id]),
+      ).toEqual([['local-chat', 'plan-req-1']]);
+
+      // Approving the paired plan sends that computer its own ids.
+      const before = fake.invokes.length;
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      const sent = fake.invokes.slice(before);
+      expect(
+        (sent[1]?.args[0] as ChatCommandEnvelope | undefined)?.command,
+      ).toMatchObject({
+        type: 'chat.patch_tab_settings',
+        expectedPendingPlanExitRequestId: 'plan-req-1',
+      });
+      expect(sent[2]?.args[0]).toMatchObject({ planId: 'plan-1' });
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+      // The local plan is left waiting.
+      expect(
+        useChatStore.getState().worktreeChats[localKey]?.tabs[0],
+      ).toMatchObject({ pendingPlanExitRequestId: 'plan-req-1' });
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it("still opens a paired chat whose tracked plan id can't be scoped, and offers no Approve for it (CAN-8739)", async () => {
+      // An imported plan's id holds a `/`, which no scope can carry.
+      const { tab } = await openWaitingPlan(
+        planHost({
+          waiting: {
+            ...WAITING,
+            interfaceMode: 'canopy',
+            trackedPlanId: 'imported/roadmap',
+          },
+        }),
+      );
+      expect(tab?.pendingPlanExit).toMatchObject({ plan: '# Ship it' });
+      expect(tab?.pendingPlanExitRequestId).toBe(qMac('plan-req-1'));
+      expect(tab?.trackedPlanId).toBeUndefined();
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: true,
+          source: 'claude',
+          tab: composerView(tab),
+        }).readOnlyHint,
+      ).toBe('Approve on the paired computer.');
+    });
+
+    it("says why when that computer answers conflict, in web Remote Control's words, and starts nothing", async () => {
+      const fake = planHost({
+        onWrite: (channel, args) =>
+          channel === 'chat:command'
+            ? {
+                commandId: (args[0] as ChatCommandEnvelope).commandId,
+                revision: 3,
+                outcome: 'conflict',
+              }
+            : undefined,
+      });
+      const { key, target, tab } = await openWaitingPlan(fake);
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'command_failed',
+        title: 'Plan not approved',
+        message: new PlanApprovalOutcomeError('conflict').message,
+        chatId: target.chatId,
+      });
+      expect(writes(fake).map((call) => call.channel)).toEqual([
+        'chat:command',
+      ]);
+    });
+
+    it("says the plan changed when that computer refuses the approval's plan write, and starts nothing (CAN-8569 part 3b-1)", async () => {
+      // A plan that moved on since the read: the host refuses the bound
+      // write. Its curated advice crosses the session without its resource,
+      // and main carries it as the paired session's refresh (CAN-8603).
+      const refusal = `Error invoking remote method 'remote-control:computer-invoke': RpcRemoteError: Something went wrong.`;
+      const fake = planHost({
+        onWrite: (channel) => {
+          if (channel === 'tracked-plans:update') throw new Error(refusal);
+          return undefined;
+        },
+      });
+      // What preload's lookup holds for that rejection.
+      // Set, not defined, so later cases can stub it in turn.
+      const previous: unknown = Reflect.get(window, 'appErrors');
+      Reflect.set(window, 'appErrors', {
+        resolve: (): undefined => undefined,
+        resolveOperationFailure: (message: string): unknown =>
+          message === refusal
+            ? {
+                status: 'conflict',
+                retry: {
+                  kind: 'after_refresh',
+                  resource: PAIRED_SESSION_REFRESH_RESOURCE,
+                },
+                effects: 'unknown',
+              }
+            : undefined,
+      });
+      try {
+        const { key, target, tab } = await openWaitingPlan(fake);
+        await act(async () => {
+          await useChatStore
+            .getState()
+            .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+        });
+        expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+          kind: 'command_failed',
+          title: 'Plan not approved',
+          message: new PlanApprovalOutcomeError('conflict').message,
+          chatId: target.chatId,
+        });
+        // The decision and the refused write; no implementation send.
+        expect(writes(fake).map((call) => call.channel)).toEqual([
+          'chat:command',
+          'tracked-plans:update',
+        ]);
+      } finally {
+        Reflect.set(window, 'appErrors', previous);
+      }
+    });
+
+    it('sends nothing further once another account signs in mid-approval', async () => {
+      const fake = planHost({
+        onWrite: (channel) => {
+          if (channel === 'chat:command')
+            announceCanopyCloudAccountChanged('identity');
+          return undefined;
+        },
+      });
+      const { key, tab } = await openWaitingPlan(fake);
+      const before = fake.invokes.length;
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .approvePlanExit(tab?.pendingPlanExitRequestId ?? '');
+      });
+      expect(writes(fake, before).map((call) => call.channel)).toEqual([
+        'chat:command',
+      ]);
+      expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    });
+
+    it('revises with a text-only send to that computer, which clears the plan when it commits', async () => {
+      const fake = planHost();
+      const { target } = await openWaitingPlan(fake);
+      const before = fake.invokes.length;
+      await act(async () => {
+        await useChatStore
+          .getState()
+          .sendMessage('Split step 2', undefined, target, undefined, {
+            pairedFence: fenceFor(target.projectId),
+          });
+      });
+      const commands = writes(fake, before).map(
+        (call) => (call.args[0] as ChatCommandEnvelope).command,
+      );
+      // Only the text: no plan link, so the host takes it under send.
+      expect(commands).toHaveLength(1);
+      expect(Object.keys(commands[0] ?? {}).sort()).toEqual([
+        'chatId',
+        'text',
+        'type',
+        'userMessageId',
+      ]);
+      expect(commands[0]).toMatchObject({
+        type: 'chat.send_message',
+        text: 'Split step 2',
+      });
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+  });
+
   describe("a paired chat's waiting plan, read-only (CAN-8569)", () => {
     // Every one-window capability this release announces, planResolution
     // included: approving from here waits for part 3's planReview.
@@ -18473,7 +21587,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       });
       expect(tab?.interfaceMode).toBe('claude-code');
       expect(resolveComposerPendingPlanExit(tab, target, {})).toMatchObject({
-        requestId: 'plan-req-1',
+        requestId: qMac('plan-req-1'),
         chatId: target.chatId,
         source: 'claude',
       });
@@ -18488,11 +21602,25 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
           ),
         ).chatWorkflows?.planReview,
       ).toBe(false);
-      expect(pairedPlanCard({ paired: true })).toEqual({
+      expect(
+        pairedPlanCard({
+          paired: true,
+          planReview: false,
+          source: undefined,
+          tab: undefined,
+        }),
+      ).toEqual({
         readOnlyHint: 'Approve on the paired computer.',
         openPlan: false,
       });
-      expect(pairedPlanCard({ paired: false }).openPlan).toBe(true);
+      expect(
+        pairedPlanCard({
+          paired: false,
+          planReview: false,
+          source: undefined,
+          tab: undefined,
+        }).openPlan,
+      ).toBe(true);
     });
 
     it('keeps Stop and hides the card while a turn runs on that computer', async () => {
@@ -18509,13 +21637,24 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       expect(activity).toBe('active');
       // The composer reads the card's decision: hidden, so Stop stays.
       expect(
-        pairedPlanCard({ paired: true, turnActive: activity !== 'idle' }),
+        pairedPlanCard({
+          paired: true,
+          planReview: false,
+          source: undefined,
+          tab: undefined,
+          turnActive: activity !== 'idle',
+        }),
       ).toMatchObject({ hidden: true });
       expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
     });
 
     it('lets an open question be answered while the read-only plan card waits', () => {
-      const planReadOnlyHint = pairedPlanCard({ paired: true }).readOnlyHint;
+      const planReadOnlyHint = pairedPlanCard({
+        paired: true,
+        planReview: false,
+        source: undefined,
+        tab: undefined,
+      }).readOnlyHint;
       // A question asks before a plan: it keeps its send and its answer.
       expect(
         readOnlyPlanHoldsComposer({
@@ -18595,7 +21734,7 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       });
       const wait: LedgerLiveWait = {
         kind: 'plan',
-        id: 'plan-req-1',
+        id: qMac('plan-req-1'),
         ...target,
         actorId: null,
         title: 'Ship it',
@@ -19517,6 +22656,1616 @@ describe("Opening a paired computer's task in the main window (CAN-8042)", () =>
       );
       expect(localCallsWithPairedIds).toEqual([]);
       useChatStore.getState().releaseChatScopeRevisioned('proj-1', 'wt-1');
+    });
+  });
+
+  describe("a paired chat's delivery list (CAN-8532)", () => {
+    const WITH_DELIVERY: PairedComputerState = {
+      ...CONNECTED_FULL,
+      capabilities: [...CONNECTED_FULL.capabilities, 'deliveryActions'],
+    };
+    const scope = { projectId: qMac('proj-1'), worktreeId: qMac('wt-1') };
+    const target = { ...scope, chatId: qMac('chat-1') };
+    const local = { projectId: 'proj-1', worktreeId: 'wt-1' };
+    const request = (
+      userMessageId: string,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      ...local,
+      chatId: 'chat-1',
+      userMessageId,
+      text: 'Sent there',
+      ...extra,
+    });
+    // That computer's ledger: a cancelled agent message with an attachment
+    // and hidden context, and a delegation's delivery to this chat.
+    const LEDGER = {
+      version: 1,
+      epoch: 3,
+      rows: [
+        {
+          id: 'row-1',
+          revision: 2,
+          createdAt: 1_700_000_000_000,
+          state: 'cancelled',
+          text: 'Sent there',
+          settingsKey: '["claude-remote-only"]',
+          origin: 'desktop',
+          currentAttemptId: 'attempt-1',
+          queueIntent: { commandId: 'queue-1', remote: false },
+          payload: request('row-1', {
+            agentSent: { senderChatTitle: 'Planner' },
+            attachmentPaths: ['/Users/there/private/screenshot.png'],
+            fileReferences: [
+              {
+                absolutePath: '/Users/there/private/notes.md',
+                displayPath: 'notes.md',
+              },
+            ],
+            hiddenContext: { kind: 'agent-sender-context', text: 'Secret' },
+          }),
+          attempts: [
+            {
+              id: 'attempt-1',
+              generation: 'generation-1',
+              provider: 'claude',
+              createdAt: 1_700_000_000_001,
+              submittedText: '<system_instruction>Secret</system_instruction>',
+              target: { sessionId: 'session-there' },
+              payloadSnapshot: request('row-1'),
+            },
+          ],
+        },
+        {
+          id: 'row-2',
+          revision: 1,
+          createdAt: 1_700_000_000_002,
+          state: 'cancelled',
+          text: 'Delegation result',
+          settingsKey: '',
+          payload: request('row-2', { managedDelegationDeliveryId: 'd-1' }),
+          attempts: [],
+        },
+      ],
+    };
+    function snapshotWithLedger(fixture: unknown = LEDGER): ChatStateSnapshot {
+      const ledger: unknown = fixture;
+      if (!isInputLedger(ledger))
+        throw new Error('The fixture is not a delivery ledger');
+      const snapshot = makeWireSnapshot();
+      return {
+        ...snapshot,
+        tabsFile: {
+          ...snapshot.tabsFile,
+          tabs: snapshot.tabsFile.tabs.map((tab) => ({
+            ...tab,
+            inputDelivery: ledger,
+          })),
+        },
+      };
+    }
+    async function openDelivery(
+      state: PairedComputerState,
+      answer: (commandId: string) => unknown,
+      ledger: unknown = LEDGER,
+    ): Promise<{
+      readonly fake: FakePairedComputersApi;
+      readonly key: string;
+    }> {
+      const fake = makeFakePairedComputersApi({
+        initialState: state,
+        onInvoke: (_deviceId, channel, args) => {
+          if (channel === 'chat:get-state') return snapshotWithLedger(ledger);
+          if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+          if (channel === 'approval:pending-requests') return [];
+          if (channel === 'approval:resolved-default') return 'ask';
+          if (channel === 'chat:command') {
+            const envelope: unknown = args[0];
+            const commandId =
+              typeof envelope === 'object' &&
+              envelope !== null &&
+              'commandId' in envelope &&
+              typeof envelope.commandId === 'string'
+                ? envelope.commandId
+                : '';
+            return answer(commandId);
+          }
+          return undefined;
+        },
+      });
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      await resetAccountBaseline();
+      publishPairedComputerConnectionState(MAC, state);
+      useChatStore.getState().openPairedChat(scope.projectId, scope.worktreeId);
+      const key = `${scope.projectId}/${scope.worktreeId}`;
+      await settle(
+        () =>
+          useChatStore.getState().worktreeChats[key]?.tabs[0]?.inputDelivery !==
+          undefined,
+      );
+      return { fake, key };
+    }
+
+    it("limits the list to Resend and the editor only for a computer that announces deliveryActions, and leaves this computer's and the web view's lists whole", () => {
+      const localCaps = createDesktopCapabilities('linux', {}, {});
+      expect(localCaps.chatDeliveryActions).toBeUndefined();
+      expect(
+        pairedComputerScopeCapabilities(localCaps, { composer: true })
+          .chatDeliveryActions,
+      ).toBe(false);
+      expect(
+        pairedComputerScopeCapabilities(localCaps, {
+          composer: true,
+          deliveryActions: true,
+        }).chatDeliveryActions,
+      ).toBe(true);
+    });
+
+    it("shows that computer's delivery list with only what its rows show, never its paths, hidden context, settings or session, nor a delegation's row", async () => {
+      const { key } = await openDelivery(WITH_DELIVERY, () => undefined);
+      const ledger =
+        useChatStore.getState().worktreeChats[key]?.tabs[0]?.inputDelivery;
+      expect(ledger).toEqual({
+        version: 1,
+        epoch: 3,
+        rows: [
+          {
+            id: 'row-1',
+            revision: 2,
+            createdAt: 1_700_000_000_000,
+            state: 'cancelled',
+            text: 'Sent there',
+            settingsKey: '',
+            currentAttemptId: 'attempt-1',
+            // An agent's message with hidden context: that computer takes
+            // no change to it from here (CAN-8710), and only that crosses.
+            hostOnly: true,
+            payload: {
+              ...request('row-1'),
+              agentSent: { senderChatTitle: 'Planner' },
+              attachmentPaths: [''],
+            },
+            attempts: [
+              {
+                id: 'attempt-1',
+                generation: 'generation-1',
+                provider: 'claude',
+                createdAt: 1_700_000_000_001,
+              },
+            ],
+          },
+        ],
+      });
+      expect(inputDeliveryViews(ledger)).toEqual([
+        expect.objectContaining({
+          id: 'row-1',
+          state: 'cancelled',
+          attachmentCount: 1,
+          canWithdraw: false,
+          hostOnly: true,
+        }),
+      ]);
+    });
+
+    it("drops an automation name from that computer that isn't text, so its row still shows", async () => {
+      const { key } = await openDelivery(WITH_DELIVERY, () => undefined, {
+        ...LEDGER,
+        rows: [
+          {
+            id: 'row-3',
+            revision: 1,
+            createdAt: 1_700_000_000_003,
+            state: 'cancelled',
+            text: 'Sent there',
+            settingsKey: '',
+            payload: request('row-3', {
+              initiationSource: 'automation',
+              automationName: 42,
+            }),
+            attempts: [],
+          },
+        ],
+      });
+      const ledger =
+        useChatStore.getState().worktreeChats[key]?.tabs[0]?.inputDelivery;
+      expect(ledger?.rows[0]?.payload).not.toHaveProperty('automationName');
+      expect(inputDeliveryViews(ledger)).toEqual([
+        expect.objectContaining({ id: 'row-3', state: 'cancelled' }),
+      ]);
+    });
+
+    it("sends a delivery row's Resend to that computer under deliveryActions and shows its refusal", async () => {
+      let refuse = false;
+      const REFUSED = 'Change this message on the computer running the chat.';
+      const { fake } = await openDelivery(WITH_DELIVERY, (commandId) =>
+        refuse
+          ? { commandId, revision: 3, outcome: 'rejected', reason: REFUSED }
+          : { commandId, revision: 3, outcome: 'applied' },
+      );
+      localCalls.length = 0;
+      const resend = {
+        kind: 'delivery',
+        rowId: 'row-1',
+        rowRevision: 2,
+        action: 'resend',
+      } as const;
+      await runPairedQueueAction(scope, target.chatId, resend, true);
+      expect(
+        fake.invokes
+          .filter((call) => call.channel === 'chat:command')
+          .map((call) => call.args[0]),
+      ).toEqual([
+        expect.objectContaining({
+          ...local,
+          command: {
+            type: 'chat.input_delivery_action',
+            chatId: 'chat-1',
+            rowId: 'row-1',
+            rowRevision: 2,
+            action: 'resend',
+          },
+        }),
+      ]);
+      refuse = true;
+      await expect(
+        runPairedQueueAction(scope, target.chatId, resend, true),
+      ).rejects.toThrow(REFUSED);
+      expect(localCalls.map((call) => call.path)).toEqual([]);
+    });
+
+    it("rejects a delivery row's Edit that computer didn't confirm in time, after its notice, so the row isn't opened here", async () => {
+      const { key } = await openDelivery(WITH_DELIVERY, () =>
+        Promise.reject(pairedCallTimedOut()),
+      );
+      const edit = {
+        kind: 'delivery',
+        rowId: 'row-1',
+        rowRevision: 2,
+        action: 'edit',
+      } as const;
+      const unconfirmed: unknown = await runPairedQueueAction(
+        scope,
+        target.chatId,
+        edit,
+        true,
+        true,
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(String(unconfirmed)).toContain(
+        "That computer didn't confirm the change.",
+      );
+      // A delivery row's editor tells it from a refusal (CAN-8838).
+      expect(
+        unconfirmed instanceof InputDeliveryRefusal && unconfirmed.reason,
+      ).toBe('unconfirmed');
+      expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+        kind: 'unconfirmed',
+        message: 'Your view has been refreshed.',
+      });
+      // A queued row's move keeps resolving on the same notice.
+      await expect(
+        runPairedQueueAction(scope, target.chatId, edit, true),
+      ).resolves.toBeUndefined();
+    });
+
+    it("passes that computer's stale refusal of a delivery row's Save on as stale, by its code (CAN-8838)", async () => {
+      const STALE =
+        'The message changed. Review its current status before trying again.';
+      // As it arrives over IPC: Electron's wrapper and the RPC error class.
+      const WRAPPED = `Error invoking remote method 'remote-control:computer-invoke': RpcRemoteError: ${STALE}`;
+      await openDelivery(WITH_DELIVERY, () =>
+        Promise.reject(new Error(WRAPPED)),
+      );
+      const resolve = (message: unknown): unknown =>
+        message === WRAPPED
+          ? createAppError('external.state_changed')
+          : undefined;
+      const previous: unknown = Reflect.get(window, 'appErrors');
+      Reflect.set(window, 'appErrors', { resolve });
+      try {
+        const save = {
+          kind: 'delivery',
+          rowId: 'row-1',
+          rowRevision: 2,
+          action: 'save',
+          text: 'Edited here',
+        } as const;
+        const failure: unknown = await runPairedQueueAction(
+          scope,
+          target.chatId,
+          save,
+          true,
+        ).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        expect(failure).toBeInstanceOf(InputDeliveryRefusal);
+        expect(failure instanceof InputDeliveryRefusal && failure.reason).toBe(
+          'stale',
+        );
+        // It reads as this computer's own refusal does (CAN-8815 e2e).
+        expect(failure instanceof Error && failure.message).toBe(STALE);
+        // Any other refusal stays as it came.
+        Reflect.set(window, 'appErrors', { resolve: () => undefined });
+        const other: unknown = await runPairedQueueAction(
+          scope,
+          target.chatId,
+          save,
+          true,
+        ).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        expect(other).not.toBeInstanceOf(InputDeliveryRefusal);
+      } finally {
+        Reflect.set(window, 'appErrors', previous);
+      }
+    });
+
+    it("keeps the base of text typed here after a Save fails for another reason, so the retry can't replace a newer draft saved there (CAN-8838)", async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      const host = { revision: 3, draft: '' };
+      const revisionOf = (row: unknown): unknown =>
+        typeof row === 'object' && row !== null
+          ? Reflect.get(row, 'revision')
+          : undefined;
+      let failOnce = true;
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(
+        (row, action, text) => {
+          if (action === 'edit') return Promise.resolve();
+          if (failOnce) {
+            failOnce = false;
+            return Promise.reject(new Error('The message is too long.'));
+          }
+          if (revisionOf(row) !== host.revision)
+            return Promise.reject(
+              new InputDeliveryRefusal('The message changed.', 'stale'),
+            );
+          host.draft = text ?? '';
+          return Promise.resolve();
+        },
+      );
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+        draft?: string,
+      ): JSX.Element =>
+        createElement(InputDeliveryList, {
+          rows: [
+            {
+              id: 'row-1',
+              revision,
+              state,
+              text: 'Sent there',
+              ...(draft !== undefined ? { draft } : {}),
+              attachmentCount: 0,
+              canWithdraw: false,
+            },
+          ],
+          onAction,
+          actions: PAIRED_DELIVERY_ROW_ACTIONS,
+          requireLocalEdit: true,
+        });
+      const press = async (label: string): Promise<void> => {
+        const button = Array.from(container.querySelectorAll('button')).find(
+          (candidate) => candidate.textContent?.trim() === label,
+        );
+        await act(async () => {
+          button?.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+      try {
+        act(() => root.render(view('cancelled', 2)));
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+            ?.click();
+          await Promise.resolve();
+        });
+        act(() => root.render(view('editing', 3)));
+        const editor = container.querySelector(
+          '[data-testid="input-delivery-editor"]',
+        );
+        if (!(editor instanceof HTMLTextAreaElement))
+          throw new Error('The delivery editor is not a text area');
+        act(() => {
+          Reflect.set(
+            HTMLTextAreaElement.prototype,
+            'value',
+            'Edited here',
+            editor,
+          );
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        host.revision = 4;
+        host.draft = 'Saved there';
+        act(() => root.render(view('editing', 4, 'Saved there')));
+        // Refused for a reason other than staleness.
+        await press('Save');
+        expect(host.draft).toBe('Saved there');
+        // The retry still goes out at the text's base, and is refused as stale.
+        await press('Save');
+        expect(revisionOf(onAction.mock.calls.at(-1)?.[0])).toBe(3);
+        expect(host.draft).toBe('Saved there');
+        // Pressed again after the stale refusal, it replaces that draft.
+        await press('Save');
+        expect(host.draft).toBe('Edited here');
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it("keeps a paired row's editor read-only after a Save that computer didn't confirm, until the row shows the outcome (CAN-8838)", async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(
+        (_row, action) =>
+          action === 'save'
+            ? Promise.reject(
+                new InputDeliveryRefusal(
+                  "That computer didn't confirm the change.",
+                  'unconfirmed',
+                ),
+              )
+            : Promise.resolve(),
+      );
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+      ): JSX.Element =>
+        createElement(InputDeliveryList, {
+          rows: [
+            {
+              id: 'row-1',
+              revision,
+              state,
+              text: 'Sent there',
+              attachmentCount: 0,
+              canWithdraw: false,
+            },
+          ],
+          onAction,
+          actions: PAIRED_DELIVERY_ROW_ACTIONS,
+          requireLocalEdit: true,
+        });
+      const editor = (): HTMLTextAreaElement => {
+        const element = container.querySelector(
+          '[data-testid="input-delivery-editor"]',
+        );
+        if (!(element instanceof HTMLTextAreaElement))
+          throw new Error('The delivery editor is not a text area');
+        return element;
+      };
+      try {
+        act(() => root.render(view('cancelled', 2)));
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+            ?.click();
+          await Promise.resolve();
+        });
+        act(() => root.render(view('editing', 3)));
+        const save = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Save',
+        );
+        await act(async () => {
+          save?.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        // Text typed now could be lost if that computer applies the Save.
+        expect(editor().readOnly).toBe(true);
+        await act(async () => {
+          jest.advanceTimersByTime(5_000);
+          await Promise.resolve();
+        });
+        expect(editor().readOnly).toBe(true);
+        // The row moves on: the outcome is known.
+        act(() => root.render(view('editing', 4)));
+        expect(editor().readOnly).toBe(false);
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it('never pairs older text with a newer revision when Save lands before the editor shows a draft saved there (CAN-8838)', async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      const host = { revision: 3, draft: 'Sent there' };
+      const sent: Array<{ revision: unknown; text: string | undefined }> = [];
+      const revisionOf = (row: unknown): unknown =>
+        typeof row === 'object' && row !== null
+          ? Reflect.get(row, 'revision')
+          : undefined;
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(
+        (row, action, text) => {
+          if (action === 'edit') return Promise.resolve();
+          sent.push({ revision: revisionOf(row), text });
+          if (revisionOf(row) !== host.revision)
+            return Promise.reject(
+              new InputDeliveryRefusal('The message changed.', 'stale'),
+            );
+          host.draft = text ?? '';
+          return Promise.resolve();
+        },
+      );
+      // Its effect runs in the same flush as the row's, after it: a press
+      // there lands after the row took the new revision and before the
+      // editor re-renders with the draft saved there.
+      function PressSaveAfter({ revision }: { revision: number }): null {
+        useEffect(() => {
+          if (revision !== 4) return;
+          Array.from(container.querySelectorAll('button'))
+            .find((button) => button.textContent?.trim() === 'Save')
+            ?.click();
+        }, [revision]);
+        return null;
+      }
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+        draft?: string,
+      ): JSX.Element =>
+        createElement(
+          Fragment,
+          null,
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state,
+                text: 'Sent there',
+                ...(draft !== undefined ? { draft } : {}),
+                attachmentCount: 0,
+                canWithdraw: false,
+              },
+            ],
+            onAction,
+            actions: PAIRED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+          }),
+          createElement(PressSaveAfter, { revision }),
+        );
+      try {
+        act(() => root.render(view('cancelled', 2)));
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+            ?.click();
+          await Promise.resolve();
+        });
+        act(() => root.render(view('editing', 3)));
+        // That computer saves a newer draft; nothing was typed here.
+        host.revision = 4;
+        host.draft = 'Saved there';
+        await act(async () => {
+          root.render(view('editing', 4, 'Saved there'));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        // The Save carries the text the editor showed with the revision it
+        // came from, so that computer refuses it rather than lose its draft.
+        expect(sent[0]).toEqual({ revision: 3, text: 'Sent there' });
+        expect(host.draft).toBe('Saved there');
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it("saves a paired row's text there only on Save or Close, never as a draft while typing or on blur", async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(() =>
+        Promise.resolve(),
+      );
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+      ): JSX.Element =>
+        createElement(InputDeliveryList, {
+          rows: [
+            {
+              id: 'row-1',
+              revision,
+              state,
+              text: 'Sent there',
+              attachmentCount: 0,
+              canWithdraw: false,
+            },
+          ],
+          onAction,
+          actions: PAIRED_DELIVERY_ROW_ACTIONS,
+          requireLocalEdit: true,
+        });
+      try {
+        expect(PAIRED_DELIVERY_ROW_ACTIONS.has('save-draft')).toBe(false);
+        act(() => root.render(view('cancelled', 2)));
+        const edit = container.querySelector<HTMLElement>(
+          '[data-testid="input-delivery-edit"]',
+        );
+        await act(async () => {
+          edit?.click();
+          await Promise.resolve();
+        });
+        act(() => root.render(view('editing', 3)));
+        const editor = container.querySelector(
+          '[data-testid="input-delivery-editor"]',
+        );
+        if (!(editor instanceof HTMLTextAreaElement))
+          throw new Error('The delivery editor is not a text area');
+        act(() => {
+          Reflect.set(
+            HTMLTextAreaElement.prototype,
+            'value',
+            'Edited here',
+            editor,
+          );
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(1_000);
+          editor.blur();
+          await Promise.resolve();
+        });
+        expect(onAction.mock.calls.map((call) => call[1])).toEqual(['edit']);
+        const save = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Save',
+        );
+        await act(async () => {
+          save?.click();
+          await Promise.resolve();
+        });
+        expect(onAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({ id: 'row-1' }),
+          'save',
+          'Edited here',
+        );
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it("doesn't replace a newer draft saved there with text typed here before it: Save is refused until pressed again", async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      // That computer takes a Save or Close only at its current revision.
+      const host = { revision: 3, draft: '' };
+      const revisionOf = (row: unknown): unknown =>
+        typeof row === 'object' && row !== null
+          ? Reflect.get(row, 'revision')
+          : undefined;
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(
+        (row, action, text) => {
+          if (action === 'edit') return Promise.resolve();
+          if (revisionOf(row) !== host.revision)
+            return Promise.reject(
+              new InputDeliveryRefusal('The message changed.', 'stale'),
+            );
+          host.draft = text ?? '';
+          return Promise.resolve();
+        },
+      );
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+        draft?: string,
+      ): JSX.Element =>
+        createElement(InputDeliveryList, {
+          rows: [
+            {
+              id: 'row-1',
+              revision,
+              state,
+              text: 'Sent there',
+              ...(draft !== undefined ? { draft } : {}),
+              attachmentCount: 0,
+              canWithdraw: false,
+            },
+          ],
+          onAction,
+          actions: PAIRED_DELIVERY_ROW_ACTIONS,
+          requireLocalEdit: true,
+        });
+      const press = async (label: string): Promise<void> => {
+        const button = Array.from(container.querySelectorAll('button')).find(
+          (candidate) => candidate.textContent?.trim() === label,
+        );
+        await act(async () => {
+          button?.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+      try {
+        act(() => root.render(view('cancelled', 2)));
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+            ?.click();
+          await Promise.resolve();
+        });
+        act(() => root.render(view('editing', 3)));
+        const editor = container.querySelector(
+          '[data-testid="input-delivery-editor"]',
+        );
+        if (!(editor instanceof HTMLTextAreaElement))
+          throw new Error('The delivery editor is not a text area');
+        act(() => {
+          Reflect.set(
+            HTMLTextAreaElement.prototype,
+            'value',
+            'Edited here',
+            editor,
+          );
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        // Someone there saves a newer draft of the same row.
+        host.revision = 4;
+        host.draft = 'Saved there';
+        act(() => root.render(view('editing', 4, 'Saved there')));
+        await press('Save');
+        expect(revisionOf(onAction.mock.calls.at(-1)?.[0])).toBe(3);
+        expect(host.draft).toBe('Saved there');
+        expect(editor.value).toBe('Edited here');
+        // Pressed again after the refusal, it replaces that draft.
+        await press('Save');
+        expect(host.draft).toBe('Edited here');
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it("keeps the base of text typed here when that computer saves a newer draft before the Edit's reply lands", async () => {
+      jest.useFakeTimers();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root: Root = createRoot(container);
+      const host = { revision: 3, draft: '' };
+      const revisionOf = (row: unknown): unknown =>
+        typeof row === 'object' && row !== null
+          ? Reflect.get(row, 'revision')
+          : undefined;
+      let confirmEdit: () => void = () => undefined;
+      const onAction = jest.fn<Promise<void>, [unknown, string, string?]>(
+        (row, action, text) => {
+          if (action === 'edit')
+            return new Promise<void>((resolve) => {
+              confirmEdit = resolve;
+            });
+          if (revisionOf(row) !== host.revision)
+            return Promise.reject(
+              new InputDeliveryRefusal('The message changed.', 'stale'),
+            );
+          host.draft = text ?? '';
+          return Promise.resolve();
+        },
+      );
+      const view = (
+        state: 'cancelled' | 'editing',
+        revision: number,
+        draft?: string,
+      ): JSX.Element =>
+        createElement(InputDeliveryList, {
+          rows: [
+            {
+              id: 'row-1',
+              revision,
+              state,
+              text: 'Sent there',
+              ...(draft !== undefined ? { draft } : {}),
+              attachmentCount: 0,
+              canWithdraw: false,
+            },
+          ],
+          onAction,
+          actions: PAIRED_DELIVERY_ROW_ACTIONS,
+          requireLocalEdit: true,
+        });
+      try {
+        act(() => root.render(view('cancelled', 2)));
+        act(() => {
+          container
+            .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+            ?.click();
+        });
+        // The row opens for this Edit before its reply lands, and is typed in.
+        act(() => root.render(view('editing', 3)));
+        const editor = container.querySelector(
+          '[data-testid="input-delivery-editor"]',
+        );
+        if (!(editor instanceof HTMLTextAreaElement))
+          throw new Error('The delivery editor is not a text area');
+        act(() => {
+          Reflect.set(
+            HTMLTextAreaElement.prototype,
+            'value',
+            'Edited here',
+            editor,
+          );
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        host.revision = 4;
+        host.draft = 'Saved there';
+        act(() => root.render(view('editing', 4, 'Saved there')));
+        await act(async () => {
+          confirmEdit();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const save = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Save',
+        );
+        await act(async () => {
+          save?.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(revisionOf(onAction.mock.calls.at(-1)?.[0])).toBe(3);
+        expect(host.draft).toBe('Saved there');
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+        jest.useRealTimers();
+      }
+    });
+
+    it("sends nothing for a delivery row to a computer that doesn't announce deliveryActions", async () => {
+      const { fake } = await openDelivery(CONNECTED_FULL, () => undefined);
+      await expect(
+        runPairedQueueAction(
+          scope,
+          target.chatId,
+          {
+            kind: 'delivery',
+            rowId: 'row-1',
+            rowRevision: 2,
+            action: 'resend',
+          },
+          true,
+        ),
+      ).rejects.toThrow();
+      expect(fake.invokes.map((call) => call.channel)).not.toContain(
+        'chat:command',
+      );
+    });
+
+    describe('an edit session on that computer (CAN-8815)', () => {
+      const TOKEN = '5f0c1d2e-3b4a-4c5d-8e6f-7a8b9c0d1e2f';
+      const WITH_TOKENS: PairedComputerState = {
+        ...WITH_DELIVERY,
+        capabilities: [...WITH_DELIVERY.capabilities, 'deliveryEditTokens'],
+      };
+      const saveDraft = {
+        kind: 'delivery',
+        rowId: 'row-1',
+        rowRevision: 3,
+        action: 'save-draft',
+        text: 'Typed here',
+        editToken: TOKEN,
+      } as const;
+
+      it('opens the autosave only for a computer that announces deliveryEditTokens with deliveryActions', () => {
+        const localCaps = createDesktopCapabilities('linux', {}, {});
+        expect(localCaps.chatDeliveryEditTokens).toBeUndefined();
+        for (const [options, expected] of [
+          [{ deliveryActions: true }, false],
+          [{ deliveryEditTokens: true }, false],
+          [{ deliveryActions: true, deliveryEditTokens: true }, true],
+        ] as const)
+          expect(
+            pairedComputerScopeCapabilities(localCaps, {
+              composer: true,
+              ...options,
+            }).chatDeliveryEditTokens,
+          ).toBe(expected);
+        expect(PAIRED_TOKENED_DELIVERY_ROW_ACTIONS.has('save-draft')).toBe(
+          true,
+        );
+      });
+
+      it("carries a row's valid session token here and sends a session's write under deliveryEditTokens", async () => {
+        const [first] = LEDGER.rows;
+        const { fake, key } = await openDelivery(
+          WITH_TOKENS,
+          (commandId) => ({ commandId, revision: 4, outcome: 'applied' }),
+          {
+            ...LEDGER,
+            rows: [
+              { ...first, state: 'editing', draft: 'Draft', editToken: TOKEN },
+              {
+                id: 'row-3',
+                revision: 1,
+                createdAt: 1_700_000_000_003,
+                state: 'cancelled',
+                text: 'Another',
+                settingsKey: '',
+                payload: request('row-3'),
+                attempts: [],
+                // Malformed: no session, and the row still shows.
+                editToken: 'not-a-token',
+              },
+            ],
+          },
+        );
+        const rows =
+          useChatStore.getState().worktreeChats[key]?.tabs[0]?.inputDelivery
+            ?.rows;
+        expect(rows?.map((row) => [row.id, row.editToken])).toEqual([
+          ['row-1', TOKEN],
+          ['row-3', undefined],
+        ]);
+        await runPairedQueueAction(scope, target.chatId, saveDraft, true);
+        expect(
+          fake.invokes
+            .filter((call) => call.channel === 'chat:command')
+            .map((call) => call.args[0]),
+        ).toEqual([
+          expect.objectContaining({
+            command: {
+              type: 'chat.input_delivery_action',
+              chatId: 'chat-1',
+              rowId: 'row-1',
+              rowRevision: 3,
+              action: 'save-draft',
+              text: 'Typed here',
+              editToken: TOKEN,
+            },
+          }),
+        ]);
+      });
+
+      it("sends no session's write to a computer that doesn't announce deliveryEditTokens", async () => {
+        const { fake } = await openDelivery(WITH_DELIVERY, () => undefined);
+        await expect(
+          runPairedQueueAction(scope, target.chatId, saveDraft, true),
+        ).rejects.toThrow();
+        expect(fake.invokes.map((call) => call.channel)).not.toContain(
+          'chat:command',
+        );
+      });
+
+      it('autosaves within its own session, and a reopen there ends it: no draft, and Save holds its base untokened', async () => {
+        jest.useFakeTimers();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const sent: { revision: number; token?: string; action: string }[] = [];
+        const onAction = jest.fn(
+          (
+            row: ChatInputDeliveryView,
+            action: ChatInputDeliveryAction,
+          ): Promise<void> => {
+            sent.push({
+              revision: row.revision,
+              action,
+              ...(row.editToken !== undefined ? { token: row.editToken } : {}),
+            });
+            return Promise.resolve();
+          },
+        );
+        const view = (
+          state: 'cancelled' | 'editing',
+          revision: number,
+          editToken?: string,
+        ): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state,
+                text: 'Sent there',
+                attachmentCount: 0,
+                canWithdraw: false,
+                // That computer's own session on a cancelled row is shown
+                // too; it never crosses back.
+                editToken: editToken ?? TOKEN,
+              },
+            ],
+            onAction,
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        const type = (text: string): void => {
+          const editor = container.querySelector(
+            '[data-testid="input-delivery-editor"]',
+          );
+          if (!(editor instanceof HTMLTextAreaElement))
+            throw new Error('The delivery editor is not a text area');
+          act(() => {
+            Reflect.set(HTMLTextAreaElement.prototype, 'value', text, editor);
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+        };
+        const press = async (label: string): Promise<void> => {
+          const button = Array.from(container.querySelectorAll('button')).find(
+            (candidate) => candidate.textContent?.trim() === label,
+          );
+          await act(async () => {
+            button?.click();
+            await Promise.resolve();
+          });
+        };
+        try {
+          act(() => root.render(view('cancelled', 2)));
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+          const mine = sent[0]?.token;
+          expect(sent.map((call) => [call.revision, call.action])).toEqual([
+            [2, 'edit'],
+          ]);
+          // A token minted here, never the one that computer showed.
+          expect(typeof mine).toBe('string');
+          expect(mine).not.toBe(TOKEN);
+          // Its own session: typing saves the draft with the token.
+          act(() => root.render(view('editing', 3, mine)));
+          type('Edited here');
+          await act(async () => {
+            jest.advanceTimersByTime(300);
+            await Promise.resolve();
+          });
+          expect(sent.at(-1)).toEqual({
+            revision: 3,
+            action: 'save-draft',
+            token: mine,
+          });
+          // That computer reopened the row: no session here, no draft.
+          act(() => root.render(view('editing', 4, TOKEN)));
+          type('Edited here again');
+          await act(async () => {
+            jest.advanceTimersByTime(1_000);
+            await Promise.resolve();
+          });
+          expect(sent.map((call) => call.action)).toEqual([
+            'edit',
+            'save-draft',
+          ]);
+          // Save goes untokened at the text's base, so that computer refuses
+          // it as stale rather than replacing its editor's draft.
+          await press('Save');
+          expect(sent.at(-1)).toEqual({ revision: 3, action: 'save' });
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          jest.useRealTimers();
+        }
+      });
+
+      it("keeps its session through an Edit that computer didn't confirm, so the row decides", async () => {
+        jest.useFakeTimers();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const sent: { revision: number; action: string; token?: string }[] = [];
+        const onAction = jest.fn(
+          (
+            row: ChatInputDeliveryView,
+            action: ChatInputDeliveryAction,
+          ): Promise<void> => {
+            sent.push({
+              revision: row.revision,
+              action,
+              ...(row.editToken !== undefined ? { token: row.editToken } : {}),
+            });
+            return action === 'edit'
+              ? Promise.reject(
+                  new InputDeliveryRefusal("Didn't confirm", 'unconfirmed'),
+                )
+              : Promise.resolve();
+          },
+        );
+        const view = (revision: number, editToken?: string): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(editToken !== undefined ? { editToken } : {}),
+              },
+            ],
+            onAction,
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        try {
+          act(() => root.render(view(2)));
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+          const mine = sent[0]?.token;
+          expect(typeof mine).toBe('string');
+          // That computer did open it under this session.
+          act(() => root.render(view(3, mine)));
+          const editor = container.querySelector(
+            '[data-testid="input-delivery-editor"]',
+          );
+          if (!(editor instanceof HTMLTextAreaElement))
+            throw new Error('The delivery editor is not a text area');
+          act(() => {
+            Reflect.set(HTMLTextAreaElement.prototype, 'value', 'Mine', editor);
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          await act(async () => {
+            jest.advanceTimersByTime(300);
+            await Promise.resolve();
+          });
+          expect(sent.at(-1)).toEqual({
+            revision: 3,
+            action: 'save-draft',
+            token: mine,
+          });
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          jest.useRealTimers();
+        }
+      });
+
+      it("keeps an unconfirmed Edit's session through a retried Edit that computer refused (CAN-8910)", async () => {
+        jest.useFakeTimers();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const sent: { revision: number; action: string; token?: string }[] = [];
+        let edits = 0;
+        const onAction = jest.fn(
+          (
+            row: ChatInputDeliveryView,
+            action: ChatInputDeliveryAction,
+          ): Promise<void> => {
+            sent.push({
+              revision: row.revision,
+              action,
+              ...(row.editToken !== undefined ? { token: row.editToken } : {}),
+            });
+            if (action !== 'edit') return Promise.resolve();
+            edits += 1;
+            // The first Edit isn't confirmed; the retry is refused outright.
+            return Promise.reject(
+              edits === 1
+                ? new InputDeliveryRefusal("Didn't confirm", 'unconfirmed')
+                : new Error('The message changed.'),
+            );
+          },
+        );
+        const view = (revision: number, editToken?: string): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(editToken !== undefined ? { editToken } : {}),
+              },
+            ],
+            onAction,
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        const pressEdit = async (): Promise<void> => {
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+        };
+        try {
+          act(() => root.render(view(2)));
+          await pressEdit();
+          await pressEdit();
+          const [first, retry] = sent;
+          expect(first?.action).toBe('edit');
+          expect(retry?.action).toBe('edit');
+          expect(retry?.token).not.toBe(first?.token);
+          // That computer had applied the first Edit after all.
+          act(() => root.render(view(3, first?.token)));
+          const editor = container.querySelector(
+            '[data-testid="input-delivery-editor"]',
+          );
+          if (!(editor instanceof HTMLTextAreaElement))
+            throw new Error('The delivery editor is not a text area');
+          act(() => {
+            Reflect.set(HTMLTextAreaElement.prototype, 'value', 'Mine', editor);
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          await act(async () => {
+            jest.advanceTimersByTime(300);
+            await Promise.resolve();
+          });
+          expect(sent.at(-1)).toEqual({
+            revision: 3,
+            action: 'save-draft',
+            token: first?.token,
+          });
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          jest.useRealTimers();
+        }
+      });
+
+      it('leaves focus where the user moved it during a refused retry when that computer confirms the earlier Edit late (CAN-8910)', async () => {
+        const container = document.createElement('div');
+        const elsewhere = document.createElement('input');
+        document.body.append(container, elsewhere);
+        const root: Root = createRoot(container);
+        const tokens: (string | undefined)[] = [];
+        let refuseRetry: (error: Error) => void = () => undefined;
+        const view = (revision: number, editToken?: string): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(editToken !== undefined ? { editToken } : {}),
+              },
+            ],
+            onAction: (row, action) => {
+              if (action !== 'edit') return Promise.resolve();
+              tokens.push(row.editToken);
+              return tokens.length === 1
+                ? Promise.reject(
+                    new InputDeliveryRefusal("Didn't confirm", 'unconfirmed'),
+                  )
+                : new Promise<void>((_resolve, reject) => {
+                    refuseRetry = reject;
+                  });
+            },
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        const pressEdit = async (): Promise<void> => {
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+        };
+        try {
+          act(() => root.render(view(2)));
+          await pressEdit();
+          await pressEdit();
+          // The user moves on while the retry is pending; it's then refused.
+          act(() => elsewhere.focus());
+          await act(async () => {
+            refuseRetry(new Error('The message changed.'));
+            await Promise.resolve();
+          });
+          // That computer had applied the first Edit, and says so late.
+          act(() => root.render(view(3, tokens[0])));
+          expect(document.activeElement).toBe(elsewhere);
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          elsewhere.remove();
+        }
+      });
+
+      it('sends nothing on its own after a stale Save: only pressing Save again replaces the newer draft', async () => {
+        jest.useFakeTimers();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const sent: { revision: number; action: string; text?: string }[] = [];
+        const onAction = jest.fn(
+          (
+            row: ChatInputDeliveryView,
+            action: ChatInputDeliveryAction,
+            text?: string,
+          ): Promise<void> => {
+            sent.push({
+              revision: row.revision,
+              action,
+              ...(text !== undefined ? { text } : {}),
+            });
+            return action === 'save' &&
+              sent.filter((call) => call.action === 'save').length === 1
+              ? Promise.reject(new InputDeliveryRefusal('Changed', 'stale'))
+              : Promise.resolve();
+          },
+        );
+        let mine: string | undefined;
+        const view = (revision: number, draft?: string): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                ...(draft !== undefined ? { draft } : {}),
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(mine !== undefined && revision > 2
+                  ? { editToken: mine }
+                  : {}),
+              },
+            ],
+            onAction: (row, action, text) => {
+              if (action === 'edit') mine = row.editToken;
+              return onAction(row, action, text);
+            },
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        const advance = async (ms: number): Promise<void> => {
+          await act(async () => {
+            jest.advanceTimersByTime(ms);
+            await Promise.resolve();
+          });
+        };
+        const type = async (text: string): Promise<void> => {
+          const editor = container.querySelector(
+            '[data-testid="input-delivery-editor"]',
+          );
+          if (!(editor instanceof HTMLTextAreaElement))
+            throw new Error('The delivery editor is not a text area');
+          act(() => {
+            Reflect.set(HTMLTextAreaElement.prototype, 'value', text, editor);
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          await advance(300);
+        };
+        const pressSave = async (): Promise<void> => {
+          const save = Array.from(container.querySelectorAll('button')).find(
+            (button) => button.textContent?.trim() === 'Save',
+          );
+          await act(async () => {
+            save?.click();
+            await Promise.resolve();
+          });
+        };
+        try {
+          act(() => root.render(view(2)));
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+          act(() => root.render(view(3)));
+          await type('Mine');
+          act(() => root.render(view(4, 'Mine')));
+          // That computer's own newer draft, in this session.
+          act(() => root.render(view(5, 'Typed there')));
+          await type('Mine, more');
+          await pressSave();
+          expect(sent.at(-1)).toMatchObject({ revision: 4, action: 'save' });
+          // Refused as stale: nothing goes out until Save is pressed again.
+          await advance(2_000);
+          expect(sent.at(-1)).toMatchObject({ revision: 4, action: 'save' });
+          await pressSave();
+          expect(sent.at(-1)).toMatchObject({
+            revision: 5,
+            action: 'save',
+            text: 'Mine, more',
+          });
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          jest.useRealTimers();
+        }
+      });
+
+      it('leaves focus where the user moved it while an Edit that computer did not confirm was pending', async () => {
+        const container = document.createElement('div');
+        const elsewhere = document.createElement('input');
+        document.body.append(container, elsewhere);
+        const root: Root = createRoot(container);
+        let mine: string | undefined;
+        const view = (revision: number): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(mine !== undefined && revision > 2
+                  ? { editToken: mine }
+                  : {}),
+              },
+            ],
+            onAction: (row, action) => {
+              if (action === 'edit') mine = row.editToken;
+              return action === 'edit'
+                ? Promise.reject(
+                    new InputDeliveryRefusal("Didn't confirm", 'unconfirmed'),
+                  )
+                : Promise.resolve();
+            },
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        try {
+          act(() => root.render(view(2)));
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+          act(() => elsewhere.focus());
+          // That computer did open it under this session, late.
+          act(() => root.render(view(3)));
+          expect(document.activeElement).toBe(elsewhere);
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          elsewhere.remove();
+        }
+      });
+
+      it('never sends text typed here over a newer draft saved there within its session: drafts pause and Save holds its base', async () => {
+        jest.useFakeTimers();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const sent: {
+          revision: number;
+          action: string;
+          text?: string;
+          token?: string;
+        }[] = [];
+        const onAction = jest.fn(
+          (
+            row: ChatInputDeliveryView,
+            action: ChatInputDeliveryAction,
+            text?: string,
+          ): Promise<void> => {
+            sent.push({
+              revision: row.revision,
+              action,
+              ...(text !== undefined ? { text } : {}),
+              ...(row.editToken !== undefined ? { token: row.editToken } : {}),
+            });
+            return Promise.resolve();
+          },
+        );
+        const view = (
+          revision: number,
+          editToken: string | undefined,
+          draft?: string,
+        ): JSX.Element =>
+          createElement(InputDeliveryList, {
+            rows: [
+              {
+                id: 'row-1',
+                revision,
+                state: revision === 2 ? 'cancelled' : 'editing',
+                text: 'Sent there',
+                ...(draft !== undefined ? { draft } : {}),
+                attachmentCount: 0,
+                canWithdraw: false,
+                ...(editToken !== undefined ? { editToken } : {}),
+              },
+            ],
+            onAction,
+            actions: PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+            requireLocalEdit: true,
+            editTokens: true,
+          });
+        const type = async (text: string): Promise<void> => {
+          const editor = container.querySelector(
+            '[data-testid="input-delivery-editor"]',
+          );
+          if (!(editor instanceof HTMLTextAreaElement))
+            throw new Error('The delivery editor is not a text area');
+          act(() => {
+            Reflect.set(HTMLTextAreaElement.prototype, 'value', text, editor);
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          await act(async () => {
+            jest.advanceTimersByTime(300);
+            await Promise.resolve();
+          });
+        };
+        try {
+          act(() => root.render(view(2, undefined)));
+          await act(async () => {
+            container
+              .querySelector<HTMLElement>('[data-testid="input-delivery-edit"]')
+              ?.click();
+            await Promise.resolve();
+          });
+          const mine = sent[0]?.token;
+          act(() => root.render(view(3, mine)));
+          await type('Mine');
+          expect(sent.at(-1)).toEqual({
+            revision: 3,
+            action: 'save-draft',
+            text: 'Mine',
+            token: mine,
+          });
+          // That computer shows its own saved draft: the next goes on from it.
+          act(() => root.render(view(4, mine, 'Mine')));
+          await type('Mine, more');
+          expect(sent.at(-1)).toEqual({
+            revision: 4,
+            action: 'save-draft',
+            text: 'Mine, more',
+            token: mine,
+          });
+          act(() => root.render(view(5, mine, 'Mine, more')));
+          // A newer draft typed there in the same session: nothing typed here
+          // is sent over it.
+          act(() => root.render(view(6, mine, 'Typed there')));
+          await type('Mine, and more');
+          expect(sent.map((call) => call.action)).toEqual([
+            'edit',
+            'save-draft',
+            'save-draft',
+          ]);
+          // Save goes at its base, so that computer refuses it as stale.
+          const save = Array.from(container.querySelectorAll('button')).find(
+            (button) => button.textContent?.trim() === 'Save',
+          );
+          await act(async () => {
+            save?.click();
+            await Promise.resolve();
+          });
+          expect(sent.at(-1)).toMatchObject({ revision: 5, action: 'save' });
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+          jest.useRealTimers();
+        }
+      });
     });
   });
 });

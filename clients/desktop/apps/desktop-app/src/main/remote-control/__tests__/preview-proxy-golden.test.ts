@@ -39,7 +39,10 @@ import {
   PREVIEW_WARM_UP_URL,
   RemotePreviewProxy,
 } from '../client/web-preview/preview-proxy';
-import { allowPreviewRequest } from '../client/web-preview/request-origin';
+import {
+  allowPreviewMainFrame,
+  allowPreviewRequest,
+} from '../client/web-preview/request-origin';
 import {
   RemoteWebPreviews,
   type WebPreviewConnection,
@@ -349,6 +352,7 @@ async function rig(
       Promise.resolve({
         name: `canopy-browser-remote-${deviceId}`,
         close: (): Promise<void> => Promise.resolve(),
+        retire: (): Promise<void> => Promise.resolve(),
       }),
   });
   previews.onClosed((deviceId) => closed.push(deviceId));
@@ -836,6 +840,7 @@ describe('controller preview proxy (CAN-8742)', () => {
         Promise.resolve({
           name: `canopy-browser-remote-${deviceId}`,
           close: (): Promise<void> => Promise.resolve(),
+          retire: (): Promise<void> => Promise.resolve(),
         }),
     });
     const first = previews.open('studio');
@@ -897,12 +902,19 @@ describe('controller preview proxy (CAN-8742)', () => {
     expect(gap.body.toString()).toContain(
       "This computer isn't connected to Studio right now.",
     );
+    // A new tab isn't made on the open preview while no session carries it.
+    await expect(r.previews.open(r.hostId)).rejects.toThrow(
+      "isn't offering web preview",
+    );
 
     // The next session negotiates preview again and carries it.
     r.connection.retryNow();
     await waitFor(() => r.connection.tunnels !== null, 'tunnels again');
     expect((await viaProxy(proxy, url, { auth })).body.toString()).toBe(
       NEXT_PAGE,
+    );
+    await expect(r.previews.open(r.hostId)).resolves.toBe(
+      `canopy-browser-remote-${r.hostId}`,
     );
     expect(r.proxies).toHaveLength(1);
 
@@ -983,6 +995,79 @@ describe('controller preview proxy (CAN-8742)', () => {
     expect(allowPreviewRequest({ url: 'chrome://settings' })).toBe(false);
     expect(allowPreviewRequest({ url: 'about:blank' })).toBe(true);
     expect(allowPreviewRequest({ url: 'not a url' })).toBe(false);
+  });
+
+  it("keeps a preview tab's page on the paired computer's local servers, at every hop", () => {
+    // A main frame, typed or redirected, is only ever one of the paired
+    // computer's local servers (CAN-8762): no public page sits in the tab,
+    // so none can send it to that computer's loopback.
+    for (const url of [
+      'http://localhost:5173/',
+      'https://127.0.0.1:8443/app',
+      'http://[::1]:3000/',
+      'http://app.localhost:3000/next',
+    ]) {
+      expect([url, allowPreviewMainFrame(url)]).toEqual([url, true]);
+      expect([
+        url,
+        allowPreviewRequest({ url, resourceType: 'mainFrame' }),
+      ]).toEqual([url, true]);
+    }
+    for (const url of [
+      'https://example.com/',
+      'http://example.com/redirect?to=http%3A%2F%2Flocalhost%3A3000%2F',
+      'http://192.168.1.10:3000/',
+      'http://localhost.example.com/',
+      'data:text/html,<p>hi</p>',
+      'file:///etc/passwd',
+    ]) {
+      expect([url, allowPreviewMainFrame(url)]).toEqual([url, false]);
+      expect([
+        url,
+        allowPreviewRequest({ url, resourceType: 'mainFrame' }),
+      ]).toEqual([url, false]);
+    }
+    // The page's own rule still applies: a main frame on the paired
+    // computer's loopback needs a loopback initiator or none, so a public
+    // frame can't send the tab there.
+    expect(
+      allowPreviewRequest({
+        url: 'http://localhost:3000/admin',
+        initiatorOrigin: 'https://embed.example',
+        resourceType: 'mainFrame',
+      }),
+    ).toBe(false);
+    expect(
+      allowPreviewRequest({
+        url: 'http://localhost:3000/admin',
+        initiatorOrigin: 'http://localhost:5173',
+        resourceType: 'mainFrame',
+      }),
+    ).toBe(true);
+    // A public frame can't send itself or another frame there either.
+    for (const initiatorOrigin of ['https://embed.example', 'null'])
+      expect(
+        allowPreviewRequest({
+          url: 'http://localhost:3000/admin',
+          initiatorOrigin,
+          resourceType: 'subFrame',
+        }),
+      ).toBe(false);
+    // A dev page's own public subresources and frames keep today's rules.
+    expect(
+      allowPreviewRequest({
+        url: 'https://cdn.example/x.js',
+        initiatorOrigin: 'http://localhost:5173',
+        resourceType: 'script',
+      }),
+    ).toBe(true);
+    expect(
+      allowPreviewRequest({
+        url: 'https://embed.example/',
+        initiatorOrigin: 'http://localhost:5173',
+        resourceType: 'subFrame',
+      }),
+    ).toBe(true);
   });
 
   it('classifies destinations from the name or literal and one lookup', async () => {

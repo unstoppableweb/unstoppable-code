@@ -764,6 +764,8 @@ export function createItemStoreMaintenanceTargets(
       ],
       // desktop_cli: multi-repo create writes the workspace CLAUDE.md.
       principals: ['electron_main', 'desktop_cli'],
+      // Agents' own file tools; a write asks under Auto (CAN-4735).
+      residualWriters: ['provider_native'],
     }),
     dataDescriptor(dataRoot, {
       row: 'workspace_repo_rules',

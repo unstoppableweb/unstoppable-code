@@ -319,6 +319,7 @@ import type {
   ApprovalMode,
   ApprovalRequestEvent,
   ApprovalRule,
+  ScheduledActivity,
 } from '@canopy/desktop-shared/types';
 import {
   createApprovalSession,
@@ -326,7 +327,11 @@ import {
 } from '../../approvals/approval-service';
 import { requestChatApproval } from '../../approvals/approval-session-registry';
 import { createDesktopSharedRunCommentsPort } from '../desktop-shared-run-comments-port';
+import { createDesktopSharedArtifactsPort } from '../desktop-shared-artifacts-port';
+import { desktopAgentActionPorts } from '../desktop-host';
+import { SharedArtifactHostedError } from '../../shared-artifacts/hosted-client';
 import {
+  SHARED_ARTIFACT_ERROR_CODES,
   SharedRunCommentStateSchema,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
@@ -1145,6 +1150,174 @@ describe('desktop agent action host', () => {
       ]),
     );
   });
+});
+
+// CAN-8019: a chat automation's own turn holds its artifact's republish grant
+// on the worktree or cowork chat surface it runs on, so both list and
+// dispatch `shared_artifact.republish`. The grant comes only from the
+// runtime's host-set automationRun: without it the real port answers
+// grantRequired before reading the automation, the source or the network.
+// The port's own checks are the artifact republish binding goldens'.
+describe('shared artifact republish on chat surfaces', () => {
+  const ARTIFACT = '6f1c2a3e-4b5d-4e6f-8a7b-9c0d1e2f3a4b';
+  const automation: ScheduledActivity = {
+    version: 1,
+    id: 'automation-1',
+    name: 'Weekly report',
+    enabled: true,
+    schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+    action: {
+      type: 'standalone_prompt',
+      chatProjectId: 'cowork-project',
+      prompt: 'Refresh the weekly report.',
+    },
+    artifactRepublish: {
+      version: 1,
+      accountId: 'account-1',
+      artifactId: ARTIFACT,
+      grantId: 'grant-1',
+      artifactTitle: 'Weekly report',
+    },
+    createdAt: CREATED_AT,
+    updatedAt: CREATED_AT,
+    failureCount: 0,
+  };
+  const republishAction = {
+    action: {
+      type: 'shared_artifact.republish',
+      source: { type: 'file', path: 'reports/weekly.html' },
+    },
+  };
+
+  function chatSurface(
+    executionScope: 'worktree' | 'directory',
+    automationRun?: { readonly automationId: string },
+  ): {
+    execute: (
+      key: 'search_actions' | 'dispatch_action',
+      args: object,
+    ) => Promise<unknown>;
+    capabilities: () => readonly string[];
+    calls: string[];
+  } {
+    const calls: string[] = [];
+    const runtime: CanopyInjectedToolRuntime = {
+      requestUserAnswers: () => Promise.resolve([]),
+      loadScriptOutput: () => Promise.resolve({ found: false, lines: [] }),
+      worktreeActionRuntime: {
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+        chatId: 'chat-1',
+        cwd: '/conformance/worktree',
+        getWindow: () => null,
+        interfacePort: windowAgentInterfacePort(() => null),
+        executionScope,
+        ...(automationRun ? { automationRun } : {}),
+      },
+    };
+    const sharedArtifacts = createDesktopSharedArtifactsPort({
+      findActivity: (id) => {
+        calls.push(`find:${id}`);
+        return Promise.resolve(id === automation.id ? automation : undefined);
+      },
+      workflowRefused: () => false,
+      pipelineRun: () => Promise.resolve(undefined),
+      signedInAccount: () => Promise.resolve('account-1'),
+      drivenRemotely: () => false,
+      resolveSource: (source) => {
+        calls.push(`resolve:${source.type}`);
+        return Promise.resolve({
+          ok: true,
+          source: {
+            type: 'workspaceFile',
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            relativePath: 'reports/weekly.html',
+          },
+        });
+      },
+      // Production publication is off (P8), as a run there answers.
+      publisher: () => ({
+        republish: (input): Promise<never> => {
+          calls.push(`publish:${input.automationId}:${input.grantId}`);
+          return Promise.reject(
+            new SharedArtifactHostedError({
+              kind: 'failed_precondition',
+              code: SHARED_ARTIFACT_ERROR_CODES.publicationDisabled,
+            }),
+          );
+        },
+      }),
+      markRefused: () => Promise.resolve(),
+      recordPublished: () => Promise.resolve(),
+    });
+    const surface = createDesktopAgentActionSurface(runtime, {
+      ports: { ...desktopAgentActionPorts(), sharedArtifacts },
+    });
+    let next = 0;
+    return {
+      calls,
+      capabilities: () => desktopAgentActionCapabilities(runtime).actionTypes,
+      execute: async (key, args) => {
+        next += 1;
+        const result = await surface.execute(key, args, {
+          host: runtime,
+          toolUseId: `toolu_${next}`,
+          scope: {
+            workspaceId: 'project-1',
+            worktreeId: 'worktree-1',
+            chatId: 'chat-1',
+          },
+        });
+        const parsed: unknown = JSON.parse(result.text);
+        return parsed;
+      },
+    };
+  }
+
+  it.each(['worktree', 'directory'] as const)(
+    'a %s chat lists it, and answers grantRequired outside an automation run',
+    async (executionScope) => {
+      const chat = chatSurface(executionScope);
+      expect(chat.capabilities()).toContain('shared_artifact.republish');
+      await expect(
+        chat.execute('search_actions', {
+          category: 'sharing',
+          actionType: 'shared_artifact.republish',
+        }),
+      ).resolves.toMatchObject({
+        actions: [{ type: 'shared_artifact.republish', category: 'sharing' }],
+      });
+      await expect(
+        chat.execute('dispatch_action', republishAction),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'authorization_conflict' },
+        result: { status: 'refused', reason: 'grantRequired' },
+      });
+      expect(chat.calls).toEqual([]);
+    },
+  );
+
+  it.each(['worktree', 'directory'] as const)(
+    "a %s chat automation's own turn reaches the publisher with its binding's grant",
+    async (executionScope) => {
+      const chat = chatSurface(executionScope, {
+        automationId: automation.id,
+      });
+      await expect(
+        chat.execute('dispatch_action', republishAction),
+      ).resolves.toMatchObject({
+        ok: false,
+        result: { status: 'refused', reason: 'publicationDisabled' },
+      });
+      expect(chat.calls).toEqual([
+        'find:automation-1',
+        'resolve:file',
+        'publish:automation-1:grant-1',
+      ]);
+    },
+  );
 });
 
 // These boundary contracts are part of the desktop settings action host: a replayable

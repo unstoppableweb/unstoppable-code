@@ -39,6 +39,7 @@ import type {
   CanopyChannelListenerOptions,
   CanopyChannelOpenAttempt,
   CanopyChannelOpenRequest,
+  CanopyConnectionPeer,
   CanopyFramedConnection,
 } from './types';
 
@@ -72,6 +73,8 @@ export interface CanopyFramedConnectionOptions {
   readonly handshakeTimeoutMs?: number;
   /** After a close, a duplex the peer has not finished closing is destroyed. */
   readonly closeTimeoutMs?: number;
+  /** Server only: the accepted socket's peer credentials, as the host read them (CAN-6986). */
+  readonly peer?: CanopyConnectionPeer | null;
 }
 
 const DEFAULT_MAX_BUFFERED_MESSAGES = 256;
@@ -549,6 +552,10 @@ class FramedConnection implements CanopyFramedConnection {
     duplex.on('end', () => this.finish(CONNECTION_CLOSED));
     duplex.on('close', () => this.finish(CONNECTION_CLOSED));
     duplex.on('error', () => this.finish(CONNECTION_CLOSED));
+  }
+
+  get peer(): CanopyConnectionPeer | null | undefined {
+    return this.options.peer;
   }
 
   get maxFrameBytes(): number {

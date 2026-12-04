@@ -842,6 +842,8 @@ export interface ActivityPanelProps {
     sectionId: string,
     hidden: boolean,
   ) => void;
+  /** What the card says with no content; see `ActivityCardView`. */
+  readonly cardEmptyTitle?: string;
   /** Controlled ordering seam for hosts with their own persistence model. */
   readonly sectionOrder?: readonly string[];
   readonly onSectionOrderChange?: (order: readonly string[]) => void;
@@ -862,6 +864,7 @@ export type ActivitySectionBodyProps = Omit<
   | 'onOpenCardSection'
   | 'cardHiddenSections'
   | 'onCardSectionHiddenChange'
+  | 'cardEmptyTitle'
   | 'sectionOrder'
   | 'onSectionOrderChange'
 > & {
@@ -1308,6 +1311,7 @@ export function ActivityPanel({
   onOpenCardSection,
   cardHiddenSections,
   onCardSectionHiddenChange,
+  cardEmptyTitle,
   sectionOrder,
   onSectionOrderChange,
   sectionBodyOnly,
@@ -2033,6 +2037,9 @@ export function ActivityPanel({
           onReorder={reorderSections}
           hiddenKeys={cardHiddenSections}
           onHiddenChange={onCardSectionHiddenChange}
+          {...(cardEmptyTitle === undefined
+            ? {}
+            : { emptyTitle: cardEmptyTitle })}
           onRunAction={setCardActionKey}
           onMoreOpen={(): void => setActionBodiesMounted(true)}
         />

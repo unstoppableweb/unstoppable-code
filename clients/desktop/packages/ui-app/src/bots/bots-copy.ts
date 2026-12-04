@@ -1,5 +1,5 @@
 /**
- * Copy for the Bots section, pinned rows and the Bots list (BOTS-08). "Bot"
+ * Copy for the Bots section, pinned Bots and the Bots list (BOTS-08). "Bot"
  * and "Bots" name the product surface, as "Orchestrator" does, so they keep
  * their capital inside a sentence.
  */
@@ -8,9 +8,6 @@ export const BOTS_COPY = {
   expandSection: 'Expand Bots',
   collapseSection: 'Collapse Bots',
   openList: 'All Bots',
-  pinnedMoreLabel: (count: number): string =>
-    `More, show ${count} more pinned ${count === 1 ? 'Bot' : 'Bots'}`,
-  pinnedLessLabel: 'Less, show fewer pinned Bots',
   pageTitle: 'Bots',
   pageDescription:
     'Orchestrators you name and point at a job. Pin one to a project to keep it close at hand.',
@@ -43,12 +40,20 @@ export const BOTS_COPY = {
   // page header's gear does.
   rowMenuLabel: 'Bot actions',
   openSettings: 'Settings',
+  // The spinner standing in for a row's glyph while its chat opens
+  // (CAN-8917). The Bot page's line meanwhile reads "Opening <name>…".
+  rowOpening: 'Opening',
   pinToTop: 'Pin to top',
   unpinFromTop: 'Unpin from top',
   pinToProject: 'Pin to project',
   noProjects: 'No projects yet',
   hideFromSidebar: 'Hide from sidebar',
   unpinFromProject: 'Unpin from this project',
+  // A project's own menu: one row per Bot pinned to it (CAN-8938).
+  unpinBotFromProject: (name: string): string => `Unpin ${name} Bot`,
+  // The project icon's hover names the Bot or Bots pinned to it (CAN-8938).
+  pinnedBotsLabel: (names: readonly string[]): string =>
+    `${names.join(', ')} ${names.length === 1 ? 'Bot' : 'Bots'}`,
   sectionMenuLabel: 'More actions for Bots',
   hiddenBotsSection: 'Hidden Bots',
   noHiddenBots: 'No hidden Bots',
@@ -145,19 +150,42 @@ export const BOT_SETTINGS_COPY = {
 } as const;
 
 /**
- * Bot settings' "Don't ask again" choice for agents' pin and sidebar
- * proposals (CAN-8702). Only a proposal card's Apply turns it on.
+ * Bot settings' "Don't ask again" choices for agents' proposals, one per
+ * kind of change (CAN-8702, CAN-8925). Only a proposal card's Apply turns
+ * one on.
  */
 export const BOT_PROPOSAL_AUTO_APPLY_COPY = {
   title: 'Agent proposals',
-  label: 'Apply pin and sidebar changes without asking',
-  onDescription:
-    "Agents' proposals to change only this Bot's pinned projects or sidebar placement apply at once. Turn this off to be asked again.",
-  offDescription:
-    "Agents ask before changing this Bot's pinned projects or sidebar placement. To stop asking, check Don't ask again on one of their proposals.",
   failedTitle: "Couldn't turn this off",
-  failedBody:
-    'Pin and sidebar changes may still apply without asking. Try again.',
+  scopes: {
+    placement: {
+      label: 'Apply pin and sidebar changes without asking',
+      onDescription:
+        "Agents' proposals to change only this Bot's pinned projects or sidebar placement apply at once. Turn this off to be asked again.",
+      offDescription:
+        "Agents ask before changing this Bot's pinned projects or sidebar placement. To stop asking, check Don't ask again on one of their proposals.",
+      failedBody:
+        'Pin and sidebar changes may still apply without asking. Try again.',
+    },
+    instructions: {
+      label: 'Apply instruction changes without asking',
+      onDescription:
+        "Agents' proposals to change this Bot's instructions apply at once. Turn this off to be asked again.",
+      offDescription:
+        "Agents ask before changing this Bot's instructions. To stop asking, check Don't ask again on one of their proposals.",
+      failedBody:
+        'Instruction changes may still apply without asking. Try again.',
+    },
+    details: {
+      label: 'Apply name, description and avatar changes without asking',
+      onDescription:
+        "Agents' proposals to change only this Bot's name, description or avatar apply at once. Turn this off to be asked again.",
+      offDescription:
+        "Agents ask before changing this Bot's name, description or avatar. To stop asking, check Don't ask again on one of their proposals.",
+      failedBody:
+        'Name, description and avatar changes may still apply without asking. Try again.',
+    },
+  },
 } as const;
 
 /** Why a Bot settings Save failed, as one sentence. */

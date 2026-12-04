@@ -34,6 +34,8 @@ import {
   dispatchActionDescription,
   BROWSER_ACTION_TYPES,
   browserDispatchJsonSchema,
+  SHARED_ARTIFACT_ACTION_TYPES,
+  sharedArtifactDispatchJsonSchema,
   SHARED_RUN_COMMENT_ACTION_TYPES,
   sharedRunCommentDispatchJsonSchema,
   ENVIRONMENT_ACTION_TYPES,
@@ -1978,6 +1980,10 @@ function desktopDispatchActionJsonSchema(
         dispatchJsonSchema: browserDispatchJsonSchema,
       },
       {
+        types: SHARED_ARTIFACT_ACTION_TYPES,
+        dispatchJsonSchema: sharedArtifactDispatchJsonSchema,
+      },
+      {
         types: SHARED_RUN_COMMENT_ACTION_TYPES,
         dispatchJsonSchema: sharedRunCommentDispatchJsonSchema,
       },
@@ -2001,6 +2007,7 @@ function desktopDispatchActionJsonSchema(
       ...PIPELINES_ACTION_TYPES,
       ...PIPELINE_EXECUTIONS_ACTION_TYPES,
       ...BROWSER_ACTION_TYPES,
+      ...SHARED_ARTIFACT_ACTION_TYPES,
       ...SHARED_RUN_COMMENT_ACTION_TYPES,
       ...DESKTOP_LEGACY_ACTION_JSON_ENUM_ORDER,
     ],

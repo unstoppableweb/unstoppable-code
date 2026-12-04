@@ -47,7 +47,10 @@ export function ownWindowCheck<Sender extends PairedComputerWindowSender>(
 
 /** The parts of `RemoteControlService` the window API drives. */
 export interface PairedComputerWindowService {
-  holdComputer(deviceId: string): Promise<PairedComputerHold>;
+  holdComputer(
+    deviceId: string,
+    options?: { joinOnly?: boolean },
+  ): Promise<PairedComputerHold>;
   invokeComputer(
     deviceId: string,
     channel: string,
@@ -171,12 +174,15 @@ export class PairedComputerWindowApi<
   async hold(
     sender: Sender,
     deviceId: unknown,
+    joinOnly?: unknown,
   ): Promise<PairedComputerHoldResult> {
     this.assertOwnWindow(sender);
     const id = parseDeviceId(deviceId);
     this.watchRenderer(sender);
     const resets = this.rendererResets.get(sender.id);
-    const hold = await this.options.service.holdComputer(id);
+    const hold = await this.options.service.holdComputer(id, {
+      joinOnly: joinOnly === true,
+    });
     // The renderer that asked is gone: its successor never saw this hold.
     if (sender.isDestroyed() || this.rendererResets.get(sender.id) !== resets) {
       hold.release();

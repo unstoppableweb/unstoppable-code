@@ -1,10 +1,13 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
+import { requestMcpRemovalRepair } from '@canopy/ui-app/capability';
 import {
   useInstalledItemStatuses,
+  type InstalledItemMutationOutcome,
   type InstalledItemSnapshotState,
   type InstalledItemStatusController,
   type InstalledItemStatusSource,
 } from '@canopy/ui-shared';
+import type { InstalledItemUninstallTarget } from '@canopy/protocol/installed-items';
 import { withIpcErrorMessage } from '@/lib/ipcErrorMessage';
 import { SKILLS_CHANGED_EVENT } from '@/lib/skillsChanged';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
@@ -175,8 +178,29 @@ export function useDesktopInstalledItemStatuses(
     source,
     'Status is unavailable in this window.',
   );
+  const { uninstall: uninstallItem } = controller;
+  // A device server's failed Delete opens Repair, as deleteDesktopMcpTarget
+  // does. A server already gone hands off to its cleanup notice instead.
+  // No scope recheck: a refusal landing after a switch only reveals and
+  // prefills Repair. Revisit if Repair ever acts without Check and confirm.
+  const uninstall = useCallback(
+    async (
+      target: InstalledItemUninstallTarget,
+    ): Promise<InstalledItemMutationOutcome> => {
+      const outcome = await uninstallItem(target);
+      if (
+        target.kind === 'mcp-server' &&
+        !outcome.ok &&
+        outcome.cleanupIncomplete !== true
+      )
+        requestMcpRemovalRepair(target.serverId);
+      return outcome;
+    },
+    [uninstallItem],
+  );
   return {
     ...controller,
+    uninstall,
     sourceKey,
     state: enabled && loading ? LOADING : controller.state,
   };

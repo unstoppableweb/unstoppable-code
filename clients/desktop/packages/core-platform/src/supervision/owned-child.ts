@@ -786,11 +786,43 @@ function loadNative(
       while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
       mapped.loadDiagnostic = bytes.subarray(0, end).toString('utf8');
     }
+    // CAN-6986: a library-validation refusal of the daemon's socket peer
+    // addon names its reason here, with the path redacted as on Linux.
+    if (os === 'darwin' && typeof message === 'string')
+      mapped.loadDiagnostic = message
+        .split(file)
+        .join('<addon>')
+        .slice(0, 1024);
     throw mapped;
   }
   if (!isNative(module.exports))
     throw fail('capability_unavailable', UNSUPPORTED);
   return module.exports;
+}
+
+const windowsHelperLauncherCache = new Map<string, OwnedChildNative>();
+
+/**
+ * Loads and caches the Windows `core-owned-child.node` addon strictly for the
+ * verified helper launcher path. Existing `loadNative` callers keep their own
+ * load isolation and are never shared with this cache.
+ */
+export function loadWindowsHelperLauncher(
+  nativePath: string,
+): OwnedChildNative {
+  if (
+    !/^[A-Za-z]:\\/.test(nativePath) ||
+    Array.from(nativePath).some((character) => character.charCodeAt(0) < 32) ||
+    path.win32.normalize(nativePath) !== nativePath ||
+    path.win32.basename(nativePath) !== OWNED_CHILD_FILE
+  )
+    throw fail('capability_unavailable', UNSUPPORTED);
+  const key = nativePath.toLowerCase();
+  const cached = windowsHelperLauncherCache.get(key);
+  if (cached !== undefined) return cached;
+  const loaded = loadNative('win32', nativePath);
+  windowsHelperLauncherCache.set(key, loaded);
+  return loaded;
 }
 
 /**
@@ -1749,6 +1781,42 @@ export function loadFolderEntryCommit(
     const source = [from.components, from.folder, from.entry];
     const target = to === undefined ? [] : [to.components, to.folder, to.entry];
     Reflect.apply(commit, native, [operation, anchor, ...source, ...target]);
+  };
+}
+
+/** The kernel's credentials for an accepted local socket's peer (CAN-6986). */
+export interface SocketPeer {
+  readonly uid: number;
+  readonly pid: number;
+}
+
+/**
+ * The addon's socket peer read (Darwin and Linux, CAN-6986): SO_PEERCRED on
+ * Linux, LOCAL_PEERCRED and LOCAL_PEERPID on Darwin, as the kernel recorded
+ * them at connect. Null when it reports no valid credentials.
+ */
+export function loadSocketPeer(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): (fd: number) => SocketPeer | null {
+  if (os !== 'darwin' && os !== 'linux')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  const native = loadNative(os, nativePath);
+  const read = field(native, 'socketPeer');
+  if (typeof read !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return (fd): SocketPeer | null => {
+    const value = call((): unknown => Reflect.apply(read, native, [fd]));
+    const uid = field(value, 'uid');
+    const pid = field(value, 'pid');
+    return typeof uid === 'number' &&
+      Number.isSafeInteger(uid) &&
+      uid >= 0 &&
+      typeof pid === 'number' &&
+      Number.isSafeInteger(pid) &&
+      pid > 0
+      ? { uid, pid }
+      : null;
   };
 }
 

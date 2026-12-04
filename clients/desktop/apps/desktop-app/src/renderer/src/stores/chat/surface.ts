@@ -10,7 +10,12 @@ import {
   type ChatTabPluginSelections,
 } from '@canopy/desktop-shared/types';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { readShownCustomBotId } from '@/lib/bots/bot-workspace';
 import { isCustomBotWriteAdmitted } from './bot-write-admission';
 import { isOneWindowEnabled } from '../oneWindowStore';
 import { withRequiredPipelineEditorSkill } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
@@ -21,6 +26,7 @@ import {
   useProjectsStore,
 } from '../projectsStore';
 import { useNavigationStore } from '../navigationStore';
+import { useCurrentUiStateStore } from '../currentUiStateStore';
 
 export { withRequiredPipelineEditorSkill } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 
@@ -191,4 +197,21 @@ export function canReceiveWorktreeChatActivity(
 export function isAppAdvisorWindowFocused(): boolean {
   const navigation = useNavigationStore.getState();
   return navigation.appAdvisorOpen && navigation.appAdvisorFocused;
+}
+
+/**
+ * Main renderer mirror: whether a Bot chat's reply is in view as its turn
+ * ends. The Orchestrator's chats are whenever the Bot window is focused, as
+ * before. A custom Bot's are only while that focused window shows the same
+ * Bot (CAN-8950), read at the turn end, so another Bot's reply still marks
+ * its sidebar row unread.
+ */
+export function isMirroredBotChatInFocusedView(projectId: string): boolean {
+  if (!isAppAdvisorWindowFocused()) return false;
+  const botId = botIdForProjectId(projectId);
+  if (botId === null || botId === APP_ADVISOR_BOT_ID) return true;
+  const shown = readShownCustomBotId(
+    useCurrentUiStateStore.getState().slices['appAdvisor.window'],
+  );
+  return shown === botId;
 }

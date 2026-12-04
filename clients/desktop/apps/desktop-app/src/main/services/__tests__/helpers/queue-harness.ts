@@ -91,6 +91,8 @@ export function createQueueHarness(
     settleCancelledTurn: () => Promise.resolve(),
     hasActiveProviderTurn: (target) => activeTurns.has(targetKey(target)),
     hasPendingProviderContinuation: () => false,
+    // No committed tab: a row keeps its own plugin selection (CAN-8630).
+    readCommittedPluginSelections: () => Promise.resolve(undefined),
     persistRuntime: (
       target,
       queuedMessageIds,

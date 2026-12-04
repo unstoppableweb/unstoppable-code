@@ -18,6 +18,7 @@ import {
   loadModelGatewayCredential,
   GatewayCredentialStorageUnavailableError,
 } from '../lib/model-gateway-credential-store';
+import { modelGatewayCredentialConnectSaved } from '../lib/model-gateway-credential-save-outcome';
 import { probeModelGateway } from './model-gateway-probe';
 import { aiGatewaySettingsAvailable } from './ai-gateway-availability';
 import {
@@ -126,7 +127,7 @@ export async function connectDesktopGateway(
           // Reuses serialized validation/storage, including endpoint staging and identity fencing.
           const { saveModelGatewayCredentialInOrder } =
             await import('../ipc/settings');
-          const validation = await saveModelGatewayCredentialInOrder(
+          const save = await saveModelGatewayCredentialInOrder(
             {
               organizationId,
               baseUrl: result.baseUrl,
@@ -140,7 +141,8 @@ export async function connectDesktopGateway(
               },
             },
           );
-          if (!validation.valid) return { status: 'unreachable' };
+          if (!modelGatewayCredentialConnectSaved(save))
+            return { status: 'unreachable' };
         }
         return result;
       },
@@ -218,7 +220,7 @@ export async function connectDeviceGateway(
         });
         if (result.status !== 'connected') return result;
         if (parsed.apiKey) {
-          const validation = await saveModelGatewayCredentialInOrder(
+          const save = await saveModelGatewayCredentialInOrder(
             { organizationId, baseUrl: result.baseUrl, apiKey },
             {
               ...(signal ? { signal } : {}),
@@ -226,7 +228,8 @@ export async function connectDeviceGateway(
               beforeSave: requireDeviceGatewayScope,
             },
           );
-          if (!validation.valid) return { status: 'unreachable' };
+          if (!modelGatewayCredentialConnectSaved(save))
+            return { status: 'unreachable' };
         }
         return result;
       },

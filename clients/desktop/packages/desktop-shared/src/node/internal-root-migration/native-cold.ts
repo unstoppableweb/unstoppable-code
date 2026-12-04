@@ -6,6 +6,7 @@ import {
   createPlatformServices,
   observeLinuxColdProcesses,
   observeWindowsColdProcesses,
+  OWNED_CHILD_FILE,
   WindowsColdInspectionError,
   WINDOWS_PROCESS_FILE,
   type NativeColdProcess,
@@ -483,6 +484,24 @@ export async function assertInternalRootNativeDaemonStopped(
     throw new Error('Daemon endpoint inspection incomplete');
 }
 
+const WINDOWS_TARGET_BY_ARCH: Readonly<
+  Record<string, 'win32-x64' | 'win32-arm64'>
+> = {
+  x64: 'win32-x64',
+  arm64: 'win32-arm64',
+};
+
+function requireWindowsLocalDrivePath(value: string): string {
+  if (
+    !/^[A-Za-z]:\\/.test(value) ||
+    Array.from(value).some((character) => character.charCodeAt(0) < 32) ||
+    path.win32.normalize(value) !== value
+  ) {
+    throw new Error('Windows cold host requires a normalized local drive path');
+  }
+  return value;
+}
+
 /** Trusted deployment selection only; no PATH search or fallback to another helper. */
 export function internalRootColdHost(
   os: NativeOS,
@@ -497,35 +516,64 @@ export function internalRootColdHost(
     census?: LinuxColdCensusOptions,
   ) => Promise<readonly NativeColdProcess[]>;
   readonly windowsProcessPath?: string;
+  readonly ownedChildPath?: string;
 } {
-  const windowsProcessPath =
-    location.kind === 'repository'
-      ? path.win32.join(
-          location.root,
-          '.cache',
-          'bin',
-          'win32-x64',
-          WINDOWS_PROCESS_FILE,
-        )
-      : location.kind === 'desktop'
-        ? path.win32.join(location.resources, 'bin', WINDOWS_PROCESS_FILE)
-        : path.win32.join(
-            path.win32.dirname(location.executable),
-            WINDOWS_PROCESS_FILE,
-          );
+  let windowsProcessPath: string | undefined;
+  let ownedChildPath: string | undefined;
+  if (os === 'win32') {
+    if (location.kind === 'repository') {
+      const root = requireWindowsLocalDrivePath(location.root);
+      const target = WINDOWS_TARGET_BY_ARCH[process.arch];
+      if (!target) {
+        throw new Error(`Unsupported Windows architecture: ${process.arch}`);
+      }
+      windowsProcessPath = path.win32.join(
+        root,
+        '.cache',
+        'bin',
+        target,
+        WINDOWS_PROCESS_FILE,
+      );
+      ownedChildPath = path.win32.join(
+        root,
+        '.cache',
+        'native-owned-child',
+        target,
+        OWNED_CHILD_FILE,
+      );
+    } else if (location.kind === 'desktop') {
+      const resources = requireWindowsLocalDrivePath(location.resources);
+      windowsProcessPath = path.win32.join(
+        resources,
+        'bin',
+        WINDOWS_PROCESS_FILE,
+      );
+      ownedChildPath = path.win32.join(resources, 'cli', OWNED_CHILD_FILE);
+    } else {
+      const executable = requireWindowsLocalDrivePath(location.executable);
+      const dir = path.win32.dirname(executable);
+      windowsProcessPath = path.win32.join(dir, WINDOWS_PROCESS_FILE);
+      ownedChildPath = path.win32.join(dir, OWNED_CHILD_FILE);
+    }
+  }
   const endpoints = createPlatformEndpointServices(os);
   return {
     services: createPlatformServices(
       os,
       endpoints,
-      os === 'win32' ? { windowsProcessPath } : {},
+      os === 'win32' && windowsProcessPath !== undefined
+        ? { windowsProcessPath, ownedChildPath }
+        : {},
     ),
-    ...(os === 'win32' ? { windowsProcessPath } : {}),
+    ...(os === 'win32' ? { windowsProcessPath, ownedChildPath } : {}),
     observe:
       os === 'win32'
         ? async () => {
             try {
-              return await observeWindowsColdProcesses(windowsProcessPath);
+              return await observeWindowsColdProcesses(
+                windowsProcessPath ?? '',
+                ownedChildPath,
+              );
             } catch (error) {
               if (error instanceof WindowsColdInspectionError) throw error;
               const detail =

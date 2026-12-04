@@ -64,6 +64,8 @@ export type UpdateTrackedPlanInput = UpdateTrackedPlanRequest & {
   expectedRevision?: number;
   /** With it, a write against a plan from another source is refused. */
   expectedSource?: TrackedPlanData['source'];
+  /** With it, a write against a plan in another review status is refused. */
+  expectedReviewStatus?: TrackedPlanData['reviewStatus'];
 };
 
 export interface ImportTrackedPlanInput {

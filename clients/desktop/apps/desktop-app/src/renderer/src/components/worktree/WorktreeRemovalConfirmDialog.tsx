@@ -1,5 +1,10 @@
+import { useRemovalArchiveImpact } from '@/lib/archive-schedule-warning';
+import { openAffectedWorkflow } from '@/lib/open-affected-workflow';
 import type { JSX } from 'react';
-import { WorktreeRemovalDialog } from '@canopy/ui-shared/components';
+import {
+  WorktreeRemovalDialog,
+  ArchiveScheduleWarning,
+} from '@canopy/ui-shared/components';
 import type { DiffStats } from '@canopy/desktop-shared/types';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { type WorktreeDeleteLabels } from '@canopy/ui-app';
@@ -46,6 +51,8 @@ export function WorktreeRemovalConfirmDialog({
   onCancel,
   onConfirm,
 }: WorktreeRemovalConfirmDialogProps): JSX.Element {
+  const impact = useRemovalArchiveImpact(target.workspaceId, target.worktreeId);
+  const affected = impact.schedules.length > 0;
   useCurrentUiStateReporter(`worktree.archiveDialog.${target.worktreeId}`, {
     open: true,
     workspaceId: target.workspaceId,
@@ -78,7 +85,28 @@ export function WorktreeRemovalConfirmDialog({
       retentionDetail={
         hasLocalWork ? labels.localWorkRetentionDetail : labels.retentionDetail
       }
-      disabled={blocked || archiveInProgress}
+      disabled={blocked || archiveInProgress || impact.checking}
+      focusCancel={affected}
+      confirmActionLabel={
+        affected
+          ? labels.dialogDestructive
+            ? 'Delete anyway'
+            : 'Archive anyway'
+          : undefined
+      }
+      warning={
+        affected ? (
+          <ArchiveScheduleWarning
+            schedules={impact.schedules}
+            scope="task"
+            action={labels.dialogDestructive ? 'delete' : 'archive'}
+            onOpenWorkflow={(schedule) => {
+              onCancel();
+              openAffectedWorkflow(schedule);
+            }}
+          />
+        ) : undefined
+      }
       testIdSuffix={testIdSuffix}
       onCancel={onCancel}
       onConfirm={onConfirm}

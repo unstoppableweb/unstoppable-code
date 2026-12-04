@@ -144,6 +144,9 @@ export function createConversationHostClientBridge(
         chatId = null;
         return;
       }
+      // A binding that has read nothing yet (a rebind's interim view) neither
+      // replaces the transcript nor ends or starts a turn.
+      if (view.stateVersion === null && view.transcript.length === 0) return;
       const nextChatId = binding.localChatId;
       if (chatId !== null && nextChatId !== chatId) {
         reset();

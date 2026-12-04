@@ -22,7 +22,7 @@ import {
   listStoredPipelines,
   saveStoredPipeline,
 } from '@canopy/execution-engine/pipelines/store';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type * as NodeFs from 'node:fs';
@@ -34,7 +34,11 @@ import * as storeModule from '@canopy/execution-engine/pipelines/store';
 import * as readStoreModule from '@canopy/execution-engine/pipelines/store-read';
 import * as pipelineInstallContext from '../../pipelines/pipeline-install-context';
 import * as resourceLanes from '../../pipelines/resource-lanes';
-import { PIPELINE_GRANTS } from '@canopy/protocol/canopy-core';
+import {
+  PIPELINE_GRANTS,
+  type PipelineDefinitionUpsertParams,
+  type PipelineDefinitionUpsertResult,
+} from '@canopy/protocol/canopy-core';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   PipelinePackageManifestV1,
@@ -48,7 +52,9 @@ import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/
 import { pipelineDefinitionOwnerKey } from '@canopy/core-runtime/node/pipeline';
 import {
   PIPELINE_DEFINITION_DESKTOP_CALLER,
+  clearPipelineDefinitionRemoteLinks,
   saveUserPipeline,
+  setPipelineDefinitionRemoteLink,
   setPipelineDefinitionRouteProvider,
   type PipelineDefinitionWriteRoute,
 } from '../../canopy-runtime/pipeline-definition-dispatch';
@@ -70,6 +76,7 @@ import {
   setTriggerInputDefs,
   setTriggerTypes,
   type IPCResult,
+  type IPCResultWithOutcome,
   type PipelineInfo,
   type PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
@@ -86,6 +93,8 @@ import {
 import { withPipelineListMakers } from '../../pipelines/workflow-provenance-reads';
 import {
   IPC_CHANNELS,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
   type AppAdvisorAction,
   type AppAdvisorActionResponse,
   type InstallAutomationPipelinesResponse,
@@ -1665,6 +1674,140 @@ describe('core definition writes', () => {
     });
   });
 
+  it('creates a definition under the id the caller chose, refuses a taken one or one given with an edit, and writes nothing then (CAN-7524)', async () => {
+    const upsert = (
+      params: Partial<PipelineDefinitionUpsertParams>,
+      key: string,
+    ): Promise<PipelineDefinitionUpsertResult> =>
+      runtime.instruction(
+        'core.pipeline.definition.upsert',
+        {
+          definitionId: null,
+          expectedRevision: null,
+          scope: {},
+          source: 'user',
+          name: 'Golden chosen id',
+          format: 'yaml',
+          document: GOLDEN_USER_PIPELINE_YAML,
+          _meta: { idempotencyKey: key },
+          ...params,
+        },
+        {
+          caller: PIPELINE_DEFINITION_DESKTOP_CALLER,
+          metadata: { idempotencyKey: key },
+        },
+      );
+    const chosen = randomUUID();
+    const created = await upsert(
+      { createId: chosen },
+      `golden-create-${chosen}`,
+    );
+    expect(created.definition).toMatchObject({
+      definitionId: chosen,
+      revision: 1,
+    });
+    expect(getStoredPipeline(chosen).data?.info.name).toBe('Golden chosen id');
+    const before = listStoredPipelines().data?.length;
+    // Another request creating the same content under that id is refused
+    // too: a chosen id is never taken for the request's own earlier commit.
+    await expect(
+      upsert({ createId: chosen }, `golden-create-same-${chosen}`),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    // Another create under the same id is refused; the first copy stays.
+    await expect(
+      upsert(
+        { createId: chosen, name: 'Golden chosen id, again' },
+        `golden-create-again-${chosen}`,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    // The same id in other letter case names the same file on a
+    // case-insensitive disk, so it's refused as taken too.
+    await expect(
+      upsert(
+        { createId: chosen.toUpperCase(), name: 'Golden chosen id, upper' },
+        `golden-create-upper-${chosen}`,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    // An edit names its definition; a create id beside it is refused.
+    await expect(
+      upsert(
+        { definitionId: chosen, createId: randomUUID(), name: 'Golden edit' },
+        `golden-edit-with-create-${chosen}`,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(listStoredPipelines().data?.length).toBe(before);
+    expect(getStoredPipeline(chosen).data?.info).toMatchObject({
+      name: 'Golden chosen id',
+      revision: 1,
+    });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, chosen)).toEqual({
+      success: true,
+    });
+    // Main's dispatch passes the id through.
+    const viaDispatch = randomUUID();
+    expect(
+      await saveUserPipeline({
+        createId: viaDispatch,
+        name: 'Golden chosen id, dispatch',
+        description: '',
+        icon: '',
+        content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+      }),
+    ).toMatchObject({ success: true, data: { id: viaDispatch } });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, viaDispatch)).toEqual({
+      success: true,
+    });
+  });
+
+  it("records and clears a definition's share link through core, refusing an older link and leaving the definition as it was (CAN-7524)", async () => {
+    const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+      name: 'Golden share link',
+      description: '',
+      icon: '',
+      content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+    })) as IPCResult<PipelineInfo>;
+    const id = saved.data?.id ?? '';
+    const remoteId = `golden-share-${randomUUID()}`;
+    const link = {
+      accountId: 'golden-account',
+      remoteId,
+      contentHash: 'sha256:golden',
+      shareScope: 'private' as const,
+      sharedAt: '2026-12-02T10:00:00.000Z',
+    };
+    const set = await setPipelineDefinitionRemoteLink(id, link);
+    expect(set).toMatchObject({ success: true, data: { id, remote: link } });
+    expect(getStoredPipeline(id).data?.info.remote).toEqual(link);
+    // An older link than the recorded one is refused; the newer one stays.
+    const older = await setPipelineDefinitionRemoteLink(id, {
+      ...link,
+      contentHash: 'sha256:older',
+      sharedAt: '2026-12-01T10:00:00.000Z',
+    });
+    expect(older.success).toBe(false);
+    expect(getStoredPipeline(id).data?.info.remote).toEqual(link);
+    // A link on a definition that doesn't exist is refused, and writes nothing.
+    expect(
+      (await setPipelineDefinitionRemoteLink(randomUUID(), link)).success,
+    ).toBe(false);
+    expect(await clearPipelineDefinitionRemoteLinks(remoteId)).toEqual({
+      success: true,
+      data: 1,
+    });
+    expect(getStoredPipeline(id).data?.info.remote).toBeUndefined();
+    expect(await clearPipelineDefinitionRemoteLinks(remoteId)).toEqual({
+      success: true,
+      data: 0,
+    });
+    expect(getStoredPipeline(id).data?.info).toMatchObject({
+      name: 'Golden share link',
+      revision: 1,
+    });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
+  });
+
   // CAN-5239: a stored user pipeline is dated by its first save on this host.
   it('dates a user definition by its first save, keeps that date on edits and lists it on its row only', async () => {
     const input = {
@@ -2957,6 +3100,12 @@ describe('workflow schedules (CAN-5782)', () => {
     });
   });
 
+  // CAN-8876: Labs turns Bots on by default, so a case that pins the
+  // experiment hands Labs its choice back afterwards.
+  afterEach(() => {
+    mockBotsExperiment = undefined;
+  });
+
   // CAN-8135: automation.list's createdBy and pipeline.history's schedules,
   // read from the committed automations file. CAN-8143: a removed schedule
   // keeps its target and owner beside its history, so the caller that
@@ -3590,6 +3739,10 @@ describe('workflow schedules (CAN-5782)', () => {
   // it, read from the record's own history; a workflow's schedule reads its
   // Workflow page's History instead, and agents never get the field.
   it('names who added a schedule that runs no workflow on the window list only', async () => {
+    // CAN-8876: this case covers the Bots-off path, which stays reachable
+    // when someone switches Bots off; Bots-on schedule asks have their own
+    // cases.
+    mockBotsExperiment = false;
     const pipelineId = await savedId();
     const agentCreated = (response: unknown): string =>
       (response as { result?: { result?: { activity?: { id?: string } } } })
@@ -4952,6 +5105,10 @@ describe('workflow schedules (CAN-5782)', () => {
   });
 
   it('lets an agent-created and an installed workflow take more schedules, run each as the first, and keep them on Remove', async () => {
+    // CAN-8876: this case covers the Bots-off path, which stays reachable
+    // when someone switches Bots off; Bots-on schedule asks have their own
+    // cases.
+    mockBotsExperiment = false;
     const grantedId = await savedId();
     const installedId = await savedId();
     const author = {
@@ -5382,8 +5539,8 @@ describe('workflow schedules (CAN-5782)', () => {
       );
       const afterScheduleEdit = await runsAs();
       const afterScheduleEditNotice = await notice();
-      // The Pipeline Editor assistant saving its draft is an agent's write,
-      // never a person's takeover.
+      // The Pipeline Editor assistant saving its draft in a turn the person
+      // didn't start is refused: it writes nothing and takes nothing back.
       await personSave();
       // A run that read this takeover before the assistant's save starts as
       // the agent's: the takeover no longer holds once its definition is
@@ -5413,15 +5570,19 @@ describe('workflow schedules (CAN-5782)', () => {
           takeover.personAuthoredAt,
           nativeGrantContentHash(parsePipelineText(GOLDEN_NO_JOBS_YAML)),
         );
-      const { savePipelineEditorSnapshot } =
+      const { savePipelineEditorSnapshot, UNATTENDED_ASSISTANT_SAVE_REFUSED } =
         await import('../../pipeline-editor/editor-save');
-      // An assistant draft refused as stale writes nothing and takes
-      // nothing back.
-      const staleAssistantSave = await savePipelineEditorSnapshot({
-        id: 'golden-stale-assistant-draft',
-        target: { persistedId: pipelineId, source: 'user', revision: 1 },
-        pipeline: parsePipelineText(SCHEDULED_YAML),
-      });
+      // An assistant draft refused as stale, in a turn the person started,
+      // writes nothing and takes nothing back.
+      const staleAssistantSave = await savePipelineEditorSnapshot(
+        {
+          id: 'golden-stale-assistant-draft',
+          target: { persistedId: pipelineId, source: 'user', revision: 1 },
+          pipeline: parsePipelineText(SCHEDULED_YAML),
+        },
+        undefined,
+        true,
+      );
       const takeoverHeldAfterStale =
         takeover !== undefined &&
         personTakeoverHolds(
@@ -5477,6 +5638,10 @@ describe('workflow schedules (CAN-5782)', () => {
         takeoverHeld,
         otherContentHeld,
         staleAssistantSaved: staleAssistantSave.ok,
+        // Refused by the revision check, not as an unattended save.
+        staleRefusedAsUnattended:
+          !staleAssistantSave.ok &&
+          staleAssistantSave.error === UNATTENDED_ASSISTANT_SAVE_REFUSED,
         takeoverHeldAfterStale,
         takeoverHeldAfterAssistant,
         unrelatedSaved,
@@ -5504,11 +5669,12 @@ describe('workflow schedules (CAN-5782)', () => {
         afterSecondSave: 'person',
         scheduleEdited: true,
         afterScheduleEdit: 'agent',
-        assistantSaved: true,
-        afterAssistantSave: 'agent',
+        assistantSaved: false,
+        afterAssistantSave: 'person',
         takeoverHeld: true,
         otherContentHeld: false,
         staleAssistantSaved: false,
+        staleRefusedAsUnattended: false,
         takeoverHeldAfterStale: true,
         takeoverHeldAfterAssistant: false,
         unrelatedSaved: true,
@@ -5534,6 +5700,344 @@ describe('workflow schedules (CAN-5782)', () => {
         deleteStoredPipeline(pipelineId);
       if (unrelatedId && getStoredPipeline(unrelatedId).success)
         deleteStoredPipeline(unrelatedId);
+    }
+  });
+
+  // 2026-12-02: the workflow assistant's edits are the person's in a turn
+  // they started and an agent's otherwise, and no run depends on an
+  // assistant chat, whose tab is gone for good once closed.
+  it("counts a workflow assistant's edits as the person's only in a turn they started, and never runs from an assistant chat", async () => {
+    // CAN-8876: this case covers the Bots-off path, which stays reachable
+    // when someone switches Bots off; Bots-on schedule asks have their own
+    // cases.
+    mockBotsExperiment = false;
+    const pipelineId = await savedId();
+    const agent = {
+      chat: {
+        projectId: 'golden-agent-project',
+        worktreeId: 'golden-agent-worktree',
+        chatId: 'golden-agent-chat',
+      },
+      recordedAt: '2026-11-09T00:00:00.000Z',
+    };
+    const assistantChat = {
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      chatId: 'golden-assistant-chat',
+    };
+    const assistantAuthor = {
+      chat: assistantChat,
+      recordedAt: '2026-11-09T00:00:00.000Z',
+    };
+    const scheduleInput = {
+      name: 'Golden assistant schedule',
+      schedule: {
+        kind: 'cron' as const,
+        expression: '0 9 * * 1-5',
+        timezone: 'local' as const,
+      },
+      action: {
+        type: 'worktree_pipeline' as const,
+        target: { kind: 'global' as const },
+        pipelineId,
+        pipelineSource: 'user' as const,
+        pipelineName: 'Golden workflow page',
+        inputs: { topic: 'assistant' },
+      },
+      enabled: false,
+    };
+    const findSchedule = async (
+      id: string,
+    ): Promise<ScheduledActivity | undefined> =>
+      (await getAutomationsService().allActivities()).find(
+        (activity) => activity.id === id,
+      );
+    const runsAs = async (id: string): Promise<string> => {
+      const activity = await findSchedule(id);
+      if (activity === undefined) return 'missing';
+      return scheduleRunAgentAuthor(activity) === undefined
+        ? 'person'
+        : 'agent';
+    };
+    const metadata = (): ReturnType<typeof readPipelineLocalMetadata> =>
+      readPipelineLocalMetadata({
+        type: 'stored',
+        source: 'user',
+        value: pipelineId,
+      });
+    const storedRevision = (): number | undefined =>
+      getStoredPipelineBySource('user', pipelineId).data?.info.revision;
+    const approved = (): boolean =>
+      metadata().personApprovedDigest?.revision === storedRevision();
+    const lastActor = (): string | undefined =>
+      metadata().workflowProvenance?.events.at(-1)?.actor.kind;
+    const { savePipelineEditorSnapshot } =
+      await import('../../pipeline-editor/editor-save');
+    const { noteWorkflowAssistantInput } =
+      await import('../../pipeline-editor/turn-initiator');
+    const { createPipelineEditorToolRuntime } =
+      await import('../../pipeline-editor/runtime');
+    const assistantSave = async (personTurn: boolean): Promise<boolean> =>
+      (
+        await savePipelineEditorSnapshot(
+          {
+            id: `golden-assistant-draft-${String(personTurn)}`,
+            target: {
+              persistedId: pipelineId,
+              source: 'user',
+              revision: storedRevision() ?? 0,
+            },
+            pipeline: parsePipelineText(SCHEDULED_YAML),
+          },
+          assistantChat,
+          personTurn,
+        )
+      ).ok;
+    // The root message of the turn the assistant chat has running.
+    let runningTurn = 'golden-automation-message';
+    const assistantTools = createPipelineEditorToolRuntime(
+      { getMainWindow: () => null, readTurnUserMessageId: () => runningTurn },
+      { ...assistantChat, providerType: 'claude' },
+    );
+    const createdIds: string[] = [];
+    let stoppedPipelineId = '';
+    try {
+      // An agent wrote a schedule of the workflow.
+      const agentCreated = await getAutomationsService().create(
+        { ...scheduleInput, executionContext: 'personal' },
+        { agentAuthor: agent },
+      );
+      const agentScheduleId = agentCreated.ok
+        ? (agentCreated.activity?.id ?? '')
+        : '';
+      createdIds.push(agentScheduleId);
+      const agentWrote = await runsAs(agentScheduleId);
+      // A turn nobody started from the assistant's composer: it can't save
+      // the workflow or write a schedule, so nothing changes or is approved.
+      noteWorkflowAssistantInput(assistantChat.chatId, runningTurn, false);
+      const revisionBefore = storedRevision();
+      const unattendedSaved = await assistantSave(false);
+      const afterUnattendedSave = await runsAs(agentScheduleId);
+      const unattendedWroteNothing = storedRevision() === revisionBefore;
+      const unattendedCreate = await assistantTools.dispatchAutomationAction({
+        type: 'automation.create',
+        input: scheduleInput,
+      });
+      // The person's own turn: the save is theirs and approves, and a
+      // schedule it writes carries no agent author.
+      runningTurn = 'golden-person-message';
+      noteWorkflowAssistantInput(assistantChat.chatId, runningTurn, true);
+      const personSaved = await assistantSave(true);
+      const afterPersonSave = await runsAs(agentScheduleId);
+      const personApproved = approved();
+      const personSaveActor = lastActor();
+      const before = new Set(
+        (await getAutomationsService().allActivities()).map(({ id }) => id),
+      );
+      const personCreate = await assistantTools.dispatchAutomationAction({
+        type: 'automation.create',
+        input: scheduleInput,
+      });
+      const personSchedule = (
+        await getAutomationsService().allActivities()
+      ).find((activity) => !before.has(activity.id));
+      // The workflow's history records the schedule it gained.
+      const personCreateActor = lastActor();
+      if (personSchedule) createdIds.push(personSchedule.id);
+      // The person's rename through the assistant keeps another agent's
+      // author, as their own Trigger tab edit does.
+      const agentRename = await assistantTools.dispatchAutomationAction({
+        type: 'automation.update',
+        id: agentScheduleId,
+        patch: { name: 'Golden agent schedule renamed' },
+      });
+      const agentRenamedAuthor = (await findSchedule(agentScheduleId))
+        ?.agentAuthor;
+      // Another agent's converted chat schedule: the person's rename keeps
+      // its workflow, and the grant bound to it, as their Trigger tab does.
+      const { createAutomationForAgent } =
+        await import('../../automations/chat-automation-save');
+      const convertedCreated = await createAutomationForAgent(
+        {
+          name: 'Golden agent chat',
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * 1-5',
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_prompt',
+            workspaceId: GOLDEN_WORKSPACE_ID,
+            prompt: 'Summarize new issues',
+          },
+          enabled: false,
+        },
+        { agentAuthor: agent },
+      );
+      const convertedId = convertedCreated.ok
+        ? (convertedCreated.activity?.id ?? '')
+        : '';
+      createdIds.push(convertedId);
+      const convertedActivity = await findSchedule(convertedId);
+      const convertedWorkflowId =
+        (convertedActivity === undefined
+          ? undefined
+          : scheduledUserPipelineId(convertedActivity)) ?? '';
+      const convertedRevision = (): number | undefined =>
+        getStoredPipelineBySource('user', convertedWorkflowId).data?.info
+          .revision;
+      const convertedGrant = (): unknown =>
+        readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: convertedWorkflowId,
+        }).nativeGrant;
+      const convertedBefore = {
+        revision: convertedRevision(),
+        grant: convertedGrant(),
+      };
+      const convertedRename = await assistantTools.dispatchAutomationAction({
+        type: 'automation.update',
+        id: convertedId,
+        patch: { name: 'Golden agent chat renamed' },
+      });
+      const convertedAfter = {
+        revision: convertedRevision(),
+        grant: convertedGrant(),
+      };
+      // A schedule an earlier assistant turn wrote, stopped by a person's
+      // save that dropped Manual: the rename clears its author, so it would
+      // run as Workflow, whose trigger doesn't declare its input.
+      stoppedPipelineId = await savedId();
+      const stoppedCreated = await getAutomationsService().create(
+        {
+          ...scheduleInput,
+          action: { ...scheduleInput.action, pipelineId: stoppedPipelineId },
+          executionContext: 'personal',
+        },
+        { agentAuthor: assistantAuthor },
+      );
+      const stoppedId = stoppedCreated.ok
+        ? (stoppedCreated.activity?.id ?? '')
+        : '';
+      createdIds.push(stoppedId);
+      const workflowOnly = parsePipelineText(
+        SCHEDULED_YAML.replace(
+          [
+            '  on:',
+            '    dispatch:',
+            '      inputs:',
+            '        topic:',
+            '          type: string',
+          ].join('\n'),
+          ['  on:', '    workflow: {}'].join('\n'),
+        ),
+      );
+      const dropManual = async (
+        confirm: string[] = [],
+      ): Promise<IPCResultWithOutcome<PipelineInfo>> =>
+        (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+          id: stoppedPipelineId,
+          name: workflowOnly.name,
+          description: '',
+          icon: '',
+          content: workflowOnly,
+          ...(confirm.length ? { confirmAgentSchedulesStop: confirm } : {}),
+        })) as IPCResultWithOutcome<PipelineInfo>;
+      const firstDrop = await dropManual();
+      const dropped =
+        firstDrop.success ||
+        (await dropManual(firstDrop.stoppingScheduleIds ?? [])).success;
+      const nameBeforeRename = (await findSchedule(stoppedId))?.name;
+      const renameRefusal = await assistantTools.dispatchAutomationAction({
+        type: 'automation.update',
+        id: stoppedId,
+        patch: { name: 'Golden renamed' },
+      });
+      const stoppedAfter = await findSchedule(stoppedId);
+      // A schedule an earlier assistant turn wrote runs as the person's.
+      const legacy = await getAutomationsService().create(
+        { ...scheduleInput, executionContext: 'personal' },
+        { agentAuthor: assistantAuthor },
+      );
+      const legacyId = legacy.ok ? (legacy.activity?.id ?? '') : '';
+      createdIds.push(legacyId);
+      const legacyRunsAs = await runsAs(legacyId);
+      // So does a workflow one wrote: the schedule list shows no agent.
+      const legacyRevision = storedRevision();
+      if (legacyRevision === undefined)
+        throw new Error('Expected a saved workflow revision');
+      expect(
+        setUserPipelineAgentAuthorIfCurrent(pipelineId, assistantAuthor, {
+          revision: legacyRevision,
+        }),
+      ).toBe('written');
+      const listed = (
+        (await invokeIpc(IPC_CHANNELS.automationsList)) as {
+          activities?: ScheduledActivity[];
+        }
+      ).activities?.find((activity) => activity.id === personSchedule?.id);
+      expect({
+        agentWrote,
+        unattendedSaved,
+        afterUnattendedSave,
+        unattendedWroteNothing,
+        unattendedCreate: unattendedCreate.ok
+          ? 'created'
+          : unattendedCreate.error?.code,
+        personSaved,
+        afterPersonSave,
+        personApproved,
+        personSaveActor,
+        personCreated: personCreate.ok,
+        personScheduleAuthor: personSchedule?.agentAuthor,
+        personCreateActor,
+        legacyRunsAs,
+        legacyWorkflowNotice: noticeOf(listed?.workflowSchedule),
+        agentRenamed: agentRename.ok,
+        agentRenamedAuthor,
+        convertedWorkflow: convertedWorkflowId !== '',
+        convertedRenamed: convertedRename.ok,
+        convertedKept:
+          JSON.stringify(convertedAfter) === JSON.stringify(convertedBefore),
+        convertedAuthor: (await findSchedule(convertedId))?.agentAuthor,
+        dropped,
+        renameRefused: renameRefusal.ok
+          ? 'renamed'
+          : /topic/.test(renameRefusal.error?.message ?? ''),
+        stoppedKeptAuthor: stoppedAfter?.agentAuthor,
+        stoppedKeptName: stoppedAfter?.name === nameBeforeRename,
+      }).toEqual({
+        agentWrote: 'agent',
+        unattendedSaved: false,
+        afterUnattendedSave: 'agent',
+        unattendedWroteNothing: true,
+        unattendedCreate: 'authorization_conflict',
+        personSaved: true,
+        afterPersonSave: 'person',
+        personApproved: true,
+        personSaveActor: 'workflow_assistant',
+        personCreated: true,
+        personScheduleAuthor: undefined,
+        personCreateActor: 'workflow_assistant',
+        legacyRunsAs: 'person',
+        legacyWorkflowNotice: 'false/-/none',
+        agentRenamed: true,
+        agentRenamedAuthor: agent,
+        convertedWorkflow: true,
+        convertedRenamed: true,
+        convertedKept: true,
+        convertedAuthor: agent,
+        dropped: true,
+        renameRefused: true,
+        stoppedKeptAuthor: assistantAuthor,
+        stoppedKeptName: true,
+      });
+    } finally {
+      for (const id of createdIds)
+        if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+      for (const id of [pipelineId, stoppedPipelineId])
+        if (id && getStoredPipeline(id).success) deleteStoredPipeline(id);
     }
   });
 
@@ -6381,6 +6885,10 @@ describe('workflow schedules (CAN-5782)', () => {
   });
 
   it('schedules a workflow-only pipeline a person approved, and keeps agents on dispatch (CAN-5782)', async () => {
+    // CAN-8876: this case covers the Bots-off path, which stays reachable
+    // when someone switches Bots off; Bots-on schedule asks have their own
+    // cases.
+    mockBotsExperiment = false;
     const workflowYaml = (on: string[]): string =>
       [
         'pipeline:',
@@ -7169,6 +7677,64 @@ describe("the workflow page's copy on a daemon route (CAN-7507)", () => {
       expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
         success: true,
       });
+  });
+});
+
+describe('share links on a route that serves them without the method (CAN-7524)', () => {
+  afterEach(() => {
+    goldenRoute = null;
+  });
+
+  it('refuses a share link set or clear definitely, sends nothing and leaves the link as it was', async () => {
+    const id = await savedPipeline('Golden unserved share link');
+    const remoteId = `golden-share-${randomUUID()}`;
+    const link = {
+      accountId: 'golden-account',
+      remoteId,
+      contentHash: 'sha256:golden',
+      shareScope: 'private' as const,
+      sharedAt: '2026-12-02T10:00:00.000Z',
+    };
+    expect(await setPipelineDefinitionRemoteLink(id, link)).toMatchObject({
+      success: true,
+    });
+    const sent: string[] = [];
+    const unused = (operation: string) => (): Promise<never> => {
+      sent.push(operation);
+      return Promise.reject(new Error('Not sent in this case.'));
+    };
+    goldenRoute = {
+      serves: (operation): boolean =>
+        operation === 'remoteSet' || operation === 'remoteClear',
+      clientInstanceId: 'golden-route',
+      upsert: unused('upsert'),
+      duplicate: unused('duplicate'),
+      delete: unused('delete'),
+      setEnabled: unused('setEnabled'),
+      import: unused('import'),
+    };
+    const refusal = {
+      success: false,
+      error: 'This host cannot record share links.',
+    };
+    expect(
+      await setPipelineDefinitionRemoteLink(id, {
+        ...link,
+        contentHash: 'sha256:newer',
+        sharedAt: '2026-12-03T10:00:00.000Z',
+      }),
+    ).toEqual(refusal);
+    expect(await clearPipelineDefinitionRemoteLinks(remoteId)).toEqual(refusal);
+    expect(sent).toEqual([]);
+    goldenRoute = null;
+    expect(getStoredPipeline(id).data?.info.remote).toEqual(link);
+    expect(await clearPipelineDefinitionRemoteLinks(remoteId)).toEqual({
+      success: true,
+      data: 1,
+    });
+    expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
+      success: true,
+    });
   });
 });
 

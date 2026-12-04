@@ -255,6 +255,7 @@ describe.each(['floating', 'full'] as const)('%s placement', (placement) => {
       appAdvisorHost: f.host,
       appAdvisorMinimized: false,
       appAdvisorFloatingSize: { width: 400, height: 300 },
+      appAdvisorWindowReady: true,
       appIsQuitting: false,
       IPC_CHANNELS,
       setLinkBrowserTargetAvailable: jest.fn(),
@@ -284,6 +285,7 @@ describe.each(['floating', 'full'] as const)('%s placement', (placement) => {
         focused: placement === 'full',
         mainWindowOpen: false,
         layout: placement,
+        rendererReady: true,
       });
     }
     expect(quit).not.toHaveBeenCalled();

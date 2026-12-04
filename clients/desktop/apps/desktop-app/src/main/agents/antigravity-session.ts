@@ -187,6 +187,39 @@ export class AntigravityProvider implements AgentProvider {
     let approval: ApprovalSessionHandle | undefined;
     let runtime: AntigravityRuntime | undefined;
     const toolLists: AntigravityToolListCache = new Map();
+    const announcedNotices = new Set<string>();
+    const unconfirmedNotices = new Map<string, string[]>();
+
+    async function checkNoticeDeliveries(): Promise<void> {
+      if (unconfirmedNotices.size === 0) return;
+      try {
+        await drainChatSessionEvents(
+          opts.projectId,
+          opts.worktreeId,
+          opts.chatId,
+        );
+      } catch {
+        logMainProcessWarn(
+          '[antigravity-session] Could not drain chat events to confirm extension notices.',
+        );
+        return;
+      }
+      for (const [messageId, notices] of unconfirmedNotices) {
+        try {
+          const { isWorktreeChatMessageCommitted } =
+            await import('../services/chat-service');
+          if (!(await isWorktreeChatMessageCommitted(scope, messageId))) {
+            for (const notice of notices) announcedNotices.delete(notice);
+          }
+          unconfirmedNotices.delete(messageId);
+        } catch {
+          // Keep this ID for the next turn and check the remaining receipts.
+          logMainProcessWarn(
+            `[antigravity-session] Could not confirm extension notice ${messageId} in the transcript.`,
+          );
+        }
+      }
+    }
     // Default-mode worktree chats only, as for OpenCode and Copilot.
     const codeGraphToolsAdvertised =
       !isCoworkWorkspace(opts.projectId) &&
@@ -809,20 +842,29 @@ export class AntigravityProvider implements AgentProvider {
               })
             : undefined;
         assertCurrent();
-        const extensionNotices = managedDelegation
-          ? [
-              ...repositoryInstructions.notices,
-              ...extensions.notices,
-              'Subagents do not automatically inherit the skills, plugins, commands or MCP servers selected for this chat.',
-            ]
-          : [...repositoryInstructions.notices, ...extensions.notices];
+        await checkNoticeDeliveries();
+        assertCurrent();
+        const extensionNotices = Array.from(
+          new Set(
+            managedDelegation
+              ? [
+                  ...repositoryInstructions.notices,
+                  ...extensions.notices,
+                  'Subagents do not automatically inherit the skills, plugins, commands or MCP servers selected for this chat.',
+                ]
+              : [...repositoryInstructions.notices, ...extensions.notices],
+          ),
+        ).filter((notice) => !announcedNotices.has(notice));
         if (extensionNotices.length > 0) {
+          const messageId = `google-defaults:${randomUUID()}`;
+          unconfirmedNotices.set(messageId, extensionNotices);
+          for (const notice of extensionNotices) announcedNotices.add(notice);
           // Use the shared system transcript notice, so desktop and Portal
           // persist the explanation without attributing it to the model.
           await emit(
             {
               type: 'canopy_assistant_patch',
-              messageId: `google-defaults:${randomUUID()}`,
+              messageId,
               timestamp: Date.now(),
               revision: 1,
               role: 'system',

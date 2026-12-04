@@ -42,7 +42,7 @@ async function readIndexFile(path: string): Promise<WorkspaceFileRead> {
 }
 
 /** Whether the data root's workspace index lists `projectId` as cowork. */
-async function isCoworkProject(
+export async function isCoworkProject(
   dataRoot: string,
   projectId: string,
 ): Promise<boolean> {

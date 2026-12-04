@@ -13,6 +13,7 @@ import {
   commitSuggestionsGate,
   suggestionsGateRevision,
 } from './suggestions-gate';
+import { ownsHostUsageData } from './preference-host-authority';
 
 export async function readSuggestionsPreferences(): Promise<SuggestionsState> {
   const { preferences, authority } = await readPreferencesFileDetailed();
@@ -39,6 +40,9 @@ export function initializeSuggestionsGate(): Promise<void> {
         revision !== suggestionsGateRevision()
       )
         return;
+      // The read serves queued saves; the host authority drives the gate
+      // from acknowledged values instead (`applyHostAuthorityGates`).
+      if (ownsHostUsageData()) return;
       if (authority === 'unreadable')
         throw new Error('Preferences could not be read.');
       commitSuggestionsGate(preferences);

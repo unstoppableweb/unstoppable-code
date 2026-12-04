@@ -204,3 +204,23 @@ export function hasMarkdownDescriptionText(
   // Only a bounded prefix is flattened; assume text past it is visible.
   return markdown.length > MAX_PLAIN_TEXT_SOURCE_CHARS;
 }
+
+/** Source lines {@link firstMarkdownLine} reads before giving up. */
+const FIRST_LINE_SCAN_LIMIT = 50;
+
+/**
+ * The first line of `markdown` that shows any text, as plain text: a
+ * heading's words without `#`, a list item without its marker, a link's
+ * text without its URL. Blank lines, rules and fence markers are skipped.
+ * For a one-line preview of long author-written text in a compact card,
+ * truncated by the caller's CSS; empty when nothing shows.
+ */
+export function firstMarkdownLine(markdown: string): string {
+  const lines = markdown.split(/\r?\n/, FIRST_LINE_SCAN_LIMIT);
+  for (const line of lines) {
+    if (line.trim() === '') continue;
+    const text = markdownToPlainText(line);
+    if (text.length > 0) return text;
+  }
+  return '';
+}

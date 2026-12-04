@@ -7,6 +7,7 @@ import {
   type WorkerPipelineHandlers,
   type WorkerPipelineHostRequestHandlers,
 } from '@canopy/core-runtime/node/pipeline';
+import { WORKER_PIPELINE_LIST_LIMIT_DEFAULT } from '@canopy/protocol/canopy-core';
 
 /*
  * Registers `worker.pipeline.execution.*` on the desktop dispatcher
@@ -60,11 +61,22 @@ export function createWorkerPipelineAdapter(
             ),
         );
       },
-      'worker.pipeline.execution.list': async (params, context) =>
-        (await handlers()).queries['worker.pipeline.execution.list'](
-          params,
-          context,
-        ),
+      // Main lists both hosts' runs on the daemon, else in process.
+      'worker.pipeline.execution.list': async (params, context) => {
+        const reads = await import('../lib/daemon-pipeline-read-route');
+        return reads.listPipelineExecutionsInDaemon(
+          params.limit ?? WORKER_PIPELINE_LIST_LIMIT_DEFAULT,
+          (session) =>
+            session.query('worker.pipeline.execution.list', params, {
+              signal: context.signal,
+            }),
+          async () =>
+            (await handlers()).queries['worker.pipeline.execution.list'](
+              params,
+              context,
+            ),
+        );
+      },
     },
     instructions: {
       'worker.pipeline.execution.start': async (params, context) =>

@@ -4,6 +4,7 @@ import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import { encodePipelineListCursor } from '@canopy/core-runtime/node/pipeline';
 import {
   recordPipelineReadRoute,
   type PipelineReadRouteOperation,
@@ -11,6 +12,8 @@ import {
 import {
   WORKER_PIPELINE_GRANTS,
   type CanopyCallerDescriptor,
+  type WorkerPipelineExecutionListResult,
+  type WorkerPipelineExecutionView,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
@@ -65,7 +68,13 @@ const owner = new AbortController();
 /** Main's own pipeline read session with the daemon, under its verified authority. */
 async function client(): Promise<ElectronDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('pipelines', true);
-  const { authorityId } = await getElectronDaemonFilesContext();
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    // Without a trusted host no daemon can start.
+    throw markUnreachable(error, 'host_unavailable');
+  }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:pipeline-reads',
@@ -130,4 +139,96 @@ export async function readPipelineExecutionInDaemon<T>(
   }
   recordPipelineReadRoute(operation, 'daemon.served');
   return answer;
+}
+
+/** Newest first, then by execution id, both descending: each host's page order. */
+function listOrder(
+  left: WorkerPipelineExecutionView,
+  right: WorkerPipelineExecutionView,
+): number {
+  const time =
+    Date.parse(right.execution.startedAt) -
+    Date.parse(left.execution.startedAt);
+  if (time !== 0) return time;
+  const [a, b] = [left.execution.executionId, right.execution.executionId];
+  return a === b ? 0 : a > b ? -1 : 1;
+}
+
+/**
+ * One list page over both hosts' pages, read with the same params and
+ * cursor: newest first, a run both hold listed once as the daemon
+ * holds it, and a cursor at the last run returned, which either host
+ * resumes after. It is null only when neither host has more.
+ */
+export function mergePipelineExecutionPages(
+  daemon: WorkerPipelineExecutionListResult,
+  inProcess: WorkerPipelineExecutionListResult,
+  limit: number,
+): WorkerPipelineExecutionListResult {
+  const byId = new Map<string, WorkerPipelineExecutionView>();
+  for (const view of [...inProcess.executions, ...daemon.executions])
+    byId.set(view.execution.executionId, view);
+  const merged = [...byId.values()].sort(listOrder);
+  const executions = merged.slice(0, limit);
+  const last = executions[executions.length - 1];
+  const more =
+    merged.length > limit ||
+    daemon.nextCursor !== null ||
+    inProcess.nextCursor !== null;
+  return {
+    executions,
+    nextCursor:
+      more && last
+        ? encodePipelineListCursor({
+            startedAt: last.execution.startedAt,
+            executionId: last.execution.executionId,
+          })
+        : null,
+  };
+}
+
+/**
+ * The execution list on a selected host: the daemon's page merged with
+ * Electron main's. Each host lists only the runs it holds, so
+ * neither page stands alone. A host that isn't selected, an unreachable
+ * daemon, a dropped session or a lapsed lease lists in process; any other
+ * refusal is the answer, never one host's page.
+ */
+export async function listPipelineExecutionsInDaemon(
+  limit: number,
+  read: (
+    session: ElectronDaemonClient,
+  ) => Promise<WorkerPipelineExecutionListResult>,
+  inProcess: () => Promise<WorkerPipelineExecutionListResult>,
+): Promise<WorkerPipelineExecutionListResult> {
+  if (!selectDaemonPipelineRead()) {
+    recordPipelineReadRoute('list', 'direct');
+    return inProcess();
+  }
+  const local = inProcess();
+  // Settled here too, so a refused daemon read never leaves it unhandled.
+  void local.catch(() => undefined);
+  let daemon: WorkerPipelineExecutionListResult;
+  try {
+    daemon = await onSession(read);
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('pipelines', reason);
+      recordPipelineReadRoute('list', 'daemon.fallback');
+      return local;
+    }
+    // The list never answers not_found, so one is the session's lapsed lease.
+    if (isNotFound(error)) {
+      recordPipelineReadRoute('list', 'daemon.fallback');
+      return local;
+    }
+    recordPipelineReadRoute('list', 'daemon.refused');
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+  const page = mergePipelineExecutionPages(daemon, await local, limit);
+  recordPipelineReadRoute('list', 'daemon.served');
+  return page;
 }

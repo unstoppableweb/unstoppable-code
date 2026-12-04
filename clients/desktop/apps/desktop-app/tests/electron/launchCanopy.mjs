@@ -189,6 +189,8 @@ const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   // Terminals stay in the app; terminal acceptance opts in through Labs.
   'canopy-desktop-labs-daemon-terminals': 'offered',
   'canopy-desktop-labs-daemon-code-graph': 'offered',
+  // The app defaults it `on` (CAN-8876). Pin `offered` so specs keep the
+  // floating Orchestrator panel; orchestrator-docked-page.spec.mjs opts in.
   'canopy-desktop-labs-orchestrator-page': 'offered',
   // The Labs page experiments are `offered` (off until switched on) in
   // production (CAN-3678). Pin them `on` so specs that drive these pages keep

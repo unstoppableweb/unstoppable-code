@@ -14,6 +14,7 @@ import {
   createCoreOperationLedgerHandlers,
   type OperationLedgerTransport,
 } from '@canopy/core-runtime/node/operations';
+import { DAEMON_OPERATION_LEDGER_PLATFORMS } from '@canopy/core-runtime/node/operations/daemon';
 import { OperationLedger } from '@canopy/core-runtime/node/operations/ledger';
 import {
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
@@ -26,10 +27,7 @@ import {
   OPERATION_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import {
-  createCoreOperationAdapter,
-  createDaemonCoreOperationAdapter,
-} from '../core-operation-adapter';
+import { createDaemonCoreOperationAdapter } from '../core-operation-adapter';
 import {
   ELECTRON_DAEMON_DEFINITIONS,
   type ElectronDaemonClient,
@@ -49,8 +47,8 @@ import { INTERFACE_RELAY_ALLOWLIST } from '../renderer-relay/interface-allowlist
  *   (b) renderer and remote cancels keep going through Electron main;
  *   (c) a public `core.operation.cancel` from any other peer stays refused
  *       (pinned at the daemon, operation-ledger-owner.test.ts).
- * Unselected: Electron main keeps its in-process service, and only a test
- * seam builds the daemon-backed adapter.
+ * Selected (CAN-6986 L5): the operation_ledger row names the daemon, and the
+ * desktop runtime builds the daemon-backed adapter over the owner session.
  */
 
 const MAIN = path.join(__dirname, '..', '..');
@@ -146,9 +144,15 @@ describe("condition (a): the ledger goes only over Electron main's owner connect
     expect([fromOwner, fromPeer]).toHaveLength(2);
   });
 
-  it('pins every caller of the daemon-backed adapter to the owner-session getter, and none composes it yet', () => {
+  it('pins every caller of the daemon-backed adapter to the owner-session getter: the desktop runtime alone composes it (CAN-6986 L5)', () => {
     const callers = mainSourcesCalling('createDaemonCoreOperationAdapter(');
-    expect(callers).toEqual([]);
+    expect(callers).toEqual([
+      path.join('canopy-runtime', 'desktop-runtime.ts'),
+    ]);
+    for (const caller of callers)
+      expect(
+        ownerCallViolations(readFileSync(path.join(MAIN, caller), 'utf8')),
+      ).toEqual([]);
     // The scan itself: it accepts the owner getter and refuses anything else.
     expect(
       ownerCallViolations(
@@ -164,29 +168,36 @@ describe("condition (a): the ledger goes only over Electron main's owner connect
       'does not import getDaemonPipelineOwnerClient from electron-daemon-owner',
       'a call does not pass ownerClient: getDaemonPipelineOwnerClient',
     ]);
-    // Dormant: the desktop runtime builds the in-process service by default.
-    expect(
-      readFileSync(
-        path.join(MAIN, 'canopy-runtime', 'desktop-runtime.ts'),
-        'utf8',
-      ),
-    ).toContain('options.operationAdapter ?? createCoreOperationAdapter()');
   });
 
-  it('selects the in-process ledger by default: nothing in main builds the remote service or replaces the default', () => {
+  it('selects the daemon-held ledger on macOS and Linux, and keeps it in Electron main on Windows, which has no owner session yet', () => {
+    expect(DAEMON_OPERATION_LEDGER_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: false,
+    });
     expect(mainSourcesCalling('new RemoteOperationService(')).toEqual([]);
-    expect(mainSourcesCalling('createDaemonCoreOperationAdapter(')).toEqual([]);
+    expect(mainSourcesCalling('createCoreOperationAdapter(')).toEqual([
+      path.join('canopy-runtime', 'desktop-runtime.ts'),
+    ]);
     // Only the runtime names the adapter option, so no caller replaces the
     // default it builds.
     expect(mainSourcesCalling('operationAdapter')).toEqual([
       path.join('canopy-runtime', 'desktop-runtime.ts'),
     ]);
-    const adapter = createCoreOperationAdapter({
-      ledgerPath: () => path.join(dir, 'operations.sqlite'),
+    expect(
+      readFileSync(
+        path.join(MAIN, 'canopy-runtime', 'desktop-runtime.ts'),
+        'utf8',
+      ),
+    ).toMatch(
+      /options\.operationAdapter \?\?\s*\(DAEMON_OPERATION_LEDGER_PLATFORMS\[hostPlatformOperatingSystem\(\)\]\s*\?\s*createDaemonCoreOperationAdapter\(\{\s*ownerClient: getDaemonPipelineOwnerClient,?\s*\}\)\s*:\s*createCoreOperationAdapter\(\{\s*ledgerPath: \(\) => operationLedgerPath\(getDataDir\(\)\),?\s*\}\)\)/,
+    );
+    const adapter = createDaemonCoreOperationAdapter({
+      ownerClient: () => Promise.resolve(ownerConnection().transport),
     });
     try {
-      expect(adapter.service).toBeInstanceOf(OperationService);
-      expect(adapter.service).not.toBeInstanceOf(RemoteOperationService);
+      expect(adapter.service).toBeInstanceOf(RemoteOperationService);
     } finally {
       adapter.close();
     }

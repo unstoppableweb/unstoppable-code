@@ -132,9 +132,17 @@ async function captureRepoTree(
   repoPath: string,
   projectId: string,
   worktreeId: string,
+  pairStartTrees?: readonly string[],
 ): Promise<string> {
   const treeSha = await captureWorkingTreeSha(repoPath);
-  await persistTurnRefThroughWorker(repoPath, projectId, worktreeId, treeSha);
+  await persistTurnRefThroughWorker(
+    repoPath,
+    projectId,
+    worktreeId,
+    treeSha,
+    undefined,
+    pairStartTrees,
+  );
   return treeSha;
 }
 
@@ -297,10 +305,16 @@ async function diffAgainstTurnStart(
         treeRef: TurnDiffTreeRef;
         since?: { files: ChangedFileInfo[]; treeRef: TurnDiffTreeRef };
       }> => {
+        // The pairs a turn diff records, the turn's own and a wake's since
+        // the last end: a remote reader is held to them (CAN-8806).
+        const previousEnd = previousEnds?.get(repo.repoPath);
         const endTree = await captureRepoTree(
           repo.repoPath,
           startSnapshot.projectId,
           startSnapshot.worktreeId,
+          previousEnd === undefined
+            ? [repo.treeSha]
+            : [repo.treeSha, previousEnd],
         );
         const label = (file: ChangedFileInfo): ChangedFileInfo => ({
           ...file,
@@ -320,7 +334,6 @@ async function diffAgainstTurnStart(
           repo.treeSha,
           endTree,
         );
-        const previousEnd = previousEnds?.get(repo.repoPath);
         const since =
           previousEnd === undefined
             ? undefined

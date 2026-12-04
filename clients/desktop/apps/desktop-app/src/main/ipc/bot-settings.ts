@@ -25,13 +25,15 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import type {
-  BotDeleteFailureReason,
-  BotDeleteResponse,
-  BotEditFailureReason,
-  BotEditResponse,
-  BotSettingsSaveResponse,
-  BotSettingsView,
+import {
+  BOT_PROPOSAL_STANDING_SCOPES,
+  type BotDeleteFailureReason,
+  type BotDeleteResponse,
+  type BotEditFailureReason,
+  type BotEditResponse,
+  type BotProposalStandingScope,
+  type BotSettingsSaveResponse,
+  type BotSettingsView,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizeArchiveRetentionDays } from '@canopy/protocol/archive-retention';
@@ -127,6 +129,8 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     botId: customBotId,
     kind: z.literal('proposal_auto_apply'),
+    // CAN-8925: one kind of change at a time.
+    scope: z.enum(BOT_PROPOSAL_STANDING_SCOPES),
     enabled: z.literal(false),
   }),
 ]);
@@ -167,9 +171,18 @@ export interface BotSettingsHandlerDependencies {
     botId: BotId,
     patch: BotSettingsPatch,
   ) => Promise<BotSettingsFile>;
-  /** CAN-8702: the proposal service's standing choice for this Bot. */
-  readProposalAutoApply: (botId: BotId) => Promise<boolean>;
-  revokeProposalAutoApply: (botId: BotId) => Promise<void>;
+  /**
+   * CAN-8702, CAN-8925: the proposal service's standing choice for this
+   * kind of change to this Bot.
+   */
+  readProposalAutoApply: (
+    botId: BotId,
+    scope: BotProposalStandingScope,
+  ) => Promise<boolean>;
+  revokeProposalAutoApply: (
+    botId: BotId,
+    scope: BotProposalStandingScope,
+  ) => Promise<void>;
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -333,11 +346,14 @@ export function createBotSettingsHandlers(
     if (!parsed.success) throw new Error('Invalid Bot settings request.');
     requireEnabled();
     const botId: BotId = parsed.data.botId;
-    const [instructions, settings, proposalAutoApply] = await Promise.all([
-      dependencies.readInstructions(botId),
-      dependencies.readSettings(botId),
-      dependencies.readProposalAutoApply(botId),
-    ]);
+    const [instructions, settings, placement, instructionsChoice, details] =
+      await Promise.all([
+        dependencies.readInstructions(botId),
+        dependencies.readSettings(botId),
+        dependencies.readProposalAutoApply(botId, 'placement'),
+        dependencies.readProposalAutoApply(botId, 'instructions'),
+        dependencies.readProposalAutoApply(botId, 'details'),
+      ]);
     return {
       instructions: {
         content: instructions.content,
@@ -350,7 +366,11 @@ export function createBotSettingsHandlers(
       ),
       autoArchiveDays: settings.autoArchiveDays,
       pluginSelections: settings.definition.pluginSelections,
-      proposalAutoApply,
+      proposalAutoApply: {
+        placement,
+        instructions: instructionsChoice,
+        details,
+      },
     };
   };
 
@@ -399,10 +419,11 @@ export function createBotSettingsHandlers(
         };
       }
       case 'proposal_auto_apply':
-        await dependencies.revokeProposalAutoApply(botId);
+        await dependencies.revokeProposalAutoApply(botId, next.scope);
         return {
           kind: 'proposal_auto_apply',
-          enabled: await dependencies.readProposalAutoApply(botId),
+          scope: next.scope,
+          enabled: await dependencies.readProposalAutoApply(botId, next.scope),
         };
     }
   };

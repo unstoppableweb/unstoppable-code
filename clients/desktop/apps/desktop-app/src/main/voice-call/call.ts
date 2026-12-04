@@ -17,15 +17,7 @@ import {
   VoiceConversation,
   type ConversationEvent,
   type VoiceAgentTurn,
-  type VoiceLanguageModel,
 } from './conversation';
-import {
-  HANDOFF_POLL_MS,
-  HandoffTracker,
-  type HandoffReads,
-  type HandoffTarget,
-  type HandoffTimers,
-} from './handoff-progress';
 import type { VoiceMediaWindow } from './media-window';
 import type { SpeechEngines } from './speech-host';
 
@@ -42,10 +34,11 @@ export interface CallOwner {
 }
 
 /**
- * Voice mode's voice agent and its handoffs, in core (CAN-8468): the
+ * The voice agent and its handoffs, in core (CAN-8468): the
  * `core.voice.agent.reply`, `core.voice.handoff.answer` and
- * `core.voice.handoff.report` operations for the call's chat. The call's ID
- * is the voice session's.
+ * `core.voice.handoff.report` operations for the call's chat, run as the
+ * call's own caller: this computer's person for voice mode, the paired
+ * phone for a phone call (CAN-8781). The call mints the voice session's ID.
  */
 export interface VoiceModeAgent {
   reply(
@@ -54,11 +47,13 @@ export interface VoiceModeAgent {
     utteranceId: string,
     text: string,
   ): Promise<VoiceAgentTurn>;
+  /** `spoken`: the person's answer aloud, saved as their voice turn. */
   answer(
     target: VoiceChatTarget,
     sessionId: string,
     handoffId: string,
     send: boolean,
+    spoken?: { readonly utteranceId: string; readonly text: string },
   ): Promise<VoiceAgentTurn>;
   /**
    * Follows the message Home sent with the person's first turn in the chat
@@ -86,28 +81,34 @@ export interface VoiceModeAgent {
   } | null>;
 }
 
+/** Timers the call's handoff following uses. */
+export interface VoiceCallTimers {
+  setTimeout(callback: () => void, ms: number): NodeJS.Timeout;
+  clearTimeout(handle: NodeJS.Timeout): void;
+  setInterval(callback: () => void, ms: number): NodeJS.Timeout;
+  clearInterval(handle: NodeJS.Timeout): void;
+  now(): number;
+}
+
 export interface VoiceCallDeps {
   readonly models: { asr: AsrModelFiles; tts: TtsModelFiles };
-  readonly languageModel: VoiceLanguageModel;
-  /** Phone calls: the Orchestrator turns their handoffs started. */
-  readonly handoffReads?: HandoffReads;
   /**
-   * Voice mode (CAN-8468): the voice agent in core, which replies, hands
-   * off to the call's chat and reports progress. Absent for phone calls.
+   * The voice agent in core, which replies, hands off to the call's chat
+   * and reports progress.
    */
-  readonly agent?: VoiceModeAgent;
-  /** Voice mode: the chat it runs in, or null on Home until one opens. */
-  readonly target?: VoiceChatTarget | null;
+  readonly agent: VoiceModeAgent;
+  /**
+   * The chat the call talks to: the phone's chosen chat, or voice mode's
+   * composer chat (null on Home until one opens).
+   */
+  readonly target: VoiceChatTarget | null;
   openMedia(): Promise<VoiceMediaWindow>;
   startSpeech(models: {
     asr: AsrModelFiles;
     tts: TtsModelFiles;
   }): Promise<SpeechEngines>;
   newId(): string;
-  timers: HandoffTimers & {
-    setTimeout(callback: () => void, ms: number): NodeJS.Timeout;
-    clearTimeout(handle: NodeJS.Timeout): void;
-  };
+  timers: VoiceCallTimers;
   /** Lifecycle only: reason codes and counts, never SDP, audio or text. */
   log(
     message: string,
@@ -120,8 +121,10 @@ const DISCONNECT_GRACE_MS = 15_000;
 const AUTHORIZATION_CHECK_MS = 5_000;
 /** How often a progress line queued while the person talked is retried. */
 const PENDING_SPEECH_MS = 1_000;
+/** How often a sent handoff's progress is checked. */
+const HANDOFF_POLL_MS = 3_000;
 const GREETING = "Hi, I'm listening.";
-/** Voice mode: failed progress checks in a row before it stops following. */
+/** Failed progress checks in a row before the call stops following. */
 const HANDOFF_REPORT_FAILURES = 10;
 /**
  * Voice mode: how long after Home's turn was heard the call keeps looking
@@ -139,14 +142,20 @@ const HOME_SEND_BLOCKED_LINE =
   "I couldn't start a chat for that. Check Home, then say it again.";
 
 /**
- * One phone call: a hidden media window holding the peer connection, the
- * speech workers, the conversation and the handoffs it follows. Everything
- * it holds lives in memory and is dropped when it ends.
+ * One voice session, from a paired phone or this computer's voice mode: the
+ * media (a hidden window holding the phone's peer connection, or the app
+ * window's microphone), the speech workers, the conversation and the
+ * handoffs it follows. Everything it holds lives in memory and is dropped
+ * when it ends.
  */
 export class VoiceCall {
   readonly expiresAt: number;
+  /**
+   * The core voice session's ID: minted here, never the phone's call ID, so
+   * a phone can't name another call's session (CAN-8781).
+   */
+  private readonly sessionId: string;
   private conversation: VoiceConversation | null = null;
-  private tracker: HandoffTracker | null = null;
   private media: VoiceMediaWindow | null = null;
   private speech: SpeechEngines | null = null;
   private epoch = 0;
@@ -158,8 +167,7 @@ export class VoiceCall {
   private readonly intervals: NodeJS.Timeout[] = [];
   private disconnectTimer: NodeJS.Timeout | null = null;
   private offOwnerGone: (() => void) | null = null;
-  private readonly confirmed = new Map<string, string>();
-  /** Voice mode: the chat it runs in (null on Home until a chat opens). */
+  /** The chat it talks to (voice mode: null on Home until a chat opens). */
   private target: VoiceChatTarget | null;
   /** Voice mode on Home: when the turn that starts its chat was heard. */
   private homeTurnAt: number | null = null;
@@ -173,7 +181,7 @@ export class VoiceCall {
    */
   private homeSendWaiter: ((outcome: VoiceHomeSendOutcome) => void) | null =
     null;
-  /** Voice mode: the handoffs it follows, by handoff ID. */
+  /** The handoffs it follows, by handoff ID. */
   private readonly following = new Map<string, NodeJS.Timeout>();
   private readonly endListeners = new Set<
     (reason: VoiceCallEndReason) => void
@@ -185,7 +193,8 @@ export class VoiceCall {
     private readonly deps: VoiceCallDeps,
   ) {
     this.expiresAt = deps.timers.now() + VOICE_CALL_LIMITS.maxCallMs;
-    this.target = deps.target ?? null;
+    this.sessionId = deps.newId();
+    this.target = deps.target;
   }
 
   /**
@@ -193,7 +202,7 @@ export class VoiceCall {
    * opened one (CAN-8468). Later turns and handoffs use it.
    */
   retarget(target: VoiceChatTarget): void {
-    if (this.ended || this.deps.agent === undefined) return;
+    if (this.ended) return;
     const fromHome = this.target === null;
     this.target = target;
     const text = this.homeTurnText;
@@ -281,7 +290,7 @@ export class VoiceCall {
     });
   }
 
-  /** Voice mode's chat, for the service. */
+  /** The call's chat, for the service. */
   get chatTarget(): VoiceChatTarget | null {
     return this.target;
   }
@@ -415,43 +424,45 @@ export class VoiceCall {
 
     const agent = deps.agent;
     const conversation = new VoiceConversation({
-      ...(agent
-        ? {
-            agent: {
-              reply: (text): Promise<VoiceAgentTurn> => {
-                const target = this.target;
-                // Home: no chat yet. The window starts one with the first
-                // turn; anything said before that chat opens isn't heard.
-                if (target === null) {
-                  // The window sends a turn as Home's first again once its
-                  // wait for the chat lapses; main uses the same window.
-                  const now = deps.timers.now();
-                  const waiting =
-                    this.homeTurnAt !== null &&
-                    now - this.homeTurnAt < VOICE_MODE_HOME_HANDOVER_MS;
-                  if (waiting)
-                    return Promise.resolve({
-                      say: "One moment, the chat's still opening. Say that again once it's open.",
-                      handoff: null,
-                    });
-                  this.homeTurnAt = now;
-                  this.homeTurnText = text;
-                  // Home sends this turn; what to say waits for how that went.
-                  return this.awaitHomeSend();
-                }
-                return agent.reply(target, this.callId, deps.newId(), text);
-              },
-              answer: (handoffId, send): Promise<VoiceAgentTurn> => {
-                const target = this.target;
-                if (target === null)
-                  return Promise.reject(new Error('voice_mode_no_chat'));
-                return agent.answer(target, this.callId, handoffId, send);
-              },
-            },
+      agent: {
+        reply: (text): Promise<VoiceAgentTurn> => {
+          const target = this.target;
+          // Voice mode on Home: no chat yet. The window starts one with the
+          // first turn; anything said before that chat opens isn't heard.
+          if (target === null) {
+            // The window sends a turn as Home's first again once its wait
+            // for the chat lapses; main uses the same window.
+            const now = deps.timers.now();
+            const waiting =
+              this.homeTurnAt !== null &&
+              now - this.homeTurnAt < VOICE_MODE_HOME_HANDOVER_MS;
+            if (waiting)
+              return Promise.resolve({
+                say: "One moment, the chat's still opening. Say that again once it's open.",
+                handoff: null,
+              });
+            this.homeTurnAt = now;
+            this.homeTurnText = text;
+            // Home sends this turn; what to say waits for how that went.
+            return this.awaitHomeSend();
           }
-        : {}),
-      generate: (turns, signal): AsyncIterable<string> =>
-        deps.languageModel.generate(turns, signal),
+          return agent.reply(target, this.sessionId, deps.newId(), text);
+        },
+        answer: (handoffId, send, _signal, spoken): Promise<VoiceAgentTurn> => {
+          const target = this.target;
+          if (target === null)
+            return Promise.reject(new Error('voice_mode_no_chat'));
+          return agent.answer(
+            target,
+            this.sessionId,
+            handoffId,
+            send,
+            spoken === undefined
+              ? undefined
+              : { utteranceId: deps.newId(), text: spoken },
+          );
+        },
+      },
       speak: (id, text): void =>
         speech.tts.post({ type: 'speak', id, text, epoch: this.epoch }),
       stopSpeaking: (): void => {
@@ -464,36 +475,6 @@ export class VoiceCall {
       now: (): number => deps.timers.now(),
     });
     this.conversation = conversation;
-    const handoffReads = deps.handoffReads;
-    this.tracker =
-      handoffReads === undefined
-        ? null
-        : new HandoffTracker(
-            handoffReads,
-            {
-              announce: (text): void => conversation.announce(text),
-              status: (target, status): void =>
-                this.push({
-                  kind: 'handoff',
-                  callId: this.callId,
-                  handoffId: target.handoffId,
-                  status,
-                  title: target.title,
-                  chatId: target.chatId,
-                }),
-              summarize: (text): Promise<string> => {
-                const controller = new AbortController();
-                const timer = deps.timers.setTimeout(
-                  () => controller.abort(),
-                  20_000,
-                );
-                return deps.languageModel
-                  .summarize(text, controller.signal)
-                  .finally(() => deps.timers.clearTimeout(timer));
-              },
-            },
-            deps.timers,
-          );
 
     speech.asr.onEvent((event) => {
       if (event.type === 'partial') conversation.partial(event.text);
@@ -556,40 +537,12 @@ export class VoiceCall {
     conversation.setMuted(!on);
   }
 
-  /** The phone's side of a handoff. */
-  handoff(
-    handoffId: string,
-    action: 'confirm' | 'decline' | 'sent' | 'failed',
-    chat: { worktreeId?: string; chatId?: string },
-  ): void {
+  /** A tap answering a handoff the voice agent proposed. */
+  handoff(handoffId: string, action: 'confirm' | 'decline'): void {
     const conversation = this.conversation;
     if (this.ended || !conversation) return;
     if (action === 'confirm') conversation.confirmHandoff(handoffId);
-    else if (action === 'decline') conversation.declineHandoff(handoffId);
-    else {
-      // Only a handoff this call confirmed can report back.
-      const title = this.confirmed.get(handoffId);
-      if (title === undefined) return;
-      this.confirmed.delete(handoffId);
-      if (action === 'sent' && chat.chatId) {
-        const target: HandoffTarget = {
-          handoffId,
-          title,
-          ...(chat.worktreeId ? { worktreeId: chat.worktreeId } : {}),
-          chatId: chat.chatId,
-        };
-        this.tracker?.track(target);
-      } else {
-        this.push({
-          kind: 'handoff',
-          callId: this.callId,
-          handoffId,
-          status: 'failed',
-          title,
-        });
-        conversation.announce("I couldn't send that to the Orchestrator.");
-      }
-    }
+    else conversation.declineHandoff(handoffId);
   }
 
   end(reason: VoiceCallEndReason): void {
@@ -602,7 +555,6 @@ export class VoiceCall {
     // The owner (an app window or a phone's bridge) outlives its calls.
     this.offOwnerGone?.();
     this.offOwnerGone = null;
-    this.tracker?.stop();
     if (this.homeFollow !== null)
       this.deps.timers.clearInterval(this.homeFollow);
     this.homeFollow = null;
@@ -614,7 +566,6 @@ export class VoiceCall {
     this.push({ kind: 'state', callId: this.callId, state: 'ended', reason });
     this.media?.close();
     this.speech?.close();
-    this.confirmed.clear();
     this.deps.log('Voice call ended', {
       reason,
       connected: this.connected,
@@ -679,15 +630,8 @@ export class VoiceCall {
   }
 
   private emit(event: ConversationEvent): void {
-    if (
-      event.kind === 'handoff' &&
-      event.status === 'sent' &&
-      this.deps.agent !== undefined
-    )
+    if (event.kind === 'handoff' && event.status === 'sent')
       this.follow(event.handoffId, event.title);
-    // Phone calls: the phone sends a confirmed handoff and reports back.
-    if (event.kind === 'handoff' && event.status === 'confirmed')
-      this.confirmed.set(event.handoffId, event.title);
     this.push({ ...event, callId: this.callId });
   }
 
@@ -701,7 +645,6 @@ export class VoiceCall {
     heardAt: number,
   ): void {
     const agent = this.deps.agent;
-    if (agent === undefined) return;
     if (this.homeFollow !== null)
       this.deps.timers.clearInterval(this.homeFollow);
     let attempts = 0;
@@ -729,7 +672,12 @@ export class VoiceCall {
       busy = true;
       attempts += 1;
       try {
-        const handoff = await agent.follow(target, this.callId, text, heardAt);
+        const handoff = await agent.follow(
+          target,
+          this.sessionId,
+          text,
+          heardAt,
+        );
         if (this.ended || this.homeFollow === null) return;
         if (handoff !== null) {
           stop();
@@ -754,15 +702,14 @@ export class VoiceCall {
   }
 
   /**
-   * Voice mode: follows a sent handoff through core until it is done or
-   * failed, speaking what changes. Ending the call stops following; it
-   * never touches the work.
+   * Follows a sent handoff through core until it is done or failed,
+   * speaking what changes. Ending the call stops following; it never
+   * touches the work.
    */
   private follow(handoffId: string, title: string): void {
     const agent = this.deps.agent;
     const target = this.target;
-    if (agent === undefined || target === null || this.following.has(handoffId))
-      return;
+    if (target === null || this.following.has(handoffId)) return;
     let busy = false;
     let failures = 0;
     const stop = (): void => {
@@ -774,7 +721,7 @@ export class VoiceCall {
       if (busy || this.ended) return;
       busy = true;
       try {
-        const report = await agent.report(target, this.callId, handoffId);
+        const report = await agent.report(target, this.sessionId, handoffId);
         failures = 0;
         if (this.ended) return;
         if (report === null) {

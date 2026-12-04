@@ -682,17 +682,36 @@ export async function dispatchAppAdvisorChatMessage(
             )
             .catch(() => null)
         : null;
+    // CAN-8875: task results posted into this chat since the Bot's last
+    // reply (no Bot turn ran for them) reach the Bot with this turn.
+    const taskResultContext = await import('../bots/task-result-delivery')
+      .then(({ botTaskResultTurnContext }) =>
+        botTaskResultTurnContext({
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+          userMessageId: request.userMessageId,
+        }),
+      )
+      .catch(() => null);
+    const hiddenContextText =
+      [taskResultContext, request.hiddenContext?.text]
+        .filter(
+          (value): value is string =>
+            typeof value === 'string' && value.length > 0,
+        )
+        .join('\n\n') || undefined;
     // The Bot identity block leads the turn's message (BOTS-05); the hidden
     // context and the memory block follow it, then the person's text.
     const providerSubmittedText = withBotIdentityTurnBlock(
       botMemory
         ? composeSubmittedText(
             visibleSubmittedText,
-            request.hiddenContext?.text,
+            hiddenContextText,
             botMemory.renderedBlock,
           )
-        : request.hiddenContext?.text
-          ? [request.hiddenContext.text, '', visibleSubmittedText].join('\n')
+        : hiddenContextText
+          ? [hiddenContextText, '', visibleSubmittedText].join('\n')
           : visibleSubmittedText,
       botIdentity,
     );

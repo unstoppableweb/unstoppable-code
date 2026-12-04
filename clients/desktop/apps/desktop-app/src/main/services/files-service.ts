@@ -621,6 +621,7 @@ export async function listDirectory(
 
 export async function listFileTreeDirectory(
   request: FileTreeDirectoryRequest,
+  signal?: AbortSignal,
 ): Promise<FileTreeDirectoryResponse> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
@@ -639,6 +640,7 @@ export async function listFileTreeDirectory(
     gitAware: root.gitAware,
     globMatcher,
     ...(readBoundary ? { readBoundary } : {}),
+    ...(signal && { signal }),
     onIgnoreStateUnknown: () => {
       ignore.unknown = true;
     },

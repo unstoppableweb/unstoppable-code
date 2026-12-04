@@ -68,6 +68,42 @@ export class GatewayCredentialStorageUnavailableError extends Error {
   }
 }
 
+/**
+ * The account's gateway policy covers no key for this organization and URL.
+ * It keeps `name === 'Error'`: the legacy rejection text is `String(error)`.
+ */
+export class GatewayCredentialAuthorizationUnavailableError extends Error {
+  constructor() {
+    super('AI gateway authorization is unavailable');
+  }
+}
+
+/**
+ * A save the account's gateway policy, or the device gateway rule, refuses.
+ * It keeps `name === 'Error'`, as above.
+ */
+export class GatewayCredentialOutsideAccountPolicyError extends Error {
+  constructor() {
+    super(
+      'Cannot save a model gateway credential outside the current account policy.',
+    );
+  }
+}
+
+/**
+ * The account, or its gateway authorization, changed while a save waited.
+ * It keeps `name === 'Error'` and each fence's own message.
+ */
+export class GatewayCredentialAccountChangedError extends Error {
+  constructor(
+    message:
+      | 'Gateway account changed'
+      | 'Gateway account or authorization changed',
+  ) {
+    super(message);
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -481,9 +517,7 @@ export async function saveModelGatewayCredential(input: {
       (input.expectedAccountId !== undefined &&
         input.expectedAccountId !== LOCAL_MODEL_GATEWAY_ACCOUNT_ID)
     )
-      throw new Error(
-        'Cannot save a model gateway credential outside the current account policy.',
-      );
+      throw new GatewayCredentialOutsideAccountPolicyError();
     await withDeviceStorage(() => saveLocalModelGatewayCredential(input));
     return;
   }
@@ -499,9 +533,7 @@ export async function saveModelGatewayCredential(input: {
     (input.expectedAccountId !== undefined &&
       owner.accountId !== input.expectedAccountId)
   ) {
-    throw new Error(
-      'Cannot save a model gateway credential outside the current account policy.',
-    );
+    throw new GatewayCredentialOutsideAccountPolicyError();
   }
   await queueMutation(
     async (file) => {
@@ -510,7 +542,9 @@ export async function saveModelGatewayCredential(input: {
         input.baseUrlAtSave,
       );
       if (!current || current.accountId !== owner.accountId)
-        throw new Error('Gateway account or authorization changed');
+        throw new GatewayCredentialAccountChangedError(
+          'Gateway account or authorization changed',
+        );
       input.signal?.throwIfAborted();
       const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrlAtSave);
       if (apiKey && !baseUrl) throw new Error('Invalid gateway endpoint');
@@ -738,7 +772,7 @@ export async function authorizeModelGatewayCredential(
     target === 'account'
       ? await resolveCredentialOwner(organizationId, baseUrl)
       : null;
-  if (!owner) throw new Error('AI gateway authorization is unavailable');
+  if (!owner) throw new GatewayCredentialAuthorizationUnavailableError();
   return { accountId: owner.accountId };
 }
 

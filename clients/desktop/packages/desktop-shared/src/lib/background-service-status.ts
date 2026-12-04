@@ -35,8 +35,16 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'pipelines',
   // Domain preference saves kept while the daemon is unavailable (CAN-7993).
   'preferences',
-  // Eligible local detected-plan list reads.
+  // Canonical workspace list and get where W5 is the daemon's (CAN-8809).
+  'workspace_reads',
+  // Eligible local tracked and detected plan reads.
   'plan_reads',
+  // Pull request get, list and merge queue reads outside a projection (CAN-4109).
+  'pull_request_reads',
+  // Eligible local workspace instruction reads (CAN-8801).
+  'workspace_instruction_reads',
+  // Eligible local annotation document and thread reads (CAN-4735).
+  'annotation_reads',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

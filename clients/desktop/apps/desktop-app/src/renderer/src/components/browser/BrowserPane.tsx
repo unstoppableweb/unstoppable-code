@@ -7,10 +7,10 @@ import {
 import { LoadingSpinner } from '@/components/shared/loading';
 import {
   BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT,
-  BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE,
   BROWSER_PAGE_AREA_ID_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE,
   hasBrowserNativeViewOverlay,
+  publishNativePageAreaState,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { browserLoadingLabel } from '@/lib/browserUrl';
@@ -56,6 +56,12 @@ interface BrowserPaneProps {
    * targets it.
    */
   visible: boolean;
+  /**
+   * Masks the page's server (host and sign-in realm) in session replay. A
+   * paired computer's preview tab sets it: its server is that computer's.
+   * The address is an input, which replay always masks.
+   */
+  maskServerFromReplay?: boolean;
 }
 
 const FREEZE_FRAME_CAPTURE_FALLBACK_MS = 250;
@@ -234,16 +240,7 @@ function useBrowserNativeViewBlocked(
       // Published at once (not through React), so the above-browser mirror
       // draws the overlay over the live page in this same frame, until a
       // freeze frame stands in for the page.
-      const value = covered ? 'true' : 'false';
-      if (
-        target &&
-        target.getAttribute(BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE) !== value
-      ) {
-        target.setAttribute(BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE, value);
-        window.dispatchEvent(
-          new Event(BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT),
-        );
-      }
+      if (target) publishNativePageAreaState(target, 'covered', covered);
     };
 
     const scheduleUpdate = (): void => {
@@ -321,6 +318,7 @@ export function BrowserPane({
   worktreeId,
   browserId,
   visible,
+  maskServerFromReplay = false,
 }: BrowserPaneProps): JSX.Element {
   const snapshot = useBrowserStore((s) => {
     const bucket = s.worktrees[`${projectId}/${worktreeId}`];
@@ -1147,10 +1145,17 @@ export function BrowserPane({
           }}
         />
       ) : null}
-      <BrowserFileChooserNotice browserId={browserId} />
-      <BrowserPrintRequestNotice browserId={browserId} />
+      <BrowserFileChooserNotice
+        browserId={browserId}
+        maskServer={maskServerFromReplay}
+      />
+      <BrowserPrintRequestNotice
+        browserId={browserId}
+        maskServer={maskServerFromReplay}
+      />
       <BrowserAuthRequestNotice
         browserId={browserId}
+        maskServer={maskServerFromReplay}
         onSignIn={(): void => setSigningIn(authRequest?.id ?? null)}
       />
       <BrowserDownloadNotices browserId={browserId} />
@@ -1253,11 +1258,16 @@ export function BrowserPane({
         )}
       </div>
       {dialog && (
-        <BrowserJavaScriptDialogModal browserId={browserId} dialog={dialog} />
+        <BrowserJavaScriptDialogModal
+          browserId={browserId}
+          dialog={dialog}
+          maskServer={maskServerFromReplay}
+        />
       )}
       {authRequest && signingIn === authRequest.id && (
         <BrowserSignInDialog
           browserId={browserId}
+          maskServer={maskServerFromReplay}
           request={authRequest}
           onClose={(): void => setSigningIn(null)}
         />

@@ -59,6 +59,7 @@ import {
   bumpPairedComputerConnectionEpoch,
   clearPairedComputerConnectionState,
   publishPairedComputerConnectionState,
+  usePairedComputerConnectionStore,
 } from './connection-store';
 import {
   clearPairedComputerModelCatalog,
@@ -73,6 +74,7 @@ import {
   type PairedChatModelChange,
   type PairedChatModelSelectionMode,
   type PairedChatModeChange,
+  type PairedPlanApproval,
   type PairedChatPluginSelectionsChange,
   type PairedComputerChatBackendCore,
   type PairedReadStateOutcome,
@@ -80,6 +82,17 @@ import {
   type PairedMarkUnreadRequest,
   type PairedReadStateResult,
 } from './paired-computer-chat-backend';
+import {
+  deliverLiveBackgroundTaskPush,
+  setPairedLiveTaskSource,
+  useLiveBackgroundTaskStore,
+} from '@/stores/liveBackgroundTaskStore';
+import {
+  deliverPairedSummaryPush,
+  rereadPairedSummary,
+  setPairedSummarySource,
+} from './summary-seam';
+import type { ChatResolvePlanExitResult } from '@canopy/app-core';
 import type {
   RemoteControlChatTabPluginSelections,
   RemoteControlPluginCatalog,
@@ -196,6 +209,17 @@ function handleDeviceReconnectedInStore(
     const parsed = pairedComputerAddress(scope.projectId);
     if (parsed === null || parsed.deviceId !== deviceId) continue;
     recoverPairedChatScope(scope.projectId, scope.worktreeId);
+    // Its live tasks and summary too, for a push dropped while held, while it's
+    // connected (CAN-7777).
+    if (
+      usePairedComputerConnectionStore.getState().byDevice[deviceId]?.state
+        .status === 'connected'
+    ) {
+      void useLiveBackgroundTaskStore
+        .getState()
+        .refreshWorktree(scope.projectId, scope.worktreeId);
+      rereadPairedSummary(deviceId, `${scope.projectId}/${scope.worktreeId}`);
+    }
   }
   // A Mark as unread the dropped session lost waits for this resync.
   notePairedUnreadReconnect(deviceId);
@@ -619,6 +643,14 @@ function getCore(): PairedComputerChatBackendCore {
         chatScopeKey(scope.projectId, scope.worktreeId)
       ]?.phase === 'hydrating',
   });
+  // A paired task's live background tasks come from its own computer
+  // (CAN-7777); pushes join this computer's mirror.
+  const created = core;
+  setPairedLiveTaskSource((scope) => created.readLiveBackgroundTasks(scope));
+  created.onLiveTasksPush(deliverLiveBackgroundTaskPush);
+  // Its summary too, read-only (CAN-7777).
+  setPairedSummarySource((scope) => created.readWorktreeSummary(scope));
+  created.onSummaryPush(deliverPairedSummaryPush);
   return core;
 }
 
@@ -749,6 +781,17 @@ export function setPairedComputerChatPluginSelections(
 }
 
 /**
+ * Approves a paired chat's waiting plan on that computer (CAN-8569), every
+ * step under the fence of the person's click.
+ */
+export function resolvePairedComputerPlanExit(
+  fence: PairedFenceToken,
+  req: PairedPlanApproval,
+): Promise<ChatResolvePlanExitResult> {
+  return getCore().dispatch.resolvePlanExit(fence, req);
+}
+
+/**
  * A paired chat's plugin selections as that computer saved them (CAN-8379),
  * for the plugin picker's draft only.
  */
@@ -789,6 +832,11 @@ export function waitForPairedAccountConfirmation(): Promise<boolean> {
 /** The singleton paired-computer chat backend for the main renderer window. */
 export function pairedComputerChatBackend(): ChatBackend {
   return getCore().backend;
+}
+
+/** Whether that computer's host ended this window's session (CAN-8711). */
+export function isPairedSessionEnded(deviceId: string): boolean {
+  return core?.isDeviceEnded(deviceId) === true;
 }
 
 /** Only the person's open or Retry calls this, never a background read. */

@@ -54,6 +54,8 @@ export function EarlierChatRemovalDialog({
   if (confirmingRemoval === null) return null;
   return (
     <WorkEntryRemovalConfirmDialog
+      projectId={workspaceId}
+      entryId={chat.id}
       mode={confirmingRemoval}
       entryTitle={chat.title}
       retentionDays={retentionDays}

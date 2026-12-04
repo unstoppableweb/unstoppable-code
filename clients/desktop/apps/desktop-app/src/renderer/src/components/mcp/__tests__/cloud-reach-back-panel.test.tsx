@@ -23,6 +23,13 @@ import { DeleteAgentMessage } from '../../pages/DeleteAgentMessage';
 import { CloudReachBackApprovalHost } from '../CloudReachBackApprovalHost';
 import { CloudReachBackPanel } from '../CloudReachBackPanel';
 import { deleteDesktopMcpTarget } from '../mcpManagementOperations';
+import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import type { InstalledItemMutationOutcome } from '@canopy/ui-shared';
+import type {
+  InstalledItemMutationResult,
+  InstalledItemTarget,
+} from '@canopy/protocol/installed-items';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -264,6 +271,148 @@ it('opens device repair prefilled after a refused detail delete without deleting
     if (originalServers)
       Object.defineProperty(window, 'mcpServers', originalServers);
     else Reflect.deleteProperty(window, 'mcpServers');
+  }
+});
+
+const failed = (
+  error: InstalledItemMutationResult['errors'][number],
+): Promise<InstalledItemMutationResult> =>
+  Promise.resolve({
+    success: false,
+    snapshot: { items: [] },
+    removed: [],
+    errors: [error],
+  });
+const a1: InstalledItemTarget = { kind: 'mcp-server', serverId: 'a1' };
+// The host refuses through a not-ok result; a rejection is the IPC failing.
+// A server already removed hands off to its cleanup notice, not Repair.
+const deletes: readonly (readonly [
+  string,
+  () => Promise<InstalledItemMutationResult>,
+  string | null,
+])[] = [
+  [
+    'delete IPC rejection',
+    (): Promise<never> =>
+      Promise.reject(new Error('Unsafe MCP removal refused')),
+    'a1',
+  ],
+  [
+    'structured delete refusal',
+    () =>
+      failed({
+        target: a1,
+        code: 'not_removable',
+        message: 'Unsafe MCP removal refused',
+        retryable: false,
+      }),
+    'a1',
+  ],
+  [
+    'delete that removed the server but not its cleanup',
+    () =>
+      failed({
+        target: a1,
+        code: 'uninstall_incomplete',
+        message: 'Cleanup did not finish',
+        retryable: true,
+        serverRemoved: true,
+      }),
+    null,
+  ],
+];
+it.each(deletes)('repair after a list-row %s', async (_, run, prefilled) => {
+  const uninstall = jest.fn(run);
+  Object.defineProperty(window, 'installedItems', {
+    configurable: true,
+    value: {
+      listStatus: () => Promise.resolve({ items: [] }),
+      setStatus: jest.fn(),
+      uninstall,
+      onChanged: (): (() => void) => () => undefined,
+    },
+  });
+  useWorkspaceContextStore.setState((current) => ({
+    ...current,
+    hydrated: true,
+    pendingSwitches: 0,
+    mainAccountEpoch: current.mainAccountEpoch ?? current.accountEpoch,
+  }));
+  const unexpected = (): Promise<never> =>
+    Promise.reject(new Error('Unexpected repair mutation'));
+  const client: CanopyClient = {
+    capabilities: {
+      mcpRemoval: true,
+      mcpRemovalForce: true,
+      localExecution: false,
+      terminalPty: false,
+      fileSystemAccess: 'none',
+      voice: false,
+      settingsScope: 'api-keys-only',
+      pipelines: 'read-only',
+      routing: 'in-memory',
+      overviewNotifications: false,
+    },
+    query: unexpected,
+    command: unexpected,
+    subscribe: () => () => undefined,
+    mcpRemoval: {
+      candidates: () => Promise.resolve({ candidates: [], incomplete: true }),
+      inspect: unexpected,
+      force: unexpected,
+    },
+  };
+  // The Customize list row's Delete runs the page's installed-item uninstall.
+  let rowOutcome: InstalledItemMutationOutcome | null = null;
+  function ListRow(): JSX.Element {
+    const { uninstall: remove } = useDesktopInstalledItemStatuses();
+    return (
+      <button
+        type="button"
+        data-testid="row-delete"
+        onClick={(): void => {
+          void remove({ kind: 'mcp-server', serverId: 'a1' }).then(
+            (outcome) => {
+              rowOutcome = outcome;
+            },
+          );
+        }}
+      />
+    );
+  }
+  try {
+    act(() =>
+      root.render(
+        <>
+          <ListRow />
+          <McpRemovalRepair client={client} />
+        </>,
+      ),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[data-testid="mcp-removal-repair"]'),
+    ).toBeNull();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="row-delete"]')
+        ?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(uninstall).toHaveBeenCalledTimes(1);
+    expect(rowOutcome).toMatchObject({ ok: false });
+    expect(
+      container.querySelector<HTMLInputElement>(
+        '[data-testid="mcp-removal-server-id"]',
+      )?.value ?? null,
+    ).toBe(prefilled);
+  } finally {
+    Reflect.deleteProperty(window, 'installedItems');
   }
 });
 

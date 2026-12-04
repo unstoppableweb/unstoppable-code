@@ -17,7 +17,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   isBotPrimaryAlias,
-  isCurrentBotPrimary,
+  isBotPrimaryScopeTask,
   resolveBotPrimaryAddress,
 } from '../bots/primary-chat';
 import {
@@ -198,12 +198,13 @@ function assertBotLiveScope(
 ): void {
   const { taskId } = address;
   if (taskId === COWORK_HOME_WORKTREE_ID) {
-    // A custom Bot's home, or only the Orchestrator's current Primary there
-    // (Bots on, BOTS-20 slice 3); never its home as a whole or another chat.
+    // A custom Bot's home, or a chat in the Orchestrator's home while it has
+    // a Primary (Bots on, BOTS-20 slice 3; chat tabs beside the Primary,
+    // owner decision 2026-12-03); never the Orchestrator's home as a whole.
     if (
       bot.kind !== 'custom' &&
       (address.chatId === undefined ||
-        !isCurrentBotPrimary(bot.botId, taskId, address.chatId))
+        !isBotPrimaryScopeTask(bot.botId, taskId))
     )
       throw new ChatWatcherAccessError('runtime_unavailable');
     assertLiveScope(bot.projectId);

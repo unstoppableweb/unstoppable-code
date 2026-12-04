@@ -95,6 +95,8 @@ function operationOf(value: unknown): PipelineDefinitionWriteOperation {
     case 'core.pipeline.definition.duplicate':
     case 'core.pipeline.definition.setEnabled':
     case 'core.pipeline.definition.import':
+    case 'core.pipeline.definition.remote.set':
+    case 'core.pipeline.definition.remote.clear':
       return value;
     default:
       throw new UnreadableLedger();
@@ -109,6 +111,13 @@ function digest(value: unknown): string {
 
 function id(value: unknown): string {
   if (typeof value !== 'string' || value.length < 1 || value.length > 512)
+    throw new UnreadableLedger();
+  return value;
+}
+
+/** What an intent names: a kind and an id, such as `definition:<id>`. */
+function target(value: unknown): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 1_024)
     throw new UnreadableLedger();
   return value;
 }
@@ -160,6 +169,16 @@ function receiptOf(value: unknown): PipelineDefinitionReplayReceipt {
       };
     case 'result':
       return { kind: 'result', result: record(receipt.result) };
+    case 'intent': {
+      if (!Array.isArray(receipt.targets)) throw new UnreadableLedger();
+      return {
+        kind: 'intent',
+        targets: receipt.targets.map(target),
+        before: record(receipt.before),
+      };
+    }
+    case 'superseded':
+      return { kind: 'superseded' };
     default:
       throw new UnreadableLedger();
   }

@@ -10,7 +10,11 @@ import type {
   TurnOutcomeStepDetail,
   TurnOutcomeEvidence,
 } from '@canopy/protocol/remote-control/shell';
-import { classifyTurnStepOutcome } from '@canopy/protocol/remote-control/shell';
+import {
+  classifyTurnStepOutcome,
+  countRecoveredTurnFailures,
+  turnStepKind,
+} from '@canopy/protocol/remote-control/shell';
 import {
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
@@ -609,6 +613,80 @@ export function getTurnOutcomeStepStates(
     );
   });
   return outcomes;
+}
+
+/** What a counted step does and whether a result arrived, by step id. */
+export interface TurnStepCall {
+  kind: string;
+  answered: boolean;
+}
+
+/**
+ * The same counted steps as {@link getTurnOutcomeStepStates}, in the same
+ * order, with what each does, so an errored step can be matched with a
+ * later retry of the same kind.
+ */
+export function getTurnStepCalls(
+  countedMessages: readonly TurnMessage[],
+): Map<string, TurnStepCall> {
+  const calls = new Map<string, TurnStepCall>();
+  for (const message of countedMessages) {
+    for (const block of message.blocks) {
+      if (
+        block.type !== 'tool_use' &&
+        block.type !== 'workflow' &&
+        block.type !== 'agent'
+      )
+        continue;
+      if (
+        block.type === 'tool_use' &&
+        (block.toolName === 'EnterPlanMode' ||
+          block.toolName === 'ExitPlanMode')
+      )
+        continue;
+      const call = getOutcomeStepCall(block);
+      const previous = calls.get(block.toolUseId);
+      calls.set(block.toolUseId, {
+        kind: previous?.kind ?? turnStepKind(call.toolName, call.input),
+        answered: previous?.answered === true || call.result !== undefined,
+      });
+    }
+  }
+  return calls;
+}
+
+/** How many of the errored `states` a later call of the same kind recovered. */
+export function countTurnRecoveredFailures(
+  calls: ReadonlyMap<string, TurnStepCall>,
+  states: ReadonlyMap<string, TurnOutcomeStep['outcome'] | undefined>,
+): number {
+  return countRecoveredTurnFailures(
+    Array.from(calls, ([toolUseId, call]) => ({
+      ...call,
+      outcome: states.get(toolUseId),
+    })),
+  );
+}
+
+/** {@link countTurnRecoveredFailures} over the same inputs as {@link computeTurnOutcomes}. */
+export function computeTurnRecoveredFailures(
+  countedMessages: readonly TurnMessage[],
+  receiptMessages: readonly TurnMessage[] = countedMessages,
+  turnUserMessageId?: string,
+  deniedToolUseIds: readonly string[] = [],
+  evidence?: TurnOutcomeEvidence,
+): number {
+  return countTurnRecoveredFailures(
+    getTurnStepCalls(countedMessages),
+    getTurnOutcomeStepStates(
+      countedMessages,
+      new Set([
+        ...getTurnSafetyDeniedToolUseIds(receiptMessages, turnUserMessageId),
+        ...deniedToolUseIds,
+      ]),
+      evidence,
+    ),
+  );
 }
 
 /**

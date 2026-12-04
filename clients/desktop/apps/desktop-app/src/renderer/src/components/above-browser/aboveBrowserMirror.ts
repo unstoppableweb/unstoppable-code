@@ -4,6 +4,7 @@ import {
   ABOVE_BROWSER_HOVER_ATTRIBUTE,
 } from '@canopy/ui-shared/lib/above-browser';
 import {
+  ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT,
   BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE,
@@ -27,7 +28,8 @@ const SLOT = 'above-browser';
  */
 const SHADOW_MARGIN = 32;
 const MARKED_SELECTOR = `[${ABOVE_BROWSER_ATTRIBUTE}]`;
-const PAGE_SELECTOR = `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}="true"]`;
+/** Browser page areas, and other native pages drawn over (the docked Orchestrator). */
+const PAGE_SELECTOR = `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}="true"], [${ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}="true"]`;
 /**
  * What makes a `"hover"` element show: hovered (now, or by its own delayed
  * `hover` class), or a handle being dragged.
@@ -46,6 +48,11 @@ interface Rect {
   bottom: number;
 }
 
+interface RenderedSize {
+  readonly width: string;
+  readonly height: string;
+}
+
 interface MirrorEntry {
   readonly source: HTMLElement;
   /** The outermost ancestor shell, appended to the frame. */
@@ -55,6 +62,8 @@ interface MirrorEntry {
   copy: HTMLElement;
   /** The measured box a non-fixed copy is placed by; `null` when fixed. */
   placement: DOMRect | null;
+  /** The rendered size a fixed copy is held at; `null` when placed. */
+  size: RenderedSize | null;
   readonly observer: MutationObserver;
   /** The source's subtree changed beyond its own attributes. */
   stale: boolean;
@@ -159,6 +168,41 @@ function copyText(source: HTMLElement, copy: HTMLElement, text: Node): boolean {
   return true;
 }
 
+/**
+ * Holds a copy at its original's rendered size. The layer is cut to the
+ * overlap with a page, and inside it `vw`, `vh` and percentages resolve
+ * against that cut-down viewport: a copied `max-width: calc(100vw - 16px)`
+ * would shrink the copy and, at its main-window offset, move it off the
+ * layer.
+ */
+function pin(copy: HTMLElement, size: RenderedSize): void {
+  copy.style.width = size.width;
+  copy.style.minWidth = size.width;
+  copy.style.maxWidth = size.width;
+  copy.style.height = size.height;
+  copy.style.minHeight = size.height;
+  copy.style.maxHeight = size.height;
+}
+
+/**
+ * The original's laid-out size, without the transforms an opening
+ * animation scales it by. The resolved width and height keep the fractions
+ * that `offsetWidth` rounds away, which would wrap a tooltip's text.
+ */
+function renderedSize(
+  source: HTMLElement,
+  style: CSSStyleDeclaration,
+): RenderedSize {
+  const length = (value: string, fallback: number): string =>
+    value.endsWith('px') && Number.isFinite(Number.parseFloat(value))
+      ? value
+      : `${fallback}px`;
+  return {
+    width: length(style.width, source.offsetWidth),
+    height: length(style.height, source.offsetHeight),
+  };
+}
+
 /** Places a copy at a measured box, relative to the frame. */
 function place(copy: HTMLElement, rect: DOMRect): void {
   copy.style.position = 'absolute';
@@ -166,8 +210,7 @@ function place(copy: HTMLElement, rect: DOMRect): void {
   copy.style.top = `${rect.top}px`;
   copy.style.right = 'auto';
   copy.style.bottom = 'auto';
-  copy.style.width = `${rect.width}px`;
-  copy.style.height = `${rect.height}px`;
+  pin(copy, { width: `${rect.width}px`, height: `${rect.height}px` });
   copy.style.margin = '0';
   copy.style.transform = 'none';
   copy.style.boxSizing = 'border-box';
@@ -530,6 +573,8 @@ export class AboveBrowserMirror {
               // until the next evaluation measures it again.
               if (name === 'style' && current.placement !== null) {
                 place(current.copy, current.placement);
+              } else if (name === 'style' && current.size !== null) {
+                pin(current.copy, current.size);
               }
             }
           } else if (
@@ -554,6 +599,7 @@ export class AboveBrowserMirror {
         parent,
         copy,
         placement: null,
+        size: null,
         observer,
         stale: false,
         played: new WeakSet(),
@@ -578,12 +624,16 @@ export class AboveBrowserMirror {
       ABOVE_BROWSER_HOVER_ATTRIBUTE,
       source.matches(':hover'),
     );
-    if (this.window.getComputedStyle(source).position === 'fixed') {
+    const style = this.window.getComputedStyle(source);
+    if (style.position === 'fixed') {
       entry.placement = null;
+      entry.size = renderedSize(source, style);
+      pin(copy, entry.size);
     } else {
       // Out of its layout context, an in-flow or absolute element is placed
       // by its measured box instead.
       entry.placement = rect;
+      entry.size = null;
       place(copy, rect);
     }
     this.playAnimations(entry);

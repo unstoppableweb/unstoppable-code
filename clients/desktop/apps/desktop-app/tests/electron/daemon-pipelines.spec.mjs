@@ -131,7 +131,9 @@ function hold(worktreePath) {
 }
 
 async function openRunningStep(window, runCard, executionId) {
-  await expect(runCard).toContainText('running', { timeout: 60_000 });
+  await expect(runCard).toHaveAttribute('data-run-status', 'running', {
+    timeout: 60_000,
+  });
   const jobDot = runCard.locator('[data-job-id="work"]');
   await expect(jobDot).toHaveAttribute('aria-label', 'Work: running', {
     timeout: 60_000,
@@ -184,7 +186,9 @@ test.describe('daemon workflows', () => {
       expect(grandparent).toBe(daemonPid(userDataDir));
       await expect(output).not.toContainText('marker-2');
       release(worktreePath);
-      await expect(runCard).toContainText('success', { timeout: 60_000 });
+      await expect(runCard).toHaveAttribute('data-run-status', 'success', {
+        timeout: 60_000,
+      });
       await expect(output).toContainText('marker-2', { timeout: 30_000 });
       const text = (await output.textContent()) ?? '';
       expect(count(text, 'marker-1')).toBe(1);
@@ -213,9 +217,13 @@ test.describe('daemon workflows', () => {
       const daemon = daemonPid(userDataDir);
       expect(await grandparentOf(output)).toBe(daemon);
       release(worktreePath);
-      await expect(daemonRun.runCard).toContainText('success', {
-        timeout: 60_000,
-      });
+      await expect(daemonRun.runCard).toHaveAttribute(
+        'data-run-status',
+        'success',
+        {
+          timeout: 60_000,
+        },
+      );
       await closeCanopy(electronApp, userDataDir, { keepUserData: true });
       electronApp = undefined;
 
@@ -224,9 +232,13 @@ test.describe('daemon workflows', () => {
       const { window } = second;
       const appRun = await dispatch(window, CHILD_PIPELINE_NAME);
       expect(appRun.executionId).not.toBe(daemonRun.executionId);
-      await expect(appRun.runCard).toContainText('success', {
-        timeout: 60_000,
-      });
+      await expect(appRun.runCard).toHaveAttribute(
+        'data-run-status',
+        'success',
+        {
+          timeout: 60_000,
+        },
+      );
       const appStep = await reopenCompletedStep(
         window,
         appRun.runCard,
@@ -251,7 +263,9 @@ test.describe('daemon workflows', () => {
       const daemonCard = (await pipelineRunsSection(window)).getByTestId(
         `pipeline-run-card-${daemonRun.executionId}`,
       );
-      await expect(daemonCard).toContainText('success', { timeout: 30_000 });
+      await expect(daemonCard).toHaveAttribute('data-run-status', 'success', {
+        timeout: 30_000,
+      });
       const daemonStep = await reopenCompletedStep(
         window,
         daemonCard,
@@ -301,7 +315,9 @@ test.describe('daemon workflows', () => {
       const card = (await pipelineRunsSection(second.window)).getByTestId(
         `pipeline-run-card-${executionId}`,
       );
-      await expect(card).toContainText('success', { timeout: 30_000 });
+      await expect(card).toHaveAttribute('data-run-status', 'success', {
+        timeout: 30_000,
+      });
       const step = await reopenCompletedStep(
         second.window,
         card,
@@ -542,7 +558,9 @@ for (const dependency of [
       const card = (await pipelineRunsSection(second.window)).getByTestId(
         `pipeline-run-card-${run.executionId}`,
       );
-      await expect(card).toContainText('paused', { timeout: 30_000 });
+      await expect(card).toHaveAttribute('data-run-status', 'paused', {
+        timeout: 30_000,
+      });
       await reopenCompletedStep(second.window, card, 'work', 'before');
       const notice = second.window.getByTestId(
         'pipeline-run-background-notice',
@@ -556,7 +574,7 @@ for (const dependency of [
       await expect(
         second.window.getByTestId('pipeline-execution-panel'),
       ).toHaveCount(0);
-      await expect(card).toContainText('paused');
+      await expect(card).toHaveAttribute('data-run-status', 'paused');
       expect((await mockState('requests', key)).requests).toHaveLength(
         requestsAtPause,
       );

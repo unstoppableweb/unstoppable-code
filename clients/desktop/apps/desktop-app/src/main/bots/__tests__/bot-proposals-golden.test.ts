@@ -1316,24 +1316,30 @@ describe('Pin and sidebar proposals (CAN-8702)', () => {
     const f = fixture();
     const bot = await newBot(f, 'Docs');
     const other = await newBot(f, 'Night');
-    // The checkbox is refused on anything but a pins and sidebar change,
-    // before anything is written.
-    const rename = await f.service.propose({
+    // The checkbox is refused on a change mixing kinds and on a new Bot
+    // (CAN-8925), before anything is written.
+    const mixed = await f.service.propose({
       proposer: chat,
       change: {
         kind: 'update',
         botId: bot.botId,
         expectedRevision: bot.revision,
-        patch: { name: 'Docs lead' },
+        patch: { name: 'Docs lead', pins: { add: [PROJECT] } },
       },
     });
-    const text = f.proposalsText();
-    await expect(
-      f.service.accept(rename.proposalId, { dontAskAgain: true }),
-    ).rejects.toMatchObject({ reason: 'invalid_input' });
-    expect(f.proposalsText()).toBe(text);
+    const created = await f.service.propose({
+      proposer: chat,
+      change: { kind: 'create', draft: { name: 'Third' } },
+    });
+    for (const { proposalId } of [mixed, created]) {
+      const text = f.proposalsText();
+      await expect(
+        f.service.accept(proposalId, { dontAskAgain: true }),
+      ).rejects.toMatchObject({ reason: 'invalid_input' });
+      expect(f.proposalsText()).toBe(text);
+      await f.service.decline(proposalId);
+    }
     expect(await f.service.readAutoApply(bot.botId)).toBe(false);
-    await f.service.decline(rename.proposalId);
     // A plain Apply leaves the next pins card in place.
     const first = await f.service.propose({
       proposer: chat,
@@ -1421,6 +1427,136 @@ describe('Pin and sidebar proposals (CAN-8702)', () => {
       await f.service.decline(proposed.proposalId);
     }
     expect((await current(f, bot.botId)).name).toBe('Docs');
+  });
+
+  it('each kind has its own choice: instructions and name changes apply through the same accept, a stopped one waits on its card, and Ask again turns off one kind (CAN-8925)', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Docs');
+    f.instructions.personSave(bot.botId, 'Open PRs as drafts.\n');
+    const append = (text: string): BotProposalChange => ({
+      kind: 'instructions',
+      botId: bot.botId,
+      edit: { op: 'append', text },
+    });
+    // Instructions: the person's Apply with the checkbox turns on only that
+    // kind for this Bot.
+    const first = await f.service.propose({
+      proposer: chat,
+      change: append('Be brief.'),
+    });
+    expect(first.applied).toBeNull();
+    await f.service.accept(first.proposalId, { dontAskAgain: true });
+    expect(await f.service.readAutoApply(bot.botId, 'instructions')).toBe(true);
+    expect(await f.service.readAutoApply(bot.botId, 'placement')).toBe(false);
+    expect(await f.service.readAutoApply(bot.botId, 'details')).toBe(false);
+    expect(JSON.parse(f.proposalsText() ?? '{}')).toMatchObject({
+      autoApply: [{ botId: bot.botId, scope: 'instructions' }],
+    });
+    // The next instructions change applies at once, as the person's accept.
+    const auto = await f.service.propose({
+      proposer: chat,
+      change: append('Link the ticket.'),
+    });
+    expect(auto.applied).toMatchObject({ botId: bot.botId });
+    expect(await f.service.get(auto.proposalId)).toMatchObject({
+      state: 'accepted',
+      acceptedBy: 'standing_choice',
+    });
+    expect(f.instructions.text(bot.botId)).toContain('Link the ticket.');
+    // Anything that stops it just before its first write leaves the card.
+    let checks = 0;
+    const stopped = await f.service.propose({
+      proposer: chat,
+      change: append('Never written.'),
+      assertCurrent: () => {
+        checks += 1;
+        if (checks > 1) throw new Error('context changed');
+        return true;
+      },
+    });
+    expect(stopped.applied).toBeNull();
+    expect(await f.service.get(stopped.proposalId)).toMatchObject({
+      state: 'open',
+      acceptStartedAt: null,
+    });
+    expect(f.instructions.text(bot.botId)).not.toContain('Never written.');
+    await f.service.decline(stopped.proposalId);
+    // An edit that no longer applies is refused at the call, before any card.
+    await expect(
+      f.service.propose({
+        proposer: chat,
+        change: {
+          kind: 'instructions',
+          botId: bot.botId,
+          edit: { op: 'remove', find: 'not in the text' },
+        },
+      }),
+    ).rejects.toMatchObject({ reason: 'instructions_changed' });
+
+    // Name, description and avatar: their own choice; pins still ask.
+    const rename = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: bot.botId,
+        expectedRevision: (await current(f, bot.botId)).revision,
+        patch: { name: 'Docs lead' },
+      },
+    });
+    expect(rename.applied).toBeNull();
+    await f.service.accept(rename.proposalId, { dontAskAgain: true });
+    expect(await f.service.readAutoApply(bot.botId, 'details')).toBe(true);
+    expect(await f.service.readAutoApply(bot.botId, 'instructions')).toBe(true);
+    const described = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: bot.botId,
+        expectedRevision: (await current(f, bot.botId)).revision,
+        patch: { description: 'Writes the docs.' },
+      },
+    });
+    expect(described.applied).not.toBeNull();
+    expect((await current(f, bot.botId)).description).toBe('Writes the docs.');
+    // A stale revision is refused at the call, as for the person's card.
+    await expect(
+      f.service.propose({
+        proposer: chat,
+        change: {
+          kind: 'update',
+          botId: bot.botId,
+          expectedRevision: bot.revision,
+          patch: { description: 'Stale.' },
+        },
+      }),
+    ).rejects.toMatchObject({ reason: 'revision_conflict' });
+    for (const change of [
+      pinTo(bot, 0),
+      {
+        kind: 'update' as const,
+        botId: bot.botId,
+        expectedRevision: (await current(f, bot.botId)).revision,
+        patch: { name: 'Docs 3', pins: { add: [PROJECT] } },
+      },
+    ]) {
+      const proposed = await f.service.propose({ proposer: chat, change });
+      expect(proposed.applied).toBeNull();
+      await f.service.decline(proposed.proposalId);
+    }
+
+    // Ask again for instructions only: details stay on, across a restart.
+    await f.service.revokeAutoApply(bot.botId, 'instructions');
+    const restarted = f.makeService();
+    expect(await restarted.readAutoApply(bot.botId, 'instructions')).toBe(
+      false,
+    );
+    expect(await restarted.readAutoApply(bot.botId, 'details')).toBe(true);
+    const asks = await restarted.propose({
+      proposer: chat,
+      change: append('Ask first.'),
+    });
+    expect(asks.applied).toBeNull();
+    expect((await restarted.get(asks.proposalId))?.state).toBe('open');
   });
 
   it('Ask again in Bot settings stops it for every proposal not yet applied', async () => {
@@ -1587,6 +1723,102 @@ describe('Pin and sidebar proposals (CAN-8702)', () => {
     await f.service.accept(auto.proposalId);
     expect(f.state.botWrites).toBe(writes);
     expect((await f.service.get(auto.proposalId))?.state).toBe('accepted');
+  });
+
+  it('a person’s Apply wakes the chat only for a new Bot; an edit applied stays quiet, and a refused one still tells (CAN-8935)', async () => {
+    const f = fixture();
+    const outcomes = async (proposalId: string): Promise<unknown[]> =>
+      ((await f.service.get(proposalId))?.notices ?? []).map((notice) => [
+        notice.outcome,
+        notice.reason,
+      ]);
+    // A new Bot: the chat is told, for the first-job offer (CAN-8700).
+    const made = await f.service.propose({
+      proposer: chat,
+      change: { kind: 'create', draft: { name: 'Docs' } },
+    });
+    const { botId } = await f.service.accept(made.proposalId);
+    expect(await outcomes(made.proposalId)).toEqual([['accepted', null]]);
+    const bot = await current(f, botId);
+    // Edits applied by the person: the card shows them; no notice is owed.
+    const renamed = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: bot.botId,
+        expectedRevision: bot.revision,
+        patch: { name: 'Docs 2' },
+      },
+    });
+    await f.service.accept(renamed.proposalId);
+    const pinned = await f.service.propose({
+      proposer: chat,
+      change: pinTo(await current(f, bot.botId)),
+    });
+    await f.service.accept(pinned.proposalId);
+    f.instructions.personSave(bot.botId, 'Open PRs as drafts.\n');
+    const instructed = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'instructions',
+        botId: bot.botId,
+        edit: { op: 'append', text: 'Be brief.' },
+      },
+    });
+    await f.service.accept(instructed.proposalId);
+    for (const proposalId of [
+      renamed.proposalId,
+      pinned.proposalId,
+      instructed.proposalId,
+    ]) {
+      expect(await f.service.get(proposalId)).toMatchObject({
+        state: 'accepted',
+        acceptedBy: 'person',
+      });
+      expect(await outcomes(proposalId)).toEqual([]);
+    }
+    expect((await current(f, bot.botId)).name).toBe('Docs 2');
+    expect(f.instructions.text(bot.botId)).toContain('Be brief.');
+    // A refused edit still tells the chat why, as before.
+    const stale = await current(f, bot.botId);
+    const described = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: bot.botId,
+        expectedRevision: stale.revision,
+        patch: { description: 'Writes docs.' },
+      },
+    });
+    await f.personUpdate(
+      bot.botId,
+      stale.revision,
+      { description: 'Edited.' },
+      'person-edit',
+    );
+    await expect(f.service.accept(described.proposalId)).rejects.toThrow();
+    expect(await f.service.get(described.proposalId)).toMatchObject({
+      state: 'open',
+      lastRefusal: { reason: 'revision_conflict' },
+    });
+    expect(await outcomes(described.proposalId)).toEqual([
+      ['refused', 'revision_conflict'],
+    ]);
+    // An instructions edit refused while it applies still tells the chat.
+    const replaced = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'instructions',
+        botId: bot.botId,
+        edit: { op: 'replace', find: 'as drafts', replaceWith: 'ready' },
+      },
+    });
+    f.instructions.hooks.beforeSave = (): void =>
+      f.instructions.personSave(bot.botId, 'Rewritten.\n');
+    await expect(f.service.accept(replaced.proposalId)).rejects.toThrow();
+    const refusal = await outcomes(replaced.proposalId);
+    expect(refusal).toHaveLength(1);
+    expect(refusal[0]).toEqual(['refused', expect.any(String)]);
   });
 });
 

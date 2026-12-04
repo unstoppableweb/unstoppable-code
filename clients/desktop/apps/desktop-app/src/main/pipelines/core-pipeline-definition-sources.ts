@@ -1515,6 +1515,12 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
       await applyUserPipelineDeleteEffects(definitionId);
       return revision;
     },
+    // A share link is not content: no install recovery or save effects.
+    setRemoteLink: (definitionId, remote, context): Promise<void> =>
+      store.setRemoteLink(definitionId, remote, context),
+    clearRemoteLinks: (remoteId, context): Promise<number> =>
+      store.clearRemoteLinks(remoteId, context),
+    remoteLinks: (signal) => store.remoteLinks(signal),
   };
 }
 

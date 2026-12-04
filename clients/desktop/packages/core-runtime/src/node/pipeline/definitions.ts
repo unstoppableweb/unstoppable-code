@@ -29,6 +29,10 @@ import {
   type PipelineDefinitionImportResult,
   type PipelineDefinitionListParams,
   type PipelineDefinitionListResult,
+  type PipelineDefinitionRemoteClearParams,
+  type PipelineDefinitionRemoteClearResult,
+  type PipelineDefinitionRemoteLink,
+  type PipelineDefinitionRemoteSetParams,
   type PipelineDefinitionSource,
   type PipelineDefinitionSetEnabledParams,
   type PipelineDefinitionSetEnabledResult,
@@ -228,6 +232,12 @@ export interface PipelineDefinitionWrite {
  */
 export interface PipelineDefinitionCreateReplay extends PipelineDefinitionOwnerReplay {
   readonly createId: string;
+  /**
+   * The caller chose the id, so a definition already there is never taken
+   * for this request's own earlier commit: the writer refuses the taken id,
+   * and only the request's receipt answers a resend.
+   */
+  readonly callerChosen?: true;
 }
 
 /**
@@ -307,6 +317,27 @@ export interface PipelineDefinitionWritePort {
     expectedRevision: number | null,
     context: PipelineDefinitionWriteContext,
   ): Promise<number>;
+  /**
+   * Records a user definition's share link, replacing the one it had. Absent,
+   * the host keeps no share links and the write is refused.
+   */
+  setRemoteLink?(
+    definitionId: string,
+    remote: PipelineDefinitionRemoteLink,
+    context: PipelineDefinitionWriteContext,
+  ): Promise<void>;
+  /** Removes the share link from every user definition linked to `remoteId`; returns how many. */
+  clearRemoteLinks?(
+    remoteId: string,
+    context: PipelineDefinitionWriteContext,
+  ): Promise<number>;
+  /**
+   * Every user definition's share link by id, which a resend reads to tell
+   * whether its link write committed (CAN-7524). Present with the writes.
+   */
+  remoteLinks?(
+    signal: AbortSignal,
+  ): Promise<ReadonlyMap<string, PipelineDefinitionRemoteLink>>;
 }
 
 /**
@@ -577,6 +608,16 @@ function jsonRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/** The text an upsert stores for `document`, which validated as `pipeline`. */
+function storedText(
+  document: PipelineDefinitionDocument,
+  pipeline: Pipeline,
+): string {
+  return typeof document === 'string'
+    ? document
+    : serializePipelineDocument(pipeline);
+}
+
 function validate(
   document: PipelineDefinitionDocument,
   options: NormalizePipelineOptions,
@@ -694,6 +735,14 @@ export interface PipelineDefinitionService {
   setEnabled(
     params: Omit<PipelineDefinitionSetEnabledParams, '_meta'>,
   ): Promise<PipelineDefinitionSetEnabledResult>;
+  setRemoteLink(
+    params: Omit<PipelineDefinitionRemoteSetParams, '_meta'>,
+    signal: AbortSignal,
+  ): Promise<PipelineDefinition>;
+  clearRemoteLinks(
+    params: Omit<PipelineDefinitionRemoteClearParams, '_meta'>,
+    signal: AbortSignal,
+  ): Promise<PipelineDefinitionRemoteClearResult>;
   import(
     params: Omit<PipelineDefinitionImportParams, '_meta'>,
     signal: AbortSignal,
@@ -709,6 +758,19 @@ export interface PipelineDefinitionService {
    * owner effects. An owner that doesn't answer leaves it to the next pass.
    */
   reconcileOwnerEffects(signal: AbortSignal): Promise<void>;
+  /**
+   * A user definition's stored revision, `null` when there is none: what a
+   * keyed write records before it runs, and a resend reads (CAN-7524).
+   */
+  storedRevision(definitionId: string): Promise<number | null>;
+  /** Every user definition's share link by id, for a keyed link write's record. */
+  remoteLinks(
+    signal: AbortSignal,
+  ): Promise<ReadonlyMap<string, PipelineDefinitionRemoteLink>>;
+  /** The text an upsert of `document` stores; `undefined` when it is invalid. */
+  upsertText(
+    document: PipelineDefinitionUpsertParams['document'],
+  ): string | undefined;
 }
 
 export function createPipelineDefinitionService(
@@ -831,6 +893,24 @@ export function createPipelineDefinitionService(
       message: 'This idempotency key was already used for a different request.',
       retry: { kind: 'never' },
     });
+  };
+
+  // Checked before the owner effect, so a refused create raises none.
+  const refuseTakenCreateId = async (
+    writer: PipelineDefinitionWritePort,
+    replay: PipelineDefinitionCreateReplay,
+  ): Promise<void> => {
+    let revision: number | null;
+    try {
+      revision = await writer.revision(replay.createId);
+    } catch (error) {
+      throw toOperationError(error, 'The workflow could not be read.');
+    }
+    if (revision !== null)
+      throw pipelineDefinitionError(
+        'core.pipeline.revisionConflict',
+        `A workflow already has this id: ${replay.createId}`,
+      );
   };
 
   const definitionFrom = async (
@@ -1124,10 +1204,7 @@ export function createPipelineDefinitionService(
         );
       const pipeline = validation.pipeline;
       // The stored text is what `get` returns, so it must fit a result.
-      const text =
-        typeof params.document === 'string'
-          ? params.document
-          : serializePipelineDocument(pipeline);
+      const text = storedText(params.document, pipeline);
       if (text.length > PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH)
         throw pipelineDefinitionError(
           'core.pipeline.definitionInvalid',
@@ -1146,7 +1223,10 @@ export function createPipelineDefinitionService(
           icon: params.icon ?? '',
           text,
         };
-        const replayed = await replayedCreate(writer, create, fields, signal);
+        if (create?.callerChosen) await refuseTakenCreateId(writer, create);
+        const replayed = create?.callerChosen
+          ? undefined
+          : await replayedCreate(writer, create, fields, signal);
         // A replayed create answers the enabled state the definition has now:
         // any later setEnabled is the user's, so the request's is not reapplied.
         const enabled = replayed ? undefined : params.enabled;
@@ -1618,6 +1698,58 @@ export function createPipelineDefinitionService(
       return { definitionId: params.definitionId, enabled: params.enabled };
     },
 
+    async setRemoteLink(params, signal): Promise<PipelineDefinition> {
+      const writer = writerFor(params.definitionId);
+      const setRemoteLink = writer.setRemoteLink?.bind(writer);
+      if (!setRemoteLink)
+        throw pipelineDefinitionError(
+          'core.pipeline.sourceUnavailable',
+          'This host cannot record share links.',
+        );
+      // Under the definition's lock, so it lands in order with its writes.
+      return withDefinitionLock(params.definitionId, async () => {
+        // The answer carries no share link, so it is built before the write:
+        // once the link commits nothing can fail and free the key for a
+        // retry that would write a stale link over a newer one.
+        const definition = await definitionFrom(
+          await read(params.definitionId, params.scope, signal, undefined),
+          params.scope,
+        );
+        try {
+          await setRemoteLink(params.definitionId, params.remote, {
+            scope: params.scope,
+            signal,
+          });
+        } catch (error) {
+          throw toOperationError(error, 'The share link could not be saved.');
+        }
+        return definition;
+      });
+    },
+
+    async clearRemoteLinks(
+      params,
+      signal,
+    ): Promise<PipelineDefinitionRemoteClearResult> {
+      const writer = writerFor(null);
+      const clearRemoteLinks = writer.clearRemoteLinks?.bind(writer);
+      if (!clearRemoteLinks)
+        throw pipelineDefinitionError(
+          'core.pipeline.sourceUnavailable',
+          'This host cannot record share links.',
+        );
+      try {
+        return {
+          cleared: await clearRemoteLinks(params.remoteId, {
+            scope: params.scope,
+            signal,
+          }),
+        };
+      } catch (error) {
+        throw toOperationError(error, 'The share links could not be cleared.');
+      }
+    },
+
     async resumeEnablement(pending): Promise<void> {
       const writer = writerFor(pending.definitionId);
       // Taken before waiting for the lock: an enabled state recorded while
@@ -1634,5 +1766,35 @@ export function createPipelineDefinitionService(
     },
 
     reconcileOwnerEffects: reconcileOwner,
+
+    async storedRevision(definitionId): Promise<number | null> {
+      const writer = writerFor(definitionId);
+      try {
+        return await writer.revision(definitionId);
+      } catch (error) {
+        throw toOperationError(error, 'The workflow could not be read.');
+      }
+    },
+
+    async remoteLinks(
+      signal,
+    ): Promise<ReadonlyMap<string, PipelineDefinitionRemoteLink>> {
+      const writer = writerFor(null);
+      if (!writer.remoteLinks)
+        throw pipelineDefinitionError(
+          'core.pipeline.sourceUnavailable',
+          'This host cannot record share links.',
+        );
+      try {
+        return await writer.remoteLinks(signal);
+      } catch (error) {
+        throw toOperationError(error, 'The share links could not be read.');
+      }
+    },
+
+    upsertText(document): string | undefined {
+      const pipeline = validate(document, normalizeOptions()).pipeline;
+      return pipeline ? storedText(document, pipeline) : undefined;
+    },
   };
 }

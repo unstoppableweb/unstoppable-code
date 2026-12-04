@@ -1359,6 +1359,15 @@ export interface WorkspacesSidebarSectionsProps {
   readonly renderWorkspaceDragHandle?: (
     context: WorkspaceSectionSlotContext,
   ) => ReactNode;
+  /**
+   * The leading icon of a workspace header that has no drag handle (hidden,
+   * shared or not sortable), in place of the header's built-in kind/avatar
+   * glyph. Hosts pass the same resolver their drag handle uses, so a host
+   * icon override shows on every header. Omitted, the built-in glyph shows.
+   */
+  readonly renderWorkspaceIcon?: (
+    context: WorkspaceSectionSlotContext,
+  ) => ReactNode;
   readonly renderWorktreeDragHandle?: (
     context: WorktreeRowSlotContext,
   ) => ReactNode;
@@ -1457,13 +1466,6 @@ export interface WorkspacesSidebarSectionsProps {
   readonly renderCoworkWorkspace?: (
     context: CoworkWorkspaceSlotContext,
   ) => ReactNode;
-  /**
-   * Host rows listed first under an expanded workspace header, before its
-   * worktrees and outside its item groups, as desktop lists the Bots pinned
-   * to a project. Omitted, nothing is added. Not drawn for a collapsed or
-   * headerless workspace.
-   */
-  readonly renderWorkspaceLeadingRows?: (workspaceLocalId: string) => ReactNode;
   /**
    * Omission keeps the archived section completely absent. With hidden
    * worktrees placed behind More, the host's row counts them too.
@@ -1775,6 +1777,7 @@ export function WorkspacesSidebarSections({
   rowPresentation = 'detailed',
   worktreeDiffStatsStyle = 'short',
   renderWorkspaceDragHandle,
+  renderWorkspaceIcon,
   renderWorktreeDragHandle,
   wrapWorkspaceSection,
   wrapWorktreeList,
@@ -1794,7 +1797,6 @@ export function WorkspacesSidebarSections({
   isWorktreeSpaceMuted,
   isWorktreeListed,
   renderCoworkWorkspace,
-  renderWorkspaceLeadingRows,
   archivedCount,
   projectsView = 'all',
   renderArchivedSection,
@@ -4060,6 +4062,13 @@ export function WorkspacesSidebarSections({
       workspace.localId,
       workspace.type,
     );
+    // A pinned copy's slots suffix their fixed test ids like the header does.
+    const surfaceContext = (
+      surface: 'flow' | 'sticky-slot' | 'pin-top' | 'pin-bottom',
+    ): WorkspaceSectionSlotContext =>
+      surface === 'flow'
+        ? workspaceContext
+        : { ...workspaceContext, testIdSuffix: `-${surface}` };
     const renderWorkspaceHeader = (
       surface: 'flow' | 'sticky-slot' | 'pin-top' | 'pin-bottom',
     ): ReactNode => (
@@ -4160,12 +4169,13 @@ export function WorkspacesSidebarSections({
         renderContextMenuItems={hostContextMenuItems}
         dragHandleSlot={
           sortable
-            ? renderWorkspaceDragHandle?.(
-                surface === 'flow'
-                  ? workspaceContext
-                  : { ...workspaceContext, testIdSuffix: `-${surface}` },
-              )
+            ? renderWorkspaceDragHandle?.(surfaceContext(surface))
             : undefined
+        }
+        // Without a drag handle the header draws its own badge; the host's
+        // icon resolver still supplies its glyph (CAN-8938).
+        icon={
+          sortable ? undefined : renderWorkspaceIcon?.(surfaceContext(surface))
         }
         touchTarget={touchTargets}
         onToggleCollapse={(): void => {
@@ -4449,9 +4459,6 @@ export function WorkspacesSidebarSections({
               {renderRow(selectedWorktreeInFlow, false)}
             </SidebarList>
           )}
-          {!collapsed &&
-            !headerless &&
-            renderWorkspaceLeadingRows?.(workspace.localId)}
           {!collapsed &&
             (rows.visible.length > 0 ||
               rows.hidden.length > 0 ||

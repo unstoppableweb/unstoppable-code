@@ -284,6 +284,16 @@ const FIXTURES: Record<
   mods_skipped: [
     { kind: 'mods_skipped', data: { entries: [{ pluginId: SECRET }] } },
   ],
+  voice_turn: [
+    {
+      kind: 'voice_turn',
+      data: { speaker: 'user', text: `Said ${SECRET}`, occurredAt: 1 },
+    },
+    {
+      kind: 'voice_turn',
+      data: { speaker: 'agent', text: `Replied ${SECRET}`, occurredAt: 2 },
+    },
+  ],
 };
 
 /** Kinds whose fixtures put SECRET on screen, so the sweep checks real content. */
@@ -296,6 +306,7 @@ const SHOWS_CONTENT: ReadonlySet<string> = new Set([
   'image',
   'agent',
   'compaction',
+  'voice_turn',
 ]);
 
 /** Opens every disclosure, a few rounds deep, so hidden content renders too. */

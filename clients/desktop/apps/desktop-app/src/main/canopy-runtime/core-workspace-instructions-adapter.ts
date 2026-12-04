@@ -9,6 +9,7 @@ import {
   loadWorkspaceClaudeMd,
   saveWorkspaceClaudeMd,
 } from '../lib/workspace-claude-md';
+import { withDaemonWorkspaceInstructionsRead } from '../lib/daemon-workspace-instructions-route';
 
 /** Existing update-telemetry sources: Portal saves, and every other editor. */
 export function workspaceInstructionsTelemetrySource(
@@ -32,5 +33,10 @@ export const desktopWorkspaceInstructionsHost: CoreWorkspaceInstructionsHost = {
 export function createCoreWorkspaceInstructionsAdapter(
   host: CoreWorkspaceInstructionsHost = desktopWorkspaceInstructionsHost,
 ): CoreWorkspaceInstructionsHandlers {
+  // CAN-8801: the desktop host's read is routed to the daemon where selected.
+  if (host === desktopWorkspaceInstructionsHost)
+    return withDaemonWorkspaceInstructionsRead(
+      createCoreWorkspaceInstructionsHandlers(host),
+    );
   return createCoreWorkspaceInstructionsHandlers(host);
 }

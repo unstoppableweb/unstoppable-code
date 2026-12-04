@@ -14,7 +14,11 @@ import {
 } from '../supervision/windows-process';
 
 const ROOT = resolve(__dirname, '../../../..');
-const HELPER = join(ROOT, '.cache/bin/win32-x64', WINDOWS_PROCESS_FILE);
+const HELPER_DIR =
+  process.platform === 'win32' && process.arch === 'arm64'
+    ? '.cache/bin/win32-arm64'
+    : '.cache/bin/win32-x64';
+const HELPER = join(ROOT, HELPER_DIR, WINDOWS_PROCESS_FILE);
 const run = promisify(execFile);
 const shipped = (args: string[]): Promise<{ stdout: string; stderr: string }> =>
   run(HELPER, args, {

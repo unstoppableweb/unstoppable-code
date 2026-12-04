@@ -33,6 +33,7 @@ import {
   useOpenCreatedCustomItem,
   useResourceContext,
   type CustomizeMcpRowActions,
+  type McpNeedsYouHost,
   type McpTestTarget,
   customizeDiscoveryDescription,
 } from '@canopy/ui-app/capability';
@@ -76,6 +77,8 @@ import { PageContent } from '../shared/PageContent';
 import { useMarketplaceList } from '../../hooks/useMarketplaceList';
 import { useCuratedMcpServers } from '../../hooks/useCuratedMcpServers';
 import { useMcpServerList } from '../../hooks/useMcpServerList';
+import { useMcpNeedsYouHost } from './use-mcp-needs-you-host';
+import { curatedMcpDesktopOnly } from '@canopy/protocol/mcp-catalog';
 import { useHarnessCatchUp } from '../../hooks/useHarnessCatchUp';
 import { useSkillList } from '../../hooks/useSkillList';
 import { useCustomizeSkillUpdates } from '../../hooks/useCustomizeSkillUpdates';
@@ -485,7 +488,12 @@ export function PluginsPage({
     }
     return names;
   }, [servers]);
-  const { entries: curatedMcpServers } = useCuratedMcpServers();
+  const {
+    entries: curatedMcpServers,
+    loading: curatedMcpLoading,
+    error: curatedMcpError,
+    refresh: refreshCuratedMcp,
+  } = useCuratedMcpServers();
   // One Add for every harness: try one refused harness again, for an MCP
   // server (CAN-6815) or a plugin (CAN-6816).
   const [harnessRetryError, setHarnessRetryError] = useState<string | null>(
@@ -815,11 +823,10 @@ export function PluginsPage({
   const [linkedSharedSkill, setLinkedSharedSkill] =
     useState<SharedSkillSummary | null>(null);
   /**
-   * Bumped whenever the page's own navigation moves on (a reset, a closed or
-   * newly opened entry, a context or Cloud account change); a shared-skill
-   * link read from before it is dropped.
+   * Advance when a detail request starts or navigation changes. Only the
+   * current request may open a detail after an asynchronous read.
    */
-  const sharedSkillLinkGeneration = useRef(0);
+  const detailSelectionGeneration = useRef(0);
   /** Shared skill whose link read is in flight, consumed if the page closes. */
   const sharedSkillLinkInFlight = useRef<string | null>(null);
   /** Supporting file an installed skill's deep link opens its page on. */
@@ -1000,7 +1007,7 @@ export function PluginsPage({
   const closePageOwnedDialogs = useCallback(
     (preserveBrowse = false): void => {
       sourceRequestGeneration.current += 1;
-      sharedSkillLinkGeneration.current += 1;
+      detailSelectionGeneration.current += 1;
       setSelectedEntryId(null);
       setSelectedSourceId(null);
       setPendingSourcePlugin(null);
@@ -2298,7 +2305,7 @@ export function PluginsPage({
       edit?: true;
     }): void => {
       const entry = installedSkillEntry(skill.sourceId, skill.name);
-      sharedSkillLinkGeneration.current += 1;
+      detailSelectionGeneration.current += 1;
       captureDetailReturnScrollTop();
       setEntryDetailIntent('view');
       setEntryDetailStack([]);
@@ -2333,12 +2340,12 @@ export function PluginsPage({
   useEffect(() => {
     if (pendingSharedSkillId === null) return undefined;
     let cancelled = false;
-    const generation = sharedSkillLinkGeneration.current;
+    const generation = ++detailSelectionGeneration.current;
     sharedSkillLinkInFlight.current = pendingSharedSkillId;
     const settle = (open: () => void): void => {
       if (cancelled) return;
       sharedSkillLinkInFlight.current = null;
-      if (generation === sharedSkillLinkGeneration.current) {
+      if (generation === detailSelectionGeneration.current) {
         closePageOwnedDialogs();
         open();
       }
@@ -2402,7 +2409,7 @@ export function PluginsPage({
           : selected;
       if (entry === undefined) return;
       // The user's own choice outranks a shared-skill link still being read.
-      sharedSkillLinkGeneration.current += 1;
+      detailSelectionGeneration.current += 1;
       if (entry.ref.type === 'curated-pipeline') {
         const key = entry.ref.key;
         const row = capabilityInventory.curated?.rows.find(
@@ -2766,7 +2773,7 @@ export function PluginsPage({
         handleSelectEntry(entry);
         return;
       }
-      sharedSkillLinkGeneration.current += 1;
+      detailSelectionGeneration.current += 1;
       setEntryDetailIntent('add');
       if (entryUsesDetailPage(entry, servers)) {
         captureDetailReturnScrollTop();
@@ -2909,6 +2916,119 @@ export function PluginsPage({
 
   const { connectRow: connectAccountRow, pendingOf: accountPendingOf } =
     accountRequests;
+  const openNeedsYouConnect = useCallback<McpNeedsYouHost['openConnect']>(
+    async (serverKey, desktopOnly): Promise<boolean | undefined> => {
+      if (curatedMcpLoading) return false;
+      const matchesKey = (candidate: UnifiedPluginEntry): boolean =>
+        candidate.ref.type === 'curated-mcp' && candidate.ref.key === serverKey;
+      let entry = entries.find(matchesKey);
+      if (!desktopOnly) {
+        if (!entry || curatedMcpError !== null) return false;
+        handleSelectEntry(entry);
+        return true;
+      }
+      const matchesAvailability = (
+        candidate: (typeof curatedMcpServers)[number],
+      ): boolean =>
+        candidate.key === serverKey && curatedMcpDesktopOnly(candidate);
+      if (!curatedMcpServers.some(matchesAvailability)) {
+        const generation = ++detailSelectionGeneration.current;
+        const refreshed = await refreshCuratedMcp();
+        if (
+          !desktopOnly.isCurrent() ||
+          detailSelectionGeneration.current !== generation
+        )
+          return;
+        const curated = refreshed.find(matchesAvailability);
+        if (!curated) return false;
+        entry ??= buildUnifiedPluginEntries({
+          curatedPlugins: [],
+          marketplaces: [],
+          installedSkills: [],
+          mcpServers: pickerServers,
+          mcpStatuses,
+          curatedMcpServers: [curated],
+          providerConnectors: providerConnectors ?? [],
+        }).find(matchesKey);
+      }
+      if (!entry) return false;
+      handleSelectEntry(entry);
+      return true;
+    },
+    [
+      entries,
+      handleSelectEntry,
+      curatedMcpLoading,
+      curatedMcpError,
+      curatedMcpServers,
+      refreshCuratedMcp,
+      pickerServers,
+      mcpStatuses,
+      providerConnectors,
+    ],
+  );
+  const openNeedsYouAccount = useCallback(
+    (serverKey: string, connectionId: string): void => {
+      const row = servers.find(
+        (candidate): boolean =>
+          candidate.scope === 'account' &&
+          candidate.accountConnection?.id === connectionId &&
+          candidate.accountConnection.serverKey === serverKey,
+      );
+      if (!row) return;
+      const entry = buildUnifiedPluginEntries({
+        curatedPlugins: [],
+        marketplaces: [],
+        installedSkills: [],
+        mcpServers: [row],
+        mcpStatuses: [],
+        curatedMcpServers: [],
+        providerConnectors: [],
+      }).find((candidate): boolean => candidate.ref.type === 'local-mcp');
+      if (!entry) return;
+      setRetainedDetailEntry(entry);
+      handleSelectEntry(entry);
+      setEntryDetailNonce((nonce): number => nonce + 1);
+    },
+    [servers, handleSelectEntry],
+  );
+  const mcpNeedsYou = useMcpNeedsYouHost({
+    servers,
+    curatedServers: curatedMcpServers,
+    curatedLoading: curatedMcpLoading,
+    curatedError: curatedMcpError,
+    loading: mcpLoading,
+    error: mcpError,
+    accountConnectionsAvailable,
+    accountConnectionsUnavailableReason,
+    active: activeCatalogTab === 'app',
+    hasConnectTarget: (serverKey): boolean =>
+      entries.some(
+        (entry): boolean =>
+          entry.ref.type === 'curated-mcp' && entry.ref.key === serverKey,
+      ),
+    openConnect: openNeedsYouConnect,
+    openAccount: openNeedsYouAccount,
+    signIn: (connectionId): void => {
+      const row = servers.find(
+        (candidate): boolean =>
+          candidate.scope === 'account' &&
+          candidate.accountConnection?.id === connectionId,
+      );
+      if (!row?.accountConnection) return;
+      const result = connectAccountRow(row);
+      if (result.kind !== 'accepted')
+        openNeedsYouAccount(row.accountConnection.serverKey, connectionId);
+    },
+    addAnotherAccount: (serverKey): void => {
+      const entry = entries.find(
+        (candidate): boolean =>
+          candidate.ref.type === 'curated-mcp' &&
+          candidate.ref.key === serverKey,
+      );
+      if (entry) handleSelectEntry(entry);
+    },
+  });
   const mcpBannerError =
     mcpRowError || mcpRowReadError || accountRequests.error;
   // A cloud refusal's code stays out of the sentence but at hand.
@@ -3143,7 +3263,7 @@ export function PluginsPage({
   );
 
   const closeEntryDetail = useCallback((): void => {
-    sharedSkillLinkGeneration.current += 1;
+    detailSelectionGeneration.current += 1;
     setPendingAgentEditId(null);
     setSelectedEntryId(null);
     setEntryDetailIntent('view');
@@ -3357,7 +3477,7 @@ export function PluginsPage({
   }, [selectedEntry]);
   useEffect(() => {
     const handleAccountChanged = (): void => {
-      sharedSkillLinkGeneration.current += 1;
+      detailSelectionGeneration.current += 1;
       setAddMarketplaceOpen(false);
       setPendingSourcePlugin(null);
       const current = selectedEntryForAccountRef.current;
@@ -3771,14 +3891,6 @@ export function PluginsPage({
     selectedEntryUsesDetailPage &&
     (selectedEntry?.ref.type === 'local-mcp' ||
       selectedEntry?.ref.type === 'curated-mcp');
-  // Repair offers itself only on the MCP server pages; a failed delete still
-  // opens it wherever that happens.
-  const mcpPageShown =
-    mcpDetailShown ||
-    (selectedDetailPageEntryId === null &&
-      !sourceDetailOpen &&
-      !activeBrowseGroup &&
-      kindFilter === 'app');
   // Repair starts with this page's device server chosen, when it lists it.
   const mcpPageServerIds = !mcpDetailShown
     ? []
@@ -4336,6 +4448,7 @@ export function PluginsPage({
                         />
                       </div>
                       <CustomizeTabSections
+                        mcpNeedsYou={mcpNeedsYou}
                         brandName={brand.displayName}
                         tab={activeCatalogTab}
                         entries={entries}
@@ -4581,7 +4694,6 @@ export function PluginsPage({
             client={sourceClient}
             serverNames={mcpServerNames}
             pageServerId={mcpPageServerId}
-            showWhenIdle={mcpPageShown}
             pageKey={customizeShownPageKey({
               entryId: selectedDetailPageEntryId,
               tab: activeTypeTab,

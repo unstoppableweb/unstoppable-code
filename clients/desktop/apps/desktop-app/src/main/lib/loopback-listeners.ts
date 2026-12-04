@@ -49,7 +49,9 @@ import {
  *      matches the row's inode against the descriptors in /proc/<pid>/fd,
  *      Canopy's processes first. A row with inode 0 is queued only when
  *      established; the listener then must share its address (or be the
- *      wildcard) in the same table.
+ *      wildcard) in the same table. An accepted socket's inode shows in the
+ *      table before its descriptor is in the server's fd table, so one
+ *      found with no holder is scanned for up to four times.
  *    - macOS runs lsof on the dial's own port and matches the exact
  *      `<address>:<port>-><peer>:<peerPort>` name, IPv6 in brackets, in
  *      the established and half-closed states. lsof can't show a queued
@@ -583,6 +585,15 @@ async function socketInodesOf(pid: number): Promise<Set<string> | null> {
 const PROC_SCAN_BATCH = 32;
 
 /**
+ * Tries of a connection lookup that finds no holder, as a server that has
+ * not accepted the connection yet, or (on Linux) not yet installed the
+ * accepted socket's descriptor, has none. Each lsof or netstat run, and each
+ * Linux scan of every process's descriptors, takes milliseconds or more,
+ * which spaces the tries without a timer.
+ */
+const CONNECTION_LOOKUP_TRIES = 4;
+
+/**
  * Linux: holders of the listener on `port`, looking at `preferred` first.
  * Stops at the first preferred holder, or else at the first other one; an
  * empty set means no readable process holds it (another user's, or a
@@ -614,6 +625,7 @@ async function linuxHolders(
     return found;
   };
   let inodes: Set<string>;
+  let tries = 1;
   if (connection === undefined) {
     inodes = collect((table) => listeningInodes(table, port));
   } else {
@@ -621,6 +633,12 @@ async function linuxHolders(
     accepted.delete('0');
     // One tuple names one socket; more is a table that can't be trusted.
     if (accepted.size > 1) return new Set();
+    // An accept puts the socket's inode in the table before its descriptor
+    // is in the server's fd table, so an accepted socket nobody holds yet
+    // is looked for again. A scan can't tell that from a holder whose
+    // descriptors can't be read (another user's process), which pays the
+    // same tries before it is refused.
+    if (accepted.size > 0) tries = CONNECTION_LOOKUP_TRIES;
     // Not accepted yet, the connection waits in the queue of the listener
     // that took it, the one on its address and family; closing that
     // listener resets it.
@@ -630,6 +648,23 @@ async function linuxHolders(
         : collect((table) => queuedListenerInodes(table, connection));
   }
   if (inodes.size === 0) return new Set();
+  for (let attempt = 1; ; attempt += 1) {
+    const holders = await procHolders(inodes, preferred, signal);
+    if (holders === null || holders.size > 0 || attempt >= tries)
+      return holders;
+  }
+}
+
+/**
+ * Linux: the processes holding one of `inodes`, looking at `preferred`
+ * first; stops at the first preferred holder, or else at the first other
+ * one. Null when /proc can't be listed or `signal` aborted the scan.
+ */
+async function procHolders(
+  inodes: ReadonlySet<string>,
+  preferred: ReadonlySet<number>,
+  signal?: AbortSignal,
+): Promise<Set<number> | null> {
   const holds = async (pid: number): Promise<boolean> => {
     const held = await socketInodesOf(pid);
     return held !== null && Array.from(inodes).some((inode) => held.has(inode));
@@ -688,13 +723,6 @@ export async function listenerHolders(
   }
   return null;
 }
-
-/**
- * Tries of a connection lookup that finds no holder, as a server that has
- * not accepted the connection yet has none. Each lsof or netstat run takes
- * tens of milliseconds or more, which spaces the tries without a timer.
- */
-const CONNECTION_LOOKUP_TRIES = 4;
 
 /**
  * The processes holding the accepting side of `connection`, a tunnel

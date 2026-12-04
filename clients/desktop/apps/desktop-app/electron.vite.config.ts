@@ -1191,7 +1191,17 @@ export default defineConfig(({ mode }) => {
         __CANOPY_MAIN_BYTECODE_CHUNK_ID__: JSON.stringify(mainBytecodeChunkId),
         __CANOPY_MAIN_FALLBACK_CHUNK_ID__: JSON.stringify(mainFallbackChunkId),
         __CANOPY_WINDOWS_PROCESS_SOURCE_PATH__: JSON.stringify(
-          resolve(repoRoot, '.cache/bin/win32-x64/canopy-process-identity.exe'),
+          process.platform === 'win32'
+            ? process.arch === 'x64' || process.arch === 'arm64'
+              ? resolve(
+                  repoRoot,
+                  `.cache/bin/win32-${process.arch}/canopy-process-identity.exe`,
+                )
+              : ''
+            : resolve(
+                repoRoot,
+                '.cache/bin/win32-x64/canopy-process-identity.exe',
+              ),
         ),
         // The dev W5 commit-log host's owned-child addon (CAN-5202).
         __CANOPY_OWNED_CHILD_SOURCE_DIR__: JSON.stringify(

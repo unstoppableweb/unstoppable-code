@@ -27,6 +27,12 @@ import {
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import {
+  findActiveCustomBot,
+  useSharedBotsSnapshot,
+} from '@canopy/app-state/bots';
+import { BotOpeningRegion } from '@canopy/ui-app/bots';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import {
   BotGlyph,
   Heading,
   TitlebarIconButton,
@@ -34,21 +40,23 @@ import {
 import {
   AppAdvisorIcon,
   ArchiveBoxIcon,
-  EditBigIcon,
-  ExternalIcon,
   SearchIcon,
   SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { OpenDropdown } from '@/components/worktree/OpenDropdown';
+import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
 import {
+  ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
   hasBrowserNativeViewOverlay,
+  publishNativePageAreaState,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
 import { useShownCustomBot } from '@/components/bots/useBotWorkspace';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { useBotOpeningStore } from '@/stores/botOpeningStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
@@ -80,14 +88,30 @@ function sameRect(
   );
 }
 
+/**
+ * The custom Bot the top bar names: the opening Bot while one opens (null for
+ * the Orchestrator), else the shown one. An opening Bot the Bots list does
+ * not have yet keeps the shown Bot's title.
+ */
+function useOpeningTitleBot(shown: BotRecord | null): BotRecord | null {
+  const openingBotId = useBotOpeningStore((s) => s.openingBotId);
+  const snapshot = useSharedBotsSnapshot();
+  if (openingBotId === null) return shown;
+  if (openingBotId === APP_ADVISOR_BOT_ID) return null;
+  return findActiveCustomBot(snapshot, openingBotId) ?? shown;
+}
+
 function AppAdvisorDockTopBar(): JSX.Element {
   const openDocked = useAppAdvisorStore((s) => s.openDocked);
-  const openSeparateWindow = useAppAdvisorStore((s) => s.openSeparateWindow);
   const activeWorkEntryId = useActiveWorkEntryId();
   const openCommandPalette = useNavigationStore((s) => s.openCommandPalette);
   // A custom Bot shows its own glyph and name, and its controls act on its
   // own project (BOTS-09, 02-product-and-ux.md › Bot workspace).
   const customBot = useShownCustomBot();
+  // While a Bot row's click opens a Bot, the title names that Bot rather
+  // than the one shown before it (CAN-8917); the controls act on the shown
+  // Bot until the opening one shows.
+  const titleBot = useOpeningTitleBot(customBot);
   const shownProjectId =
     customBot === null
       ? APP_ADVISOR_PROJECT_ID
@@ -108,7 +132,7 @@ function AppAdvisorDockTopBar(): JSX.Element {
             className="flex min-w-0 items-center gap-2 pl-1"
             data-testid="app-advisor-dock-title"
           >
-            {customBot === null ? (
+            {titleBot === null ? (
               <>
                 <AppAdvisorIcon
                   size={16}
@@ -121,10 +145,10 @@ function AppAdvisorDockTopBar(): JSX.Element {
               </>
             ) : (
               <>
-                <BotGlyph value={customBot.glyph} size="xs" />
+                <BotGlyph value={titleBot.glyph} size="xs" />
                 <Heading level={1} variant="title" truncate className="min-w-0">
                   <span className={POSTHOG_REPLAY_MASK_CLASS}>
-                    {customBot.name}
+                    {titleBot.name}
                   </span>
                 </Heading>
               </>
@@ -144,21 +168,6 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   }
                 />
               )}
-              {/* New chat makes a new Task of the Bot this header shows:
-                  the request names a custom Bot, so the Bot page makes it in
-                  that Bot's workspace (CAN-8682). */}
-              <TitlebarIconButton
-                icon={EditBigIcon}
-                aria-label="New chat"
-                data-testid="app-advisor-dock-new-chat"
-                onClick={(): void =>
-                  openDocked(
-                    customBot === null
-                      ? { newWorkEntry: true }
-                      : { botId: customBot.botId, newWorkEntry: true },
-                  )
-                }
-              />
               {/* A custom Bot's own Archived and deleted view is not built
                   yet, and this opens the Orchestrator's, so it stays hidden
                   for it rather than switching Bots. */}
@@ -184,14 +193,6 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   })
                 }
               />
-              {/* Pin, rename, archive, delete and groups stay in the
-                  separate window's nav for now (see the step 1 plan). */}
-              <TitlebarIconButton
-                icon={ExternalIcon}
-                aria-label="Open in separate window"
-                data-testid="app-advisor-dock-open-window"
-                onClick={openSeparateWindow}
-              />
             </div>
             {activeWorkEntryId !== null && (
               <OpenDropdown
@@ -206,8 +207,21 @@ function AppAdvisorDockTopBar(): JSX.Element {
   );
 }
 
+/**
+ * The Bot whose chat a Bot row's click is opening (CAN-8917), with its name
+ * when the Bots list has it; null when no Bot is opening.
+ */
+function useOpeningBot(): { readonly name: string | null } | null {
+  const openingBotId = useBotOpeningStore((s) => s.openingBotId);
+  const snapshot = useSharedBotsSnapshot();
+  if (openingBotId === null) return null;
+  if (openingBotId === APP_ADVISOR_BOT_ID) return { name: ORCHESTRATOR_LABEL };
+  return { name: findActiveCustomBot(snapshot, openingBotId)?.name ?? null };
+}
+
 /** Where the Orchestrator's page goes, kept in step with this element. */
 function AppAdvisorDockSlot(): JSX.Element {
+  const openingBot = useOpeningBot();
   const slotRef = useRef<HTMLDivElement>(null);
   const [frame, setFrame] = useState<string | null>(null);
   const reported = useRef<{
@@ -222,16 +236,24 @@ function AppAdvisorDockSlot(): JSX.Element {
     // Requests go out in order: a covered-then-uncovered pair must not land
     // reversed.
     let queue: Promise<void> = Promise.resolve();
+    // Only the newest request publishes the page's state: a hide that
+    // resolves after a later show was queued must not mark the live page
+    // frozen, or the mirror stops drawing menus over it.
+    let latest = 0;
 
     const send = (
       rect: AppAdvisorDockRect | null,
       visible: boolean,
       captureFrame: boolean,
     ): void => {
+      latest += 1;
+      const request = latest;
       queue = queue.then(async (): Promise<void> => {
         // A request queued by a page that has since closed does nothing: its
         // late visibility would overwrite the reopened page's.
         if (disposed) return;
+        // The live page is never frozen, whatever an earlier hide published.
+        if (visible) publishNativePageAreaState(slot, 'frozen', false);
         if (captureFrame) {
           // The still frame first, while the page still shows, then hide it
           // once the frame stands in, so nothing flashes.
@@ -244,15 +266,26 @@ function AppAdvisorDockSlot(): JSX.Element {
           if (disposed) return;
           setFrame(result?.frame ?? null);
         }
-        await window.api.appAdvisor
+        const applied = await window.api.appAdvisor
           .setDock({ rect, visible })
-          .catch((error: unknown) => {
-            reportClientAppError(error);
-          });
+          .then(
+            () => true,
+            (error: unknown) => {
+              reportClientAppError(error);
+              return false;
+            },
+          );
+        // The page is hidden behind its still frame now, unless a later
+        // request is queued: the mirror stops drawing over it, and the
+        // overlays show as themselves.
+        if (applied && !visible && !disposed && request === latest) {
+          publishNativePageAreaState(slot, 'frozen', true);
+        }
         if (visible && !disposed) {
-          // The live page is back over the frame; drop it a frame later.
+          // The live page is back over the frame; drop it a frame later,
+          // unless a newer hide has captured a frame of its own by then.
           requestAnimationFrame(() => {
-            if (!disposed) setFrame(null);
+            if (!disposed && request === latest) setFrame(null);
           });
         }
       });
@@ -274,6 +307,11 @@ function AppAdvisorDockSlot(): JSX.Element {
         width: box.width,
         height: box.height,
       });
+      // Published at once, as a Browser page does: until the page is hidden
+      // behind its still frame, the above-browser mirror draws the covering
+      // overlay (a sidebar menu reaching over the page) over the live page.
+      publishNativePageAreaState(slot, 'covered', !visible);
+      if (visible) publishNativePageAreaState(slot, 'frozen', false);
       const previous = reported.current;
       if (sameRect(previous.rect, rect) && previous.visible === visible) {
         return;
@@ -308,8 +346,26 @@ function AppAdvisorDockSlot(): JSX.Element {
     <div
       ref={slotRef}
       className="relative min-h-0 flex-1"
+      // Reaches up over the top bar's bottom edge, which draws nothing
+      // there, so the docked page's cards have room for their top edge line
+      // (the page starts its cards this far down).
+      style={{ marginTop: -APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
       data-testid="app-advisor-dock-slot"
+      // The Orchestrator's native view paints over this slot: tooltips of
+      // this window, and menus while the page's still frame is captured, are
+      // drawn above it, not cut off at its edge.
+      {...{ [ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE]: 'true' }}
     >
+      {/* Under the native view: it shows until the Bot's page paints over
+          it, and ends once that page reports ready. */}
+      {openingBot !== null && (
+        <div className="pointer-events-none absolute inset-0">
+          <BotOpeningRegion
+            botName={openingBot.name}
+            testId="app-advisor-dock-opening"
+          />
+        </div>
+      )}
       {frame !== null && (
         <img
           src={frame}

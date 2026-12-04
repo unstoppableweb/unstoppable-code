@@ -13,13 +13,12 @@ import {
   CORE_CONFIG_INVALIDATED_EVENT,
   CoreConfigCommittedPayloadSchema,
   CoreConfigInvalidatedPayloadSchema,
+  isConfigDocumentWritesHeld,
   type ConfigDocumentGetParamsSchema,
   type ConfigDocumentGetResult,
   type ConfigDocumentOwnerUpdateParams,
   type ConfigDocumentUpdateParams,
   type ConfigDocumentUpdateResult,
-  type ConfigLegacyClientLocalGetParamsSchema,
-  type ConfigLegacyClientLocalGetResult,
   type ConfigLoadErrorAcknowledgeParamsSchema,
   type ConfigLoadErrorAcknowledgeResultSchema,
 } from '@canopy/protocol/canopy-core/core';
@@ -86,9 +85,6 @@ export const DAEMON_PREFERENCES_EVENTS_RECHECK_MS = 250;
 const MAX_ATTACHES_PER_CONNECTION = 3;
 
 type ConfigDocumentGetParams = z.input<typeof ConfigDocumentGetParamsSchema>;
-type ConfigLegacyClientLocalGetParams = z.input<
-  typeof ConfigLegacyClientLocalGetParamsSchema
->;
 type ConfigLoadErrorAcknowledgeParams = z.input<
   typeof ConfigLoadErrorAcknowledgeParamsSchema
 >;
@@ -105,10 +101,6 @@ interface DocumentCalls {
     name: 'core.config.document.get',
     params: ConfigDocumentGetParams,
   ): Promise<ConfigDocumentGetResult>;
-  query(
-    name: 'core.config.legacyClientLocal.get',
-    params: ConfigLegacyClientLocalGetParams,
-  ): Promise<ConfigLegacyClientLocalGetResult>;
   instruction(
     name: 'core.config.document.update',
     params: ConfigDocumentUpdateParams,
@@ -195,23 +187,41 @@ function anotherBuildRefusal(
 }
 
 /**
- * A definite `unavailable` the daemon answered on a session still live: it
- * was reached, so the refusal never latches health. A closed connection or
- * an unknown outcome keeps its own error.
+ * A definite `unavailable` the daemon answered: `same_request`, or its write
+ * latch's refusal, which arrives as `same_idempotency_key` like an unknown
+ * outcome and is told apart by its reason (CAN-8593). Answered as
+ * `same_request` with `code`, so it's held and never replayed as unknown.
+ */
+function definiteRefusal(
+  error: unknown,
+  code:
+    | typeof DAEMON_PREFERENCES_DEFERRED_CODE
+    | typeof DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE,
+): CanopyClientError | null {
+  if (!(error instanceof CanopyClientError)) return null;
+  const { payload } = error;
+  const definite =
+    isConfigDocumentWritesHeld(payload) ||
+    (payload.kind === 'unavailable' && payload.retry.kind === 'same_request');
+  if (!definite) return null;
+  return new CanopyClientError({
+    ...payload,
+    code,
+    retry: { kind: 'same_request' },
+  });
+}
+
+/**
+ * A definite refusal on a session still live: the daemon was reached, so it
+ * never latches health. A closed connection or an unknown outcome keeps its
+ * own error.
  */
 function deferredByDaemon(
   client: PreferencesDocumentSessionClient,
   error: unknown,
 ): CanopyClientError | null {
-  if (!(error instanceof CanopyClientError) || client.signal.aborted)
-    return null;
-  const { payload } = error;
-  if (payload.kind !== 'unavailable' || payload.retry.kind !== 'same_request')
-    return null;
-  return new CanopyClientError({
-    ...payload,
-    code: DAEMON_PREFERENCES_DEFERRED_CODE,
-  });
+  if (client.signal.aborted) return null;
+  return definiteRefusal(error, DAEMON_PREFERENCES_DEFERRED_CODE);
 }
 
 /** One delivery as the client's event; anything it cannot read is a resync. */
@@ -377,9 +387,11 @@ export function createDaemonPreferencesRoute(
   return {
     clientInstanceId: options.clientInstanceId,
     ownerClientInstanceId: options.ownerClientInstanceId,
+    session: () => {
+      const client = options.client();
+      return client === null || client.signal.aborted ? null : client;
+    },
     get: () => call((client) => client.query('core.config.document.get', {})),
-    legacyClientLocal: () =>
-      call((client) => client.query('core.config.legacyClientLocal.get', {})),
     update: (params, callOptions) =>
       call((client) =>
         client.instruction('core.config.document.update', params, callOptions),
@@ -394,17 +406,10 @@ export function createDaemonPreferencesRoute(
         );
       } catch (error) {
         // The owner session reports no reachability, so neither does its refusal.
-        const payload =
-          error instanceof CanopyClientError ? error.payload : null;
-        if (
-          payload?.kind === 'unavailable' &&
-          payload.retry.kind === 'same_request'
-        )
-          throw new CanopyClientError({
-            ...payload,
-            code: DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE,
-          });
-        throw error;
+        throw (
+          definiteRefusal(error, DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE) ??
+          error
+        );
       }
     },
     acknowledgeLoadError: async (params) =>

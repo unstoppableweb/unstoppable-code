@@ -190,13 +190,8 @@ async function bindBotRead(
       (action.taskId !== BOT_PRIMARY_SCOPE_ID && !entry)
     )
       throw new DiscoveryError('not_found', 'Task was not found.');
-    // The Orchestrator's home holds only its Primary (BOTS-20 slice 3).
-    if (
-      bot.kind === 'default' &&
-      address.taskId === BOT_PRIMARY_SCOPE_ID &&
-      resolution.kind !== 'primary'
-    )
-      throw new DiscoveryError('not_found', 'Chat was not found.');
+    // Every Bot's home holds its Primary and the chat tabs a person added
+    // beside it (owner decision 2026-12-03); the tab must be live below.
     const snapshot = await readTaskRuntimeSnapshot(
       bot.projectId,
       address.taskId,

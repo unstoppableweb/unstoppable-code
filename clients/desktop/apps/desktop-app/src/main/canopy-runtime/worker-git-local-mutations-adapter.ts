@@ -19,12 +19,13 @@ const host: WorkerGitLocalMutationHost = {
       revert: ({ filePath, status, previousPath }) =>
         revertUncommittedFile(binding.repoPath, filePath, status, previousPath),
       restore: (ref) => restoreToSnapshot(binding.repoPath, ref),
-      persist: ({ projectId, worktreeId, treeSha }) =>
+      persist: ({ projectId, worktreeId, treeSha, pairStartTrees }) =>
         persistTurnDiffTreeRef(
           binding.repoPath,
           projectId,
           worktreeId,
           treeSha,
+          pairStartTrees,
         ),
       ensureShadow: async () => {
         const shadow = await ensureRepoShadowEffect(

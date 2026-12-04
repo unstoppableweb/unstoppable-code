@@ -8,6 +8,11 @@ import { broadcastPreferencesChanged } from './preferences-broadcast';
 import { publishCommittedPreferences } from './preferences-committed';
 import { commitSuggestionsGate } from './suggestions-gate';
 import {
+  ownsHostUsageData,
+  readHostAuthority,
+  suggestionsGateOf,
+} from './preference-host-authority';
+import {
   getUsageDataPolicy,
   usageDataConsentStateOf,
 } from './usage-data-policy';
@@ -40,6 +45,16 @@ export interface ForeignPreferenceCommit extends DomainPreferenceChange {
   /** The document revision; each one applies once. */
   readonly revision: number;
   readonly changedKeys: ReadonlySet<string>;
+  /**
+   * False while saves are queued over it: approval authority stays
+   * unconfirmed. Asked when the commit applies, in write order.
+   */
+  readonly confirmsAuthority?: () => boolean;
+  /**
+   * What is served when the commit applies: it may wait behind this
+   * process's saves, so `next` can predate them.
+   */
+  readonly latest?: () => DomainValues;
 }
 
 export type PreferenceHostEffectInput = {
@@ -203,14 +218,52 @@ export function applyCommittedDomainPreferences(
   unconfirmed: boolean,
 ): void {
   committedSequence += 1;
-  commitSuggestionsGate(next);
+  // A source's reconcile drives it instead (`applyHostAuthorityGates`).
+  if (!ownsHostUsageData()) commitSuggestionsGate(next);
   publishCommittedPreferences(merged);
   // Every durable commit, whichever writer made it, carries the stored
   // one-window choice, so main's read follows the file even when an
   // earlier save's own callback never ran.
   applyOneWindowChoice(next.oneWindowEnabled, unconfirmed);
+  applyCommittedUsageData(next);
+}
+
+/**
+ * A commit's usage data, into main's policy, in process. Under a daemon-owned
+ * row the host authority reconcile owns the policy (CAN-8593): a commit's
+ * values may be queued or unproven, so they turn nothing on here.
+ */
+export function applyCommittedUsageData(
+  committed: Pick<
+    PreferencesData,
+    | 'usageData'
+    | 'legalConsentAcceptedAt'
+    | 'usageAnalyticsDeclinedAtOnboarding'
+  >,
+): void {
+  if (ownsHostUsageData()) return;
   // Consent and choices from the same committed object, in one recompute.
-  getUsageDataPolicy().setStored(next.usageData, usageDataConsentStateOf(next));
+  getUsageDataPolicy().setStored(
+    committed.usageData,
+    usageDataConsentStateOf(committed),
+  );
+}
+
+/**
+ * The one-window switch and the suggestions gate, from the host authority
+ * (CAN-8593). One-window follows what is served and turns off while
+ * unconfirmed. The gate follows acknowledged values only: a queued opt-out
+ * would purge skill history and a queued opt-in start fingerprinting.
+ */
+export function applyHostAuthorityGates(): void {
+  const authority = readHostAuthority();
+  if (authority === null) return;
+  applyOneWindowChoice(
+    authority.served.oneWindowEnabled,
+    authority.kind !== 'confirmed',
+  );
+  const gate = suggestionsGateOf(authority);
+  if (gate !== null) commitSuggestionsGate(gate);
 }
 
 /** Recovery failed and latched until restart. */

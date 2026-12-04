@@ -48,6 +48,9 @@ import type * as PlanMode from '../agents/plan-mode-tracked-plan';
 import type * as PlanExit from '../services/chat-state-plan-exit';
 import type * as InterfacePort from '../agents/agent-interface-port';
 import type * as HostWriters from '../canopy-runtime/plan-host-writers';
+import type * as BridgeWindow from '../remote-control/host/bridge-window';
+import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client/chat-recovery';
+import { toUpdateTrackedPlanRequest } from '@canopy/ipc-canopy-client/projections';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { controllerMayInvoke } from '../remote-control/host/controller-profile';
 import { relayAllows } from '../canopy-runtime/renderer-relay/surface-allowlist';
@@ -66,6 +69,19 @@ jest.setTimeout(60_000);
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
 const handlers = new Map<string, Handler>();
+// No daemon in this test: tracked plan reads run in process.
+jest.mock('../lib/daemon-plan-read-route', () => ({
+  listPlansInDaemon: (
+    scope: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+  getPlanInDaemon: (
+    scope: unknown,
+    planId: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+}));
+
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);
@@ -110,15 +126,33 @@ jest.mock('../lib/window-send', () => ({
   },
 }));
 
+// Sender 7 is a paired controller's bridge (web Remote Control or a paired
+// window): its writes carry the pairing check, as a real bridge's do.
+jest.mock('../remote-control/host/bridge-window', () => ({
+  ...jest.requireActual<typeof BridgeWindow>(
+    '../remote-control/host/bridge-window',
+  ),
+  remoteBridgeCommitGuard: (sender: {
+    id: number;
+  }): (() => boolean) | undefined =>
+    sender.id === 7 ? (): boolean => true : undefined,
+}));
+
 // The proposal-mode writer reads its chat through chat state; one plan-mode
 // tab stands in for it.
 const mockProposalTabs: Record<string, unknown>[] = [];
+// Which chat-state reads ran: getState also recovers the worktree's runtime.
+const mockChatStateReads: string[] = [];
 jest.mock('../services/chat-state-service', () => ({
   getChatStateService: (): unknown => ({
-    getState: (): Promise<unknown> =>
-      Promise.resolve({ tabsFile: { tabs: mockProposalTabs } }),
-    getCompatibilityTabs: (): Promise<unknown> =>
-      Promise.resolve({ tabs: mockProposalTabs }),
+    getState: (): Promise<unknown> => {
+      mockChatStateReads.push('getState');
+      return Promise.resolve({ tabsFile: { tabs: mockProposalTabs } });
+    },
+    getCompatibilityTabs: (): Promise<unknown> => {
+      mockChatStateReads.push('getCompatibilityTabs');
+      return Promise.resolve({ tabs: mockProposalTabs });
+    },
     retirePlanReview: (): Promise<boolean> => Promise.resolve(true),
     commitPlanExit: (): Promise<boolean> => Promise.resolve(true),
   }),
@@ -2043,12 +2077,18 @@ describe('plan-mode agent and pipeline plan writes on core.plan (CAN-7295)', () 
     // Remote Control's core access serves no plan write, whatever it names.
     const remoteCore = createRemoteCoreAccess(() => dispatcher);
     await expect(
-      remoteCore.call('golden-device', 'core.plan.create', 1, {
-        scope: writers,
-        source: 'pipeline',
-        content: '# Forged',
-        caller: PIPELINE_RUNTIME,
-      }),
+      remoteCore.call(
+        'golden-device',
+        'core.plan.create',
+        1,
+        {
+          scope: writers,
+          source: 'pipeline',
+          content: '# Forged',
+          caller: PIPELINE_RUNTIME,
+        },
+        { kind: 'desktop' },
+      ),
     ).resolves.toMatchObject({
       ok: false,
       error: { kind: 'capability_unavailable' },
@@ -2318,6 +2358,299 @@ describe('plan approvals on core.plan (CAN-4165 PR 4b-1)', () => {
       ),
     ).resolves.toMatchObject({
       plan: { content: '# Without either', latestRevisionNumber: 3 },
+    });
+  });
+
+  it("binds a remote approval's plan write to the revision, source and pending review it read (CAN-8678)", async () => {
+    // Exactly the write the shared resolvePlanExit sends, mapped as the
+    // tracked-plans:update handler maps it.
+    const approval = (
+      planId: string,
+      expectedRevision: number,
+    ): Parameters<typeof trackedPlanUpdateParams>[1] => ({
+      ...approvals,
+      planId,
+      chatId: 'chat-1',
+      initiationSource: 'user',
+      reviewStatus: 'approved',
+      approvedAt: '2026-12-01T10:00:00.000Z',
+      dismissedAt: null,
+      expectedRevision,
+      expectedSource: 'claude',
+      expectedReviewStatus: 'pending',
+    });
+    const approve = (
+      planId: string,
+      revision: number,
+      key: string,
+    ): Promise<unknown> =>
+      dispatcher.instruction(
+        'core.plan.update',
+        trackedPlanUpdateParams(approvals, approval(planId, revision)),
+        relay(key),
+      );
+    const conflict = {
+      payload: { kind: 'conflict', code: 'core.plan.revisionConflict' },
+    };
+
+    // A revision that lands after the read refuses the approval and leaves
+    // the plan pending.
+    const revised = await stored('claude', '# Read');
+    await dispatcher.instruction(
+      'core.plan.update',
+      { scope: approvals, planId: revised.id, content: '# Revised' },
+      relay('revise'),
+    );
+    await expect(approve(revised.id, 1, 'stale')).rejects.toMatchObject(
+      conflict,
+    );
+    expect(await read(revised.id)).toMatchObject({
+      reviewStatus: 'pending',
+      latestRevisionNumber: 2,
+    });
+
+    // A plan dismissed meanwhile is refused the same way and stays dismissed.
+    const dismissed = await stored('claude', '# Dismissed');
+    await dispatcher.instruction(
+      'core.plan.update',
+      {
+        scope: approvals,
+        planId: dismissed.id,
+        reviewStatus: 'dismissed',
+        dismissedAt: '2026-12-01T09:00:00.000Z',
+      },
+      relay('dismiss'),
+    );
+    await expect(approve(dismissed.id, 1, 'dismissed')).rejects.toMatchObject(
+      conflict,
+    );
+    expect(await read(dismissed.id)).toMatchObject({
+      reviewStatus: 'dismissed',
+    });
+
+    // A plan from another source is refused: the write names the source read.
+    const other = await stored('opencode', '# OpenCode');
+    await expect(approve(other.id, 1, 'other')).rejects.toMatchObject(conflict);
+    expect(await read(other.id)).toMatchObject({ reviewStatus: 'pending' });
+
+    // The plan it read still approves.
+    const matching = await stored('claude', '# Matching');
+    await expect(approve(matching.id, 1, 'match')).resolves.toMatchObject({
+      plan: { reviewStatus: 'approved', latestRevisionNumber: 1 },
+    });
+  });
+
+  describe("a remote caller's chat-linked approval write (CAN-8569 part 3a-2)", () => {
+    const fromBridge = (request: unknown): Promise<unknown> =>
+      Promise.resolve(
+        handlers.get(IPC_CHANNELS.trackedPlansUpdate)?.(
+          { sender: { id: 7 } },
+          request,
+        ),
+      );
+    const fromThisComputer = (request: unknown): Promise<unknown> =>
+      Promise.resolve(
+        handlers.get(IPC_CHANNELS.trackedPlansUpdate)?.(
+          { sender: { id: 1 } },
+          request,
+        ),
+      );
+    // The write the shared resolvePlanExit sends (CAN-8678).
+    const write = (planId: string): Record<string, unknown> => ({
+      ...approvals,
+      planId,
+      chatId: 'chat-1',
+      initiationSource: 'user',
+      reviewStatus: 'approved',
+      approvedAt: '2026-12-02T10:00:00.000Z',
+      dismissedAt: null,
+      expectedRevision: 1,
+      expectedSource: 'claude',
+      expectedReviewStatus: 'pending',
+    });
+    const conflict = {
+      payload: { kind: 'conflict', code: 'core.plan.revisionConflict' },
+    };
+    const waiting = (planId: string): Record<string, unknown> => ({
+      id: 'chat-1',
+      planMode: true,
+      trackedPlanId: planId,
+      trackedPlanSource: 'claude',
+      trackedPlanReviewStatus: 'pending',
+      pendingPlanExit: { plan: '# Plan', source: 'claude' },
+      pendingPlanExitRequestId: 'plan-req-1',
+      latestRevisionNumber: 1,
+    });
+    // The chat's state once planResolution's decision committed.
+    const decided = (planId: string): Record<string, unknown> => ({
+      id: 'chat-1',
+      planMode: false,
+      trackedPlanId: planId,
+      trackedPlanSource: 'claude',
+      trackedPlanReviewStatus: 'approved',
+      latestRevisionNumber: 1,
+    });
+    const showChat = (tab: Record<string, unknown>): void => {
+      mockProposalTabs.splice(0, mockProposalTabs.length, tab);
+    };
+    afterEach(() => {
+      mockProposalTabs.length = 0;
+    });
+
+    it('is refused without the chat decision, and lands once it committed', async () => {
+      const plan = await stored('claude', '# Remote approval');
+      showChat(waiting(plan.id));
+      mockChatStateReads.length = 0;
+      await expect(fromBridge(write(plan.id))).rejects.toMatchObject(conflict);
+      // It reads the chat's committed record only: no runtime recovery,
+      // which could write to other chats.
+      expect(mockChatStateReads).toEqual(['getCompatibilityTabs']);
+      // Each part of the decision counts: a read-only chat, another plan,
+      // another revision, no approval, a newer request or plan waiting
+      // (CAN-8804), another chat.
+      for (const tab of [
+        { ...decided(plan.id), readOnly: true },
+        { ...decided(plan.id), trackedPlanId: 'another-plan' },
+        { ...decided(plan.id), latestRevisionNumber: 2 },
+        { ...decided(plan.id), trackedPlanReviewStatus: 'pending' },
+        { ...decided(plan.id), pendingPlanExitRequestId: 'plan-req-2' },
+        {
+          ...decided(plan.id),
+          pendingPlanExit: { plan: '# Newer', source: 'claude' },
+        },
+        { ...decided(plan.id), id: 'chat-2' },
+      ]) {
+        showChat(tab);
+        await expect(fromBridge(write(plan.id))).rejects.toMatchObject(
+          conflict,
+        );
+      }
+      expect(await read(plan.id)).toMatchObject({ reviewStatus: 'pending' });
+
+      showChat(decided(plan.id));
+      await expect(fromBridge(write(plan.id))).resolves.toMatchObject({
+        reviewStatus: 'approved',
+        latestRevisionNumber: 1,
+      });
+
+      // This computer's own window isn't held to it, as before.
+      const own = await stored('claude', '# Local approval');
+      showChat(waiting(own.id));
+      await expect(fromThisComputer(write(own.id))).resolves.toMatchObject({
+        reviewStatus: 'approved',
+      });
+    });
+
+    it("leaves a separate window's unbound approval, which names its chat but no revision, as it was", async () => {
+      // Another desktop's separate window runs the renderer's own approvals
+      // (updateTrackedPlanReview): after its chat decision, and from
+      // Implement on a pending plan (implementLinkedPlan) without one. They
+      // name the chat but no revision, so no decision is required of them
+      // (CAN-8808 covers unbound approvals).
+      const plan = await stored('claude', '# Separate window Implement');
+      const {
+        expectedRevision,
+        expectedSource,
+        expectedReviewStatus,
+        ...legacy
+      } = write(plan.id);
+      expect([expectedRevision, expectedSource, expectedReviewStatus]).toEqual([
+        1,
+        'claude',
+        'pending',
+      ]);
+      showChat(waiting(plan.id));
+      await expect(fromBridge(legacy)).resolves.toMatchObject({
+        reviewStatus: 'approved',
+      });
+      // The bound write from the same chat state is still refused.
+      const bound = await stored('claude', '# Bound approval');
+      showChat(waiting(bound.id));
+      await expect(fromBridge(write(bound.id))).rejects.toMatchObject(conflict);
+    });
+
+    it("leaves web Remote Control's chatless plan-level Approve as it was (CAN-8808)", async () => {
+      const plan = await stored('claude', '# Plan-level approval');
+      showChat(waiting(plan.id));
+      // As the web Activity panel's Approve builds it, through plan.update.
+      await expect(
+        fromBridge(
+          toUpdateTrackedPlanRequest({
+            ...approvals,
+            planId: plan.id,
+            reviewStatus: 'approved',
+            approvedAt: '2026-12-02T10:00:00.000Z',
+          }),
+        ),
+      ).resolves.toMatchObject({ reviewStatus: 'approved' });
+    });
+
+    it("answers a web approval conflict when a newer request lands after its decision, and started when it doesn't", async () => {
+      const sends: Record<string, unknown>[] = [];
+      // The shared resolvePlanExit web Remote Control runs, its plan write
+      // through the real handler as the bridge sends it.
+      const approveOverWeb = (
+        planId: string,
+        afterDecision: Record<string, unknown>,
+      ): Promise<unknown> =>
+        createChatRecoveryHandlers({
+          channels: {
+            invoke: async <T>(
+              channel: string,
+              decode: (value: unknown) => value is T,
+              ...args: unknown[]
+            ): Promise<T> => {
+              const reply: unknown =
+                channel === IPC_CHANNELS.trackedPlansUpdate
+                  ? await fromBridge(args[0])
+                  : { tabsFile: { tabs: [...mockProposalTabs] } };
+              if (!decode(reply)) throw new Error(`Bad reply on ${channel}`);
+              return reply;
+            },
+            invokeVoid: () => Promise.reject(new Error('unused')),
+            invokeWithInstallRefreshToken: () =>
+              Promise.reject(new Error('unused')),
+            listen: () => () => undefined,
+          },
+          now: () => '2026-12-02T10:00:00.000Z',
+          chatCommand: (_scope, command) => {
+            if (command.type === 'chat.patch_tab_settings')
+              showChat(afterDecision);
+            else sends.push(command);
+            return Promise.resolve({
+              commandId: 'c',
+              reply: { commandId: 'c', revision: 1, outcome: 'applied' },
+            });
+          },
+        }).resolvePlanExit({
+          ...approvals,
+          chatId: 'chat-1',
+          approval: { requestId: 'plan-req-1', planId, revisionNumber: 1 },
+        });
+
+      const raced = await stored('claude', '# Raced');
+      showChat(waiting(raced.id));
+      await expect(
+        approveOverWeb(raced.id, {
+          ...decided(raced.id),
+          pendingPlanExit: { plan: '# Newer', source: 'claude' },
+          pendingPlanExitRequestId: 'plan-req-2',
+        }),
+      ).resolves.toEqual({ outcome: 'conflict' });
+      expect(await read(raced.id)).toMatchObject({ reviewStatus: 'pending' });
+      expect(sends).toEqual([]);
+
+      const plan = await stored('claude', '# Approved over the web');
+      showChat(waiting(plan.id));
+      await expect(approveOverWeb(plan.id, decided(plan.id))).resolves.toEqual({
+        outcome: 'started',
+      });
+      expect(await read(plan.id)).toMatchObject({ reviewStatus: 'approved' });
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toMatchObject({
+        type: 'chat.send_message',
+        trackedPlanImplementation: { planId: plan.id, revisionNumber: 1 },
+      });
     });
   });
 

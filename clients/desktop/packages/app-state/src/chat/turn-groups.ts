@@ -14,7 +14,9 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import {
   classifyTurnStepOutcome,
+  countRecoveredTurnFailures,
   readToolInterruption,
+  turnStepKind,
 } from '@canopy/protocol/remote-control/shell';
 
 /**
@@ -336,6 +338,32 @@ export function getRemoteControlTurnOutcomeSteps(
   return steps;
 }
 
+/**
+ * How many of {@link computeRemoteControlTurnOutcomes}'s errors a later call
+ * of the same kind recovered, by the same rule as desktop. A call without an
+ * id cannot be matched, so its error stays unrecovered.
+ */
+export function countRemoteControlRecoveredFailures(
+  countedMessages: readonly RemoteControlChatMessage[],
+  resultMessages: readonly RemoteControlChatMessage[] = countedMessages,
+  evidence?: TurnOutcomeEvidence,
+  isDenial: (output: string) => boolean = () => false,
+): number {
+  const calls = collectCountedCalls(countedMessages, evidence);
+  applyTurnResults(calls.byId, resultMessages);
+  return countRecoveredTurnFailures(
+    Array.from(calls.byId.values(), (call) => ({
+      kind: turnStepKind(call.toolName, call.input),
+      outcome: classifyTurnStepOutcome(
+        call.result,
+        deniedResult(call.result, isDenial),
+        evidence,
+      ),
+      answered: call.result !== undefined,
+    })),
+  );
+}
+
 /** An errored result whose text the host recognizes as a denial. */
 function deniedResult(
   result: RemoteControlToolResult | undefined,
@@ -501,10 +529,11 @@ function hasDisplayText(message: RemoteControlChatMessage): boolean {
 }
 
 /**
- * A host notice that stays beside the final answer when a turn collapses: a
+ * A system row that stays beside the final answer when a turn collapses: a
  * system text message, the line where the account proxy moved the chat to
- * another account, or the line where a launch skipped Claude Mods. Mirrors
- * desktop's `splitFinalMessages`.
+ * another account, the line where a launch skipped Claude Mods, or a voice
+ * mode turn (CAN-8468), which is conversation, never work. Mirrors desktop's
+ * `splitFinalMessages` and `collapsedTurnMessages`.
  */
 function isSystemTextMessage(message: RemoteControlChatMessage): boolean {
   return (
@@ -512,7 +541,9 @@ function isSystemTextMessage(message: RemoteControlChatMessage): boolean {
     (hasDisplayText(message) ||
       (message.parts ?? []).some(
         (part) =>
-          part.kind === 'account_switch' || part.kind === 'mods_skipped',
+          part.kind === 'account_switch' ||
+          part.kind === 'mods_skipped' ||
+          part.kind === 'voice_turn',
       ))
   );
 }

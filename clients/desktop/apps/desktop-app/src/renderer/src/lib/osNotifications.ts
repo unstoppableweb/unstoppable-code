@@ -294,6 +294,23 @@ export function subscribeToInAppNotificationPrefs(
 }
 
 /**
+ * Runs `run` once in-app notification preferences have loaded: now if they
+ * have, else on their first load. Until then `addToast` shows nothing, so a
+ * notice raised while a window starts waits here. Returns a cancel.
+ */
+export function whenInAppNotificationPrefsLoaded(run: () => void): () => void {
+  if (cachedInAppPreferences !== null) {
+    run();
+    return (): void => undefined;
+  }
+  const unsubscribe = subscribeToInAppNotificationPrefs(() => {
+    unsubscribe();
+    run();
+  });
+  return unsubscribe;
+}
+
+/**
  * The corner the user picked, or `undefined` for the app's default. Windows
  * resolve the default with `useInAppNotificationPlacement`.
  */

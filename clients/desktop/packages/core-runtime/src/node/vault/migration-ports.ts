@@ -21,7 +21,9 @@ export interface MigrationSlotDefinition {
   /**
    * An ADR 7 copy slot: the legacy source stays in use, so the slot ends at
    * `verified`, is never deleted, and a new source generation replaces the
-   * vault copy at its previous revision.
+   * vault copy at its previous revision. Its generation must be derived from
+   * the source bytes and checked by its importer, because a re-send of a
+   * committed generation answers `exists` without reaching the importer.
    */
   readonly copy?: true;
 }

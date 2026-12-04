@@ -6,6 +6,7 @@ import { useActivityEventSubscriptions } from '@/hooks/useActivityEventSubscript
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import {
   OPT_IN_ACTIVITY_SECTION_IDS,
+  partialScopeActivityCardEmptyTitle,
   projectServesActivitySection,
   scopeServesActivitySection,
 } from '@/lib/panels/scope-panel-kinds';
@@ -95,6 +96,7 @@ import {
   useTodoHeaderChrome,
 } from './activity-sections';
 import { useBackgroundProcessesSectionHostModel } from './BackgroundProcessesSection';
+import { usePairedSummaryLoad } from './SummarySection';
 import { useChangedFilesSectionHostModel } from './ChangedFilesSection';
 import { useChatPluginsHasContent } from './ChatPluginsSection';
 import { CostActivityScopeContext } from './cost/CostActivityScopeContext';
@@ -109,6 +111,8 @@ import { SettingsGearButton } from './RunOutputControls';
 import { useScriptsSectionHostModel } from './ScriptsSection';
 import { useAutoExpandActivityRail } from './useAutoExpandActivityRail';
 import { useActivitySectionOrder } from './useActivitySectionOrder';
+import { usePairedActivityReads } from './usePairedActivityReads';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
 import { useHiddenRailContentMounted } from './useHiddenRailContentMounted';
 
 const LazyCostActivityPreviewSection = lazy(() =>
@@ -130,6 +134,7 @@ const LazyCostActivityRefreshAction = lazy(() =>
 const OUTPUT_UNLOAD_DEBOUNCE_MS = 5000;
 const outputUnloadTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const EMPTY_PROCESSES = [] as const;
+
 const NO_LOCAL_MCP = { servers: [], sharedConnections: [], loading: false };
 
 function parseWorktreeKey(
@@ -173,6 +178,17 @@ function NativeBody({ body }: { readonly body: ReactNode }): JSX.Element {
     <ActivitySectionChromeContext.Provider value="body-only">
       {body}
     </ActivitySectionChromeContext.Provider>
+  );
+}
+
+/** A section that needs its computer updated first (CAN-7777). */
+function PairedActivityUpdateRow({
+  projectId,
+}: {
+  readonly projectId: string;
+}): JSX.Element {
+  return (
+    <NativeBody body={<PairedActivityUpdateNotice projectId={projectId} />} />
   );
 }
 
@@ -420,9 +436,17 @@ function SharedActivityPanelAdapterContents({
   const sectionExpandRequests = useActivitySectionRevealStore(
     (state) => state.expandRequests[worktreeKey],
   );
+  // A paired computer that doesn't serve its task's live background tasks
+  // or summary yet shows those sections as needing an update (CAN-7777).
+  const pairedReads = usePairedActivityReads(chromeScope.projectId);
+  const pairedNeedsUpdate = pairedReads === 'update';
   const worktreeSummaryEnabled = useActivityStore(
     (state) => state.worktreeSummaryEnabled,
   );
+  // A paired task's summary is read-only here (CAN-8903).
+  const summaryRefreshEnabled =
+    worktreeSummaryEnabled && pairedReads === 'local';
+  usePairedSummaryLoad(chromeScope.projectId, chromeScope.worktreeId);
   const refreshWorktreeSummary = useActivityStore(
     (state) => state.refreshWorktreeSummary,
   );
@@ -482,16 +506,20 @@ function SharedActivityPanelAdapterContents({
     ];
   }, [activeChat, selectedWorktree]);
   const hostActions = useMemo<ActivityPanelHostActions>(
-    () => ({
-      onRefreshSummary: (): void => {
-        if (!selectedWorktree) return;
-        void refreshWorktreeSummary(
-          selectedWorktree.projectId,
-          selectedWorktree.worktreeId,
-        );
-      },
-    }),
-    [refreshWorktreeSummary, selectedWorktree],
+    () =>
+      // Read-only for a paired task: no Refresh, idle or busy (CAN-8903).
+      pairedReads !== 'local'
+        ? {}
+        : {
+            onRefreshSummary: (): void => {
+              if (!selectedWorktree) return;
+              void refreshWorktreeSummary(
+                selectedWorktree.projectId,
+                selectedWorktree.worktreeId,
+              );
+            },
+          },
+    [pairedReads, refreshWorktreeSummary, selectedWorktree],
   );
   const processes = useActivityStore(
     (state) => state.bgProcesses[worktreeKey] ?? EMPTY_PROCESSES,
@@ -583,6 +611,10 @@ function SharedActivityPanelAdapterContents({
     ) : null;
   const localMcpChrome = useMcpServersHeaderChrome(detectedMcp ?? NO_LOCAL_MCP);
   const cloudMcpChrome = useCloudMcpServersHeaderChrome(cloudMcp);
+  const backgroundProcessesChrome = useBackgroundProcessesHeaderChrome(
+    processes,
+    chromeScope.projectId,
+  );
   const headerChrome = {
     summary: useSummaryHeaderChrome(selectedChromeScope),
     'changed-files': {
@@ -591,7 +623,7 @@ function SharedActivityPanelAdapterContents({
         (changedFilesTotalFileCount ?? 0) > 0 ? 'amber' : 'muted',
     },
     'pull-request': usePullRequestHeaderChrome(chromeScope),
-    'background-processes': useBackgroundProcessesHeaderChrome(processes),
+    'background-processes': backgroundProcessesChrome,
     'mcp-servers': cloudMcp.active ? cloudMcpChrome : localMcpChrome,
     plans: usePlansHeaderChrome(selectedChromeScope),
     'pipeline-runs': usePipelineRunsHeaderChrome(selectedChromeScope),
@@ -616,12 +648,16 @@ function SharedActivityPanelAdapterContents({
     terminals: { subtitle: undefined, collapsedIconColor: 'muted' as const },
   } as const;
   const sectionHasContent: Partial<Record<ActivitySectionId, boolean>> = {
-    summary: summary !== undefined,
+    // A paired task's first generation shows too, with no Refresh card.
+    summary:
+      summary !== undefined ||
+      pairedNeedsUpdate ||
+      (summaryGenerating && pairedReads !== 'local'),
     'changed-files': changedFilesHeaderHasContent({
       totalCount: changedFilesTotalFileCount ?? 0,
     }),
     'pull-request': headerChrome['pull-request'].hasContent,
-    'background-processes': processes.length > 0,
+    'background-processes': processes.length > 0 || pairedNeedsUpdate,
     'mcp-servers': mcpHasContent,
     plans: headerChrome.plans.collapsedIconColor !== 'muted',
     'pipeline-runs': headerChrome['pipeline-runs'].hasContent,
@@ -641,7 +677,8 @@ function SharedActivityPanelAdapterContents({
     terminals: false,
   };
   const sectionHasAction: Partial<Record<ActivitySectionId, boolean>> = {
-    summary: worktreeSummaryEnabled || summaryGenerating,
+    summary:
+      summaryRefreshEnabled || (summaryGenerating && pairedReads === 'local'),
     'mcp-servers': true,
     plans: true,
     'pipeline-runs': true,
@@ -686,6 +723,12 @@ function SharedActivityPanelAdapterContents({
     (state) => state.reorderActivitySections,
   );
 
+  // Read each render: the web core can stop serving a project's workspace
+  // files while it's open, and that list's chrome re-renders this adapter, so
+  // the sections and the empty card's title follow it (CAN-8887).
+  const projectServedOptIn = [...OPT_IN_ACTIVITY_SECTION_IDS]
+    .filter((id) => projectServesActivitySection(projectId ?? '', id))
+    .join(',');
   const sections = useMemo(
     () =>
       getActivitySectionsForSurface(surface).filter(
@@ -693,7 +736,7 @@ function SharedActivityPanelAdapterContents({
           isActivitySectionAllowedForAccess(section.id, access) &&
           (!OPT_IN_ACTIVITY_SECTION_IDS.has(section.id) ||
             (scopeServesActivitySection(scopeCapabilities, section.id) &&
-              projectServesActivitySection(projectId ?? '', section.id))) &&
+              projectServedOptIn.split(',').includes(section.id))) &&
           // A credits-only account sees cost in credits (CAN-6180).
           !(
             section.id === 'cost' &&
@@ -701,7 +744,11 @@ function SharedActivityPanelAdapterContents({
             isBotProjectId(projectId)
           ),
       ),
-    [access, projectId, scopeCapabilities, surface],
+    [access, projectId, projectServedOptIn, scopeCapabilities, surface],
+  );
+  const cardEmptyTitle = useMemo(
+    () => partialScopeActivityCardEmptyTitle(scopeCapabilities, sections),
+    [scopeCapabilities, sections],
   );
   const renderedSections = useMemo(
     () =>
@@ -783,7 +830,7 @@ function SharedActivityPanelAdapterContents({
   // The empty sections whose whole card is one button: the Activity card
   // runs these from the row instead of opening a page holding that button.
   const sectionActions: Partial<Record<ActivitySectionId, () => void>> = {
-    ...(worktreeSummaryEnabled && !summaryGenerating
+    ...(summaryRefreshEnabled && !summaryGenerating
       ? { summary: hostActions.onRefreshSummary }
       : {}),
     ...(mcpAddEnabled ? { 'mcp-servers': openMcpAdd } : {}),
@@ -953,7 +1000,11 @@ function SharedActivityPanelAdapterContents({
         // wrapper must carry the testid; the native root suppresses its copy.
         dataTestId: SECTION_CONTAINER_TEST_IDS[rendered.definition.id],
         body:
-          rendered.definition.id === 'mcp-servers' && !mcpHasContent ? (
+          pairedNeedsUpdate &&
+          (rendered.definition.id === 'background-processes' ||
+            rendered.definition.id === 'summary') ? (
+            <PairedActivityUpdateRow projectId={chromeScope.projectId} />
+          ) : rendered.definition.id === 'mcp-servers' && !mcpHasContent ? (
             <NativeBody
               body={
                 <PanelSection
@@ -975,7 +1026,8 @@ function SharedActivityPanelAdapterContents({
               }
             />
           ) : rendered.definition.id === 'summary' &&
-            !sectionHasContent.summary ? (
+            !sectionHasContent.summary &&
+            pairedReads === 'local' ? (
             <NativeBody
               body={
                 <PanelSection
@@ -997,7 +1049,7 @@ function SharedActivityPanelAdapterContents({
                   headerAction={
                     <HeaderActionButton
                       data-testid="activity-summary-generate"
-                      disabled={summaryGenerating || !worktreeSummaryEnabled}
+                      disabled={summaryGenerating || !summaryRefreshEnabled}
                       aria-busy={summaryGenerating}
                       onClick={hostActions.onRefreshSummary}
                     >
@@ -1088,7 +1140,7 @@ function SharedActivityPanelAdapterContents({
       selectedChatId={activeChat.activeTabId}
       worktreeSummaries={worktreeSummaries}
       todoLists={todoLists}
-      summaryRefreshEnabled={worktreeSummaryEnabled}
+      summaryRefreshEnabled={summaryRefreshEnabled}
       summaryGenerating={summaryGenerating}
       scriptsSection={scriptsSection}
       hooksSection={hooksSection}
@@ -1101,6 +1153,7 @@ function SharedActivityPanelAdapterContents({
       onCardSectionHiddenChange={
         layout === 'card' ? setCardSectionHidden : undefined
       }
+      {...(cardEmptyTitle === undefined ? {} : { cardEmptyTitle })}
       sectionOverrides={sectionOverrides}
       extraSections={extraSections}
       sectionOrder={shownSectionOrder}

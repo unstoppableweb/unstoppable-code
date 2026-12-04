@@ -27,7 +27,16 @@ import type {
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
+  WorktreeSummaryData,
+  WorktreeSummaryGeneratingEvent,
+  WorktreeSummaryUpdatedEvent,
 } from '@canopy/desktop-shared/types';
+import type {
+  LiveBgTasksPush,
+  LiveBgTasksRead,
+} from '../../liveBackgroundTaskStore';
+import type { ChatInputDeliveryAction } from '@canopy/protocol/remote-control/shell';
+import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { isPairedSessionOver } from './connection-store';
 import {
   isCapabilityUnavailable,
@@ -58,6 +67,7 @@ import {
   buildPairedTranscriptPageRequest,
   buildOneWindowMarkUnreadCommandEnvelope,
   pairedComputerUnavailable,
+  pairedPlanApprovalIds,
   pairedPluginSelections,
   parsePairedDeviceProject,
   parsePairedDeviceScope,
@@ -77,7 +87,21 @@ import {
   type PairedChatModeSetting,
   type PairedReadStateCommandType,
 } from './translate';
-import type { PairedFenceToken } from './account-generation';
+import {
+  isPairedLocalChatId,
+  pairedLiveBgTasks,
+  pairedLiveChatState,
+  pairedWorktreeSummary,
+} from './activity-reads';
+import {
+  pairedDeviceReadFence,
+  pairedReadFence,
+  type PairedFenceToken,
+} from './account-generation';
+import type { ChatResolvePlanExitResult } from '@canopy/app-core';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
+import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client';
+import type { ChatPlanReviewApproval } from '@canopy/protocol/canopy-core';
 import {
   pluginCatalogFromResult,
   type RemoteControlChatTabPluginSelections,
@@ -130,12 +154,23 @@ export interface PairedComputerChatBackendOptions {
   }) => ChatRuntimeState | undefined;
 }
 
+interface PairedTaskScope {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+
+/** A paired task's summary push, its ids qualified (CAN-7777). */
+export type PairedSummaryPush =
+  | ({ readonly kind: 'summary' } & WorktreeSummaryUpdatedEvent)
+  | ({ readonly kind: 'generating' } & WorktreeSummaryGeneratingEvent);
+
 export interface PairedComputerChatBackendCore {
   readonly backend: ChatBackend;
   readonly setInterest: (declaration: ChatInterestDeclaration) => Promise<void>;
   readonly reacquireRemoteControlOffDevices: () => void;
   /** The person reopens a session its host ended (CAN-8711). */
   readonly reopenEndedDevice: (deviceId: string) => void;
+  readonly isDeviceEnded: (deviceId: string) => boolean;
   /**
    * Stops retrying an open scope whose snapshot read failed, once its view
    * closed (CAN-7949).
@@ -164,6 +199,26 @@ export interface PairedComputerChatBackendCore {
     readonly worktreeId: string;
     readonly chatId: string;
   }) => Promise<RemoteControlChatTabPluginSelections>;
+  /**
+   * A paired task's live background tasks (CAN-7777), where that computer
+   * announces `activityReads`: validated, chat ids qualified. Its pushes,
+   * for a declared scope only, likewise.
+   */
+  readonly readLiveBackgroundTasks: (
+    scope: PairedTaskScope,
+  ) => Promise<LiveBgTasksRead>;
+  readonly onLiveTasksPush: (
+    cb: (event: LiveBgTasksPush) => void,
+  ) => () => void;
+  /**
+   * A paired task's summary (CAN-7777), where that computer announces
+   * `activityReads`: validated, or null when it has none yet. Its pushes,
+   * for a declared scope only, likewise.
+   */
+  readonly readWorktreeSummary: (
+    scope: PairedTaskScope,
+  ) => Promise<WorktreeSummaryData | null>;
+  readonly onSummaryPush: (cb: (push: PairedSummaryPush) => void) => () => void;
   /**
    * Once the account is confirmed the same: replays the pushes held while
    * it was unconfirmed, in order, and reads every computer's approvals.
@@ -254,17 +309,37 @@ export interface PairedComputerChatBackendCore {
       req: PairedChatCreate,
     ) => Promise<ChatCommandResult>;
     /**
-     * A queued row's Cancel, Steer or move, under the fence of the person's
-     * press (CAN-8532). Rejects with that computer's reason when it refuses.
+     * A queued row's Cancel, Steer or move, or a delivery row's action, under
+     * the fence of the person's press (CAN-8532). Rejects with that
+     * computer's reason when it refuses.
      */
     readonly queueAction: (
       fence: PairedFenceToken,
       req: PairedQueueActionRequest,
     ) => Promise<void>;
+    /**
+     * Approves the chat's waiting plan exactly as that computer's own window
+     * would (CAN-8569), every step under the fence of the person's click.
+     */
+    readonly resolvePlanExit: (
+      fence: PairedFenceToken,
+      req: PairedPlanApproval,
+    ) => Promise<ChatResolvePlanExitResult>;
   };
 }
 
-/** A queued row's Cancel, Steer or move, by that computer's entry id. */
+/** The plan a paired chat's card approves, in this window's qualified ids. */
+export interface PairedPlanApproval {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly approval: ChatPlanReviewApproval;
+}
+
+/**
+ * A queued row's Cancel, Steer or move, by that computer's entry id, or a
+ * delivery row's action, by its row id and the revision this window saw.
+ */
 export type PairedQueueAction =
   | { readonly kind: 'cancel'; readonly entryId: string }
   | { readonly kind: 'steer'; readonly entryId: string }
@@ -272,6 +347,15 @@ export type PairedQueueAction =
       readonly kind: 'move';
       readonly entryId: string;
       readonly beforeEntryId: string | null;
+    }
+  | {
+      readonly kind: 'delivery';
+      readonly rowId: string;
+      readonly rowRevision: number;
+      readonly action: ChatInputDeliveryAction;
+      readonly text?: string;
+      /** The editor's session (CAN-8815), under `deliveryEditTokens`. */
+      readonly editToken?: string;
     };
 
 /** A queued row's action, in this window's qualified chat ids. */
@@ -727,6 +811,8 @@ export function createPairedComputerChatBackendCore(
   const approvalAutoResolvedListeners = new Set<
     (event: ApprovalAutoResolvedEvent) => void
   >();
+  const liveTasksPushListeners = new Set<(event: LiveBgTasksPush) => void>();
+  const summaryPushListeners = new Set<(push: PairedSummaryPush) => void>();
 
   function requireApi(): PairedComputersApi {
     const api = options.getApi();
@@ -1154,6 +1240,67 @@ export function createPairedComputerChatBackendCore(
             listener(qualified);
           return;
         }
+        case 'activity:live-bg-tasks-changed': {
+          // Only for a task in a scope this window declared, and validated.
+          const state = pairedLiveChatState(payload);
+          if (
+            state === null ||
+            !isRecord(payload) ||
+            typeof payload.projectId !== 'string' ||
+            typeof payload.worktreeId !== 'string' ||
+            typeof payload.chatId !== 'string' ||
+            !isPairedLocalChatId(payload.chatId) ||
+            !isScopeDeclaredOnDevice(
+              device,
+              payload.projectId,
+              payload.worktreeId,
+            )
+          )
+            return;
+          const event: LiveBgTasksPush = {
+            projectId: qualifyPairedId(deviceId, payload.projectId),
+            worktreeId: qualifyPairedId(deviceId, payload.worktreeId),
+            chatId: qualifyPairedId(deviceId, payload.chatId),
+            ...state,
+          };
+          for (const listener of liveTasksPushListeners) listener(event);
+          return;
+        }
+        case 'worktree-summary:updated':
+        case 'worktree-summary:generating': {
+          // Only for a task in a scope this window declared, and validated.
+          if (
+            !isRecord(payload) ||
+            typeof payload.projectId !== 'string' ||
+            typeof payload.worktreeId !== 'string' ||
+            !isScopeDeclaredOnDevice(
+              device,
+              payload.projectId,
+              payload.worktreeId,
+            )
+          )
+            return;
+          const scope = {
+            projectId: qualifyPairedId(deviceId, payload.projectId),
+            worktreeId: qualifyPairedId(deviceId, payload.worktreeId),
+          };
+          const summary = pairedWorktreeSummary(payload.summary);
+          const push: PairedSummaryPush | null =
+            update.channel === 'worktree-summary:generating'
+              ? typeof payload.generating === 'boolean'
+                ? {
+                    kind: 'generating',
+                    ...scope,
+                    generating: payload.generating,
+                  }
+                : null
+              : summary === null
+                ? null
+                : { kind: 'summary', ...scope, summary };
+          if (push !== null)
+            for (const listener of summaryPushListeners) listener(push);
+          return;
+        }
         case 'approval:auto-resolved': {
           if (!isApprovalAutoResolvedPayload(payload)) return;
           if (
@@ -1532,7 +1679,8 @@ export function createPairedComputerChatBackendCore(
     throw new Error('Question answer was not accepted');
   }
 
-  // The exact calls the one-window `queue` capability allows (CAN-8532).
+  // The exact calls the one-window `queue` and `deliveryActions`
+  // capabilities allow (CAN-8532).
   async function queueActionWithFence(
     fence: PairedFenceToken,
     req: PairedQueueActionRequest,
@@ -1552,11 +1700,14 @@ export function createPairedComputerChatBackendCore(
       );
       return;
     }
-    const queuedMessageId = action.entryId;
     const result = await dispatchToDevice(
       fence,
       deviceId,
-      'queue',
+      action.kind !== 'delivery'
+        ? 'queue'
+        : action.editToken !== undefined
+          ? 'deliveryEditTokens'
+          : 'deliveryActions',
       'chat:command',
       [
         {
@@ -1565,14 +1716,30 @@ export function createPairedComputerChatBackendCore(
           projectId,
           worktreeId,
           command:
-            action.kind === 'steer'
-              ? { type: 'chat.steer_queued_message', chatId, queuedMessageId }
-              : {
-                  type: 'chat.move_queued_message',
+            action.kind === 'delivery'
+              ? {
+                  type: 'chat.input_delivery_action',
                   chatId,
-                  queuedMessageId,
-                  beforeQueuedMessageId: action.beforeEntryId,
-                },
+                  rowId: action.rowId,
+                  rowRevision: action.rowRevision,
+                  action: action.action,
+                  ...(action.text !== undefined ? { text: action.text } : {}),
+                  ...(action.editToken !== undefined
+                    ? { editToken: action.editToken }
+                    : {}),
+                }
+              : action.kind === 'steer'
+                ? {
+                    type: 'chat.steer_queued_message',
+                    chatId,
+                    queuedMessageId: action.entryId,
+                  }
+                : {
+                    type: 'chat.move_queued_message',
+                    chatId,
+                    queuedMessageId: action.entryId,
+                    beforeQueuedMessageId: action.beforeEntryId,
+                  },
         },
       ],
       isChatCommandResultPayload,
@@ -1636,6 +1803,68 @@ export function createPairedComputerChatBackendCore(
     );
   }
 
+  /**
+   * The shared `resolvePlanExit` (the one web Remote Control runs), with its
+   * read, plan write and chat commands bound to that computer under one
+   * fence: an account change, a sign-out, an unpair or One Window turned
+   * off between steps sends nothing further. Nothing goes through this
+   * computer's own IPC.
+   */
+  function resolvePlanExitWithFence(
+    fence: PairedFenceToken,
+    req: PairedPlanApproval,
+  ): Promise<ChatResolvePlanExitResult> {
+    const target = parsePairedDeviceTarget(req);
+    // A refusal keeps the host's curated advice, which preload records for
+    // the rejection, so a refused plan write reads as conflict, not as one
+    // that may have applied (CAN-8569 part 3b-1).
+    const call = <T>(
+      channel: string,
+      args: unknown[],
+      decode: (value: unknown) => value is T,
+    ): Promise<T> =>
+      dispatchToDevice(
+        fence,
+        target.deviceId,
+        'planReview',
+        channel,
+        args,
+        decode,
+      ).catch((error: unknown) => {
+        const operationFailure = resolveIpcOperationFailure(error);
+        throw error instanceof Error && operationFailure
+          ? Object.assign(error, { operationFailure })
+          : error;
+      });
+    const notServed = (): never => {
+      throw pairedComputerUnavailable('Paired plan approval');
+    };
+    const recovery = createChatRecoveryHandlers({
+      channels: {
+        invoke: (channel, decode, ...args) => call(channel, args, decode),
+        invokeVoid: notServed,
+        invokeWithInstallRefreshToken: notServed,
+        listen: notServed,
+      },
+      now: () => new Date().toISOString(),
+      chatCommand: async (scope, command) => {
+        const commandId = crypto.randomUUID();
+        const reply = await call(
+          'chat:command',
+          [{ schemaVersion: 1, commandId, ...scope, command }],
+          isChatCommandResultPayload,
+        );
+        return { commandId, reply };
+      },
+    });
+    return recovery.resolvePlanExit({
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      chatId: target.chatId,
+      approval: pairedPlanApprovalIds(target.deviceId, req.approval),
+    });
+  }
+
   async function readPluginCatalog(
     projectId: string,
   ): Promise<RemoteControlPluginCatalog> {
@@ -1649,6 +1878,54 @@ export function createPairedComputerChatBackendCore(
         isRecord,
       );
       return requireConfirmedAccount(pluginCatalogFromResult(raw));
+    });
+  }
+
+  /**
+   * One `activityReads` read of a task on its computer (CAN-7777): a reply
+   * that another account, a sign-out or an unpairing overtook is retired,
+   * even once the account is confirmed again, and a malformed one fails.
+   */
+  function readTaskActivity<T>(
+    scope: PairedTaskScope,
+    channel: string,
+    parse: (deviceId: string, raw: unknown) => { readonly value: T } | null,
+  ): Promise<T> {
+    const task = parsePairedDeviceScope(scope);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(task.deviceId);
+    return withHeldDevice(task.deviceId, 'activityReads', async (device) => {
+      const raw = await device.api.invoke(task.deviceId, channel, [
+        { projectId: task.projectId, worktreeId: task.worktreeId },
+      ]);
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(task.deviceId) !== deviceFence
+      )
+        throw pairedComputerUnavailable('Paired computer activity');
+      const parsed = parse(task.deviceId, raw);
+      if (parsed === null)
+        throw new Error('Unexpected activity from paired computer.');
+      return requireConfirmedAccount(parsed.value);
+    });
+  }
+
+  function readLiveBackgroundTasks(
+    scope: PairedTaskScope,
+  ): Promise<LiveBgTasksRead> {
+    return readTaskActivity(scope, 'activity:list-live-bg-tasks', (id, raw) => {
+      const value = pairedLiveBgTasks(id, raw);
+      return value === null ? null : { value };
+    });
+  }
+
+  function readWorktreeSummary(
+    scope: PairedTaskScope,
+  ): Promise<WorktreeSummaryData | null> {
+    // A task with no summary yet reads as null.
+    return readTaskActivity(scope, 'worktree-summary:load', (_id, raw) => {
+      const value = raw === null ? null : pairedWorktreeSummary(raw);
+      return raw !== null && value === null ? null : { value };
     });
   }
 
@@ -2307,6 +2584,26 @@ export function createPairedComputerChatBackendCore(
     endedDevices.delete(deviceId);
     reopeningDevices.delete(deviceId);
     failedOpenScopesByDevice.delete(deviceId);
+    // Its held pushes, hold and per-chat state go too (CAN-8307). The fence
+    // counters (endedEpochByDevice, failedScopeGenerations) stay.
+    releaseDeviceHold(deviceId);
+    const kept = heldUpdates.filter((held) => held.deviceId !== deviceId);
+    heldUpdates.splice(0, heldUpdates.length, ...kept);
+    heldChars = kept.reduce((total, held) => total + held.chars, 0);
+    droppedHeldScopes.delete(deviceId);
+    declaredScopesByDevice.delete(deviceId);
+    declaredInterestByDevice.delete(deviceId);
+    everHeldDevices.delete(deviceId);
+    remoteControlOffDevices.delete(deviceId);
+    const owned = (key: string): boolean =>
+      pairedComputerAddress(key.split('/')[0])?.deviceId === deviceId;
+    for (const byKey of [
+      canonicalActiveTurnByChat,
+      optimisticActiveTurnByChat,
+      scopeRevisionByKey,
+    ])
+      for (const key of Array.from(byKey.keys()))
+        if (owned(key)) byKey.delete(key);
   }
 
   function recordDroppedHeldScope(
@@ -2405,13 +2702,19 @@ export function createPairedComputerChatBackendCore(
       answerQuestion: answerQuestionWithFence,
       createChat: createChatWithFence,
       queueAction: queueActionWithFence,
+      resolvePlanExit: resolvePlanExitWithFence,
     },
     readPluginCatalog,
     readPluginSelections,
+    readLiveBackgroundTasks,
+    onLiveTasksPush: (cb) => addListener(liveTasksPushListeners, cb),
+    readWorktreeSummary,
+    onSummaryPush: (cb) => addListener(summaryPushListeners, cb),
     releaseHeldUpdates,
     setInterest,
     reacquireRemoteControlOffDevices,
     reopenEndedDevice,
+    isDeviceEnded: (deviceId) => endedDevices.has(deviceId),
     forgetFailedOpenScope,
     forgetDevice,
     closeAll,

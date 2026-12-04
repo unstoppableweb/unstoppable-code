@@ -35,6 +35,7 @@ async function qualify(): Promise<void> {
     createPlatformEndpointServices('win32'),
     {
       windowsProcessPath: helper,
+      ownedChildPath: addon,
     },
   );
   const clients: { close(): Promise<void> }[] = [];

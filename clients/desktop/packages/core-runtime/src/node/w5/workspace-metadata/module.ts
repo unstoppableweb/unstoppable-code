@@ -63,6 +63,13 @@ export interface W5HostedMetadataModuleOptions extends W5DaemonMetadataBindingOp
   readonly projectRepositorySelection?: (
     selectionId: string,
   ) => string | undefined | Promise<string | undefined>;
+  /**
+   * Receives the hosted `core.workspace.scripts.update`, so the daemon's
+   * script definition writes use this same admission (CAN-7973).
+   */
+  readonly onUpdateScripts?: (
+    update: CoreWorkspaceMetadataHost['updateScripts'],
+  ) => void;
 }
 
 export interface W5HostedMetadata {
@@ -364,6 +371,10 @@ export function createW5HostedMetadata(
   options: W5HostedMetadataModuleOptions,
 ): W5HostedMetadata {
   const binding = createW5DaemonMetadataBinding(options);
+  const scriptsHost = createW5DaemonWorkspaceMetadataHost(binding, options);
+  options.onUpdateScripts?.((input, call) =>
+    scriptsHost.updateScripts(input, call),
+  );
   return {
     retry: binding.retry,
     module: defineRuntimeModule({

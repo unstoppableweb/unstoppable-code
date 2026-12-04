@@ -1,3 +1,9 @@
+import type {
+  WorkspaceRepoData,
+  WorkspaceConfigFile,
+  StandaloneProjectPreset,
+  CoworkWorkspaceSettings,
+} from '@canopy/core-runtime/node/workspace/workspace-config-types';
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { AppError } from '@canopy/protocol/app-errors';
@@ -16,6 +22,7 @@ import type {
 } from './voice-call/media-channels';
 import type { CloneJobSnapshot } from '@canopy/protocol/clone-jobs';
 import type { BotId, PrimaryChatRefusal } from '@canopy/protocol/chat-targets';
+import type { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
 import type { ClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
@@ -29,6 +36,10 @@ import type {
   WorkEntryAutoDeleteResolveBranchRequest,
 } from '@canopy/protocol/work-entry-auto-delete';
 import type {
+  CanopyErrorPayload,
+  CatalogRecommendedConnectorsDismissResult,
+  CatalogRecommendedConnectorsListResult,
+  RecommendedConnectorScope,
   WorktreeRecoveryFinishParams,
   WorktreeRecoveryFinishResult,
   WorktreeRecoverySetAsideParams,
@@ -274,7 +285,6 @@ export type {
   SkippedClaudeMod,
 } from '@canopy/execution-engine/types/claude-mod-admission';
 import type { WorktreeRecoveryRequest } from '@canopy/protocol/remote-control/shell/worktree-recovery';
-import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
 import type {
   SharedMultiRepoCreateCommand,
   PrepareSharedMultiRepoParams,
@@ -760,6 +770,8 @@ import type {
   SharedAutomationDocument,
   SharedAutomationInstallSource,
   SharedAutomationTargetRequirement,
+  ArchiveScheduleTarget,
+  ArchiveScheduleImpact,
 } from '@canopy/protocol/automations';
 import type { CuratedAutomationDetail } from '@canopy/protocol/automation-catalog';
 import type {
@@ -2663,7 +2675,10 @@ export const CLOUD_REACH_BACK_APPROVAL_PROJECT_ID = 'cloud-reach-back';
  * `shared-containers/{containerId}/revisions/{revisionId}/`, so purging a
  * revision never rewrites view state.
  */
-export const SHARED_CONTAINER_VIEWER_PROJECT_ID = 'shared-container-viewer';
+// A literal, so the storage ownership census can resolve the paths keyed by
+// it; `satisfies` keeps it equal to the reserved ID.
+export const SHARED_CONTAINER_VIEWER_PROJECT_ID =
+  'shared-container-viewer' satisfies typeof APP_SCOPE_PROJECT_IDS.sharedContainerViewer;
 
 /**
  * Scope key for the code-review chat sentinel scope: the sentinel scope's
@@ -4548,17 +4563,13 @@ export interface WorktreeChatBadgesSummary {
 // Multi-repo workspace types
 // ---------------------------------------------------------------------------
 
-export interface WorkspaceRepoData {
-  id: string;
-  name: string;
-  repoPath: string;
-  source?: 'local' | 'manifest';
-  manifestUrl?: string;
-  scripts?: ScriptOverrides;
-  effectiveScripts?: ScriptOverrides;
-  hooks?: HookOverrides;
-  effectiveHooks?: HookOverrides;
-}
+export type {
+  WorkspaceRepoData,
+  WorkspaceDetachedOwner,
+  WorkspaceConfigFile,
+  StandaloneProjectPreset,
+  CoworkWorkspaceSettings,
+} from '@canopy/core-runtime/node/workspace/workspace-config-types';
 
 /**
  * The synthetic repo id standing for "the workspace root itself", and the name
@@ -4891,106 +4902,6 @@ export interface ChatProjectData {
 export interface ChatProjectsFile {
   version: 1;
   projects: ChatProjectData[];
-}
-
-/** Most recent detached organization binding; history never grants access. */
-export interface WorkspaceDetachedOwner {
-  version: 1;
-  owner: WorkspaceOwnerBinding;
-  reason: 'organization-access-lost';
-  detachedAt: string;
-}
-
-export interface WorkspaceConfigFile {
-  privateMemory?: boolean;
-  privateMemoryManagedBy?: 'organization';
-  personalCatalogId?: string;
-  /**
-   * The workspace's cloud project identity (CAN-5190): one record for
-   * Personal and organization projects, valid only under its account. Main
-   * owns it: only the cloud project binding writes it, and every other config
-   * write keeps what is on disk.
-   */
-  cloudBinding?: CloudProjectBinding;
-  version: 1;
-  type: WorkspaceType;
-  /** Organization ownership; absent means Personal. */
-  owner?: WorkspaceOwnerBinding;
-  /**
-   * Conversion record (CAN-3415). Like `owner`, only the ownership writer
-   * changes it; ordinary config writes keep what is on disk.
-   */
-  ownershipTransfer?: WorkspaceOwnershipTransfer;
-  /** Historical binding only; ordinary config writes preserve it. */
-  detachedOwner?: WorkspaceDetachedOwner;
-  repoPath?: string;
-  repos: WorkspaceRepoData[];
-  /** Ordering mode for the workspace's child rows. Missing means recency. */
-  itemSortMode?: SidebarSortMode;
-  /**
-   * General external-directory bridge: absolute path of a user-provided
-   * external directory. For cowork workspaces this is the working folder and
-   * `.{brand}/` root — absent means the managed home at
-   * `workspaces/{id}/home/`. Reserved for single-repo/multi-repo workspaces
-   * as a future default chat working directory; not consumed by code-workspace
-   * runtime flows today. Normalized/persisted for all workspace types.
-   */
-  externalPath?: string;
-  /** Cowork only: cowork feature settings. */
-  cowork?: CoworkWorkspaceSettings;
-  /**
-   * Project defaults: inherited live by every chat in the workspace (existing
-   * and new) from its next turn, never copied into chats. A chat can turn one
-   * off through its own `disabledGlobalPluginSelections` tombstones.
-   */
-  defaultPluginSelections?: ChatTabPluginSelections;
-  /** Client-held identity of this workspace's public template share. */
-  sharedTemplateExternalId?: string;
-  /** Durable idempotency key for the first public-template publication. */
-  sharedTemplatePublicationKey?: string;
-  /** Opaque server hash stored verbatim after publish or republish. */
-  sharedTemplateContentHash?: string;
-  /** Source share identity for a workspace installed from a public template. */
-  installedFromTemplateExternalId?: string;
-  /** Content hash stamped only after the source template is fully applied. */
-  installedFromTemplateContentHash?: string;
-  seededFromBlueprintExternalId?: string;
-  /**
-   * Global default plugins suppressed for every chat in this workspace. See
-   * {@link PluginSelectionTombstones}.
-   */
-  disabledGlobalPluginSelections?: PluginSelectionTombstones;
-  sourceRepoPath?: string;
-  scripts?: ScriptOverrides;
-  hooks?: HookOverrides;
-  suppressedRepoIds?: string[];
-  alwaysShow?: boolean;
-  /**
-   * Canonical {@link getShareablePluginRefKey} strings the user has dismissed
-   * from the source-controlled `canopy.json.plugins` recommendation prompt.
-   * Recommendations whose key appears here are silenced for this workspace
-   * (the inspector still surfaces them as `optedOut`, but the prompt does not
-   * resurface them automatically).
-   */
-  recommendedPluginOptOutKeys?: string[];
-  /**
-   * Mirrors {@link MultiRepoWorkspaceData.temporary} on the persisted config
-   * file. Only valid on multi-repo workspaces — single-repo configs must
-   * never persist this flag. Missing means `false`; the persistence layer
-   * is responsible for normalizing on read/write.
-   */
-  temporary?: boolean;
-  temporarySourceWorkspaceIds?: string[];
-  temporaryRepoIdentityKeys?: string[];
-  planDetection?: WorkspacePlanDetectionConfig;
-  /** Deletion retention for future container deletions; legacy null uses the default. */
-  archiveRetentionDays?: number | null;
-  /** Inactivity window for Auto Delete; null/absent disables it. */
-  autoArchiveDays?: number | null;
-  /** Code workspaces only: delete local branches during Auto Delete. */
-  autoArchiveDeleteBranch?: boolean;
-  /** Code projects only. Undefined inherits source; null explicitly disables it. */
-  startPage?: ProjectStartPage | null;
 }
 
 export interface CanopyJsonReadRequest {
@@ -6713,6 +6624,12 @@ export interface AiCreditsUsageLimitEventData {
   provider: AgentProviderType;
   /** Soonest quota-window reset (ms since epoch), when the provider reports it. */
   resetsAt?: number;
+  /**
+   * When main detected the limit (ms since epoch). It orders two
+   * interruptions' notices, as the saved notice's `detectedAt` does
+   * (CAN-8555).
+   */
+  detectedAt?: number;
 }
 
 /** Narrow an emitted session-event payload to a usage-limit reached event. */
@@ -11538,6 +11455,11 @@ export type ChatCommand =
       rowRevision: number;
       action: ChatInputDeliveryAction;
       text?: string;
+      /**
+       * A controller's edit session (CAN-8815): minted at its Edit, sent with
+       * that editor's draft, Save and Close. A UUID.
+       */
+      editToken?: string;
     }
   | {
       type: 'chat.answer_question';
@@ -12070,6 +11992,21 @@ export interface ChatStateCommandPort {
     request: ChatVisualReadRequest,
     signal?: AbortSignal,
   ): Promise<ChatVisualReadResponse>;
+  /**
+   * The stored `attachmentPaths` of one committed user message of a live
+   * chat (`attachmentPaths` absent when the scope has no such chat or
+   * message), or `unavailable` when the scope is not loaded: the read never
+   * loads, migrates or repairs a scope. Absent on hosts without it.
+   */
+  readMessageAttachmentPaths?(request: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    messageId: string;
+  }): Promise<
+    | { readonly kind: 'read'; readonly attachmentPaths?: readonly string[] }
+    | { readonly kind: 'unavailable' }
+  >;
   command(
     request: ChatCommandRequest,
     options?: ChatCommandExecutionOptions,
@@ -15404,33 +15341,6 @@ export interface WorkEntriesApi {
 // Standalone project / workspace types
 // ---------------------------------------------------------------------------
 
-export interface StandaloneProjectPreset {
-  id: string;
-  name: string;
-  pluginSelections: ChatTabPluginSelections;
-}
-
-/**
- * Cowork-specific settings persisted on `workspace.json` for
- * `type: 'cowork'` workspaces. Mirrors the legacy `StandaloneProjectFile`
- * fields that survive the cowork→workspace migration; `name`/`color` live on
- * the workspace index entry instead. Reads stay lenient: legacy keys such as
- * `projectPinnedContext`, `ui`, and `searchIndexingEnabled` may still exist
- * in persisted files and are ignored.
- */
-export interface CoworkWorkspaceSettings {
-  createdAt?: string;
-  description?: string;
-  defaultModel?: string;
-  defaultPresetId?: string;
-  presets?: StandaloneProjectPreset[];
-  archiveRetentionDays?: number | null;
-  autoArchiveDays?: number | null;
-  /** Composer suggestion chips. Absent uses the generic pool; [] disables it. */
-  starterPrompts?: WorkspaceTemplateStarterPrompt[];
-  startPage?: ProjectStartPage;
-}
-
 /**
  * Versioned settings persisted for the app-managed App Advisor workspace.
  * Model, thinking-level, and plugin defaults intentionally remain in
@@ -18665,6 +18575,9 @@ export interface ResolvedAutomationSharedPipelinePin {
 export interface AutomationsApi {
   /** Snapshot the activity list plus recent runs; the full list unless scoped. */
   list(request?: AutomationsListRequest): Promise<AutomationsListResponse>;
+  listArchiveImpact(
+    target: ArchiveScheduleTarget,
+  ): Promise<ArchiveScheduleImpact[]>;
   listRuns(
     request: AutomationRunHistoryRequest,
   ): Promise<AutomationRunHistoryResponse>;
@@ -19417,6 +19330,86 @@ export interface SharedArtifactsApi {
     readonly action: SharedArtifactTakedownParams['action'];
     readonly idempotencyKey: string;
   }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+}
+
+export interface RecommendedConnectorsListRequest {
+  readonly organizationId?: string;
+  readonly projectId?: string;
+}
+
+export interface RecommendedConnectorsDismissRequest {
+  readonly accountKey: string;
+  readonly scope: RecommendedConnectorScope;
+  readonly serverKey: string;
+  readonly dismissed: boolean;
+  readonly idempotencyKey: string;
+}
+
+/**
+ * Needs you's Use here for one project (CAN-8460): adds the member's account
+ * to that project's defaults unless one of their accounts of the server is
+ * already selected, checked inside the write.
+ */
+export interface RecommendedConnectorsUseHereRequest {
+  readonly accountKey: string;
+  readonly projectId: string;
+  readonly ref: { readonly serverId: string; readonly configId: string };
+  /** The member's other accounts of the connector, dropped there (CAN-6229). */
+  readonly replaceConfigIds: readonly string[];
+  /** The organization project the recommendation was read for. */
+  readonly expectedOwner: {
+    readonly organizationId: string;
+    readonly projectId: string;
+  };
+}
+
+export interface RecommendedConnectorsIpcFailure {
+  readonly ok: false;
+  readonly error: CanopyErrorPayload;
+}
+
+export type RecommendedConnectorsListIpcResult =
+  | {
+      readonly ok: true;
+      readonly accountKey: string;
+      readonly value: CatalogRecommendedConnectorsListResult;
+    }
+  | RecommendedConnectorsIpcFailure;
+export type RecommendedConnectorsDismissIpcResult =
+  | {
+      readonly ok: true;
+      readonly value: CatalogRecommendedConnectorsDismissResult;
+    }
+  | RecommendedConnectorsIpcFailure;
+
+export type RecommendedConnectorsUseHereIpcResult =
+  | {
+      readonly ok: true;
+      /**
+       * `unchanged`: this exact account was already the one selected.
+       * `excluded`: the project is no longer that organization project.
+       * `unresolved`: an older account choice there couldn't be resolved, so
+       * it was left alone.
+       */
+      readonly outcome:
+        | 'added'
+        | 'skipped'
+        | 'unchanged'
+        | 'excluded'
+        | 'unresolved';
+    }
+  | RecommendedConnectorsIpcFailure;
+
+export interface RecommendedConnectorsApi {
+  list(
+    request: RecommendedConnectorsListRequest,
+  ): Promise<RecommendedConnectorsListIpcResult>;
+  dismiss(
+    request: RecommendedConnectorsDismissRequest,
+  ): Promise<RecommendedConnectorsDismissIpcResult>;
+  useHere(
+    request: RecommendedConnectorsUseHereRequest,
+  ): Promise<RecommendedConnectorsUseHereIpcResult>;
 }
 
 export interface CanopyApi {
@@ -20836,6 +20829,7 @@ export interface CanopyApi {
   personalOrganizationUpgrade: PersonalOrganizationUpgradeApi;
   /** Hosted account and organization settings through the main bridge. */
   accountOrganizationSettings: AccountOrganizationSettingsApi;
+  recommendedConnectors?: RecommendedConnectorsApi;
   /** The Agent Ledger of a work scope, read for the Ledger panel. */
   ledger: LedgerApi;
   /** The observed cost of a work scope, read for the cost views. */
@@ -23465,7 +23459,8 @@ export type AppAdvisorAction =
       projectId: string;
       worktreeId?: string;
       chatId: string;
-      userMessageId: string;
+      /** Focuses this user turn; omitted opens the chat without one. */
+      userMessageId?: string;
     }
   | { type: 'navigation.go_back' }
   | { type: 'navigation.go_forward' }
@@ -25888,6 +25883,14 @@ export interface AppAdvisorWindowState {
    * mirrors. Absent reads as true.
    */
   mainWindowOpen?: boolean;
+  /**
+   * The Bot renderer's page has started and takes commands, so its chat
+   * shows. False while the view is missing, created or reloading; the main
+   * window shows a Bot as opening until then (CAN-8917). Absent reads as
+   * true: a host that does not track it (a Remote Control surface) never
+   * shows a Bot as opening.
+   */
+  rendererReady?: boolean;
 }
 
 /** How App Advisor closes. */
@@ -27996,6 +27999,11 @@ export const IPC_CHANNELS = {
   chatReadToolOutput: 'chat:read-tool-output',
   chatCancelToolOutput: 'chat:cancel-tool-output',
   chatReadVisual: REMOTE_IPC_CHANNELS.chatReadVisual,
+  // A paired phone's attachment pictures (PM 262): a compatibility
+  // projection over `core.chat.attachmentPreview.read` for the native mobile
+  // controller only. No portable CanopyClient method reaches it, so it stays
+  // out of `REMOTE_IPC_CHANNELS`, the portable adapter's channel manifest.
+  chatReadAttachmentPreview: 'chat:read-attachment-preview',
   // Delegate transcript reads for Remote Control controllers (CAN-7432). The
   // local renderer reads the same core operations through `canopy-core:relay`.
   chatReadDelegationPage: REMOTE_IPC_CHANNELS.chatReadDelegationPage,
@@ -28597,10 +28605,14 @@ export const IPC_CHANNELS = {
   browserAnswerPrintRequest: 'browser:answer-print-request',
   browserGetAuthRequest: 'browser:get-auth-request',
   browserAnswerAuthRequest: 'browser:answer-auth-request',
+  browserAnswerCertificateRequest: 'browser:answer-certificate-request',
   browserSavePdf: 'browser:save-pdf',
   organizationCapabilitiesGetLayer: 'organization-capabilities:get-layer',
   organizationCapabilitiesLayerChanged:
     'organization-capabilities:layer-changed',
+  recommendedConnectorsList: 'recommended-connectors:list',
+  recommendedConnectorsDismiss: 'recommended-connectors:dismiss',
+  recommendedConnectorsUseHere: 'recommended-connectors:use-here',
   // CAN-8133: the Bot proposal card. This computer's own app windows only.
   botProposalGet: 'bots:proposal-get',
   botProposalAnswer: 'bots:proposal-answer',
@@ -28869,6 +28881,7 @@ export const IPC_CHANNELS = {
   //  - `automationsChanged` (main → renderer broadcast) carries the full
   //    snapshot whenever the persisted activity set or recent runs change.
   automationsList: 'automations:list',
+  automationsListArchiveImpact: 'automations:list-archive-impact',
   automationsListRuns: 'automations:list-runs',
   automationsCreate: 'automations:create',
   automationsUpdate: 'automations:update',
@@ -29532,6 +29545,9 @@ export type {
   BrowserAnswerPrintRequestResult,
   BrowserAuthRequest,
   BrowserAnswerAuthRequestRequest,
+  BrowserAnswerCertificateRequestRequest,
+  BrowserAnswerCertificateRequestResult,
+  BrowserCertificateRequest,
   BrowserShortcutEventAction,
   BrowserFindInPageRequest,
   BrowserStopFindInPageAction,

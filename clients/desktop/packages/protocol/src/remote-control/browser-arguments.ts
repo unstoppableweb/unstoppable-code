@@ -1,4 +1,5 @@
 import { REMOTE_IPC_CHANNELS } from './ipc-channels';
+import { ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS } from '../automations';
 import { ListInstalledItemStatusArgsSchema } from '../installed-items';
 import { ORG_REPOSITORY_OWNER_URL_MAX_LENGTH } from '../org-projects';
 import { REMOTE_PLUGIN_INSTALL_PROVIDERS } from '../plugins/remote-install';
@@ -305,6 +306,11 @@ const HARNESS_NO_ARGUMENT_CHANNELS: readonly string[] = [
   'opencode-connection:status',
 ];
 
+/** Archive targets include local workspace slugs and legacy chat IDs. */
+function isArchiveScheduleScopeId(value: unknown): boolean {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,255}$/.test(value);
+}
+
 /** A client operation id: what the adapter sends is a UUID. */
 function isBrowserOperationId(value: unknown): boolean {
   return (
@@ -454,6 +460,22 @@ export function browserInvocationAllowed(
   switch (channel) {
     case REPOSITORY_OWNER_LOOKUP_CHANNEL:
       return browserRepositoryOwnerLookupAllowed(args);
+    case REMOTE_IPC_CHANNELS.automationsListArchiveImpact: {
+      const [target] = args;
+      return (
+        args.length === 1 &&
+        isRecord(target) &&
+        isArchiveScheduleScopeId(target.projectId) &&
+        isArchiveScheduleScopeId(target.worktreeId) &&
+        // A whole task (a bulk removal), or some of its chats (a tab close).
+        (hasExactKeys(target, ['projectId', 'worktreeId']) ||
+          (hasExactKeys(target, ['projectId', 'worktreeId', 'chatIds']) &&
+            Array.isArray(target.chatIds) &&
+            target.chatIds.length > 0 &&
+            target.chatIds.length <= ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS &&
+            target.chatIds.every(isArchiveScheduleScopeId)))
+      );
+    }
     case REMOTE_IPC_CHANNELS.installedItemsListStatus:
       return ListInstalledItemStatusArgsSchema.safeParse(args).success;
     case INSTALLED_ITEMS_SET_STATUS_CHANNEL:

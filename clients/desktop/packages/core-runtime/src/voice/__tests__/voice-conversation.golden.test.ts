@@ -71,6 +71,8 @@ interface FakeHost extends CoreVoiceConversationHost {
   replyReadFailures: number;
   /** Holds each send until the test releases it. */
   sendGate: Promise<void> | null;
+  /** Holds saving the turn with this id until the test releases it. */
+  turnGate: { turnId: string; released: Promise<void> } | null;
   state: VoiceHandoffTurnState;
   reply: string | null;
   replies: ModelReply[];
@@ -108,6 +110,7 @@ function fakeHost(): FakeHost {
     closesOnAgentLine: false,
     replyReadFailures: 0,
     sendGate: null,
+    turnGate: null,
     state: 'running',
     reply: null,
     replies: [],
@@ -133,7 +136,8 @@ function fakeHost(): FakeHost {
           ? null
           : { agentLabel: 'the Orchestrator', messages: host.context },
       ),
-    recordTurn: (_target, turn): Promise<void> => {
+    recordTurn: async (_target, turn): Promise<void> => {
+      if (host.turnGate?.turnId === turn.turnId) await host.turnGate.released;
       if (turn.speaker === 'agent' && host.closesOnAgentLine)
         host.chatClosed = true;
       if (host.chatClosed) {
@@ -1186,6 +1190,256 @@ describe('voice mode conversation (CAN-8468)', () => {
       payload: { code: 'core.voice.handoffNotFound' },
     });
     expect(host.sent).toEqual([]);
+  });
+
+  it('saves the person’s spoken yes or no between the proposal and the voice agent’s answer (CAN-8621)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push(
+      {
+        say: '',
+        handoffTask: 'Run the test suite.',
+        conversationSummary: 'Tests.',
+      },
+      {
+        say: '',
+        handoffTask: 'Deploy the app.',
+        conversationSummary: 'Deploy.',
+      },
+      {
+        say: '',
+        handoffTask: 'Open a pull request.',
+        conversationSummary: 'PR.',
+      },
+      { say: 'It is three in the afternoon.' },
+    );
+    const dispatcher = dispatcherFor(host);
+    const answer = (
+      handoffId: string,
+      send: boolean,
+      utteranceId: string,
+      text: string,
+    ): Promise<VoiceAgentReply> =>
+      dispatcher.instruction(
+        'core.voice.handoff.answer',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId,
+          answer: send ? 'send' : 'decline',
+          spoken: { utteranceId, text },
+        },
+        { caller },
+      );
+    const spokenTurns = (): string[] =>
+      host.turns.map((turn) => `${turn.speaker}: ${turn.text}`);
+
+    // Yes: the person's answer is saved before the message is sent, and the
+    // voice agent's "Sent." goes right after it, before that message.
+    const tests = await reply(dispatcher, 'Run the tests.');
+    host.events.length = 0;
+    const sent = await answer(
+      tests.handoff?.handoffId ?? '',
+      true,
+      'utterance-yes-0000000001',
+      'Yes, send it.',
+    );
+    expect(sent.handoff).toMatchObject({ status: 'sent' });
+    expect(host.events).toEqual(['turn:user', 'send', 'turn:agent']);
+    expect(host.turns.at(-2)).toMatchObject({
+      turnId: 'utterance-yes-0000000001',
+      sessionId: SESSION,
+      speaker: 'user',
+      text: 'Yes, send it.',
+    });
+    expect(host.turns.at(-2)?.handoffId).toBeUndefined();
+    expect(host.turns.at(-1)).toMatchObject({
+      speaker: 'agent',
+      text: 'Sent. The Orchestrator has it now.',
+      afterTurnId: 'utterance-yes-0000000001',
+    });
+
+    // No: the person's answer, then the voice agent's.
+    const deploy = await reply(dispatcher, 'Deploy it.');
+    await answer(
+      deploy.handoff?.handoffId ?? '',
+      false,
+      'utterance-no-00000000001',
+      'No, not yet.',
+    );
+
+    // Neither: what the person said is their next turn, after the proposal,
+    // and the proposal lapses.
+    const pr = await reply(dispatcher, 'Open a PR.');
+    await reply(dispatcher, 'What time is it?');
+    await expect(
+      answer(
+        pr.handoff?.handoffId ?? '',
+        true,
+        'utterance-late-000000001',
+        'Yes.',
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.voice.handoffNotFound' },
+    });
+
+    expect(spokenTurns()).toEqual([
+      'user: Run the tests.',
+      'agent: I can hand that to the Orchestrator: Run the test suite. Should I send it?',
+      'user: Yes, send it.',
+      'agent: Sent. The Orchestrator has it now.',
+      'user: Deploy it.',
+      'agent: I can hand that to the Orchestrator: Deploy the app. Should I send it?',
+      'user: No, not yet.',
+      "agent: Okay, I won't send it.",
+      'user: Open a PR.',
+      'agent: I can hand that to the Orchestrator: Open a pull request. Should I send it?',
+      'user: What time is it?',
+      'agent: It is three in the afternoon.',
+    ]);
+    expect(host.sent).toHaveLength(1);
+  });
+
+  it('sends nothing when the chat won’t take the person’s spoken yes, and keeps the proposal (CAN-8621)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push({
+      say: '',
+      handoffTask: 'Run the test suite.',
+      conversationSummary: 'Tests.',
+    });
+    const dispatcher = dispatcherFor(host);
+    const proposed = await reply(dispatcher, 'Run the tests.');
+    const params = {
+      target: TARGET,
+      sessionId: SESSION,
+      handoffId: proposed.handoff?.handoffId ?? '',
+      answer: 'send' as const,
+      spoken: { utteranceId: 'utterance-yes-0000000001', text: 'Yes.' },
+    };
+
+    host.personTurnsRefused = true;
+    await expect(
+      dispatcher.instruction('core.voice.handoff.answer', params, { caller }),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.voice.chatUnavailable' },
+    });
+    expect(host.sent).toEqual([]);
+
+    host.personTurnsRefused = false;
+    await expect(
+      dispatcher.instruction('core.voice.handoff.answer', params, { caller }),
+    ).resolves.toMatchObject({ handoff: { status: 'sent' } });
+    expect(host.sent).toHaveLength(1);
+  });
+
+  it('acts only on a proposal still open once the person’s spoken answer is saved (CAN-8621)', async () => {
+    const host = fakeHost();
+    host.asksFirst = true;
+    host.replies.push(
+      { say: '', handoffTask: 'Run the test suite.', conversationSummary: '' },
+      { say: '', handoffTask: 'Deploy the app.', conversationSummary: '' },
+    );
+    const dispatcher = dispatcherFor(host);
+    const settle = (): Promise<void> =>
+      new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    const answer = (
+      handoffId: string,
+      send: boolean,
+      spoken?: { utteranceId: string; text: string },
+    ): Promise<VoiceAgentReply> =>
+      dispatcher.instruction(
+        'core.voice.handoff.answer',
+        {
+          target: TARGET,
+          sessionId: SESSION,
+          handoffId,
+          answer: send ? 'send' : 'decline',
+          ...(spoken === undefined ? {} : { spoken }),
+        },
+        { caller },
+      );
+    const held = (turnId: string): (() => void) => {
+      let release = (): void => undefined;
+      host.turnGate = {
+        turnId,
+        released: new Promise((resolve) => {
+          release = resolve;
+        }),
+      };
+      return release;
+    };
+
+    // A spoken yes and a spoken no are still being saved when another
+    // answer sends the proposal: neither sends again or declines it.
+    const tests = await reply(dispatcher, 'Run the tests.');
+    const testsId = tests.handoff?.handoffId ?? '';
+    let release = held('utterance-late-yes-00001');
+    const lateYes = answer(testsId, true, {
+      utteranceId: 'utterance-late-yes-00001',
+      text: 'Yes.',
+    });
+    await settle();
+    await expect(answer(testsId, true)).resolves.toMatchObject({
+      handoff: { status: 'sent' },
+    });
+    release();
+    await expect(lateYes).rejects.toMatchObject({
+      payload: { code: 'core.voice.handoffNotFound' },
+    });
+    expect(host.sent).toHaveLength(1);
+
+    // A spoken answer to a proposal a new turn let lapse meanwhile.
+    const deploy = await reply(dispatcher, 'Deploy it.');
+    release = held('utterance-late-no-000001');
+    const lateNo = answer(deploy.handoff?.handoffId ?? '', false, {
+      utteranceId: 'utterance-late-no-000001',
+      text: 'No.',
+    });
+    await settle();
+    await reply(dispatcher, 'Never mind.');
+    release();
+    await expect(lateNo).rejects.toMatchObject({
+      payload: { code: 'core.voice.handoffNotFound' },
+    });
+    expect(host.turns.map((turn) => turn.text)).not.toContain(
+      "Okay, I won't send it.",
+    );
+
+    // An answer while a send is in flight saves nothing: it can't change
+    // that send, and the person hears its outcome once.
+    host.replies.push({
+      say: '',
+      handoffTask: 'Open a pull request.',
+      conversationSummary: '',
+    });
+    const pr = await reply(dispatcher, 'Open a PR.');
+    const prId = pr.handoff?.handoffId ?? '';
+    let releaseSend = (): void => undefined;
+    host.sendGate = new Promise((resolve) => {
+      releaseSend = resolve;
+    });
+    const first = answer(prId, true, {
+      utteranceId: 'utterance-first-yes-0001',
+      text: 'Yes.',
+    });
+    await settle();
+    const overlapping = answer(prId, false, {
+      utteranceId: 'utterance-overlap-no-001',
+      text: 'No, wait.',
+    });
+    releaseSend();
+    await expect(overlapping).resolves.toMatchObject({
+      say: '',
+      handoff: { status: 'sent' },
+    });
+    await first;
+    expect(host.turns.map((turn) => turn.turnId)).not.toContain(
+      'utterance-overlap-no-001',
+    );
+    expect(host.sent).toHaveLength(2);
   });
 
   it('hands off a long request whole, trimming only the voice conversation’s summary', () => {

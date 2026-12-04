@@ -12,6 +12,7 @@ export {
   deriveRemoteControlDeviceId,
   REMOTE_CONTROL_DEVICE_KEY_SLOT,
 } from './remote-control-device-key';
+export * from './remote-control-device-id-record';
 export * from './daemon-vault';
 export * from './paths';
 export * from './vault-module';

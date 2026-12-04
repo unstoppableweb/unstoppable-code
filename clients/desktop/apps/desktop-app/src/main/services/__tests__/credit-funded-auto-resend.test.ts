@@ -8,6 +8,8 @@ import {
 // Faked: the provider turn, chat-state storage, and auth/gateway preflights.
 import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
 import type { ChatQueueService } from '../chat-queue-service';
+import { activeProviderDeferredToolsAllowed } from '../chat-queue-service';
+import type * as AuthPreflightErrorModule from '../../lib/auth-preflight-error';
 
 let mockNativeBackground = false;
 let mockNativeRestartRequired = false;
@@ -18,6 +20,25 @@ const mockLivePlugins = {
   mcpServerRefs: [],
 };
 const mockAuthPlugins: unknown[] = [];
+// The live session's plugins and deferred tools, and the chat's committed
+// ones (CAN-8630); no committed tab leaves a queued row's own.
+let mockLivePluginSelections: object = mockLivePlugins;
+let mockLiveDeferredTools: boolean | undefined;
+let mockCommittedPlugins:
+  | Pick<ChatSendMessageRequest, 'pluginSelections' | 'deferredToolsAllowed'>
+  | undefined;
+// The plugins on the chat tab chat-service reads after Auto routing, and
+// how many of those reads fail next.
+let mockTabPlugins: object | undefined;
+// The tab's deferred-tools setting chat-service reads after Auto routing.
+let mockTabDeferredTools: boolean | undefined;
+// The registered session's own deferred-tools setting (CAN-8830).
+let mockSessionDeferredTools: boolean | undefined;
+let mockTabReadFailures = 0;
+// Auth preflight refuses a connector while set.
+let mockAuthRefusal = false;
+// Replaces the queue's next committed-plugins read, once.
+let mockCommittedRead: (() => Promise<typeof mockCommittedPlugins>) | undefined;
 // The live provider session, present only where a case needs one.
 let mockLiveSession = false;
 let mockLiveModel = 'gpt-6.1-sol';
@@ -40,12 +61,16 @@ interface ProviderTurn {
   eventMutationIds: string[];
   planMode: boolean | undefined;
   useLiveSessionSettings: true | undefined;
+  pluginSelections?: unknown;
+  executionContext?: string;
 }
 
 interface QueueDispatch {
   userMessageId: string;
   creditRetryAttemptId: string | undefined;
   outcome: 'resolved' | 'rejected';
+  /** The chat-service send has returned or thrown. */
+  settled?: true;
 }
 
 const mockState: {
@@ -72,6 +97,8 @@ const mockState: {
   receipts: string[];
   /** Prompts the App Advisor provider received. */
   advisorDeliveries: string[];
+  /** Tabs chat-service wrote back after a send. */
+  tabWrites: Array<{ id?: string; pluginSelections?: unknown }>;
 } = {
   service: undefined,
   mutations: new Set(),
@@ -86,6 +113,7 @@ const mockState: {
   preparation: { cancelled: false, finish: (): void => undefined },
   receipts: [],
   advisorDeliveries: [],
+  tabWrites: [],
 };
 
 function mockPartially(
@@ -146,6 +174,13 @@ jest.mock('../chat-state-service', () => {
       mockState.receipts.push(receipt.commandId);
       return Promise.resolve();
     },
+    replaceCompatibilityTabs: (
+      _scope: unknown,
+      file: { tabs: Array<{ id?: string; pluginSelections?: unknown }> },
+    ) => {
+      mockState.tabWrites.push(...file.tabs);
+      return Promise.resolve();
+    },
     cancelRetainedTerminalAgentInput: () => Promise.resolve('not_found'),
     editRetainedTerminalAgentInput: () => Promise.resolve('not_found'),
   };
@@ -173,6 +208,8 @@ jest.mock('../../lib/worktree-chat-turn', () =>
       chatId: string;
       useLiveSessionSettings?: true;
       planMode?: boolean;
+      pluginSelections?: unknown;
+      executionContext?: string;
       providerEventSequenceNamespace?: string;
       onTurnAccepted?: () => void;
       onBeforeChatEvent?: (event: Record<string, unknown>) => Promise<unknown>;
@@ -192,6 +229,8 @@ jest.mock('../../lib/worktree-chat-turn', () =>
         eventMutationIds: [],
         planMode: options.planMode,
         useLiveSessionSettings: options.useLiveSessionSettings,
+        pluginSelections: options.pluginSelections,
+        executionContext: options.executionContext,
       };
       mockState.providerTurns.push(turn);
       if (mockState.stopBeforeAcceptance) {
@@ -225,7 +264,21 @@ jest.mock('../../lib/auth-preflight', () =>
       pluginSelections?: unknown;
     }): Promise<void> => {
       mockAuthPlugins.push(input.pluginSelections);
-      return Promise.resolve();
+      if (!mockAuthRefusal) return Promise.resolve();
+      const { TurnAuthPreflightBlockedError } = jest.requireActual<
+        typeof AuthPreflightErrorModule
+      >('../../lib/auth-preflight-error');
+      return Promise.reject(
+        new TurnAuthPreflightBlockedError([
+          {
+            dependencyClass: 'mcp',
+            dependencyId: 'connector-a',
+            displayName: 'Connector A',
+            failureClass: 'expired',
+            recovery: { kind: 'none' },
+          },
+        ]),
+      );
     },
   }),
 );
@@ -254,6 +307,8 @@ jest.mock('../../lib/transient-error-retry-service', () =>
 jest.mock('../../agents/session-manager', () =>
   mockPartially('../../agents/session-manager', {
     chatHasNativeBackgroundWork: (): boolean => mockNativeBackground,
+    getSessionDeferredToolsAllowed: (): boolean | undefined =>
+      mockSessionDeferredTools,
     getSession: (): object | undefined =>
       mockLiveSession
         ? {
@@ -279,7 +334,8 @@ jest.mock('../../agents/session-manager', () =>
             executionHarness: 'codex',
             planMode: false,
             codexProposalMode: 'optional',
-            pluginSelections: mockLivePlugins,
+            pluginSelections: mockLivePluginSelections,
+            deferredToolsAllowed: mockLiveDeferredTools,
           }
         : undefined,
   }),
@@ -316,19 +372,25 @@ jest.mock('../../lib/cowork-work-entries', () =>
 jest.mock('../../lib/chat-tabs-reader', () =>
   mockPartially('../../lib/chat-tabs-reader', {
     readChatTabsFile: (): Promise<object> =>
-      Promise.resolve({
-        version: 1,
-        activeTabId: 'chat-1',
-        tabs: [
-          {
-            id: 'chat-1',
-            title: 'Chat',
-            createdAt: '2026-01-01T00:00:00.000Z',
-            messages: [],
-            kind: 'chat',
-          },
-        ],
-      }),
+      mockTabReadFailures > 0 && mockTabReadFailures-- > 0
+        ? Promise.reject(new Error('Tab read failed'))
+        : Promise.resolve({
+            version: 1,
+            activeTabId: 'chat-1',
+            tabs: [
+              {
+                id: 'chat-1',
+                title: 'Chat',
+                createdAt: '2026-01-01T00:00:00.000Z',
+                messages: [],
+                kind: 'chat',
+                ...(mockTabPlugins ? { pluginSelections: mockTabPlugins } : {}),
+                ...(mockTabDeferredTools === undefined
+                  ? {}
+                  : { deferredToolsAllowed: mockTabDeferredTools }),
+              },
+            ],
+          }),
   }),
 );
 // The App Advisor provider takes the prompt and reports it accepted.
@@ -346,6 +408,8 @@ jest.mock('../../app-advisor/chat-service', () => ({
 // eslint-disable-next-line import/first
 import {
   dispatchHostQueuedWorktreeChatMessage,
+  sendWorktreeChatMessage,
+  setAutoModelRoutingDispatcher,
   setSpecialNativeChatDispatcher,
 } from '../chat-service';
 // eslint-disable-next-line import/first
@@ -377,10 +441,16 @@ function setUp(funding: { funded: boolean }): QueueHarness {
   mockState.preparation = { cancelled: false, finish: (): void => undefined };
   mockState.receipts = [];
   mockState.advisorDeliveries = [];
+  mockState.tabWrites = [];
   const harness = createQueueHarness({
     readCreditFunding: () => Promise.resolve(funding.funded),
     hasNativeBackgroundWork: () => mockNativeBackground,
     readPersistedTabOptions: () => Promise.resolve({}),
+    readCommittedPluginSelections: () => {
+      const read = mockCommittedRead;
+      mockCommittedRead = undefined;
+      return read ? read() : Promise.resolve(mockCommittedPlugins);
+    },
     decideTurnSessionReuse: mockReuseDecision,
     beginTurnPreparation: () => mockState.preparation,
     dispatch: async (req, origin, fromQueue, authorization, options) => {
@@ -401,6 +471,8 @@ function setUp(funding: { funded: boolean }): QueueHarness {
       } catch (error) {
         record.outcome = 'rejected';
         throw error;
+      } finally {
+        record.settled = true;
       }
     },
   });
@@ -814,5 +886,1086 @@ describe("live-settings sends keep the person's choices (CAN-8030)", () => {
     expect(live.buildSessionOptions().systemPromptAppend).toBe(
       'live instructions',
     );
+  });
+});
+
+/**
+ * Flushes until every send the harness started has returned, so a slow send
+ * neither misses its assertions nor lands in the next case (CAN-8630).
+ */
+async function flushSettled(harness: QueueHarness): Promise<void> {
+  for (let round = 0; round < 200; round += 1) {
+    await harness.flush();
+    if (mockState.dispatches.every((dispatch) => dispatch.settled)) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+describe('a plugin the chat removed never runs on its live session (CAN-8630)', () => {
+  const CONNECTOR_A = {
+    ...mockLivePlugins,
+    mcpServerRefs: [{ serverId: 'connector-a', configId: 'config-a' }],
+  };
+  const WITHOUT_A = { ...mockLivePlugins };
+  beforeEach(() => {
+    // Native work runs on a session that still has connector A.
+    mockNativeBackground = true;
+    mockNativeRestartRequired = true;
+    mockLivePluginSelections = CONNECTOR_A;
+  });
+  afterEach(() => {
+    mockNativeBackground = false;
+    mockNativeRestartRequired = false;
+    mockLivePluginSelections = mockLivePlugins;
+    mockLiveDeferredTools = undefined;
+    mockCommittedPlugins = undefined;
+    mockTabPlugins = undefined;
+    mockCommittedRead = undefined;
+    mockAuthRefusal = false;
+  });
+
+  /** The held row runs once native work ends, on its own settings. */
+  async function expectHeldThenOwnSettings(
+    harness: QueueHarness,
+  ): Promise<void> {
+    expect(mockState.providerTurns).toEqual([]);
+    expect(queuedRowIds(harness)).toHaveLength(1);
+    mockNativeBackground = false;
+    harness.service.onNativeBackgroundWorkChanged('ws-1/wt-1/chat-1');
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.useLiveSessionSettings).toBeUndefined();
+  }
+
+  it('holds a send without connector A instead of running it on the live session that has A', async () => {
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...request(), pluginSelections: WITHOUT_A },
+      'desktop',
+    );
+    await flushSettled(harness);
+    await expectHeldThenOwnSettings(harness);
+  });
+
+  it('holds a send without deferred tools instead of running it on a live session that allows them', async () => {
+    const harness = setUp({ funded: true });
+    mockLivePluginSelections = mockLivePlugins;
+    await harness.service.submit(
+      {
+        ...request(),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: false,
+      },
+      'desktop',
+    );
+    await flushSettled(harness);
+    await expectHeldThenOwnSettings(harness);
+  });
+
+  it('a Run now on the held row still never runs it on the live session with A', async () => {
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...request(), pluginSelections: WITHOUT_A },
+      'desktop',
+    );
+    await flushSettled(harness);
+    const [rowId] = queuedRowIds(harness);
+    if (!rowId) throw new Error('No held row');
+    // Still held: the row goes back to waiting, for the person to choose again.
+    await expect(harness.service.force(target, rowId)).rejects.toBeInstanceOf(
+      TurnHeldForBackgroundWorkError,
+    );
+    await flushSettled(harness);
+    await expectHeldThenOwnSettings(harness);
+  });
+
+  it("a row restored with connector A takes the chat's committed selection, so native work holds it", async () => {
+    const harness = setUp({ funded: true });
+    mockCommittedPlugins = { pluginSelections: WITHOUT_A };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      { ...request(), pluginSelections: CONNECTOR_A },
+      'row-1',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    await expectHeldThenOwnSettings(harness);
+  });
+
+  it("a row restored with connector A is sent with the chat's committed selection", async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    mockCommittedPlugins = { pluginSelections: WITHOUT_A };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      { ...request(), pluginSelections: CONNECTOR_A },
+      'row-1',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockAuthPlugins).toEqual([WITHOUT_A]);
+  });
+
+  it('a connector removed while Auto routing runs is neither sent nor written back to the tab', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    // Admitted while A is still selected; A is removed during routing.
+    mockCommittedPlugins = { pluginSelections: CONNECTOR_A };
+    mockTabPlugins = CONNECTOR_A;
+    let releaseRouting: () => void = () => undefined;
+    const routing = new Promise<void>((resolve) => {
+      releaseRouting = resolve;
+    });
+    let routed = false;
+    setAutoModelRoutingDispatcher(async (routedRequest) => {
+      routed = true;
+      await routing;
+      return { ...routedRequest };
+    });
+    try {
+      harness.service.holdDrainsForStartup();
+      harness.service.hydratePersistedInput(
+        {
+          ...request(),
+          modelSelectionMode: 'auto',
+          pluginSelections: CONNECTOR_A,
+        },
+        'row-1',
+        'portal',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      harness.service.releaseStartupDrainHold();
+      for (let tick = 0; tick < 50 && !routed; tick += 1) await harness.flush();
+      expect(routed).toBe(true);
+      mockTabPlugins = WITHOUT_A;
+      releaseRouting();
+      await flushSettled(harness);
+      expect(mockState.providerTurns).toHaveLength(1);
+      expect(mockState.providerTurns[0]?.pluginSelections).toEqual(WITHOUT_A);
+      // The Portal send writes the tab back: with the committed selection.
+      const written = mockState.tabWrites.filter((tab) => tab.id === 'chat-1');
+      expect(written.length).toBeGreaterThan(0);
+      for (const tab of written)
+        expect(tab.pluginSelections).toEqual(WITHOUT_A);
+      // The running turn steers by what it was sent with.
+      harness.setProviderTurnActive(target, true);
+      await harness.service.submit(
+        { ...request('m2'), pluginSelections: WITHOUT_A },
+        'desktop',
+      );
+      const next = harness.service
+        .getWorktreeSnapshots('ws-1', 'wt-1')
+        .flatMap((snapshot) => snapshot.queue ?? [])
+        .find((view) => view.text === 'queued m2');
+      expect(next).toBeDefined();
+      expect(next?.steerBlockedByCapabilityChange).toBeUndefined();
+    } finally {
+      releaseRouting();
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve(routedRequest),
+      );
+    }
+  });
+
+  it('a funded retry whose plugin read fails after routing goes back to the queue and is sent on the next drain', async () => {
+    const funding = { funded: false };
+    const harness = setUp(funding);
+    mockNativeBackground = false;
+    let failReadAfterRouting = 0;
+    setAutoModelRoutingDispatcher((routedRequest) => {
+      if (failReadAfterRouting > 0) {
+        failReadAfterRouting -= 1;
+        mockTabReadFailures = 1;
+      }
+      return Promise.resolve({ ...routedRequest });
+    });
+    try {
+      harness.service.hydratePersistedInput(
+        { ...request(), modelSelectionMode: 'auto' },
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      await flushSettled(harness);
+      expect(mockState.providerTurns).toHaveLength(1);
+      harness.service.onTurnTerminal(
+        target,
+        'error',
+        'm1',
+        'insufficient_credits',
+      );
+      await flushSettled(harness);
+      expect(queuedRowIds(harness)).toEqual(['row-1']);
+      // The funded retry's read after routing fails once.
+      failReadAfterRouting = 1;
+      funding.funded = true;
+      await flushSettled(harness);
+      expect(mockState.dispatches.map((dispatch) => dispatch.outcome)).toEqual([
+        'resolved',
+        'rejected',
+        'resolved',
+      ]);
+      expect(mockState.providerTurns).toHaveLength(2);
+      expect(queuedRowIds(harness)).toEqual([]);
+    } finally {
+      mockTabReadFailures = 0;
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve(routedRequest),
+      );
+    }
+  });
+
+  it.each([
+    ['a queued turn', undefined],
+    ['a routed turn', 'auto'],
+  ] as const)(
+    "%s with its own plugin override keeps it, whatever the chat's selection",
+    async (_name, modelSelectionMode) => {
+      const harness = setUp({ funded: true });
+      mockNativeBackground = false;
+      const ACCOUNT_B = {
+        ...mockLivePlugins,
+        mcpServerRefs: [{ serverId: 'connector-a', configId: 'account-b' }],
+      };
+      mockCommittedPlugins = { pluginSelections: CONNECTOR_A };
+      mockTabPlugins = CONNECTOR_A;
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve({ ...routedRequest }),
+      );
+      harness.service.holdDrainsForStartup();
+      harness.service.hydratePersistedInput(
+        {
+          ...request(),
+          ...(modelSelectionMode ? { modelSelectionMode } : {}),
+          pluginSelections: ACCOUNT_B,
+          turnOverride: { version: 1, pluginSelections: ACCOUNT_B },
+        },
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      harness.service.releaseStartupDrainHold();
+      await flushSettled(harness);
+      expect(mockState.providerTurns).toHaveLength(1);
+      expect(mockState.providerTurns[0]?.pluginSelections).toEqual(ACCOUNT_B);
+    },
+  );
+
+  it('a connector removed while a queued Portal send is in flight stays removed: the send writes no plugins over the tab', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    // Admitted with A; A is removed before the send writes the tab.
+    mockCommittedPlugins = { pluginSelections: CONNECTOR_A };
+    mockTabPlugins = WITHOUT_A;
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      { ...request(), pluginSelections: CONNECTOR_A },
+      'row-1',
+      'portal',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    const written = mockState.tabWrites.filter((tab) => tab.id === 'chat-1');
+    expect(written.length).toBeGreaterThan(0);
+    for (const tab of written) expect(tab.pluginSelections).toEqual(WITHOUT_A);
+  });
+
+  it('a Stop while the plugin read after routing is pending cancels the send, which no later drain sends', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    let routings = 0;
+    setAutoModelRoutingDispatcher((routedRequest) => {
+      routings += 1;
+      if (routings === 1) {
+        // Stop cancels this preparation; the read after routing then fails.
+        mockState.preparation.cancelled = true;
+        mockState.preparation = {
+          cancelled: false,
+          finish: (): void => undefined,
+        };
+        mockTabReadFailures = 1;
+      }
+      return Promise.resolve({ ...routedRequest });
+    });
+    try {
+      harness.service.holdDrainsForStartup();
+      harness.service.hydratePersistedInput(
+        { ...request(), modelSelectionMode: 'auto' },
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      harness.service.releaseStartupDrainHold();
+      await flushSettled(harness);
+      expect(routings).toBe(1);
+      expect(mockState.providerTurns).toEqual([]);
+      expect(queuedRowIds(harness)).toEqual([]);
+    } finally {
+      mockTabReadFailures = 0;
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve(routedRequest),
+      );
+    }
+  });
+
+  it('after a queued send runs on a live session with fewer plugins, a row that needs the missing connector cannot steer into it', async () => {
+    const harness = setUp({ funded: true });
+    // Native work runs on a session without A; the request has A.
+    mockLivePluginSelections = WITHOUT_A;
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      { ...request(), pluginSelections: CONNECTOR_A },
+      'row-1',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.useLiveSessionSettings).toBe(true);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), pluginSelections: CONNECTOR_A },
+      'desktop',
+    );
+    const next = harness.service
+      .getWorktreeSnapshots('ws-1', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((view) => view.text === 'queued m2');
+    expect(next).toBeDefined();
+    expect(next?.steerBlockedByCapabilityChange).toBe(true);
+  });
+
+  it('an immediate Portal send still saves its explicit plugins to the tab', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    mockTabPlugins = WITHOUT_A;
+    await harness.service.submit(
+      { ...request(), pluginSelections: CONNECTOR_A },
+      'portal',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    const written = mockState.tabWrites.filter((tab) => tab.id === 'chat-1');
+    expect(written.length).toBeGreaterThan(0);
+    for (const tab of written)
+      expect(tab.pluginSelections).toEqual(CONNECTOR_A);
+  });
+
+  it('a Stop while the admission plugin read is pending cancels the send, which no later drain sends', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    // Stop cancels this preparation; the admission read then fails.
+    mockCommittedRead = (): Promise<typeof mockCommittedPlugins> => {
+      mockState.preparation.cancelled = true;
+      mockState.preparation = {
+        cancelled: false,
+        finish: (): void => undefined,
+      };
+      return Promise.reject(new Error('Committed plugin read failed'));
+    };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(request(), 'row-1', 'desktop', 1);
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toEqual([]);
+    expect(queuedRowIds(harness)).toEqual([]);
+  });
+
+  it('a Stop while the admission plugin read is pending, with the read succeeding, settles the send as stopped', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    // Stop cancels this preparation; the read succeeds, then auth preflight
+    // refuses a connector.
+    mockCommittedRead = (): Promise<typeof mockCommittedPlugins> => {
+      mockState.preparation.cancelled = true;
+      mockState.preparation = {
+        cancelled: false,
+        finish: (): void => undefined,
+      };
+      mockAuthRefusal = true;
+      return Promise.resolve({ pluginSelections: WITHOUT_A });
+    };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(request(), 'row-1', 'desktop', 1);
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toEqual([]);
+    expect(queuedRowIds(harness)).toEqual([]);
+  });
+
+  it('a Stop while the plugin read after routing is pending, with the read succeeding, settles the send as stopped', async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    let routings = 0;
+    setAutoModelRoutingDispatcher((routedRequest) => {
+      routings += 1;
+      if (routings === 1) {
+        // Stop cancels this preparation; the read after routing succeeds,
+        // then auth preflight refuses a connector.
+        mockState.preparation.cancelled = true;
+        mockState.preparation = {
+          cancelled: false,
+          finish: (): void => undefined,
+        };
+        mockAuthRefusal = true;
+      }
+      return Promise.resolve({ ...routedRequest });
+    });
+    try {
+      harness.service.holdDrainsForStartup();
+      harness.service.hydratePersistedInput(
+        { ...request(), modelSelectionMode: 'auto' },
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      harness.service.releaseStartupDrainHold();
+      await flushSettled(harness);
+      expect(routings).toBe(1);
+      expect(mockState.providerTurns).toEqual([]);
+      expect(queuedRowIds(harness)).toEqual([]);
+    } finally {
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve(routedRequest),
+      );
+    }
+  });
+
+  it("a send stopped before handoff holds the next row until Stop's own terminal arrives", async () => {
+    const harness = setUp({ funded: true });
+    mockNativeBackground = false;
+    mockCommittedRead = (): Promise<typeof mockCommittedPlugins> => {
+      mockState.preparation.cancelled = true;
+      mockState.preparation = {
+        cancelled: false,
+        finish: (): void => undefined,
+      };
+      return Promise.reject(new Error('Committed plugin read failed'));
+    };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(request(), 'row-1', 'desktop', 1);
+    harness.service.hydratePersistedInput(request('m2'), 'row-2', 'desktop', 2);
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    // Row 1 settled as stopped; row 2 waits for Stop's untagged terminal.
+    expect(mockState.providerTurns).toEqual([]);
+    expect(queuedRowIds(harness)).toEqual(['row-2']);
+    harness.service.onTurnTerminal(target, 'cancelled');
+    await flushSettled(harness);
+    expect(mockState.providerTurns.map((turn) => turn.userMessageId)).toEqual([
+      'm2',
+    ]);
+  });
+
+  it("a special native turn's steering snapshot keeps the plugins it was sent with, not the live session's", async () => {
+    const harness = setUp({ funded: true });
+    // The live session has fewer plugins than the request's own.
+    mockLivePluginSelections = WITHOUT_A;
+    const nativeTarget = { ...target, projectId: 'pipeline-editor' };
+    setSpecialNativeChatDispatcher(() => Promise.resolve(), {
+      getMainWindow: () => null,
+      getAppAdvisorWindow: () => null,
+      openAppAdvisorWindow: () => Promise.reject(new Error('unused')),
+      ensureAppAdvisorWindow: () => Promise.reject(new Error('unused')),
+    });
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      {
+        ...request(),
+        ...nativeTarget,
+        pluginSelections: CONNECTOR_A,
+        useLiveSessionSettings: true,
+      },
+      'native-row',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(nativeTarget);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.dispatches.map((dispatch) => dispatch.outcome)).toEqual([
+      'resolved',
+    ]);
+    harness.setProviderTurnActive(nativeTarget, true);
+    // A follow-up matching only the live session's plugins.
+    await harness.service.submit(
+      { ...request('m2'), ...nativeTarget, pluginSelections: WITHOUT_A },
+      'desktop',
+    );
+    const next = harness.service
+      .getWorktreeSnapshots('pipeline-editor', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((view) => view.text === 'queued m2');
+    expect(next).toBeDefined();
+    expect(next?.steerBlockedByCapabilityChange).toBe(true);
+  });
+});
+
+describe("a queued send keeps its caller's options (CAN-8798)", () => {
+  // The caller's execution context is a send option only, as a native
+  // automation passes it (automations/service.ts); Plan mode keeps the send
+  // off the live session, so native work holds it in the queue.
+  const callerSend = (): ChatSendMessageRequest => ({
+    ...request(),
+    planMode: true,
+  });
+  beforeEach(() => {
+    mockNativeBackground = true;
+    mockNativeRestartRequired = true;
+  });
+  afterEach(() => {
+    mockNativeBackground = false;
+    mockNativeRestartRequired = false;
+  });
+
+  async function queueHeldSend(harness: QueueHarness): Promise<string> {
+    await sendWorktreeChatMessage(callerSend(), {
+      executionContext: 'org:caller',
+    });
+    await flushSettled(harness);
+    const [rowId] = queuedRowIds(harness);
+    if (!rowId) throw new Error('No held row');
+    expect(mockState.providerTurns).toEqual([]);
+    return rowId;
+  }
+
+  it('a Run now on the held row runs it in its execution context', async () => {
+    const harness = setUp({ funded: true });
+    const rowId = await queueHeldSend(harness);
+    await harness.service.force(target, rowId);
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.useLiveSessionSettings).toBe(true);
+    expect(mockState.providerTurns[0]?.executionContext).toBe('org:caller');
+  });
+
+  it('a plugin change while it waits keeps its execution context', async () => {
+    const harness = setUp({ funded: true });
+    await queueHeldSend(harness);
+    harness.service.updateQueuedPluginSelections(
+      target,
+      mockLivePlugins,
+      false,
+    );
+    mockNativeBackground = false;
+    harness.service.onNativeBackgroundWorkChanged('ws-1/wt-1/chat-1');
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.pluginSelections).toEqual(
+      mockLivePlugins,
+    );
+    expect(mockState.providerTurns[0]?.executionContext).toBe('org:caller');
+  });
+
+  it('two plugin changes in a row, then a Run now, still run it in its execution context', async () => {
+    const harness = setUp({ funded: true });
+    const rowId = await queueHeldSend(harness);
+    const withConnector = {
+      ...mockLivePlugins,
+      mcpServerRefs: [{ serverId: 'connector-b', configId: 'config-b' }],
+    };
+    harness.service.updateQueuedPluginSelections(
+      target,
+      withConnector,
+      undefined,
+    );
+    harness.service.updateQueuedPluginSelections(
+      target,
+      mockLivePlugins,
+      undefined,
+    );
+    // Each change retries the held row, which native work holds again.
+    await flushSettled(harness);
+    expect(queuedRowIds(harness)).toEqual([rowId]);
+    await harness.service.force(target, rowId);
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.useLiveSessionSettings).toBe(true);
+    expect(mockState.providerTurns[0]?.executionContext).toBe('org:caller');
+  });
+
+  it('a plugin change leaves a queue save that is still pending as it was taken', async () => {
+    const withConnector = {
+      ...mockLivePlugins,
+      mcpServerRefs: [{ serverId: 'connector-a', configId: 'config-a' }],
+    };
+    let holdSaves = false;
+    const pending: Array<() => void> = [];
+    // What each save wrote, read once it holds its commit position, as the
+    // chat state's journal and live index are written.
+    const written: unknown[] = [];
+    const harness = createQueueHarness({
+      persistRuntime: async (_target, _ids, _active, _mutation, queued) => {
+        if (holdSaves) await new Promise<void>((go) => pending.push(go));
+        written.push(queued?.map((row) => row.request.pluginSelections));
+      },
+    });
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request(), pluginSelections: withConnector },
+      'desktop',
+    );
+    await harness.flush();
+    written.length = 0;
+    holdSaves = true;
+    // A second prompt's save is pending when the plugins change.
+    void harness.service.submit(
+      { ...request('m2'), pluginSelections: withConnector },
+      'desktop',
+    );
+    await harness.flush();
+    expect(pending).toHaveLength(1);
+    harness.service.updateQueuedPluginSelections(
+      target,
+      mockLivePlugins,
+      undefined,
+    );
+    holdSaves = false;
+    for (const go of pending.splice(0)) go();
+    await harness.flush();
+    expect(written[0]).toEqual([withConnector, withConnector]);
+    expect(written.at(-1)).toEqual([mockLivePlugins, mockLivePlugins]);
+  });
+});
+
+describe('a follow-up with deferred tools off never joins a turn that allows them (CAN-8830)', () => {
+  afterEach(() => {
+    mockCommittedPlugins = undefined;
+    mockTabPlugins = undefined;
+    mockTabDeferredTools = undefined;
+  });
+
+  /** Whether queued `text` would wait instead of joining the running turn. */
+  function steerBlocked(harness: QueueHarness, text: string): boolean {
+    const view = harness.service
+      .getWorktreeSnapshots('ws-1', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((row) => row.text === text);
+    expect(view).toBeDefined();
+    return view?.steerBlockedByCapabilityChange === true;
+  }
+
+  it('waits when deferred tools were turned off while a turn that allows them runs', async () => {
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...request(), deferredToolsAllowed: true },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    // The person turns deferred tools off; the follow-up has the same plugins.
+    await harness.service.submit(
+      { ...request('m2'), deferredToolsAllowed: false },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+  });
+
+  it('joins a turn sent at once with deferred tools off too', async () => {
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...request(), deferredToolsAllowed: false },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), deferredToolsAllowed: false },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(false);
+  });
+
+  it('joins a restored turn sent with deferred tools off, with no committed tab to read', async () => {
+    const harness = setUp({ funded: true });
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      { ...request(), deferredToolsAllowed: false },
+      'row-1',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), deferredToolsAllowed: false },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(false);
+  });
+
+  it("joins a turn admitted with the chat's committed setting, deferred tools off", async () => {
+    const harness = setUp({ funded: true });
+    // A restored row still allows them; the chat turned them off meanwhile.
+    mockCommittedPlugins = {
+      pluginSelections: mockLivePlugins,
+      deferredToolsAllowed: false,
+    };
+    harness.service.holdDrainsForStartup();
+    harness.service.hydratePersistedInput(
+      {
+        ...request(),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: true,
+      },
+      'row-1',
+      'desktop',
+      1,
+    );
+    harness.service.releaseInputOwnership(target);
+    harness.service.releaseStartupDrainHold();
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      {
+        ...request('m2'),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: false,
+      },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(false);
+  });
+
+  it('joins a turn adopted from a live session that has deferred tools off too', async () => {
+    const harness = createQueueHarness({
+      getActiveProviderPluginSelections: () => mockLivePlugins,
+      getActiveProviderDeferredToolsAllowed: () => false,
+    });
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      {
+        ...request(),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: false,
+      },
+      'desktop',
+    );
+    await harness.flush();
+    expect(steerBlocked(harness, 'queued m1')).toBe(false);
+  });
+
+  it('waits after Auto routing sends a turn with deferred tools the chat turned back on', async () => {
+    const harness = setUp({ funded: true });
+    // Admitted with deferred tools off; turned back on during routing.
+    mockCommittedPlugins = {
+      pluginSelections: mockLivePlugins,
+      deferredToolsAllowed: false,
+    };
+    mockTabPlugins = mockLivePlugins;
+    mockTabDeferredTools = false;
+    let releaseRouting: () => void = () => undefined;
+    const routing = new Promise<void>((resolve) => {
+      releaseRouting = resolve;
+    });
+    let routed = false;
+    setAutoModelRoutingDispatcher(async (routedRequest) => {
+      routed = true;
+      await routing;
+      return { ...routedRequest };
+    });
+    try {
+      harness.service.holdDrainsForStartup();
+      harness.service.hydratePersistedInput(
+        {
+          ...request(),
+          modelSelectionMode: 'auto',
+          pluginSelections: mockLivePlugins,
+        },
+        'row-1',
+        'desktop',
+        1,
+      );
+      harness.service.releaseInputOwnership(target);
+      harness.service.releaseStartupDrainHold();
+      for (let tick = 0; tick < 50 && !routed; tick += 1) await harness.flush();
+      expect(routed).toBe(true);
+      mockTabDeferredTools = true;
+      releaseRouting();
+      await flushSettled(harness);
+      expect(mockState.providerTurns).toHaveLength(1);
+      harness.setProviderTurnActive(target, true);
+      await harness.service.submit(
+        {
+          ...request('m2'),
+          pluginSelections: mockLivePlugins,
+          deferredToolsAllowed: false,
+        },
+        'desktop',
+      );
+      expect(steerBlocked(harness, 'queued m2')).toBe(true);
+    } finally {
+      releaseRouting();
+      setAutoModelRoutingDispatcher((routedRequest) =>
+        Promise.resolve(routedRequest),
+      );
+    }
+  });
+});
+
+describe("an immediate watcher turn is steered by the live session's settings it ran on (CAN-8830)", () => {
+  const CONNECTOR_A = {
+    ...mockLivePlugins,
+    mcpServerRefs: [{ serverId: 'connector-a', configId: 'config-a' }],
+  };
+  const watcher = (): ChatSendMessageRequest => ({
+    ...request(),
+    watcherFired: { kind: 'Wakeup' },
+    pluginSelections: mockLivePlugins,
+    deferredToolsAllowed: false,
+  });
+  beforeEach(() => {
+    // A live session, idle: the watcher runs on its settings at once.
+    mockNativeBackground = true;
+  });
+  afterEach(() => {
+    mockNativeBackground = false;
+    mockLivePluginSelections = mockLivePlugins;
+    mockLiveDeferredTools = undefined;
+  });
+
+  async function runWatcher(harness: QueueHarness): Promise<void> {
+    await harness.service.submit(watcher(), 'desktop');
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    expect(mockState.providerTurns[0]?.useLiveSessionSettings).toBe(true);
+    harness.setProviderTurnActive(target, true);
+  }
+
+  function steerBlocked(harness: QueueHarness, text: string): boolean {
+    const view = harness.service
+      .getWorktreeSnapshots('ws-1', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((row) => row.text === text);
+    expect(view).toBeDefined();
+    return view?.steerBlockedByCapabilityChange === true;
+  }
+
+  it('a follow-up with deferred tools off waits when the live session allows them', async () => {
+    mockLiveDeferredTools = true;
+    const harness = setUp({ funded: true });
+    await runWatcher(harness);
+    await harness.service.submit(
+      {
+        ...request('m2'),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: false,
+      },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+  });
+
+  it('a follow-up with deferred tools off waits when only the live session has them off, since dispatch may fall back to the request', async () => {
+    mockLiveDeferredTools = false;
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...watcher(), deferredToolsAllowed: true },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      {
+        ...request('m2'),
+        pluginSelections: mockLivePlugins,
+        deferredToolsAllowed: false,
+      },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+  });
+
+  it('a follow-up waits, with or without the connector, when only the request has it', async () => {
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...watcher(), pluginSelections: CONNECTOR_A },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), pluginSelections: mockLivePlugins },
+      'desktop',
+    );
+    await harness.service.submit(
+      { ...request('m3'), pluginSelections: CONNECTOR_A },
+      'desktop',
+    );
+    // The live session runs without it unless it exits before handoff: both wait.
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+    expect(steerBlocked(harness, 'queued m3')).toBe(true);
+  });
+
+  it('a follow-up waits when only the request picks an MCP auth handler for a connector the live session has', async () => {
+    mockLivePluginSelections = CONNECTOR_A;
+    const providerManaged: ChatSendMessageRequest['pluginSelections'] = {
+      ...CONNECTOR_A,
+      mcpHttpAuthPreferences: [
+        {
+          target: {
+            kind: 'standalone',
+            serverId: 'connector-a',
+            configId: 'config-a',
+          },
+          handler: 'provider',
+        },
+      ],
+    };
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...watcher(), pluginSelections: providerManaged },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), pluginSelections: providerManaged },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+  });
+
+  it('a follow-up waits when the live session and the request pick one connector with different MCP auth handlers', async () => {
+    const withHandler = (
+      handler: 'canopy' | 'provider',
+    ): ChatSendMessageRequest['pluginSelections'] => ({
+      ...CONNECTOR_A,
+      mcpHttpAuthPreferences: [
+        {
+          target: {
+            kind: 'standalone',
+            serverId: 'connector-a',
+            configId: 'config-a',
+          },
+          handler,
+        },
+      ],
+    });
+    mockLivePluginSelections = withHandler('provider') ?? {};
+    const harness = setUp({ funded: true });
+    await harness.service.submit(
+      { ...watcher(), pluginSelections: withHandler('canopy') },
+      'desktop',
+    );
+    await flushSettled(harness);
+    expect(mockState.providerTurns).toHaveLength(1);
+    harness.setProviderTurnActive(target, true);
+    // Matches only the request's handler; the live session runs the other.
+    await harness.service.submit(
+      { ...request('m2'), pluginSelections: withHandler('canopy') },
+      'desktop',
+    );
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+  });
+
+  it('a follow-up waits, with or without the connector, when the live session has one the request lacks', async () => {
+    mockLivePluginSelections = CONNECTOR_A;
+    const harness = setUp({ funded: true });
+    await runWatcher(harness);
+    await harness.service.submit(
+      { ...request('m2'), pluginSelections: mockLivePlugins },
+      'desktop',
+    );
+    await harness.service.submit(
+      { ...request('m3'), pluginSelections: CONNECTOR_A },
+      'desktop',
+    );
+    // Which set the turn runs with is unknown until handoff: both wait.
+    expect(steerBlocked(harness, 'queued m2')).toBe(true);
+    expect(steerBlocked(harness, 'queued m3')).toBe(true);
+  });
+});
+
+describe("a revived turn never keeps the stopped turn's deferred-tools setting (CAN-8830)", () => {
+  it('a follow-up with deferred tools off waits after a turn is revived with its session gone', async () => {
+    let liveDeferredTools: boolean | undefined = false;
+    const harness = createQueueHarness({
+      getActiveProviderDeferredToolsAllowed: () => liveDeferredTools,
+    });
+    await harness.service.submit(
+      { ...request(), deferredToolsAllowed: false },
+      'desktop',
+    );
+    await harness.flush();
+    expect(harness.dispatches).toHaveLength(1);
+    harness.service.onTurnTerminal(target, 'complete', 'm1');
+    await harness.flush();
+    // Its session is gone; the turn is revived with whatever the tab now has.
+    liveDeferredTools = undefined;
+    expect(harness.service.onTurnRevived(target, 'm1')).toBe(true);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), deferredToolsAllowed: false },
+      'desktop',
+    );
+    const view = harness.service
+      .getWorktreeSnapshots('ws-1', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((row) => row.text === 'queued m2');
+    expect(view?.steerBlockedByCapabilityChange).toBe(true);
+  });
+});
+
+describe("a revived session's own deferred-tools setting steers its follow-ups (CAN-8830)", () => {
+  afterEach(() => {
+    mockSessionDeferredTools = undefined;
+  });
+
+  it('a matching follow-up joins a turn revived on a session with deferred tools off and no settings overlay', async () => {
+    // A registered session revived (e.g. by a Cowork pickup) carries its own
+    // setting but no turn-settings overlay.
+    mockSessionDeferredTools = false;
+    const harness = createQueueHarness({
+      getActiveProviderDeferredToolsAllowed: activeProviderDeferredToolsAllowed,
+    });
+    await harness.service.submit(
+      { ...request(), deferredToolsAllowed: false },
+      'desktop',
+    );
+    await harness.flush();
+    harness.service.onTurnTerminal(target, 'complete', 'm1');
+    await harness.flush();
+    expect(harness.service.onTurnRevived(target, 'm1')).toBe(true);
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      { ...request('m2'), deferredToolsAllowed: false },
+      'desktop',
+    );
+    const view = harness.service
+      .getWorktreeSnapshots('ws-1', 'wt-1')
+      .flatMap((snapshot) => snapshot.queue ?? [])
+      .find((row) => row.text === 'queued m2');
+    expect(view).toMatchObject({ text: 'queued m2', canSteer: true });
+    expect(view?.steerBlockedByCapabilityChange).toBeUndefined();
   });
 });

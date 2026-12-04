@@ -1,3 +1,9 @@
+import {
+  refuseWorktreeCreation,
+  WorktreeCreationRefusedError,
+  type WorktreeCreationRefusal,
+} from '@canopy/core-runtime/node/worktree/create-orchestration';
+
 /** The workspace kinds that have Git worktrees. */
 export type WorktreeCreationWorkspaceKind = 'single-repo' | 'multi-repo';
 
@@ -56,43 +62,13 @@ export interface WorktreeCreationSelection {
   base: WorktreeBaseSelection;
 }
 
-export type WorktreeCreationRefusal =
-  | 'branch-reserved'
-  | 'invalid-branch-name'
-  | 'branch-not-found'
-  | 'branch-checked-out'
-  | 'base-not-found'
-  | 'base-task-detached'
-  | 'checkout-reserved'
-  | 'read-only-scope'
-  | 'invalid-selection'
-  | 'unsupported-workspace'
-  | 'invalid-repository-selection';
-
-/**
- * Worktree creation was refused at admission or identity validation. The name
- * stays `Error`, so the message a renderer sees through IPC is unchanged.
- */
-export class WorktreeCreationRefusedError extends Error {
-  /** Internal checkout identity hint; adapters must never serialize this path. */
-  readonly checkoutPath?: string;
-
-  constructor(
-    readonly reason: WorktreeCreationRefusal,
-    message: string,
-    options?: { checkoutPath?: string },
-  ) {
-    super(message);
-    this.checkoutPath = options?.checkoutPath;
-  }
-}
-
-export function refuseWorktreeCreation(
-  reason: WorktreeCreationRefusal,
-  message: string,
-): never {
-  throw new WorktreeCreationRefusedError(reason, message);
-}
+// The refusals live in core's create orchestration (CAN-4097 L5-2b); this
+// module keeps exporting them, so its importers are unchanged.
+export {
+  refuseWorktreeCreation,
+  WorktreeCreationRefusedError,
+  type WorktreeCreationRefusal,
+};
 
 function requestedBranchName(branchName: string | undefined): string | null {
   if (branchName === undefined) {

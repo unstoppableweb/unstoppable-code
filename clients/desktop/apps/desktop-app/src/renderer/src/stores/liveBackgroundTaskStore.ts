@@ -19,16 +19,39 @@
  */
 import { create } from 'zustand';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
 import { isCloseBlockingTaskType } from '@canopy/desktop-shared/lib/background-work';
 import type {
   ActivityLiveBgTasksChangedEvent,
   ActivityLiveBgTasksChatState,
-  ActivityLiveBgTasksResponse,
 } from '@canopy/desktop-shared/types';
 
 type ActivityLiveBgTask = ActivityLiveBgTasksChatState['liveTasks'][number];
+
+/**
+ * A chat's live tasks as read here: a paired computer's chat whose tasks
+ * this window capped is marked, so it may be missing some (CAN-8846).
+ * Renderer-only: main never sends it, and no channel carries it.
+ */
+export type LiveBgTasksChatRead = ActivityLiveBgTasksChatState & {
+  readonly truncated?: true;
+};
+
+/**
+ * A read's live tasks by chat: a paired read whose chats were capped, there
+ * or here, is marked, so a chat missing from it may still run (CAN-8846).
+ */
+export interface LiveBgTasksRead {
+  readonly chats: Record<string, LiveBgTasksChatRead>;
+  readonly truncatedChats?: true;
+}
+
+/** A push as delivered here, a paired one marked as its read is. */
+export type LiveBgTasksPush = ActivityLiveBgTasksChangedEvent & {
+  readonly truncated?: true;
+};
 
 /** One chat's live provider session and its background tasks. */
 export interface LiveBackgroundTaskChatEntry {
@@ -67,7 +90,7 @@ export interface LiveBackgroundTaskState {
    * can compute which tasks the push removed.
    */
   applyPush: (
-    event: ActivityLiveBgTasksChangedEvent,
+    event: LiveBgTasksPush,
   ) => LiveBackgroundTaskChatEntry | undefined;
   /**
    * Pull main's snapshot for one worktree and merge it with every push that
@@ -78,7 +101,7 @@ export interface LiveBackgroundTaskState {
   refreshWorktree: (
     projectId: string,
     worktreeId: string,
-  ) => Promise<ActivityLiveBgTasksResponse | null>;
+  ) => Promise<LiveBgTasksRead | null>;
   /**
    * Pull the snapshot of every target not yet hydrated, joining pulls already
    * in flight. Resolves once each has finished, successfully or not; never
@@ -154,11 +177,20 @@ function recordsShallowEqual(
   );
 }
 
-/** Pushes received while a worktree pull is in flight, per worktree. */
-const pendingPushBuffers = new Map<
-  string,
-  Set<ActivityLiveBgTasksChangedEvent[]>
->();
+/**
+ * Pushes received while a worktree pull is in flight, per worktree: the
+ * latest per chat, since a push is the chat's whole state.
+ */
+const pendingPushBuffers = new Map<string, Set<Map<string, LiveBgTasksPush>>>();
+
+/** As many of a paired task's chats as one of its replies may carry. */
+const PAIRED_CHATS_PER_WORKTREE = 200;
+
+/** And as many live tasks across them, so what it holds here stays bounded. */
+const PAIRED_TASKS_PER_WORKTREE = 1_000;
+
+/** Paired reads whose pushes outgrew that bound while they were out. */
+const overflowedBuffers = new WeakSet<Map<string, LiveBgTasksPush>>();
 
 /** `ensureWorktreesHydrated` pulls in flight, per worktree. */
 const hydrationsInFlight = new Map<string, Promise<unknown>>();
@@ -174,6 +206,21 @@ function tasksBlockClose(
 ): boolean {
   return (
     liveTasks?.some((task) => isCloseBlockingTaskType(task.taskType)) === true
+  );
+}
+
+/**
+ * Whether this computer's close guards count the entry. A paired task's work
+ * runs on its own computer, which closing anything here never stops
+ * (CAN-7777).
+ */
+function entryBlocksClose(
+  entry: LiveBackgroundTaskChatEntry | undefined,
+): boolean {
+  return (
+    entry !== undefined &&
+    !isPairedComputerId(entry.projectId) &&
+    tasksBlockClose(entry.liveTasks)
   );
 }
 
@@ -206,15 +253,53 @@ export function subscribeChatProviderWorkSettled(
   };
 }
 
+type PairedLiveTaskSource = (scope: {
+  projectId: string;
+  worktreeId: string;
+}) => Promise<LiveBgTasksRead>;
+
+let pairedLiveTaskSource: PairedLiveTaskSource | null = null;
+
+/** The paired chat backend's reader, a seam as the push handler is. */
+export function setPairedLiveTaskSource(
+  source: PairedLiveTaskSource | null,
+): void {
+  pairedLiveTaskSource = source;
+}
+
+/** Whether a paired read's buffer, with this push in, passes its reply's caps. */
+function pairedBufferOverLimit(
+  buffer: ReadonlyMap<string, LiveBgTasksPush>,
+  event: ActivityLiveBgTasksChangedEvent,
+): boolean {
+  if (!buffer.has(event.chatId) && buffer.size >= PAIRED_CHATS_PER_WORKTREE)
+    return true;
+  let tasks = event.liveTasks.length;
+  for (const [chatId, held] of buffer)
+    if (chatId !== event.chatId) tasks += held.liveTasks.length;
+  return tasks > PAIRED_TASKS_PER_WORKTREE;
+}
+
 export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
   (set, get) => ({
     byChat: {},
     hydratedWorktrees: {},
     applyPush: (event): LiveBackgroundTaskChatEntry | undefined => {
+      const paired = isPairedComputerId(event.projectId);
+      // A chat that ended carries no tasks.
+      const buffered =
+        paired && !event.sessionActive ? { ...event, liveTasks: [] } : event;
       pendingPushBuffers
         .get(worktreeKey(event.projectId, event.worktreeId))
         ?.forEach((buffer): void => {
-          buffer.push(event);
+          // A paired read buffers no more chats or tasks than its reply may
+          // carry; past that its reply is dropped, and the pushes stand.
+          if (paired && pairedBufferOverLimit(buffer, buffered)) {
+            overflowedBuffers.add(buffer);
+            buffer.clear();
+          }
+          if (!overflowedBuffers.has(buffer))
+            buffer.set(event.chatId, buffered);
         });
       const key = liveBackgroundTaskKey(
         event.projectId,
@@ -254,18 +339,25 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
     refreshWorktree: async (
       projectId,
       worktreeId,
-    ): Promise<ActivityLiveBgTasksResponse | null> => {
+    ): Promise<LiveBgTasksRead | null> => {
       // main tracks only local chats' background work; a web core chat's
-      // agent tasks come from its own snapshot (CAN-5976), and a paired
-      // computer's ids never go to it (CAN-8042).
-      if (isWebCoreScope(projectId) || isPairedComputerId(projectId))
-        return null;
+      // agent tasks come from its own snapshot (CAN-5976). A paired task's
+      // come from its own computer, never main (CAN-8042, CAN-7777), and
+      // never mark the worktree hydrated, so nothing that trusts hydration
+      // changes for it.
+      if (isWebCoreScope(projectId)) return null;
+      const paired = isPairedComputerId(projectId);
       const activityApi =
         typeof window === 'undefined' ? undefined : window.api?.activity;
-      if (typeof activityApi?.listLiveBgTasks !== 'function') return null;
+      const listLiveBgTasks: PairedLiveTaskSource | null = paired
+        ? pairedLiveTaskSource
+        : typeof activityApi?.listLiveBgTasks === 'function'
+          ? (scope) => activityApi.listLiveBgTasks(scope)
+          : null;
+      if (listLiveBgTasks === null) return null;
 
       const bufferKey = worktreeKey(projectId, worktreeId);
-      const buffer: ActivityLiveBgTasksChangedEvent[] = [];
+      const buffer = new Map<string, LiveBgTasksPush>();
       let buffers = pendingPushBuffers.get(bufferKey);
       if (buffers === undefined) {
         buffers = new Set();
@@ -273,9 +365,9 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
       }
       buffers.add(buffer);
 
-      let snapshot: ActivityLiveBgTasksResponse;
+      let snapshot: LiveBgTasksRead;
       try {
-        snapshot = await activityApi.listLiveBgTasks({ projectId, worktreeId });
+        snapshot = await listLiveBgTasks({ projectId, worktreeId });
       } catch {
         return null;
       } finally {
@@ -283,17 +375,20 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
         if (buffers.size === 0) pendingPushBuffers.delete(bufferKey);
       }
 
+      if (overflowedBuffers.has(buffer)) return null;
+
       // Pushes are absolute and newer than whatever the snapshot saw for
-      // their chat, so replaying them keeps a stale snapshot from winning.
-      const merged = new Map<string, ActivityLiveBgTasksChatState>();
-      for (const [chatId, chatState] of Object.entries(snapshot.chats)) {
-        merged.set(chatId, chatState);
-      }
-      for (const event of buffer) {
+      // their chat, so they win over it, and come first for a cap to keep.
+      const merged = new Map<string, LiveBgTasksChatRead>();
+      for (const event of buffer.values()) {
         merged.set(event.chatId, {
           sessionActive: event.sessionActive,
           liveTasks: event.liveTasks,
+          ...(event.truncated ? { truncated: true } : {}),
         });
+      }
+      for (const [chatId, chatState] of Object.entries(snapshot.chats)) {
+        if (!merged.has(chatId)) merged.set(chatId, chatState);
       }
 
       const previous = get().byChat;
@@ -302,9 +397,25 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
       for (const [key, entry] of Object.entries(previous)) {
         if (!key.startsWith(prefix)) next[key] = entry;
       }
-      const chats: Record<string, ActivityLiveBgTasksChatState> = {};
+      const chats: Record<string, LiveBgTasksChatRead> = {};
+      // A paired reply that was capped, there or here, may be missing chats
+      // that still run (CAN-8846).
+      let truncatedChats = snapshot.truncatedChats === true;
+      let kept = 0;
+      let keptTasks = 0;
       for (const [chatId, chatState] of Array.from(merged.entries())) {
         if (!chatState.sessionActive) continue;
+        // A paired task keeps those bounds once its pushes are merged in too.
+        if (
+          paired &&
+          (kept === PAIRED_CHATS_PER_WORKTREE ||
+            keptTasks + chatState.liveTasks.length > PAIRED_TASKS_PER_WORKTREE)
+        ) {
+          truncatedChats = true;
+          continue;
+        }
+        kept += 1;
+        keptTasks += chatState.liveTasks.length;
         const key = liveBackgroundTaskKey(projectId, worktreeId, chatId);
         const entry = reuseEntry(
           previous[key],
@@ -314,8 +425,16 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
         chats[chatId] = {
           sessionActive: entry.sessionActive,
           liveTasks: [...entry.liveTasks],
+          ...(chatState.truncated ? { truncated: true } : {}),
         };
       }
+      // Reaching its own bounds, too, may have cut a chat (CAN-8846).
+      if (
+        paired &&
+        (kept === PAIRED_CHATS_PER_WORKTREE ||
+          keptTasks === PAIRED_TASKS_PER_WORKTREE)
+      )
+        truncatedChats = true;
       const settled: LiveBackgroundTaskChatTarget[] = [];
       for (const [key, entry] of Object.entries(previous)) {
         if (
@@ -331,7 +450,7 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
         }
       }
       const hydratedWorktrees = get().hydratedWorktrees;
-      const alreadyHydrated = hydratedWorktrees[bufferKey] === true;
+      const alreadyHydrated = paired || hydratedWorktrees[bufferKey] === true;
       const byChatChanged = !recordsShallowEqual(previous, next);
       if (byChatChanged || !alreadyHydrated) {
         set({
@@ -344,7 +463,7 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
         });
       }
       notifySettled(settled);
-      return { chats };
+      return { chats, ...(truncatedChats ? { truncatedChats: true } : {}) };
     },
     ensureWorktreesHydrated: async (targets): Promise<void> => {
       const pulls: Promise<unknown>[] = [];
@@ -405,9 +524,18 @@ export function selectChatProviderBlocksClose(
   worktreeId: string,
   chatId: string,
 ): boolean {
-  return tasksBlockClose(
-    state.byChat[liveBackgroundTaskKey(projectId, worktreeId, chatId)]
-      ?.liveTasks,
+  return entryBlocksClose(
+    state.byChat[liveBackgroundTaskKey(projectId, worktreeId, chatId)],
+  );
+}
+
+/** The same, by the chat tab's id alone, for its tab glyph and close button. */
+export function selectChatTabProviderBlocksClose(
+  state: Pick<LiveBackgroundTaskState, 'byChat'>,
+  chatId: string,
+): boolean {
+  return Object.values(state.byChat).some(
+    (entry) => entry.chatId === chatId && entryBlocksClose(entry),
   );
 }
 
@@ -450,7 +578,7 @@ export function selectWorktreeProviderBlocksClose(
     (entry) =>
       entry.projectId === projectId &&
       entry.worktreeId === worktreeId &&
-      tasksBlockClose(entry.liveTasks),
+      entryBlocksClose(entry),
   );
 }
 
@@ -474,8 +602,7 @@ export function selectWorkspaceProviderBlocksClose(
   projectId: string,
 ): boolean {
   return Object.values(state.byChat).some(
-    (entry) =>
-      entry.projectId === projectId && tasksBlockClose(entry.liveTasks),
+    (entry) => entry.projectId === projectId && entryBlocksClose(entry),
   );
 }
 
@@ -515,6 +642,37 @@ export function setLiveBackgroundTaskPushHandler(
   pushHandler = handler;
 }
 
+/** Whether a paired push would take its task past those bounds (CAN-7777). */
+function pairedChatOverLimit(event: ActivityLiveBgTasksChangedEvent): boolean {
+  if (!event.sessionActive || !isPairedComputerId(event.projectId))
+    return false;
+  const { byChat } = useLiveBackgroundTaskStore.getState();
+  const prefix = `${worktreeKey(event.projectId, event.worktreeId)}/`;
+  const own = `${prefix}${event.chatId}`;
+  let chats = 0;
+  let tasks = event.liveTasks.length;
+  for (const [key, entry] of Object.entries(byChat)) {
+    if (!key.startsWith(prefix) || key === own) continue;
+    chats += 1;
+    tasks += entry.liveTasks.length;
+  }
+  return (
+    (byChat[own] === undefined && chats >= PAIRED_CHATS_PER_WORKTREE) ||
+    tasks > PAIRED_TASKS_PER_WORKTREE
+  );
+}
+
+/** Applies one push, from main or a paired computer, and hands it on. */
+export function deliverLiveBackgroundTaskPush(event: LiveBgTasksPush): void {
+  if (pairedChatOverLimit(event)) return;
+  const previous = useLiveBackgroundTaskStore.getState().applyPush(event);
+  try {
+    pushHandler?.(previous, event);
+  } catch {
+    // The mirror stays correct even if a consumer fails.
+  }
+}
+
 let disposeInitialization: (() => void) | null = null;
 
 /**
@@ -534,12 +692,7 @@ export function initializeLiveBackgroundTaskStore(): () => void {
   let disposed = false;
   const unsubscribe = api.onLiveBgTasksChanged((event): void => {
     if (disposed) return;
-    const previous = useLiveBackgroundTaskStore.getState().applyPush(event);
-    try {
-      pushHandler?.(previous, event);
-    } catch {
-      // The mirror stays correct even if a consumer fails.
-    }
+    deliverLiveBackgroundTaskPush(event);
   });
 
   const dispose = (): void => {
@@ -567,3 +720,16 @@ export function resetLiveBackgroundTaskStoreForTests(): void {
   settledListeners.clear();
   useLiveBackgroundTaskStore.setState({ byChat: {}, hydratedWorktrees: {} });
 }
+
+// A paired computer's live tasks leave with its pairing or account (CAN-7777).
+registerPairedTeardown('live background tasks', (drops) => {
+  // Its reads still out write nothing when they land; later reads do.
+  for (const [key, buffers] of pendingPushBuffers)
+    if (drops(key)) buffers.forEach((buffer) => overflowedBuffers.add(buffer));
+  const { byChat } = useLiveBackgroundTaskStore.getState();
+  const kept = Object.fromEntries(
+    Object.entries(byChat).filter(([, entry]) => !drops(entry.projectId)),
+  );
+  if (Object.keys(kept).length !== Object.keys(byChat).length)
+    useLiveBackgroundTaskStore.setState({ byChat: kept });
+});

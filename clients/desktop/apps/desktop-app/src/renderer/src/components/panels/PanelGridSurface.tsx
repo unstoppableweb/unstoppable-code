@@ -97,8 +97,10 @@ import {
 } from '@/stores/chat/chat-prefetch';
 import { useChatStore } from '@/stores/chatStore';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { botIdForProjectId } from '@canopy/protocol/chat-targets';
-import { botScopeAdmitsNewChats } from '@/lib/bots/bot-workspace';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import { useNavigationMode } from '@/stores/navigationModeStore';
 import { isLocalFileActionAvailable } from '@/lib/file-reveal';
 import { createChatTabHoverCardRenderer } from '@/lib/panels/chat-tab-preview';
@@ -344,11 +346,15 @@ export function PanelGridSurface({
   // whole task, so a scope that can't close it keeps its tab. A task on
   // another computer creates chats there once that computer announces it
   // (CAN-8567), but never renames or closes them here. A Bot's Primary
-  // scope, the Orchestrator's included, holds only its Primary chat
-  // (CAN-7376, BOTS-20).
+  // scope, the Orchestrator's included, takes chat tabs beside its Primary
+  // while the Bots experiment is on, as main admits them
+  // (`assertBotChatScope`, owner decision 2026-12-03); the Primary stays
+  // kept below.
+  const botsExperimentOn = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const isBotProject = botIdForProjectId(projectId) !== null;
   const canCreateChatTab =
     scopeCapabilities.chatTabCreation !== false &&
-    botScopeAdmitsNewChats(projectId, worktreeId);
+    (botsExperimentOn || !isBotProject || worktreeId !== BOT_PRIMARY_SCOPE_ID);
   const canManageChatTabs =
     canCreateChatTab && scopeCapabilities.chatTabManagement !== false;
   const rootChatTabKept = scopeCapabilities.chatRootTabLifecycle !== true;
@@ -371,20 +377,28 @@ export function PanelGridSurface({
   // A Bot's Primary tab, the Orchestrator's included (BOTS-20), has no close
   // button and cannot be dragged (BOTS-09, 02-product-and-ux.md › Bot
   // workspace); main refuses closing or moving it either way.
-  const keepsBotPrimaryTab =
-    useLabsExperimentEnabled(BOTS_EXPERIMENT_ID) &&
-    botIdForProjectId(projectId) !== null;
-  const isBotPrimaryChatPanel = useCallback(
-    (tab: PanelTabModel): boolean =>
+  const keepsBotPrimaryTab = botsExperimentOn && isBotProject;
+  const isBotPrimaryChatTab = useCallback(
+    (chatTabId: string | undefined): boolean =>
       keepsBotPrimaryTab &&
-      tab.kind === 'chat' &&
+      chatTabId !== undefined &&
       useChatStore
         .getState()
         .worktreeChats[
           `${projectId}/${worktreeId}`
-        ]?.tabs.find((chatTab) => chatTab.id === tab.instance?.chatTabId)
-        ?.role === 'primary',
+        ]?.tabs.find((chatTab) => chatTab.id === chatTabId)?.role === 'primary',
     [keepsBotPrimaryTab, projectId, worktreeId],
+  );
+  const isBotPrimaryChatPanel = useCallback(
+    (tab: PanelTabModel): boolean =>
+      tab.kind === 'chat' && isBotPrimaryChatTab(tab.instance?.chatTabId),
+    [isBotPrimaryChatTab],
+  );
+  // The chat tabs a person adds beside a Bot's Primary rename; the Primary
+  // keeps its name (BOTS-09).
+  const isRenamableChatTab = useCallback(
+    (chatTabId: string): boolean => !isBotPrimaryChatTab(chatTabId),
+    [isBotPrimaryChatTab],
   );
   const withBotPrimaryTabKept = useCallback(
     (
@@ -723,6 +737,7 @@ export function PanelGridSurface({
   const openChatTabRename = chatTabRename.open;
   const handleRenameChat = useCallback(
     (chatTabId: string, ownerDocument?: Document): void => {
+      if (!isRenamableChatTab(chatTabId)) return;
       openChatTabRename({
         projectId,
         worktreeId,
@@ -730,7 +745,7 @@ export function PanelGridSurface({
         ...(ownerDocument ? { ownerDocument } : {}),
       });
     },
-    [openChatTabRename, projectId, worktreeId],
+    [isRenamableChatTab, openChatTabRename, projectId, worktreeId],
   );
 
   const chatReadState = useChatReadStateServices({ projectId, worktreeId });
@@ -957,6 +972,8 @@ export function PanelGridSurface({
           : undefined,
       onRenameChat:
         readOnly || !canManageChatTabs ? undefined : handleRenameChat,
+      // A Bot's Primary keeps its name; the chat tabs beside it rename.
+      canRenameChat: keepsBotPrimaryTab ? isRenamableChatTab : undefined,
       onRenameTerminal:
         readOnly || scopeCapabilities.terminalRename !== true
           ? undefined
@@ -1028,6 +1045,7 @@ export function PanelGridSurface({
       handleAddChatTab,
       handleExportSession,
       handleRenameChat,
+      isRenamableChatTab,
       openTerminalRename,
       scopeCapabilities.chatSessionTransfer,
       scopeCapabilities.terminalRename,

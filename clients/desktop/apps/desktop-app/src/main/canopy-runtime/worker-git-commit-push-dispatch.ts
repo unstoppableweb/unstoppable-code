@@ -8,7 +8,14 @@ import {
   getHeadCommitSha,
   getCurrentBranch,
 } from '../lib/git';
-import { pushBranchWithAuthFailure } from '../lib/github-push';
+import {
+  pushBranchWithAuthFailure,
+  withGitHubPushAuthFailure,
+} from '../lib/github-push';
+import {
+  GitHubTokenLockedError,
+  isLockedVaultRefusal,
+} from '../lib/github-push-auth-failure';
 import { syncScope, type GitSyncRepository } from './worker-git-sync-dispatch';
 import {
   commitForLegacyIpc,
@@ -120,19 +127,24 @@ export async function pushWorktreeRepository(
     branch,
   );
   try {
-    await dispatcher.instruction(
-      'worker.git.push',
-      {
-        scope,
-        remote: 'origin',
-        branch,
-        expectedLocalHeadSha,
-        expectedRemoteHeadSha,
-        setUpstream: true,
-      },
-      options(caller),
+    // CAN-4731: a daemon push answers an auth failure as a typed gitFailure
+    // only, so it is classified here; an in-process one keeps its own cause.
+    await withGitHubPushAuthFailure(entry.repoPath, () =>
+      dispatcher.instruction(
+        'worker.git.push',
+        {
+          scope,
+          remote: 'origin',
+          branch,
+          expectedLocalHeadSha,
+          expectedRemoteHeadSha,
+          setUpstream: true,
+        },
+        options(caller),
+      ),
     );
   } catch (error) {
+    if (isLockedVaultRefusal(error)) throw new GitHubTokenLockedError(error);
     throw hostError(error);
   }
 }

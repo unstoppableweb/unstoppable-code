@@ -42,6 +42,7 @@ import { resolveProjectReferenceRepoPath } from '../lib/project-reference-repo';
 import { validateId } from '../lib/validation';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { activeLocalGitMutationDispatcher } from './worker-git-local-mutations-dispatch';
 
 /** An add's options; a mode dispatches as revision 2 (CAN-4097 L5-1). */
 type WorktreeAddOptions = Pick<
@@ -130,21 +131,26 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
     servesAddRevision: true,
     resolve: async (scope, _context, operation) => {
-      try {
+      const validate = (check: () => void): void => {
+        try {
+          check();
+        } catch (error) {
+          throw new WorkerGitScopeError(
+            'invalid',
+            'The worktree scope identifiers are invalid.',
+            error,
+          );
+        }
+      };
+      validate(() => {
         validateId(scope.workspaceId, 'workspaceId');
         if (scope.worktreeId !== undefined)
           validateId(scope.worktreeId, 'worktreeId');
-        if (scope.repoId !== undefined && scope.repoId !== '__workspace_root__')
-          validateId(scope.repoId, 'repoId');
-      } catch (error) {
-        throw new WorkerGitScopeError(
-          'invalid',
-          'The worktree scope identifiers are invalid.',
-          error,
-        );
-      }
+      });
       // W5 additions/removals can precede record publication. Only the admitted
       // command's trusted projection bridges that gap; paths never cross the wire.
+      // Its repository id names no path: worktree create admits a historical
+      // member id outside the id charset, as its direct add did.
       const captured = projections.getStore();
       if (
         captured?.active &&
@@ -153,6 +159,10 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
         scope.repoId === captured.scope.repoId
       )
         return port(captured.repoPath, captured.worktreePath);
+      validate(() => {
+        if (scope.repoId !== undefined && scope.repoId !== '__workspace_root__')
+          validateId(scope.repoId, 'repoId');
+      });
       const scopedWorktreeId = scope.worktreeId;
       if (
         operation === 'remove' &&
@@ -220,6 +230,107 @@ async function worktreeIdForCheckoutName(
   const [row] = rows;
   return rows.length === 1 && row ? worktreeIdOfRow(row) : checkoutName;
 }
+/**
+ * Runs one instruction under its trusted projection. A native Git error from
+ * another realm is still the helper's own, so callers keep it.
+ */
+async function runProjected<T>(
+  projection: Omit<Projection, 'active'>,
+  instruction: () => Promise<T>,
+): Promise<T> {
+  const captured = { ...projection, active: true };
+  try {
+    return await projections.run(captured, instruction);
+  } catch (error) {
+    if (
+      error instanceof CanopyOperationError &&
+      (error.runtimeCause instanceof Error ||
+        types.isNativeError(error.runtimeCause))
+    )
+      throw error.runtimeCause;
+    throw error;
+  } finally {
+    captured.active = false;
+  }
+}
+/** `worker.git.worktree.add`; a mode dispatches as revision 2. */
+async function dispatchAdd(
+  runtime: Pick<DesktopCanopyDispatcher, 'instruction'>,
+  caller: CanopyCallerDescriptor,
+  scope: WorkerGitCheckoutScope,
+  branch: string,
+  add: WorktreeAddOptions,
+): Promise<string> {
+  return (
+    await runtime.instruction(
+      'worker.git.worktree.add',
+      {
+        scope,
+        branch,
+        ...add,
+        ...(add.startPoint === undefined &&
+        add.trackingRef === undefined &&
+        add.existingBranch === undefined
+          ? {}
+          : { revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION }),
+      },
+      { caller: { ...caller, grants: [WORKER_GIT_GRANTS.worktreeWrite] } },
+    )
+  ).branch;
+}
+
+/** One checkout worktree create adds: its scope and the host's own paths. */
+export interface CreatedWorktreeCheckout {
+  readonly scope: WorkerGitCheckoutScope;
+  readonly repoPath: string;
+  readonly worktreePath: string;
+}
+const createCaller: CanopyCallerDescriptor = {
+  principalId: 'core',
+  clientInstanceId: 'desktop-core-git',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [WORKER_GIT_GRANTS.worktreeWrite],
+};
+/**
+ * Worktree create's `git worktree add` (CAN-4097 L5-2a), dispatched as core
+ * with the paths create computed as its projection, so neither a config
+ * re-read nor a path on the wire can change what Git runs in. An empty
+ * tracking ref is no tracking ref, as the direct helpers took it.
+ */
+export function addCreatedWorktree(
+  checkout: CreatedWorktreeCheckout,
+  branch: string,
+  options: {
+    readonly mode?: WorkerGitWorktreeAddMode;
+    readonly backgroundPriority?: boolean;
+  } = {},
+): Promise<string> {
+  const { mode, backgroundPriority } = options;
+  const add: WorktreeAddOptions = {
+    ...(backgroundPriority === undefined ? {} : { backgroundPriority }),
+    ...(mode === undefined
+      ? {}
+      : mode.kind === 'existingBranch'
+        ? {
+            existingBranch:
+              mode.namespace === undefined ? {} : { namespace: mode.namespace },
+          }
+        : {
+            startPoint: mode.startPoint,
+            ...(mode.trackingRef ? { trackingRef: mode.trackingRef } : {}),
+          }),
+  };
+  return runProjected(checkout, () =>
+    dispatchAdd(
+      activeLocalGitMutationDispatcher(),
+      createCaller,
+      checkout.scope,
+      branch,
+      add,
+    ),
+  );
+}
 export function sourceChangeGit(
   workspaceId: string,
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
@@ -258,31 +369,6 @@ export function sourceChangeGit(
       ...(repoId === undefined ? {} : { repoId }),
     };
   };
-  const run = async <T>(
-    projection: Omit<Projection, 'active'>,
-    instruction: (
-      runtime: Pick<DesktopCanopyDispatcher, 'instruction'>,
-      scope: Scope,
-    ) => Promise<T>,
-  ): Promise<T> => {
-    const captured = { ...projection, active: true };
-    try {
-      return await projections.run(captured, () =>
-        instruction(dispatcher, captured.scope),
-      );
-    } catch (error) {
-      // A native Git error from another realm is still the helper's own.
-      if (
-        error instanceof CanopyOperationError &&
-        (error.runtimeCause instanceof Error ||
-          types.isNativeError(error.runtimeCause))
-      )
-        throw error.runtimeCause;
-      throw error;
-    } finally {
-      captured.active = false;
-    }
-  };
   // Only this command's own calls hold the worktree grant (CAN-7197).
   const options = {
     caller: { ...caller, grants: [WORKER_GIT_GRANTS.worktreeWrite] },
@@ -294,25 +380,8 @@ export function sourceChangeGit(
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
       });
-      return run(
-        { scope, repoPath, worktreePath },
-        async (runtime) =>
-          (
-            await runtime.instruction(
-              'worker.git.worktree.add',
-              {
-                scope,
-                branch,
-                ...add,
-                ...(add.startPoint === undefined &&
-                add.trackingRef === undefined &&
-                add.existingBranch === undefined
-                  ? {}
-                  : { revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION }),
-              },
-              options,
-            )
-          ).branch,
+      return runProjected({ scope, repoPath, worktreePath }, () =>
+        dispatchAdd(dispatcher, caller, scope, branch, add),
       );
     },
     removeWorktree: async (repoPath, worktreePath) => {
@@ -321,8 +390,12 @@ export function sourceChangeGit(
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
       });
-      await run({ scope, repoPath, worktreePath }, (runtime) =>
-        runtime.instruction('worker.git.worktree.remove', { scope }, options),
+      await runProjected({ scope, repoPath, worktreePath }, () =>
+        dispatcher.instruction(
+          'worker.git.worktree.remove',
+          { scope },
+          options,
+        ),
       );
     },
     bestEffortPruneWorktrees: (repoPath, context) => {
@@ -333,8 +406,12 @@ export function sourceChangeGit(
             'unsupported',
             'The cleanup repository was not admitted.',
           );
-        await run({ scope, repoPath }, (runtime) =>
-          runtime.instruction('worker.git.worktree.prune', { scope }, options),
+        await runProjected({ scope, repoPath }, () =>
+          dispatcher.instruction(
+            'worker.git.worktree.prune',
+            { scope },
+            options,
+          ),
         );
       };
       void prune().catch((error: unknown) => {

@@ -1,6 +1,9 @@
+import { useRemovalArchiveImpact } from '@/lib/archive-schedule-warning';
+import { openAffectedWorkflow } from '@/lib/open-affected-workflow';
 import type { JSX } from 'react';
 import {
   ConfirmDialog,
+  ArchiveScheduleWarning,
   workEntryRowTestId,
   type WorkEntryRowPinnedSurface,
 } from '@canopy/ui-shared/components';
@@ -11,6 +14,8 @@ import {
 } from '@canopy/ui-app/sidebar';
 
 export interface WorkEntryRemovalConfirmDialogProps {
+  readonly projectId: string;
+  readonly entryId: string;
   readonly mode: WorkEntryRemovalMode;
   /** The chat's title, named in the question (masked in session replay). */
   readonly entryTitle: string;
@@ -36,6 +41,8 @@ export interface WorkEntryRemovalConfirmDialogProps {
  * Chats rows and the App Advisor nav, in the shared confirmation shape.
  */
 export function WorkEntryRemovalConfirmDialog({
+  projectId,
+  entryId,
   mode,
   entryTitle,
   retentionDays,
@@ -47,6 +54,8 @@ export function WorkEntryRemovalConfirmDialog({
   onCancel,
   onConfirm,
 }: WorkEntryRemovalConfirmDialogProps): JSX.Element {
+  const impact = useRemovalArchiveImpact(projectId, entryId);
+  const affected = impact.schedules.length > 0;
   const labels = getWorkEntryRemovalLabels(mode, retentionDays);
   return (
     <ConfirmDialog
@@ -58,11 +67,20 @@ export function WorkEntryRemovalConfirmDialog({
         </>
       }
       message={labels.dialogBody}
-      confirmLabel={labels.dialogConfirmLabel}
+      confirmLabel={
+        affected
+          ? mode === 'archive'
+            ? 'Archive anyway'
+            : 'Delete anyway'
+          : labels.dialogConfirmLabel
+      }
+      focusCancel={affected}
       busyLabel={mode === 'archive' ? 'Archiving…' : 'Deleting…'}
       busy={busy}
       destructive={labels.dialogDestructive}
-      confirmDisabled={confirmDisabled || blockedReason !== undefined}
+      confirmDisabled={
+        confirmDisabled || blockedReason !== undefined || impact.checking
+      }
       onConfirm={onConfirm}
       onCancel={onCancel}
       // `blockedReason` is a precondition that disables Confirm, not a failure.
@@ -74,6 +92,18 @@ export function WorkEntryRemovalConfirmDialog({
         '-confirm-delete',
         pinnedSurface,
       )}
-    />
+    >
+      {affected && (
+        <ArchiveScheduleWarning
+          schedules={impact.schedules}
+          scope="task"
+          action={mode}
+          onOpenWorkflow={(schedule) => {
+            onCancel();
+            openAffectedWorkflow(schedule);
+          }}
+        />
+      )}
+    </ConfirmDialog>
   );
 }

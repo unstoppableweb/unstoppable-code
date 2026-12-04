@@ -10,6 +10,7 @@ import {
   type CanopyFramedConnectionOptions,
 } from '@canopy/core-transport';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
+import type { CanopyConnectionPeer } from '@canopy/core-transport/types';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
@@ -58,6 +59,7 @@ import {
   type CanopyObligationRegistry,
 } from './leases';
 import type { CanopyOwnerProofVerifier } from './owner-proof';
+import type { CanopyOwnerHandover } from './owner-handover';
 import { createCanopyLeaseRegistrations } from './registrations';
 import {
   CANOPY_DEFAULT_MAX_CHANNELS_PER_LEASE,
@@ -69,6 +71,7 @@ import {
 const INITIALIZE = 'core.runtime.initialize';
 const HEALTH = 'core.runtime.health.get';
 const MANIFEST = 'core.runtime.manifest.get';
+const CLAIM_OWNER = 'core.runtime.claimOwner';
 const LEASE_GRANT = 'core.client.manage';
 const RUNTIME_READ_GRANT = 'core.runtime.read';
 const LEASE_OPERATIONS = [
@@ -145,6 +148,10 @@ export interface CanopyDaemonControlPlaneOptions {
   ) => CanopyCallerDescriptor;
   /** Admits owner connections; without it every owner proof is refused (CAN-5771). */
   readonly ownerProof?: CanopyOwnerProofVerifier;
+  /** Lets a same-user reopened desktop take over from a dead owner (CAN-6986). */
+  readonly ownerHandover?: CanopyOwnerHandover;
+  /** Reads an accepted local socket's kernel peer credentials (CAN-6986). */
+  readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
   /** The dispatch tag principal of a connection's calls; undefined keeps the caller's own. */
   readonly dispatchTagPrincipalFor?: (
     connection: CanopyControlConnectionIdentity,
@@ -243,6 +250,7 @@ type CanopyControlServingOptions = Pick<
   | 'operations'
   | 'callerFor'
   | 'ownerProof'
+  | 'ownerHandover'
   | 'dispatchTagPrincipalFor'
   | 'windowTickets'
   | 'operationsFor'
@@ -310,6 +318,20 @@ function platformStreamDuplex(stream: PlatformByteStream): Duplex {
   });
 }
 
+/** The kernel's peer credentials for an accepted local socket, or null. */
+function streamPeer(
+  stream: PlatformByteStream,
+  read: (fd: number) => CanopyConnectionPeer | null,
+): CanopyConnectionPeer | null {
+  const fd = stream.descriptor?.();
+  if (fd === undefined) return null;
+  try {
+    return read(fd);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Accepts every stream from `listener` and runs the D3 server handshake on
  * it. Only authenticated connections reach `onConnection`; a failed
@@ -320,6 +342,7 @@ export function acceptCanopyFramedConnections(options: {
   readonly auth: CanopyFramedAuthOptions;
   readonly connection?: CanopyControlPlaneConnectionOptions;
   readonly onConnection: (connection: CanopyFramedConnection) => void;
+  readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
 }): { readonly done: Promise<void> } {
   const accept = async (stream: PlatformByteStream): Promise<void> => {
     const duplex = platformStreamDuplex(stream);
@@ -330,6 +353,9 @@ export function acceptCanopyFramedConnections(options: {
           ...options.connection,
           role: 'server',
           auth: options.auth,
+          ...(options.socketPeer && {
+            peer: streamPeer(stream, options.socketPeer),
+          }),
         }),
       );
     } catch {
@@ -766,6 +792,9 @@ function serveControlConnection(
           ...(caller.grants.includes(LEASE_GRANT)
             ? [...LEASE_OPERATIONS, UNSUBSCRIBE].filter(permitted)
             : []),
+          ...(options.ownerHandover && !owner && windowIdentity === null
+            ? [CLAIM_OWNER]
+            : []),
         ],
         events: [],
         streams: reachable
@@ -1035,6 +1064,7 @@ function serveControlConnection(
       method !== INITIALIZE &&
       method !== UNSUBSCRIBE &&
       !leaseMethod &&
+      method !== CLAIM_OWNER &&
       !kind
     )
       return send({
@@ -1058,6 +1088,11 @@ function serveControlConnection(
           return;
         }
         owner = true;
+        const swapped = options.ownerHandover?.onSwap(() =>
+          connection.close(OWNER_REFUSED),
+        );
+        if (swapped)
+          connection.signal.addEventListener('abort', swapped, { once: true });
       }
       // A failed peer proof is not an error: the connection stays ordinary.
       const peerClaim = desktopPeerProofOf(request.params);
@@ -1116,6 +1151,15 @@ function serveControlConnection(
           retry: { kind: 'never' },
         });
       if (!advertised.has(method)) throw canopyPermissionDeniedError();
+      if (method === CLAIM_OWNER && options.ownerHandover)
+        return await send({
+          jsonrpc: '2.0',
+          id,
+          result: await options.ownerHandover.claim({
+            peer: connection.peer,
+            secret: request.params.secret,
+          }),
+        });
       if (leaseMethod)
         return await send({
           jsonrpc: '2.0',
@@ -1245,6 +1289,7 @@ export function serveCanopyDaemonControlPlane(
     auth: options.binding.auth,
     connection: options.connection,
     onConnection: serving.serve,
+    ...(options.socketPeer && { socketPeer: options.socketPeer }),
   }).done.catch(() => {
     if (!closed) options.onAcceptFailed?.();
   });

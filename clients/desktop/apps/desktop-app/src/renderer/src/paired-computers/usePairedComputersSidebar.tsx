@@ -17,6 +17,7 @@ import { SidebarComputerStatusRow } from '@canopy/ui-app/sidebar';
 import { RowComputerMarker } from '@canopy/ui-shared/components';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { usePairedComputersApi } from '@/stores/oneWindowStore';
+import { isPairedSessionEnded } from '@/stores/chat/paired-computer';
 import {
   pairedComputerAddress,
   useRemoteControlStore,
@@ -57,7 +58,9 @@ export function usePairedComputersSidebarFollower(): void {
     useState<PairedComputersSidebarFollower | null>(null);
   useEffect(() => {
     if (!sharedSidebarEnabled || api === null) return undefined;
-    const next = new PairedComputersSidebarFollower(api, reportClientAppError);
+    const next = new PairedComputersSidebarFollower(api, reportClientAppError, {
+      isSessionEnded: isPairedSessionEnded,
+    });
     setFollower(next);
     return (): void => {
       next.dispose();

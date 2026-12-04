@@ -8,6 +8,7 @@ import {
   approvalPolicyWorkspaceId,
   isPathCaseInsensitiveAt,
   protectedApprovalFileWritePaths,
+  protectedApprovalWriteOnlyPaths,
   readGlobalApprovalRuleTier,
   readWorkspaceApprovalRuleTier,
   resolveExistingAncestorPath,
@@ -57,6 +58,8 @@ export interface EffectiveApprovalPolicy {
   pathCaseInsensitive: boolean;
   rules: readonly EffectiveApprovalRule[];
   protectedFileWritePaths: readonly string[];
+  /** The files it asks before writing but lets agents read. */
+  protectedFileWriteOnlyPaths: readonly string[];
 }
 
 function effectiveRule(
@@ -154,12 +157,14 @@ export async function effectiveApprovalPolicy(
   const workspaceRoot = source.workspaceRoot;
   if (!workspaceRoot) return undefined;
   const workspaceId = approvalPolicyWorkspaceId(source);
-  const [root, workspaceTier, globalTier, protectedPaths] = await Promise.all([
-    resolveExistingAncestorPath(workspaceRoot, workspaceRoot),
-    readWorkspaceApprovalRuleTier(workspaceId),
-    readGlobalApprovalRuleTier(),
-    protectedApprovalFileWritePaths(workspaceId, workspaceRoot),
-  ]);
+  const [root, workspaceTier, globalTier, protectedPaths, writeOnlyPaths] =
+    await Promise.all([
+      resolveExistingAncestorPath(workspaceRoot, workspaceRoot),
+      readWorkspaceApprovalRuleTier(workspaceId),
+      readGlobalApprovalRuleTier(),
+      protectedApprovalFileWritePaths(workspaceId, workspaceRoot),
+      protectedApprovalWriteOnlyPaths(workspaceId, workspaceRoot),
+    ]);
   if (!root || workspaceTier.unreadable || globalTier.unreadable) {
     return undefined;
   }
@@ -183,11 +188,18 @@ export async function effectiveApprovalPolicy(
     if (resolved === null) return undefined;
     protectedFileWritePaths.push(resolved);
   }
+  const protectedFileWriteOnlyPaths: string[] = [];
+  for (const path of writeOnlyPaths) {
+    const resolved = resolveFileRulePath(path, root, caseInsensitive);
+    if (resolved === null) return undefined;
+    protectedFileWriteOnlyPaths.push(resolved);
+  }
   return {
     mode: source.mode,
     root,
     pathCaseInsensitive: caseInsensitive,
     rules,
     protectedFileWritePaths,
+    protectedFileWriteOnlyPaths,
   };
 }

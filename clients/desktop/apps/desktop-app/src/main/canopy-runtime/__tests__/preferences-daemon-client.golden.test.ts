@@ -64,6 +64,7 @@ import {
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import type * as PreferencesStoreModule from '../../lib/preferences-store';
 import { PreferenceOutboxInUseError } from '../../lib/preference-outbox';
+import { broadcastPreferencesChanged } from '../../lib/preferences-broadcast';
 import { createElectronDaemonHealth } from '../electron-daemon-health';
 import { getUsageDataPolicy } from '../../lib/usage-data-policy';
 import {
@@ -77,6 +78,10 @@ import {
   type PreferencesDocumentOwnerClient,
   type PreferencesDocumentSessionClient,
 } from '../daemon-preferences-route';
+import {
+  CanopyOperationError,
+  translateCanopyHandlerError,
+} from '@canopy/core-runtime';
 import { createConfigCommitEvents } from '@canopy/core-runtime/node/preferences/commit-events';
 import {
   createDaemonPreferences,
@@ -90,6 +95,8 @@ import {
 import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage/storage-ownership.generated';
 import type { CanopyHandlerContext } from '@canopy/core-runtime/runtime/types';
 import {
+  CONFIG_DOCUMENT_WRITES_HELD_REASON,
+  CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   ConfigDocumentUpdateParamsSchema,
   CoreConfigCommittedPayloadSchema,
   CoreConfigInvalidatedPayloadSchema,
@@ -120,6 +127,13 @@ jest.mock('../../lib/paths', () => ({
   getPreferencesFilePath: (): string => mockPreferencesFilePath,
   getClientPreferencesFilePath: (): string =>
     `${mockPreferencesFilePath}.client.json`,
+}));
+// What open windows are told, as `preferencesChanged`.
+jest.mock('../../lib/preferences-broadcast', () => ({
+  ...jest.requireActual<Record<string, unknown>>(
+    '../../lib/preferences-broadcast',
+  ),
+  broadcastPreferencesChanged: jest.fn(),
 }));
 
 const USAGE = ['productAnalytics', 'errorReports'] as const;
@@ -261,8 +275,8 @@ type Loss = 'resend' | 'never' | 'restart';
 interface Connection {
   readonly route: PreferencesDocumentRoute;
   readonly calls: string[];
-  lose(kind: Loss, resend?: () => Promise<void>): void;
-  failLegacy(): void;
+  /** `null` stops losing replies. */
+  lose(kind: Loss | null, resend?: () => Promise<void>): void;
   deliver(): void;
 }
 
@@ -272,7 +286,6 @@ function connect(daemon: { current: Daemon }): Connection {
   let delivered = 0;
   let loss: Loss | null = null;
   let onResend: (() => Promise<void>) | null = null;
-  let legacyUnavailable = false;
   const asClientError = async <R>(work: () => Promise<R>): Promise<R> => {
     try {
       return await work();
@@ -301,29 +314,14 @@ function connect(daemon: { current: Daemon }): Connection {
       retry: { kind: lost === 'never' ? 'never' : 'same_idempotency_key' },
     });
   };
+  const session = {};
   const route: PreferencesDocumentRoute = {
     clientInstanceId: DESKTOP,
-    get: () => {
+    session: () => session,
+    get: async () => {
       calls.push('get');
       return asClientError(() =>
         daemon.current.handlers.queries['core.config.document.get'](
-          {},
-          context(DESKTOP),
-        ),
-      );
-    },
-    legacyClientLocal: () => {
-      calls.push('legacyClientLocal');
-      if (legacyUnavailable)
-        return Promise.reject(
-          new CanopyClientError({
-            kind: 'unavailable',
-            message: 'The daemon is not running.',
-            retry: { kind: 'never' },
-          }),
-        );
-      return asClientError(() =>
-        daemon.current.handlers.queries['core.config.legacyClientLocal.get'](
           {},
           context(DESKTOP),
         ),
@@ -357,12 +355,9 @@ function connect(daemon: { current: Daemon }): Connection {
   return {
     route,
     calls,
-    lose(kind: Loss, resend?: () => Promise<void>): void {
+    lose(kind: Loss | null, resend?: () => Promise<void>): void {
       loss = kind;
       onResend = resend ?? null;
-    },
-    failLegacy(): void {
-      legacyUnavailable = true;
     },
     /** Delivers every journaled event not yet delivered, in order. */
     deliver(): void {
@@ -572,7 +567,7 @@ describe('the daemon preferences client against the daemon module (CAN-7986)', (
 
     // An updater's own null is a decision on the document: one read checks it.
     await client.update(() => null, undefined, INTERNAL);
-    expect(connection.calls).toEqual(['get', 'legacyClientLocal']);
+    expect(connection.calls).toEqual(['get']);
 
     // A client-local key never reaches the daemon.
     connection.calls.length = 0;
@@ -749,6 +744,13 @@ describe('the daemon preferences client against the daemon module (CAN-7986)', (
     });
     // The save settled fileAutoSave itself; the foreign commit changes only language.
     expect(applied[1].previous).toEqual({ ...applied[1].next, language: 'fr' });
+    // Asked when it applies, a commit reads the latest document, so one that
+    // waited behind newer saves reverts none of them (CAN-8593).
+    expect(applied[0].latest?.()).toEqual(await client.read('persisted'));
+    expect(applied[0].latest?.()).toMatchObject({
+      language: 'de',
+      fileAutoSave: false,
+    });
     expect(log).toHaveBeenCalledWith(
       'A preferences change from another client could not be applied.',
       expect.any(Error),
@@ -777,9 +779,11 @@ describe('the daemon preferences client against the daemon module (CAN-7986)', (
       'allowed',
     );
 
-    const down = connect(daemon);
-    down.failLegacy();
-    const offline = createClient(down);
+    const reached = connect(daemon);
+    const offline = createClient({
+      ...reached,
+      route: unreachable(reached.route),
+    });
     await expect(offline.readLegacyClientLocal()).resolves.toEqual({
       kind: 'pending',
       served: {},
@@ -788,6 +792,97 @@ describe('the daemon preferences client against the daemon module (CAN-7986)', (
     await expect(offline.readAuthority()).resolves.toMatchObject({
       authority: 'unreadable',
     });
+
+    // A last-good restore the daemon serves before its saves open proves
+    // nothing (CAN-8593): a save is sent for the daemon to hold, never
+    // refused here, and a client-only save answered on it is `unread`, so no
+    // observer takes its consent or approval values as stored.
+    const damaged = freshRoot();
+    writeFileSync(
+      join(damaged, 'preferences.last-good.json'),
+      JSON.stringify({ version: 1, preferences: { language: 'fr' } }),
+    );
+    writeFileSync(join(damaged, 'preferences.json'), '{ damaged');
+    const events = createConfigCommitEvents({ epoch: randomUUID() });
+    const preferences = createDaemonPreferences({
+      dataRoot: damaged,
+      codec,
+      usageDataKeys: USAGE,
+      syncDirectory: () => Promise.resolve('flushed'),
+      ownership: FLIPPED,
+      // As the daemon's latch before saves open: the restore is held.
+      readMayRecover: () => false,
+      hooks: events.hooks,
+      log: { error: jest.fn() },
+    });
+    const holding = connect({
+      current: {
+        handlers: createCoreConfigDocumentHandlers({ preferences, events }),
+        events,
+        preferences,
+        root: damaged,
+      },
+    });
+    const held = createClient(holding);
+    await expect(held.readLegacyClientLocal()).resolves.toMatchObject({
+      kind: 'pending',
+    });
+    expect(held.isRecoveryLatched()).toBe(true);
+    expect(held.holdsSaves()).toBe(true);
+    await expect(held.readAuthority()).resolves.toMatchObject({
+      authority: 'unreadable',
+    });
+    const clientOnly = await held.update(() => null, undefined, {
+      route: 'caller',
+      isClientOnly: () => true,
+    });
+    expect(clientOnly.unread).toBe(true);
+    expect(clientOnly.next).toMatchObject({ language: 'fr' });
+    await held.update(() => ({ language: 'de' }), undefined, INTERNAL);
+    expect(holding.calls).toContain('update');
+  });
+
+  it('announces each new snapshot, keys changed or not, and answers what the daemon acknowledged (CAN-8593)', async () => {
+    const daemon = { current: startDaemon() };
+    const connection = connect(daemon);
+    let emit: (event: PreferencesDocumentEvent) => void = () => undefined;
+    const route: PreferencesDocumentRoute = {
+      ...connection.route,
+      subscribe: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+    };
+    const { preferences } = openPreferences(freshRoot());
+    let announced = 0;
+    const client = createDaemonPreferencesClient<Stored>({
+      route,
+      codec: preferences.codec,
+      onSnapshotChanged: () => {
+        announced += 1;
+      },
+      paths: { document: '/data/preferences.json', lastGood: '/data/lg' },
+      log: { error: jest.fn() },
+    });
+    expect(client.acknowledged()).toBeNull();
+
+    // The first read, never `adopt`ed, is announced; a cached read is not.
+    await client.read('persisted');
+    expect(announced).toBe(1);
+    expect(client.acknowledged()).toMatchObject({ language: 'en' });
+    await client.read('persisted');
+    expect(announced).toBe(1);
+
+    // A resync that changes no key is still announced: its verdict may have.
+    emit({ name: 'resync' });
+    await until(() => announced > 1);
+    expect(announced).toBe(2);
+
+    // An own commit, with the stored values it acknowledged.
+    await client.update(() => ({ language: 'fr' }), undefined, CALLER);
+    expect(announced).toBe(3);
+    expect(client.acknowledged()).toMatchObject({ language: 'fr' });
+    client.dispose();
   });
 });
 
@@ -803,7 +898,7 @@ function unreachable(
         retry: { kind: 'same_request' },
       }),
     );
-  return { ...route, get: down, legacyClientLocal: down };
+  return { ...route, get: down };
 }
 
 /** The daemon document's saved record, edited in place as another writer would. */
@@ -1316,7 +1411,7 @@ describe('the daemon preferences client before it is selected (CAN-7991)', () =>
       { route: 'internal', isClientOnly: () => false },
     );
     expect(seen).toEqual(['en', 'fr']);
-    expect(connection.calls).toEqual(['get', 'legacyClientLocal', 'update']);
+    expect(connection.calls).toEqual(['get', 'update']);
     expect(change.unread).toBeUndefined();
     const local = inProcess();
     await local.foreign({ language: 'fr' });
@@ -1477,6 +1572,20 @@ describe('the daemon preferences client before it is selected (CAN-7991)', () =>
 });
 
 describe('the daemon preferences client in the app, inside the outbox (CAN-8235)', () => {
+  // Each case builds a port of its own over its daemon's root, beside the
+  // store's port, which the store's hooks reach (`arePreferencesUnconfirmed`)
+  // and which claims the outbox under the path it is first built over. Built
+  // here over a root of its own, it never holds a case's outbox, whichever
+  // case runs first or alone.
+  beforeAll(() => {
+    mockPreferencesFilePath = join(freshRoot(), 'preferences.json');
+    jest
+      .requireActual<
+        typeof PreferencesStoreModule
+      >('../../lib/preferences-store')
+      .arePreferencesUnconfirmed();
+  });
+
   /**
    * Main's session getters, as `electron-daemon-access` serves them: `live`
    * is the preferences session, `attempt` settles the first attach attempt
@@ -1736,6 +1845,187 @@ describe('the daemon preferences client in the app, inside the outbox (CAN-8235)
       });
       expect(port.pending()).toBe(1);
       expect(app.health.isLatched()).toBe(true);
+    } finally {
+      port.dispose();
+      for (const each of opened) each.end();
+    }
+  });
+
+  it('holds the write latch refusal as the dispatcher sends it, on both paths, and resends a same-key answer without its reason (CAN-8593)', async () => {
+    const daemon = { current: startDaemon() };
+    mockPreferencesFilePath = join(daemon.current.root, 'preferences.json');
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    // The daemon write latch's refusal (apps/core-daemon/src/write-latch.ts)
+    // as the dispatcher answers a keyed write: same key, told by its reason.
+    const latched = (
+      name: 'core.config.document.update' | 'core.config.document.ownerUpdate',
+    ): CanopyClientError =>
+      new CanopyClientError(
+        translateCanopyHandlerError(
+          CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS[name],
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: "Preferences can't be saved yet.",
+            details: { reason: CONFIG_DOCUMENT_WRITES_HELD_REASON },
+            retry: { kind: 'same_request' },
+          }),
+        ).payload,
+      );
+    expect(latched('core.config.document.update').payload.retry).toEqual({
+      kind: 'same_idempotency_key',
+    });
+    const ownerCalls: string[] = [];
+    function latchedOwner(): PreferencesDocumentOwnerClient {
+      function instruction(
+        name: 'core.config.document.ownerUpdate',
+        params: ConfigDocumentOwnerUpdateParams,
+        options?: CanopyClientInstructionOptions,
+      ): Promise<ConfigDocumentGetResult>;
+      function instruction(
+        name: 'core.config.loadError.acknowledge',
+        params: AcknowledgeParams,
+      ): Promise<AcknowledgeResult>;
+      function instruction(name: string): Promise<never> {
+        ownerCalls.push(name);
+        return Promise.reject(latched('core.config.document.ownerUpdate'));
+      }
+      return { instruction };
+    }
+    const app = appSessions();
+    const host: PreferencesStoreModule.DaemonPreferencesHost = {
+      ...app.host,
+      sessions: async (clientInstanceId) => ({
+        ...(await app.host.sessions(clientInstanceId)),
+        ownerClient: () => Promise.resolve(latchedOwner()),
+      }),
+    };
+    const opened: Session[] = [];
+    const open = (
+      refuse?: (name: string) => CanopyClientError | null,
+    ): Session => {
+      const next = session(daemon, app.ids[0], refuse);
+      opened.push(next);
+      return next;
+    };
+    const updates = (each: Session): number =>
+      each.calls.filter((name) => name === 'core.config.document.update')
+        .length;
+    const port = store.createDaemonOwnedDomainPreferences(host);
+    try {
+      await settle();
+      // A same-key answer without the reason may have committed: resent
+      // under its key, never held.
+      let unknown = true;
+      const outcomeUnknown = open((name) => {
+        if (name !== 'core.config.document.update' || !unknown) return null;
+        unknown = false;
+        return new CanopyClientError({
+          kind: 'unavailable',
+          message: 'The preferences save may not have completed.',
+          retry: { kind: 'same_idempotency_key' },
+        });
+      });
+      app.live = outcomeUnknown;
+      app.attempt();
+      await settle();
+      await port.update(() => ({ fileAutoSave: true }), undefined, CALLER);
+      expect(updates(outcomeUnknown)).toBe(2);
+      expect(port.pending()).toBe(0);
+
+      // The latch's refusal: held at once, sent once, never latched.
+      const closed = open((name) =>
+        name === 'core.config.document.update' ? latched(name) : null,
+      );
+      app.live = closed;
+      await port.update(
+        () => ({ worktreeSummaryEnabled: false }),
+        undefined,
+        CALLER,
+      );
+      expect(updates(closed)).toBe(1);
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(false);
+      expect(app.health.getStatus().state).toBe('ok');
+      app.live = open();
+      app.reach();
+      await until(() => port.pending() === 0);
+      await expect(
+        daemon.current.preferences.repository.read('persisted'),
+      ).resolves.toMatchObject({
+        fileAutoSave: true,
+        worktreeSummaryEnabled: false,
+      });
+
+      // On the owner path too.
+      await port.update(
+        () => ({ copilotVaultSelection: null }),
+        undefined,
+        INTERNAL,
+      );
+      expect(ownerCalls).toEqual(['core.config.document.ownerUpdate']);
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(false);
+    } finally {
+      port.dispose();
+      for (const each of opened) each.end();
+    }
+  });
+
+  it('tells open windows to re-read when a drain whose reply was lost drops a queued opt-in (CAN-8593 R7-F2)', async () => {
+    const daemon = { current: startDaemon() };
+    await foreignWrite(daemon.current, {
+      usageData: { productAnalytics: false },
+    });
+    mockPreferencesFilePath = join(daemon.current.root, 'preferences.json');
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    const app = appSessions();
+    const opened: Session[] = [];
+    const changed = jest.mocked(broadcastPreferencesChanged);
+    const port = store.createDaemonOwnedDomainPreferences(app.host);
+    try {
+      await settle();
+      app.attempt();
+      await settle();
+      // Opted in while the daemon can't be reached: held and served.
+      await port.update(
+        (latest) => ({
+          usageData: { ...latest.usageData, productAnalytics: true },
+        }),
+        undefined,
+        CALLER,
+      );
+      expect(port.pending()).toBe(1);
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        usageData: { productAnalytics: true },
+      });
+
+      // Its send fails before the daemon gets it, with an unknown outcome.
+      changed.mockClear();
+      let lose = true;
+      const lost = session(daemon, app.ids[0], (name) => {
+        if (name !== 'core.config.document.update' || !lose) return null;
+        lose = false;
+        return new CanopyClientError({
+          kind: 'unavailable',
+          message: 'The connection closed before the reply.',
+          retry: { kind: 'never' },
+        });
+      });
+      opened.push(lost);
+      app.live = lost;
+      app.reach();
+      await until(() => changed.mock.calls.length > 0);
+      expect(port.pending()).toBe(0);
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        usageData: { productAnalytics: false },
+      });
+      await expect(
+        daemon.current.preferences.repository.read('persisted'),
+      ).resolves.toMatchObject({ usageData: { productAnalytics: false } });
     } finally {
       port.dispose();
       for (const each of opened) each.end();

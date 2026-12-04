@@ -1,0 +1,152 @@
+import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import {
+  PLAN_GRANTS,
+  type CanopyCallerDescriptor,
+  type PlanRecord,
+} from '@canopy/protocol/canopy-core';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+
+/**
+ * Electron main's tracked plan reads on the daemon. On a selected host main
+ * asks the daemon on its own plan read session; the daemon reads the same
+ * tracked-plans file under the same data root with the same filter. The
+ * shared-container viewer scope, a host that isn't selected, a daemon latched
+ * or found unreachable (its host setup included), a session that closes under
+ * the read, or a read refused for a lapsed lease, reads in process. Any other
+ * refusal is the answer.
+ */
+
+/** Which hosts read tracked plans from the daemon. Windows stays in process. */
+export const DAEMON_PLAN_READ_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: false,
+};
+
+type PlanReadScope = { projectId: string; worktreeId: string };
+type PlanListResult = { plans: PlanRecord[]; skipped?: number };
+type PlanGetResult = { plan: PlanRecord | null };
+
+function hostPlatform(): PlatformOperatingSystem | null {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
+    return null;
+  }
+}
+
+/** Reads only local state: a daemon scope, a selected host, the daemon not latched. */
+export function selectDaemonPlanRead(scope: PlanReadScope): boolean {
+  const platform = hostPlatform();
+  return (
+    scope.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
+    platform !== null &&
+    DAEMON_PLAN_READ_PLATFORMS[platform] === true &&
+    !getElectronDaemonHealth().isLatched()
+  );
+}
+
+const owner = new AbortController();
+
+async function onSession<T>(
+  read: (session: ElectronDaemonClient) => Promise<T>,
+): Promise<T> {
+  getElectronDaemonHealth().setConsumerEnabled('plan_reads', true);
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    // Without a trusted host no daemon can start.
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:plan-reads',
+    authorityId,
+    interfaceKind: 'desktop',
+    grants: [PLAN_GRANTS.read],
+  };
+  const session = (
+    await getElectronDaemonConnections().get(caller, owner.signal)
+  ).client;
+  try {
+    return await read(session);
+  } catch (error) {
+    throw session.signal.aborted && !owner.signal.aborted
+      ? markUnreachable(error, 'connection_lost')
+      : error;
+  }
+}
+
+function isNotFound(error: unknown): boolean {
+  const payload =
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+      ? error.payload
+      : undefined;
+  return payload?.kind === 'not_found';
+}
+
+async function readOnDaemon<T>(
+  scope: PlanReadScope,
+  read: (session: ElectronDaemonClient) => Promise<T>,
+  inProcess: () => Promise<T>,
+): Promise<T> {
+  if (!selectDaemonPlanRead(scope)) return inProcess();
+  try {
+    return await onSession(read);
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('plan_reads', reason);
+      return inProcess();
+    }
+    // Neither read answers not_found, so one means the session's lease
+    // was gone when the daemon took the read.
+    if (isNotFound(error)) return inProcess();
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+}
+
+/** A scope's tracked plans: the daemon's answer on a selected host, else `inProcess`. */
+export function listPlansInDaemon(
+  scope: PlanReadScope,
+  inProcess: () => Promise<PlanListResult>,
+): Promise<PlanListResult> {
+  return readOnDaemon(
+    scope,
+    (session) => session.query('core.plan.list', { scope }),
+    inProcess,
+  );
+}
+
+/** One tracked plan: the daemon's answer on a selected host, else `inProcess`. */
+export function getPlanInDaemon(
+  scope: PlanReadScope,
+  planId: string,
+  inProcess: () => Promise<PlanGetResult>,
+): Promise<PlanGetResult> {
+  return readOnDaemon(
+    scope,
+    (session) => session.query('core.plan.get', { scope, planId }),
+    inProcess,
+  );
+}

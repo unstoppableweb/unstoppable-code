@@ -5,7 +5,7 @@ import { lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { Parser } from 'tar';
+import { list } from 'tar';
 import { open as openZip, type Entry, type ZipFile } from 'yauzl';
 import { verifyManagedExecutable } from '@canopy/desktop-shared/node/managed-runtime/verification';
 import { allowsAutomaticCall } from '../local-only/policy';
@@ -313,45 +313,42 @@ export class ManagedRuntimeInstaller {
   ): Promise<void> {
     const { label } = this.options;
     const archiveName = this.archiveEntryName;
-    let extraction: Promise<void> | undefined;
-    const parser = new Parser({
+    let extracted = false;
+    await list({
+      input: createReadStream(archive, { signal }),
       strict: true,
-      onReadEntry(entry): void {
+      async onEntry(entry): Promise<void> {
         // Extract exactly one regular file to a host-selected destination;
         // archive paths, links, metadata files and npm scripts never execute.
-        if (entry.path !== archiveName) {
-          entry.resume();
-          return;
-        }
+        if (entry.path !== archiveName) return;
         if (
-          extraction ||
+          extracted ||
           entry.type !== 'File' ||
           entry.size > MAX_EXECUTABLE_BYTES
         ) {
-          parser.abort(new Error(`Invalid ${label} executable archive entry.`));
-          entry.resume();
-          return;
+          throw new Error(`Invalid ${label} executable archive entry.`);
         }
-        extraction = pipeline(
-          entry,
+        extracted = true;
+        const reader = entry.body.getReader();
+        const body = async function* (): AsyncGenerator<Uint8Array> {
+          try {
+            while (true) {
+              const result = await reader.read();
+              if (result.done) return;
+              yield result.value;
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        };
+        await pipeline(
+          body(),
           createWriteStream(native, { flags: 'wx', mode: 0o700 }),
           { signal },
         );
-        void extraction.catch((error: unknown) =>
-          parser.abort(
-            error instanceof Error
-              ? error
-              : new Error(`${label} extraction failed.`),
-          ),
-        );
       },
     });
-    try {
-      await pipeline(createReadStream(archive), parser, { signal });
-    } finally {
-      await extraction;
-    }
-    if (!extraction)
+    if (!extracted)
       throw new Error(`${label} archive did not contain its executable.`);
   }
 

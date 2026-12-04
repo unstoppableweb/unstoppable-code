@@ -1,5 +1,6 @@
 import { OrchestratorOverlay } from '@canopy/ui-app/orchestrator/OrchestratorOverlay';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
 import { draftHasContent } from '@/lib/chat-draft-content';
 import {
   desktopFileSessionController,
@@ -560,7 +561,20 @@ export function AppAdvisorWorkspaceSurface({
               worktreeId={activeWorkEntryId}
             />
           )}
-          <section className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden">
+          <section
+            className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden"
+            // The host's slot starts this far above the cards' place, so
+            // their top edge line is inside this view and not clipped.
+            style={{ paddingTop: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
+          >
+            {/* That room covers the bottom of the main window's top bar,
+                where the window drags: it drags here too. */}
+            <div
+              aria-hidden="true"
+              className="electron-drag absolute inset-x-0 top-0"
+              style={{ height: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
+              data-testid="app-advisor-dock-edge-drag"
+            />
             {gridReady ? (
               <>
                 <PanelGridSurface

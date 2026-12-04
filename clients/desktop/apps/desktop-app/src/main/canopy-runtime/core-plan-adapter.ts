@@ -16,11 +16,15 @@ import {
   PLAN_DIAGRAM_KINDS,
   PLAN_ERROR_CODES,
   PLAN_RESOURCE,
-  PlanRecordSchema,
   type CanopyCallerDescriptor,
   type DetectedPlan,
   type PlanRecord,
 } from '@canopy/protocol/canopy-core';
+import { toPlanRecord } from '@canopy/core-runtime/plans';
+import {
+  getPlanInDaemon,
+  listPlansInDaemon,
+} from '../lib/daemon-plan-read-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import type { DesktopQueryDefinitions } from './desktop-query-definitions';
@@ -67,20 +71,6 @@ export interface CorePlanAdapter {
     CanopyDispatcherInstructionHandlerMap<DesktopInstructionDefinitions>,
     PlanInstructionName
   >;
-}
-
-/**
- * A stored plan as the portable record. A plan that an early import build
- * saved with a host path as its source file keeps everything but that path,
- * which no portable record carries. Null when the plan still doesn't fit.
- */
-function toPlanRecord(plan: TrackedPlanData): PlanRecord | null {
-  const parsed = PlanRecordSchema.safeParse(plan);
-  if (parsed.success) return parsed.data;
-  const { sourceFilePath, ...withoutHostPath } = plan;
-  if (sourceFilePath === undefined) return null;
-  const repaired = PlanRecordSchema.safeParse(withoutHostPath);
-  return repaired.success ? repaired.data : null;
 }
 
 function unreadablePlan(scope: {
@@ -221,25 +211,27 @@ export function createCorePlanAdapter({
   }>({ reusedError: keyReused, forget });
   return {
     queries: {
-      'core.plan.list': async ({ scope }) => {
-        const listed = await operations.list(scope);
-        const plans: PlanRecord[] = [];
-        for (const plan of listed.plans) {
+      'core.plan.list': ({ scope }) =>
+        listPlansInDaemon(scope, async () => {
+          const listed = await operations.list(scope);
+          const plans: PlanRecord[] = [];
+          for (const plan of listed.plans) {
+            const record = toPlanRecord(plan);
+            if (record) plans.push(record);
+          }
+          const unportable = listed.plans.length - plans.length;
+          if (unportable > 0) unreadablePlan(scope);
+          const skipped = (listed.skipped ?? 0) + unportable;
+          return skipped > 0 ? { plans, skipped } : { plans };
+        }),
+      'core.plan.get': ({ scope, planId }) =>
+        getPlanInDaemon(scope, planId, async () => {
+          const plan = await operations.get({ ...scope, planId });
+          if (!plan) return { plan: null };
           const record = toPlanRecord(plan);
-          if (record) plans.push(record);
-        }
-        const unportable = listed.plans.length - plans.length;
-        if (unportable > 0) unreadablePlan(scope);
-        const skipped = (listed.skipped ?? 0) + unportable;
-        return skipped > 0 ? { plans, skipped } : { plans };
-      },
-      'core.plan.get': async ({ scope, planId }) => {
-        const plan = await operations.get({ ...scope, planId });
-        if (!plan) return { plan: null };
-        const record = toPlanRecord(plan);
-        if (!record) unreadablePlan(scope);
-        return { plan: record };
-      },
+          if (!record) unreadablePlan(scope);
+          return { plan: record };
+        }),
       'core.plan.detected.list': async ({ scope }) => ({
         detected: portableDetected(scope, await operations.detectedList(scope)),
       }),
@@ -274,6 +266,7 @@ export function createCorePlanAdapter({
             planId: params.planId,
             expectedRevision: params.expectedRevision,
             expectedSource: params.expectedSource,
+            expectedReviewStatus: params.expectedReviewStatus,
             proposalRequestId: params.proposalRequestId,
             content: params.content,
             title: params.title,

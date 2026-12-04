@@ -1,9 +1,4 @@
-import {
-  createHash,
-  createPrivateKey,
-  createPublicKey,
-  randomUUID,
-} from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomUUID } from 'node:crypto';
 import type {
   VaultBlockReason,
   VaultFamilyWriter,
@@ -16,6 +11,7 @@ import type {
   MigrationSlotDefinition,
   MigrationSnapshotPort,
 } from './migration-ports';
+import { remoteControlDeviceIdForPublicKey } from './remote-control-device-id-record';
 
 /** ADR 7's copy slot: Electron keeps its own key file until CAN-8398 retires it. */
 export const REMOTE_CONTROL_DEVICE_KEY_FAMILY = 'remote-control-device-key';
@@ -82,13 +78,7 @@ export function deriveRemoteControlDeviceId(pkcs8: Uint8Array): string | null {
     });
     if (key.asymmetricKeyType !== 'ed25519') return null;
     const { x } = createPublicKey(key).export({ format: 'jwk' });
-    const raw = Buffer.from(x ?? '', 'base64url');
-    if (raw.length !== 32) return null;
-    return createHash('sha256')
-      .update(raw)
-      .digest()
-      .subarray(0, 16)
-      .toString('base64url');
+    return remoteControlDeviceIdForPublicKey(Buffer.from(x ?? '', 'base64url'));
   } catch {
     return null;
   }

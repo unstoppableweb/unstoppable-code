@@ -14,6 +14,9 @@
  *   file stay byte for byte as they were; no Task is created.
  * - The Primary is protected from archive, also with Bots off, and stays
  *   named after Bots turn off.
+ * - A chat tab a person added beside the Primary (CAN-8872) stays across a
+ *   restart, never becomes the Primary, and closes (archives) while the
+ *   Primary stays protected.
  * - Main starts the repair at startup with Bots on and each time Bots turn on.
  */
 import { createHash } from 'node:crypto';
@@ -365,6 +368,58 @@ describe("The Orchestrator's Primary chat (CAN-7420, BOTS-20 slice 1)", () => {
       }),
     ).rejects.toMatchObject({ name: 'PrimaryChatProtectedError' });
     expect((await defaultRecord(host))?.primaryChatId).toBe(primaryChatId);
+    expect(await homeTabs(host)).toEqual([
+      { id: primaryChatId, role: 'primary' },
+    ]);
+  });
+  it('keeps a chat tab beside the Primary across a restart and closes it, while the Primary stays protected (CAN-8872)', async () => {
+    let host = restart();
+    gate.enabled = true;
+    await ensure(host);
+    const primaryChatId = (await defaultRecord(host))?.primaryChatId ?? '';
+    const chatState = host.chatState.getChatStateService();
+    const current = await chatState.getCompatibilityTabs(HOME);
+    await chatState.replaceCompatibilityTabs(
+      HOME,
+      {
+        ...current,
+        tabs: [
+          ...current.tabs,
+          createPersistedChatTab({
+            id: 'chat-beside',
+            createdAt: '2026-12-03T00:00:00.000Z',
+          }),
+        ],
+        activeTabId: 'chat-beside',
+      },
+      { changedTabIds: ['chat-beside'] },
+    );
+
+    // A restart and a repeat repair keep the tab beside the same Primary.
+    host = restart();
+    await ensure(host);
+    expect((await defaultRecord(host))?.primaryChatId).toBe(primaryChatId);
+    expect(await homeTabs(host)).toEqual([
+      { id: primaryChatId, role: 'primary' },
+      { id: 'chat-beside', role: null },
+    ]);
+
+    const restarted = host.chatState.getChatStateService();
+    const { tabs } = await restarted.getCompatibilityTabs(HOME);
+    const archive = (id: string): Promise<unknown> => {
+      const tab = tabs.find((candidate) => candidate.id === id);
+      if (tab === undefined || tab.kind === 'file')
+        throw new Error(`Tab ${id} is missing`);
+      return restarted.archiveCompatibilityTab(HOME, {
+        tab,
+        archivedAt: new Date().toISOString(),
+        turnCount: 0,
+      });
+    };
+    await expect(archive(primaryChatId)).rejects.toMatchObject({
+      name: 'PrimaryChatProtectedError',
+    });
+    await archive('chat-beside');
     expect(await homeTabs(host)).toEqual([
       { id: primaryChatId, role: 'primary' },
     ]);

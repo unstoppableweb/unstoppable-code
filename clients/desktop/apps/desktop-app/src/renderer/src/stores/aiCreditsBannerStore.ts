@@ -27,20 +27,113 @@ export interface UsageLimitBannerInfo {
   provider: AgentProviderType;
   /** Soonest quota-window reset (ms since epoch), when known. */
   resetsAt?: number;
-  /** Stable identity for the reached window, used for dismissal. */
+  /**
+   * Stable identity for dismissal: the interruption when the notice names
+   * it, else the reached window (CAN-8555).
+   */
   dismissKey: string;
   /**
    * Set when a switch back to the subscription restored the limit rather than
    * a turn reaching it, so no interrupted turn waits to continue (CAN-4756).
    */
   restoredBySwitch?: true;
+  /**
+   * The user message id of the turn that reached this limit, from that
+   * turn's limit event: main's identity for the interruption
+   * (`UsageLimitResumeInterruption.userMessageId`). A Resume click acts only
+   * on the notice still showing the interruption it clicked (CAN-8555).
+   */
+  interruptedTurnId?: string;
+  /**
+   * When main detected the limit (ms since epoch), when known: it orders two
+   * interruptions' notices (CAN-8555).
+   */
+  detectedAt?: number;
 }
 
-function usageLimitDismissKey(
+/** A notice's fields that decide whether another notice replaces it. */
+type UsageLimitNoticeOrder = Pick<
+  UsageLimitBannerInfo,
+  'provider' | 'resetsAt' | 'interruptedTurnId' | 'detectedAt'
+>;
+
+/**
+ * Whether `incoming` names an earlier interruption than `current` (CAN-8555
+ * I3): both name different turns and main detected `incoming`'s limit first.
+ * Without both detection times nothing is known to be older, so the incoming
+ * notice is not held back: a missed interruption is worse than a stale one.
+ */
+function namesEarlierInterruption(
+  current: UsageLimitNoticeOrder,
+  incoming: UsageLimitNoticeOrder,
+): boolean {
+  return (
+    current.interruptedTurnId !== undefined &&
+    incoming.interruptedTurnId !== undefined &&
+    current.interruptedTurnId !== incoming.interruptedTurnId &&
+    typeof current.detectedAt === 'number' &&
+    typeof incoming.detectedAt === 'number' &&
+    incoming.detectedAt < current.detectedAt
+  );
+}
+
+/**
+ * Whether a chat's saved notice replaces the notice a window already shows
+ * (CAN-8555 I3): the one decision for a restore. The tab's saved copy can lag
+ * the live limit event, so:
+ * - a saved notice without a reset never replaces the same provider's notice
+ *   that has one (CAN-8413);
+ * - a saved notice for an earlier interruption never replaces a newer one;
+ * - on the same reset, a saved notice for the shown turn, or one naming no
+ *   turn, never replaces a notice that names its turn.
+ * A saved notice for a newer interruption, or one whose order is unknown,
+ * replaces it, even when the shown notice was dismissed.
+ */
+export function savedUsageLimitNoticeReplaces(
+  current: UsageLimitNoticeOrder | undefined,
+  saved: UsageLimitNoticeOrder,
+): boolean {
+  if (current === undefined) return true;
+  if (
+    typeof saved.resetsAt !== 'number' &&
+    current.provider === saved.provider &&
+    typeof current.resetsAt === 'number'
+  ) {
+    return false;
+  }
+  if (namesEarlierInterruption(current, saved)) return false;
+  return !(
+    current.interruptedTurnId !== undefined &&
+    current.provider === saved.provider &&
+    current.resetsAt === saved.resetsAt &&
+    (saved.interruptedTurnId === undefined ||
+      saved.interruptedTurnId === current.interruptedTurnId)
+  );
+}
+
+/** The reached quota window: one provider's limit until one reset. */
+function usageLimitWindowKey(
   provider: AgentProviderType,
   resetsAt?: number,
 ): string {
   return `${provider}:${typeof resetsAt === 'number' ? resetsAt : ''}`;
+}
+
+/**
+ * A dismissal follows the interruption it dismissed (CAN-8555): a notice
+ * that names its turn is dismissed by that turn, so another turn reaching
+ * the same window shows its notice again. A notice without a turn keeps the
+ * window's key.
+ */
+function usageLimitDismissKey(
+  provider: AgentProviderType,
+  resetsAt?: number,
+  interruptedTurnId?: string,
+): string {
+  const windowKey = usageLimitWindowKey(provider, resetsAt);
+  return interruptedTurnId === undefined
+    ? windowKey
+    : `${windowKey}:turn:${interruptedTurnId}`;
 }
 
 /**
@@ -71,7 +164,12 @@ interface AiCreditsBannerStore {
   /** Record a reached usage limit from the main process. */
   setUsageLimit: (
     target: ChatBannerTarget,
-    info: { provider: AgentProviderType; resetsAt?: number },
+    info: {
+      provider: AgentProviderType;
+      resetsAt?: number;
+      interruptedTurnId?: string;
+      detectedAt?: number;
+    },
   ) => void;
   /**
    * Show a known usage limit again after the user leaves AI Credits for a
@@ -116,10 +214,26 @@ export const useAiCreditsBannerStore = create<AiCreditsBannerStore>((set) => ({
   },
   setUsageLimit: (target, info): void => {
     const key = chatBannerKey(target);
-    const dismissKey = usageLimitDismissKey(info.provider, info.resetsAt);
+    const windowKey = usageLimitWindowKey(info.provider, info.resetsAt);
+    const dismissKey = usageLimitDismissKey(
+      info.provider,
+      info.resetsAt,
+      info.interruptedTurnId,
+    );
     set((state) => {
       const existing = state.usageLimitByChat[key];
-      if (existing?.dismissKey === dismissKey) {
+      // Another turn reaching the same limit is a newer interruption's
+      // notice (CAN-8555), with its own dismissal; a repeat without a turn
+      // changes nothing, and an earlier interruption's notice never
+      // replaces a newer one's.
+      if (
+        existing !== undefined &&
+        (namesEarlierInterruption(existing, info) ||
+          (usageLimitWindowKey(existing.provider, existing.resetsAt) ===
+            windowKey &&
+            (info.interruptedTurnId === undefined ||
+              existing.interruptedTurnId === info.interruptedTurnId)))
+      ) {
         return state;
       }
       return {
@@ -129,6 +243,12 @@ export const useAiCreditsBannerStore = create<AiCreditsBannerStore>((set) => ({
             provider: info.provider,
             resetsAt: info.resetsAt,
             dismissKey,
+            ...(info.interruptedTurnId !== undefined
+              ? { interruptedTurnId: info.interruptedTurnId }
+              : {}),
+            ...(info.detectedAt !== undefined
+              ? { detectedAt: info.detectedAt }
+              : {}),
           },
         },
       };
@@ -136,12 +256,15 @@ export const useAiCreditsBannerStore = create<AiCreditsBannerStore>((set) => ({
   },
   restoreUsageLimit: (target, info): void => {
     const key = chatBannerKey(target);
-    const dismissKey = usageLimitDismissKey(info.provider, info.resetsAt);
+    const windowKey = usageLimitWindowKey(info.provider, info.resetsAt);
     set((state) => {
       const existing = state.usageLimitByChat[key];
-      // Never roll a later reset for the same provider back to the captured one.
+      // Never roll a later reset for the same provider back to the captured
+      // one, and keep the interruption a notice on the same window names.
       const keepExisting =
-        existing?.dismissKey === dismissKey ||
+        (existing !== undefined &&
+          usageLimitWindowKey(existing.provider, existing.resetsAt) ===
+            windowKey) ||
         (existing?.provider === info.provider &&
           typeof existing.resetsAt === 'number' &&
           (info.resetsAt === undefined || existing.resetsAt > info.resetsAt));
@@ -155,7 +278,7 @@ export const useAiCreditsBannerStore = create<AiCreditsBannerStore>((set) => ({
               [key]: {
                 provider: info.provider,
                 resetsAt: info.resetsAt,
-                dismissKey,
+                dismissKey: windowKey,
                 restoredBySwitch: true,
               },
             },

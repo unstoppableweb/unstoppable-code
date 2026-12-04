@@ -1,3 +1,4 @@
+import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
 import { AppLoadingScreen } from '@/components/onboarding/AppLoadingScreen';
 import { WindowsGitRequiredScreen } from '@/components/startup/WindowsGitRequiredScreen';
 import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
@@ -1762,7 +1763,7 @@ function App(): JSX.Element {
       <>
         <div
           aria-hidden="true"
-          className="app-window-material electron-drag h-screen w-screen"
+          className="app-window-material electron-drag h-screen w-[calc(100vw-var(--remote-preview-dock-width,0px))]"
           data-testid="onboarding-terms-backdrop"
         />
         {onboardingHost}
@@ -1776,7 +1777,7 @@ function App(): JSX.Element {
   return (
     <>
       <div
-        className="app-window-material relative flex h-screen w-screen overflow-hidden fg-primary"
+        className="app-window-material relative flex h-screen w-[calc(100vw-var(--remote-preview-dock-width,0px))] overflow-hidden fg-primary"
         data-window-layout={'inset'}
         // With the sidebar hidden the cards' left edge is the window's: the
         // inset layout gives them the same 4px there as on the right and bottom.
@@ -2101,6 +2102,7 @@ function App(): JSX.Element {
         </Suspense>
         <Suspense fallback={null}>
           <FileTabCloseGuard />
+          <ArchiveScheduleWarningHost />
         </Suspense>
         {/*
         The App Advisor is no longer rendered as a top-most overlay in the

@@ -345,7 +345,7 @@ interface PipelineRunsState {
   setExecutionHidden: (
     executionId: string,
     hidden: boolean,
-  ) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{ success: boolean; error?: string; details?: string }>;
   handleExecutionEvent: (event: ExecutionEvent) => void;
   trackGlobalExecutionEvent: (event: ExecutionEvent) => void;
   loadGlobalPipelineStatuses: () => Promise<void>;
@@ -1785,15 +1785,17 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
   setExecutionHidden: async (
     executionId,
     hidden,
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{ success: boolean; error?: string; details?: string }> => {
     const result = await window.pipelines.setExecutionHidden(
       executionId,
       hidden,
     );
     if (!result.success || !result.data) {
+      // Our sentence on the card; the backend's reason only as details.
       return {
         success: false,
-        error: result.error ?? 'Failed to update hidden state',
+        error: hidden ? "Couldn't dismiss the run." : "Couldn't show the run.",
+        details: result.error,
       };
     }
 

@@ -11,6 +11,7 @@ import {
   mcpSignInUnavailableMessage,
 } from '@canopy/ui-shared/lib';
 import { useRef, useState } from 'react';
+import { noteAccountMcpConnectedHere } from '@/lib/accountMcpConnectedHere';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   AccountMcpConnectionError,
@@ -360,6 +361,9 @@ export function useAccountMcpActions(
     configId = 'default',
     options: AccountMcpConnectOptions = {},
   ): Promise<AccountMcpConnectionErrorCode | undefined> => {
+    // When this sign-in started, before anything awaits: Needs you counts it
+    // for a Connect only if it started after the click.
+    const startedAt = Date.now();
     const revision = observationRevision.current;
     const target = serverKey ?? options.customUrl;
     const key =
@@ -627,6 +631,7 @@ export function useAccountMcpActions(
         return undefined;
       }
       await options.onConnected?.(settled);
+      noteAccountMcpConnectedHere(settled.id, startedAt);
       report({ kind: 'connected', connection: settled });
       return undefined;
     } catch (error) {

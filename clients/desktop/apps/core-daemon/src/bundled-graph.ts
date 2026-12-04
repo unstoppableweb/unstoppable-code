@@ -75,10 +75,12 @@ import {
   WORKER_GIT_REMOTE_QUERY_DEFINITIONS,
   WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_WORKTREE_HEALTH_QUERY_DEFINITIONS,
   WORKER_CODE_GRAPH_GRANTS,
   WORKER_SCRIPT_GRANTS,
+  CORE_SCRIPT_GRANTS,
   WORKER_PIPELINE_GRANTS,
   PIPELINE_DEFINITION_IMPORT_GRANTS,
   OPERATION_LEDGER_OWNER_GRANTS,
@@ -109,10 +111,15 @@ export const WORKER_CODE_GRAPH_CALLER_GRANTS = [
   WORKER_CODE_GRAPH_GRANTS.write,
 ] as const;
 
-/** The grants script clients hold where the daemon serves scripts (CAN-5087). */
+/**
+ * The grants script clients hold where the daemon serves scripts (CAN-5087),
+ * with the script definition reads and writes (CAN-7973).
+ */
 export const WORKER_SCRIPT_CALLER_GRANTS = [
   WORKER_SCRIPT_GRANTS.execute,
   WORKER_SCRIPT_GRANTS.read,
+  CORE_SCRIPT_GRANTS.read,
+  CORE_SCRIPT_GRANTS.write,
 ] as const;
 
 /** The grants workflow clients hold where the daemon serves workflows (CAN-5086). */
@@ -361,7 +368,7 @@ export const DAEMON_GIT_QUERY_DEFINITIONS = {
 export const DAEMON_GIT_INSTRUCTION_DEFINITIONS = {
   ...WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
   ...WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
-  // CAN-5517: fetch and pull, ungranted and unrouted like the branch writes.
+  // CAN-5517: fetch and pull, granted with the other writes (CAN-4731).
   ...WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
   ...WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
   ...WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
@@ -372,8 +379,9 @@ export const DAEMON_GIT_INSTRUCTION_DEFINITIONS = {
  * The `worker.git.*` partition over the Files module's Git read and write
  * hosts. It owns no service: those hosts' lifecycles and phase-5 stops stay
  * with the Files module. Production callers hold `worker.git.read` (CAN-4729)
- * but not `worker.git.write`, so no instruction routes here before CAN-4731
- * (W7); `worker.git.diff.get` serves changed files only (CAN-4103).
+ * and `worker.git.write` (CAN-4731), each write admitted by the core's
+ * mutation fence first; `worker.git.diff.get` serves changed files only
+ * (CAN-4103).
  * The worktree add/remove/prune instructions need
  * `worker.git.worktree.write` instead, which no daemon caller holds (CAN-7197).
  */
@@ -400,10 +408,16 @@ export function createDaemonGitModule(
       instructions: {
         ...createWorkerGitBranchWriteHandlers(hosts.branchWrite),
         ...createWorkerGitSyncWriteHandlers(hosts.syncWrite),
-        ...createWorkerGitCommitPushHandlers(hosts.commitPush),
+        ...createWorkerGitCommitPushHandlers(hosts.commitPush, {
+          commitRevision: WORKER_GIT_COMMIT_SCHEMA_REVISION,
+        }),
         ...createWorkerGitMergeHandlers(hosts.mergeWrite),
         ...createWorkerGitWorktreeWriteHandlers(hosts.worktreeWrite),
       },
+    },
+    // CAN-4731: a routed commit returns its new head (protocol rule 5).
+    schemaRevisions: {
+      'worker.git.commit': WORKER_GIT_COMMIT_SCHEMA_REVISION,
     },
   });
 }
@@ -446,6 +460,8 @@ export function daemonWorkerCaller(
       'worker.filesystem.write',
       // CAN-4729: and the Git reads its interface callers hold.
       WORKER_GIT_GRANTS.read,
+      // CAN-4731: and the fenced Git writes they hold.
+      WORKER_GIT_GRANTS.write,
       // CAN-5088: the owning core forwards interface terminal calls.
       ...(options.terminals ? WORKER_TERMINAL_CALLER_GRANTS : []),
       // CAN-5089: and its code-graph builds and reads.
@@ -512,6 +528,18 @@ interface DaemonCoreOptions {
   readonly cloudAccount?: RuntimeModule;
   /** `core.plan.detected.list` over the data root, bundled or split. */
   readonly planDetected?: RuntimeModule;
+  /** `core.plan.list` and `core.plan.get` over the data root, bundled or split. */
+  readonly planReads?: RuntimeModule;
+  /**
+   * `core.workspace.instructions.get` over the data root (CAN-8801), bundled
+   * or split; the update stays with Electron main.
+   */
+  readonly workspaceInstructions?: RuntimeModule;
+  /**
+   * The annotation document and thread reads over the data root (CAN-4735),
+   * bundled or split; the writes stay with Electron main.
+   */
+  readonly annotationReads?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
   /** Extra core services; tests use one to drive health-change events. */
   readonly services?: readonly RuntimeService[];
@@ -550,6 +578,16 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Windows CAN-5091). The bundled composition only.
    */
   readonly scripts?: RuntimeModule;
+  /**
+   * `core.script.definition.list` and `.get` with the scripts module
+   * (CAN-7973). The bundled composition only.
+   */
+  readonly scriptDefinitions?: RuntimeModule;
+  /**
+   * `core.pullRequest.get`, `.list` and `.mergeQueue.get` over the daemon's
+   * GitHub read broker (CAN-4109). The bundled composition only.
+   */
+  readonly pullRequestReads?: RuntimeModule;
   /**
    * `worker.pipeline.execution.*` over a supervised pipeline host
    * (CAN-5086; on Windows CAN-5091). The bundled composition only.
@@ -602,6 +640,9 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.windowAdmission ? [options.windowAdmission] : []),
     ...(options.cloudAccount ? [options.cloudAccount] : []),
     ...(options.planDetected ? [options.planDetected] : []),
+    ...(options.planReads ? [options.planReads] : []),
+    ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
+    ...(options.annotationReads ? [options.annotationReads] : []),
   ];
 }
 
@@ -632,6 +673,8 @@ export async function createCanopyDaemonGraph(
       ...(options.terminals ? [options.terminals] : []),
       ...(options.codeGraph ? [options.codeGraph] : []),
       ...(options.scripts ? [options.scripts] : []),
+      ...(options.scriptDefinitions ? [options.scriptDefinitions] : []),
+      ...(options.pullRequestReads ? [options.pullRequestReads] : []),
       ...(options.pipelines ? [options.pipelines] : []),
       ...(options.execution ? [options.execution] : []),
       ...(options.operations ? [options.operations] : []),

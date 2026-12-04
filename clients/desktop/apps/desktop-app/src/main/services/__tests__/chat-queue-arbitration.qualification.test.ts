@@ -3,6 +3,7 @@ import type * as SenderContext from '../../agent-messaging/sender-context';
 import { AgentSenderContextError } from '../../agent-messaging/sender-context';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
 import { TurnHeldForBackgroundWorkError } from '../../lib/turn-session-reuse';
+import { TerminalDeliveryRefusedError } from '../chat-dispatch-authorization';
 import {
   createQueueHarness,
   queuedRequest,
@@ -338,6 +339,282 @@ it('keeps two held automatic inputs durable while later compatible user input pr
   expect(delivered).toEqual(['user1', 'auto1', 'auto2']);
   expect(attempted).toEqual(['auto1', 'auto2', 'user1', 'auto1']);
   expect(harness.service.getWorktreeSnapshots('ws-1', 'wt-1')).toEqual([]);
+});
+
+it("retires another computer's queued plan implementation the terminal refuses, and later prompts still run (CAN-8775)", async () => {
+  const refusal = 'This chat runs in a terminal on that computer.';
+  const attempted: string[] = [];
+  const harness = createQueueHarness({
+    dispatch: (request) => {
+      attempted.push(request.userMessageId);
+      return request.userMessageId === 'remote-implement'
+        ? Promise.reject(new TerminalDeliveryRefusedError())
+        : Promise.resolve();
+    },
+  });
+  harness.setProviderTurnActive(target, true);
+  await harness.service.submit(
+    queuedRequest(target, 'remote-implement', 'Implement the plan'),
+    'desktop',
+    undefined,
+    { canCommit: () => true },
+  );
+  await harness.service.submit(queuedRequest(target, 'later'), 'desktop');
+  harness.setProviderTurnActive(target, false);
+  harness.finishTurn(target);
+  await harness.flush();
+  // Refused once and retired, keeping its prompt as a failed turn with the
+  // reason, not parked.
+  expect(attempted).toEqual(['remote-implement', 'later']);
+  expect(queuedRowIds(harness)).toEqual([]);
+  expect(
+    harness.persisted.find(
+      (write) =>
+        write.mutation?.type === 'cancel' &&
+        write.mutation.request.userMessageId === 'remote-implement',
+    )?.mutation,
+  ).toMatchObject({
+    lastErrorMessage: refusal,
+    keepPromptAsFailed: true,
+    request: { text: 'Implement the plan' },
+  });
+});
+
+it('retires a refused implementation without its prompt once its sender unpairs before the save (CAN-8775)', async () => {
+  let paired = true;
+  const cancels: Array<{ userMessageId: string; kept: boolean }> = [];
+  const attempted: string[] = [];
+  const harness = createQueueHarness({
+    dispatch: (request) => {
+      attempted.push(request.userMessageId);
+      if (request.userMessageId !== 'remote-implement')
+        return Promise.resolve();
+      // The sender unpairs while the refusal settles.
+      paired = false;
+      return Promise.reject(new TerminalDeliveryRefusedError());
+    },
+    persistRuntime: (_target, _ids, _active, mutation, ...rest) => {
+      // The real commit runs the write's pairing check before it publishes.
+      rest[3]?.beforePublish?.();
+      if (mutation?.type === 'cancel')
+        cancels.push({
+          userMessageId: mutation.request.userMessageId,
+          kept: mutation.keepPromptAsFailed === true,
+        });
+    },
+  });
+  harness.setProviderTurnActive(target, true);
+  await harness.service.submit(
+    queuedRequest(target, 'remote-implement', 'Implement the plan'),
+    'desktop',
+    undefined,
+    { canCommit: () => paired },
+  );
+  await harness.service.submit(queuedRequest(target, 'later'), 'desktop');
+  harness.setProviderTurnActive(target, false);
+  harness.finishTurn(target);
+  await harness.flush();
+  // Retired once, without writing the unpaired sender's prompt, and the
+  // queue moves on.
+  expect(cancels).toEqual([{ userMessageId: 'remote-implement', kept: false }]);
+  expect(attempted).toEqual(['remote-implement', 'later']);
+  expect(queuedRowIds(harness)).toEqual([]);
+});
+
+it('keeps a refused implementation durable while its keep save retries, through a queue save in between (CAN-8775)', async () => {
+  const saves: Array<{ keep: boolean; carried: boolean }> = [];
+  let refusedAt = -1;
+  let failKeep = true;
+  const harness: QueueHarness = createQueueHarness({
+    dispatch: (request) => {
+      if (request.userMessageId !== 'remote-implement')
+        return Promise.resolve();
+      refusedAt = saves.length;
+      return Promise.reject(new TerminalDeliveryRefusedError());
+    },
+    persistRuntime: (
+      _target,
+      _ids,
+      _active,
+      mutation,
+      rows,
+      _user,
+      inFlight,
+    ) => {
+      const keep =
+        mutation?.type === 'cancel' && mutation.keepPromptAsFailed === true;
+      if (keep && failKeep) {
+        failKeep = false;
+        // Another prompt is queued while the keep save retries.
+        void harness.service.submit(queuedRequest(target, 'later'), 'desktop');
+        return Promise.reject(new Error('disk busy'));
+      }
+      saves.push({
+        keep,
+        carried:
+          inFlight?.request.userMessageId === 'remote-implement' ||
+          (rows ?? []).some(
+            (row) => row.request.userMessageId === 'remote-implement',
+          ),
+      });
+      return Promise.resolve();
+    },
+  });
+  harness.setProviderTurnActive(target, true);
+  await harness.service.submit(
+    queuedRequest(target, 'remote-implement', 'Implement the plan'),
+    'desktop',
+    undefined,
+    { canCommit: () => true },
+  );
+  harness.setProviderTurnActive(target, false);
+  harness.finishTurn(target);
+  await harness.flush();
+  const keptAt = saves.findIndex((save) => save.keep);
+  // Every save before the keep commits still carries the refused row, so a
+  // restart in that window finds it; the keep's own save retires it.
+  expect(keptAt).toBeGreaterThan(refusedAt);
+  const between = saves.slice(refusedAt, keptAt);
+  expect(between.length).toBeGreaterThan(0);
+  expect(between.every((save) => save.carried)).toBe(true);
+  expect(saves.slice(keptAt + 1).some((save) => save.carried)).toBe(false);
+});
+
+it("keeps a refused implementation's prompt whenever a deletion rolls back while its keep can't save (CAN-8775)", async () => {
+  // The rollback can land at any point after the freeze; each delay is a
+  // fresh chat, and the prompt must survive every one.
+  for (let ticks = 0; ticks < 12; ticks += 1) {
+    let refusals = 0;
+    const kept: string[] = [];
+    const harness: QueueHarness = createQueueHarness({
+      dispatch: (request) => {
+        if (request.userMessageId !== 'remote-implement')
+          return Promise.resolve();
+        refusals += 1;
+        if (refusals === 1) {
+          const deletion = harness.service.beginWorktreeDeletion(
+            'ws-1',
+            'wt-1',
+          );
+          void (async (): Promise<void> => {
+            for (let tick = 0; tick < ticks; tick += 1) await Promise.resolve();
+            deletion.rollback();
+          })();
+        }
+        return Promise.reject(new TerminalDeliveryRefusedError());
+      },
+      persistRuntime: (_target, _ids, _active, mutation) => {
+        if (mutation?.type === 'cancel' && mutation.keepPromptAsFailed === true)
+          kept.push(mutation.request.userMessageId);
+      },
+    });
+    harness.setProviderTurnActive(target, true);
+    await harness.service.submit(
+      queuedRequest(target, 'remote-implement', 'Implement the plan'),
+      'desktop',
+      undefined,
+      { canCommit: () => true },
+    );
+    harness.setProviderTurnActive(target, false);
+    harness.finishTurn(target);
+    await harness.flush();
+    expect({ ticks, kept }).toEqual({ ticks, kept: ['remote-implement'] });
+  }
+});
+
+it("never saves a revoked sender's refused row again after its cancel (CAN-8775)", async () => {
+  let paired = true;
+  let cancelled = false;
+  const carriedAfterCancel: boolean[] = [];
+  const harness: QueueHarness = createQueueHarness({
+    dispatch: (request) => {
+      if (request.userMessageId !== 'remote-implement')
+        return Promise.resolve();
+      // The sender unpairs while the refusal settles.
+      paired = false;
+      return Promise.reject(new TerminalDeliveryRefusedError());
+    },
+    persistRuntime: (
+      _target,
+      _ids,
+      _active,
+      mutation,
+      rows,
+      _user,
+      inFlight,
+      write,
+    ) => {
+      // The real commit runs the write's pairing check before it publishes.
+      write?.beforePublish?.();
+      const carried =
+        inFlight?.request.userMessageId === 'remote-implement' ||
+        (rows ?? []).some(
+          (row) => row.request.userMessageId === 'remote-implement',
+        );
+      if (cancelled) carriedAfterCancel.push(carried);
+      if (
+        mutation?.type === 'cancel' &&
+        mutation.request.userMessageId === 'remote-implement'
+      ) {
+        cancelled = true;
+        // Another prompt is queued as the plain cancel commits.
+        void harness.service.submit(queuedRequest(target, 'later'), 'desktop');
+      }
+    },
+  });
+  harness.setProviderTurnActive(target, true);
+  await harness.service.submit(
+    queuedRequest(target, 'remote-implement', 'Implement the plan'),
+    'desktop',
+    undefined,
+    { canCommit: () => paired },
+  );
+  harness.setProviderTurnActive(target, false);
+  harness.finishTurn(target);
+  await harness.flush();
+  // No save after the cancel brings the cancelled row back.
+  expect(cancelled).toBe(true);
+  expect(carriedAfterCancel.length).toBeGreaterThan(0);
+  expect(carriedAfterCancel.every((carried) => !carried)).toBe(true);
+});
+
+it("keeps a refused implementation's prompt through a chat deletion that rolls back (CAN-8775)", async () => {
+  let deletion: { rollback(): void } | undefined;
+  let refusals = 0;
+  const kept: string[] = [];
+  const harness = createQueueHarness({
+    dispatch: (request) => {
+      if (request.userMessageId !== 'remote-implement')
+        return Promise.resolve();
+      refusals += 1;
+      // A chat deletion freezes the queue while the refusal settles.
+      deletion ??= harness.service.beginWorktreeDeletion('ws-1', 'wt-1');
+      return Promise.reject(new TerminalDeliveryRefusedError());
+    },
+    persistRuntime: (_target, _ids, _active, mutation) => {
+      if (mutation?.type === 'cancel' && mutation.keepPromptAsFailed === true)
+        kept.push(mutation.request.userMessageId);
+    },
+  });
+  harness.setProviderTurnActive(target, true);
+  await harness.service.submit(
+    queuedRequest(target, 'remote-implement', 'Implement the plan'),
+    'desktop',
+    undefined,
+    { canCommit: () => true },
+  );
+  harness.setProviderTurnActive(target, false);
+  harness.finishTurn(target);
+  await harness.flush();
+  // Frozen: nothing saved yet, and the row isn't dropped.
+  expect(kept).toEqual([]);
+  expect(queuedRowIds(harness)).toHaveLength(1);
+  deletion?.rollback();
+  await harness.flush();
+  // After the rollback it is refused again and kept as a failed turn.
+  expect(refusals).toBe(2);
+  expect(kept).toEqual(['remote-implement']);
+  expect(queuedRowIds(harness)).toEqual([]);
 });
 
 it('releases an earlier background-held row despite a later row external refusal', async () => {

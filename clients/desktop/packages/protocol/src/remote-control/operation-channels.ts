@@ -1012,6 +1012,14 @@ export const REMOTE_EVENT_CHANNELS = {
  * over the narrow `chat:read-delegation-*` channels (CAN-7432).
  */
 export const REMOTE_MEMBER_CHANNELS = {
+  archiveScheduleImpact: {
+    branches: [
+      {
+        when: 'a host that advertises archive schedule impact',
+        invoke: [C.automationsListArchiveImpact],
+      },
+    ],
+  },
   transcripts: {
     requires: ['delegationTranscriptReads'],
     invoke: [C.chatReadDelegationPage, C.chatReadDelegationContent],

@@ -12,6 +12,10 @@ import {
   type WorktreeLayoutReadAheadIntent,
 } from '@/lib/panels/persistence-bridge';
 import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
+import {
+  registerPairedTeardown,
+  type DropsPairedKey,
+} from '@/lib/paired-teardown';
 import { resolveAttentionLanding } from './attention-landing';
 import { chatScopeKey } from './revisioned-sync';
 import { chatStoreApi } from './store-ref';
@@ -99,8 +103,14 @@ const QUEUE_LIMIT = 8;
 let running: {
   note(target: ChatPrefetchTarget, source: ChatPrefetchSource): void;
   end(target: ChatPrefetchTarget): void;
+  /** Drops the pending intents of a torn-down paired computer (CAN-8307). */
+  forget(drops: DropsPairedKey): void;
   dispose: () => void;
 } | null = null;
+
+registerPairedTeardown('chat prefetch intents', (drops) => {
+  running?.forget(drops);
+});
 
 function targetKey(target: ChatPrefetchTarget): string {
   return JSON.stringify([
@@ -364,6 +374,14 @@ export function startChatPrefetch(host: ChatPrefetchHost): () => void {
       // One a click opened meanwhile already took them.
       readAheads.get(key)?.();
       readAheads.delete(key);
+    },
+    forget: (drops): void => {
+      for (const intent of Array.from(intents.values()))
+        if (drops(intent.target.projectId)) scheduler.end(intent.target);
+      for (let index = queue.length - 1; index >= 0; index -= 1)
+        if (drops(queue[index]?.target.projectId)) queue.splice(index, 1);
+      if (focusedTarget && drops(focusedTarget.target.projectId))
+        focusedTarget = null;
     },
     dispose: (): void => {
       if (disposed) return;

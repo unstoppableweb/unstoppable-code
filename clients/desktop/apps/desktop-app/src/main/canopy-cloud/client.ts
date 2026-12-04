@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   classifyFetchFailure,
@@ -586,6 +587,37 @@ async function withBoundedCloudReadRetry<T>(options: {
   throw new Error('Cloud read retry loop ended unexpectedly.');
 }
 
+/** Sign-out relay revocations still in flight (CAN-7468). */
+const pendingSignOutRevocations = new Set<Promise<void>>();
+
+/**
+ * Tracks sign-out's relay revocation until it settles, so a relay token
+ * minted meanwhile isn't stamped before its cutoff. Never rejects.
+ */
+export function trackSignOutRevocation(
+  revocation: Promise<void>,
+): Promise<void> {
+  const settled = revocation
+    .catch(() => undefined)
+    .finally(() => {
+      pendingSignOutRevocations.delete(settled);
+    });
+  pendingSignOutRevocations.add(settled);
+  return settled;
+}
+
+/**
+ * Mints this computer's relay token, after any sign-out revocation still in
+ * flight (bounded by its request timeout). Callers hold no lock.
+ */
+export async function requestDeviceRelayToken(body: string): Promise<unknown> {
+  await Promise.all([...pendingSignOutRevocations]);
+  return requestCanopyCloudJson<unknown>('/api/v1/device-relay/token', {
+    method: 'POST',
+    body,
+  });
+}
+
 export async function requestCanopyCloudJson<T>(
   pathname: string,
   init?: CanopyCloudJsonRequestInit,
@@ -1127,8 +1159,55 @@ export async function requestCanopyCloudNoContent(
   }
 }
 
+/**
+ * Asks the web app to close and refuse one of the account's devices' relay
+ * tokens (CAN-7468). Each call is one revocation; a retry of it would carry
+ * the same idempotency key.
+ */
+export async function revokeDeviceRelayAccess(
+  apiKey: string,
+  deviceId: string,
+): Promise<void> {
+  const url = buildCloudPath(
+    getCanopyCloudBaseUrl(),
+    '/api/v1/device-relay/revocations',
+  );
+  let handle: Awaited<ReturnType<typeof fetchCanopyCloud>> | null = null;
+  try {
+    handle = await fetchCanopyCloud(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ deviceId, idempotencyKey: randomUUID() }),
+    });
+    if (!handle.response.ok) {
+      throw await httpErrorFromResponse(handle.response);
+    }
+  } catch (error) {
+    if (error instanceof CanopyCloudClientError) throw error;
+    throw new CanopyCloudClientError(
+      'network-error',
+      isAbortError(error)
+        ? `${CLOUD_DISPLAY_NAME} request timed out.`
+        : error instanceof Error
+          ? error.message
+          : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+    );
+  } finally {
+    handle?.cleanup();
+  }
+}
+
+/**
+ * Revokes this desktop's OAuth key. With `relayDeviceId`, the web app
+ * revokes that relay device in the same step (CAN-7468).
+ */
 export async function revokeCurrentOAuthDesktopKey(
   apiKey: string,
+  relayDeviceId: string | null = null,
 ): Promise<void> {
   const baseUrl = getCanopyCloudBaseUrl();
   const url = buildCloudPath(
@@ -1143,7 +1222,13 @@ export async function revokeCurrentOAuthDesktopKey(
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${apiKey}`,
+        ...(relayDeviceId === null
+          ? {}
+          : { 'Content-Type': 'application/json' }),
       },
+      ...(relayDeviceId === null
+        ? {}
+        : { body: JSON.stringify({ relayDeviceId }) }),
     });
     if (!handle.response.ok) {
       throw await httpErrorFromResponse(handle.response);

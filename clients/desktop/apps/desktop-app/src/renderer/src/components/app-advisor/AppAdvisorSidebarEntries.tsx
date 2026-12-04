@@ -9,9 +9,10 @@
  *
  * Only chats with a message are listed: the Orchestrator page keeps one
  * empty draft entry for its new-chat state (reused, never duplicated), which
- * is not a chat yet. Pin, rename, archive and delete stay in the
- * Orchestrator's separate window for now (see
- * docs/planning/2026-11-09-orchestrator-normal-chat-layout).
+ * is not a chat yet. Pin, rename, archive, delete and groups are not
+ * offered from the docked layout yet: the docked page no longer links to
+ * the separate window (CAN-8870), and these actions are tracked in
+ * CAN-8878 (see docs/planning/2026-11-09-orchestrator-normal-chat-layout).
  *
  * A custom Bot's row lists its Tasks the same way, from its own workspace,
  * and choosing one opens that Bot on it (CAN-8614).
@@ -237,23 +238,5 @@ export function AppAdvisorSidebarEntries({
         />
       ))}
     </div>
-  );
-}
-
-/**
- * A custom Bot's Tasks under its sidebar row, listed and opened the way the
- * Orchestrator's chats are (CAN-8614). `docked`: this Bot's page shows in
- * this window.
- */
-export function BotSidebarEntries({
-  botId,
-  docked,
-}: {
-  botId: BotId;
-  docked: boolean;
-}): JSX.Element | null {
-  const entries = useAppAdvisorSidebarEntries(true, docked, botId);
-  return (
-    <AppAdvisorSidebarEntries entries={entries} docked={docked} botId={botId} />
   );
 }

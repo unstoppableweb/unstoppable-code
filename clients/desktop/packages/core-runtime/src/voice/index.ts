@@ -34,16 +34,4 @@ export {
   type VoiceModelRequest,
   type VoiceTurnRecord,
 } from './conversation';
-export {
-  HANDOFF_MARKER,
-  PhraseChunker,
-  SUMMARY_SYSTEM_PROMPT,
-  classifyConfirmation,
-  handoffTitle,
-  mayBeHandoff,
-  parseHandoff,
-  speakable,
-  voiceSystemPrompt,
-  withoutClosingPunctuation,
-  type VoiceSystemPromptOptions,
-} from './speech';
+export { PhraseChunker, classifyConfirmation, speakable } from './speech';

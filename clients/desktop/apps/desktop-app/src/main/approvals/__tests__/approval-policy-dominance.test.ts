@@ -25,6 +25,12 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { seedEmptyApprovalRuleSources } from '../../__tests__/helpers/approval-rule-sources';
 import {
+  createDesktopEnvironmentPort,
+  type DesktopEnvironmentPort,
+} from '../../agent-actions/desktop-environment-port';
+import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
+import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
+import {
   inheritedDenyRules,
   isApprovalPolicyWithin,
   startedChatApprovalMode,
@@ -513,6 +519,78 @@ describe('approval policy dominance', () => {
         ),
       ).toBe(false);
     });
+  });
+});
+
+describe('an agent message to a chat that writes the workspace CLAUDE.md without asking (CAN-4735)', () => {
+  const root = '/ws/worktrees/a';
+  const caller = {
+    workspaceId: 'ws-dominance',
+    worktreeId: 'wt-1',
+    chatId: 'chat-caller',
+  };
+  const target = {
+    workspaceId: 'ws-dominance',
+    worktreeId: 'wt-target',
+    chatId: 'chat-target',
+  };
+  const host: CanopyInjectedToolRuntime = {
+    requestUserAnswers: () => Promise.resolve([]),
+    loadScriptOutput: () => Promise.resolve({ found: false, lines: [] }),
+    worktreeActionRuntime: {
+      projectId: caller.workspaceId,
+      worktreeId: caller.worktreeId,
+      chatId: caller.chatId,
+      cwd: root,
+      getWindow: () => null,
+      interfacePort: windowAgentInterfacePort(() => null),
+    },
+    worktreeWatcherRuntime: {
+      projectId: caller.workspaceId,
+      worktreeId: caller.worktreeId,
+      chatId: caller.chatId,
+    },
+  };
+
+  /** Both chats in Auto at one root; the target's session may drop the instruction files' write protection. */
+  function port(dropTargetWriteOnly: boolean): DesktopEnvironmentPort {
+    return createDesktopEnvironmentPort({
+      runtime: () => {
+        throw new Error('The message admission reaches no operation.');
+      },
+      listModels: () => Promise.reject(new Error('unused')),
+      listWorkEntries: () => Promise.resolve([]),
+      chatApprovalPolicy: () =>
+        Promise.resolve({ mode: 'auto', sessionRules: [], root }),
+      effectiveApprovalPolicy: async (source) => {
+        const policy = await effectiveApprovalPolicy(source);
+        return dropTargetWriteOnly &&
+          policy &&
+          source.worktreeId === target.worktreeId
+          ? { ...policy, protectedFileWriteOnlyPaths: [] }
+          : policy;
+      },
+      newChatApprovalMode: () => Promise.resolve('auto'),
+      liveApprovalMode: (_chat, mode) => mode,
+      callerSessionApprovalRules: (_chat, rules) => rules,
+      approvalSettingsRevision: () => 0,
+      chatApprovalStateRevision: () => 0,
+      chatExecutionRoot: () => Promise.resolve(root),
+      terminalDrivenChatIds: () => Promise.resolve([]),
+      terminalTurnStates: () => Promise.resolve(() => undefined),
+    });
+  }
+
+  it('admits it while the target asks before writing them, as the caller does', async () => {
+    await expect(
+      port(false).agentMessageAdmission(target, { scope: caller, host }),
+    ).resolves.toBeDefined();
+  });
+
+  it('refuses it when the target dropped that protection', async () => {
+    await expect(
+      port(true).agentMessageAdmission(target, { scope: caller, host }),
+    ).rejects.toMatchObject({ code: 'authorization_conflict' });
   });
 });
 

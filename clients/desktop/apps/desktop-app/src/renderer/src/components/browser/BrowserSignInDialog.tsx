@@ -10,6 +10,7 @@ import { TextInput } from '@canopy/ui-shared';
 import type { BrowserAuthRequest } from '@canopy/execution-engine/types/browser';
 import { Button } from '@/components/shared/Button';
 import { DialogModal } from '@canopy/ui-shared/components';
+import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 function authRequestHost(origin: string): string {
   try {
@@ -24,6 +25,8 @@ interface BrowserSignInDialogProps {
   request: BrowserAuthRequest;
   /** Closes the dialog; the sign-in stays pending on the notice. */
   onClose: () => void;
+  /** Masks the server's host and realm in session replay (a paired computer's). */
+  maskServer?: boolean;
 }
 
 /**
@@ -36,6 +39,7 @@ export function BrowserSignInDialog({
   browserId,
   request,
   onClose,
+  maskServer = false,
 }: BrowserSignInDialogProps): JSX.Element {
   const titleId = useId();
   const usernameRef = useRef<HTMLInputElement | null>(null);
@@ -78,18 +82,22 @@ export function BrowserSignInDialog({
     <DialogModal
       containment="parent"
       title={
-        <span title={request.origin}>
+        <BrowserServerOrigin title={request.origin} masked={maskServer}>
           {request.isProxy
             ? `Sign in to the proxy ${host}`
             : `Sign in to ${host}`}
-        </span>
+        </BrowserServerOrigin>
       }
       titleId={titleId}
       subtitle={
         request.realm ? (
-          <span className="block truncate" title={request.realm}>
+          <BrowserServerOrigin
+            className="block truncate"
+            title={request.realm}
+            masked={maskServer}
+          >
             {`“${request.realm}”`}
-          </span>
+          </BrowserServerOrigin>
         ) : undefined
       }
       onClose={onClose}

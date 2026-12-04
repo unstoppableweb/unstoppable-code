@@ -1626,7 +1626,9 @@ export async function runNativeSurvivalBatch(
       const card = runsSection.getByTestId(
         `pipeline-run-card-${run.executionId}`,
       );
-      await expect(card).toContainText(status, { timeout: 30_000 });
+      await expect(card).toHaveAttribute('data-run-status', status, {
+        timeout: 30_000,
+      });
       await expect(
         runsSection.locator('[data-testid^="pipeline-run-card-"]').filter({
           hasText: `${name} ${status === 'success' ? 'finish' : 'cancel'}`,
@@ -1656,7 +1658,8 @@ export async function runNativeSurvivalBatch(
       for (const [condition, run] of adverseRuns)
         await expect(
           runsSection.getByTestId(`pipeline-run-card-${run.executionId}`),
-        ).toContainText(
+        ).toHaveAttribute(
+          'data-run-status',
           condition === 'exhausted' && !credits ? 'success' : 'cancelled',
           { timeout: 30_000 },
         );

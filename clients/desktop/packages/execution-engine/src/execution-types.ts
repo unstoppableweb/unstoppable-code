@@ -36,42 +36,10 @@ export type {
   UsageDataProhibitionSource,
 } from '@canopy/protocol/usage-data';
 
-/**
- * Local ownership binding of a workspace to an organization project
- * (CAN-2954, plan chapter 03). Absent means Personal. Written by the
- * materialization coordinator when a catalog project is set up on this
- * device; readers only ever stamp it onto sidebar and snapshot rows.
- */
-export interface WorkspaceOwnerBinding {
-  type: 'organization';
-  /** Organization external id (lower-case UUID). */
-  organizationId: string;
-  /** Tracked workspace (project definition) external id. */
-  projectId: string;
-  /** Workspace instance external id claimed for this checkout. */
-  instanceId: string;
-  bindingGeneration: number;
-}
-
-/**
- * Durable record of an existing workspace converted between owners
- * (CAN-3415). Written only by the organization-project conversion and its
- * move back in Electron main; absent means the workspace was never converted.
- * `movedBackAt` marks a workspace that was moved back to its previous owner,
- * which automatic conversion (CAN-3416) must never convert again.
- */
-export interface WorkspaceOwnershipTransfer {
-  version: 1;
-  /** The owner before the conversion. Only Personal workspaces convert. */
-  previousOwner: { type: 'personal' };
-  /** Organization external id (lower-case UUID) the workspace moved to. */
-  organizationId: string;
-  /** Organization project (tracked workspace) external id. */
-  projectId: string;
-  convertedAt: string;
-  /** Set when the workspace was moved back to `previousOwner`. */
-  movedBackAt?: string;
-}
+export type {
+  WorkspaceOwnerBinding,
+  WorkspaceOwnershipTransfer,
+} from '@canopy/core-runtime/node/workspace/workspace-config-types';
 
 export { DEFAULT_CODEX_APP_SERVER_IDLE_TIMEOUT_MINUTES } from '@canopy/protocol/preferences';
 
@@ -230,6 +198,13 @@ export interface CreateTrackedPlanRequest extends TrackedPlanListRequest {
 }
 
 export interface UpdateTrackedPlanRequest extends TrackedPlanGetRequest {
+  /**
+   * What the write was read against (CAN-8678): with any of them, a write
+   * against a plan that has since moved on is refused as a revision conflict.
+   */
+  expectedRevision?: number;
+  expectedSource?: TrackedPlanSource;
+  expectedReviewStatus?: TrackedPlanReviewStatus;
   proposalRequestId?: string;
   content?: string;
   title?: string;

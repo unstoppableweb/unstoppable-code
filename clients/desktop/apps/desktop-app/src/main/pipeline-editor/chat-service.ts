@@ -58,6 +58,10 @@ import {
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
 } from '../agents/session-manager';
+import {
+  isPersonWorkflowAssistantInput,
+  noteWorkflowAssistantInput,
+} from './turn-initiator';
 import { sendToWindowDetailed } from '../lib/window-send';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import {
@@ -182,6 +186,13 @@ export async function dispatchPipelineEditorChatMessage(
 
   validateId(request.chatId, 'chatId');
   validateId(request.userMessageId, 'userMessageId');
+  // Whether the turn this message roots is the person's decides whose its
+  // edits are; the editor's save and schedule tools read it.
+  noteWorkflowAssistantInput(
+    request.chatId,
+    request.userMessageId,
+    isPersonWorkflowAssistantInput(request),
+  );
   const resourceGuard =
     await getResourceMonitorService().reserveChatTurnStart();
   let editorTurnRun: ChatTurnRunHandle | undefined;

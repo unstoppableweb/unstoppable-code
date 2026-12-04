@@ -211,6 +211,11 @@ export type ChatStateTransactionOptions = V2MutationOptions & {
    */
   terminalPrompt?: TerminalPromptLatch;
   /**
+   * A refused remote prompt that only the queue's cancel writes (CAN-8775):
+   * it never ran, so it doesn't set the remote-turn latch.
+   */
+  unsentRemoteInputId?: string;
+  /**
    * Called synchronously once the transaction holds its place in the scope's
    * commit order (its turn of the scope lease is queued). A producer that
    * must keep its own order may submit its next transaction from then on,
@@ -2589,6 +2594,7 @@ export class ChatStateV2Repository {
       trustedPrimaryRoleChange,
       allowPrimaryScopeDeletion,
       terminalPrompt,
+      unsentRemoteInputId,
       ...mutationOptions
     } = options;
     const entry = this.entry(scope);
@@ -2707,7 +2713,12 @@ export class ChatStateV2Repository {
         );
         noteApprovalStateChanges(scope, current, mutations);
         // The remote-turn latch follows this commit's own writes (CAN-8335).
-        return withRemoteTurnLatch(current, mutations, terminalPrompt);
+        return withRemoteTurnLatch(
+          current,
+          mutations,
+          terminalPrompt,
+          unsentRemoteInputId,
+        );
       };
       const built = build(current, revision, context);
       return Array.isArray(built) ? admit(built) : built.then(admit);
@@ -3486,6 +3497,40 @@ export class ChatStateV2Repository {
     return this.serialized(entry, async () => {
       await this.loadChildReadScope(scope, entry);
       return entry.backend.readStoredParentMessage(chatId, messageId);
+    });
+  }
+
+  /**
+   * One committed row of a live chat, only from a scope that is already
+   * loaded (PM 262). It never creates or loads a scope entry, so it never
+   * enters migration, the Bot storage guard, visual staging, recovery or
+   * promotion, and it writes nothing. `cold` when the scope is not loaded or
+   * is draining, `uncommitted` for a row written but not committed yet; the
+   * caller answers unavailable for both.
+   * Archived chats and torn locators read as no row.
+   */
+  public async readLiveCommittedMessage(
+    scope: ChatScopeKey,
+    chatId: string,
+    messageId: string,
+  ): Promise<
+    | { readonly kind: 'cold' }
+    | { readonly kind: 'uncommitted' }
+    | { readonly kind: 'read'; readonly message?: PersistedChatMessage }
+  > {
+    const directory = ChatStorageV2.fromLegacyPaths(this.resolve(scope), {
+      maxManifestVersion: 4,
+    }).directory;
+    const entry = this.scopes.get(directory);
+    const servable = (candidate: ScopeEntry | undefined): boolean =>
+      candidate !== undefined &&
+      this.accepting &&
+      candidate.deleting === 0 &&
+      candidate.lifecycle === 'ready';
+    if (!entry || !servable(entry)) return { kind: 'cold' };
+    return this.serialized(entry, async () => {
+      if (!servable(entry)) return { kind: 'cold' };
+      return entry.backend.readLiveCommittedMessage(chatId, messageId);
     });
   }
 

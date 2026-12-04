@@ -107,6 +107,7 @@ export async function persistTurnRefThroughWorker(
   worktreeId: string,
   treeSha: string,
   dispatcher?: WorkerGitLocalMutationDispatcher,
+  pairStartTrees?: readonly string[],
 ): Promise<void> {
   const runtime = dispatcher ?? activeLocalGitMutationDispatcher();
   await legacy(
@@ -117,7 +118,15 @@ export async function persistTurnRefThroughWorker(
       (bindingId) =>
         runtime.instruction(
           'worker.git.turnRef.persist',
-          { bindingId, projectId, worktreeId, treeSha },
+          {
+            bindingId,
+            projectId,
+            worktreeId,
+            treeSha,
+            ...(pairStartTrees?.length
+              ? { pairStartTrees: [...pairStartTrees] }
+              : {}),
+          },
           { caller: coreCaller },
         ),
     ),

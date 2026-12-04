@@ -1,3 +1,30 @@
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  readChatAttachmentPreview,
+  type AttachmentPreviewRootCandidate,
+} from '../../lib/chat-attachment-preview';
+import {
+  RemoteControlAttachmentPreviewReplySchema,
+  type RemoteControlAttachmentPreviewReply,
+} from '@canopy/protocol/remote-control/attachment-preview';
+import { serveChatAttachmentPreview } from '../../ipc/chat-attachment-preview-ipc';
+import { INTERFACE_RELAY_ALLOWLIST } from '../renderer-relay/interface-allowlist.generated';
+import {
+  RENDERER_RELAY_SURFACES,
+  relayAllows,
+} from '../renderer-relay/surface-allowlist';
 import type {
   ChatStateCommandPort,
   ChatStateSnapshot,
@@ -13,6 +40,7 @@ import {
   CoreChatSendReceiptResultSchema,
   CoreChatTranscriptPageResultSchema,
   CoreChatTranscriptBlocksPageResultSchema,
+  CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES,
 } from '@canopy/protocol/canopy-core';
 import { IdentifierValidationError } from '../../lib/identifier-validation-error';
 import { createDesktopRuntime } from '../desktop-runtime';
@@ -1574,6 +1602,845 @@ describe('bounded block projection regression', () => {
           code: 'core.chat.transcript.blocks.page.staleCursor',
         },
       });
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+});
+
+describe('chat attachment previews for paired phones (PM 262)', () => {
+  const PNG = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  ]);
+  let base: string;
+  let root: string;
+  let outside: string;
+  let files: Record<string, string>;
+  let records: Map<string, readonly string[]>;
+
+  beforeEach(async () => {
+    // A real folder: the read resolves links and checks file identity.
+    base = await realpath(await mkdtemp(join(tmpdir(), 'attachment-preview-')));
+    root = join(base, 'attachments');
+    outside = join(base, 'elsewhere');
+    await mkdir(root);
+    await mkdir(outside);
+    files = {
+      picture: join(root, 'picture.png'),
+      gif: join(root, 'animation.gif'),
+      secret: join(outside, 'secret.png'),
+      link: join(root, 'link.png'),
+      swapped: join(root, 'swapped.png'),
+      traversal: join(root, '..', 'elsewhere', 'secret.png'),
+      text: join(root, 'notes.txt'),
+      disguised: join(root, 'disguised.png'),
+      large: join(root, 'large.png'),
+      gone: join(root, 'gone.png'),
+      folder: join(root, 'folder.png'),
+    };
+    await writeFile(files.picture, PNG);
+    await writeFile(files.gif, Buffer.from('GIF89a-frames'));
+    await writeFile(files.secret, PNG);
+    await symlink(files.secret, files.link);
+    await writeFile(files.swapped, PNG);
+    await writeFile(files.text, 'plain text');
+    await writeFile(files.disguised, Buffer.from('<svg></svg>'));
+    await writeFile(files.large, PNG);
+    await truncate(files.large, CORE_CHAT_ATTACHMENT_PREVIEW_MAX_BYTES + 1);
+    await mkdir(files.folder);
+    records = new Map([
+      [
+        'chat-1/message-1',
+        [
+          ...Object.values(files),
+          // Listed, but outside the folders: refused alike whether or not
+          // the file exists, so the read never tells which.
+          join(outside, 'secret.png'),
+          join(outside, 'absent.png'),
+          '/etc/hosts',
+        ],
+      ],
+      ['chat-1/assistant-only', []],
+    ]);
+    cold = false;
+    gate = undefined;
+    diagnostics = [];
+  });
+
+  afterEach(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+
+  let cold: boolean;
+  let gate: Promise<void> | undefined;
+  let diagnostics: Array<[string, string]>;
+
+  function previewRuntime(
+    options: {
+      roots?: () => readonly { anchor: string; root: string }[];
+      excluded?: () => readonly string[];
+      desktopFolders?: boolean;
+      screen?: 'shown' | 'hidden' | 'unavailable';
+    } = {},
+  ): ReturnType<typeof createDesktopRuntime> {
+    const port = portFixture();
+    port.readMessageAttachmentPaths = jest.fn(async (request) => {
+      await gate;
+      if (cold) return { kind: 'unavailable' as const };
+      const attachmentPaths =
+        records.get(
+          `${request.projectId}/${request.worktreeId}/${request.chatId}/${request.messageId}`,
+        ) ??
+        (request.projectId === scope.workspaceId &&
+        request.worktreeId === scope.worktreeId
+          ? records.get(`${request.chatId}/${request.messageId}`)
+          : undefined);
+      return attachmentPaths === undefined
+        ? { kind: 'read' as const }
+        : { kind: 'read' as const, attachmentPaths };
+    });
+    return createDesktopRuntime({
+      chatServices: {
+        getPort: () => port,
+        // Without desktopFolders, controlled folders: every scope's is
+        // `root` (a wrong project still misses by its record).
+        ...(options.desktopFolders
+          ? {}
+          : {
+              attachmentRoots: () =>
+                options.roots?.() ?? [{ anchor: base, root }],
+              excludedAttachmentRoots: () => options.excluded?.() ?? [],
+            }),
+        diagnoseAttachmentPreview: (stage, code) => {
+          diagnostics.push([stage, code]);
+        },
+        // Without a screen, the desktop's own secret view (isolated store).
+        ...(options.screen === undefined
+          ? {}
+          : {
+              screenAttachmentPreview: (
+                bytes: Uint8Array,
+                paths: readonly string[],
+              ): Promise<'shown' | 'hidden' | 'unavailable'> => {
+                screened.push({ bytes: bytes.byteLength, paths });
+                return Promise.resolve(options.screen ?? 'shown');
+              },
+            }),
+      },
+    });
+  }
+
+  let screened: Array<{ bytes: number; paths: readonly string[] }> = [];
+
+  function reply(
+    dispatcher: ReturnType<typeof createDesktopRuntime>,
+    request: Record<string, unknown>,
+    session: {
+      peer?: string;
+      stillAllowed?: () => boolean;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<RemoteControlAttachmentPreviewReply> {
+    return serveChatAttachmentPreview(
+      {
+        projectId: scope.workspaceId,
+        worktreeId: scope.worktreeId,
+        chatId: scope.chatId,
+        messageId: 'message-1',
+        ...request,
+      },
+      (params, signal) =>
+        dispatcher.query('core.chat.attachmentPreview.read', params, {
+          caller,
+          signal,
+        }),
+      {
+        // A tracked bridge of a paired phone, as the IPC handler passes it.
+        bridge: {
+          peer: session.peer ?? 'phone-1',
+          stillAllowed: session.stillAllowed ?? ((): boolean => true),
+        },
+        signal: session.signal ?? new AbortController().signal,
+      },
+    );
+  }
+
+  it('keeps the attachment preview read off every renderer relay surface and access mode (PM 262)', () => {
+    const method = 'core.chat.attachmentPreview.read';
+    for (const mode of [
+      'authority',
+      'replica',
+      'delegated-execution',
+      'read-only',
+      'owner',
+    ] as const)
+      for (const kind of ['query', 'instruction', 'stream'] as const) {
+        expect(INTERFACE_RELAY_ALLOWLIST[mode][kind]).not.toContain(method);
+        for (const surface of RENDERER_RELAY_SURFACES)
+          expect(relayAllows(surface, kind, method, mode)).toBe(false);
+      }
+    // A sibling chat read stays on the main surface: the exclusion is this
+    // operation's alone.
+    expect(relayAllows('main', 'query', 'core.chat.content.read')).toBe(true);
+    expect(
+      relayAllows('main', 'query', 'core.chat.content.read', 'read-only'),
+    ).toBe(true);
+  });
+
+  it('refuses a sender without a tracked bridge, or whose pairing guard cannot answer, before any lookup (PM 262)', async () => {
+    const read = jest.fn(
+      (): Promise<never> => Promise.reject(new Error('not reached')),
+    );
+    const request = {
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+      chatId: scope.chatId,
+      messageId: 'message-1',
+      path: files.picture,
+    };
+    const signal = new AbortController().signal;
+    // The local renderer or any other window: no tracked bridge.
+    await expect(
+      serveChatAttachmentPreview(request, read, { bridge: null, signal }),
+    ).resolves.toEqual({ ok: false, reason: 'refused' });
+    // Not even a malformed request is looked at without a bridge.
+    await expect(
+      serveChatAttachmentPreview({}, read, { bridge: null, signal }),
+    ).resolves.toEqual({ ok: false, reason: 'refused' });
+    // A bridge whose pairing guard throws: indeterminate, refused.
+    await expect(
+      serveChatAttachmentPreview(request, read, {
+        bridge: {
+          peer: 'phone-1',
+          stillAllowed: (): boolean => {
+            throw new Error('indeterminate');
+          },
+        },
+        signal,
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'refused' });
+    // A bridge whose pairing is already gone: nothing is read.
+    await expect(
+      serveChatAttachmentPreview(request, read, {
+        bridge: { peer: 'phone-1', stillAllowed: (): boolean => false },
+        signal,
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('serves a picture the message lists and refuses everything else with a typed reason', async () => {
+    const dispatcher = previewRuntime();
+    try {
+      const served = await reply(dispatcher, { path: files.picture });
+      expect(served).toEqual({
+        ok: true,
+        mediaType: 'image/png',
+        data: Buffer.from(PNG).toString('base64'),
+        byteLength: PNG.byteLength,
+      });
+      expect(RemoteControlAttachmentPreviewReplySchema.parse(served)).toEqual(
+        served,
+      );
+      expect(await reply(dispatcher, { path: files.gif })).toMatchObject({
+        ok: true,
+        mediaType: 'image/gif',
+      });
+
+      const refusals: Array<[Record<string, unknown>, string]> = [
+        // A real picture the message does not list.
+        [{ path: join(root, 'other.png') }, 'not-attachment'],
+        [{ path: '/etc/passwd' }, 'not-attachment'],
+        // Listed, but outside the scope's folders: one reason, existing or
+        // not, a picture or not.
+        [{ path: join(outside, 'secret.png') }, 'refused'],
+        [{ path: join(outside, 'absent.png') }, 'refused'],
+        [{ path: '/etc/hosts' }, 'refused'],
+        // The listed path, spelled differently, is not the listed path.
+        [{ path: `${root}/./picture.png` }, 'not-attachment'],
+        // A wrong chat, message, project or worktree.
+        [{ chatId: 'chat-2', path: files.picture }, 'not-attachment'],
+        [{ messageId: 'message-2', path: files.picture }, 'not-attachment'],
+        [
+          { messageId: 'assistant-only', path: files.picture },
+          'not-attachment',
+        ],
+        [{ projectId: 'project-2', path: files.picture }, 'not-attachment'],
+        [{ worktreeId: 'worktree-2', path: files.picture }, 'not-attachment'],
+        // Listed, but a link out of the attachment folder, a path that
+        // climbs out of it, or a directory.
+        [{ path: files.link }, 'refused'],
+        [{ path: files.traversal }, 'refused'],
+        [{ path: files.folder }, 'refused'],
+        // Listed, but not a picture, by name or by signature.
+        [{ path: files.text }, 'unsupported-type'],
+        [{ path: files.disguised }, 'unsupported-type'],
+        [{ path: files.large }, 'too-large'],
+        [{ path: files.gone }, 'missing'],
+        // Malformed requests.
+        [{ path: files.picture, extra: true }, 'invalid-request'],
+        [{ path: 'relative.png', chatId: 'Chat 1' }, 'invalid-request'],
+        [{ path: `${files.picture}\0` }, 'invalid-request'],
+      ];
+      for (const [request, reason] of refusals)
+        expect([request, await reply(dispatcher, request)]).toEqual([
+          request,
+          { ok: false, reason },
+        ]);
+
+      // A listed file replaced by a link to another file is refused.
+      await rm(files.swapped);
+      await symlink(files.secret, files.swapped);
+      expect(await reply(dispatcher, { path: files.swapped })).toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  it('answers unavailable for a cold scope, and diagnoses a failed folder by stage only (PM 262)', async () => {
+    cold = true;
+    let dispatcher = previewRuntime();
+    try {
+      expect(await reply(dispatcher, { path: files.picture })).toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+    } finally {
+      await dispatcher.shutdown();
+    }
+    cold = false;
+    dispatcher = previewRuntime({
+      roots: () => {
+        throw new Error(`cannot resolve ${root}`);
+      },
+    });
+    try {
+      expect(await reply(dispatcher, { path: files.picture })).toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+      expect(diagnostics).toEqual([['attachment-root', 'resolve-failed']]);
+      expect(JSON.stringify(diagnostics)).not.toContain(base);
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  it('never answers a revoked or ended session with the picture, and bounds reads per phone (PM 262)', async () => {
+    const dispatcher = previewRuntime();
+    try {
+      // Ended before the read: nothing is read.
+      const ended = new AbortController();
+      ended.abort();
+      expect(
+        await reply(
+          dispatcher,
+          { path: files.picture },
+          { signal: ended.signal },
+        ),
+      ).toEqual({ ok: false, reason: 'unavailable' });
+
+      // Ended while the record is read: the read stops, no picture.
+      let open = (): void => undefined;
+      gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const ending = new AbortController();
+      const cancelled = reply(
+        dispatcher,
+        { path: files.picture },
+        { signal: ending.signal },
+      );
+      ending.abort();
+      open();
+      expect(await cancelled).toEqual({ ok: false, reason: 'unavailable' });
+
+      // Pairing revoked while the file is read: the reply carries no bytes.
+      let paired = true;
+      gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const revoked = reply(
+        dispatcher,
+        { path: files.picture },
+        { stillAllowed: () => paired },
+      );
+      paired = false;
+      open();
+      expect(await revoked).toEqual({ ok: false, reason: 'unavailable' });
+
+      // Two reads in flight per phone; a third is answered at once, and
+      // another phone is not held up.
+      gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const first = reply(dispatcher, { path: files.picture });
+      const second = reply(dispatcher, { path: files.gif });
+      expect(await reply(dispatcher, { path: files.picture })).toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      const otherPhone = reply(
+        dispatcher,
+        { path: files.picture },
+        { peer: 'phone-2' },
+      );
+      open();
+      expect(await first).toMatchObject({ ok: true });
+      expect(await second).toMatchObject({ ok: true });
+      expect(await otherPhone).toMatchObject({ ok: true });
+      // Released: the phone reads again.
+      gate = undefined;
+      expect(await reply(dispatcher, { path: files.picture })).toMatchObject({
+        ok: true,
+      });
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  it('never serves a file in the folder every Bot shares, even inside an allowed folder (PM 262)', async () => {
+    // A Work Entry folder that happens to hold the shared Bot folder: its
+    // own pictures are served, the shared folder's are refused.
+    const shared = join(root, 'bots-shared');
+    await mkdir(shared);
+    const sharedPicture = join(shared, 'bot.png');
+    await writeFile(sharedPicture, PNG);
+    records.set('chat-1/message-1', [files.picture, sharedPicture]);
+    const dispatcher = previewRuntime({ excluded: () => [shared] });
+    try {
+      expect(await reply(dispatcher, { path: files.picture })).toMatchObject({
+        ok: true,
+        mediaType: 'image/png',
+      });
+      expect(await reply(dispatcher, { path: sharedPicture })).toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+      // A listed link inside the scope's folder into the shared one.
+      const link = join(root, 'to-shared.png');
+      await symlink(sharedPicture, link);
+      records.set('chat-1/message-1', [link]);
+      expect(await reply(dispatcher, { path: link })).toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+    } finally {
+      await dispatcher.shutdown();
+    }
+    // Without the shared folder's location nothing is served.
+    records.set('chat-1/message-1', [files.picture]);
+    const unknown = previewRuntime({
+      excluded: () => {
+        throw new Error('no app data folder');
+      },
+    });
+    try {
+      expect(await reply(unknown, { path: files.picture })).toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+      expect(diagnostics).toContainEqual([
+        'attachment-root',
+        'exclusion-resolve-failed',
+      ]);
+    } finally {
+      await unknown.shutdown();
+    }
+  });
+
+  it("refuses Bot, Orchestrator and Cowork previews from the desktop's own folders and serves a worktree's (PM 262)", async () => {
+    // The desktop's real folder resolution, under a synthetic data folder.
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(base, 'data');
+    try {
+      const {
+        resolveAgentAttachmentsDirCandidates,
+        resolveAttachmentPreviewRoots,
+        sharedBotAttachmentsDirCandidates,
+      } = await import('../../lib/agent-attachments');
+      const shared = sharedBotAttachmentsDirCandidates()[0];
+      const worktree = resolveAgentAttachmentsDirCandidates(
+        scope.workspaceId,
+        scope.worktreeId,
+      )[0];
+      if (!shared || !worktree) throw new Error('No attachment folders');
+      expect(shared.startsWith(join(base, 'data'))).toBe(true);
+      expect(worktree.startsWith(join(base, 'data'))).toBe(true);
+      const customBot = 'bot--01hzzzzzzzzzzzzzzzzzzzzzzz';
+      // The default Bot sends into the shared Orchestrator-home folder, a
+      // custom Bot into its own home (CAN-7410); previews get no folder for
+      // either.
+      expect(
+        resolveAgentAttachmentsDirCandidates('app-advisor', 'main'),
+      ).toEqual(sharedBotAttachmentsDirCandidates());
+      const customBotFolders = resolveAgentAttachmentsDirCandidates(
+        customBot,
+        'main',
+      );
+      expect(customBotFolders.length).toBeGreaterThan(0);
+      for (const folder of customBotFolders) {
+        expect(sharedBotAttachmentsDirCandidates()).not.toContain(folder);
+        expect(folder.startsWith(join(base, 'data'))).toBe(true);
+      }
+      for (const projectId of ['app-advisor', customBot])
+        expect(resolveAttachmentPreviewRoots(projectId, 'main')).toEqual([]);
+      // Cowork Work Entries of one workspace share its registered folder,
+      // so they get no preview folder either; sends keep theirs.
+      const { registerWorkspaceTypes } =
+        await import('../../lib/workspace-registry');
+      const cowork = 'cowork-workspace';
+      registerWorkspaceTypes(new Map([[cowork, 'cowork']]));
+      expect(resolveAttachmentPreviewRoots(cowork, 'entry-1')).toEqual([]);
+      expect(resolveAttachmentPreviewRoots('standalone-chat', 'main')).toEqual(
+        [],
+      );
+      await mkdir(shared, { recursive: true });
+      await mkdir(worktree, { recursive: true });
+      const botPicture = join(shared, 'bot.png');
+      const worktreePicture = join(worktree, 'picture.png');
+      await writeFile(botPicture, PNG);
+      await writeFile(worktreePicture, PNG);
+      records.set('chat-1/message-1', [worktreePicture, botPicture]);
+      for (const projectId of ['app-advisor', customBot])
+        records.set(`${projectId}/main/chat-1/message-1`, [botPicture]);
+      records.set(`${cowork}/main/chat-1/message-1`, [worktreePicture]);
+
+      const dispatcher = previewRuntime({ desktopFolders: true });
+      try {
+        expect(
+          await reply(dispatcher, { path: worktreePicture }),
+        ).toMatchObject({ ok: true, mediaType: 'image/png' });
+        // A worktree message listing the shared folder's file.
+        expect(await reply(dispatcher, { path: botPicture })).toEqual({
+          ok: false,
+          reason: 'refused',
+        });
+        // A Cowork entry is refused before its record, loaded or cold.
+        for (const isCold of [false, true]) {
+          cold = isCold;
+          expect(
+            await reply(dispatcher, {
+              projectId: cowork,
+              worktreeId: 'main',
+              path: worktreePicture,
+            }),
+          ).toEqual({ ok: false, reason: 'refused' });
+        }
+        cold = false;
+        for (const projectId of ['app-advisor', customBot]) {
+          expect(
+            await reply(dispatcher, {
+              projectId,
+              worktreeId: 'main',
+              path: botPicture,
+            }),
+          ).toEqual({ ok: false, reason: 'refused' });
+          // Refused before the record: a cold Bot scope reads the same.
+          cold = true;
+          expect(
+            await reply(dispatcher, {
+              projectId,
+              worktreeId: 'main',
+              path: botPicture,
+            }),
+          ).toEqual({ ok: false, reason: 'refused' });
+          cold = false;
+        }
+      } finally {
+        await dispatcher.shutdown();
+      }
+    } finally {
+      const { registerWorkspaceTypes } =
+        await import('../../lib/workspace-registry');
+      registerWorkspaceTypes(new Map());
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+    }
+  });
+
+  it('serves only from folders proven under their trusted parent, and tells an absent one from a failed one (PM 262, CAN-8364)', async () => {
+    const outcome = async (
+      roots: () => readonly { anchor: string; root: string }[],
+      excluded: () => readonly string[] = () => [],
+    ): Promise<{
+      reply: RemoteControlAttachmentPreviewReply;
+      seen: string[];
+    }> => {
+      diagnostics = [];
+      const dispatcher = previewRuntime({ roots, excluded });
+      try {
+        const answer = await reply(dispatcher, { path: files.picture });
+        return {
+          reply: answer,
+          seen: diagnostics.map(([stage, code]) => `${stage}:${code}`),
+        };
+      } finally {
+        await dispatcher.shutdown();
+      }
+    };
+    const served = { ok: true, mediaType: 'image/png' };
+    const refused = { ok: false, reason: 'refused' };
+    // Proven: the folder is a real directory under its parent.
+    expect(await outcome(() => [{ anchor: base, root }])).toMatchObject({
+      reply: served,
+      seen: [],
+    });
+    // An absent optional candidate (another brand's folder) is skipped
+    // quietly; the scope's other folder still serves.
+    expect(
+      await outcome(() => [
+        { anchor: base, root: join(base, 'other-brand', 'attachments') },
+        { anchor: join(base, 'gone'), root: join(base, 'gone', 'attachments') },
+        { anchor: base, root },
+      ]),
+    ).toMatchObject({ reply: served, seen: [] });
+    // A folder that is not under its parent, or not a validatable form.
+    expect(await outcome(() => [{ anchor: outside, root }])).toEqual({
+      reply: refused,
+      seen: ['attachment-root:outside-parent'],
+    });
+    expect(
+      await outcome(() => [
+        { anchor: 'relative', root: 'relative/attachments' },
+      ]),
+    ).toEqual({ reply: refused, seen: ['attachment-root:unvalidated-form'] });
+    // A folder reached through a link from its parent is untrusted, even
+    // when the link lands on the same folder.
+    const linkedParent = join(base, 'linked-parent');
+    await mkdir(linkedParent);
+    await symlink(base, join(linkedParent, 'via'));
+    expect(
+      await outcome(() => [
+        {
+          anchor: linkedParent,
+          root: join(linkedParent, 'via', 'attachments'),
+        },
+      ]),
+    ).toEqual({ reply: refused, seen: ['attachment-root:untrusted-folder'] });
+    // A folder that fails to resolve for a reason other than being absent
+    // refuses the read, with its code and no path; so does an excluded one.
+    const locked = join(base, 'locked');
+    await mkdir(join(locked, 'attachments'), { recursive: true });
+    await chmod(locked, 0o000);
+    try {
+      expect(
+        await outcome(() => [
+          { anchor: locked, root: join(locked, 'attachments') },
+          { anchor: base, root },
+        ]),
+      ).toEqual({ reply: refused, seen: ['attachment-root:EACCES'] });
+      expect(
+        await outcome(
+          () => [{ anchor: base, root }],
+          () => [join(locked, 'attachments')],
+        ),
+      ).toEqual({ reply: refused, seen: ['excluded-root:EACCES'] });
+    } finally {
+      await chmod(locked, 0o755);
+    }
+    expect(diagnostics.join(' ')).not.toContain(base);
+    // An absent excluded folder holds nothing.
+    expect(
+      await outcome(
+        () => [{ anchor: base, root }],
+        () => [join(base, 'no-bots')],
+      ),
+    ).toMatchObject({ reply: served, seen: [] });
+  });
+
+  it('refuses a listed file replaced between its check and its open (PM 262, CAN-8364)', async () => {
+    const replacement = join(root, 'replacement.png');
+    await writeFile(replacement, PNG);
+    const sources = {
+      attachmentPaths: (): Promise<readonly string[]> =>
+        Promise.resolve([files.picture]),
+      attachmentRoots: (): readonly AttachmentPreviewRootCandidate[] => [
+        { anchor: base, root },
+      ],
+    };
+    const target = {
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+      chatId: scope.chatId,
+      messageId: 'message-1',
+      path: files.picture,
+    };
+    // Untouched, it is served.
+    await expect(
+      readChatAttachmentPreview(sources, target),
+    ).resolves.toMatchObject({ mediaType: 'image/png' });
+    // Another regular file renamed over it after its identity was taken:
+    // the open's own checks see a regular file inside the folder, and the
+    // descriptor's identity refuses it.
+    await expect(
+      readChatAttachmentPreview(sources, target, {
+        afterLeafCheck: () => rename(replacement, files.picture),
+      }),
+    ).rejects.toMatchObject({ reason: 'refused' });
+  });
+
+  it("proves the selected file's parent before telling whether the file exists (PM 262, CAN-8364)", async () => {
+    // Inside the proven folder: a real subfolder, a link out of it, a
+    // locked one and a missing one.
+    const real = join(root, 'real');
+    const linked = join(root, 'linked');
+    const locked = join(root, 'locked');
+    await mkdir(real);
+    await mkdir(locked);
+    await writeFile(join(real, 'inner.png'), PNG);
+    await writeFile(join(locked, 'inner.png'), PNG);
+    await symlink(outside, linked);
+    const listed = {
+      inner: join(real, 'inner.png'),
+      innerGone: join(real, 'gone.png'),
+      linkedPresent: join(linked, 'secret.png'),
+      linkedAbsent: join(linked, 'absent.png'),
+      lockedPresent: join(locked, 'inner.png'),
+      lockedAbsent: join(locked, 'absent.png'),
+      noParent: join(root, 'no-folder', 'absent.png'),
+      notNormal: `${real}/../picture.png`,
+    };
+    records.set('chat-1/message-1', Object.values(listed));
+    const dispatcher = previewRuntime();
+    const refused = { ok: false, reason: 'refused' };
+    try {
+      // A proven parent: the file is served, or told missing.
+      expect(await reply(dispatcher, { path: listed.inner })).toMatchObject({
+        ok: true,
+        mediaType: 'image/png',
+      });
+      expect(await reply(dispatcher, { path: listed.innerGone })).toEqual({
+        ok: false,
+        reason: 'missing',
+      });
+      // An untrusted (a link) or indeterminate (locked, absent) parent is
+      // refused alike whether or not the file exists.
+      await chmod(locked, 0o000);
+      for (const path of [
+        listed.linkedPresent,
+        listed.linkedAbsent,
+        listed.lockedPresent,
+        listed.lockedAbsent,
+        listed.noParent,
+        listed.notNormal,
+      ])
+        expect(await reply(dispatcher, { path })).toEqual(refused);
+    } finally {
+      await chmod(locked, 0o755);
+      await dispatcher.shutdown();
+    }
+
+    // A parent replaced after the file was opened is refused too.
+    const sources = {
+      attachmentPaths: (): Promise<readonly string[]> =>
+        Promise.resolve([listed.inner]),
+      attachmentRoots: (): readonly AttachmentPreviewRootCandidate[] => [
+        { anchor: base, root },
+      ],
+    };
+    const target = {
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+      chatId: scope.chatId,
+      messageId: 'message-1',
+      path: listed.inner,
+    };
+    await expect(
+      readChatAttachmentPreview(sources, target, {
+        afterOpen: async () => {
+          await rename(real, join(root, 'real-before'));
+          await mkdir(real);
+          await writeFile(listed.inner, PNG);
+        },
+      }),
+    ).rejects.toMatchObject({ reason: 'refused' });
+  });
+
+  it('screens a picture like the scoped file read: refused when it holds a stored secret, unavailable when that cannot be told (PM 262, CAN-8364)', async () => {
+    for (const [screen, expected] of [
+      ['shown', { ok: true, mediaType: 'image/png' }],
+      ['hidden', { ok: false, reason: 'refused' }],
+      ['unavailable', { ok: false, reason: 'unavailable' }],
+    ] as const) {
+      screened = [];
+      const dispatcher = previewRuntime({ screen });
+      try {
+        expect(await reply(dispatcher, { path: files.picture })).toMatchObject(
+          expected,
+        );
+        // The picture's bytes and its listed path, as file:read-content
+        // screens an image it shows.
+        expect(screened).toEqual([
+          { bytes: PNG.byteLength, paths: [files.picture] },
+        ]);
+      } finally {
+        await dispatcher.shutdown();
+      }
+    }
+  });
+
+  it('serves only paths the scoped file read reaches through the folder (PM 262, CAN-8364)', async () => {
+    await mkdir(join(root, '.git'));
+    await writeFile(join(root, '.git', 'inside.png'), PNG);
+    await writeFile(join(root, 'C:drive.png'), PNG);
+    await writeFile(join(root, 'back\\slash.png'), PNG);
+    records.set('chat-1/message-1', [
+      join(root, '.git', 'inside.png'),
+      join(root, 'C:drive.png'),
+      join(root, 'back\\slash.png'),
+    ]);
+    const dispatcher = previewRuntime();
+    try {
+      for (const path of records.get('chat-1/message-1') ?? [])
+        expect(await reply(dispatcher, { path })).toEqual({
+          ok: false,
+          reason: 'refused',
+        });
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  it('bounds attachment previews in flight across every phone (PM 262)', async () => {
+    const dispatcher = previewRuntime();
+    try {
+      let open = (): void => undefined;
+      gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const held = ['phone-1', 'phone-2', 'phone-3', 'phone-4'].map((peer) =>
+        reply(dispatcher, { path: files.picture }, { peer }),
+      );
+      // A fifth, from another phone, is answered at once.
+      expect(
+        await reply(dispatcher, { path: files.picture }, { peer: 'phone-5' }),
+      ).toEqual({ ok: false, reason: 'unavailable' });
+      open();
+      for (const result of await Promise.all(held))
+        expect(result).toMatchObject({ ok: true });
+      gate = undefined;
+      expect(
+        await reply(dispatcher, { path: files.picture }, { peer: 'phone-5' }),
+      ).toMatchObject({ ok: true });
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  it('refuses a caller without the chat read grant before reading', async () => {
+    const dispatcher = previewRuntime();
+    try {
+      await expect(
+        dispatcher.query(
+          'core.chat.attachmentPreview.read',
+          { scope, messageId: 'message-1', path: files.picture },
+          { caller: { ...caller, grants: [] } },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
     } finally {
       await dispatcher.shutdown();
     }

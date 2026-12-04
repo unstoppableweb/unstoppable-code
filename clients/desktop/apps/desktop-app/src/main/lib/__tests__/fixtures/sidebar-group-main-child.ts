@@ -53,6 +53,7 @@ import { W5RevisionConflictError } from '../../w5-commit-log-file-store';
 import { createWorktreeFromSelection } from '../../worktree-creation';
 import * as AtomicFile from '../../atomic-file';
 import * as Git from '../../git';
+import * as WorktreeGitAdapter from '../../../canopy-runtime/worker-git-worktree-adapter';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { parseWorktreeList } from '../../worktree-list-repository';
 
@@ -87,6 +88,20 @@ jest.mock('../../git', () => ({
     (): Promise<never> => Promise.reject(new Error('Unexpected Git effects')),
   ),
 }));
+// Create's add reaches Git through this bridge (CAN-4097 L5-2a). With no
+// desktop runtime here it would throw before any lib/git helper, so the
+// bridge itself counts as a Git effect.
+jest.mock('../../../canopy-runtime/worker-git-worktree-adapter', () => ({
+  ...jest.requireActual<typeof WorktreeGitAdapter>(
+    '../../../canopy-runtime/worker-git-worktree-adapter',
+  ),
+  addCreatedWorktree: jest.fn(
+    (): Promise<never> => Promise.reject(new Error('Unexpected Git effects')),
+  ),
+}));
+const gitEffects = (): number =>
+  jest.mocked(Git.createWorktree).mock.calls.length +
+  jest.mocked(WorktreeGitAdapter.addCreatedWorktree).mock.calls.length;
 
 jest.mock('../../../observability', () => ({
   getObservabilityService: (): {
@@ -551,7 +566,7 @@ ownedTest(
           groupWrites: atomicWrites.mock.calls.filter(([path]) =>
             path.endsWith('/sidebar-item-groups.json'),
           ).length,
-          gitEffects: jest.mocked(Git.createWorktree).mock.calls.length,
+          gitEffects: gitEffects(),
           snapshot: await snapshot(root),
           signals,
           portalSync: jest.mocked(scheduleDesktopStructureChanged).mock.calls
@@ -641,6 +656,9 @@ ownedTest(
           });
           expect(atomicWrites.mock.calls).toHaveLength(writesBeforeRepeat);
           expect(jest.mocked(Git.createWorktree)).not.toHaveBeenCalled();
+          expect(
+            jest.mocked(WorktreeGitAdapter.addCreatedWorktree),
+          ).not.toHaveBeenCalled();
           expect(await snapshot(root)).toEqual(beforeRepeat);
         }
         await checkpoint({

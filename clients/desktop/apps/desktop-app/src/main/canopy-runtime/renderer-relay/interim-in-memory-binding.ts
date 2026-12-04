@@ -100,35 +100,43 @@ type RelayClient = InProcessCanopyClient<
   (typeof RELAY_DEFINITIONS)['instructions'],
   (typeof RELAY_DEFINITIONS)['streams']
 >;
+type RelayDefinition =
+  | CanopyQueryDefinition
+  | CanopyInstructionDefinition
+  | CanopyStreamDefinition;
+
 interface Route {
   kind: 'query' | 'instruction' | 'stream';
   requiredGrants: readonly string[];
-  envelopes: CanopyOperationEnvelopes;
+  envelopes: () => CanopyOperationEnvelopes;
   /** Keyed definitions that declare `_meta` in params keep it there. */
   paramsKeepMeta: boolean;
 }
 
-const initializeEnvelopes = composeCanopyOperationEnvelopes(
+// Composed on first use: composing every route at import delays app `ready`.
+function lazyEnvelopes(
+  name: string,
+  definition: RelayDefinition,
+): () => CanopyOperationEnvelopes {
+  let envelopes: CanopyOperationEnvelopes | undefined;
+  return () =>
+    (envelopes ??= composeCanopyOperationEnvelopes(name, definition));
+}
+
+const initializeEnvelopes = lazyEnvelopes(
   INITIALIZE,
   CORE_TRANSPORT_QUERY_DEFINITIONS[INITIALIZE],
 );
 const routes = new Map<string, Route>();
 function addRoutes(
   kind: Route['kind'],
-  map: Readonly<
-    Record<
-      string,
-      | CanopyQueryDefinition
-      | CanopyInstructionDefinition
-      | CanopyStreamDefinition
-    >
-  >,
+  map: Readonly<Record<string, RelayDefinition>>,
 ): void {
   for (const [name, definition] of Object.entries(map))
     routes.set(name, {
       kind,
       requiredGrants: definition.requiredGrants,
-      envelopes: composeCanopyOperationEnvelopes(name, definition),
+      envelopes: lazyEnvelopes(name, definition),
       paramsKeepMeta: paramsDeclareMeta(definition.params),
     });
 }
@@ -278,7 +286,7 @@ class RelayConnection {
       );
       return;
     }
-    const parsed = initializeEnvelopes.request.safeParse(request);
+    const parsed = initializeEnvelopes().request.safeParse(request);
     const offered = request.params.client;
     if (
       !parsed.success ||
@@ -362,7 +370,7 @@ class RelayConnection {
       return;
     }
     try {
-      if (!route.envelopes.request.safeParse(request).success)
+      if (!route.envelopes().request.safeParse(request).success)
         throw error(
           'invalid_argument',
           `Invalid ${method} parameters or request metadata.`,

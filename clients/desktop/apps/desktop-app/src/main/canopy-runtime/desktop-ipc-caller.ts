@@ -108,12 +108,57 @@ const DESKTOP_GRANTS: CanopyCallerDescriptor['grants'] = [
 /** The principal prefix every remote-control controller acts under. */
 export const REMOTE_DEVICE_PRINCIPAL_PREFIX = 'remote-device:';
 /**
- * The client instance prefix minted only for a remote-control bridge call.
- * Nothing else may produce it: archive recovery review relies on it to tell
- * the bridge apart from the remote core session and hosted chat callers that
- * share the `remote-device:` principal.
+ * The client instance prefix minted only for a call on a remote-control
+ * bridge, by {@link remoteBridgeCaller}: the bridge's replayed IPC calls and
+ * a paired phone's voice call on that bridge (CAN-8781). Nothing else may
+ * produce it: archive recovery review relies on it to tell the bridge apart
+ * from the remote core session and hosted chat callers that share the
+ * `remote-device:` principal.
  */
 export const REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX = 'remote-bridge:';
+
+/**
+ * The caller a paired controller acts as on its bridge: its own principal,
+ * so its actions stay attributable, on the bridge's client instance.
+ */
+export function remoteBridgeCaller(
+  bridge: { readonly controllerDeviceId: string; readonly bridgeId: number },
+  grants: CanopyCallerDescriptor['grants'],
+): CanopyCallerDescriptor {
+  return {
+    principalId: `${REMOTE_DEVICE_PRINCIPAL_PREFIX}${bridge.controllerDeviceId}`,
+    clientInstanceId: `${REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX}${String(bridge.bridgeId)}`,
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [...grants],
+  };
+}
+
+/**
+ * The remote device and bridge behind `caller`, or null when the caller is
+ * no remote device. A remote device's caller that names no well-formed
+ * bridge comes back with a null `bridgeId`.
+ */
+export function remoteBridgeOfCaller(caller: CanopyCallerDescriptor): {
+  readonly controllerDeviceId: string;
+  readonly bridgeId: number | null;
+} | null {
+  if (!caller.principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX))
+    return null;
+  const controllerDeviceId = caller.principalId.slice(
+    REMOTE_DEVICE_PRINCIPAL_PREFIX.length,
+  );
+  const raw = caller.clientInstanceId.startsWith(
+    REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX,
+  )
+    ? caller.clientInstanceId.slice(REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX.length)
+    : '';
+  const bridgeId = /^\d+$/u.test(raw) ? Number(raw) : Number.NaN;
+  return {
+    controllerDeviceId,
+    bridgeId: Number.isSafeInteger(bridgeId) ? bridgeId : null,
+  };
+}
 
 function deriveRemoteBridgeCaller(
   event: DesktopIpcEvent,
@@ -127,13 +172,10 @@ function deriveRemoteBridgeCaller(
   }
   // A paired controller acts with the desktop interface's grants through the
   // bridge, under its own principal so its actions stay attributable.
-  return {
-    principalId: `${REMOTE_DEVICE_PRINCIPAL_PREFIX}${controllerDeviceId}`,
-    clientInstanceId: `${REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX}${sender.id}`,
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    interfaceKind: 'desktop',
-    grants: [...DESKTOP_GRANTS],
-  };
+  return remoteBridgeCaller(
+    { controllerDeviceId, bridgeId: sender.id },
+    DESKTOP_GRANTS,
+  );
 }
 
 export function deriveDesktopIpcCaller(

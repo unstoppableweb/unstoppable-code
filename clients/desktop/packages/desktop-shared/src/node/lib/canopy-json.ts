@@ -69,6 +69,12 @@ import {
   type ProjectStartPage,
 } from '@canopy/protocol/start-page';
 
+export {
+  normalizeHookInputMap,
+  normalizePluginSelections,
+  isChatTabPluginSelections,
+} from '../../hooks';
+
 type JsonRecord = Record<string, unknown>;
 
 export class InvalidCanopyJsonError extends Error {

@@ -20,7 +20,6 @@ import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
-import { getOperationLedgerPath } from '../lib/paths';
 
 /*
  * Registers `core.operation.*` on the desktop dispatcher (CAN-4130). The
@@ -56,12 +55,12 @@ async function assertLedgerWritable(ledgerFile: string): Promise<void> {
   }
 }
 
-export function createCoreOperationAdapter(
-  options: { ledgerPath?: () => string } = {},
-): Omit<CoreOperationAdapter, 'service'> & {
+export function createCoreOperationAdapter(options: {
+  ledgerPath: () => string;
+}): Omit<CoreOperationAdapter, 'service'> & {
   readonly service: OperationService;
 } {
-  const ledgerPath = options.ledgerPath ?? getOperationLedgerPath;
+  const { ledgerPath } = options;
   const service = new OperationService({
     openLedger: async (): Promise<OperationLedger> => {
       const ledgerFile = ledgerPath();

@@ -1559,12 +1559,7 @@ async function defaultHasTranscriptMessage(
 ): Promise<boolean> {
   const { isWorktreeChatMessageCommitted } =
     await import('../services/chat-service');
-  return isWorktreeChatMessageCommitted({
-    projectId: scope.projectId,
-    worktreeId: scope.worktreeId,
-    chatId,
-    userMessageId: messageId,
-  });
+  return isWorktreeChatMessageCommitted({ ...scope, chatId }, messageId);
 }
 
 /** The operation's accepted result, held while its `done` write lands. */

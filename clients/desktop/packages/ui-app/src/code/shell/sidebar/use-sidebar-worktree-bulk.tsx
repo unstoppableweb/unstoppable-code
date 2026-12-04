@@ -378,6 +378,10 @@ export function useSidebarWorktreeBulk(
         warning,
       };
     },
+    archiveScheduleTargetFor: (target) => ({
+      projectId: target.workspaceLocalId,
+      worktreeId: target.worktreeLocalId,
+    }),
     localWorkFor: (target) =>
       getFacts?.(target.workspaceLocalId, target.worktreeLocalId)?.localWork,
     rowStateFor: (key) => {

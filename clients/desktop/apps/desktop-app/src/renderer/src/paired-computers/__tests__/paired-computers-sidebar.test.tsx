@@ -590,6 +590,126 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
     });
   });
 
+  describe('a dropped computer that is still paired (CAN-8483)', () => {
+    const ENDED: PairedComputerState = {
+      status: 'unavailable',
+      reason: 'ended',
+      message: null,
+    };
+    const task = { workspaceLocalId: 'shop', worktreeLocalId: 'fix-upload' };
+    const availability = (): unknown =>
+      usePairedComputerModelCatalogStore.getState().availabilityByDevice[MAC];
+    const listed = (): boolean =>
+      pairedSidebarStore.getState().computers.get(MAC)?.structure != null;
+
+    /** Followed, with a paired chat open there, then its host ends it. */
+    async function followThenEnd(options?: {
+      readonly isSessionEnded?: (deviceId: string) => boolean;
+    }): Promise<{ readonly fake: FakeApi; readonly listeners: () => number }> {
+      const fake = fakeApi(() =>
+        Promise.resolve({
+          ...macSnapshot(),
+          providerAvailability: { cursor: true },
+        }),
+      );
+      // The state listeners the follower holds on that computer.
+      let listeners = 0;
+      const counting: PairedComputersApi = {
+        ...fake.api,
+        onStateChanged: (deviceId, listener) => {
+          listeners += 1;
+          const off = fake.api.onStateChanged(deviceId, listener);
+          return () => {
+            listeners -= 1;
+            off();
+          };
+        },
+      };
+      follower = new PairedComputersSidebarFollower(
+        counting,
+        jest.fn(),
+        options,
+      );
+      follower.follow([{ deviceId: MAC, name: 'MacBook Pro' }]);
+      openPairedChat(MAC, task);
+      await settle();
+      expect(listed()).toBe(true);
+      expect(availability()).toEqual({ cursor: true });
+      fake.state(MAC, ENDED);
+      await settle();
+      expect(listed()).toBe(false);
+      expect(availability()).toBeUndefined();
+      return { fake, listeners: () => listeners };
+    }
+
+    it('follows it again once a hold someone else took connects it: its rows and its open chat availability come back', async () => {
+      const { fake } = await followThenEnd();
+      const holds = fake.hold.mock.calls.length;
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(fake.hold).toHaveBeenCalledTimes(holds + 1);
+      // Joining that hold's connection, never opening one.
+      expect(fake.hold).toHaveBeenLastCalledWith(MAC, { joinOnly: true });
+      expect(listed()).toBe(true);
+      expect(availability()).toEqual({ cursor: true });
+    });
+
+    it('takes no hold and reads nothing on an ended or reconnecting state', async () => {
+      const { fake } = await followThenEnd();
+      const holds = fake.hold.mock.calls.length;
+      const reads = fake.invoke.mock.calls.length;
+      fake.state(MAC, { status: 'connecting' });
+      fake.state(MAC, ENDED);
+      await settle();
+      expect(fake.hold).toHaveBeenCalledTimes(holds);
+      expect(fake.invoke).toHaveBeenCalledTimes(reads);
+      expect(listed()).toBe(false);
+    });
+
+    it('lists nothing when main refuses the join because no hold keeps a connection open, and tries again on the next connected state', async () => {
+      const { fake } = await followThenEnd();
+      // The connected event outlived its session: nothing there is open.
+      fake.hold.mockRejectedValueOnce(
+        new Error('That computer is not connected.'),
+      );
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(fake.hold).toHaveBeenLastCalledWith(MAC, { joinOnly: true });
+      expect(listed()).toBe(false);
+      expect(availability()).toBeUndefined();
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(listed()).toBe(true);
+    });
+
+    it('stops listening once it is unpaired, so a later connected state takes no hold', async () => {
+      const { fake, listeners } = await followThenEnd();
+      follower?.follow([]);
+      expect(listeners()).toBe(0);
+      const holds = fake.hold.mock.calls.length;
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(fake.hold).toHaveBeenCalledTimes(holds);
+    });
+
+    it("does not follow a session its host ended again on a connected state until the person's Reconnect (CAN-8757)", async () => {
+      let ended = true;
+      const { fake } = await followThenEnd({ isSessionEnded: () => ended });
+      const holds = fake.hold.mock.calls.length;
+      // Connected, but this window's session there stays ended.
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(fake.hold).toHaveBeenCalledTimes(holds);
+      expect(listed()).toBe(false);
+      // The person clicks Reconnect: the session reopens and connects.
+      ended = false;
+      fake.state(MAC, CONNECTED);
+      await settle();
+      expect(fake.hold).toHaveBeenCalledTimes(holds + 1);
+      expect(listed()).toBe(true);
+    });
+  });
+
   it('reads one snapshot at a time, so a stale signal mid-read reads once more after it, and a failed read keeps the rows', async () => {
     const answers: Array<(value: unknown) => void> = [];
     const failures: Array<(error: unknown) => void> = [];

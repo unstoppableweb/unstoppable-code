@@ -1,4 +1,8 @@
 import type {
+  ArchiveScheduleTarget,
+  ArchiveScheduleImpact,
+} from '@canopy/protocol/automations';
+import type {
   McpRemovalCandidatesResult,
   InspectMcpRemovalRequest,
   InspectMcpRemovalResult,
@@ -10,6 +14,7 @@ import type {
   SecretRequestSettleResult,
 } from '@canopy/protocol/remote-control';
 import type { BotsClient } from './bots-client';
+import type { RecommendedConnectorsClient } from './recommended-connectors-client';
 import type { WorkflowsPanelClient } from './workflows-panel-client';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
 import type {
@@ -1289,6 +1294,12 @@ export type CommandName = keyof CommandMap;
  * `as` casts so the public contract stays honest.
  */
 export interface CanopyClient {
+  /** Only present when this host can read schedule author dependencies. */
+  readonly archiveScheduleImpact?: {
+    supports(projectId: string): boolean;
+    list(target: ArchiveScheduleTarget): Promise<ArchiveScheduleImpact[]>;
+    openWorkflow?(schedule: ArchiveScheduleImpact): void;
+  };
   /** Exact device-only evidence-preserving repair. Absent on unsupported peers. */
   readonly mcpRemoval?: {
     candidates(): Promise<McpRemovalCandidatesResult>;
@@ -1299,6 +1310,11 @@ export interface CanopyClient {
   };
   /** Workspace Workflows feed. Absent until the host implements it. */
   readonly workflowsPanel?: WorkflowsPanelClient;
+  /**
+   * Connectors the member's organizations recommend (CAN-8460). Absent on a
+   * host without them; gate on `capabilities.recommendedConnectors`.
+   */
+  readonly recommendedConnectors?: RecommendedConnectorsClient;
   /** Independent reads and acknowledged writes for the local settings draft. */
   readonly orchestratorSettingsDraft?: OrchestratorSettingsDraftClient;
   /** Host-local, once-per-incident notification receipts; absent on unsupported hosts. */

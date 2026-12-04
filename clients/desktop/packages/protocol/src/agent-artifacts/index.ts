@@ -33,6 +33,17 @@ export type AgentArtifactNavigationRequest =
       jobId?: string;
     }
   | {
+      /**
+       * A project Task's chat: a code project's worktree or a Cowork Work
+       * Entry, opened in the main window. Without `chatId` the Task opens on
+       * its current chat.
+       */
+      kind: 'worktree_chat';
+      projectId: string;
+      worktreeId: string;
+      chatId?: string;
+    }
+  | {
       kind: 'installed_skill';
       sourceId: string;
       skillName: string;

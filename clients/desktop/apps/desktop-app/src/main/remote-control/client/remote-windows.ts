@@ -16,6 +16,7 @@ import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabi
 import { encodeRemoteWindowArgument } from '@canopy/desktop-shared/remote-control/window-context';
 import type { DevicePlatform } from '@canopy/protocol/device-relay';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
+import type { RemotePreviewSender } from '../../browser/remote-preview-port';
 import type {
   AppAdvisorWindowParams,
   AppAdvisorWindowStateParams,
@@ -93,6 +94,12 @@ export interface RemoteWindowsOptions {
   isQuitting?: () => boolean;
   /** Called with each window right after it is created. */
   onWindowCreated?: (window: BrowserWindow) => void;
+  /**
+   * Opens a link the window navigated to or opened outside the app; defaults
+   * to this computer's browser. Remote web preview sends the paired
+   * computer's localhost links to its preview dock instead (CAN-8744).
+   */
+  openLink?: (deviceId: string, url: string) => void;
 }
 
 interface AppAdvisorWindowRecord {
@@ -140,7 +147,7 @@ function restrictRemoteWindowPermissions(window: BrowserWindow): void {
   );
 }
 
-function openExternalIfSafe(url: string): void {
+export function openExternalIfSafe(url: string): void {
   try {
     if (SAFE_EXTERNAL_PROTOCOLS.has(new URL(url).protocol)) {
       void shell.openExternal(url).catch(() => undefined);
@@ -188,6 +195,27 @@ export class RemoteMachineWindows implements RemoteControlWindows {
 
   deviceIdForSender(sender: WebContents): string | null {
     return this.surfaceForSender(sender)?.deviceId ?? null;
+  }
+
+  /**
+   * Who `sender` is for the preview guard, if it is any remote window. Every
+   * remote surface shares the remote preload, so each one is reported; only
+   * a main window hosts preview tabs.
+   */
+  previewSender(sender: WebContents): RemotePreviewSender | null {
+    const surface = this.surfaceForSender(sender);
+    return surface === null
+      ? null
+      : {
+          deviceId: surface.deviceId,
+          hostsPreview: surface.surface === 'main',
+        };
+  }
+
+  /** The open window that shows `deviceId`, if any. */
+  windowFor(deviceId: string): BrowserWindow | null {
+    const window = this.windows.get(deviceId);
+    return window && !window.isDestroyed() ? window : null;
   }
 
   /** Open windows, oldest first. */
@@ -400,14 +428,18 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       },
     });
     restrictRemoteWindowPermissions(window);
+    const openLink = (url: string): void => {
+      if (this.options.openLink) this.options.openLink(host.deviceId, url);
+      else openExternalIfSafe(url);
+    };
     window.webContents.setWindowOpenHandler((details) => {
-      openExternalIfSafe(details.url);
+      openLink(details.url);
       return { action: 'deny' };
     });
     window.webContents.on('will-navigate', (event, url) => {
       if (this.options.isAllowedNavigation(url)) return;
       event.preventDefault();
-      openExternalIfSafe(url);
+      openLink(url);
     });
     window.on('page-title-updated', (event) => event.preventDefault());
     this.options.onWindowCreated?.(window);

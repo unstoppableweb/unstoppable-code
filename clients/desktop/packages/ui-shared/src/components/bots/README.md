@@ -23,6 +23,14 @@ chat shows the record's state. Without `onAnswer` the card is read-only. The
 desktop mounts it under the `bots.propose` tool call (CAN-8133); the web does
 not mount it yet.
 
+`WorkCard` shows one piece of work a Bot started from its chat (a Task, a
+chat, a worktree or a workflow run): its kind, title, status, rows such as
+the branch, an unread dot and an optional Open. `readWorkStartToolCall` reads
+the started work from a successful DispatchAction call's input and receipt.
+Both are pure; the host reads the live status and opens the work. The desktop
+mounts the card in place of the starting tool row (CAN-8874); the web does
+not mount it yet.
+
 Use `deriveBotColors(color, theme)` for tile, ink, bubble, and swatch colors.
 `theme` contains resolved sRGB semantic surface/foreground/categorical tokens,
 not a fixed light/dark palette. The components resolve their owning document's

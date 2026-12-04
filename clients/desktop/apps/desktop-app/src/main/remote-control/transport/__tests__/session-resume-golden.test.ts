@@ -34,7 +34,7 @@ import {
   type RelaySocketFactory,
   type RelaySocketHandlers,
 } from '../relay-client';
-import { RpcPeer } from '../rpc-peer';
+import { RpcDiscardableReply, RpcPeer } from '../rpc-peer';
 import {
   RemoteSessionManager,
   type RelayTransport,
@@ -411,6 +411,9 @@ async function connect(
       if (method === 'upload' && params instanceof Uint8Array) {
         return Promise.resolve(params.byteLength);
       }
+      // A chat attachment picture's reply (PM 262, CAN-8364).
+      if (method === 'picture')
+        return Promise.resolve(new RpcDiscardableReply(params));
       return Promise.resolve(params);
     },
     onEvent: (name, payload): void => {
@@ -1170,6 +1173,92 @@ describe('ordered compression off main', () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(order(link.atController)).toEqual([1]);
     expect(link.closes.controller).toEqual(['peer_closed']);
+  });
+
+  it('drops a small picture reply a revocation finds unsealed, while other small replies and the ending still go (PM 262, CAN-8364)', async () => {
+    const env = pair({
+      host: {
+        deflate: slowZlib(300).deflate,
+        inflate: zlibMessageCompressor.inflate,
+      },
+    });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    const queued = link.hostSession.heldBytes;
+    const before = link.controllerRpc.request('echo', 'kept: before');
+    // A small picture, well under the 32 KiB replies a revocation keeps.
+    const picture = link.controllerRpc.request('picture', 'p'.repeat(200));
+    const after = link.controllerRpc.request('echo', 'kept: after');
+    await waitFor(
+      () => link.hostSession.heldBytes > queued + 200,
+      'the replies to queue',
+    );
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 1);
+    link.hostRpc.close('revoked');
+    await expect(before).resolves.toBe('kept: before');
+    await expect(after).resolves.toBe('kept: after');
+    await expect(picture).rejects.toThrow();
+    await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(order(link.atController)).toEqual([1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+  });
+
+  it('stops picture replies at a revocation that defers its ending, while other replies and messages still go (PM 262, CAN-8364)', async () => {
+    const env = pair({
+      host: {
+        deflate: slowZlib(300).deflate,
+        inflate: zlibMessageCompressor.inflate,
+      },
+    });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    const queued = link.hostSession.heldBytes;
+    const before = link.controllerRpc.request('echo', 'kept: before');
+    const picture = link.controllerRpc.request('picture', 'p'.repeat(200));
+    // Like pair.revoke's reply, answered while its removal is still saving.
+    const revoke = link.controllerRpc.request('echo', 'revoked: true');
+    await waitFor(
+      () => link.hostSession.heldBytes > queued + 200,
+      'the replies to queue',
+    );
+    // The authority change: the ending follows only later.
+    link.hostSession.revokeRevocable();
+    await expect(before).resolves.toBe('kept: before');
+    await expect(revoke).resolves.toBe('revoked: true');
+    // A picture answered after it is never sealed; other traffic still goes.
+    const later = link.controllerRpc.request('picture', 'q'.repeat(200));
+    link.hostRpc.notify('seq', 1);
+    await expect(
+      link.controllerRpc.request('echo', 'still served'),
+    ).resolves.toBe('still served');
+    const unanswered = Symbol('unanswered');
+    const settle = (request: Promise<unknown>): Promise<unknown> =>
+      Promise.race([
+        request.catch(() => 'rejected'),
+        new Promise((resolve) => setTimeout(() => resolve(unanswered), 300)),
+      ]);
+    expect(await settle(picture)).toBe(unanswered);
+    expect(await settle(later)).toBe(unanswered);
+    expect(order(link.atController)).toEqual([0, 1]);
+    expect(link.closes.host).toEqual([]);
+    // The ending, when it comes, still goes.
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 2);
+    link.hostRpc.close('revoked');
+    await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await expect(picture).rejects.toThrow();
+    await expect(later).rejects.toThrow();
+    expect(order(link.atController)).toEqual([0, 1, 2]);
+  });
+
+  it('sends a picture reply like any other when nothing is revoked (PM 262, CAN-8364)', async () => {
+    const env = pair();
+    const link = await connect(env);
+    await expect(
+      link.controllerRpc.request('picture', 'p'.repeat(200)),
+    ).resolves.toBe('p'.repeat(200));
   });
 
   it('lets an explicit end replace a close still waiting for a deflate', async () => {

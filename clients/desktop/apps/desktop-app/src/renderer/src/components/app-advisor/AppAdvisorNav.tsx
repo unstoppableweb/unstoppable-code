@@ -919,6 +919,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       )}
       {confirmingRemoval !== null && (
         <WorkEntryRemovalConfirmDialog
+          projectId={botProjectId}
+          entryId={confirmingRemoval.entryId}
           mode={confirmingRemoval.mode}
           entryTitle={removingEntry?.title ?? ''}
           retentionDays={effectiveRetentionDays}

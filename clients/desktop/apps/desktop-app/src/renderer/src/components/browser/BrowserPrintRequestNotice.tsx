@@ -3,9 +3,12 @@ import { Notice, NoticeButton } from '@canopy/ui-shared';
 import type { BrowserAnswerPrintRequestRequest } from '@canopy/desktop-shared/types';
 import { useBrowserStore } from '@/stores/browserStore';
 import { Surface } from '@canopy/ui-shared/components';
+import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserPrintRequestNoticeProps {
   browserId: string;
+  /** Masks the page's server in session replay (a paired computer's). */
+  maskServer?: boolean;
 }
 
 function originHost(origin: string): string | undefined {
@@ -23,6 +26,7 @@ function originHost(origin: string): string | undefined {
  */
 export function BrowserPrintRequestNotice({
   browserId,
+  maskServer = false,
 }: BrowserPrintRequestNoticeProps): JSX.Element {
   const request = useBrowserStore((s) => s.printRequests[browserId]);
   if (!request) return <></>;
@@ -65,14 +69,18 @@ export function BrowserPrintRequestNotice({
             </>
           }
         >
-          <span className="block truncate" title={request.frameOrigin}>
+          <BrowserServerOrigin
+            className="block truncate"
+            title={request.frameOrigin}
+            masked={maskServer}
+          >
             {/* A sandboxed frame's opaque origin has no host; name the page's. */}
             {`${
               originHost(request.frameOrigin) ??
               originHost(request.topOrigin) ??
               request.topOrigin
             } wants to print this page`}
-          </span>
+          </BrowserServerOrigin>
         </Notice>
       </div>
     </Surface>

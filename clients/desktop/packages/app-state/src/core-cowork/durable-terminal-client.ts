@@ -309,7 +309,8 @@ export function createDurableTerminalClient(
           emitExit(entry, null, TERMINAL_SANDBOX_ASLEEP_SIGNAL);
         else {
           // Its shell is gone for good: nothing is left to reattach to.
-          if (reason.gone) options.records?.remove(session.id);
+          if (reason.kind === 'connection-lost' && reason.gone)
+            options.records?.remove(session.id);
           emitExit(entry, null, TERMINAL_CONNECTION_LOST_SIGNAL);
         }
       },

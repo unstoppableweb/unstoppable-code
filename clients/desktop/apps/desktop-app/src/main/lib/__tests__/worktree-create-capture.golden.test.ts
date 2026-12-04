@@ -273,6 +273,9 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
   let uninstallRowSource: () => void;
   let closeW5Store: (() => Promise<void>) | undefined;
   let routedStore: W5CommitLogFileStore;
+  // Create's Git dispatches worker.git.worktree.add on the registered runtime
+  // (CAN-4097 L5-2a), as the app composes it before any create.
+  let gitRuntime: DesktopCanopyDispatcher;
 
   beforeAll(async () => {
     uninstallRowSource = installDesktopWorktreeRowSource();
@@ -371,12 +374,14 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         routedStore = store;
       },
     });
+    gitRuntime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
   }, TEST_TIMEOUT_MS);
 
   afterEach(async () => {
     mockHoldSetup = false;
     for (const start of mockSetupStarts) start.settle();
     await settleDetachedWork();
+    await gitRuntime.shutdown();
     await closeW5Store?.();
     jest.restoreAllMocks();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
@@ -550,6 +555,43 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
             git(checkout, ['rev-parse', '--symbolic-full-name', '@{upstream}']),
           ).toBe('refs/remotes/origin/develop');
         }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'multi-repo without a source repository: the default branch name is shared by every repository, under an empty root folder',
+      async () => {
+        const created = await createWorktreeFromSelection({
+          workspaceId: MULTI,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'default' },
+          base: {
+            kind: 'per-repository',
+            baseBranches: { api: 'develop', web: 'main' },
+          },
+        });
+        if (created.status !== 'created') throw new Error('Expected a create');
+        const { worktreeId, branchName } = created.record;
+        expect(branchName).toEqual(expect.any(String));
+        expect((await rowOf(MULTI, worktreeId)).branchName).toBe(branchName);
+        for (const repoId of ['api', 'web'] as const) {
+          expect(
+            git(getWorkspaceWorktreeRepoDir(MULTI, worktreeId, repoId), [
+              'branch',
+              '--show-current',
+            ]),
+          ).toBe(branchName);
+        }
+        // The project has no source repository, so its root is a plain folder
+        // holding the repository checkouts, never a checkout itself.
+        const rootDir = path.dirname(
+          path.dirname(getWorkspaceWorktreeRepoDir(MULTI, worktreeId, 'api')),
+        );
+        expect((await lstat(rootDir)).isDirectory()).toBe(true);
+        await expect(lstat(path.join(rootDir, '.git'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
       },
       TEST_TIMEOUT_MS,
     );
@@ -1178,6 +1220,70 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     );
 
     it(
+      'multi-repo failure: every repository failing its worktree add reports one combined error, in config order',
+      async () => {
+        const branchName = 'capture/stack-all-fail';
+        const reject = (repoPath: string): Promise<never> =>
+          Promise.reject(
+            new Error(
+              `fatal: simulated ${repoPath === apiRepo ? 'api' : 'web'} worktree add`,
+            ),
+          );
+        jest
+          .spyOn(worktreeGit, 'createWorktreeFromStartPoint')
+          .mockImplementation(reject);
+        jest.spyOn(worktreeGit, 'createWorktree').mockImplementation(reject);
+        const settled: string[] = [];
+        const failed: unknown[] = [];
+        const created = await createWorktreeFromSelection({
+          workspaceId: MULTI,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'new', branchName },
+          base: { kind: 'repository-default' },
+          deferGitSetup: true,
+          startPostCreateSetup: true,
+          startWorkspacePostCreateSetup: mockStartSetup,
+          onGitFailed: (event) => failed.push(event),
+          onGitSetupSettled: (event) => settled.push(event.outcome),
+        });
+        if (created.status !== 'created') throw new Error('Expected a create');
+        const { record } = created;
+        await settleDetachedWork();
+        expect(settled).toEqual(['failed']);
+        const combined =
+          '2 repos failed worktree creation:\n' +
+          '  1. fatal: simulated api worktree add\n' +
+          '  2. fatal: simulated web worktree add';
+        expect(failed).toEqual([
+          expect.objectContaining({
+            projectId: MULTI,
+            worktreeId: record.worktreeId,
+            error: combined,
+            healthIssue: expect.objectContaining({
+              code: 'git-error',
+              status: 'broken',
+            }) as unknown,
+          }),
+        ]);
+        // Neither failure names a source repository, so none is reported.
+        expect(failed[0]).not.toHaveProperty('sourceRepoId');
+        expect(mockSetupStarts).toEqual([]);
+        expect((await readWorkspaceWorktrees(MULTI)).map(summary)).toEqual([
+          {
+            uuid: record.worktreeId,
+            branchName,
+            setupPhase: 'git-pending',
+            creation: { state: 'recovery-required', phase: 'git-setup' },
+          },
+        ]);
+        expect(checkoutsOn(apiRepo, branchName)).toEqual([]);
+        expect(checkoutsOn(webRepo, branchName)).toEqual([]);
+        expect(await routedStore.readReservations()).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
       'cancel: archiving a single-repo worktree while its deferred Git setup runs settles cancelled and leaves nothing behind',
       async () => {
         const branchName = 'capture/setup-cancelled';
@@ -1314,6 +1420,56 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
           {
             uuid: expect.stringMatching(WORKTREE_UUID_PATTERN) as unknown,
             branchName: 'capture/needs-repair-cli',
+            setupPhase: 'git-pending',
+            creation: {
+              state: 'recovery-required',
+              phase: 'source-root-repair',
+            },
+          },
+        ]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a deferred create reports the root repair once, adds no member and leaves its setup unsettled',
+      async () => {
+        const branchName = 'capture/needs-repair-deferred';
+        const repairs: unknown[] = [];
+        const settled: string[] = [];
+        const created = await createWorktreeFromSelection({
+          workspaceId: SOURCED,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'new', branchName },
+          base: { kind: 'repository-default' },
+          deferGitSetup: true,
+          startPostCreateSetup: true,
+          startWorkspacePostCreateSetup: mockStartSetup,
+          onNeedsRepair: (event) => repairs.push(event),
+          onGitSetupSettled: (event) => settled.push(event.outcome),
+        });
+        if (created.status !== 'created') throw new Error('Expected a create');
+        const { worktreeId } = created.record;
+        await settleDetachedWork();
+        expect(repairs).toEqual([
+          expect.objectContaining({
+            projectId: SOURCED,
+            worktreeId,
+            branchName,
+            repairIssues: ROOT_REPAIR_ISSUES,
+          }),
+        ]);
+        expect(repairs[0]).not.toHaveProperty('existingBranch');
+        // The repair detour keeps the Git setup pending until it is repaired
+        // or dismissed, so nothing settles it here.
+        expect(settled).toEqual([]);
+        expect(mockSetupStarts).toEqual([]);
+        expect(checkoutsOn(sourceRepo, branchName)).toHaveLength(1);
+        expect(checkoutsOn(apiRepo, branchName)).toEqual([]);
+        expect((await readWorkspaceWorktrees(SOURCED)).map(summary)).toEqual([
+          {
+            uuid: worktreeId,
+            branchName,
             setupPhase: 'git-pending',
             creation: {
               state: 'recovery-required',

@@ -56,6 +56,7 @@ import type {
   RemoteControlChatTurnGroup,
 } from '@canopy/desktop-shared/types';
 import {
+  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -88,7 +89,10 @@ import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-
 import { readCodexSpeedRecord } from '@canopy/execution-engine/lib/codex-speed';
 import { getRemoteControlChatToolFamily } from '@canopy/desktop-shared/lib/remote-control-tool-family';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
+  newChatPluginDefaultsStamp,
+  pluginSelectionsEqual,
+} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import {
   backgroundTaskCount,
@@ -157,7 +161,9 @@ import { mapWithConcurrency } from '../lib/concurrency';
 import {
   getChatQueueService,
   queuedMessageWaitingFields,
+  readCommittedPluginSelections,
 } from './chat-queue-service';
+import { AutoModelRoutingInProgressError } from '../model-routing/in-progress-error';
 import { applyProviderSwitchToSession } from './chat-provider-sessions';
 import { projectRemoteControlQuestionStates } from '../lib/remote-control-question-states';
 import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end';
@@ -169,6 +175,7 @@ import {
   holdsForBackgroundWork,
   liveSessionSettingsOverlay,
   liveSettingsKeepRestrictions,
+  livePluginsWithin,
   TurnHeldForBackgroundWorkError,
 } from '../lib/turn-session-reuse';
 import {
@@ -193,6 +200,7 @@ import {
 import type { DispatchWorktreeChatTurnOptions } from '../lib/worktree-chat-turn';
 import {
   assertChatPairingAuthorized,
+  TerminalDeliveryRefusedError,
   type AuthorizedChatDispatch,
   type ChatPairingCheck,
 } from './chat-dispatch-authorization';
@@ -230,7 +238,7 @@ export interface ChatServiceOptions {
    * Host-only: the queue already admitted this send, with its dispatch
    * capability when one was issued. Never part of a request or DTO.
    */
-  queueDispatch?: { authorization?: AuthorizedChatDispatch };
+  queueDispatch?: { authorization?: AuthorizedChatDispatch; dequeued?: true };
   /** Host-only live pairing check for remote sends; never a DTO or persisted. */
   canCommit?: ChatPairingCheck;
   /** Host-only: a Run now receipt that commits with this send's acceptance. */
@@ -1284,7 +1292,9 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     return;
   }
   const getWindow = getWorktreeChatWindow;
-  const remoteControlOptions = remoteControlQueueOptions.get(request);
+  const remoteControlOptions = remoteControlQueueOptions.get(
+    queueOptions.callerRequest ?? request,
+  );
   const canCommit =
     authorization?.canDispatch ??
     (!fromQueue
@@ -1322,6 +1332,16 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
   }
   const automationExecutionContext =
     await applyAutomationExecutionContext(request);
+  // A Run now on the live session's settings never keeps a plugin the chat
+  // has since removed: then it runs on its own settings (CAN-8630).
+  if (
+    request.useLiveSessionSettings === true &&
+    !isGeneratedInputRequest(request) &&
+    !livePluginsWithin(request)
+  ) {
+    request = { ...request };
+    delete request.useLiveSessionSettings;
+  }
   // Explicit Run now and generated deliveries use captured live settings.
   // Ordinary input keeps live-applicable choices; only a refused send may
   // fall back below, after routing and session reuse have been checked.
@@ -1333,11 +1353,42 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       request.worktreeId,
       request.chatId,
     ) !== undefined;
+  const routes =
+    !usesLiveSessionSettings &&
+    request.modelSelectionMode === 'auto' &&
+    autoModelRoutingDispatcher !== undefined;
   let dispatchRequest: ChatSendMessageRequest = usesLiveSessionSettings
     ? { ...request, useLiveSessionSettings: true }
-    : request.modelSelectionMode === 'auto' && autoModelRoutingDispatcher
+    : routes && autoModelRoutingDispatcher
       ? await autoModelRoutingDispatcher(request, origin, fromQueue)
       : request;
+  // Routing awaits: a plugin the chat removed meanwhile is neither sent nor
+  // written back to the tab (CAN-8630).
+  if (
+    routes &&
+    fromQueue &&
+    !isGeneratedInputRequest(request) &&
+    request.turnOverride?.pluginSelections === undefined
+  ) {
+    let committed: Awaited<ReturnType<typeof readCommittedPluginSelections>>;
+    try {
+      committed = await readCommittedPluginSelections(dispatchRequest);
+    } catch (error) {
+      // Nothing was sent: the queue puts the row back and drains it again.
+      throw new AutoModelRoutingInProgressError(undefined, error);
+    }
+    // A Stop during that read: the queue settles the send as stopped.
+    if (queueOptions.isStopped?.()) throw new AutoModelRoutingInProgressError();
+    if (committed) {
+      dispatchRequest = { ...dispatchRequest, ...committed };
+      getChatQueueService().notePluginSelectionsSent(
+        dispatchRequest,
+        dispatchRequest.userMessageId,
+        dispatchRequest.pluginSelections,
+        dispatchRequest.deferredToolsAllowed,
+      );
+    }
+  }
   const terminalPlanImplementation =
     (dispatchRequest.providerType ??
       (dispatchRequest.model
@@ -1482,6 +1533,32 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       }
     }
   }
+  // On the live session's settings, queued or immediate, the turn has the
+  // live plugins and deferred tools (CAN-8630, CAN-8830); a special native
+  // dispatcher starts it with the request's own.
+  if (usesLiveSessionSettings && !specialNativeTarget) {
+    const live = applyLiveSessionSettings(dispatchRequest);
+    getChatQueueService().notePluginSelectionsSent(
+      dispatchRequest,
+      dispatchRequest.userMessageId,
+      // A session that exits before handoff falls back to the request's own
+      // plugins, so when the two differ (connectors or MCP auth handlers) the
+      // turn's are unknown and nothing steers in, until CAN-8819 records what
+      // the dispatch resolves (CAN-8830).
+      pluginSelectionsEqual(
+        normalizePluginSelections(live.pluginSelections),
+        normalizePluginSelections(dispatchRequest.pluginSelections),
+      )
+        ? live.pluginSelections
+        : null,
+      // Off only when the live session and the request both have them off:
+      // a session that exits before handoff falls back to the request's own.
+      live.deferredToolsAllowed === false &&
+        dispatchRequest.deferredToolsAllowed === false
+        ? false
+        : undefined,
+    );
+  }
 
   if (specialNativeTarget) {
     assertChatPairingAuthorized(canCommit);
@@ -1511,7 +1588,10 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     canCommit,
   );
   // The queue admitted this send: its dispatchers must not submit it again.
-  const queueDispatch = authorization ? { authorization } : {};
+  const queueDispatch = {
+    ...(authorization ? { authorization } : {}),
+    ...(fromQueue ? { dequeued: true as const } : {}),
+  };
   if (origin === 'desktop') {
     await dispatchLocalWorktreeChatMessageNow(dispatchRequest, {
       getWindow,
@@ -2432,7 +2512,15 @@ function chatSummaryEntity(input: {
     // reconcile against desktop-side flips.
     planMode: input.tab.planMode,
     forkContext: input.tab.forkedFrom?.modelContext ?? null,
-    planReview: projectRemoteControlPlanReview(surface, input.tab),
+    planReview: projectRemoteControlPlanReview(
+      surface,
+      input.tab,
+      getChatStateService().isProposalRevisionPending(
+        { projectId: input.workspaceId, worktreeId: input.worktreeId },
+        input.tab.id,
+        input.tab.pendingPlanExitRequestId,
+      ),
+    ),
 
     // Modern canonical field first: settings patches update
     // `modelConfig.thinkingLevel`; the top-level field is legacy read-compat.
@@ -2665,20 +2753,15 @@ export async function listTerminalDrivenChatIds(
   return driven.filter((chatId): chatId is string => chatId !== null);
 }
 
-/**
- * Whether a chat's canonical transcript holds this user message id, which
- * only a committed send of it puts there.
- */
+/** Whether the canonical transcript contains this message, regardless of role. */
 export function isWorktreeChatMessageCommitted(
-  target: Pick<
-    ChatSendMessageRequest,
-    'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
-  >,
+  target: Pick<ChatSendMessageRequest, 'projectId' | 'worktreeId' | 'chatId'>,
+  messageId: string,
 ): Promise<boolean> {
   return getChatStateService().hasTranscriptMessage(
     { projectId: target.projectId, worktreeId: target.worktreeId },
     target.chatId,
-    target.userMessageId,
+    messageId,
   );
 }
 
@@ -2749,15 +2832,25 @@ async function sendWorktreeChatMessageNow(
     ) {
       throw new Error('App Advisor legacy global chats are read-only.');
     }
-    // A Bot's Primary scope ('home') is not a Work Entry (D15, canopy#22)
-    // and takes a send only for the Bot's current Primary (BOTS-20 slice 3);
-    // every other Bot scope must be a Work Entry (R1-D02).
+    // A Bot's Primary scope ('home') is not a Work Entry (D15, canopy#22).
+    // It takes a send for the Bot's current Primary and for a live chat tab a
+    // person added beside it while the Bot has a Primary (owner decision
+    // 2026-12-03), never a chat ID with no tab, so no caller mints a tab
+    // there; every other Bot scope must be a Work Entry (R1-D02).
     const botId = botIdForProjectId(request.projectId);
-    const { isCurrentBotPrimary } = await import('../bots/primary-chat');
-    const primaryScope =
+    let primaryScope = false;
+    if (
       botId !== null &&
-      request.chatId !== undefined &&
-      isCurrentBotPrimary(botId, request.worktreeId, request.chatId);
+      request.chatId != null &&
+      request.worktreeId === BOT_PRIMARY_SCOPE_ID
+    ) {
+      const { isBotHomeSendChat } = await import('../bots/bot-chat-scope');
+      primaryScope = await isBotHomeSendChat(
+        request.projectId,
+        botId,
+        request.chatId,
+      );
+    }
     if (!primaryScope) {
       const entryIds = await listWorkEntryIds(request.projectId);
       if (!entryIds.includes(request.worktreeId)) {
@@ -3180,6 +3273,19 @@ async function sendWorktreeChatMessageNow(
       trustedAgentRequest !== undefined ||
       implementsPlan)
   ) {
+    assertChatPairingAuthorized(canCommit);
+    // Another computer's plan implementation is never typed into this
+    // computer's managed terminal (CAN-8775). The send itself names its
+    // sender with the host-only remoteInput mark, which it keeps through the
+    // queue; a dispatch's pairing check may be a remote Run now actor's, which
+    // doesn't make this computer's own row remote. This final refusal comes
+    // before the settings check, so stale settings can't make it a retry.
+    if (
+      implementsPlan &&
+      'remoteInput' in request &&
+      request.remoteInput === true
+    )
+      throw new TerminalDeliveryRefusedError();
     // The terminal event carries prompt content only. Forwarding a request
     // whose settings differ from the live tab would acknowledge a successful
     // automation while the terminal executes with its old model, permissions,
@@ -3187,7 +3293,6 @@ async function sendWorktreeChatMessageNow(
     // settings in the chat and then schedule the prompt again.
     if (terminalChatSettingsDiffer(existingTab, request))
       throw new Error(TERMINAL_CHAT_SETTINGS_DIFFER_MESSAGE);
-    assertChatPairingAuthorized(canCommit);
     const nativeAutomationInput =
       request.nativeAutomationRunInputId === userMessageId;
     if (trustedAgentRequest && !nativeAutomationInput) {
@@ -3552,7 +3657,10 @@ async function sendWorktreeChatMessageNow(
           ? {}
           : { providerType: request.providerType }),
         ...(executionHarness ? { executionHarness } : {}),
-        ...(request.pluginSelections == null
+        // A queued send never writes its plugins over the chat's: one
+        // removed while it was sending stays removed (CAN-8630).
+        ...(request.pluginSelections == null ||
+        options.queueDispatch?.dequeued === true
           ? {}
           : { pluginSelections: request.pluginSelections }),
         ...(interfaceMode == null ? {} : { interfaceMode }),

@@ -91,6 +91,10 @@ jest.mock('../observability', () => ({
 jest.mock('../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
+// No daemon in this golden: the instructions read stays in process (CAN-8801).
+jest.mock('../lib/daemon-workspace-instructions-route', () => ({
+  withDaemonWorkspaceInstructionsRead: <T>(handlers: T): T => handlers,
+}));
 jest.mock('../lib/desktop-telemetry', () => ({
   recordWorkspaceCrudTelemetry: jest.fn(),
   recordWorktreeCrudTelemetry: jest.fn(),

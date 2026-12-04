@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 30,
+  "protocolVersion": 31,
   "channels": {
     "account-proxy:changed": "2e8db8fcd60cb113370e6cb7f0f1c87a",
     "account-proxy:status": "a8b33fb1d3df772b5182cbcb77e4b2fc",
@@ -15,7 +15,7 @@
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "8cdb3e4dad2b6167f689eee6bf754508",
     "app-advisor:settings-view": "40718d003d8f5ec5b7e9fba369f7d02c",
-    "app-advisor:tool-request": "e5c0d63a84825bbbbbfe8e90f70de519",
+    "app-advisor:tool-request": "1de886693b3c7b5dc23d21b714eeb09a",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
     "app-advisor:tool-response": "112f672a38637c51ed33e2b9311d39c3",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
@@ -23,12 +23,13 @@
     "app-advisor:watchers-completed-list": "c3bd64889e0ba2e278bb589cad32f9cd",
     "app-advisor:watchers-list": "506f956c6ed68c13cb823fa1fa937f5f",
     "app-advisor:window-command": "af8f4110d9a490c55f0e72e7e7091d8c",
-    "app-advisor:window-renderer-ready": "6a3b4bddadee081f2fccf48ca3e2716a",
+    "app-advisor:window-renderer-ready": "67c17c6778631dc50e6841e125b7ff87",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
     "auth-terminal:start": "141a5d44cdfd8a9a1e402b94cbcdc6f8",
     "auth-terminal:stop": "04e60106d69ccd9733499548afcae769",
     "auth-terminal:write": "459ba822efc01bc00b46b9e0b29f2ee1",
+    "automations:list-archive-impact": "af3eece46c795f17a55d206d883b9c04",
     "bots:archive": "4cab8601c6ce72d5e3ecf57d0bf6a623",
     "bots:archive-progress": "f85386abc8478db54e0f696d0c65697a",
     "bots:list": "d79230af8e636f2430877031f8dfbd02",
@@ -38,15 +39,16 @@
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "310847f0eb73cf9e86ffb7f2ead22734",
-    "chat:event": "0fb1f2b41ff6a3d90eaf6fc7db285682",
-    "chat:get-state": "b0459441cd4fb96733396cc6619b9b8a",
-    "chat:get-transcript-page": "669edbff271b59ec9b7cc2773762894b",
+    "chat:event": "633e599ba244dd0dd17fa4e33ae76448",
+    "chat:get-state": "c4cd070731f4eb90f62d833abb5d8b4b",
+    "chat:get-transcript-page": "23f3985437e333002637e9c422abee01",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
     "chat:queue-force": "9dcb651e368e01763ebb937a18e2c612",
     "chat:queue-get-snapshot": "b9c730fea5fd3573bd8b3c44d3c4d6e0",
     "chat:queue-set-edit-lock": "a551ffe22c2beda6857e48d1d15c4673",
     "chat:queue-updated": "44dd06fa92516f008ce5e2020ee2866e",
+    "chat:read-attachment-preview": "e9ceef33d28707285a544f158548ee99",
     "chat:read-delegation-blocks": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
@@ -54,7 +56,7 @@
     "chat:send-message": "b88c2602058ba87443464d9d118fb272",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "042a257ad8e1ca6d9496bf442245db64",
+    "chat:state-changed": "04366082613079e21a11ffa103442790",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -84,7 +86,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "60f961b89e63b69c6bac0736265ddeaa",
+    "desktop:session-snapshot": "7a41332fddaece5d82bc3d66d8b10e53",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -95,15 +97,15 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "8d8490766f9c47f167c8201406f3a286",
-    "github:commit-and-push": "5baf12a5f359a8ede69852bc77536822",
-    "github:create-pr": "5088dfc66b8aace0fccb00f1bc5866e8",
+    "github:commit-and-push": "3cdbcc722df098092117bc836766394d",
+    "github:create-pr": "aec3590fc07c8f6e799d4df868e6a8bd",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "772bae9806e334f96e180687e3692f7b",
+    "github:merge-pr": "c54cafb6d544d708cc72965ee42a5fd3",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "e706feae8729cd7dbc1ba66fb84aabd3",
-    "github:push-only": "17e461a28c9d0bb7ef3dc9a5eb36d4db",
+    "github:pull": "2ae779bcb5053647dc70e56ab099223b",
+    "github:push-only": "f4998f37a79d638feb097ac653a49387",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -128,7 +130,7 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "7407b7a1d23d73ec31e2112f06ee8989",
+    "model-registry:get": "dff463351b940929a4eb9fbf7897c7a6",
     "observability:event": "f290ab553268ea476b8a1e0e8aa775dc",
     "observability:load-snapshot": "f66c831e6dfdb5921ddc58a84f7c84b6",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
@@ -143,15 +145,15 @@
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
     "pipelines:cancel-execution": "94dff6a0182cbac72ce2b2ad35916ec7",
-    "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
-    "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
+    "pipelines:curated-import": "981b6240203d5518e5684027358a9bf9",
+    "pipelines:discover-project": "8ca0565a33b151fa9a9ed5bdb1143ec1",
     "pipelines:execute": "ef57d1e3db6bd13f08c08816440a4ef2",
     "pipelines:execution-event": "51248513e782ca33bde6be816c45fe27",
-    "pipelines:get": "b609a989fe203906f2a502b50476db8a",
+    "pipelines:get": "43da252f23c241830ade2f5b7b429fe8",
     "pipelines:get-execution": "5103f3d1060524b9ada4f86cd041d178",
     "pipelines:get-for-worktree": "f91b741731664f3eba7567db4a6e7768",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
-    "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
+    "pipelines:list": "88e854bd4f448eb630d1399708f95124",
     "pipelines:list-executions": "10c7d20b113aced31aab5dcf4a88fc3a",
     "pipelines:list-for-worktree": "9c7027bf160873d375bd7682cc1c1d63",
     "pipelines:list-worktree-executions": "1ecef79ba2f2f604806f17ed172bb876",
@@ -163,15 +165,15 @@
     "pipelines:retry-execution": "a787484d66b838153c2425f4084e1f7d",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "25b96b833e4c8227f3d22575084d50e9",
-    "plugins:install-plugin": "36cc5536d423e9b3fd81fe0e637a4866",
+    "plugins:install-built-in-plugin": "0478c841269b4793d1ad74f0e6051cb7",
+    "plugins:install-plugin": "07fb27c8b1fcba4b857a19e2d3934cf3",
     "plugins:loadCacheOnly": "21a9deee2d87e6e8408b350801b36213",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "5bbbc4e5d155adc44d2ae5ba810e9b83",
-    "preferences:load-onboarding-tips": "bc4290197a0eb56f61c83a3be6f4b8f7",
-    "preferences:load-suggestions": "966ca9fe08a0a6749a1c7447b2683ff6",
-    "preferences:update-onboarding-tips": "d304f7243d361bac4925fe024df51376",
-    "preferences:update-suggestions": "a40cfb5a008e9586ad2e287bd0379eaa",
+    "preferences:load": "018dfabbe34eb95970a505c0080e8fe8",
+    "preferences:load-onboarding-tips": "090205308dde0d3d44e0dfef7200dcc8",
+    "preferences:load-suggestions": "b79fb61e074398e58b9c7f92631abead",
+    "preferences:update-onboarding-tips": "a7c8004eeaa46ec3edf4e418a46f4895",
+    "preferences:update-suggestions": "a72446e5dce78c4b57af50fd7d3115ab",
     "project:delete": "7d41c3d171258b68a385f911507b600a",
     "projects:load": "37686d7a6261e56d698eaaf1344a1483",
     "projects:save": "eab4f0ce8e8da3fc521f436561dfd9fe",
@@ -204,9 +206,9 @@
     "tracked-plans:delete": "4f614c1da3835370fd7e229344b88b00",
     "tracked-plans:get": "ebba3e25bdaa1eb13d6cadd834ec3112",
     "tracked-plans:list": "d5f4e9624e162b7670e6040f863ac42a",
-    "tracked-plans:update": "e44f993917df98d9fc5bc19ae7eb2b97",
+    "tracked-plans:update": "439e9ed248be28330f6f721ae6683b81",
     "tracked-plans:updated": "3e0848032c8d15b37bc10ba22f5b73bd",
-    "voice-call:event": "b1a87105e83a7e32b84a6a93a9166c23",
+    "voice-call:event": "7992c54d0e170b6a226d4fb04320c1be",
     "voice-call:signal": "cf60611792755900467429ab608f1237",
     "work-entries:create": "13084e851e2c5857c9c334bacd1fc5d8",
     "work-entries:delete": "d1dbdbe5722a84488a63827f18268746",
@@ -239,7 +241,7 @@
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "e5a9c07c4b05f0578189d07299ea494c",
+    "worktree:git-failed": "f3c174f8b115671feffd09fce04cfe46",
     "worktree:git-ready": "48bb9e0db1777681dcfdcff13a0170b7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -262,6 +264,16 @@
   "oneWindow": {
     "floor": 29,
     "entries": {
+      "activity:changed-files": {
+        "capability": "changes",
+        "shape": "f5f4e261375e64864693aed419596105",
+        "fingerprint": "1a7527e68fca8942cd5b9ba03ef50418"
+      },
+      "activity:file-diff": {
+        "capability": "changes",
+        "shape": "22b5c8032700130fca3ec1f5144191c0",
+        "fingerprint": "34e4ff4bb1c2987979a344c9614cbf81"
+      },
       "activity:list-live-bg-tasks": {
         "capability": "activityReads",
         "shape": "26417d6e462f0ebee14389e542d589d7",
@@ -274,8 +286,8 @@
       },
       "approval:auto-resolved": {
         "capability": "approvals",
-        "shape": "4489d0ee84b139032389a9cf866239a4",
-        "fingerprint": "6e2b8ca12403a8352723eda1afdf9325"
+        "shape": "55f5589e67c5c986806bb00d3ba257bc",
+        "fingerprint": "9625e2f3be176d8daa48f2098c81cc60"
       },
       "approval:cancelled": {
         "capability": "approvals",
@@ -340,23 +352,23 @@
       },
       "chat:event": {
         "capability": "chats",
-        "shape": "0fb1f2b41ff6a3d90eaf6fc7db285682",
-        "fingerprint": "503de7cfbe6e1f804a08d68682168f0a"
+        "shape": "633e599ba244dd0dd17fa4e33ae76448",
+        "fingerprint": "653644199c98e67ba5b327417daa1c1d"
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "b0459441cd4fb96733396cc6619b9b8a",
-        "fingerprint": "5d37b8584007efb8b187174e9b6acb5f"
+        "shape": "c4cd070731f4eb90f62d833abb5d8b4b",
+        "fingerprint": "f9b40d710a7b5e8d758367e284609b90"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
-        "shape": "669edbff271b59ec9b7cc2773762894b",
-        "fingerprint": "16750403ebbc3c66f154df0a2a2cee27"
+        "shape": "23f3985437e333002637e9c422abee01",
+        "fingerprint": "24f84449e2432ad6e702e71063b0c6f5"
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "68fe7847cc9e072e3a63fae62c16d6ea",
-        "fingerprint": "c2a7794e4145c6178df1595d4be56ec7"
+        "shape": "31c34c932f7012f19762beb46942e0a1",
+        "fingerprint": "96c6a8372d81bfc2f26718182ad64207"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -401,13 +413,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "042a257ad8e1ca6d9496bf442245db64",
-        "fingerprint": "245a0e5e885900227a9ba4c155d637ed"
+        "shape": "04366082613079e21a11ffa103442790",
+        "fingerprint": "44bb13e08b8154bbfff41ba82bce3fe8"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "60f961b89e63b69c6bac0736265ddeaa",
-        "fingerprint": "c3c9227419814c7a98df6ce13b4e4079"
+        "shape": "7a41332fddaece5d82bc3d66d8b10e53",
+        "fingerprint": "bce3b19a67a0acfbba80977074d73a4e"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -416,8 +428,8 @@
       },
       "model-registry:get": {
         "capability": "composer",
-        "shape": "7407b7a1d23d73ec31e2112f06ee8989",
-        "fingerprint": "d4f4ce5514b6451bf20def890787b2e1"
+        "shape": "dff463351b940929a4eb9fbf7897c7a6",
+        "fingerprint": "5512c5353ad9852c65c2fc903ed956e3"
       },
       "plugin-catalog:list": {
         "capability": "pluginCatalog",
@@ -448,6 +460,25 @@
         "capability": "activityReads",
         "shape": "d5f4e9624e162b7670e6040f863ac42a",
         "fingerprint": "6bf706eb43749c00420d13b1c7456b17"
+      },
+      "tracked-plans:update": {
+        "capability": "planReview",
+        "fields": [
+          "approvedAt",
+          "chatId",
+          "dismissedAt",
+          "expectedReviewStatus",
+          "expectedRevision",
+          "expectedSource",
+          "initiationSource",
+          "planId",
+          "projectId",
+          "reviewStatus",
+          "worktreeId"
+        ],
+        "allFieldsRequired": true,
+        "shape": "439e9ed248be28330f6f721ae6683b81",
+        "fingerprint": "be669930142c81baf4b5f0d1c4246c8c"
       },
       "tracked-plans:updated": {
         "capability": "activityReads",
@@ -509,8 +540,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "a672c6dcccb8de7be1d686aa7b8b726c",
-        "fingerprint": "7d212bbf9482f2a1a71669f3c108aff3"
+        "shape": "fae465a0c82db4de65782b299ec44aaf",
+        "fingerprint": "27fb5442b93f02968d7057430f961a40"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -534,6 +565,7 @@
           "command",
           "command.action",
           "command.chatId",
+          "command.editToken",
           "command.rowId",
           "command.rowRevision",
           "command.text",
@@ -543,8 +575,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "b7689665d74c23bfc3c1304d33c0677f",
-        "fingerprint": "0c32c9dcbe9cb9218cc7a9cbf683d866"
+        "shape": "3395c454c21690d803a176141d55d45b",
+        "fingerprint": "a22e86d99a724174eddb730252a452d1"
       },
       "chat:command#chat.mark_read": {
         "capability": "readState",
@@ -615,6 +647,7 @@
           "command",
           "command.chatId",
           "command.text",
+          "command.trackedPlanImplementation",
           "command.type",
           "command.userMessageId",
           "commandId",
@@ -623,7 +656,7 @@
           "worktreeId"
         ],
         "shape": "4a670bfbd1b755e758a37a667b2e635d",
-        "fingerprint": "17fa1f76872e5e8d661070b3e26a6536"
+        "fingerprint": "a0aaf448a1dead10b5df11ea75bfed27"
       },
       "chat:command#chat.steer_queued_message": {
         "capability": "queue",
@@ -643,11 +676,6 @@
     },
     "reviews": [
       {
-        "channel": "desktop:session-snapshot",
-        "fingerprint": "c3c9227419814c7a98df6ce13b4e4079",
-        "reason": "CAN-8317 adds an optional firstReason and launch (closed diagnostics codes) to a restart-required backgroundService status. A desktop on an older release reads only workspaces and worktrees on the one-window list, and its lenient remote reader drops the unknown keys elsewhere; requests and required fields are unchanged, and older hosts never send them. CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
         "channel": "chat:command#chat.answer_question",
         "fingerprint": "4e9961178f38c270d8bcb07d3abdadeb",
         "reason": "CAN-7722 (BOTS-04): the reply gains the optional refusal (code primary_chat_protected and the refused operation), set only beside outcome \"rejected\" and its reason. Older desktops read the outcome and reason and ignore the extra field; an older host never sends it."
@@ -658,39 +686,9 @@
         "reason": "CAN-8569 allows the command-level expectedPendingPlanExitRequestId, and only beside the exact plan resolution patch, which needs the new planResolution capability. This computer sends it only to hosts that announce planResolution; an older host doesn't announce it and refuses such a patch by its own allowlist. Every patch an older computer sends (Auto, plugin selections, thinking, speed) is unchanged and still refuses the guard, and the guard isn't required."
       },
       {
-        "channel": "approval:auto-resolved",
-        "fingerprint": "6e2b8ca12403a8352723eda1afdf9325",
-        "reason": "CAN-8335 adds a host-only optional remoteInput to the persisted message type this push's resolutionMessage reuses. That message is a system message, never a user input, so it never carries the mark; older controllers drop unknown keys. Nothing else changes. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged."
-      },
-      {
-        "channel": "chat:event",
-        "fingerprint": "503de7cfbe6e1f804a08d68682168f0a",
-        "reason": "CAN-8335 adds host-only optional fields: remoteInput on a persisted user message and on a send request a queued row keeps, remoteTurnLatch on a persisted chat, and remoteAnswerTurnId on a pending question. The host strips all three from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives them; an older host never sends them and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged."
-      },
-      {
-        "channel": "chat:get-transcript-page",
-        "fingerprint": "16750403ebbc3c66f154df0a2a2cee27",
-        "reason": "CAN-8335 adds host-only optional fields: remoteInput on a persisted user message and on a send request a queued row keeps, remoteTurnLatch on a persisted chat, and remoteAnswerTurnId on a pending question. The host strips all three from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives them; an older host never sends them and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged."
-      },
-      {
         "channel": "model-registry:get",
-        "fingerprint": "d4f4ce5514b6451bf20def890787b2e1",
-        "reason": "CAN-7797 adds the Local sandbox Labs key to ClientFeatureFlagKey, reachable through optional model featureFlag metadata. No model uses the key. Requests, required fields and existing model payloads are unchanged."
-      },
-      {
-        "channel": "chat:load-tabs",
-        "fingerprint": "c2a7794e4145c6178df1595d4be56ec7",
-        "reason": "CAN-8335 adds host-only optional fields: remoteInput on a persisted user message and on a send request a queued row keeps, remoteTurnLatch on a persisted chat, and remoteAnswerTurnId on a pending question. The host strips all three from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives them; an older host never sends them and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8423 adds a host-only optional remoteTurnPendingBind ({ turnId, inputId }) to the persisted chat type. Only the repository's commit step derives it, to evaluate a turn bind whose input that commit couldn't read; the host strips it with remoteTurnLatch from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it, and controllers never send it. An older host never sends it and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged. CAN-8457 adds a host-only optional remote (boolean) to an input-delivery row's queueIntent: whether a paired computer asked for that Queue, so the row goes back to the queue only under that computer's live pairing check. The host strips it from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it. A row without it falls back to its payload's remoteInput mark, which untrusted input cannot carry; a sent true only fails closed (the row stays not sent, for Resend or Delete). An older host never sends it and an older peer drops unknown keys. Requests and required fields are unchanged. CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:state-changed",
-        "fingerprint": "245a0e5e885900227a9ba4c155d637ed",
-        "reason": "CAN-8335 adds host-only optional fields: remoteInput on a persisted user message and on a send request a queued row keeps, remoteTurnLatch on a persisted chat, and remoteAnswerTurnId on a pending question. The host strips all three from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives them; an older host never sends them and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8423 adds a host-only optional remoteTurnPendingBind ({ turnId, inputId }) to the persisted chat type. Only the repository's commit step derives it, to evaluate a turn bind whose input that commit couldn't read; the host strips it with remoteTurnLatch from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it, and controllers never send it. An older host never sends it and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged. CAN-8457 adds a host-only optional remote (boolean) to an input-delivery row's queueIntent: whether a paired computer asked for that Queue, so the row goes back to the queue only under that computer's live pairing check. The host strips it from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it. A row without it falls back to its payload's remoteInput mark, which untrusted input cannot carry; a sent true only fails closed (the row stays not sent, for Resend or Delete). An older host never sends it and an older peer drops unknown keys. Requests and required fields are unchanged. CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:command#chat.create_tab",
-        "fingerprint": "7d212bbf9482f2a1a71669f3c108aff3",
-        "reason": "CAN-8335 adds host-only optional fields to the persisted chat and message types a create command's seed tab reuses (remoteTurnLatch, remoteInput). Controllers don't send them: untrusted seeds reject remoteInput, and the host derives the latch itself in its commit step, where a seeded value could only mark the chat remote (fail closed), never clear it. Older hosts ignore unknown keys. Replies are unchanged. CAN-8340 (CAN-7877 part 1b-5b-2) adds an optional handoffPending (literal true) to persisted chat messages: this computer sets it on a remote sender's Bot prompt until that prompt's provider handoff passes its pairing check, and chat naming skips a marked prompt. It is additive and optional; older peers ignore it, controllers never send it, and required fields are unchanged. CAN-8423 adds a host-only optional remoteTurnPendingBind ({ turnId, inputId }) to the persisted chat type. Only the repository's commit step derives it, to evaluate a turn bind whose input that commit couldn't read; the host strips it with remoteTurnLatch from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it, and controllers never send it. An older host never sends it and an older controller drops unknown keys. Requests and required fields are unchanged. CAN-8468 adds the voice_turn block (speaker, text, timestamp, sessionId, optional handoffId) to the persisted chat block union, carried only by system messages voice mode saves. The Remote Control projection maps no part for it, so web and mobile controllers never receive it; an older desktop's renderer draws nothing for a block type it doesn't know, and an older host never writes one. Requests and required fields are unchanged. CAN-8457 adds a host-only optional remote (boolean) to an input-delivery row's queueIntent: whether a paired computer asked for that Queue, so the row goes back to the queue only under that computer's live pairing check. The host strips it from every chat channel's pushes and invoke results before they reach a controller (remote-control/host/controller-host-only.ts), so no controller receives it. A row without it falls back to its payload's remoteInput mark, which untrusted input cannot carry; a sent true only fails closed (the row stays not sent, for Resend or Delete). An older host never sends it and an older peer drops unknown keys. Requests and required fields are unchanged. CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
+        "fingerprint": "5512c5353ad9852c65c2fc903ed956e3",
+        "reason": "CAN-7797 adds the Local sandbox Labs key to ClientFeatureFlagKey, reachable through optional model featureFlag metadata. No model uses the key. Requests, required fields and existing model payloads are unchanged. CAN-8781 adds the canopy-shared-phone-voice-calls key to ClientFeatureFlagKey, reachable only through optional model featureFlag metadata. No model uses the key. Requests, required fields and existing model payloads are unchanged."
       },
       {
         "channel": "chat:queue-get-snapshot",
@@ -703,14 +701,54 @@
         "reason": "CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
       },
       {
-        "channel": "chat:get-state",
-        "fingerprint": "5d37b8584007efb8b187174e9b6acb5f",
-        "reason": "Removing the Overview and Kanban pages drops 'overview' and 'kanban' from NavigationPage, so the App Advisor UI-state snapshot (activePage, availablePages), its workspaceReadiness surface and navigation.go_to_page narrow. Nothing is added. Newer peers never send the removed values; an older peer that sends one is read safely, since the navigation store and isNavigationPage fall back on an unknown page and the snapshot only feeds agent context. Requests and required fields are otherwise unchanged."
+        "channel": "chat:command#chat.send_message",
+        "fingerprint": "a0aaf448a1dead10b5df11ea75bfed27",
+        "reason": "Additive (CAN-8569 part 3a-2): a send may carry trackedPlanImplementation, held to the fixed approval text and its own message id, only under planReview. A controller sends it only to a host that announces planReview, which no older release does, so older hosts never receive it."
       },
       {
-        "channel": "chat:command#chat.send_message",
-        "fingerprint": "17fa1f76872e5e8d661070b3e26a6536",
-        "reason": "Removing the Overview and Kanban pages drops 'overview' and 'kanban' from NavigationPage, so the App Advisor UI-state snapshot (activePage, availablePages), its workspaceReadiness surface and navigation.go_to_page narrow. Nothing is added. Newer peers never send the removed values; an older peer that sends one is read safely, since the navigation store and isNavigationPage fall back on an unknown page and the snapshot only feeds agent context. Requests and required fields are otherwise unchanged."
+        "channel": "approval:auto-resolved",
+        "fingerprint": "9625e2f3be176d8daa48f2098c81cc60",
+        "reason": "CAN-8874 adds a worktree_chat member to AgentArtifactNavigationRequest, which agent artifact receipts in chat messages type their navigationTarget with. No receipt validator accepts it: each receipt requires its own target kind, and a capability reference allows only external_url, capability_entry and its item kind's targets, so a host never persists or sends a worktree_chat target in a message. Only the desktop renderer's inline work card builds one, for its own main-window navigation. An older reader's normalizer returns null for an unknown kind, failing closed. Requests and required fields are unchanged; no protocol bump."
+      },
+      {
+        "channel": "chat:event",
+        "fingerprint": "653644199c98e67ba5b327417daa1c1d",
+        "reason": "CAN-8874 adds a worktree_chat member to AgentArtifactNavigationRequest, which agent artifact receipts in chat messages type their navigationTarget with. No receipt validator accepts it: each receipt requires its own target kind, and a capability reference allows only external_url, capability_entry and its item kind's targets, so a host never persists or sends a worktree_chat target in a message. Only the desktop renderer's inline work card builds one, for its own main-window navigation. An older reader's normalizer returns null for an unknown kind, failing closed. Requests and required fields are unchanged; no protocol bump."
+      },
+      {
+        "channel": "desktop:session-snapshot",
+        "fingerprint": "bce3b19a67a0acfbba80977074d73a4e",
+        "reason": "Additive (CAN-8815): a delivery ledger row and its view gain an optional editToken, the UUID of the controller edit session that has the row open. The host sets it on a tokened Edit and clears it on Save, Close, Stop or an untokened Edit. An older computer reading the type ignores an optional key it does not know. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:command#chat.input_delivery_action",
+        "fingerprint": "a22e86d99a724174eddb730252a452d1",
+        "reason": "Additive (CAN-8815): a delivery action may carry an optional editToken (a UUID) on edit, save-draft, save and close-editor, only under the new deliveryEditTokens capability, which no older release announces, so older hosts never receive it. Untokened actions, as older controllers send them, behave as before under deliveryActions."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "f9b40d710a7b5e8d758367e284609b90",
+        "reason": "Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:get-transcript-page",
+        "fingerprint": "24f84449e2432ad6e702e71063b0c6f5",
+        "reason": "Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:load-tabs",
+        "fingerprint": "96c6a8372d81bfc2f26718182ad64207",
+        "reason": "Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:state-changed",
+        "fingerprint": "44bb13e08b8154bbfff41ba82bce3fe8",
+        "reason": "Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "27fb5442b93f02968d7057430f961a40",
+        "reason": "Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged."
       }
     ]
   },

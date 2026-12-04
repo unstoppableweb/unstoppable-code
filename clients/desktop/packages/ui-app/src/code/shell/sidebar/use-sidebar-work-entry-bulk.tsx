@@ -178,6 +178,11 @@ export function useSidebarWorkEntryBulk(
   const binding: SidebarBulkBinding<WorkEntryBatchTarget> = {
     kinds: ['work-entry'],
     enabled,
+    // A Work Entry keys its chats as (project, entry), like a worktree.
+    archiveScheduleTargetFor: (target) => ({
+      projectId: target.workspaceLocalId,
+      worktreeId: target.workEntryId,
+    }),
     ...(enabled && remove !== undefined
       ? {
           remove: (

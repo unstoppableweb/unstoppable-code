@@ -16,6 +16,10 @@ import {
   registerSettingsHandlers,
   reprobeAndApplyCanopyCloudEnforcedSettings,
 } from '../../ipc/settings';
+import {
+  openDesktopCredentialRuntime,
+  type DesktopCredentialRuntime,
+} from '../../__tests__/helpers/credential-validate-harness';
 
 jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
 jest.mock('../../lib/github-pat-env', () => ({
@@ -45,19 +49,19 @@ const entry: CanopyCloudAccountEntry = {
   updatedAt: '2026-11-06T00:00:00.000Z',
 };
 
+// The Cloud validate channel projects the desktop runtime's
+// core.integration registration (CAN-8608).
+let credentialRuntime: DesktopCredentialRuntime;
+beforeAll(async () => {
+  credentialRuntime = await openDesktopCredentialRuntime();
+});
+afterAll(async () => {
+  await credentialRuntime.close();
+});
+
 beforeEach(async () => {
   jest.mocked(registerIpcHandler).mockClear();
-  registerSettingsHandlers({
-    dispatcher: {
-      query: (): Promise<never> =>
-        Promise.reject(new Error('Unexpected dispatch')),
-      instruction: (): Promise<never> =>
-        Promise.reject(new Error('Unexpected dispatch')),
-    },
-    resolveCaller: () => {
-      throw new Error('Unexpected caller');
-    },
-  });
+  registerSettingsHandlers(credentialRuntime.settings);
   await clearCanopyCloudAccount();
   resetCanopyCloudSessionCredential();
 });

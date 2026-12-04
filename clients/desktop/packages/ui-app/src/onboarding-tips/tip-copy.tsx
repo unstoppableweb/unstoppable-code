@@ -91,6 +91,14 @@ export const ONBOARDING_TIP_COPY: Readonly<
     title: () => 'Send during a reply',
     body: () => 'Your message guides the current reply instead of waiting.',
   },
+  // Shown by `RecommendedConnectorsHint`, which names the organization and
+  // its tools (CAN-8460); this copy is the fallback for a slot that lists it.
+  'recommended-connectors-hint': {
+    placement: 'composer',
+    icon: <McpServerIcon size={20} />,
+    title: () => 'Recommended tools',
+    body: () => 'Your organization recommends tools for this project.',
+  },
   // Shown by `ShareFirstRunTip` on the first artifact Share button, in three
   // steps (CAN-8230); this copy is the first step, for a slot that lists it.
   'share-artifact': {

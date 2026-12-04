@@ -30,6 +30,8 @@ const STALE_REQUEST_KEYS = {
   'structural.space-notification-policy':
     'request.structural.space-notification-policy',
   'chat.session-activity': 'request.chat.session-activity',
+  'chat.input-delivery': 'request.chat.input-delivery',
+  'chat.plan-revision-ready': 'request.chat.plan-revision-ready',
   'pipeline.lifecycle': 'request.pipeline.lifecycle',
   'runtime-status.session-refresh': 'request.runtime-status.session-refresh',
   'runtime-status.chat-badges': 'request.runtime-status.chat-badges',

@@ -9,6 +9,7 @@ import {
 } from '@canopy/protocol/device-relay';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { formatRemoteControlDeviceIdRecord } from '@canopy/core-runtime/node/vault';
 import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 import {
   getSecureStorageFailure,
@@ -185,10 +186,20 @@ function withoutNewGrants(
   };
 }
 
+/**
+ * CAN-8407: the public record of this device's key that the daemon's
+ * device-key copy slot reads. Compiled off; the slot's enable PR turns it on.
+ */
+export const REMOTE_CONTROL_DEVICE_ID_RECORD = Object.freeze({
+  enabled: false,
+} as const);
+
 export interface RemoteAccessStoreOptions {
   settingsPath: string;
   identityPath: string;
   secretStorage: SecretStoragePolicy;
+  /** Where to keep `{deviceId, publicKey}` for the daemon, while enabled. */
+  deviceIdRecord?: { readonly enabled: boolean; readonly path: string };
 }
 
 /**
@@ -283,11 +294,22 @@ export class RemoteAccessStore {
     return this.identityLoad;
   }
 
+  /**
+   * This device's saved key, or null when it has none; never creates one
+   * (CAN-7468: sign-out revokes it even before Remote Control loads it).
+   */
+  async savedIdentity(): Promise<DeviceKeyPair | null> {
+    if (this.identityCache) return this.identityCache;
+    const text = await this.readIdentityFile();
+    return text === null ? null : this.parseIdentity(text);
+  }
+
   private async loadIdentity(): Promise<DeviceKeyPair> {
     const text = await this.readIdentityFile();
     const keyPair =
       text === null ? await this.createIdentity() : this.parseIdentity(text);
     this.identityCache = keyPair;
+    if (text !== null) await this.recordDeviceId(keyPair);
     return keyPair;
   }
 
@@ -344,6 +366,27 @@ export class RemoteAccessStore {
     await writeFileAtomically(this.options.identityPath, `${contents}\n`, {
       mode: 0o600,
     });
+    await this.recordDeviceId(keyPair);
+  }
+
+  /**
+   * Rewrites the public record from the key (CAN-8407), never reading what is
+   * there: the rename replaces a pipe, link or stale file. Best effort: the
+   * daemon checks every key it copies against the record, so a missing or
+   * stale one only delays the copy until the next load repairs it.
+   */
+  private async recordDeviceId(keyPair: DeviceKeyPair): Promise<void> {
+    const record = this.options.deviceIdRecord;
+    if (!record?.enabled) return;
+    try {
+      await writeFileAtomically(
+        record.path,
+        formatRemoteControlDeviceIdRecord(keyPair),
+        { mode: 0o600 },
+      );
+    } catch {
+      // Remote Control never depends on the record.
+    }
   }
 }
 

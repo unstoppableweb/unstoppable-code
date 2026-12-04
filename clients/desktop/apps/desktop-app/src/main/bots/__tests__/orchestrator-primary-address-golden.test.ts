@@ -10,15 +10,17 @@
  * state query (answered by the real chat state service) are replaced:
  * - Bots on: `chatId: 'primary'` with any `taskId` and `taskId: 'home'` with
  *   the Primary's ID read the Primary; `bots.list_task_chats` lists it first
- *   with `role: 'primary'` and `taskId: 'home'` lists only it, never another
- *   chat left in home; `bots.list_tasks` never lists home.
- * - Watchers may target the Primary in home (by ID or alias), never another
- *   chat left there nor home as a whole, and a lifecycle event in home names
- *   only the Primary.
- * - An agent's send to another chat left in home is refused before the chat
- *   service is reached, so no queue row is written; a send bound to the
- *   Primary is refused at its commit guard once the Primary changes, and a
- *   send to the current Primary commits.
+ *   with `role: 'primary'`, then the chat tabs a person added beside it in
+ *   home (owner decision 2026-12-03, CAN-8872); `bots.list_tasks` never
+ *   lists home.
+ * - Watchers may target the Primary in home (by ID or alias) and a live
+ *   chat tab beside it, never home as a whole, and a lifecycle event in home
+ *   names the Primary or that tab, never a chat with no tab there.
+ * - An agent's send to a chat with no tab in home is refused before the chat
+ *   service is reached, so no queue row is written; a send to a chat tab
+ *   beside the Primary reaches it; a send bound to the Primary is refused at
+ *   its commit guard once the Primary changes, and a send to the current
+ *   Primary commits.
  * - An agent's send to a custom Bot's Primary reaches that Bot's chat and
  *   is accepted (CAN-8596); with Bots off or the Bot deleted it is refused
  *   as `unknown_bot` before the chat service is reached.
@@ -374,10 +376,10 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
     expect(chats.map((row) => row.chatId)).toEqual(['chat-recent']);
   });
 
-  it('resolves the primary alias and home to the Primary, lists it first, and keeps home out of list_tasks', async () => {
+  it('resolves the primary alias and home to the Primary, lists it first with the tabs beside it, and keeps home out of list_tasks', async () => {
     gate.enabled = true;
     primaryChatId = await provisionPrimary();
-    // A stray chat beside the Primary in home, as an older build could leave.
+    // A chat tab a person added beside the Primary in home (CAN-8872).
     const home = {
       projectId: APP_ADVISOR_PROJECT_ID,
       worktreeId: BOT_PRIMARY_SCOPE_ID,
@@ -390,12 +392,12 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
         tabs: [
           ...homeTabs.tabs,
           createPersistedChatTab({
-            id: 'home-stray',
+            id: 'home-tab',
             createdAt: '2026-11-02T00:00:00.000Z',
           }),
         ],
       },
-      { changedTabIds: ['home-stray'] },
+      { changedTabIds: ['home-tab'] },
     );
     const primary = {
       ok: true,
@@ -409,6 +411,7 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
     const chats = rows(await list('bots.list_task_chats'));
     expect(chats.map((row) => [row.taskId, row.chatId, row.role])).toEqual([
       [BOT_PRIMARY_SCOPE_ID, primaryChatId, 'primary'],
+      [BOT_PRIMARY_SCOPE_ID, 'home-tab', undefined],
       ['entry-recent', 'chat-recent', undefined],
     ]);
     const homeChats = rows(
@@ -416,6 +419,7 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
     );
     expect(homeChats.map((row) => [row.chatId, row.role])).toEqual([
       [primaryChatId, 'primary'],
+      ['home-tab', undefined],
     ]);
 
     // The alias with home or with a Task, and home with the concrete ID, all
@@ -432,20 +436,26 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       taskId: 'entry-recent',
       chatId: 'chat-recent',
     });
+    // The chat tab beside the Primary reads as itself.
+    await expect(bind(BOT_PRIMARY_SCOPE_ID, 'home-tab')).resolves.toEqual({
+      ok: true,
+      taskId: BOT_PRIMARY_SCOPE_ID,
+      chatId: 'home-tab',
+    });
     // An unknown Task stays not_found, also with the alias, and home names
-    // no chat but the Primary.
+    // no chat that has no tab there.
     await expect(bind('entry-gone', 'primary')).resolves.toMatchObject({
       ok: false,
       code: 'not_found',
     });
-    for (const chatId of ['home-stray', 'chat-recent'])
+    for (const chatId of ['never-made', 'chat-recent'])
       await expect(bind(BOT_PRIMARY_SCOPE_ID, chatId)).resolves.toMatchObject({
         ok: false,
         code: 'not_found',
       });
   });
 
-  it("lets watchers and lifecycle events reach only the Orchestrator's current Primary in home", async () => {
+  it("lets watchers and lifecycle events reach the Orchestrator's current Primary and the chat tabs beside it in home", async () => {
     gate.enabled = true;
     const completion = (
       chatId: string,
@@ -472,8 +482,10 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
     // The Primary, by its ID or the alias, may be watched.
     await expect(watch(completion(primaryChatId))).resolves.toBe('allowed');
     await expect(watch(completion('primary'))).resolves.toBe('allowed');
-    // Another chat left in home, and home as a whole, may not.
-    await expect(watch(completion('home-stray'))).resolves.toBe(
+    // A chat tab beside it may; a chat with no tab in home, and home as a
+    // whole, may not.
+    await expect(watch(completion('home-tab'))).resolves.toBe('allowed');
+    await expect(watch(completion('never-made'))).resolves.toBe(
       'runtime_unavailable',
     );
     await expect(
@@ -483,7 +495,8 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       }),
     ).resolves.toBe('runtime_unavailable');
 
-    // A lifecycle event names the Primary, never another chat in home.
+    // A lifecycle event names the Primary or a chat tab beside it, never a
+    // chat with no tab in home.
     const lifecycle = (
       chatId: string,
     ): ReturnType<typeof resolveCanonicalChatAddress> =>
@@ -497,10 +510,15 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       taskId: BOT_PRIMARY_SCOPE_ID,
       chatId: primaryChatId,
     });
-    await expect(lifecycle('home-stray')).resolves.toBeNull();
+    await expect(lifecycle('home-tab')).resolves.toEqual({
+      botId: APP_ADVISOR_BOT_ID,
+      taskId: BOT_PRIMARY_SCOPE_ID,
+      chatId: 'home-tab',
+    });
+    await expect(lifecycle('never-made')).resolves.toBeNull();
   });
 
-  it("refuses an agent's send to another chat in home before any queue row, and rechecks a Primary-bound send at commit", async () => {
+  it("refuses an agent's send to a chat with no tab in home before any queue row, delivers one to a tab beside the Primary, and rechecks a Primary-bound send at commit", async () => {
     gate.enabled = true;
     setChatStateCommandPort(getChatStateService());
     const home = {
@@ -535,9 +553,9 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       )?.queue.length ?? 0;
 
     try {
-      // Another chat left in home: refused before the chat service, so no
+      // A chat with no tab in home: refused before the chat service, so no
       // queue row is ever written for it.
-      const stray = await sendTo('home-stray').then(
+      const stray = await sendTo('never-made').then(
         () => 'sent',
         (error: unknown) =>
           error instanceof AgentChatSendError ? error.code : String(error),
@@ -545,7 +563,7 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
       expect({
         stray,
         reached: chatSends.length,
-        queued: await queuedIn('home-stray'),
+        queued: await queuedIn('never-made'),
       }).toEqual({ stray: 'not_found', reached: 0, queued: 0 });
 
       // The current Primary commits: its commit guard holds at the commit.
@@ -573,11 +591,20 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
           return { ok: true, chatId: request.chatId };
         };
       sendOverride.run = commit();
+      // A chat tab a person added beside the Primary takes the send
+      // (CAN-8872).
+      await expect(sendTo('home-tab')).resolves.toMatchObject({
+        disposition: 'queued',
+        address: { taskId: BOT_PRIMARY_SCOPE_ID, chatId: 'home-tab' },
+      });
       await expect(sendTo(primaryChatId)).resolves.toMatchObject({
         disposition: 'queued',
         address: { taskId: BOT_PRIMARY_SCOPE_ID, chatId: primaryChatId },
       });
-      expect(chatSends.map((send) => send.chatId)).toEqual([primaryChatId]);
+      expect(chatSends.map((send) => send.chatId)).toEqual([
+        'home-tab',
+        primaryChatId,
+      ]);
 
       // The Primary is named again (a new revision) after the send bound it:
       // the commit guard refuses, so nothing is accepted.
@@ -785,7 +812,7 @@ describe("Agents address the Orchestrator's Primary only with Bots on (CAN-7420,
     await store.setPrimary(
       APP_ADVISOR_BOT_ID,
       record.primaryRevision,
-      'home-stray',
+      'home-tab',
     );
     const entries = await import('../../lib/cowork-work-entries');
     const lookup = jest

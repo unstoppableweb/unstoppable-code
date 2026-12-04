@@ -72,7 +72,6 @@ import {
   type WorktreeRowDepthBadge,
 } from '@canopy/ui-shared/components';
 import { SidebarList, SidebarRowFrame, SidebarSection } from '@canopy/ui-app';
-import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
 
 const staticListSortingStrategy: SortingStrategy = () => null;
 
@@ -996,10 +995,6 @@ export function ProjectSection({
           >
             {renderWorktreeRow(selectedWorktree, false, undefined, true)}
           </div>
-        )}
-        {/* Bots pinned to this project (BOTS-08), only while Bots show. */}
-        {workspaceExpanded && !hideWorkspaceHeader && (
-          <DesktopBotsPinnedRows projectId={project.id} />
         )}
         {/* Keep the worktree disclosure and header in normal document flow so
           expanding never moves a row beneath the workspace header. */}

@@ -61,6 +61,9 @@ export function trackedPlanUpdateParams(
   return defined({
     scope,
     planId: request.planId,
+    expectedRevision: request.expectedRevision,
+    expectedSource: request.expectedSource,
+    expectedReviewStatus: request.expectedReviewStatus,
     proposalRequestId: request.proposalRequestId,
     content: request.content,
     title: request.title,

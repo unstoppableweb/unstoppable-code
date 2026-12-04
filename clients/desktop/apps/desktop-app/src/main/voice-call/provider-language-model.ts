@@ -34,25 +34,17 @@ import {
   readPreferencesFile,
 } from '../lib/preferences-store';
 import { allowsAutomaticCall } from '../local-only/policy';
-import {
-  resolveHelperInvocation,
-  resolveHelperWorkOwner,
-} from '../ollama/helper-invocation';
-import {
-  VoiceReplyModelUnavailableError,
-  type ChatTurn,
-  type VoiceLanguageModel,
-} from './conversation';
-import { SUMMARY_SYSTEM_PROMPT, voiceSystemPrompt } from './voice-prompt';
+import { resolveHelperInvocation } from '../ollama/helper-invocation';
+import { VoiceReplyModelUnavailableError } from './conversation';
 
 /**
- * The model a call's replies come from: the person's small-tasks model
- * (Settings, Models), the one chat titles and other quick helpers already
- * use. It runs through Canopy's normal helper routing: the provider's own
- * sign-in, AI Credits or the person's AI gateway, with their billing and
- * policy. Only text reaches it; call audio never leaves this computer.
- * Nothing substitutes another model or provider: when the chosen model
- * cannot run, the call is unavailable.
+ * The voice agent model (CAN-8468): the Voice tab's choice, which follows
+ * the person's small-tasks model (Settings, Models) until they pick
+ * another. Voice mode and phone calls share it (CAN-8781). It runs through
+ * normal helper routing: the provider's own sign-in, AI Credits or the
+ * person's AI gateway, with their billing and policy. Only text reaches it;
+ * call audio never leaves this computer. Nothing substitutes another model
+ * or provider: when the chosen model cannot run, voice is unavailable.
  */
 export interface ReplyModelChoice {
   readonly model: string;
@@ -62,24 +54,15 @@ export interface ReplyModelChoice {
   readonly onComputer: boolean;
 }
 
-/**
- * The configured reply model, or null when it cannot answer calls now.
- * `voice-mode` reads voice mode's voice agent model (CAN-8468), which
- * follows the small tasks model until the person picks another.
- */
-export async function resolveReplyModel(
-  purpose: 'phone-call' | 'voice-mode' = 'phone-call',
-): Promise<ReplyModelChoice | null> {
+/** The voice agent model, or null when it cannot answer now. */
+export async function resolveReplyModel(): Promise<ReplyModelChoice | null> {
   const preferences = await readPreferencesFile();
-  const model =
-    purpose === 'voice-mode'
-      ? (preferences.voiceAgentModel ?? preferences.summaryModel)
-      : preferences.summaryModel;
+  const model = preferences.voiceAgentModel ?? preferences.summaryModel;
   if (findHandoffModelProblem(model) !== undefined) return null;
   const harness = getExecutionHarnessForModel(model);
   if (harness !== 'claude' && harness !== 'codex') return null;
   // A local-only build never reaches an unconnected Codex on its own; other
-  // helpers switch models there, which a call never does.
+  // helpers switch models there, which voice never does.
   if (
     harness === 'codex' &&
     !allowsAutomaticCall('helpers.unconnected-codex') &&
@@ -105,7 +88,7 @@ export async function resolveReplyModel(
 }
 
 /**
- * The owner of a voice mode run: the one the chat's own turns captured for
+ * The owner of a voice agent run: the one the chat's own turns captured for
  * its session, else the owner of that chat's project and worktree now.
  */
 async function chatWorkOwner(scope: {
@@ -126,86 +109,15 @@ async function chatWorkOwner(scope: {
   );
 }
 
-interface ReplyResult {
-  say: string;
-  handoffTask: string;
-}
-
-const REPLY_SCHEMA: Record<string, JsonValue> = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    say: {
-      type: 'string',
-      description: 'What to say to the person: one to three short sentences.',
-    },
-    handoffTask: {
-      type: 'string',
-      description:
-        'A self-contained task for the Orchestrator when the person asked for real work; otherwise an empty string.',
-    },
-  },
-  required: ['say', 'handoffTask'],
-};
-
-const SUMMARY_SCHEMA: Record<string, JsonValue> = {
-  type: 'object',
-  additionalProperties: false,
-  properties: { say: { type: 'string' } },
-  required: ['say'],
-};
-
-function isReplyResult(value: unknown): value is ReplyResult {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'say' in value &&
-    typeof value.say === 'string' &&
-    'handoffTask' in value &&
-    typeof value.handoffTask === 'string'
-  );
-}
-
-function isSummaryResult(value: unknown): value is { say: string } {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'say' in value &&
-    typeof value.say === 'string'
-  );
-}
-
-/** The recent conversation as one prompt (the helper keeps no session). */
-export function conversationPrompt(turns: readonly ChatTurn[]): string {
-  const lines = turns.map(
-    (turn) => `${turn.role === 'user' ? 'Person' : 'You'}: ${turn.content}`,
-  );
-  return [
-    'The conversation so far, oldest first:',
-    ...lines,
-    '',
-    "Reply to the person's last message.",
-  ].join('\n');
-}
-
-export const VOICE_REPLY_SYSTEM_PROMPT = [
-  voiceSystemPrompt(),
-  'Answer with JSON: put what you say in "say". When the person asks for real work or for something to look up, put a clear, self-contained task for the Orchestrator in "handoffTask" and say nothing about doing it yourself; otherwise leave "handoffTask" empty.',
-].join('\n');
-
 /**
- * One structured helper run of the reply model, through normal helper
- * routing with the person's billing, policy and audit. Voice mode's voice
- * agent runs here too (CAN-8468).
+ * One structured helper run of the voice agent model, through normal helper
+ * routing with the person's billing, policy and audit.
  */
 export async function runReplyModel<T>(
   choice: ReplyModelChoice,
   request: {
-    /**
-     * Voice mode: the chat the run serves, whose project is the work owner.
-     * Phone calls (the Orchestrator's, Personal) leave it out.
-     */
-    readonly scope?: {
+    /** The chat the run serves, whose project is the work owner. */
+    readonly scope: {
       readonly workspaceId: string;
       readonly worktreeId: string;
       readonly chatId: string;
@@ -229,9 +141,7 @@ export async function runReplyModel<T>(
   });
   let dispose: (() => void) | undefined;
   try {
-    const owner = request.scope
-      ? await chatWorkOwner(request.scope)
-      : await resolveHelperWorkOwner({});
+    const owner = await chatWorkOwner(request.scope);
     if (await isModelBlockedByStoredPolicy(choice.model, owner))
       throw new VoiceReplyModelUnavailableError(
         "Your organization's model policy doesn't allow the model voice uses.",
@@ -255,7 +165,7 @@ export async function runReplyModel<T>(
       const result = await runHelperThroughWorker({
         kind: 'chat_summary',
         model: choice.model,
-        scope: request.scope ?? {},
+        scope: request.scope,
         origin: 'client',
         workOwner: owner,
         signal: request.signal,
@@ -324,36 +234,4 @@ export async function runReplyModel<T>(
   } finally {
     dispose?.();
   }
-}
-
-/** Replies from the configured reply model through normal helper routing. */
-export function createProviderLanguageModel(
-  choice: ReplyModelChoice,
-): VoiceLanguageModel {
-  return {
-    async *generate(turns, signal) {
-      const reply = await runReplyModel(choice, {
-        label: 'Voice call reply',
-        systemPrompt: VOICE_REPLY_SYSTEM_PROMPT,
-        userMessage: conversationPrompt(turns),
-        schema: REPLY_SCHEMA,
-        isResult: isReplyResult,
-        signal,
-      });
-      if (signal.aborted) return;
-      const task = reply.handoffTask.trim();
-      yield task ? `HANDOFF: ${task}` : reply.say;
-    },
-    async summarize(text, signal) {
-      const summary = await runReplyModel(choice, {
-        label: 'Voice call summary',
-        systemPrompt: SUMMARY_SYSTEM_PROMPT,
-        userMessage: text.slice(0, 8_000),
-        schema: SUMMARY_SCHEMA,
-        isResult: isSummaryResult,
-        signal,
-      });
-      return summary.say;
-    },
-  };
 }

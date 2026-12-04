@@ -2,12 +2,16 @@ import {
   normalizeRepositoryCloneUrl,
   repositoryNameFromCloneUrl,
 } from '@canopy/protocol/remote-control/shell';
-import { realpath, writeFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import { acquireW5DesktopDeleteGate } from '@canopy/core-platform/w5-process-file-lock';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { createW5KeyedOperationRunner } from '@canopy/core-runtime/node/w5/keyed-operation';
+import {
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import {
   workspaceCreationDiagnosticsSchema,
   type WorkspaceCreationDiagnostics,
@@ -22,6 +26,7 @@ import type {
   WorkspaceRepoData,
 } from '../../types';
 import { hasManifestRepos } from '../lib/canopy-json';
+import { createFileDurably } from '../lib/create-file-durably';
 import { assertImportFolderExists } from '../lib/import-folder';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import { getWorkspacesRootDir } from '../lib/workspace-cli-reads';
@@ -239,6 +244,13 @@ export function createRoutedCliWorkspace(
         } else {
           name = normalized.name;
           if (!name) throw new Error('Project name is required.');
+          // Refused before any effect; the admission holds the row until the create settles.
+          if (normalized.kind === 'multi')
+            assertStorageWriteAllowed(
+              'workspace_claude_md',
+              'desktop_cli',
+              STORAGE_OWNERSHIP,
+            );
           source = join(getCanopyDataDir(), 'repos', workspaceIdBase(name));
         }
         const conflictedIdentities: string[] = [];
@@ -305,6 +317,9 @@ export function createRoutedCliWorkspace(
       { namespace: 'workspace_index', writer: 'desktop_cli' },
       { namespace: 'workspace_manifest', writer: 'desktop_cli' },
       { namespace: 'worktree_list', writer: 'desktop_cli' },
+      ...(normalized.kind === 'multi'
+        ? [{ namespace: 'workspace_claude_md', writer: 'desktop_cli' } as const]
+        : []),
     ],
     () =>
       keyed(
@@ -585,9 +600,10 @@ export function createRoutedCliWorkspace(
             await record({ ...sidecar, status: 'started' });
             signal.throwIfAborted();
             // Non-W5 sidecar must finish before the keyed success becomes replayable.
-            await writeFile(join(sidecar.path, 'CLAUDE.md'), instructions, {
-              flag: 'wx',
-            });
+            await createFileDurably(
+              join(sidecar.path, 'CLAUDE.md'),
+              instructions,
+            );
             await record({ ...sidecar, status: 'completed' });
           }
           return publishRoutedWorkspace({

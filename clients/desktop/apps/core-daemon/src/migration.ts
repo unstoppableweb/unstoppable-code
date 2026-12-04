@@ -22,6 +22,7 @@ import {
   type MigrationAdmissionPort,
   type MigrationModuleOptions,
   type MigrationWireFrame,
+  type ResumableMigrationModule,
 } from '@canopy/core-runtime/node/vault';
 import {
   launcherRequirement,
@@ -38,6 +39,15 @@ import { CORE_MIGRATION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-
 
 /** No runtime switch, environment variable or token holder can enable this. */
 export const MIGRATION_PRODUCTION_ENABLED = false;
+const maxFrames =
+  CORE_MIGRATION_INSTRUCTION_DEFINITIONS[
+    'core.vaultMigration.exchange'
+  ].result.shape.frames.toJSONSchema().maxItems;
+/**
+ * Offers one hello can carry: the v1 result's frame cap, less the welcome.
+ * No frame cap in the schema: refuse every composition rather than guess.
+ */
+export const MIGRATION_MAX_OFFERS = maxFrames === undefined ? 0 : maxFrames - 1;
 
 export interface ServeMigrationChannelOptions {
   readonly channel: LauncherChannel;
@@ -46,7 +56,11 @@ export interface ServeMigrationChannelOptions {
     MigrationAdmissionOptions,
     'evidence' | 'onAmbiguity'
   >;
-  readonly migration: Omit<MigrationModuleOptions, 'admission' | 'os'>;
+  /** One composition per slot; each becomes its own module on this channel. */
+  readonly migrations: readonly Omit<
+    MigrationModuleOptions,
+    'admission' | 'os'
+  >[];
   readonly identity: CanopyRuntimeIdentity;
   readonly buildVersion: string;
   readonly auth: CanopyFramedAuthOptions;
@@ -89,13 +103,40 @@ async function startMigrationChannel(
   const admission = createMigrationAdmission({
     ...options.admission,
     evidence,
-    onAmbiguity: (reason) => sessions.reportAmbiguity(reason),
+    onAmbiguity: (reason) => {
+      for (const module of modules) module.reportAmbiguity(reason);
+    },
   });
-  const sessions = createResumableMigrationModule({
-    ...options.migration,
-    admission: admission.port,
-    os: options.admission.os,
-  });
+  // One module per slot, sharing this channel's admission.
+  const modules = options.migrations.map((migration) =>
+    createResumableMigrationModule({
+      ...migration,
+      admission: admission.port,
+      os: options.admission.os,
+    }),
+  );
+  const [fallback] = modules;
+  const bySlot = new Map<string, ResumableMigrationModule>();
+  for (const module of modules) {
+    if (module.slot === null) continue;
+    if (!bySlot.has(module.slot)) bySlot.set(module.slot, module);
+    else {
+      for (const each of modules) each.close();
+      admission.close();
+      throw new Error('One composition per migration slot.');
+    }
+  }
+  if (!fallback) throw new Error('No migration composition.');
+  if (bySlot.size > MIGRATION_MAX_OFFERS) {
+    for (const module of modules) module.close();
+    admission.close();
+    throw new Error('Too many migration slots for one hello.');
+  }
+  // Each offer's later frames go to the module that issued it; an unknown
+  // session goes to any module, which refuses it.
+  const bySession = new Map<string, ResumableMigrationModule>();
+  const moduleFor = (sessionId: string): ResumableMigrationModule =>
+    bySession.get(sessionId) ?? fallback;
   let handle: object | undefined;
   let control: CanopyControlStreamSession | undefined;
   let qualified:
@@ -111,10 +152,10 @@ async function startMigrationChannel(
     stopped.abort();
     qualified?.close();
     if (handle) {
-      sessions.endChannel(handle, 'channel-closed');
+      for (const module of modules) module.endChannel(handle, 'channel-closed');
       admission.retire(handle);
     }
-    sessions.close();
+    for (const module of modules) module.close();
     admission.close();
     transport.close();
   };
@@ -177,11 +218,14 @@ async function startMigrationChannel(
             encodeMigrationFrame({ type: 'welcome' }),
           ];
           for (const slot of MIGRATION_SLOTS_AT_PIN) {
-            const issued = await sessions.issue(channelHandle, slot.id);
-            if (issued.issued)
+            const module = bySlot.get(slot.id);
+            const issued = await module?.issue(channelHandle, slot.id);
+            if (module && issued?.issued) {
+              bySession.set(issued.offer.sessionId, module);
               frames.push(
                 encodeMigrationFrame(migrationOfferFrame(issued.offer)),
               );
+            }
           }
           return { frames };
         }
@@ -197,7 +241,7 @@ async function startMigrationChannel(
           purpose: frame.purpose,
         };
         if (frame.type === 'decline') {
-          const result = sessions.decline(
+          const result = moduleFor(frame.sessionId).decline(
             frame.sessionId,
             presentation,
             frame.reason,
@@ -212,7 +256,7 @@ async function startMigrationChannel(
                 ],
           };
         }
-        const result = sessions.importSlot(
+        const result = moduleFor(frame.sessionId).importSlot(
           frame.sessionId,
           presentation,
           frame.value,

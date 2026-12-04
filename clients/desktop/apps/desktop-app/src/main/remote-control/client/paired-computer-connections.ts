@@ -214,8 +214,15 @@ export class PairedComputerConnections {
     }
   }
 
-  /** Opens the computer's connection, or joins the open one. */
-  hold(computer: PairedComputer): PairedComputerHold {
+  /**
+   * Opens the computer's connection, or joins the open one. `joinOnly`
+   * only joins a live session: refused, opening nothing, unless another
+   * hold keeps the connection open and connected.
+   */
+  hold(
+    computer: PairedComputer,
+    options?: { joinOnly?: boolean },
+  ): PairedComputerHold {
     const policy = this.policy;
     if (!policy) {
       throw classifyError(
@@ -224,6 +231,15 @@ export class PairedComputerConnections {
       );
     }
     const existing = this.entries.get(computer.deviceId);
+    if (
+      options?.joinOnly === true &&
+      this.connectionState(computer.deviceId)?.status !== 'connected'
+    ) {
+      throw classifyError(
+        new Error('That computer is not connected.'),
+        'external.state_changed',
+      );
+    }
     const hold = new Hold(computer.deviceId, (released) =>
       this.released(released),
     );

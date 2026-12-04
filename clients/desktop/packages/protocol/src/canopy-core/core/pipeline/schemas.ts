@@ -9,6 +9,7 @@ import {
   PIPELINE_DEFINITION_SOURCES,
   PipelineRunOwnerSchema,
 } from '../../pipeline-values';
+import type { ShareRemoteMetadata } from '../../../sharing';
 
 export { PIPELINE_DEFINITION_SOURCES, PipelineRunOwnerSchema };
 
@@ -165,6 +166,12 @@ export const PipelineDefinitionUpsertParamsSchema = z.strictObject({
   /** `null` creates a definition with a new id. */
   definitionId: id.nullable(),
   /**
+   * For a create, the id the new definition takes; an id already in use
+   * refuses the write, and nothing is written. Only with a null
+   * `definitionId`.
+   */
+  createId: z.uuid().optional(),
+  /**
    * The revision the caller read. A different stored revision refuses the
    * write; `null` writes without a precondition.
    */
@@ -265,6 +272,50 @@ export const PipelineDefinitionSetEnabledResultSchema = z.looseObject({
   enabled: z.boolean(),
 });
 
+/**
+ * The author-side link from a user definition to its current cloud share,
+ * as the definitions store keeps it.
+ */
+export const PipelineDefinitionRemoteLinkSchema = z.strictObject({
+  /** The cloud account that owns the link. */
+  accountId: id.optional(),
+  remoteId: id,
+  contentHash: z.string().min(1).max(512),
+  shareScope: z.enum(['private', 'team', 'organization']),
+  sharedAt: z
+    .string()
+    .max(64)
+    .refine((value) => Number.isFinite(Date.parse(value))),
+  publicLink: z.string().max(2048).optional(),
+  ownerName: z.string().max(512).optional(),
+});
+
+/** Records a user definition's share link, replacing the one it had. */
+export const PipelineDefinitionRemoteSetParamsSchema = z.strictObject({
+  scope: CanopyWorkspaceScopeSchema,
+  source: z.enum(PIPELINE_DEFINITION_WRITABLE_SOURCES),
+  definitionId: id,
+  remote: PipelineDefinitionRemoteLinkSchema,
+  _meta: PipelineDefinitionKeyedRequestMetadataSchema,
+});
+
+export const PipelineDefinitionRemoteSetResultSchema = z.looseObject({
+  definition: PipelineDefinitionSchema,
+});
+
+/** Removes the share link from every user definition linked to `remoteId`. */
+export const PipelineDefinitionRemoteClearParamsSchema = z.strictObject({
+  scope: CanopyWorkspaceScopeSchema,
+  source: z.enum(PIPELINE_DEFINITION_WRITABLE_SOURCES),
+  remoteId: id,
+  _meta: PipelineDefinitionKeyedRequestMetadataSchema,
+});
+
+export const PipelineDefinitionRemoteClearResultSchema = z.looseObject({
+  /** How many definitions lost their link; `0` when none had it. */
+  cleared: z.number().int().min(0),
+});
+
 export type PipelineDefinitionSource = z.output<
   typeof PipelineDefinitionSourceSchema
 >;
@@ -329,3 +380,25 @@ export type PipelineDefinitionSetEnabledParams = z.output<
 export type PipelineDefinitionSetEnabledResult = z.output<
   typeof PipelineDefinitionSetEnabledResultSchema
 >;
+export type PipelineDefinitionRemoteLink = z.output<
+  typeof PipelineDefinitionRemoteLinkSchema
+>;
+export type PipelineDefinitionRemoteSetParams = z.output<
+  typeof PipelineDefinitionRemoteSetParamsSchema
+>;
+export type PipelineDefinitionRemoteSetResult = z.output<
+  typeof PipelineDefinitionRemoteSetResultSchema
+>;
+export type PipelineDefinitionRemoteClearParams = z.output<
+  typeof PipelineDefinitionRemoteClearParamsSchema
+>;
+export type PipelineDefinitionRemoteClearResult = z.output<
+  typeof PipelineDefinitionRemoteClearResultSchema
+>;
+
+// The wire link and the store's link stay one shape.
+const remoteLinkMatchesStore: [
+  PipelineDefinitionRemoteLink extends ShareRemoteMetadata ? true : false,
+  ShareRemoteMetadata extends PipelineDefinitionRemoteLink ? true : false,
+] = [true, true];
+void remoteLinkMatchesStore;

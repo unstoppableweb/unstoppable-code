@@ -49,9 +49,11 @@ import {
   fetchOrigin,
   getChangedFilesList,
   listedChangePaths,
+  namedExactlyOnDisk,
   getFileDiffUncommitted,
   getFileDiffCommitted,
   getFileDiffCombined,
+  capturedTurnPath,
   getFileDiffBetweenTrees,
   remoteReadPin,
   withWorkingTreePin,
@@ -820,30 +822,32 @@ export function registerActivityPanelHandlers(
         allowRemoteLookup: false,
       });
 
-      // A remote caller reads the working tree only for a row Changed Files
-      // lists, never Git metadata such as `.git/config`, and opens only the
-      // entry checked (CAN-8720).
-      const remote =
-        request.source !== 'committed' &&
-        runtime
-          .resolveCaller(event)
-          .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
-      const listed =
-        remote &&
-        (
-          await listedChangePaths(
+      // A remote caller reads only a row Changed Files lists: never Git
+      // metadata such as `.git/config`, opening only the entry checked
+      // (CAN-8720), nor an unchanged tracked file's history (CAN-7777).
+      const remoteCaller = runtime
+        .resolveCaller(event)
+        .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+      const remote = request.source !== 'committed' && remoteCaller;
+      const listing = remoteCaller
+        ? await listedChangePaths(
             repoPath,
-            request.source === 'combined'
-              ? { baseBranch: effectiveBaseBranch.branch ?? undefined }
-              : null,
+            request.source === 'uncommitted'
+              ? null
+              : { baseBranch: effectiveBaseBranch.branch ?? undefined },
+            // A committed diff is held to the committed changes alone.
+            { workingTree: request.source !== 'committed' },
           )
-        ).has(request.filePath);
-      const pin = !remote
+        : undefined;
+      const listed = listing?.paths.has(request.filePath) ?? false;
+      // A committed diff reads only Git's history, so it opens no
+      // working-tree entry at all (no pin).
+      const found = !remote
         ? undefined
         : listed
           ? await remoteReadPin(repoPath, request.filePath)
           : 'refused';
-      if (pin === 'refused')
+      if (found === 'refused' || (remoteCaller && !listed))
         throw classifyError(
           new Error('This file is not shown remotely'),
           'input.not_accepted',
@@ -853,13 +857,27 @@ export function registerActivityPanelHandlers(
       // one reads nothing under the 'absent' pin, so a deletion shows only
       // Git's side (CAN-8685).
       if (
-        pin &&
-        pin !== 'absent' &&
+        found &&
+        found !== 'absent' &&
         (await workingTreeIgnoreState(repoPath, request.filePath).catch(
           (): 'withheld' => 'withheld',
         )) === 'withheld'
       )
         throw ignoredFileRefusal();
+      // A listed deletion's file is gone to Git, so an entry found under it
+      // opens only by its exact name: on a case-insensitive checkout another,
+      // unlisted file could answer (CAN-8867). Otherwise only Git's side shows.
+      // This runs after the ignore check, which an absent pin skips (#11821
+      // review 1).
+      const pin =
+        found &&
+        found !== 'absent' &&
+        listing?.deleted.has(request.filePath) &&
+        !(await namedExactlyOnDisk(repoPath, request.filePath, found).catch(
+          () => false,
+        ))
+          ? 'absent'
+          : found;
       const pinned = <T>(read: () => Promise<T>): Promise<T> =>
         pin ? withWorkingTreePin(pin, read) : read();
 
@@ -919,7 +937,7 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[TurnFileDiffRequest], TurnFileDiffResponse>(
     IPC_CHANNELS.activityTurnFileDiff,
-    async (_event, request) => {
+    async (event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       validateFilePath(request.filePath);
@@ -940,11 +958,31 @@ export function registerActivityPanelHandlers(
       );
 
       await guardBotEntry(request.projectId, [repoPath]);
+      // A remote caller reads only between two snapshots this host captured
+      // for the task, and only a file its own diff of them names (CAN-8806).
+      const remoteCaller = runtime
+        .resolveCaller(event)
+        .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+      if (
+        remoteCaller &&
+        !(await capturedTurnPath(
+          repoPath,
+          request.projectId,
+          request.worktreeId,
+          request,
+        ))
+      )
+        throw classifyError(
+          new Error('This file is not shown remotely'),
+          'input.not_accepted',
+        );
+      // ...read as the recorded objects, never a replacement (review 4).
       const result = await getFileDiffBetweenTrees(
         repoPath,
         request.filePath,
         request.startTree,
         request.endTree,
+        remoteCaller ? { disableReplaceObjects: true } : undefined,
       );
       // A diff of a file holding agent secret values is withheld whole.
       await secretSafeView({

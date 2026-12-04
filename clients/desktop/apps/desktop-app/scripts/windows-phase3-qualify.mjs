@@ -270,6 +270,9 @@ async function qualify() {
       // Same fixed helper lookup used by Electron's production Vite build.
       define: {
         __CANOPY_WINDOWS_PROCESS_SOURCE_PATH__: JSON.stringify(electronHelper),
+        __CANOPY_OWNED_CHILD_SOURCE_DIR__: JSON.stringify(
+          join(root, '.cache/native-owned-child'),
+        ),
         __CANOPY_E2E__: 'false',
         __CANOPY_OLLAMA_ENABLED__: 'true',
         __CANOPY_OLLAMA_PLATFORM__: 'process.platform',

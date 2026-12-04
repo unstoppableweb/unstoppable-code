@@ -100,6 +100,8 @@ export interface PanelTabContextMenuProps {
    * can persist a chat's custom name; omitted, chat panels offer no Rename.
    */
   onRenameChat?: (chatTabId: string, ownerDocument?: Document) => void;
+  /** Whether a chat panel offers Rename (a protected chat does not). */
+  canRenameChat?: (chatTabId: string) => boolean;
   /**
    * Opens the rename dialog for a terminal panel. Omitted, terminal panels
    * offer no Rename.
@@ -220,6 +222,7 @@ export function PanelTabContextMenu({
   canShareSession,
   onExportSession,
   onRenameChat,
+  canRenameChat,
   onRenameTerminal,
   getChatReadState,
   onSetChatUnread,
@@ -424,7 +427,7 @@ export function PanelTabContextMenu({
     terminalId !== undefined &&
     !isUngroupedTerminal(useTerminalStore.getState(), terminalId);
   const rename =
-    onRenameChat && chatTabId
+    onRenameChat && chatTabId && (canRenameChat?.(chatTabId) ?? true)
       ? (): void => onRenameChat(chatTabId, ownerDocument)
       : onRenameTerminal && terminalId && terminalRenamable
         ? (): void => onRenameTerminal(terminalId, ownerDocument)

@@ -1820,10 +1820,27 @@ it('strictly reads managed-child hints without calling ordinary reapers or readi
   }
 });
 it('returns typed unavailable when the Windows host cannot obtain a complete helper receipt', async () => {
-  const host = internalRootColdHost('win32', {
-    kind: 'repository',
-    root: String.raw`C:\missing-cold-helper-fixture`,
-  });
+  const supportedWinArch = process.arch === 'x64' || process.arch === 'arm64';
+  if (!supportedWinArch) {
+    expect(() =>
+      internalRootColdHost('win32', {
+        kind: 'repository',
+        root: String.raw`C:\missing-cold-helper-fixture`,
+      }),
+    ).toThrow(`Unsupported Windows architecture: ${process.arch}`);
+  }
+  const host = internalRootColdHost(
+    'win32',
+    supportedWinArch
+      ? {
+          kind: 'repository',
+          root: String.raw`C:\missing-cold-helper-fixture`,
+        }
+      : {
+          kind: 'desktop',
+          resources: String.raw`C:\missing-cold-helper-fixture`,
+        },
+  );
   for (const incomplete of [false, true]) {
     mockIncompleteWindowsHelper = incomplete;
     try {
@@ -1847,10 +1864,22 @@ it('returns typed unavailable when the Windows host cannot obtain a complete hel
   }
 });
 it('selects the one helper for repository, packaged app and standalone CLI without enabling migration', () => {
-  expect(
-    internalRootColdHost('win32', { kind: 'repository', root: 'C:\\repo' })
-      .windowsProcessPath,
-  ).toBe('C:\\repo\\.cache\\bin\\win32-x64\\canopy-process-identity.exe');
+  const target =
+    process.arch === 'x64'
+      ? 'win32-x64'
+      : process.arch === 'arm64'
+        ? 'win32-arm64'
+        : undefined;
+  if (target !== undefined) {
+    expect(
+      internalRootColdHost('win32', { kind: 'repository', root: 'C:\\repo' })
+        .windowsProcessPath,
+    ).toBe(`C:\\repo\\.cache\\bin\\${target}\\canopy-process-identity.exe`);
+  } else {
+    expect(() =>
+      internalRootColdHost('win32', { kind: 'repository', root: 'C:\\repo' }),
+    ).toThrow(`Unsupported Windows architecture: ${process.arch}`);
+  }
   expect(
     internalRootColdHost('win32', {
       kind: 'desktop',

@@ -258,7 +258,9 @@ async function emitted(window, runCard) {
  */
 async function warmUp(window, userDataDir) {
   const run = await dispatch(window, WARM_UP);
-  await expect(run.runCard).toContainText('success', { timeout: 120_000 });
+  await expect(run.runCard).toHaveAttribute('data-run-status', 'success', {
+    timeout: 120_000,
+  });
   const { grandparent } = await emitted(window, run.runCard);
   expect(grandparent).toBe(daemonPid(userDataDir));
 }
@@ -277,7 +279,7 @@ test.describe('daemon workflows with model steps (CAN-5095)', () => {
       const { window } = launched;
       await warmUp(window, userDataDir);
       const run = await dispatch(window, MODEL);
-      await expect(run.runCard).toContainText('success', {
+      await expect(run.runCard).toHaveAttribute('data-run-status', 'success', {
         timeout: 180_000,
       });
       const { grandparent } = await emitted(window, run.runCard);
@@ -303,7 +305,7 @@ test.describe('daemon workflows with host steps', () => {
       const { window, app } = launched;
       await warmUp(window, userDataDir);
       const run = await dispatch(window, CREATE);
-      await expect(run.runCard).toContainText('success', {
+      await expect(run.runCard).toHaveAttribute('data-run-status', 'success', {
         timeout: 120_000,
       });
       const { grandparent, text } = await emitted(window, run.runCard);
@@ -356,7 +358,9 @@ test.describe('daemon workflows with host steps', () => {
       const card = (await pipelineRunsSection(window)).getByTestId(
         `pipeline-run-card-${run.executionId}`,
       );
-      await expect(card).toContainText('paused', { timeout: 60_000 });
+      await expect(card).toHaveAttribute('data-run-status', 'paused', {
+        timeout: 60_000,
+      });
       // The quit interrupted the watched turn, so the relaunch records it as
       // awaiting a resume, and only a resume settles it. Resume it, and the
       // resume's end is the reply the wait was for.
@@ -382,7 +386,9 @@ test.describe('daemon workflows with host steps', () => {
         outcome: 'completed',
       });
       await card.getByRole('button', { name: 'Resume' }).click();
-      await expect(card).toContainText('success', { timeout: 120_000 });
+      await expect(card).toHaveAttribute('data-run-status', 'success', {
+        timeout: 120_000,
+      });
       const { grandparent } = await emitted(window, card);
       expect(grandparent).not.toBe(daemon);
       expect(grandparent).not.toBe(daemonPid(userDataDir));
@@ -404,7 +410,7 @@ test.describe('daemon workflows with host steps', () => {
       await recordNotifications(electronApp);
       await warmUp(window, userDataDir);
       const run = await dispatch(window, CREATE_NOTIFY);
-      await expect(run.runCard).toContainText('success', {
+      await expect(run.runCard).toHaveAttribute('data-run-status', 'success', {
         timeout: 120_000,
       });
       const { grandparent, text } = await emitted(window, run.runCard);

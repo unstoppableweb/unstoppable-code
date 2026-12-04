@@ -6,32 +6,11 @@ import { EchoGuard } from './echo-guard';
 import {
   PhraseChunker,
   classifyConfirmation,
-  handoffTitle,
-  mayBeHandoff,
-  parseHandoff,
   speakable,
-  withoutClosingPunctuation,
-} from './voice-prompt';
-
-/** A message the text model sees. */
-export interface ChatTurn {
-  readonly role: 'user' | 'assistant';
-  readonly content: string;
-}
-
-/** Where replies come from: the configured reply model, as text only. */
-export interface VoiceLanguageModel {
-  /** The reply to the conversation so far, in one or more pieces. */
-  generate(
-    turns: readonly ChatTurn[],
-    signal: AbortSignal,
-  ): AsyncIterable<string>;
-  /** A spoken summary of a finished task's reply. */
-  summarize(text: string, signal: AbortSignal): Promise<string>;
-}
+} from '@canopy/core-runtime/voice';
 
 /**
- * The reply model cannot run at all (its provider is signed out with no
+ * The voice agent model cannot run at all (its provider is signed out with no
  * other billing source, or policy refuses it), so every turn would fail the
  * same way. The call names where to fix it instead of the line for one bad
  * turn.
@@ -44,9 +23,6 @@ export class VoiceReplyModelUnavailableError extends Error {
 }
 
 const REPLY_FAILED_LINE = "Sorry, I couldn't come up with a reply.";
-/** Matches the voice panel's `language_model_unavailable` line. */
-const REPLY_MODEL_UNAVAILABLE_LINE =
-  "Your model for quick tasks can't answer right now. Check Settings, Models.";
 
 /** Events the conversation sends the phone, without the call ID. */
 export type ConversationEvent =
@@ -63,11 +39,10 @@ export type ConversationEvent =
       status: VoiceHandoffStatus;
       title: string;
       request?: string;
-      chatId?: string;
     };
 
 /**
- * Voice mode's agent turn (CAN-8468): what core's voice agent said, and the
+ * A voice agent turn (CAN-8468): what core's voice agent said, and the
  * handoff it made or proposed. Core already saved both sides in the chat.
  */
 export interface VoiceAgentTurn {
@@ -81,27 +56,23 @@ export interface VoiceAgentTurn {
 }
 
 /**
- * Voice mode's voice agent, which runs in core (`core.voice.agent.reply`,
- * `core.voice.handoff.answer`). Phone calls have none: their replies come
- * from {@link ConversationPorts.generate} and their handoffs from the phone.
+ * The voice agent, which runs in core (`core.voice.agent.reply`,
+ * `core.voice.handoff.answer`) for desktop voice mode and phone calls alike
+ * (CAN-8781).
  */
 export interface VoiceAgentPort {
   reply(text: string, signal: AbortSignal): Promise<VoiceAgentTurn>;
+  /** `spoken`: what the person said, when they answered aloud. */
   answer(
     handoffId: string,
     send: boolean,
     signal: AbortSignal,
+    spoken?: string,
   ): Promise<VoiceAgentTurn>;
 }
 
 export interface ConversationPorts {
-  /** Voice mode: the voice agent in core, used instead of `generate`. */
-  readonly agent?: VoiceAgentPort;
-  /** Streams the reply's text. Aborting `signal` must stop it. */
-  generate(
-    turns: readonly ChatTurn[],
-    signal: AbortSignal,
-  ): AsyncIterable<string>;
+  readonly agent: VoiceAgentPort;
   /** Queues one phrase for speech; `utteranceId` comes back on its end. */
   speak(utteranceId: string, text: string): void;
   /** Cancels synthesis and drops every queued and playing phrase. */
@@ -112,10 +83,6 @@ export interface ConversationPorts {
 }
 
 export interface ConversationLimits {
-  /** Turns kept for the model (user and assistant messages). */
-  readonly historyTurns: number;
-  /** Characters kept across those turns. */
-  readonly historyChars: number;
   /** Progress lines waiting for a pause. */
   readonly pendingAnnouncements: number;
   /** A partial this recent means the person is talking. */
@@ -123,14 +90,9 @@ export interface ConversationLimits {
 }
 
 export const DEFAULT_CONVERSATION_LIMITS: ConversationLimits = {
-  historyTurns: 12,
-  historyChars: 6_000,
   pendingAnnouncements: 3,
   talkingWindowMs: 1_200,
 };
-
-/** A proposed task up to this many words is read back in full. */
-const SPOKEN_TASK_WORDS = 30;
 
 /**
  * Whether a partial transcript, heard while the call speaks, should
@@ -147,21 +109,19 @@ export function isBargeIn(partial: string): boolean {
   return words.length >= 2;
 }
 
+/** A handoff the voice agent proposed, waiting for the person's answer. */
 interface Proposal {
   readonly handoffId: string;
-  readonly task: string;
-  readonly title: string;
 }
 
 /**
- * One call's conversation: the person's endpointed turns in, streamed
- * speech out. It holds no audio and keeps only a bounded text history in
- * memory for the length of the call.
+ * One call's conversation: the person's endpointed turns in, the voice
+ * agent's replies spoken out. It holds no audio; core saves the turns in the
+ * call's chat.
  */
 export class VoiceConversation {
   private state: VoiceCallState = 'listening';
   private muted = false;
-  private history: ChatTurn[] = [];
   private generation: AbortController | null = null;
   private readonly outstanding = new Set<string>();
   private spokenThisTurn = '';
@@ -251,8 +211,11 @@ export class VoiceConversation {
     const proposal = this.proposal;
     if (proposal !== null) {
       const answer = classifyConfirmation(trimmed);
-      if (answer === 'yes') return this.confirmHandoff(proposal.handoffId);
-      if (answer === 'no') return this.declineHandoff(proposal.handoffId);
+      // The answer core saves in the chat is what the person said.
+      if (answer === 'yes')
+        return this.confirmHandoff(proposal.handoffId, trimmed);
+      if (answer === 'no')
+        return this.declineHandoff(proposal.handoffId, true, trimmed);
       // Anything else moves on; the proposal lapses.
       this.declineHandoff(proposal.handoffId, false);
     }
@@ -278,41 +241,20 @@ export class VoiceConversation {
     this.interrupt();
   }
 
-  /** The phone's button for a proposal. */
-  confirmHandoff(handoffId: string): void {
+  /** A tap or spoken yes answering the voice agent's proposal: send it. */
+  confirmHandoff(handoffId: string, spoken?: string): void {
     const proposal = this.proposal;
     if (proposal === null || proposal.handoffId !== handoffId) return;
     this.proposal = null;
-    if (this.ports.agent) {
-      void this.answer(handoffId, true, proposal);
-      return;
-    }
-    this.ports.emit({
-      kind: 'handoff',
-      handoffId,
-      status: 'confirmed',
-      title: proposal.title,
-      request: proposal.task,
-    });
-    this.say('Sending it to the Orchestrator now.');
+    void this.answer(handoffId, true, spoken, proposal);
   }
 
-  declineHandoff(handoffId: string, acknowledge = true): void {
+  declineHandoff(handoffId: string, acknowledge = true, spoken?: string): void {
     const proposal = this.proposal;
     if (proposal === null || proposal.handoffId !== handoffId) return;
     this.proposal = null;
-    // Voice mode: core lets a proposal lapse on the next turn by itself.
-    if (this.ports.agent) {
-      if (acknowledge) void this.answer(handoffId, false);
-      return;
-    }
-    this.ports.emit({
-      kind: 'handoff',
-      handoffId,
-      status: 'declined',
-      title: proposal.title,
-    });
-    if (acknowledge) this.say("Okay, I won't send it.");
+    // Core lets a proposal lapse on the next turn by itself.
+    if (acknowledge) void this.answer(handoffId, false, spoken);
   }
 
   /**
@@ -354,7 +296,6 @@ export class VoiceConversation {
     if (this.ended) return;
     this.interrupt();
     this.ended = true;
-    this.history = [];
     this.announcements.length = 0;
     this.proposal = null;
     // The call reports the end, with its reason.
@@ -368,81 +309,19 @@ export class VoiceConversation {
     );
   }
 
-  private async reply(text: string): Promise<void> {
-    if (this.ports.agent)
-      return this.agentTurn((signal) =>
-        this.ports.agent
-          ? this.ports.agent.reply(text, signal)
-          : Promise.reject(new Error('no agent')),
-      );
-    this.interrupt();
-    this.remember({ role: 'user', content: text });
-    const controller = new AbortController();
-    this.generation = controller;
-    this.spokenThisTurn = '';
-    this.setState('thinking');
-    const chunker = new PhraseChunker();
-    let raw = '';
-    let holding = true;
-    try {
-      for await (const delta of this.ports.generate(
-        this.history,
-        controller.signal,
-      )) {
-        if (controller.signal.aborted) return;
-        raw += delta;
-        // A handoff reply is never spoken; hold speech until it can't be one.
-        if (holding && mayBeHandoff(raw)) continue;
-        if (holding) {
-          holding = false;
-          this.sayAll(chunker.take(raw));
-        } else {
-          this.sayAll(chunker.take(delta));
-        }
-      }
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      if (this.generation === controller) this.generation = null;
-      this.say(
-        error instanceof VoiceReplyModelUnavailableError
-          ? REPLY_MODEL_UNAVAILABLE_LINE
-          : REPLY_FAILED_LINE,
-      );
-      throw error;
-    }
-    if (controller.signal.aborted) return;
-    this.generation = null;
-    const task = parseHandoff(raw);
-    if (task !== null) {
-      this.propose(task);
-      return;
-    }
-    if (holding) this.sayAll(chunker.take(raw));
-    this.sayAll(chunker.flush());
-    this.remember({
-      role: 'assistant',
-      content: this.spokenThisTurn || speakable(raw),
-    });
-    this.ports.emit({
-      kind: 'caption',
-      role: 'assistant',
-      text: this.spokenThisTurn.slice(0, 2_000),
-      final: true,
-    });
-    this.settleIfIdle();
+  private reply(text: string): Promise<void> {
+    return this.agentTurn((signal) => this.ports.agent.reply(text, signal));
   }
 
   /** The person's yes or no to the voice agent's proposal, through core. */
   private async answer(
     handoffId: string,
     send: boolean,
+    spoken: string | undefined,
     proposal?: Proposal,
   ): Promise<void> {
     await this.agentTurn(
-      (signal) =>
-        this.ports.agent
-          ? this.ports.agent.answer(handoffId, send, signal)
-          : Promise.reject(new Error('no agent')),
+      (signal) => this.ports.agent.answer(handoffId, send, signal, spoken),
       proposal,
     ).catch(() => undefined);
   }
@@ -495,11 +374,7 @@ export class VoiceConversation {
     this.sayAll(chunker.flush());
     if (handoff !== null) {
       if (handoff.status === 'proposed')
-        this.proposal = {
-          handoffId: handoff.handoffId,
-          task: handoff.request,
-          title: handoff.title,
-        };
+        this.proposal = { handoffId: handoff.handoffId };
       else if (
         handoff.status === 'failed' &&
         confirmed?.handoffId === handoff.handoffId
@@ -524,39 +399,6 @@ export class VoiceConversation {
       title: handoff.title,
       request: handoff.request,
     });
-  }
-
-  private propose(task: string): void {
-    const proposal: Proposal = {
-      handoffId: this.ports.newId(),
-      task,
-      title: handoffTitle(task),
-    };
-    this.proposal = proposal;
-    this.remember({
-      role: 'assistant',
-      content: `(Proposed handing off: ${task})`,
-    });
-    this.ports.emit({
-      kind: 'handoff',
-      handoffId: proposal.handoffId,
-      status: 'proposed',
-      title: proposal.title,
-      request: task,
-    });
-    // The person confirms what they heard: a short plain task is read in
-    // full. One that is long, or that speech would change (code, links,
-    // markup), is shown in full on the phone's or this computer's screen.
-    const spokenTask = speakable(task);
-    const readInFull =
-      spokenTask === task.replace(/\s+/gu, ' ').trim() &&
-      spokenTask.split(' ').length <= SPOKEN_TASK_WORDS;
-    const spoken = readInFull
-      ? withoutClosingPunctuation(spokenTask)
-      : `${speakable(proposal.title)}. The whole request is on your screen`;
-    this.say(
-      `I can hand that to the Orchestrator: ${spoken}. Should I send it?`,
-    );
   }
 
   /**
@@ -605,11 +447,6 @@ export class VoiceConversation {
       this.ports.stopSpeaking();
       this.outstanding.clear();
       this.echo.quiet(this.ports.now());
-      if (this.spokenThisTurn)
-        this.remember({
-          role: 'assistant',
-          content: `${this.spokenThisTurn} (interrupted)`,
-        });
     }
     this.spokenThisTurn = '';
     if (!this.muted && !this.ended && this.state !== 'listening')
@@ -624,15 +461,6 @@ export class VoiceConversation {
     this.setState('listening');
     const next = this.announcements.shift();
     if (next !== undefined) this.say(next);
-  }
-
-  private remember(turn: ChatTurn): void {
-    this.history.push(turn);
-    while (this.history.length > this.limits.historyTurns) this.history.shift();
-    let total = this.history.reduce((sum, t) => sum + t.content.length, 0);
-    while (total > this.limits.historyChars && this.history.length > 1) {
-      total -= this.history.shift()?.content.length ?? 0;
-    }
   }
 
   private setState(state: VoiceCallState): void {

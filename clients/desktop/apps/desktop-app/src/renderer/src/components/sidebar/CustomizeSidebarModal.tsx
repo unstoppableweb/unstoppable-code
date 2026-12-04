@@ -44,7 +44,10 @@ export interface CustomizeSidebarModalProps {
   ledgerEnabled?: boolean;
   /** Shared artifacts shows only while its page is available (CAN-8018). */
   sharedArtifactsVisible?: boolean;
-  /** Nav keys owned by Labs experiments that are off. */
+  /**
+   * Nav keys the sidebar hides: those of Labs experiments that are off, and
+   * the Orchestrator while the Bots section shows it (CAN-8858).
+   */
   experimentHiddenKeys?: readonly string[];
 }
 

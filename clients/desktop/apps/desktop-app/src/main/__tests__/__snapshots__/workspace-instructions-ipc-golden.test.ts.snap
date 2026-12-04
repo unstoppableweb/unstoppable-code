@@ -28,8 +28,7 @@ exports[`CAN-4106 workspace instructions IPC golden propagates a non-ENOENT read
   },
   "save": {
     "error": {
-      "code": "EISDIR",
-      "message": "EISDIR: illegal operation on a directory, open '<root>/data/workspaces/broken-ws/CLAUDE.md'",
+      "message": "CLAUDE.md must be a regular file.",
       "name": "Error",
     },
   },

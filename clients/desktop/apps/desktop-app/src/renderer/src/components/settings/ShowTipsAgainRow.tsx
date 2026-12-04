@@ -2,6 +2,7 @@ import { useState, type JSX } from 'react';
 import { useOnboardingTipsStore } from '@canopy/app-state';
 import { Button, ErrorBanner } from '@canopy/ui-shared/components';
 import { resetPlanModeHint } from '@/lib/planModeHint';
+import { recommendedConnectorsHintSeen } from '@/lib/recommendedConnectorsHint';
 import { SettingsRow } from './SettingsLayout';
 import { useTipsToShowAgain } from './show-tips-again';
 
@@ -24,6 +25,8 @@ export function ShowTipsAgainRow(): JSX.Element | null {
     try {
       await reset();
       await resetPlanModeHint();
+      // The recommended tools hint shows once per project (CAN-8460).
+      recommendedConnectorsHintSeen().clear();
     } catch {
       setError("Couldn't bring the tips back. Try again.");
     } finally {

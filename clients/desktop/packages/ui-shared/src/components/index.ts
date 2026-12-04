@@ -50,6 +50,7 @@ export * from './CodexAccountModelNotice';
 export * from './AiCreditsCheckFeedback';
 export * from './creditsPromptCopy';
 export * from './providerChoiceCopy';
+export * from './usageLimitNoticeGuidance';
 export * from './BillingHistoryTable';
 export * from './BillingStatusPill';
 export * from './LabsBadge';
@@ -77,6 +78,8 @@ export * from './SidebarItemGroup';
 export * from './sidebar-item-group-menu';
 export * from './WorktreeDialogs';
 export * from './WorktreeRemovalDialog';
+export * from './ArchiveScheduleWarning';
+
 export * from './SidebarBatchRemovalDialog';
 export * from './SidebarBatchRemovalNotice';
 export * from './worktree-count-label';

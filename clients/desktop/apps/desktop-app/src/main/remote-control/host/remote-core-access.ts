@@ -1,14 +1,19 @@
 import { CanopyOperationError } from '@canopy/core-runtime';
+import { filesystemScopeError } from '@canopy/core-runtime/node';
 import {
   UPDATE_GRANTS,
   UPDATE_INSTRUCTION_DEFINITIONS,
   UPDATE_QUERY_DEFINITIONS,
   UPDATE_STREAM_DEFINITIONS,
+  WORKER_FILESYSTEM_GRANTS,
+  WORKER_FILESYSTEM_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import type { DeviceKind } from '@canopy/protocol/device-relay';
 import type { DesktopCanopyDispatcher } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import {
+  REMOTE_BROWSER_CORE_OPERATIONS,
   REMOTE_CORE_OPERATIONS,
   type CoreCallResult,
 } from '../remote-protocol';
@@ -17,6 +22,14 @@ type RemoteCoreDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction' | 'openStream'
 >;
+
+/** Who is calling, and when a gated call must stop (CAN-4182). */
+export interface RemoteCoreCallContext {
+  kind: DeviceKind;
+  deadlineAt?: string;
+  /** Aborted when the session closes for good: nobody can receive the result. */
+  signal?: AbortSignal;
+}
 
 export type RemoteCoreSubscription =
   | { ok: true; close: () => void }
@@ -35,6 +48,7 @@ export interface RemoteCoreAccess {
     operation: string,
     version: number,
     params: unknown,
+    context: RemoteCoreCallContext,
   ): Promise<CoreCallResult>;
   subscribe(
     controllerDeviceId: string,
@@ -82,28 +96,52 @@ function invalid(): Extract<CoreCallResult, { ok: false }> {
   return failure('invalid_argument', 'The request was not valid.');
 }
 
+/**
+ * This host's direct reader issues no catalog revision (revisions come with
+ * the daemon route), so any revision a browser sends is one it can't honor.
+ */
+function staleRevision(
+  operation: 'roots' | 'directory',
+): Extract<CoreCallResult, { ok: false }> {
+  return asFailure(filesystemScopeError(operation, 'revisionConflict'));
+}
+
+/** The operations each controller kind is served; every other kind, none. */
+function servedOperations(kind: DeviceKind): Readonly<Record<string, number>> {
+  if (kind === 'desktop') return REMOTE_CORE_OPERATIONS;
+  if (kind === 'browser') return REMOTE_BROWSER_CORE_OPERATIONS;
+  return {};
+}
+
 /** Accepts only a listed operation at the version this computer serves. */
-function served(operation: string, version: number): boolean {
-  return Object.entries(REMOTE_CORE_OPERATIONS).some(
+function served(kind: DeviceKind, operation: string, version: number): boolean {
+  return Object.entries(servedOperations(kind)).some(
     ([name, servedVersion]) => name === operation && servedVersion === version,
   );
 }
 
 /**
  * Every grant a paired computer's `remote-device:<id>` principal holds on a
- * forwarded core call: the update grants. Every other family holds none
- * until it is granted, family by family (CAN-8398), and the dispatcher checks
- * them on every call and stream (CAN-4182).
+ * forwarded core call. A desktop controller holds the update grants; a
+ * browser controller exactly the file tree read grant (CAN-8398 1a). Every
+ * other family holds none until it is granted, family by family, and the
+ * dispatcher checks them on every call and stream (CAN-4182).
  */
 const REMOTE_DEVICE_GRANTS = [UPDATE_GRANTS.read, UPDATE_GRANTS.write];
+const REMOTE_BROWSER_GRANTS = [WORKER_FILESYSTEM_GRANTS.read];
 
-function remoteCaller(controllerDeviceId: string): CanopyCallerDescriptor {
+function remoteCaller(
+  controllerDeviceId: string,
+  kind: DeviceKind,
+): CanopyCallerDescriptor {
   return {
     principalId: `remote-device:${controllerDeviceId}`,
     clientInstanceId: `remote-session:${controllerDeviceId}`,
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
     interfaceKind: 'desktop',
-    grants: [...REMOTE_DEVICE_GRANTS],
+    grants: [
+      ...(kind === 'browser' ? REMOTE_BROWSER_GRANTS : REMOTE_DEVICE_GRANTS),
+    ],
   };
 }
 
@@ -122,8 +160,8 @@ export function createRemoteCoreAccess(
 
   return {
     operations: REMOTE_CORE_OPERATIONS,
-    call: (controllerDeviceId, operation, version, params) => {
-      if (!served(operation, version)) {
+    call: (controllerDeviceId, operation, version, params, context) => {
+      if (!served(context.kind, operation, version)) {
         return Promise.resolve(
           failure(
             'capability_unavailable',
@@ -132,8 +170,39 @@ export function createRemoteCoreAccess(
         );
       }
       const dispatcher = resolveDispatcher();
-      const caller = remoteCaller(controllerDeviceId);
+      const caller = remoteCaller(controllerDeviceId, context.kind);
+      const queryOptions = {
+        caller,
+        ...(context.deadlineAt !== undefined && {
+          metadata: { deadlineAt: context.deadlineAt },
+        }),
+        ...(context.signal && { signal: context.signal }),
+      };
       switch (operation) {
+        case 'worker.filesystem.roots.list': {
+          const parsed =
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
+              params,
+            );
+          if (!parsed.success) return Promise.resolve(invalid());
+          if (parsed.data.catalogRevision !== undefined)
+            return Promise.resolve(staleRevision('roots'));
+          return run(() =>
+            dispatcher.query(operation, parsed.data, queryOptions),
+          );
+        }
+        case 'worker.filesystem.directory.list': {
+          const parsed =
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
+              params,
+            );
+          if (!parsed.success) return Promise.resolve(invalid());
+          if (parsed.data.catalogRevision !== undefined)
+            return Promise.resolve(staleRevision('directory'));
+          return run(() =>
+            dispatcher.query(operation, parsed.data, queryOptions),
+          );
+        }
         case 'core.update.status.get': {
           const parsed =
             UPDATE_QUERY_DEFINITIONS[operation].params.safeParse(params);
@@ -202,7 +271,10 @@ export function createRemoteCoreAccess(
       params,
       onFrame,
     ) => {
-      if (!served(operation, version) || operation !== 'core.update.events') {
+      if (
+        !served('desktop', operation, version) ||
+        operation !== 'core.update.events'
+      ) {
         return failure(
           'capability_unavailable',
           `This computer does not stream ${operation} version ${version}.`,
@@ -215,7 +287,7 @@ export function createRemoteCoreAccess(
         const handle = await resolveDispatcher().openStream(
           operation,
           parsed.data,
-          { caller: remoteCaller(controllerDeviceId), onFrame },
+          { caller: remoteCaller(controllerDeviceId, 'desktop'), onFrame },
         );
         return { ok: true, close: () => handle.close() };
       } catch (error) {

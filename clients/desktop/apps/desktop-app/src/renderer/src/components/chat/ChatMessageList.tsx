@@ -46,6 +46,14 @@ import type { DelegationTranscriptSource } from '@/stores/delegationTranscriptSt
 import type { TranscriptTurnSummary } from '@canopy/agent-transcript/transcript-storage';
 import { detectSentPrompt, type SentPromptSummary } from '@canopy/app-state';
 import { inputDeliveryViews } from '@canopy/desktop-shared/chat-input-delivery';
+import {
+  PAIRED_DELIVERY_ROW_ACTIONS,
+  PAIRED_TOKENED_DELIVERY_ROW_ACTIONS,
+} from '@/lib/paired-computer-scope-capabilities';
+import type {
+  ChatInputDeliveryAction,
+  ChatInputDeliveryView,
+} from '@canopy/protocol/remote-control/shell';
 import type {
   AgentArtifactCarryByTurn,
   AgentArtifactReceiptV1,
@@ -276,6 +284,7 @@ import {
 
 const EMPTY_AGENT_ARTIFACTS: readonly AgentArtifactReceiptV1[] = [];
 const NO_RUN_KEYS: ReadonlySet<string> = new Set();
+const NO_DELIVERY_ACTIONS: ReadonlySet<ChatInputDeliveryAction> = new Set();
 const NO_VIRTUAL_ITEMS: VirtualItem[] = [];
 const NO_MOUNTED_TRANSCRIPT_SECTIONS: ReadonlySet<number> = new Set();
 const NO_SAVED_TRANSCRIPT_MEASUREMENT_KEYS: ReadonlySet<VirtualItem['key']> =
@@ -1440,6 +1449,8 @@ export function ChatMessageList({
   const {
     chatQueueEdits,
     chatQueueSteerAndMove,
+    chatDeliveryActions,
+    chatDeliveryEditTokens,
     delegationStop,
     delegationWorktreeDetails,
   } = useScopeCapabilities({
@@ -4022,14 +4033,57 @@ export function ChatMessageList({
                   <InputDeliveryList
                     rows={inputDeliveryViews(
                       inputDelivery,
-                      steeringCapabilities,
+                      // That computer withdraws a row on its way only for
+                      // itself (CAN-8532).
+                      isPairedScope ? undefined : steeringCapabilities,
                     )}
+                    {...(chatDeliveryActions !== undefined
+                      ? {
+                          // A row that computer changes only itself offers
+                          // none (CAN-8710).
+                          actions: (
+                            row: ChatInputDeliveryView,
+                          ): ReadonlySet<ChatInputDeliveryAction> =>
+                            !chatDeliveryActions || row.hostOnly === true
+                              ? NO_DELIVERY_ACTIONS
+                              : chatDeliveryEditTokens === true
+                                ? PAIRED_TOKENED_DELIVERY_ROW_ACTIONS
+                                : PAIRED_DELIVERY_ROW_ACTIONS,
+                          requireLocalEdit: true,
+                          // That computer checks the editor's session, so
+                          // drafts save while typing (CAN-8815).
+                          editTokens: chatDeliveryEditTokens === true,
+                        }
+                      : {})}
                     onFocusedRowRemoved={() => {
                       document.dispatchEvent(
                         new CustomEvent('canopy:focus-chat-input'),
                       );
                     }}
                     onAction={async (row, action, text) => {
+                      // A paired computer's row changes there; the row
+                      // shows its refusal (CAN-8532).
+                      if (isPairedScope)
+                        return runPairedQueueAction(
+                          worktreeTarget,
+                          chatId,
+                          {
+                            kind: 'delivery',
+                            rowId: row.id,
+                            rowRevision: row.revision,
+                            action,
+                            ...(text !== undefined ? { text } : {}),
+                            ...(row.editToken !== undefined
+                              ? { editToken: row.editToken }
+                              : {}),
+                          },
+                          true,
+                          // A Save or Close that computer didn't confirm
+                          // keeps its editor waiting for the outcome.
+                          action === 'edit' ||
+                            action === 'save' ||
+                            action === 'close-editor',
+                        );
                       let refusal: string | undefined;
                       const result = await useChatStore
                         .getState()

@@ -357,7 +357,24 @@ import type * as OnboardingSyncModule from '../../services/onboarding-profile-sy
 import type * as CodeGraphAvailabilityModule from '../code-graph-availability';
 import * as store from '../preferences-store';
 import { subscribeCommittedPreferences } from '../preferences-committed';
-import { getUsageDataPolicy } from '../usage-data-policy';
+import {
+  getUsageDataPolicy,
+  initializeUsageDataPolicy,
+} from '../usage-data-policy';
+import {
+  applyCommittedUsageData,
+  applyHostAuthorityGates,
+} from '../preference-commit-effects';
+import {
+  notifyHostAuthorityChanged,
+  ownsHostUsageData,
+  registerHostAuthoritySource,
+  subscribeHostAuthority,
+  type HostAuthority,
+  type HostAuthorityValues,
+} from '../preference-host-authority';
+import { isSkillSuggestionsOptedIn } from '../suggestions-gate';
+import { isOneWindowEnabled } from '../one-window-switch';
 import { getGlobalApprovalRulesRevision } from '../../approvals/rule-revisions';
 import { getAppAdvisorProjectAgentAccessSnapshot } from '../app-advisor-project-agent-access';
 import { resetCodeGraphAvailabilityForTests } from '../code-graph-availability';
@@ -572,6 +589,35 @@ describe('a foreign commit applies the same effects, gated on its changed keys',
     await foreignCommit(9, { uiScale: 150, colorMode: 'dark' });
     expect(effects()).toEqual(['published', `broadcast:${SAVED_CHORD}`]);
     expect(nativeTheme.themeSource).toBe('system');
+  });
+
+  it('applies a commit that waited behind a newer own save of another key without reverting it (CAN-8593)', async () => {
+    const before = await store.readPreferencesFile();
+    expect(before.oneWindowEnabled).not.toBe(true);
+    let saved: PreferencesData | null = null;
+    // The own save queues first; the commit, captured before it, waits.
+    const own = store.updatePreferencesFile(
+      () => ({ oneWindowEnabled: true }),
+      (committed) => {
+        saved = committed;
+      },
+    );
+    const foreign = store.applyForeignPreferenceCommit({
+      revision: 10,
+      previous: before,
+      next: { ...before, fileAutoSave: true },
+      changedKeys: new Set(['fileAutoSave']),
+      // What the daemon client holds by then: the own save and the commit.
+      latest: () => ({ ...(saved ?? before), fileAutoSave: true }),
+    });
+    await Promise.all([own, foreign]);
+    await settle();
+    expect(saved).not.toBeNull();
+    await expect(store.readLatestPreferencesFile()).resolves.toMatchObject({
+      oneWindowEnabled: true,
+      fileAutoSave: true,
+    });
+    expect(isOneWindowEnabled()).toBe(true);
   });
 });
 
@@ -863,5 +909,146 @@ describe('the save-only effects (CAN-7982)', () => {
       osNotifications: { ...previous.osNotifications, enabled: true },
     });
     expect(effects()).toContain('schedule');
+  });
+});
+
+describe('usage data and gates under a daemon-owned row (CAN-8593)', () => {
+  type Committed = Pick<
+    PreferencesData,
+    | 'usageData'
+    | 'legalConsentAcceptedAt'
+    | 'usageAnalyticsDeclinedAtOnboarding'
+  >;
+  const accepted = (usageData: PreferencesData['usageData']): Committed => ({
+    usageData,
+    legalConsentAcceptedAt: '2026-01-01T00:00:00.000Z',
+    usageAnalyticsDeclinedAtOnboarding: false,
+  });
+  const ALL_ON: PreferencesData['usageData'] = {
+    productAnalytics: true,
+    sessionReplay: true,
+    errorReports: true,
+    activeUseSignal: true,
+    featureFlagIdentity: true,
+    skillSafetyCheck: true,
+  };
+  const effective = (): PreferencesData['usageData'] =>
+    getUsageDataPolicy().getUsageDataPolicySnapshot().effective;
+  let unregister: () => void = () => undefined;
+  afterEach(() => unregister());
+
+  it('a commit sets the policy in process, and turns nothing on while a source owns it', () => {
+    initializeUsageDataPolicy(
+      { ...ALL_ON, productAnalytics: false },
+      { accepted: true, analyticsDeclinedAtOnboarding: false },
+      new Map(),
+    );
+    unregister = registerHostAuthoritySource(() => null);
+    expect(ownsHostUsageData()).toBe(true);
+    applyCommittedUsageData(accepted(ALL_ON));
+    expect(effective().productAnalytics).toBe(false);
+
+    unregister();
+    expect(ownsHostUsageData()).toBe(false);
+    applyCommittedUsageData(accepted(ALL_ON));
+    expect(effective()).toMatchObject(ALL_ON);
+  });
+
+  it('drives the suggestions gate from acknowledged values only and one-window from what is served, never a commit, while a source owns them (CAN-8593)', async () => {
+    const values = (): Promise<HostAuthorityValues> =>
+      store.readPreferencesFile();
+    const none = {
+      revokedFlows: [],
+      consentWithdrawn: false,
+      declinedAtOnboarding: false,
+    };
+    let authority: HostAuthority | null = null;
+    unregister = registerHostAuthoritySource(() => authority);
+    const stop = subscribeHostAuthority(applyHostAuthorityGates);
+    try {
+      await store.updatePreferencesFile(() => ({
+        skillSuggestionsEnabled: true,
+        oneWindowEnabled: true,
+      }));
+      const optedIn = await values();
+      authority = {
+        kind: 'confirmed',
+        served: optedIn,
+        acknowledged: [optedIn],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+      expect(isOneWindowEnabled()).toBe(true);
+
+      // A commit's opt-out (the one choice that purges skill history) is
+      // not the gate's while a source owns it.
+      await store.updatePreferencesFile(() => ({
+        skillSuggestionsEnabled: false,
+      }));
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+      const optedOut = await values();
+
+      // Served but not acknowledged (a queued opt-out): no purge.
+      authority = {
+        kind: 'confirmed',
+        served: optedOut,
+        acknowledged: [optedIn],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+
+      // Acknowledged copies that disagree leave the gate as it is.
+      authority = {
+        kind: 'confirmed',
+        served: optedOut,
+        acknowledged: [optedIn, optedOut],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+
+      // Unconfirmed values leave the gate and turn one-window off.
+      authority = {
+        kind: 'unconfirmed',
+        served: optedOut,
+        acknowledged: [optedOut],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+      expect(isOneWindowEnabled()).toBe(false);
+
+      // Confirmed and acknowledged, the gate follows.
+      authority = {
+        kind: 'confirmed',
+        served: optedOut,
+        acknowledged: [optedOut],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(false);
+      expect(isOneWindowEnabled()).toBe(true);
+
+      // A queued opt-in, served but not acknowledged, never re-enables it.
+      authority = {
+        kind: 'confirmed',
+        served: optedIn,
+        acknowledged: [optedOut],
+        pending: none,
+      };
+      notifyHostAuthorityChanged();
+      expect(isSkillSuggestionsOptedIn()).toBe(false);
+
+      // With no source, a commit drives the gate again.
+      unregister();
+      await store.updatePreferencesFile(() => ({
+        skillSuggestionsEnabled: true,
+      }));
+      expect(isSkillSuggestionsOptedIn()).toBe(true);
+    } finally {
+      stop();
+    }
   });
 });

@@ -359,22 +359,26 @@ const INSTALLED_COPY_TRIGGERS: readonly ChatAutomationTrigger[] = ['dispatch'];
  *
  * CAN-5782: an in-place save holds the pipeline's schedule guard through its
  * write and its approval stamp; a person's save (an activity with no agent
- * author) stamps the content it committed.
+ * author) stamps the content it committed. `provenance`, when given, names
+ * a new pipeline's writer in its history in place of the activity's author,
+ * as for the workflow assistant's write in a turn the person started.
  */
 export function saveOwnedChatPipeline(
   stored: ScheduledActivity,
   inPlace?: OwnedPipelineInPlace,
+  provenance?: WorkflowProvenanceAuthor,
 ): Promise<OwnedPipelineReplacement> {
   return inPlace
     ? withPipelineScheduleGuard(inPlace.pipelineId, () =>
         saveOwnedChatPipelineUnguarded(stored, inPlace),
       )
-    : saveOwnedChatPipelineUnguarded(stored);
+    : saveOwnedChatPipelineUnguarded(stored, undefined, provenance);
 }
 
 async function saveOwnedChatPipelineUnguarded(
   stored: ScheduledActivity,
   inPlace?: OwnedPipelineInPlace,
+  provenance?: WorkflowProvenanceAuthor,
 ): Promise<OwnedPipelineReplacement> {
   const activity = withResolvedCoworkProject(stored);
   const verdict = convertibleChatAutomation(activity);
@@ -453,6 +457,7 @@ async function saveOwnedChatPipelineUnguarded(
       owner,
       provenance:
         inPlace?.provenance ??
+        provenance ??
         (activity.agentAuthor
           ? workflowAuthorForAgentChat(activity.agentAuthor.chat)
           : CONVERSION_SCHEDULE_AUTHOR),

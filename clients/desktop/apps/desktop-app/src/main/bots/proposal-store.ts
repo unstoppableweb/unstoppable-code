@@ -8,7 +8,10 @@ import {
   botProposalDraftSchema,
   botProposalPatchSchema,
 } from '@canopy/agent-actions/families/bots/actions';
-import { BOT_PROPOSAL_REFUSAL_REASONS } from '@canopy/desktop-shared/lib/bot-proposals';
+import {
+  BOT_PROPOSAL_REFUSAL_REASONS,
+  BOT_PROPOSAL_STANDING_SCOPES,
+} from '@canopy/desktop-shared/lib/bot-proposals';
 import { writeFileAtomically } from '../lib/atomic-file';
 
 /**
@@ -99,7 +102,7 @@ const BotProposalRecordSchema = z.strictObject({
   /**
    * CAN-8702: who applied an accepted proposal. `standing_choice`: it
    * applied at once because the person chose not to be asked again about
-   * this Bot's pin and sidebar changes. Absent on older records: the person.
+   * this kind of change to this Bot. Absent on older records: the person.
    */
   acceptedBy: z.enum(['person', 'standing_choice']).optional(),
   closedAt: timestamp.nullable(),
@@ -138,10 +141,10 @@ const BotProposalRecordSchema = z.strictObject({
 });
 
 /**
- * Bots whose pin and sidebar proposals apply without a card (CAN-8702).
- * Only the person's own Apply with "Don't ask again" checked adds one; Bot
- * settings removes it. `botCreatedAt` ties it to that Bot, so a Bot made
- * later under the same ID never inherits it.
+ * Bots whose proposals of one kind apply without a card (CAN-8702,
+ * CAN-8925). Only the person's own Apply with "Don't ask again" checked adds
+ * one; Bot settings removes it. `botCreatedAt` ties it to that Bot, so a Bot
+ * made later under the same ID never inherits it.
  */
 export const BOT_PROPOSAL_MAX_AUTO_APPLY = 500;
 
@@ -151,6 +154,11 @@ const BotProposalAutoApplySchema = z.strictObject({
   grantedAt: timestamp,
   /** The proposal whose Apply turned it on. */
   proposalId: BotProposalIdSchema,
+  /**
+   * CAN-8925: the kind of change it covers. Absent on entries written
+   * before it: pins and sidebar placement, the only kind CAN-8702 had.
+   */
+  scope: z.enum(BOT_PROPOSAL_STANDING_SCOPES).optional(),
 });
 
 const BotProposalFileSchema = z.strictObject({

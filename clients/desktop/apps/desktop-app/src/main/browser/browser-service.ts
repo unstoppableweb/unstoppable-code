@@ -79,6 +79,8 @@ import type {
   BrowserPrintRequest,
   BrowserAuthRequest,
   BrowserAnswerAuthRequestRequest,
+  BrowserAnswerCertificateRequestRequest,
+  BrowserAnswerCertificateRequestResult,
   BrowserActionEffects,
   BrowserAnswerPrintRequestRequest,
   BrowserAnswerPrintRequestResult,
@@ -94,7 +96,20 @@ import type {
   BrowserProfileSwitchRequest,
   BrowserProfileSwitchResult,
 } from '@canopy/execution-engine/types/browser';
-import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
+import {
+  isMcpOAuthBrowserScope,
+  isRemotePreviewBrowserScope,
+  REMOTE_PREVIEW_BROWSER_PROJECT_ID,
+} from '@canopy/execution-engine/types/browser';
+import {
+  getRemotePreviewBrowserPort,
+  type RemotePreviewBrowserPort,
+} from './remote-preview-port';
+import { allowPreviewMainFrame } from '../remote-control/client/web-preview/request-origin';
+import {
+  observeCertificateErrors,
+  RemotePreviewCertificatePrompts,
+} from './remote-preview-certificates';
 import type {
   BrowserClearPreview,
   BrowserProfileRecord,
@@ -425,8 +440,26 @@ function isProfilelessBrowserScope(
 ): boolean {
   return (
     isMcpOAuthBrowserScope(projectId, worktreeId) ||
-    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
+    projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    isRemotePreviewBrowserScope(projectId)
   );
+}
+
+/** Tabs agents may not see or drive: sign-in pages and preview tabs. */
+function isAgentHiddenBrowserScope(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    isMcpOAuthBrowserScope(projectId, worktreeId) ||
+    isRemotePreviewBrowserScope(projectId)
+  );
+}
+
+function agentHiddenMessage(projectId: string): string {
+  return isRemotePreviewBrowserScope(projectId)
+    ? "Agents can't use a paired computer's preview tabs."
+    : 'Sign-in pages are private. Complete sign-in yourself in the browser.';
 }
 
 function profilelessBrowserPartition(
@@ -958,6 +991,8 @@ export interface BrowserServiceOptions {
   getWindow: () => BrowserWindow | null;
   /** Selects the renderer window that owns a project's native browser views. */
   resolveHostWindow?: (projectId: string) => BrowserWindow | null;
+  /** Hosts paired computers' preview tabs; defaults to Remote Control's. */
+  remotePreview?: RemotePreviewBrowserPort;
   /**
    * Runs after a browser view joins a window's native views, so a view that
    * must stay on top there (the early access App Advisor panel) can re-raise.
@@ -1542,6 +1577,22 @@ function thrownBrowserLoadErrorCode(error: unknown): number | undefined {
           : undefined;
 }
 
+const PREVIEW_LOCAL_SERVERS_ONLY =
+  "Preview tabs only show the other computer's local servers.";
+/** Chromium's net::ERR_BLOCKED_BY_CLIENT: a request filter cancelled it. */
+const ERR_BLOCKED_BY_CLIENT_CODE = -20;
+
+/** Why a preview tab's partition refused its page (CAN-8762). */
+function previewRefusal(
+  projectId: string,
+  errorCode: number | undefined,
+): string | undefined {
+  return errorCode === ERR_BLOCKED_BY_CLIENT_CODE &&
+    isRemotePreviewBrowserScope(projectId)
+    ? PREVIEW_LOCAL_SERVERS_ONLY
+    : undefined;
+}
+
 function describeThrownBrowserLoadFailure(
   error: unknown,
   rawUrl: string,
@@ -1707,6 +1758,12 @@ function isInternalBrowserConsoleNoise(entry: BrowserConsoleCapture): boolean {
   return entry.text.includes('Electron Security Warning');
 }
 
+/** Preview content never opens links in this computer's browser (CAN-8762). */
+const PREVIEW_STAYS_IN_TAB =
+  "A preview tab never opens links in this computer's browser.";
+const PREVIEW_OPENS_NO_POPUPS =
+  "A preview tab doesn't open popups, new tabs or windows.";
+
 export class BrowserService {
   private dataRuntime?: BrowserProfileData;
   get profileData(): BrowserProfileData {
@@ -1722,8 +1779,7 @@ export class BrowserService {
         event,
         this.sessions.get(event.browserId)?.hostWindow ??
           (owner
-            ? (this.options.resolveHostWindow?.(owner.projectId) ??
-              this.options.getWindow())
+            ? this.resolveHostWindow(owner.projectId, owner.worktreeId)
             : null),
       );
     },
@@ -1793,6 +1849,25 @@ export class BrowserService {
     string,
     { selection?: BrowserCreateRequest['selection']; agent: boolean }
   >();
+  /** Paired computers' certificate prompts in preview tabs (CAN-8745). */
+  private readonly certificatePrompts = new RemotePreviewCertificatePrompts({
+    now: (): number => Date.now(),
+    show: (deviceId, request): void =>
+      this.emit(
+        { type: 'remote-preview-certificate', deviceId, request },
+        this.resolveHostWindow(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId),
+      ),
+    session: (deviceId): object | null =>
+      this.optionalRemotePreviewPort()?.session(deviceId) ?? null,
+    trust: (
+      deviceId,
+      key,
+      session,
+    ): Promise<'trusted' | 'limit' | 'unavailable'> =>
+      this.remotePreviewPort().trustCertificate(deviceId, key, session),
+    reopen: (deviceId, url): Promise<void> =>
+      this.reopenRemotePreviewTab(deviceId, url),
+  });
   /** Native popup windows of tabs' scripted `window.open` calls. */
   private readonly popupWindows = new BrowserPopupWindows({
     isUrlAllowedInApp: (url): boolean => this.isUrlAllowedInApp(url),
@@ -2532,7 +2607,8 @@ export class BrowserService {
   ): Promise<void> {
     if (
       this.options.profileAuthority ||
-      isMcpOAuthBrowserScope(projectId, worktreeId)
+      isMcpOAuthBrowserScope(projectId, worktreeId) ||
+      isRemotePreviewBrowserScope(projectId)
     )
       return;
     // Register before the first journal read. Removal can begin while an open
@@ -2782,7 +2858,7 @@ export class BrowserService {
             snapshot,
             runtimeGeneration: snapshot.profile?.runtimeGeneration,
           },
-          this.resolveHostWindow(tab.projectId),
+          this.resolveHostWindow(tab.projectId, tab.worktreeId),
         );
     }
   }
@@ -2957,7 +3033,7 @@ export class BrowserService {
             snapshot,
             runtimeGeneration: snapshot.profile?.runtimeGeneration,
           },
-          this.resolveHostWindow(tab.projectId),
+          this.resolveHostWindow(tab.projectId, tab.worktreeId),
         );
     }
   }
@@ -2999,6 +3075,9 @@ export class BrowserService {
     actor: 'user' | 'agent',
     restoreBinding?: BrowserProfileResolution['binding'],
   ): Promise<BrowserSessionSnapshot> {
+    // Agents can't open a paired computer's preview tabs (CAN-8762).
+    if (actor === 'agent' && isRemotePreviewBrowserScope(request.projectId))
+      throw new Error(agentHiddenMessage(request.projectId));
     const browserId = request.browserId ?? uuid();
     return this.withCreationAdmission(
       browserId,
@@ -3213,19 +3292,32 @@ export class BrowserService {
         this.creationProfiles.set(browserId, resolution.profile.profileId);
       this.assertProfileAvailable(resolution.profile.profileId);
     }
-    await this.taskFiles.bind({
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-    });
+    // A paired computer's preview keeps no task files (CAN-8762).
+    if (!isRemotePreviewBrowserScope(request.projectId))
+      await this.taskFiles.bind({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+      });
     assertCreationCurrent();
+    const previewPort = isRemotePreviewBrowserScope(request.projectId)
+      ? this.remotePreviewPort()
+      : null;
     const partition =
       resolution?.partition ??
-      profilelessBrowserPartition(request.projectId, request.worktreeId);
+      (previewPort
+        ? await previewPort.partition(request.worktreeId)
+        : profilelessBrowserPartition(request.projectId, request.worktreeId));
+    assertCreationCurrent();
+    if (previewPort && !previewPort.hostWindow(request.worktreeId))
+      throw new Error("The other computer's window isn't open.");
     if (resolution) {
       const nativeSession = await profileAuthority.acquireSession(resolution);
       assertCreationCurrent();
       useBrowserUserAgent(nativeSession);
       this.downloads.observe(nativeSession);
+    } else if (previewPort) {
+      // The preview partition keeps its own permission and request policy.
+      useBrowserUserAgent(session.fromPartition(partition));
     } else {
       const nativeSession = session.fromPartition(partition);
       useBrowserUserAgent(nativeSession);
@@ -3294,7 +3386,7 @@ export class BrowserService {
       snapshot,
       view,
       viewFrame: createBrowserViewFrame(view),
-      hostWindow: this.resolveHostWindow(request.projectId),
+      hostWindow: this.resolveHostWindow(request.projectId, request.worktreeId),
       bounds: { x: 0, y: 0, width: 1, height: 1 },
       visible: false,
       cornerRadii: { ...SQUARE_CORNERS },
@@ -3652,7 +3744,8 @@ export class BrowserService {
     projectId: string,
     worktreeId: string,
   ): Promise<LoadWorktreeBrowserStateResponse> {
-    await this.taskFiles.bind({ projectId, worktreeId });
+    if (!isRemotePreviewBrowserScope(projectId))
+      await this.taskFiles.bind({ projectId, worktreeId });
     await this.recoverProfileSwitches(projectId, worktreeId);
     const response = await loadAndMigrateWorktreeBrowserState(
       projectId,
@@ -5076,7 +5169,7 @@ export class BrowserService {
     // sign-in tab has none to give, which is not a failure.
     if (
       request.purpose === 'freeze-frame' &&
-      isMcpOAuthBrowserScope(
+      isAgentHiddenBrowserScope(
         state.snapshot.projectId,
         state.snapshot.worktreeId,
       )
@@ -5915,7 +6008,7 @@ export class BrowserService {
       };
     }
     if (
-      isMcpOAuthBrowserScope(
+      isAgentHiddenBrowserScope(
         state.snapshot.projectId,
         state.snapshot.worktreeId,
       )
@@ -5924,8 +6017,7 @@ export class BrowserService {
         ok: false,
         error: {
           code: 'not_found',
-          message:
-            'Sign-in pages are private. Complete sign-in yourself in the browser.',
+          message: agentHiddenMessage(state.snapshot.projectId),
         },
       };
     }
@@ -9461,6 +9553,19 @@ export class BrowserService {
     return popup;
   }
 
+  /**
+   * A paired computer's page can't open a link this way (CAN-8762); `reason`
+   * says why, in the tab's console.
+   */
+  private refusePreviewOpen(
+    state: LiveBrowserSession,
+    url: string,
+    reason: string,
+  ): void {
+    this.noteActionPopup(state, url, 'blocked');
+    this.captureConsole(state, { level: 'warning', text: reason });
+  }
+
   /** The agent action in flight on a tab, if any. */
   private actionAttribution(state: LiveBrowserSession): string | undefined {
     return this.taskFiles.attributionFor({
@@ -9517,7 +9622,10 @@ export class BrowserService {
     if (details.disposition !== 'new-window' || !details.features) return false;
     const url = details.url || 'about:blank';
     if (isFileBrowserUrl(url) || !this.isUrlAllowedInApp(url)) return false;
-    if (state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
+    if (
+      state.snapshot.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+      isRemotePreviewBrowserScope(state.snapshot.projectId)
+    )
       return false;
     if (this.actionAttribution(state) !== undefined) return false;
     // A hidden tab's popup cannot come from the person.
@@ -10330,6 +10438,81 @@ export class BrowserService {
     );
   }
 
+  /**
+   * Opens `url` in a paired computer's preview tab (CAN-8744) and tells its
+   * window, whose preview dock shows the tab.
+   */
+  async openRemotePreviewTab(
+    deviceId: string,
+    url: string,
+  ): Promise<BrowserSessionSnapshot> {
+    const snapshot = await this.create({
+      projectId: REMOTE_PREVIEW_BROWSER_PROJECT_ID,
+      worktreeId: deviceId,
+      url,
+    });
+    this.emit(
+      { type: 'remote-preview-opened', browserId: snapshot.id, snapshot },
+      this.resolveHostWindow(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId),
+    );
+    return snapshot;
+  }
+
+  /** Closes a paired computer's preview tabs and tells its window why. */
+  async closeRemotePreview(deviceId: string): Promise<void> {
+    this.certificatePrompts.endAll(deviceId);
+    this.emit(
+      { type: 'remote-preview-closed', deviceId },
+      this.resolveHostWindow(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId),
+    );
+    await this.destroyWorktree(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId);
+  }
+
+  /**
+   * The person's answer to a certificate prompt, from `senderDeviceId`'s
+   * main window (CAN-8745); only the prompt that window shows.
+   */
+  async answerRemotePreviewCertificate(
+    request: BrowserAnswerCertificateRequestRequest,
+    senderDeviceId: string,
+  ): Promise<BrowserAnswerCertificateRequestResult> {
+    return {
+      outcome: await this.certificatePrompts.answer(request, senderDeviceId),
+    };
+  }
+
+  /**
+   * After a grant (CAN-8745), closes `deviceId`'s preview tabs and makes
+   * only the prompting one again, in the new partition, at `url`: the page
+   * whose certificate the person trusted. The others stay closed. A tab's
+   * last address can be a page the request rules refused, and reopening it
+   * as a fresh, browser-started load would send it anyway.
+   */
+  private async reopenRemotePreviewTab(
+    deviceId: string,
+    url: string,
+  ): Promise<void> {
+    await this.destroyWorktree(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId);
+    // Checked again here: only the paired computer's own page reopens.
+    if (allowPreviewMainFrame(url))
+      await this.openRemotePreviewTab(deviceId, url);
+  }
+
+  /** Ends `deviceId`'s certificate prompts, as when its session ended. */
+  endRemotePreviewCertificatePrompts(deviceId: string): void {
+    this.certificatePrompts.endAll(deviceId);
+  }
+
+  /** Whether `browserId` is a live preview tab of `deviceId`. */
+  isRemotePreviewTab(browserId: string, deviceId: string): boolean {
+    const snapshot = this.sessions.get(browserId)?.snapshot;
+    return (
+      snapshot !== undefined &&
+      isRemotePreviewBrowserScope(snapshot.projectId) &&
+      snapshot.worktreeId === deviceId
+    );
+  }
+
   async destroyWorktree(
     projectId: string,
     worktreeId: string,
@@ -10902,6 +11085,7 @@ export class BrowserService {
     browserId: string,
     preserveSnapshot: boolean,
   ): Promise<void> {
+    this.certificatePrompts.end(browserId);
     const state = this.sessions.get(browserId);
     if (!state) return;
     // First: a later early return or listener removal must not leave a
@@ -11085,10 +11269,26 @@ export class BrowserService {
     );
   }
 
-  private resolveHostWindow(projectId: string): BrowserWindow | null {
+  private resolveHostWindow(
+    projectId: string,
+    worktreeId: string,
+  ): BrowserWindow | null {
+    // A preview tab belongs in its paired computer's window, or nowhere.
+    if (isRemotePreviewBrowserScope(projectId))
+      return this.optionalRemotePreviewPort()?.hostWindow(worktreeId) ?? null;
     return (
       this.options.resolveHostWindow?.(projectId) ?? this.options.getWindow()
     );
+  }
+
+  private optionalRemotePreviewPort(): RemotePreviewBrowserPort | null {
+    return this.options.remotePreview ?? getRemotePreviewBrowserPort();
+  }
+
+  private remotePreviewPort(): RemotePreviewBrowserPort {
+    const port = this.optionalRemotePreviewPort();
+    if (!port) throw new Error('Remote Control is not running.');
+    return port;
   }
 
   private attachView(state: LiveBrowserSession): void {
@@ -11566,6 +11766,9 @@ export class BrowserService {
   }
 
   private registerBrowserResource(state: LiveBrowserSession): void {
+    // A paired computer's preview stays off the resource monitor, whose
+    // snapshots reach this computer's own controllers (CAN-8762).
+    if (isRemotePreviewBrowserScope(state.snapshot.projectId)) return;
     state.resourceHandle = getResourceMonitorService().registerProcess({
       id: `browser:${state.snapshot.id}`,
       groupId: 'browser',
@@ -11659,7 +11862,9 @@ export class BrowserService {
           url: snapshotUrlFromWebContents(url, state.snapshot.url),
           status: 'failed',
           loading: false,
-          lastError: describeBrowserLoadFailure(errorCode, description, url),
+          lastError:
+            previewRefusal(state.snapshot.projectId, errorCode) ??
+            describeBrowserLoadFailure(errorCode, description, url),
         });
         this.emitForSession(state, {
           type: 'load-failed',
@@ -11700,8 +11905,9 @@ export class BrowserService {
       )
         state.heldLoadUrl = undefined;
       // A sign-in belongs to the load that hit it; the next page's own
-      // challenge must reach the user.
+      // challenge must reach the user. So does a certificate prompt.
       this.endAuthRequest(state);
+      this.certificatePrompts.end(state.snapshot.id);
       state.mainFrameNavigation.started();
       state.navigationChainAllowsFileTargets =
         isFileBrowserUrl(contents.getURL()) && isFileBrowserUrl(details.url);
@@ -11723,6 +11929,12 @@ export class BrowserService {
     contents.setWindowOpenHandler((details) => {
       if (this.opensPopupWindow(state, details)) {
         return this.popupWindows.windowOpenResponse(state.snapshot.id);
+      }
+      // A preview tab opens no popup, new tab or window (CAN-8762): main
+      // would replay it without the page's initiator or request body.
+      if (isRemotePreviewBrowserScope(state.snapshot.projectId)) {
+        this.refusePreviewOpen(state, details.url, PREVIEW_OPENS_NO_POPUPS);
+        return { action: 'deny' };
       }
       const targetIsFile = isFileBrowserUrl(details.url);
       if (
@@ -11755,9 +11967,29 @@ export class BrowserService {
       }
       return { action: 'deny' };
     });
+    // A paired computer's untrusted certificate may prompt its window; the
+    // listener never answers the error itself (CAN-8745).
+    if (isRemotePreviewBrowserScope(state.snapshot.projectId))
+      contents.on(
+        'certificate-error',
+        observeCertificateErrors(this.certificatePrompts, {
+          browserId: state.snapshot.id,
+          deviceId: state.snapshot.worktreeId,
+        }),
+      );
     // HTTP auth waits for the user's own credentials; see handleLogin.
     contents.on('login', (event, details, authInfo, callback) => {
       event.preventDefault();
+      // A preview tab's proxy is answered from main, never by the person.
+      if (
+        isRemotePreviewBrowserScope(state.snapshot.projectId) &&
+        this.optionalRemotePreviewPort()?.answerProxyLogin(
+          contents,
+          authInfo,
+          callback,
+        ) === true
+      )
+        return;
       this.handleLogin(state, details.url, authInfo, callback);
     });
     contents.on('render-process-gone', (_event, details) => {
@@ -12891,6 +13123,10 @@ export class BrowserService {
       });
       return;
     }
+    if (isRemotePreviewBrowserScope(state.snapshot.projectId)) {
+      this.refusePreviewOpen(state, url, PREVIEW_STAYS_IN_TAB);
+      return;
+    }
     void this.openExternal(url).catch((error) => {
       this.captureConsole(state, {
         level: 'warning',
@@ -13248,7 +13484,11 @@ export class BrowserService {
       url,
       status: 'failed',
       loading: false,
-      lastError: describeThrownBrowserLoadFailure(error, url),
+      lastError:
+        previewRefusal(
+          state.snapshot.projectId,
+          thrownBrowserLoadErrorCode(error),
+        ) ?? describeThrownBrowserLoadFailure(error, url),
     });
     this.emitForSession(state, {
       type: 'load-failed',
@@ -13398,14 +13638,12 @@ export class BrowserService {
 
   private assertAutomationAllowed(state: LiveBrowserSession): void {
     if (
-      isMcpOAuthBrowserScope(
+      isAgentHiddenBrowserScope(
         state.snapshot.projectId,
         state.snapshot.worktreeId,
       )
     ) {
-      throw new Error(
-        'Sign-in pages are private. Complete sign-in yourself in the browser.',
-      );
+      throw new Error(agentHiddenMessage(state.snapshot.projectId));
     }
   }
 
@@ -13791,7 +14029,7 @@ export class BrowserService {
   }): LiveBrowserSession[] {
     const sessions = Array.from(this.sessions.values()).filter(
       (state) =>
-        !isMcpOAuthBrowserScope(
+        !isAgentHiddenBrowserScope(
           state.snapshot.projectId,
           state.snapshot.worktreeId,
         ),
@@ -13859,7 +14097,8 @@ export class BrowserService {
         this.updateBrowserResource(state);
       }
     }
-    const state = this.sessions.get(event.browserId);
+    const state =
+      'browserId' in event ? this.sessions.get(event.browserId) : undefined;
     sendToWindow(
       hostWindow ?? state?.hostWindow ?? null,
       IPC_CHANNELS.browserEvent,

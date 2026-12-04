@@ -1,6 +1,10 @@
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { withOptionalCodex } from '../codex/codex-executable-availability';
+import {
+  hasTrackedCodexLoadError,
+  trackedCodexMarketplaces,
+} from './codex-load-errors';
 import { z } from 'zod';
 import { readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -172,7 +176,13 @@ async function records(
     : hasCodex
       ? await withOptionalCodex(listCodexPlugins)
       : null;
-  if (codex?.marketplaceLoadErrors.length)
+  if (
+    codex &&
+    hasTrackedCodexLoadError(
+      codex.marketplaceLoadErrors,
+      trackedCodexMarketplaces(cache.marketplaces, codex.marketplaces),
+    )
+  )
     throw new Error('Codex installed plugin state is unavailable.');
   const result = new Map<string, InstalledItemRecord>();
   for (const marketplace of cache.marketplaces) {

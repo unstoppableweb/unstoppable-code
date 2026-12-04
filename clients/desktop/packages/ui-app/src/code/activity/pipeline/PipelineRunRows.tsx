@@ -1,16 +1,23 @@
 'use client';
 
-import { CompositeListRow } from '@canopy/ui-shared/components';
-import { RunStepTimeline } from '@canopy/ui-shared/components';
-import { type JSX, type ReactNode } from 'react';
+import { type JSX, type ReactNode, type SyntheticEvent } from 'react';
 import { CHAT_UNIT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   Badge,
   Button,
+  CompositeListRow,
   DagProgressBar,
+  DetailMoreMenu,
+  Disclosure,
   ExecutionActionButton,
-  PauseResumeIcon,
+  Inline,
   PipelineDispatchedTime,
+  RunStepTimeline,
+  Stack,
+  StatusGlyph,
+  Surface,
+  WordBoundaryTruncatedText,
+  type DetailMoreMenuItem,
   type DagJobMeta,
   type DagJobStatus,
 } from '@canopy/ui-shared/components';
@@ -21,23 +28,25 @@ import {
   compactPipelineStatusReasonLabel,
   computeDagTiers,
   hasRerunReplayData,
+  parseIsoToEpoch,
+  runStatusGlyphState,
+  STATUS_GLYPHS,
   statusBadgeClassName,
   statusBadgeTone,
   type BadgeTone,
   type ExecutionTreeNode,
   type PipelineStatusReason,
   type StatusBadgeTone,
+  type StatusGlyphState,
 } from '@canopy/ui-shared/lib';
 import {
-  ChevronIcon,
   EyeIcon,
-  EyeOffIcon,
   PipelineIcon,
   PlanModeIcon,
   RerunIcon,
-  RetryIcon,
 } from '@canopy/ui-shared/icons';
 import {
+  CloseIcon as AppCatalogCloseIcon,
   MessageIcon as AppCatalogMessageIcon,
   FileIcon as AppCatalogFileIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -45,7 +54,6 @@ import {
   HookTriggerIndicator,
   type PipelineHookTriggerSource,
 } from './PipelineQueuedCards';
-import { Surface } from '@canopy/ui-shared/components';
 
 export type PipelineRunStatus =
   | 'pending'
@@ -372,39 +380,157 @@ export function RerunLineageLabel({
   const sourceId = summary.rerun_source_id;
   if (!sourceId) return null;
   const sourceSummary = summaryLookup[sourceId];
-  const label = sourceSummary?.pipeline_name ?? sourceId.slice(0, 8);
+  const label = sourceSummary?.pipeline_name ?? 'an earlier run';
+  // It opens another run, so it reads as a link; the row must not also open.
   return (
-    <div className="pt-1 empty:hidden">
-      <ExecutionActionButton
-        label={`Started over from ${label}`}
-        ariaLabel={`Started over from ${label}`}
-        onClick={(): void => onOpenSource(sourceId)}
-      />
+    <div className="text-xs">
+      <Button
+        variant="link"
+        onClick={(event): void => {
+          event.stopPropagation();
+          onOpenSource(sourceId);
+        }}
+        onKeyDown={(event): void => event.stopPropagation()}
+      >
+        Started over from {label}
+      </Button>
     </div>
   );
 }
 
-export function SubPipelineButton({
-  count,
-  expanded,
-  onClick,
+const stopPropagation = (event: SyntheticEvent): void =>
+  event.stopPropagation();
+
+/**
+ * A run's box, which opens the run anywhere it is pressed: the card is the
+ * row, so its hover, click target and focus ring share one rounded edge. A
+ * sub-workflow run sits in its parent's card as a plain row (a card inside a
+ * card is the nesting layout.md rules out), and its section stops its clicks
+ * and keys so they never also open the parent.
+ */
+function RunCard({
+  nested,
+  summary,
+  onOpen,
+  children,
+  childrenSection,
 }: {
-  count: number;
-  expanded: boolean;
-  onClick: () => void;
+  nested: boolean;
+  summary: PipelineRunSummary;
+  onOpen: () => void;
+  children: ReactNode;
+  childrenSection: ReactNode;
 }): JSX.Element {
-  const subPipelineLabel = `${count} sub-workflow${count !== 1 ? 's' : ''}`;
+  const row = {
+    'data-testid': `pipeline-run-card-${summary.id}`,
+    // The raw status, for UI automation; the visible label is copy.
+    'data-run-status': summary.status,
+    'data-run-id': summary.id,
+    onClick: onOpen,
+  };
+  const section =
+    childrenSection === undefined ? null : (
+      <div onClick={stopPropagation} onKeyDown={stopPropagation}>
+        {childrenSection}
+      </div>
+    );
+  if (nested) {
+    return (
+      <div className="py-2">
+        <Stack gap="item">
+          <CompositeListRow presentation="workflow-card" {...row}>
+            <Stack gap="item">{children}</Stack>
+          </CompositeListRow>
+          {section}
+        </Stack>
+      </div>
+    );
+  }
   return (
-    <div className="pt-1.5 empty:hidden">
-      <ExecutionActionButton
-        label={subPipelineLabel}
-        ariaLabel={subPipelineLabel}
-        icon={<ChevronIcon open={expanded} />}
-        onClick={onClick}
-      />
-    </div>
+    <Surface
+      as={CompositeListRow}
+      variant="group"
+      interactive
+      focusRing
+      padding="default"
+      gap="item"
+      {...row}
+    >
+      {children}
+      {section}
+    </Surface>
   );
 }
+
+/**
+ * The run's name, the line under it (the status glyph beside the state it
+ * names, when the run was dispatched, any markers the host adds), then the
+ * rerun link and job dots. The name, glyph and first action share the card's
+ * left edge; the dots keep the 4px inset their scroller owns.
+ */
+function RunCardHeading({
+  summary,
+  hookTriggerSource,
+  glyphState,
+  stateLabel,
+  markers,
+  children,
+}: {
+  summary: PipelineRunSummary;
+  hookTriggerSource: PipelineHookTriggerSource | undefined;
+  glyphState: StatusGlyphState | null;
+  stateLabel: string;
+  markers?: ReactNode;
+  children?: ReactNode;
+}): JSX.Element {
+  return (
+    <Stack gap="tight" className="min-w-0">
+      <div className="min-w-0 text-xs font-medium fg-primary">
+        <WordBoundaryTruncatedText
+          text={summary.pipeline_name}
+          hoverTitle
+          className="block"
+        />
+      </div>
+      <Inline gap="tight" wrap>
+        <Inline gap="tight">
+          {glyphState !== null && <StatusGlyph state={glyphState} />}
+          <span className="text-xs fg-secondary">{stateLabel}</span>
+        </Inline>
+        {parseIsoToEpoch(summary.started_at) !== null && (
+          <span aria-hidden="true" className="text-xs fg-tertiary">
+            ·
+          </span>
+        )}
+        <PipelineDispatchedTime
+          startedAt={summary.started_at}
+          testId={`pipeline-run-dispatched-${summary.id}`}
+        />
+        <HookTriggerIndicator triggerSource={hookTriggerSource} />
+        {summary.plan_modified === true && (
+          <Badge tone="special">Plan updated</Badge>
+        )}
+        {markers}
+      </Inline>
+      {children}
+    </Stack>
+  );
+}
+
+/**
+ * A ghost action has no edge, so its ink starts at the compact button's
+ * 12px padding. Leading a row, it gives that back so its label sits on the
+ * card's left edge (layout.md: judge by ink); its hover fill keeps 4px of the
+ * card's 16px padding.
+ */
+const GHOST_LEAD_CLASS = '-ml-3';
+
+/**
+ * A trailing icon-only ghost draws its 14px glyph centered in a 28px circle,
+ * 7px in from its edge. Ending a row, it gives back 8px so the glyph ends on
+ * the card's right edge, matching the lead (1px past, the nearest step).
+ */
+const GHOST_TRAIL_CLASS = '-mr-2';
 
 export function FollowUpButton({
   label,
@@ -438,7 +564,7 @@ export interface ActiveRunRowProps {
   resumingId: string | null;
   mutationPending?: boolean;
   onOpenDetail: () => void;
-  /** Hosts that cannot cancel omit it, and the Cancel chip is not rendered. */
+  /** Hosts that cannot stop a run omit it, and the Stop chip is not rendered. */
   onCancel?: (id: string) => void;
   /** Optional like `onCancel`: absent hides the Resume chip. */
   onResume?: (id: string, pauseResponses?: PipelineRunPauseResponse[]) => void;
@@ -450,6 +576,8 @@ export interface ActiveRunRowProps {
   renderAdvisorBadge?: PipelineRunRenderSlot;
   renderWatcherButton?: PipelineRunRenderSlot;
   childrenSection?: ReactNode;
+  /** A sub-workflow run, drawn as a row inside its parent's card. */
+  nested?: boolean;
 }
 
 export function ActiveRunRow({
@@ -468,6 +596,7 @@ export function ActiveRunRow({
   renderAdvisorBadge,
   renderWatcherButton,
   childrenSection,
+  nested = false,
 }: ActiveRunRowProps): JSX.Element {
   const hookTriggerSource =
     summary.trigger_source ?? executionState?.trigger_source;
@@ -479,89 +608,103 @@ export function ActiveRunRow({
     summary.status === 'paused' &&
     executionState !== undefined &&
     !inputRequested;
+  // A run waiting on the user's input is the Needs you state; any other
+  // pause names its reason (a usage limit, a sign-in) where it has one.
+  const glyphState = runStatusGlyphState(summary.status, inputRequested);
+  const stateLabel = inputRequested
+    ? 'Needs input'
+    : summary.status === 'paused'
+      ? compactPipelineStatusReasonLabel(
+          executionState?.status_reasons ?? summary.status_reasons,
+        )
+      : glyphState !== null
+        ? STATUS_GLYPHS[glyphState].label
+        : summary.status;
+  const canOpenPlan = Boolean(summary.planId) && onOpenPlan !== undefined;
+  const canStop =
+    onCancel !== undefined && isPipelineExecutionActiveStatus(summary.status);
+  const canResume = canResumeFromPreview && onResume !== undefined;
+  const stopping = cancellingId === summary.id;
+  const resuming = resumingId === summary.id;
   return (
-    <Surface variant="group" interactive padding="compact">
-      <CompositeListRow
-        data-testid={`pipeline-run-card-${summary.id}`}
-        presentation="workflow-card"
-        onClick={onOpenDetail}
+    <RunCard
+      nested={nested}
+      summary={summary}
+      onOpen={onOpenDetail}
+      childrenSection={childrenSection}
+    >
+      <RunCardHeading
+        summary={summary}
+        hookTriggerSource={hookTriggerSource}
+        glyphState={glyphState}
+        stateLabel={stateLabel}
+        markers={
+          <>
+            {renderAdvisorBadge?.(summary)}
+            {renderWatcherButton?.(summary)}
+          </>
+        }
       >
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge {...pipelineRunStatusBadge(summary.status)}>
-                {summary.status}
-              </Badge>
-              <PipelineDispatchedTime
-                startedAt={summary.started_at}
-                testId={`pipeline-run-dispatched-${summary.id}`}
-              />
-              <HookTriggerIndicator triggerSource={hookTriggerSource} />
-              {summary.plan_modified === true && (
-                <Badge tone="special">Plan updated</Badge>
-              )}
-              {inputRequested && (
-                <Badge tone="warning" aria-label="Workflow input required">
-                  Input required
-                </Badge>
-              )}
-              {renderAdvisorBadge?.(summary)}
-              {renderWatcherButton?.(summary)}
-            </div>
-            <div className="pt-1 truncate text-xs font-medium fg-primary/80">
-              {summary.pipeline_name}
-            </div>
-            <RerunLineageLabel
-              summary={summary}
-              summaryLookup={summaryLookup}
-              onOpenSource={onOpenSource}
-            />
-          </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
-            {summary.planId && onOpenPlan !== undefined ? (
-              <ExecutionActionButton
-                label=""
-                icon={<PlanModeIcon size="sm" />}
-                onClick={() => onOpenPlan(summary.id)}
-                dataTestId={`pipeline-run-plan-${summary.id}`}
-                ariaLabel="Open tracked plan"
-              />
-            ) : null}
-            {canResumeFromPreview && onResume !== undefined && (
-              <ExecutionActionButton
-                label={resumingId === summary.id ? 'Resuming…' : 'Resume'}
-                ariaLabel={resumingId === summary.id ? 'Resuming…' : 'Resume'}
-                icon={<PauseResumeIcon paused size="sm" />}
-                variant="warning"
-                dataTestId={`pipeline-run-resume-${summary.id}`}
-                onClick={(): void => onResume(summary.id)}
-                disabled={mutationPending || resumingId === summary.id}
-              />
-            )}
-            {onCancel !== undefined &&
-              isPipelineExecutionActiveStatus(summary.status) && (
-                <ExecutionActionButton
-                  label={cancellingId === summary.id ? 'Cancelling…' : 'Cancel'}
-                  ariaLabel={
-                    cancellingId === summary.id ? 'Cancelling…' : 'Cancel'
-                  }
-                  variant="destructive-chip"
-                  dataTestId={`pipeline-run-cancel-${summary.id}`}
-                  onClick={(): void => onCancel(summary.id)}
-                  disabled={mutationPending || cancellingId === summary.id}
-                />
-              )}
-          </div>
-        </div>
+        <RerunLineageLabel
+          summary={summary}
+          summaryLookup={summaryLookup}
+          onOpenSource={onOpenSource}
+        />
         {executionState && (
           <PipelineRunDagProgressBar
             executionState={executionState}
             onJobClick={onJobClick}
           />
         )}
-      </CompositeListRow>
-      {childrenSection}
-    </Surface>
+      </RunCardHeading>
+      {(canResume || canStop || canOpenPlan) && (
+        <Inline gap="inline">
+          {canResume && onResume !== undefined && (
+            <ExecutionActionButton
+              label="Resume"
+              loading={resuming}
+              loadingLabel="Resuming…"
+              loadingSpinnerOnly
+              ariaLabel="Resume"
+              variant="ghost"
+              className={GHOST_LEAD_CLASS}
+              dataTestId={`pipeline-run-resume-${summary.id}`}
+              onClick={(): void => onResume(summary.id)}
+              disabled={mutationPending}
+            />
+          )}
+          {canStop && onCancel !== undefined && (
+            <ExecutionActionButton
+              label="Stop"
+              loading={stopping}
+              loadingLabel="Stopping…"
+              loadingSpinnerOnly
+              ariaLabel="Stop workflow run"
+              variant="ghost-destructive"
+              className={canResume ? '' : GHOST_LEAD_CLASS}
+              dataTestId={`pipeline-run-cancel-${summary.id}`}
+              onClick={(): void => onCancel(summary.id)}
+              disabled={mutationPending}
+            />
+          )}
+          {canOpenPlan && onOpenPlan !== undefined && (
+            <span className={`ml-auto inline-flex ${GHOST_TRAIL_CLASS}`}>
+              <ExecutionActionButton
+                label=""
+                icon={<PlanModeIcon size="sm" />}
+                onClick={() => onOpenPlan(summary.id)}
+                dataTestId={`pipeline-run-plan-${summary.id}`}
+                ariaLabel="Open plan"
+                title="Open plan"
+                variant="ghost"
+                // Alone at the row's end, with room above and below.
+                touchArea="expanded"
+              />
+            </span>
+          )}
+        </Inline>
+      )}
+    </RunCard>
   );
 }
 
@@ -597,9 +740,10 @@ export interface CompletedRunRowProps {
   debuggingFailureId: string | null;
   summaryLookup: Readonly<Record<string, PipelineRunSummary>>;
   onOpenSource: (executionId: string) => void;
-  renderAdvisorBadge?: PipelineRunRenderSlot;
   renderWatcherButton?: PipelineRunRenderSlot;
   childrenSection?: ReactNode;
+  /** See {@link ActiveRunRowProps.nested}. */
+  nested?: boolean;
 }
 
 export function CompletedRunRow({
@@ -624,21 +768,19 @@ export function CompletedRunRow({
   debuggingFailureId,
   summaryLookup,
   onOpenSource,
-  renderAdvisorBadge,
   renderWatcherButton,
   childrenSection,
+  nested = false,
 }: CompletedRunRowProps): JSX.Element {
   const canResume = canResumeExecution(summary);
   const canRetry = onRetry !== undefined && canRetryExecution(summary);
   const canRerun = onRerun !== undefined && canRerunExecution(summary);
-  const hasPlanActions =
-    summary.has_plan === true &&
-    (onChatFollowUp !== undefined ||
-      onPipelineFollowUp !== undefined ||
-      (summary.planId !== undefined && onOpenPlan !== undefined));
-  const hasReportActions =
-    summary.has_report === true &&
-    (onReportChatFollowUp !== undefined || onViewReport !== undefined);
+  const canDebug = onDebugFailure !== undefined && summary.status === 'failure';
+  const hasPlan = summary.has_plan === true;
+  const hasReport = summary.has_report === true;
+  // A successful run's report is its result, so View report leads; a failed
+  // run leads with Debug and keeps the report in More.
+  const reportLeads = !canDebug && hasReport && onViewReport !== undefined;
   const rerunSupported = hasRerunReplayData(executionState);
   const hidden = summary.hidden === true;
   const hookTriggerSource =
@@ -646,182 +788,206 @@ export function CompletedRunRow({
   const pauseReasonLabel = compactPipelineStatusReasonLabel(
     executionState?.status_reasons ?? summary.status_reasons,
   );
+  const glyphState = runStatusGlyphState(summary.status);
+
+  const moreItems: DetailMoreMenuItem[] = [];
+  if (hasPlan && onChatFollowUp !== undefined) {
+    moreItems.push({
+      id: 'plan-chat',
+      label: `${CHAT_UNIT_LABEL} about the plan`,
+      icon: <AppCatalogMessageIcon size="sm" />,
+      testId: `pipeline-run-chat-follow-up-${summary.id}`,
+      onSelect: () => onChatFollowUp(summary.id),
+      disabled: chatFollowUpDisabled,
+    });
+  }
+  if (hasPlan && onPipelineFollowUp !== undefined) {
+    moreItems.push({
+      id: 'plan-workflow',
+      label: 'Run a workflow on the plan',
+      icon: <PipelineIcon />,
+      testId: `pipeline-run-pipeline-follow-up-${summary.id}`,
+      onSelect: () => onPipelineFollowUp(summary.id),
+    });
+  }
+  if (hasPlan && summary.planId && onOpenPlan !== undefined) {
+    moreItems.push({
+      id: 'open-plan',
+      label: 'Open plan',
+      icon: <PlanModeIcon size="sm" />,
+      testId: `pipeline-run-plan-${summary.id}`,
+      onSelect: () => onOpenPlan(summary.id),
+    });
+  }
+  if (hasReport && onReportChatFollowUp !== undefined) {
+    moreItems.push({
+      id: 'report-chat',
+      label: `${CHAT_UNIT_LABEL} about the report`,
+      icon: <AppCatalogMessageIcon size="sm" />,
+      testId: `pipeline-run-report-follow-up-${summary.id}`,
+      onSelect: () => onReportChatFollowUp(summary.id),
+      disabled: chatFollowUpDisabled,
+    });
+  }
+  if (hasReport && !reportLeads && onViewReport !== undefined) {
+    moreItems.push({
+      id: 'view-report',
+      label: 'View report',
+      icon: <AppCatalogFileIcon size="sm" aria-hidden="true" />,
+      testId: `pipeline-run-view-report-${summary.id}`,
+      onSelect: () => onViewReport(summary.id),
+    });
+  }
+  if (canRerun && onRerun !== undefined) {
+    moreItems.push({
+      id: 'start-over',
+      label: rerunning ? 'Starting over…' : 'Start over',
+      icon: <RerunIcon size="sm" />,
+      testId: `pipeline-run-rerun-${summary.id}`,
+      onSelect: () => onRerun(summary.id),
+      disabled: rerunning || mutationPending || !rerunSupported,
+      reason: rerunSupported
+        ? undefined
+        : "This run didn't keep its inputs, so it can't start over.",
+    });
+  }
+  if (onToggleHidden !== undefined) {
+    moreItems.push({
+      id: 'toggle-hidden',
+      label: hidden ? 'Show run' : 'Dismiss',
+      icon: hidden ? <EyeIcon /> : <AppCatalogCloseIcon size="sm" />,
+      testId: `pipeline-run-toggle-hidden-${summary.id}`,
+      onSelect: onToggleHidden,
+      separatorBefore: true,
+    });
+  }
+
+  // Every action is a ghost (buttons.md: a repeated row action on a raised
+  // surface). Order carries the next step: Debug or View report leads when
+  // present; otherwise the resume chip or Try again does.
+  const ghostLeads = !canDebug && !reportLeads;
+  const hasActions =
+    canDebug ||
+    reportLeads ||
+    canResume ||
+    canRetry ||
+    rerunning ||
+    moreItems.length > 0;
+
   return (
-    <Surface
-      variant="group"
-      interactive
-      className="group/pipeline-run relative"
+    <RunCard
+      nested={nested}
+      summary={summary}
+      onOpen={onOpenDetail}
+      childrenSection={childrenSection}
     >
-      <div className="px-3 py-2.5">
-        {onToggleHidden && (
-          <div className="absolute right-2 top-2 z-10 opacity-0 transition-opacity group-hover/pipeline-run:opacity-100 focus-within:opacity-100">
-            <Button
-              type="button"
-              variant="ghost"
-              size="compact"
-              iconOnly
-              data-testid={`pipeline-run-toggle-hidden-${summary.id}`}
-              onClick={(event): void => {
-                event.stopPropagation();
-                onToggleHidden();
-              }}
-              aria-label={hidden ? 'Show workflow run' : 'Hide workflow run'}
-            >
-              {hidden ? <EyeIcon /> : <EyeOffIcon />}
-            </Button>
-          </div>
-        )}
-        <CompositeListRow
-          data-testid={`pipeline-run-card-${summary.id}`}
-          presentation="workflow-card"
-          onClick={onOpenDetail}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge {...pipelineRunStatusBadge(summary.status, { muted: true })}>
-              {summary.status}
-            </Badge>
-            <PipelineDispatchedTime
-              startedAt={summary.started_at}
-              testId={`pipeline-run-dispatched-${summary.id}`}
-            />
-            <HookTriggerIndicator triggerSource={hookTriggerSource} />
-            {summary.plan_modified === true && (
-              <Badge tone="special">Plan updated</Badge>
-            )}
-            {renderAdvisorBadge?.(summary)}
-            {renderWatcherButton?.(summary)}
-          </div>
-          <div className="pt-1 truncate text-xs fg-secondary">
-            {summary.pipeline_name}
-          </div>
-          <RerunLineageLabel
-            summary={summary}
-            summaryLookup={summaryLookup}
-            onOpenSource={onOpenSource}
+      <RunCardHeading
+        summary={summary}
+        hookTriggerSource={hookTriggerSource}
+        glyphState={glyphState}
+        stateLabel={
+          glyphState !== null ? STATUS_GLYPHS[glyphState].label : summary.status
+        }
+        markers={renderWatcherButton?.(summary)}
+      >
+        <RerunLineageLabel
+          summary={summary}
+          summaryLookup={summaryLookup}
+          onOpenSource={onOpenSource}
+        />
+        {executionState && (
+          <PipelineRunDagProgressBar
+            executionState={executionState}
+            muted={summary.status !== 'failure'}
+            onJobClick={onJobClick}
           />
-          {executionState && (
-            <PipelineRunDagProgressBar
-              executionState={executionState}
-              muted
-              onJobClick={onJobClick}
+        )}
+      </RunCardHeading>
+      {hasActions && (
+        <Inline gap="inline">
+          {canDebug && onDebugFailure !== undefined && (
+            <ExecutionActionButton
+              label="Debug"
+              loading={debuggingFailureId === summary.id}
+              loadingLabel="Debugging…"
+              loadingSpinnerOnly
+              onClick={() => onDebugFailure(summary.id)}
+              disabled={
+                debuggingFailureId !== null && debuggingFailureId !== summary.id
+              }
+              dataTestId={`pipeline-run-debug-failure-${summary.id}`}
+              ariaLabel={`Debug with ${ORCHESTRATOR_LABEL}`}
+              variant="ghost"
+              className={GHOST_LEAD_CLASS}
             />
           )}
-          {(canResume ||
-            canRetry ||
-            canRerun ||
-            (onDebugFailure !== undefined && summary.status === 'failure')) && (
-            <div className="pt-3 flex flex-wrap gap-2">
-              {onDebugFailure !== undefined && summary.status === 'failure' && (
-                <ExecutionActionButton
-                  label={
-                    debuggingFailureId === summary.id ? 'Opening…' : 'Debug'
-                  }
-                  icon={<AppCatalogMessageIcon size="sm" />}
-                  onClick={() => onDebugFailure(summary.id)}
-                  disabled={debuggingFailureId !== null}
-                  dataTestId={`pipeline-run-debug-failure-${summary.id}`}
-                  ariaLabel={`Debug failed workflow with ${ORCHESTRATOR_LABEL}`}
-                />
-              )}
-              {canResume && (
-                <ExecutionActionButton
-                  label={pauseReasonLabel}
-                  onClick={onResumePauseReason}
-                  dataTestId={`pipeline-run-needs-input-${summary.id}`}
-                  ariaLabel={`Open paused workflow run: ${pauseReasonLabel}`}
-                  variant="warning"
-                />
-              )}
-              {canRetry && onRetry !== undefined && (
-                <ExecutionActionButton
-                  label={retrying ? 'Trying again…' : 'Try again'}
-                  icon={<RetryIcon size="sm" />}
-                  onClick={() => onRetry(summary.id)}
-                  disabled={retrying || mutationPending}
-                  dataTestId={`pipeline-run-retry-${summary.id}`}
-                  ariaLabel="Try the workflow run again"
-                  variant="warning"
-                />
-              )}
-              {canRerun && onRerun !== undefined && (
-                <ExecutionActionButton
-                  label={rerunning ? 'Starting over…' : 'Start over'}
-                  icon={<RerunIcon size="sm" />}
-                  onClick={() => onRerun(summary.id)}
-                  disabled={rerunning || mutationPending || !rerunSupported}
-                  dataTestId={`pipeline-run-rerun-${summary.id}`}
-                  ariaLabel="Start workflow run over"
-                  variant="destructive-chip"
-                />
-              )}
-            </div>
+          {reportLeads && onViewReport !== undefined && (
+            <ExecutionActionButton
+              label="View report"
+              onClick={() => onViewReport(summary.id)}
+              dataTestId={`pipeline-run-view-report-${summary.id}`}
+              ariaLabel={`View report for ${summary.pipeline_name}`}
+              variant="ghost"
+              className={GHOST_LEAD_CLASS}
+            />
           )}
-          {(hasPlanActions || hasReportActions) && (
-            <div className="pt-3 flex flex-wrap gap-2">
-              {hasPlanActions && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-3xs font-medium fg-secondary/60">
-                    Plan
-                  </span>
-                  {onChatFollowUp !== undefined && (
-                    <FollowUpButton
-                      label={CHAT_UNIT_LABEL}
-                      icon={<AppCatalogMessageIcon size="sm" />}
-                      onClick={() => onChatFollowUp(summary.id)}
-                      disabled={chatFollowUpDisabled}
-                      dataTestId={`pipeline-run-chat-follow-up-${summary.id}`}
-                    />
-                  )}
-                  {onPipelineFollowUp !== undefined && (
-                    <FollowUpButton
-                      label="Workflow"
-                      icon={<PipelineIcon />}
-                      onClick={() => onPipelineFollowUp(summary.id)}
-                      dataTestId={`pipeline-run-pipeline-follow-up-${summary.id}`}
-                    />
-                  )}
-                  {summary.planId && onOpenPlan !== undefined ? (
-                    <ExecutionActionButton
-                      label=""
-                      icon={<PlanModeIcon size="sm" />}
-                      onClick={() => onOpenPlan(summary.id)}
-                      dataTestId={`pipeline-run-plan-${summary.id}`}
-                      ariaLabel="Open tracked plan"
-                    />
-                  ) : null}
-                </div>
-              )}
-              {hasReportActions && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-3xs font-medium fg-secondary/60">
-                    Report
-                  </span>
-                  {onReportChatFollowUp !== undefined && (
-                    <FollowUpButton
-                      label={CHAT_UNIT_LABEL}
-                      icon={<AppCatalogMessageIcon size="sm" />}
-                      onClick={() => onReportChatFollowUp(summary.id)}
-                      disabled={chatFollowUpDisabled}
-                      dataTestId={`pipeline-run-report-follow-up-${summary.id}`}
-                    />
-                  )}
-                  {onViewReport !== undefined && (
-                    <ExecutionActionButton
-                      label=""
-                      icon={<AppCatalogFileIcon size="sm" aria-hidden="true" />}
-                      onClick={() => onViewReport(summary.id)}
-                      dataTestId={`pipeline-run-view-report-${summary.id}`}
-                      ariaLabel="View workflow report"
-                    />
-                  )}
-                </div>
-              )}
-            </div>
+          {canResume && (
+            <ExecutionActionButton
+              label={pauseReasonLabel}
+              onClick={onResumePauseReason}
+              dataTestId={`pipeline-run-needs-input-${summary.id}`}
+              ariaLabel={`${pauseReasonLabel}: open the paused run`}
+              variant="ghost"
+              className={ghostLeads ? GHOST_LEAD_CLASS : ''}
+            />
           )}
-        </CompositeListRow>
-        {childrenSection}
-      </div>
-    </Surface>
+          {canRetry && !rerunning && onRetry !== undefined && (
+            <ExecutionActionButton
+              label="Try again"
+              loading={retrying}
+              loadingLabel="Trying again…"
+              loadingSpinnerOnly
+              onClick={() => onRetry(summary.id)}
+              disabled={mutationPending}
+              dataTestId={`pipeline-run-retry-${summary.id}`}
+              ariaLabel={`Try again for ${summary.pipeline_name}`}
+              variant="ghost"
+              className={ghostLeads && !canResume ? GHOST_LEAD_CLASS : ''}
+            />
+          )}
+          {/* Start over runs from the More menu; while it works, its busy
+              button stands where Try again was. */}
+          {rerunning && (
+            <ExecutionActionButton
+              label="Start over"
+              loading
+              loadingLabel="Starting over…"
+              onClick={() => undefined}
+              dataTestId={`pipeline-run-rerunning-${summary.id}`}
+              ariaLabel={`Start over for ${summary.pipeline_name}`}
+              variant="ghost"
+              className={ghostLeads && !canResume ? GHOST_LEAD_CLASS : ''}
+            />
+          )}
+          {/* The menu portals, so its clicks and keys still bubble
+              through React to the row and would open the run. */}
+          <span
+            className={`ml-auto inline-flex ${GHOST_TRAIL_CLASS}`}
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => event.stopPropagation()}
+          >
+            <DetailMoreMenu
+              name={summary.pipeline_name}
+              items={moreItems}
+              variant="ghost"
+              placement="bottom-right"
+              triggerTestId={`pipeline-run-more-${summary.id}`}
+              menuTestId={`pipeline-run-more-menu-${summary.id}`}
+            />
+          </span>
+        </Inline>
+      )}
+    </RunCard>
   );
 }
 
@@ -916,50 +1082,47 @@ export function PipelineRunTreeRow({
   ];
   const childrenSection =
     children.length > 0 ? (
-      <>
-        <SubPipelineButton
-          count={children.length}
-          expanded={isExpanded}
-          onClick={() => onToggleExpand(summary.id)}
-        />
-        {isExpanded && (
-          <RunStepTimeline>
-            {children.map((child) => (
-              <PipelineRunTreeRow
-                key={child.summary.id}
-                node={child}
-                expandedIds={expandedIds}
-                onToggleExpand={onToggleExpand}
-                statesById={statesById}
-                cancellingId={cancellingId}
-                resumingId={resumingId}
-                onOpenDetail={onOpenDetail}
-                onCancel={onCancel}
-                onResume={onResume}
-                onChatFollowUp={onChatFollowUp}
-                onReportChatFollowUp={onReportChatFollowUp}
-                onViewReport={onViewReport}
-                onPipelineFollowUp={onPipelineFollowUp}
-                onOpenPlan={onOpenPlan}
-                onRetry={onRetry}
-                onRerun={onRerun}
-                onDebugFailure={onDebugFailure}
-                onToggleHidden={onToggleHidden}
-                chatFollowUpDisabled={chatFollowUpDisabled}
-                retryingIds={retryingIds}
-                rerunningIds={rerunningIds}
-                mutatingPendingIds={mutatingPendingIds}
-                debuggingFailureId={debuggingFailureId}
-                summaryLookup={summaryLookup}
-                onOpenSource={onOpenSource}
-                parentChain={childParentChain}
-                renderAdvisorBadge={renderAdvisorBadge}
-                renderWatcherButton={renderWatcherButton}
-              />
-            ))}
-          </RunStepTimeline>
-        )}
-      </>
+      <Disclosure
+        label={`${children.length} sub-workflow${children.length !== 1 ? 's' : ''}`}
+        open={isExpanded}
+        onOpenChange={() => onToggleExpand(summary.id)}
+      >
+        <RunStepTimeline>
+          {children.map((child) => (
+            <PipelineRunTreeRow
+              key={child.summary.id}
+              node={child}
+              expandedIds={expandedIds}
+              onToggleExpand={onToggleExpand}
+              statesById={statesById}
+              cancellingId={cancellingId}
+              resumingId={resumingId}
+              onOpenDetail={onOpenDetail}
+              onCancel={onCancel}
+              onResume={onResume}
+              onChatFollowUp={onChatFollowUp}
+              onReportChatFollowUp={onReportChatFollowUp}
+              onViewReport={onViewReport}
+              onPipelineFollowUp={onPipelineFollowUp}
+              onOpenPlan={onOpenPlan}
+              onRetry={onRetry}
+              onRerun={onRerun}
+              onDebugFailure={onDebugFailure}
+              onToggleHidden={onToggleHidden}
+              chatFollowUpDisabled={chatFollowUpDisabled}
+              retryingIds={retryingIds}
+              rerunningIds={rerunningIds}
+              mutatingPendingIds={mutatingPendingIds}
+              debuggingFailureId={debuggingFailureId}
+              summaryLookup={summaryLookup}
+              onOpenSource={onOpenSource}
+              parentChain={childParentChain}
+              renderAdvisorBadge={renderAdvisorBadge}
+              renderWatcherButton={renderWatcherButton}
+            />
+          ))}
+        </RunStepTimeline>
+      </Disclosure>
     ) : undefined;
   const openDetail = (): void => onOpenDetail(rootId, viewStack);
   const openJob = (jobId: string): void =>
@@ -983,6 +1146,7 @@ export function PipelineRunTreeRow({
           renderAdvisorBadge={renderAdvisorBadge}
           renderWatcherButton={renderWatcherButton}
           childrenSection={childrenSection}
+          nested={!isRoot}
         />
       ) : (
         <CompletedRunRow
@@ -1011,9 +1175,9 @@ export function PipelineRunTreeRow({
           debuggingFailureId={debuggingFailureId}
           summaryLookup={summaryLookup}
           onOpenSource={onOpenSource}
-          renderAdvisorBadge={renderAdvisorBadge}
           renderWatcherButton={renderWatcherButton}
           childrenSection={childrenSection}
+          nested={!isRoot}
         />
       )}
     </div>

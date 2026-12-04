@@ -103,6 +103,7 @@ import {
 } from '../lib/preference-native-effects';
 import {
   applyImmediateHostEffects,
+  applyCommittedUsageData,
   applySettledHostEffects,
   commitChanged,
   commitTouches,
@@ -113,10 +114,6 @@ import {
   type PreferenceCommitEffectInput,
   type PreferenceCommitHost,
 } from '../lib/preference-commit-effects';
-import {
-  getUsageDataPolicy,
-  usageDataConsentStateOf,
-} from '../lib/usage-data-policy';
 import { nativeCrashAnnotation } from '../lib/native-crash-policy';
 import { getMemoryDiagnosticsService } from '../memory-diagnostics';
 import { getBrowserService } from '../browser/browser-service-registry';
@@ -964,15 +961,13 @@ export async function savePreferencesPatch(
           arePreferencesUnconfirmed(),
         );
         // The full merged-and-normalized object, never the partial patch.
-        // Applied on every commit: a commit proves the stored file is real
-        // again, which also ends a fail-closed startup read of unreadable
+        // Applied on every in-process commit (the daemon port's host
+        // reconcile owns it): a commit proves the stored file is real again,
+        // which also ends a fail-closed startup read of unreadable
         // preferences. Consent from the same committed object, in one
         // recompute: the accepting commit must never start a flow on the
         // stale defaults.
-        getUsageDataPolicy().setStored(
-          committed.usageData,
-          usageDataConsentStateOf(committed),
-        );
+        applyCommittedUsageData(committed);
       }
       resumeCrashReportsAfterOptIn(
         usageDataPatch?.errorReports === true,

@@ -1,4 +1,10 @@
+import { defineCanopyInstruction } from '../../definitions';
 import { defineCanopyQuery, defineCanopyStream } from '../shared';
+import {
+  CoreRuntimeClaimOwnerErrorSchema,
+  CoreRuntimeClaimOwnerParamsSchema,
+  CoreRuntimeClaimOwnerResultSchema,
+} from './claim-owner';
 import {
   CoreRuntimeErrorSchema,
   CoreRuntimeEventsEndSchema,
@@ -66,5 +72,24 @@ export const CORE_RUNTIME_STREAMS = {
     item: CoreRuntimeEventsItemSchema,
     end: CoreRuntimeEventsEndSchema,
     error: CoreRuntimeEventsErrorSchema,
+  }),
+};
+
+/**
+ * Served by the daemon control plane, not the dispatcher, and only to same-user
+ * local connections that are not the owner's (CAN-6986). Kept out of the core
+ * registries: no other host serves it.
+ */
+export const CORE_RUNTIME_OWNER_INSTRUCTIONS = {
+  'core.runtime.claimOwner': defineCanopyInstruction({
+    plane: 'core',
+    domain: 'runtime',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: [],
+    params: CoreRuntimeClaimOwnerParamsSchema,
+    result: CoreRuntimeClaimOwnerResultSchema,
+    error: CoreRuntimeClaimOwnerErrorSchema,
   }),
 };

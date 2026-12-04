@@ -77,6 +77,9 @@ const CATALOG = {
     // Admission only: the daemon's detected-plan list.
     'core.plan.detected.list':
       CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
+    // Admission only: the daemon's tracked plan reads.
+    'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
+    'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
   },
   instruction: {
     ...CANOPY_INSTRUCTION_DEFINITIONS,

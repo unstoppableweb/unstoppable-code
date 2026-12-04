@@ -20,7 +20,8 @@ import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/er
 import { createW5CommitEventSource } from '@canopy/core-runtime/node/w5/commit-events';
 import type { W5DaemonReadWork } from '@canopy/core-runtime/node/w5/daemon-read-model';
 import { createCoreWorkspaceReadModule } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CORE_QUERY_DEFINITIONS,
@@ -64,8 +65,26 @@ import {
   type CoreWorkspaceResourceProjection,
 } from '@canopy/core-runtime/node/workspace/core-workspace-projection';
 import { createW5CoreWorkspaceProjectionReads } from '@canopy/core-runtime/node/workspace/core-workspace-w5-reads';
-import { getPrimaryProjectConfigFilePath } from '../../lib/canopy-json';
+import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
+import type { WorkspaceCheckoutReads } from '@canopy/core-runtime/node/workspace/workspace-checkout-reads';
+import { createWorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import {
+  isChatTabPluginSelections,
+  normalizeHookInputMap,
+  normalizePluginSelections,
+} from '@canopy/desktop-shared/hooks';
+import type * as PlanDetection from '@canopy/protocol/plan-detection';
+import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import {
+  findExistingProjectConfigFile,
+  getPrimaryProjectConfigFilePath,
+  getProjectConfigFileCandidates,
+  readCanopyJson,
+  validateCanopyJson,
+} from '../../lib/canopy-json';
+import { resolveWorkspaceReferenceRepoPath } from '../../lib/workspace-reference-repo';
 import { getWorkspacesRootDir } from '../../lib/paths';
+import { getRepoShadowDir } from '../../lib/repo-shadow';
 import {
   __resetSidebarItemsStateForTests,
   readAllSidebarItems,
@@ -95,6 +114,24 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
 import type { W5ReadViewOutcome } from '../../lib/w5-read-view';
 
 jest.setTimeout(60_000);
+
+// No stored manifest shape makes the desktop config normalizers throw, so a
+// sentinel plan detection value stands for one they reject (CAN-8809).
+jest.mock('@canopy/protocol/plan-detection', () => {
+  const actual = jest.requireActual<typeof PlanDetection>(
+    '@canopy/protocol/plan-detection',
+  );
+  return {
+    ...actual,
+    normalizeWorkspacePlanDetection: (
+      value: unknown,
+    ): ReturnType<typeof actual.normalizeWorkspacePlanDetection> => {
+      if (typeof value === 'object' && value !== null && 'rejected' in value)
+        throw new Error('A manifest the normalizers reject');
+      return actual.normalizeWorkspacePlanDetection(value);
+    },
+  };
+});
 
 // The filter vocabularies stay one until the provenance module moves (1b).
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -471,6 +508,62 @@ type PinnedList = {
   collectionRevision?: number;
 };
 
+/**
+ * The checkout config reads the daemon composes for the shared projection
+ * (CAN-8809), over the same canopy.json functions the desktop reads with.
+ */
+const CHECKOUT_CANOPY_JSON: CanopyJsonSourcePort = {
+  candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+  async read(dirPath) {
+    const path = (await findExistingProjectConfigFile(dirPath)) ?? '';
+    try {
+      const file = await readCanopyJson(dirPath);
+      return file === null
+        ? { kind: 'missing' }
+        : { kind: 'valid', path, file };
+    } catch (error) {
+      return {
+        kind: 'invalid',
+        path,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  },
+  async readCandidate(filePath) {
+    let raw: string;
+    try {
+      raw = await readFile(filePath, 'utf8');
+    } catch (error) {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT'
+      )
+        return { kind: 'missing' };
+      throw error;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    return { kind: 'present', file: validateCanopyJson(parsed, filePath) };
+  },
+  repoEntry: (rootFile, repoId) =>
+    rootFile.repos?.find((repo) => repo.id === repoId),
+};
+
+/** The manifest normalizer the daemon composes from desktop-shared's hooks. */
+const DAEMON_NORMALIZER = createWorkspaceConfigNormalizer({
+  normalizeHookInputMap,
+  normalizePluginSelections,
+  isChatTabPluginSelections,
+});
+
+/** The checkout reads the daemon composes for its workspace reads. */
+const checkoutReads = (): WorkspaceCheckoutReads => ({
+  dataRoot: getCanopyDataDir(),
+  canopyJson: CHECKOUT_CANOPY_JSON,
+  repoRoot: resolveWorkspaceReferenceRepoPath,
+});
+
 async function sharedAnswer(
   capture: W5CaptureResult,
   query: Query,
@@ -480,6 +573,8 @@ async function sharedAnswer(
       root: getWorkspacesRootDir,
       store: { read: readNodeW5File },
     }),
+    undefined,
+    { normalizer: DAEMON_NORMALIZER, checkout: checkoutReads() },
   );
   const snapshots = createCoreReadSnapshotStore<PinnedList>();
   let labels: ReturnType<typeof sharedLabels> | undefined;
@@ -712,6 +807,8 @@ async function startDaemonReads(
         events,
         authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
         onWork: (kind) => work.push(kind),
+        normalizer: DAEMON_NORMALIZER,
+        checkout: checkoutReads(),
       }),
     ],
     phaseDeadlineMs: 5_000,
@@ -1561,18 +1658,18 @@ describe("the daemon's read model fails and falls back as desktop (CAN-8350)", (
 /*
  * What only Electron main decides, so the W5-only projection cannot match:
  * - RR1 tombstones: rows this process removed (`recently-removed`);
- * - the source overlay: repositories a source checkout's config contributes
- *   (`external`), and an overlay read that fails, which leaves the workspace
- *   out of a listing (`unprojected`) and fails its get;
- * - workspaces whose checkout script or hook resolution fails, which the
- *   desktop leaves out of a listing (`unprojected`);
  * - worktree row fields of the wrong JSON type, which the desktop projects
  *   raw for its dispatcher to refuse, and the W5 read leaves unset;
  * - manifests the desktop config normalizers reject (`unprojected` in lists,
  *   `fallback` on direct reads), and a failed Cowork work-entry read. These need
  *   host failures the fixture root cannot produce (the work-entry read
  *   already falls back to no entries), so they have no test here.
- * The tests below pin the first four, so a change to either side is seen.
+ * The tests below pin the first two, so a change to either side is seen.
+ * Both touch only worktree rows, so `core.worktree.*` alone diverges.
+ * The source overlay and checkout resolution failures are decided alike since
+ * CAN-8809: the shared projection reads the checkout configs as the desktop
+ * does (the last two cases below). Since CAN-8809 both hosts also normalize
+ * a manifest with one normalizer; the case after them injects a rejection.
  */
 describe('declared desktop-only divergences', () => {
   async function both(
@@ -1622,7 +1719,7 @@ describe('declared desktop-only divergences', () => {
     ]);
   });
 
-  test('a source overlay contributes repositories, or leaves a workspace out, on desktop only', async () => {
+  test('a source overlay contributes repositories, or leaves a workspace out, on both hosts (CAN-8809)', async () => {
     const source = join(getWorkspacesRootDir(), '..', 'overlay-source');
     const capture = writeRoot({
       index: [entry('overlay', 'multi-repo', 0)],
@@ -1664,9 +1761,7 @@ describe('declared desktop-only divergences', () => {
     expect(sources(overlaid.desktop)).toEqual([
       { repoId: 'web', remoteUrl: 'https://example.com/overlay.git' },
     ]);
-    expect(sources(overlaid.shared)).toEqual([
-      { repoId: 'web', remoteUrl: 'https://example.com/stored.git' },
-    ]);
+    expect(sources(overlaid.shared)).toEqual(sources(overlaid.desktop));
     // The external field keeps the revision either way (decision B1).
     expect(overlaid.shared.ok && overlaid.shared.resources).toEqual(
       overlaid.desktop.ok && overlaid.desktop.resources,
@@ -1681,21 +1776,19 @@ describe('declared desktop-only divergences', () => {
       'unprojected',
     ]);
     expect(pageItems(listed.desktop)).toEqual([]);
-    expect(listed.shared.ok && listed.shared.filters).toEqual([]);
-    expect(pageItems(listed.shared)).toEqual([
-      expect.objectContaining({ workspaceId: 'overlay' }),
-    ]);
-    // The desktop get surfaces the overlay's own read failure.
+    expect(listed.shared.ok && listed.shared.filters).toEqual(['unprojected']);
+    expect(pageItems(listed.shared)).toEqual([]);
+    // Both gets surface the overlay's own read failure.
     const failed = await both(capture, get);
     expect(failed.desktop).toMatchObject({
       ok: false,
       error: { name: 'InvalidCanopyJsonError' },
     });
-    expect(failed.shared).toEqual(overlaid.shared);
+    expect(failed.shared).toEqual(failed.desktop);
     rmSync(source, { recursive: true, force: true });
   });
 
-  test('a checkout whose scripts and hooks cannot resolve leaves its workspace out on desktop only', async () => {
+  test('a checkout whose scripts and hooks cannot resolve leaves its workspace out on both hosts (CAN-8809)', async () => {
     const checkout = join(getWorkspacesRootDir(), '..', 'broken-checkout');
     rmSync(checkout, { recursive: true, force: true });
     mkdirSync(checkout, { recursive: true });
@@ -1727,8 +1820,8 @@ describe('declared desktop-only divergences', () => {
       });
       expect(desktop.ok && desktop.filters).toEqual(['unprojected']);
       expect(pageItems(desktop)).toEqual([]);
-      expect(shared.ok && shared.filters).toEqual([]);
-      expect(pageItems(shared)).toHaveLength(2);
+      expect(shared.ok && shared.filters).toEqual(['unprojected']);
+      expect(pageItems(shared)).toEqual([]);
     }
     // A get resolves neither, so both hosts answer it alike.
     for (const workspaceId of ['single', 'multi']) {
@@ -1740,6 +1833,146 @@ describe('declared desktop-only divergences', () => {
       expect(shared).toEqual(desktop);
     }
     rmSync(checkout, { recursive: true, force: true });
+  });
+
+  test('a manifest the normalizers reject is left out of a listing and falls back on a get, on both hosts (CAN-8809)', async () => {
+    const capture = writeRoot({
+      index: [entry('rejected', 'multi-repo', 0)],
+      manifests: {
+        rejected: {
+          version: 1,
+          type: 'multi-repo',
+          planDetection: { rejected: true },
+        },
+      },
+      worktrees: { rejected: [row('wt-1')] },
+    });
+    const listed = await both(capture, {
+      operation: 'core.workspace.list',
+      params: {},
+    });
+    expect(listed.desktop.ok && listed.desktop.filters).toEqual([
+      'unprojected',
+    ]);
+    expect(pageItems(listed.desktop)).toEqual([]);
+    expect(listed.shared).toEqual(listed.desktop);
+    const got = await both(capture, {
+      operation: 'core.workspace.get',
+      params: { workspaceId: 'rejected' },
+    });
+    expect(got.desktop.ok).toBe(true);
+    expect(got.shared).toEqual(got.desktop);
+  });
+
+  describe('the repo_shadows baseline a resolution reads (CAN-8809)', () => {
+    type ShadowMeta =
+      | 'none'
+      | 'completed'
+      | 'refreshing'
+      | 'mid-create'
+      | 'corrupt'
+      | 'other-repo';
+
+    // The source checkout's config is valid and its shadow checkout's is not,
+    // so a listing shows which of the two a host read.
+    async function shadowed(meta: ShadowMeta): Promise<{
+      capture: W5CaptureResult;
+      shadowDir: string;
+    }> {
+      const source = join(getWorkspacesRootDir(), '..', 'shadowed-source');
+      const capture = writeRoot({
+        index: [entry('shadowed', 'multi-repo', 0)],
+        manifests: {
+          shadowed: { version: 1, type: 'multi-repo', sourceRepoPath: source },
+        },
+        worktrees: { shadowed: [row('wt-1')] },
+      });
+      rmSync(source, { recursive: true, force: true });
+      mkdirSync(source, { recursive: true });
+      writeFileSync(
+        getPrimaryProjectConfigFilePath(source),
+        JSON.stringify({ version: 1 }),
+      );
+      const repoRoot = await resolveWorkspaceReferenceRepoPath(source);
+      const shadowDir = getRepoShadowDir(repoRoot);
+      rmSync(shadowDir, { recursive: true, force: true });
+      mkdirSync(join(shadowDir, 'checkout'), { recursive: true });
+      writeFileSync(
+        getPrimaryProjectConfigFilePath(join(shadowDir, 'checkout')),
+        '{ not json',
+      );
+      const metaFile = {
+        version: 1,
+        repoPath: repoRoot,
+        defaultBranch: 'main',
+        lastSyncAt: new Date().toISOString(),
+      };
+      const metas: Record<ShadowMeta, string | undefined> = {
+        none: undefined,
+        completed: JSON.stringify(metaFile),
+        // An existing shadow mid-refresh keeps its completed meta until the
+        // refresh ends, with git working in its checkout meanwhile.
+        refreshing: JSON.stringify({
+          ...metaFile,
+          lastSyncAt: new Date(Date.UTC(2020, 0, 1)).toISOString(),
+        }),
+        'mid-create': JSON.stringify({
+          ...metaFile,
+          lastSyncAt: new Date(0).toISOString(),
+        }),
+        corrupt: '{ not json',
+        'other-repo': JSON.stringify({ ...metaFile, repoPath: '/' }),
+      };
+      const contents = metas[meta];
+      if (contents !== undefined)
+        writeFileSync(join(shadowDir, 'meta.json'), contents);
+      if (meta === 'refreshing') {
+        mkdirSync(join(shadowDir, 'checkout', '.git'), { recursive: true });
+        writeFileSync(join(shadowDir, 'checkout', '.git', 'index.lock'), '');
+      }
+      return { capture, shadowDir };
+    }
+
+    const list: Query = { operation: 'core.workspace.list', params: {} };
+
+    test.each(['completed', 'refreshing'] as const)(
+      'a %s shadow is read in place of the source checkout',
+      async (meta) => {
+        const { capture } = await shadowed(meta);
+        const { desktop, shared } = await both(capture, list);
+        expect(desktop.ok && desktop.filters).toEqual(['unprojected']);
+        expect(pageItems(desktop)).toEqual([]);
+        expect(shared).toEqual(desktop);
+      },
+    );
+
+    test.each(['none', 'mid-create', 'corrupt', 'other-repo'] as const)(
+      'a shadow meta that is %s reads the source checkout',
+      async (meta) => {
+        const { capture } = await shadowed(meta);
+        const { desktop, shared } = await both(capture, list);
+        expect(pageItems(desktop)).toHaveLength(1);
+        expect(shared).toEqual(desktop);
+      },
+    );
+
+    test('a shadow checkout that resolves outside the shadows folder is left out on the daemon only', async () => {
+      const { capture, shadowDir } = await shadowed('completed');
+      const outside = join(getWorkspacesRootDir(), '..', 'outside-shadows');
+      rmSync(outside, { recursive: true, force: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(
+        getPrimaryProjectConfigFilePath(outside),
+        JSON.stringify({ version: 1 }),
+      );
+      rmSync(join(shadowDir, 'checkout'), { recursive: true, force: true });
+      symlinkSync(outside, join(shadowDir, 'checkout'), 'dir');
+      const { desktop, shared } = await both(capture, list);
+      expect(pageItems(desktop)).toHaveLength(1);
+      expect(shared.ok && shared.filters).toEqual(['unprojected']);
+      expect(pageItems(shared)).toEqual([]);
+      rmSync(outside, { recursive: true, force: true });
+    });
   });
 
   test('a row field of the wrong JSON type is projected raw on desktop only', async () => {

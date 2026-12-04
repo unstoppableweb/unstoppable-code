@@ -18,6 +18,7 @@ import {
   oneWindowSendAllowed,
   ONE_WINDOW_REQUEST_FIELDS,
   ONE_WINDOW_ORGANIZE_CHANNELS,
+  ONE_WINDOW_CHANGES_CHANNELS,
   ONE_WINDOW_ACTIVITY_READ_CHANNELS,
   oneWindowPushAllowed,
   oneWindowControllerProfile,
@@ -357,6 +358,112 @@ it("reads a paired computer's plugin catalog only under its own capability, for 
     expect(oneWindowInvocationAllowed('plugin-catalog:list', args)).toBe(false);
 });
 
+it("reads a paired task's changes only under their own capability, each held to its fields (CAN-7777)", () => {
+  expect([...oneWindowChannelsFor(['changes'])]).toEqual([
+    'activity:changed-files',
+    'activity:file-diff',
+  ]);
+  // Never reverting a file (CAN-8580), nor a turn's snapshot diff until it is
+  // bound to a recorded turn (review 4), and nothing an older host lacks.
+  expect(oneWindowChannelAllowed('activity:revert-file')).toBe(false);
+  expect(oneWindowChannelAllowed('activity:turn-file-diff')).toBe(false);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'changes'),
+  );
+  const worktree = { projectId: 'shop', worktreeId: 'release' };
+  const diff = { ...worktree, filePath: 'src/app.ts', source: 'combined' };
+  const tree = 'a'.repeat(40);
+  const turn = {
+    ...worktree,
+    filePath: 'src/app.ts',
+    startTree: tree,
+    endTree: 'b'.repeat(64),
+  };
+  const allowed: Array<[string, Record<string, unknown>]> = [
+    ['activity:changed-files', worktree],
+    ['activity:file-diff', diff],
+    ['activity:file-diff', { ...diff, source: 'uncommitted', repoId: 'api' }],
+    ['activity:file-diff', { ...diff, filePath: 'a b/..c/d..ts' }],
+  ];
+  for (const [channel, request] of allowed) {
+    expect(oneWindowInvocationAllowed(channel, [request])).toBe(true);
+    expect(oneWindowInvocationAllowed(channel, [request], older)).toBe(false);
+    // Invokes only: a send would get no reply.
+    expect(oneWindowSendAllowed(channel, [request])).toBe(false);
+  }
+  const refused: Array<[string, unknown[]]> = [
+    ['activity:changed-files', []],
+    ['activity:changed-files', [worktree, worktree]],
+    ['activity:changed-files', [{ projectId: 'shop' }]],
+    ['activity:changed-files', [{ ...worktree, refresh: true }]],
+    // Another computer's ids, and this computer's own synthetic workspaces.
+    [
+      'activity:changed-files',
+      [{ ...worktree, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+    ],
+    [
+      'activity:changed-files',
+      [{ ...worktree, projectId: 'shared-container-viewer' }],
+    ],
+    ['activity:file-diff', [{ ...diff, projectId: 'code-review-chat' }]],
+    // A Bot's home, the default Bot's or a custom one's, on every read: it
+    // is not a task (review 2).
+    ...[
+      'app-advisor',
+      'bot--01jq8m2x4y5z6a7b8c9d0e1f2g',
+      // The standalone chat's alias resolves to a Cowork folder (review 3).
+      'standalone-chat',
+    ].flatMap(
+      (projectId): Array<[string, unknown[]]> => [
+        ['activity:changed-files', [{ ...worktree, projectId }]],
+        ['activity:file-diff', [{ ...diff, projectId }]],
+      ],
+    ),
+    // The Pipeline Editor's sentinel pair is not a task (CAN-7777, #11701).
+    ...['activity:changed-files', 'activity:file-diff'].map(
+      (channel): [string, unknown[]] => [
+        channel,
+        [
+          {
+            ...(channel === 'activity:file-diff' ? diff : {}),
+            projectId: 'pipeline-editor',
+            worktreeId: 'pipeline-editor',
+          },
+        ],
+      ],
+    ),
+    // A path outside the repository, or one the host can't read.
+    ['activity:file-diff', [{ ...diff, filePath: '' }]],
+    ['activity:file-diff', [{ ...diff, filePath: '/etc/passwd' }]],
+    ['activity:file-diff', [{ ...diff, filePath: '\\\\server\\share' }]],
+    ['activity:file-diff', [{ ...diff, filePath: 'C:\\Windows' }]],
+    ['activity:file-diff', [{ ...diff, filePath: '../secrets' }]],
+    ['activity:file-diff', [{ ...diff, filePath: 'src/../../x' }]],
+    ['activity:file-diff', [{ ...diff, filePath: 'src\\..\\x' }]],
+    ['activity:file-diff', [{ ...diff, filePath: 'a\0b' }]],
+    ['activity:file-diff', [{ ...diff, filePath: 'x'.repeat(4097) }]],
+    ['activity:file-diff', [{ ...diff, filePath: ['src/app.ts'] }]],
+    ['activity:file-diff', [{ ...diff, source: 'staged' }]],
+    ['activity:file-diff', [{ ...worktree, filePath: 'src/app.ts' }]],
+    [
+      'activity:file-diff',
+      [{ ...diff, repoId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:api' }],
+    ],
+    ['activity:file-diff', [{ ...diff, repoId: 7 }]],
+    ['activity:file-diff', [{ ...diff, startTree: tree }]],
+    // Even a well-formed turn diff (review 4).
+    ['activity:turn-file-diff', [turn]],
+  ];
+  for (const [channel, args] of refused)
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+  // A real project named like the sentinel, with its own worktree id, reads.
+  expect(
+    oneWindowInvocationAllowed('activity:changed-files', [
+      { projectId: 'pipeline-editor', worktreeId: 'release' },
+    ]),
+  ).toBe(true);
+});
+
 it("reads a paired task's summary, plans and live background work only under activityReads, each held to its task's own ids (CAN-7777)", () => {
   expect(ONE_WINDOW_CAPABILITIES).toContain('activityReads');
   expect([...oneWindowChannelsFor(['activityReads'])].sort()).toEqual([
@@ -379,12 +486,15 @@ it("reads a paired task's summary, plans and live background work only under act
     'worktree-summary:load-batch',
     'activity:stop-bg-process',
     'tracked-plans:get',
-    'tracked-plans:update',
     'tracked-plans:delete',
     'activity:start-output-polling',
     'activity:read-full-output',
   ])
     expect(oneWindowChannelAllowed(channel)).toBe(false);
+  // A plan's approval write is planReview's alone (CAN-8569 part 3a-2).
+  expect(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).not.toContain(
+    'tracked-plans:update',
+  );
   const activityReads = new Set(['activityReads']);
   const task = { projectId: 'shop', worktreeId: 'release' };
   for (const channel of ONE_WINDOW_ACTIVITY_READ_CHANNELS) {
@@ -464,13 +574,13 @@ it("reads a paired task's summary, plans and live background work only under act
   expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
 });
 
-it('announces planResolution, not planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
-  // A host on this release serves only the resolution patch, so it
-  // announces what it serves. The whole approval is part 3's planReview,
-  // which a controller requires before it offers Approve: paired computers
-  // run different builds.
+it('announces planResolution and planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
+  // A host announces what it serves: the resolution patch, and since part
+  // 3a-2 the rest of the approval as planReview, which a controller requires
+  // before it offers Approve. Paired computers run different builds, so a
+  // host that announces planResolution alone still serves no plan write.
   expect(ONE_WINDOW_CAPABILITIES).toContain('planResolution');
-  expect(ONE_WINDOW_CAPABILITIES).not.toContain('planReview');
+  expect(ONE_WINDOW_CAPABILITIES).toContain('planReview');
   expect(ONE_WINDOW_CAPABILITY_CHANNELS.planResolution).toEqual([
     'chat:command',
   ]);
@@ -549,6 +659,141 @@ it('announces planResolution, not planReview, and planResolution admits only the
     ],
   ] as const)
     expect(oneWindowInvocationAllowed(channel, [...args], only)).toBe(false);
+});
+
+it("serves the rest of a plan approval under planReview only, held to the shared resolvePlanExit's exact write and linked send (CAN-8569 part 3a-2)", () => {
+  expect(ONE_WINDOW_CAPABILITY_CHANNELS.planReview).toEqual([
+    'tracked-plans:update',
+    'chat:command',
+  ]);
+  const review = new Set(['planReview']);
+  const write = (extra: Record<string, unknown> = {}): unknown[] => [
+    {
+      projectId: 'p',
+      worktreeId: 'w',
+      planId: 'plan-1',
+      chatId: 'chat',
+      initiationSource: 'user',
+      reviewStatus: 'approved',
+      approvedAt: '2026-12-02T10:00:00.000Z',
+      dismissedAt: null,
+      expectedRevision: 2,
+      expectedSource: 'claude',
+      expectedReviewStatus: 'pending',
+      ...extra,
+    },
+  ];
+  const send = (extra: Record<string, unknown> = {}): unknown[] => [
+    {
+      schemaVersion: 1,
+      commandId: 'c',
+      projectId: 'p',
+      worktreeId: 'w',
+      command: {
+        type: 'chat.send_message',
+        chatId: 'chat',
+        userMessageId: 'u-1',
+        text: 'Approved',
+        trackedPlanImplementation: {
+          planId: 'plan-1',
+          revisionNumber: 2,
+          userMessageId: 'u-1',
+          startedAt: '2026-12-02T10:00:00.000Z',
+        },
+        ...extra,
+      },
+    },
+  ];
+  expect(
+    oneWindowInvocationAllowed('tracked-plans:update', write(), review),
+  ).toBe(true);
+  for (const source of ['codex', 'ollama'])
+    expect(
+      oneWindowInvocationAllowed(
+        'tracked-plans:update',
+        write({ expectedSource: source }),
+        review,
+      ),
+    ).toBe(true);
+  expect(oneWindowInvocationAllowed('chat:command', send(), review)).toBe(true);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      send({ text: 'Approved. Implement the plan.' }),
+      review,
+    ),
+  ).toBe(true);
+
+  // Nothing else, however close. A valid ISO time past the plan schema's
+  // 64 characters is refused too.
+  const longTime = `2026-12-02T10:00:00.${'1'.repeat(45)}Z`;
+  expect(longTime.length).toBeGreaterThan(64);
+  const unbound: Record<string, unknown> = { ...(write()[0] as object) };
+  delete unbound.expectedRevision;
+  for (const args of [
+    [unbound],
+    write({ expectedRevision: 0 }),
+    write({ expectedSource: 'opencode' }),
+    write({ expectedReviewStatus: 'approved' }),
+    write({ reviewStatus: 'dismissed' }),
+    write({ dismissedAt: '2026-12-02T10:00:00.000Z' }),
+    write({ approvedAt: 'yesterday' }),
+    write({ approvedAt: longTime }),
+    write({ initiationSource: 'agent' }),
+    write({ content: '# Rewritten' }),
+    write({ chatId: undefined }),
+  ])
+    expect(
+      oneWindowInvocationAllowed('tracked-plans:update', args, review),
+    ).toBe(false);
+  for (const args of [
+    send({ text: 'Approved, and also delete the repo' }),
+    send({
+      trackedPlanImplementation: {
+        planId: 'plan-1',
+        revisionNumber: 2,
+        userMessageId: 'u-2',
+        startedAt: '2026-12-02T10:00:00.000Z',
+      },
+    }),
+    send({
+      trackedPlanImplementation: {
+        planId: 'plan-1',
+        revisionNumber: 0,
+        userMessageId: 'u-1',
+        startedAt: '2026-12-02T10:00:00.000Z',
+      },
+    }),
+    send({ planReviewApproval: { planId: 'plan-1', revisionNumber: 2 } }),
+    send({
+      trackedPlanImplementation: {
+        planId: 'plan-1',
+        revisionNumber: 2,
+        userMessageId: 'u-1',
+        startedAt: longTime,
+      },
+    }),
+  ])
+    expect(oneWindowInvocationAllowed('chat:command', args, review)).toBe(
+      false,
+    );
+
+  // Only under planReview: not planResolution, send or settings alone, and
+  // a plain send still needs send.
+  for (const other of ['planResolution', 'send', 'settings']) {
+    const only = new Set([other]);
+    expect(
+      oneWindowInvocationAllowed('tracked-plans:update', write(), only),
+    ).toBe(false);
+    expect(oneWindowInvocationAllowed('chat:command', send(), only)).toBe(
+      false,
+    );
+  }
+  const plain = send({ trackedPlanImplementation: undefined });
+  expect(oneWindowInvocationAllowed('chat:command', plain, review)).toBe(false);
+  expect(
+    oneWindowInvocationAllowed('chat:command', plain, new Set(['send'])),
+  ).toBe(true);
 });
 
 it("approves a paired chat's plan only under planResolution, with the shared handler's exact values (CAN-8569)", () => {
@@ -670,6 +915,8 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       channel === 'chat:command' ||
         ONE_WINDOW_REQUEST_FIELDS.has(channel) ||
         ONE_WINDOW_ORGANIZE_CHANNELS.has(channel) ||
+        // Reads that name a path are held to their fields too (CAN-7777).
+        ONE_WINDOW_CHANGES_CHANNELS.has(channel) ||
         // activityReads: each read held to its task's ids, pushes refused.
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).has(
           channel,

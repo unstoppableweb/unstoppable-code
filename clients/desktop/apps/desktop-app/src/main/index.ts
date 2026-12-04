@@ -89,6 +89,10 @@ import {
   getDesktopDaemonGitRoute,
 } from './canopy-runtime/electron-daemon-git-access';
 import {
+  desktopGitWriteDispatcher,
+  settleDaemonGitWrites,
+} from './canopy-runtime/electron-daemon-git-write-access';
+import {
   disposeElectronDaemonFiles,
   getDesktopDaemonFilesRoute,
 } from './canopy-runtime/electron-daemon-files-access';
@@ -342,6 +346,10 @@ import {
 import { getAppAdvisorWatcherService } from './app-advisor/watchers';
 import { whenInitiatedPresentationReady } from './app-advisor/initiated-presentation-registration';
 import { getLatestAppAdvisorWindowUiState } from './app-advisor/window-ui-state';
+import {
+  APP_ADVISOR_SELECTION_COMMAND_TYPES,
+  createLatestWindowSelection,
+} from './app-advisor/latest-window-selection';
 import { shutdownArchiveIoRunner } from './archive/archive-io-runner';
 import { shutdownSignInRuns } from './sign-in-runs/sign-in-runs';
 import {
@@ -496,6 +504,8 @@ import {
   isOneWindowEnabled,
   onOneWindowEnabledChanged,
 } from './lib/one-window-switch';
+import { applyHostAuthorityGates } from './lib/preference-commit-effects';
+import { subscribeHostAuthority } from './lib/preference-host-authority';
 import {
   createWorkEntry,
   listWorkEntries,
@@ -2694,6 +2704,8 @@ async function cleanupRuntimeResources(
     desktopCanopyRuntime = null;
     setDesktopCanopyRuntime(null);
     await daemonTerminalsTeardown;
+    // CAN-4731: a routed Git write settles before its daemon session closes.
+    await stages.bestEffort('daemon-git-writes', settleDaemonGitWrites);
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
@@ -3097,7 +3109,13 @@ function getAppAdvisorWindowState(): AppAdvisorWindowState {
   const mainWindowOpen =
     mainWindow !== null && !mainWindow.isDestroyed() && !mainWindowPageDown;
   if (!win || win.isDestroyed()) {
-    return { open: false, focused: false, layout: 'full', mainWindowOpen };
+    return {
+      open: false,
+      focused: false,
+      layout: 'full',
+      mainWindowOpen,
+      rendererReady: false,
+    };
   }
   return {
     open: isAppAdvisorVisible(),
@@ -3105,6 +3123,7 @@ function getAppAdvisorWindowState(): AppAdvisorWindowState {
     focused: isAppAdvisorFocused(),
     layout: currentAppAdvisorLayout(),
     floatingSize: appAdvisorFloatingSize,
+    rendererReady: appAdvisorWindowReady,
     ...(appAdvisorHost
       ? { minimized: appAdvisorMinimized && !isAppAdvisorVisible() }
       : {}),
@@ -3279,20 +3298,19 @@ function sendAppAdvisorWindowCommand(command: AppAdvisorWindowCommand): void {
 
   // Selection intents are mutually exclusive — a newer one supersedes any
   // pending selection of every kind, not just its own type.
-  const selectionCommandTypes = new Set<AppAdvisorWindowCommand['type']>([
-    'select_bot',
-    'select_chat',
-    'select_entry',
-    'open_archived_container',
-    'open_archived_overview',
-  ]);
-  if (selectionCommandTypes.has(command.type)) {
+  if (APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)) {
     pendingAppAdvisorWindowCommands = pendingAppAdvisorWindowCommands.filter(
-      (entry) => !selectionCommandTypes.has(entry.type),
+      (entry) => !APP_ADVISOR_SELECTION_COMMAND_TYPES.has(entry.type),
     );
   }
   pendingAppAdvisorWindowCommands.push(command);
 }
+
+// The latest open request's selection wins in this computer's Bot window,
+// also when an older request resolves its Bot last (CAN-8917).
+const beginAppAdvisorWindowSelection = createLatestWindowSelection(
+  sendAppAdvisorWindowCommand,
+);
 
 /**
  * Sends the renderer what an open request selects. Resolves to whether it
@@ -3624,6 +3642,8 @@ function markAppAdvisorWindowRendererReady(
   appAdvisorWindowReady = true;
   flushPendingAppAdvisorWindowCommands();
   scheduleAppAdvisorAskUserRedelivery(win);
+  // The main window shows a Bot as opening until its page is up (CAN-8917).
+  broadcastAppAdvisorWindowState();
   return getAppAdvisorWindowState();
 }
 
@@ -4245,11 +4265,16 @@ function presentAppAdvisorPanel(request?: AppAdvisorWindowOpenRequest): void {
 async function openAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
+  const selection = beginAppAdvisorWindowSelection(request, 'open');
   const win = await createAppAdvisorWindowIfMissing(
     appAdvisorRequestedLayout(request),
   );
   const { archivedChat, customBot, selectsBotChat } =
-    await sendAppAdvisorWindowRequestCommands(request);
+    await sendAppAdvisorWindowRequestCommands(request, selection.send);
+  // A newer open selected something meanwhile: it places and shows the
+  // window, and this one's selection was not sent. A newer ensure only drops
+  // this one's selection; this open still places the window (CAN-8917).
+  if (selection.superseded()) return getAppAdvisorWindowState();
   appAdvisorMinimized = false;
   // A custom Bot never opens in the floating panel, which cannot show it,
   // and its chat opens in its separate window when that shows (CAN-8614).
@@ -4310,8 +4335,11 @@ async function openAppAdvisorWindow(
 async function ensureAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
+  // An ensure drops an older request's stale selection but never cancels a
+  // pending open's placement: it does not show the window (CAN-8917).
+  const selection = beginAppAdvisorWindowSelection(request, 'ensure');
   await createAppAdvisorWindowIfMissing();
-  await sendAppAdvisorWindowRequestCommands(request);
+  await sendAppAdvisorWindowRequestCommands(request, selection.send);
   return getAppAdvisorWindowState();
 }
 
@@ -5886,6 +5914,10 @@ void app.whenReady().then(async (): Promise<void> => {
     preferences.oneWindowEnabled,
     arePreferencesUnconfirmed(),
   );
+  // Under a daemon-owned row the host authority drives the switch and the
+  // suggestions gate, not only commits (CAN-8593).
+  subscribeHostAuthority(applyHostAuthorityGates);
+  applyHostAuthorityGates();
   setCodeGraphPreferences(preferences.codeGraph);
   // Canonical turn state decides the audit entries of turns no dispatcher started.
   installTurnStateAudit(getObservabilityService(), getChatStateService());
@@ -7158,6 +7190,17 @@ void app.whenReady().then(async (): Promise<void> => {
         void getAppAdvisorWatcherService().reconcileAtStartup();
         // CAN-8133: Bot proposal outcomes owed from before a restart.
         void getBotProposalNoticeDelivery().flush();
+        // CAN-8875: task results owed to Bot chats from before a restart.
+        void import('./bots/task-result-delivery')
+          .then(({ resumeBotTaskResultDeliveries }) =>
+            resumeBotTaskResultDeliveries(),
+          )
+          .catch((error: unknown) =>
+            logMainProcessWarn(
+              '[bots] Owed task results could not be resumed.',
+              error,
+            ),
+          );
         // BOTS-56: a Bot left archiving by a quit or crash is active again.
         void import('./bots/archive-host')
           .then(({ getBotArchiveService }) =>
@@ -7188,6 +7231,10 @@ void app.whenReady().then(async (): Promise<void> => {
     {
       dispatcher: activeDesktopCanopyRuntime,
       daemonGitRoute: getDesktopDaemonGitRoute,
+      gitWriteDispatcher: (event) =>
+        desktopGitWriteDispatcher(activeDesktopCanopyRuntime, {
+          sender: event.sender,
+        }),
       resolveRelaySurface: (event) => {
         const devUrl = is.dev
           ? process.env['ELECTRON_RENDERER_URL']
@@ -7296,10 +7343,10 @@ void app.whenReady().then(async (): Promise<void> => {
       (await import('./bots/bot-settings')).readBotSettings(botId),
     updateSettings: async (botId, patch) =>
       (await import('./bots/bot-settings')).updateBotSettings(botId, patch),
-    readProposalAutoApply: (botId) =>
-      getBotProposalService().readAutoApply(botId),
-    revokeProposalAutoApply: (botId) =>
-      getBotProposalService().revokeAutoApply(botId),
+    readProposalAutoApply: (botId, scope) =>
+      getBotProposalService().readAutoApply(botId, scope),
+    revokeProposalAutoApply: (botId, scope) =>
+      getBotProposalService().revokeAutoApply(botId, scope),
   });
 
   getWakeLockService().setEnabled(preferences.keepSystemAwakeWhileAgentsActive);

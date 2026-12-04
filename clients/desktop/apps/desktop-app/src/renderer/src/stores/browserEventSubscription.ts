@@ -38,6 +38,12 @@ import {
   settingsPathOpensInApp,
 } from '@/lib/navigation/settings-destinations';
 import { routeBrowserFindResult } from '@/stores/browserFindController';
+import {
+  announcePreviewEnded,
+  useRemotePreviewStore,
+} from '@/stores/remotePreviewStore';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
+import { addToast } from '@/stores/toastStore';
 import { isLinkBrowserTargetAvailable } from './linkBrowserTargetReporter';
 import { useSurfaceFindStore } from '@/stores/surfaceFindStore';
 
@@ -133,6 +139,7 @@ function handleBrowserEvent(event: BrowserServiceEvent): void {
       raiseLocalOnlyConflictToast(event.url);
       return;
     case 'destroyed':
+      useRemotePreviewStore.getState().tabClosed(event.browserId);
       pendingHandoffFocus.get(event.browserId)?.();
       // Exact-ID: remove only this browser's panel/session, without looping
       // back into another destroy request. Lazily imported so this module
@@ -194,6 +201,28 @@ function handleBrowserEvent(event: BrowserServiceEvent): void {
     case 'download-blocked':
       store.noteDownloadsBlocked(event.browserId, event.blockedCount);
       return;
+    case 'remote-preview-opened':
+      // A paired computer's localhost link, opened in this window's preview
+      // dock (CAN-8744); main already made the tab.
+      store.registerBrowserSnapshot(event.snapshot);
+      useRemotePreviewStore.getState().opened(event.snapshot);
+      return;
+    case 'remote-preview-certificate': {
+      // A paired computer's certificate prompt for this window's dock
+      // (CAN-8745); main sends it only to that computer's main window.
+      const context = readRemoteControlContext();
+      if (context.mode === 'remote' && context.deviceId === event.deviceId)
+        useRemotePreviewStore.getState().setCertificateRequest(event.request);
+      return;
+    }
+    case 'remote-preview-closed': {
+      const hadTabs = useRemotePreviewStore.getState().tabs.length > 0;
+      useRemotePreviewStore.getState().previewEnded();
+      const context = readRemoteControlContext();
+      if (hadTabs && context.mode === 'remote')
+        announcePreviewEnded((message) => addToast(message, 'info'));
+      return;
+    }
     default: {
       // Exhaustiveness guard: a new `BrowserEvent` variant should add a case.
       const _exhaustive: never = event;

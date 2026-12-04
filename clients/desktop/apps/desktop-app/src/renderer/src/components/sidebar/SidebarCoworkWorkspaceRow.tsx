@@ -157,7 +157,10 @@ import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
+import {
+  DesktopBotsProjectGlyph,
+  DesktopBotsProjectUnpinMenuItems,
+} from '@/components/bots/DesktopBotsProjectGlyph';
 import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
 
 const EMPTY_LEGACY_ARCHIVED: StandaloneChatMeta[] = [];
@@ -922,6 +925,8 @@ function SidebarWorkEntryRowContent({
       )}
       {confirmingRemoval !== null && (
         <WorkEntryRemovalConfirmDialog
+          projectId={workspaceId}
+          entryId={entry.id}
           mode={confirmingRemoval}
           entryTitle={entry.title}
           retentionDays={effectiveRetentionDays}
@@ -1247,6 +1252,20 @@ function SidebarCoworkWorkspaceRowImpl({
       setContextMenu(
         x === 0 && y === 0 ? { x: rect.left, y: rect.bottom } : { x, y },
       );
+    },
+    [],
+  );
+  // A project menu pick: close the menu, hand focus back to the row (as a
+  // Menu pick does), then run the row's action unless it is disabled.
+  const runContextMenuAction = useCallback(
+    (action: {
+      readonly disabled?: boolean;
+      readonly onSelect?: () => void;
+    }): void => {
+      if (action.disabled === true || !action.onSelect) return;
+      setContextMenu(null);
+      contextMenuReturnFocusRef.current?.focus({ preventScroll: true });
+      action.onSelect();
     },
     [],
   );
@@ -1824,10 +1843,15 @@ function SidebarCoworkWorkspaceRowImpl({
               collapsed={!expanded}
               testIdSuffix={testIdSuffix}
             >
-              <ProjectIcon
-                kind="cowork"
-                color={item.color}
-                testIdSuffix={testIdSuffix}
+              <DesktopBotsProjectGlyph
+                projectId={item.id}
+                fallback={
+                  <ProjectIcon
+                    kind="cowork"
+                    color={item.color}
+                    testIdSuffix={testIdSuffix}
+                  />
+                }
               />
             </WorkspaceIconDisclosureSwap>
           </WorkspaceIconSlot>
@@ -1845,10 +1869,15 @@ function SidebarCoworkWorkspaceRowImpl({
               collapsed={!expanded}
               testIdSuffix={testIdSuffix}
             >
-              <ProjectIcon
-                kind="cowork"
-                color={item.color}
-                testIdSuffix={testIdSuffix}
+              <DesktopBotsProjectGlyph
+                projectId={item.id}
+                fallback={
+                  <ProjectIcon
+                    kind="cowork"
+                    color={item.color}
+                    testIdSuffix={testIdSuffix}
+                  />
+                }
               />
             </WorkspaceIconDisclosureSwap>
           </ControlButton>
@@ -2055,11 +2084,6 @@ function SidebarCoworkWorkspaceRowImpl({
         </div>
       )}
 
-      {/* Bots pinned to this project (BOTS-08), only while Bots show. */}
-      {expanded && hideWorkspaceHeader !== true && (
-        <DesktopBotsPinnedRows projectId={item.id} />
-      )}
-
       {showsNoneFound && (
         <div className="mt-px">
           <SidebarNoneFoundRow
@@ -2154,15 +2178,12 @@ function SidebarCoworkWorkspaceRowImpl({
                     ? (): void => onMoveToOrganizationRequested(item.id)
                     : undefined,
                 })}
-                onSelect={(action): void => {
-                  if (action.disabled || !action.onSelect) return;
-                  setContextMenu(null);
-                  // Hand focus back to the row, as a Menu pick does.
-                  contextMenuReturnFocusRef.current?.focus({
-                    preventScroll: true,
-                  });
-                  action.onSelect();
-                }}
+                onSelect={runContextMenuAction}
+              />
+              {/* Unpin each Bot pinned here, while Bots show (CAN-8938). */}
+              <DesktopBotsProjectUnpinMenuItems
+                projectId={item.id}
+                onSelect={runContextMenuAction}
               />
               {/* Sorting is a pick of one mode, not a command: it stays a
                     labelled group of checked choices below the actions. */}

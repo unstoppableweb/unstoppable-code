@@ -211,8 +211,8 @@ function AutomationEditor({
     onBlockedSection: (blocked) => {
       if (blocked !== sectionRef.current) setSection(blocked);
     },
-    onCreated: (_key, saved, _pending, message) => {
-      onDraftCreated?.(saved.id, message);
+    onCreated: (_key, saved, _pending, refusal) => {
+      onDraftCreated?.(saved.id, refusal?.message);
     },
   });
   const [schedule] = schedules.drafts;

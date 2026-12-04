@@ -1,5 +1,6 @@
 import { basename, dirname } from 'node:path';
-import { getOperationLedgerPath } from './paths';
+import { operationLedgerPath } from '@canopy/core-runtime/node/operations';
+import { getDataDir } from './paths';
 
 export interface ProtectedPathEntry {
   folder: string;
@@ -12,7 +13,7 @@ export interface ProtectedPathEntry {
  * it. A governed agent's write to any of them asks under Auto.
  */
 export function operationLedgerProtectedEntries(): ProtectedPathEntry[] {
-  const ledger = getOperationLedgerPath();
+  const ledger = operationLedgerPath(getDataDir());
   const folder = dirname(ledger);
   const name = basename(ledger);
   return [

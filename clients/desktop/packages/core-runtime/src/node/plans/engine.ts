@@ -22,6 +22,12 @@ import {
   writePlanStateText,
 } from './state-file';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
+import type {
+  StoredPlan,
+  StoredPlanEditSource,
+  StoredPlanReviewStatus,
+  StoredPlanRevision,
+} from '../../plans/stored-plan';
 
 /*
  * The tracked-plan lifecycle of one worktree (CAN-4165): list, get, create,
@@ -37,43 +43,12 @@ import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
  * write over a file it cannot read is refused rather than replacing it.
  */
 
-export type StoredPlanReviewStatus = 'pending' | 'approved' | 'dismissed';
-export type StoredPlanEditSource = 'agent' | 'pipeline';
-
-export interface StoredPlanRevision {
-  readonly [field: string]: unknown;
-  revisionNumber: number;
-  content: string;
-  source: string;
-  reviewStatus: StoredPlanReviewStatus;
-  createdAt: string;
-  approvedAt?: string;
-  dismissedAt?: string;
-  proposalRequestId?: string;
-}
-
-export interface StoredPlan {
-  readonly [field: string]: unknown;
-  id: string;
-  projectId: string;
-  worktreeId: string;
-  source: string;
-  title: string;
-  content: string;
-  reviewStatus: StoredPlanReviewStatus;
-  createdAt: string;
-  updatedAt: string;
-  latestRevisionNumber: number;
-  revisions: StoredPlanRevision[];
-  linkedExecutionIds: string[];
-  approvedAt?: string;
-  dismissedAt?: string;
-  hidden?: boolean;
-  proposalChatId?: string;
-  lastEditSource?: StoredPlanEditSource;
-  sourceFilePath?: string;
-  sourceRepoId?: string;
-}
+export type {
+  StoredPlan,
+  StoredPlanEditSource,
+  StoredPlanReviewStatus,
+  StoredPlanRevision,
+} from '../../plans/stored-plan';
 
 export interface PlanScopeIds {
   projectId: string;
@@ -102,6 +77,8 @@ export interface UpdatePlanInput extends PlanScopeIds {
   expectedRevision?: number;
   /** With it, a write against a plan from another source is refused. */
   expectedSource?: string;
+  /** With it, a write against a plan in another review status is refused. */
+  expectedReviewStatus?: StoredPlanReviewStatus;
   proposalRequestId?: string;
   content?: string;
   title?: string;
@@ -467,7 +444,9 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
         (input.expectedRevision !== undefined &&
           input.expectedRevision !== existing.latestRevisionNumber) ||
         (input.expectedSource !== undefined &&
-          input.expectedSource !== existing.source)
+          input.expectedSource !== existing.source) ||
+        (input.expectedReviewStatus !== undefined &&
+          input.expectedReviewStatus !== existing.reviewStatus)
       )
         throw revisionConflict(existing.latestRevisionNumber);
 

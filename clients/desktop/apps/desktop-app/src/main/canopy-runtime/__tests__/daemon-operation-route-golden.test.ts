@@ -32,11 +32,10 @@ import {
 } from '../electron-daemon-host';
 
 /*
- * CAN-5092 S1a: the unselected Electron route to the daemon's operation
- * records. Against a production daemon it refuses locally and falls back to
- * nothing; against a daemon switched on by the trusted ownership seam it
- * answers as Electron main's own `core.operation.*` adapter does over the
- * same ledger.
+ * CAN-5092 S1a: the Electron route to the daemon's operation records. Since
+ * CAN-6986 L5 a production daemon holds the ledger and serves it; over the
+ * same ledger it answers as Electron main's own `core.operation.*` adapter
+ * did.
  */
 
 const posix = process.platform === 'win32' ? describe.skip : describe;
@@ -250,7 +249,9 @@ async function electronResults(
   seed: ReturnType<typeof seedLedger>,
 ): Promise<{ results: Record<string, Settled>; events: number }> {
   // Electron main's own path helper, under the same data root.
-  const adapter = createCoreOperationAdapter();
+  const adapter = createCoreOperationAdapter({
+    ledgerPath: getOperationLedgerPath,
+  });
   const context = {
     requestId: 'electron',
     caller: CALLER,
@@ -349,27 +350,19 @@ posix('Electron route to daemon operation records (CAN-5092 S1a)', () => {
     expect(existsSync(join(dataRoot, 'operations'))).toBe(false);
   });
 
-  it('refuses locally against a production daemon, with no fallback', async () => {
+  it('is served by a production daemon, which holds the ledger once its row names the daemon (CAN-6986 L5)', async () => {
     const connected = await startDaemon(false);
     const route = createDaemonOperationRoute({ client: () => connected });
-    const local: unknown = expect.stringMatching(
-      /is not available on this connection/,
-    );
-    for (const call of [
-      (): Promise<unknown> => route.get({ operationId: 'any' }),
-      (): Promise<unknown> => route.list({}),
-      (): Promise<unknown> =>
-        route.cancel({ operationId: 'any', reason: 'test' }),
-      (): Promise<unknown> => route.events({ cursor: null }),
-    ])
-      await expect(call()).rejects.toMatchObject({
-        name: 'CanopyClientError',
-        payload: {
-          kind: 'capability_unavailable',
-          message: local,
-        },
-      });
-    expect(existsSync(join(dataRoot, 'operations'))).toBe(false);
+    await expect(route.get({ operationId: 'any' })).rejects.toMatchObject({
+      name: 'CanopyClientError',
+      payload: { kind: 'not_found', code: 'core.operation.notFound' },
+    });
+    await expect(route.list({})).resolves.toMatchObject({ items: [] });
+    await expect(
+      route.cancel({ operationId: 'any', reason: 'test' }),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.operation.notFound' },
+    });
   });
 
   it("answers as Electron main's adapter over the same ledger", async () => {

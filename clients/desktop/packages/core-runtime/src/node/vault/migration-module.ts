@@ -63,6 +63,8 @@ export interface ResumableMigrationModule extends Pick<
   MigrationSessionRegistry,
   'decline' | 'reportAmbiguity' | 'endChannel' | 'close' | 'get'
 > {
+  /** The one slot this module serves on this host, or null. */
+  readonly slot: string | null;
   issue(channel: object, slot: string): Promise<MigrationIssueResult>;
   preflightImport(
     sessionId: string,
@@ -294,6 +296,7 @@ export function createResumableMigrationModule(
   }
 
   return {
+    slot: served?.id ?? null,
     async issue(channel: object, slot: string): Promise<MigrationIssueResult> {
       if (busy) return { issued: false, reason: 'slot-busy' };
       if (closed) return { issued: false, reason: 'closed' };

@@ -99,6 +99,13 @@ export interface TunnelDialerOptions {
   budget?: TunnelBudget;
   limits?: Partial<TunnelDialerLimits>;
   deps?: Partial<TunnelDialerDeps>;
+  /**
+   * Whether `port` is an HTML file server (CAN-8743) this controller started
+   * (`own`), another controller's (`other`), or neither. Canopy's listeners
+   * are refused; its own HTML file servers are the one exception, and only
+   * for the controller that started them.
+   */
+  htmlServerPort?(port: number): 'own' | 'other' | null;
 }
 
 /**
@@ -334,6 +341,8 @@ export class TunnelDialer {
     if (request.class !== 'loopback') throw new Refused('policy', 'lan-class');
     if (this.deps.isReservedPort(request.port))
       throw new Refused('policy', 'reserved-port');
+    if (this.options.htmlServerPort?.(request.port) === 'other')
+      throw new Refused('policy', 'canopy-listener');
   }
 
   private async dial(
@@ -371,7 +380,13 @@ export class TunnelDialer {
       // A socket without its addresses has already closed.
       if (connection === null)
         throw new Refused('unreachable', 'connect-failed');
-      await this.checkOwner(connection, signal, stopped, slot);
+      // The controller's own HTML file server, at 127.0.0.1 where it binds,
+      // is the one Canopy listener it may reach; any other is refused.
+      if (
+        this.options.htmlServerPort?.(request.port) !== 'own' ||
+        connection.address !== '127.0.0.1'
+      )
+        await this.checkOwner(connection, signal, stopped, slot);
       // The listener may have reset the connection meanwhile.
       if (socket.destroyed) throw new Refused('unreachable', 'connect-failed');
       // Anything may have changed while the dial and lookup ran, including

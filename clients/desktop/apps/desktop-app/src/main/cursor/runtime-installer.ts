@@ -12,7 +12,7 @@ import {
 import { basename, join, posix } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { type Parser, t, x } from 'tar';
+import { t, x } from 'tar';
 import { hashCursorRuntime } from './runtime-hash';
 import {
   MAX_RUNTIME_ENTRIES,
@@ -309,41 +309,41 @@ export class CursorRuntimeInstaller {
       let entries = 0;
       let size = 0;
       const paths = new Set<string>();
-      // tar's parsers expose abort() but no destroy(): the pipeline signal
-      // stops the read, and the abort listener stops the parser itself.
-      await this.stream(
-        archive,
-        t({
-          strict: true,
-          onReadEntry(entry): void {
-            const name = entry.path.replace(/\/$/, '');
-            size += entry.size;
-            if (
-              ++entries > MAX_FILES ||
-              size > MAX_UNPACKED_BYTES ||
-              !['File', 'Directory'].includes(entry.type) ||
-              !(name === ARCHIVE_ROOT || name.startsWith(`${ARCHIVE_ROOT}/`)) ||
-              name.includes('\\') ||
-              name.split('/').includes('..') ||
-              posix.normalize(name) !== name ||
-              paths.has(name)
-            )
-              invalid = true;
-            paths.add(name);
-          },
-        }),
-        signal,
-      );
+      // Each pass reads the archive through a stream that the signal stops;
+      // tar settles only after the entries in work finish, so cleanup never
+      // races it.
+      await t({
+        input: createReadStream(archive, { signal }),
+        strict: true,
+        onEntry(entry): void {
+          const name = entry.path.replace(/\/$/, '');
+          size += entry.size;
+          if (
+            ++entries > MAX_FILES ||
+            size > MAX_UNPACKED_BYTES ||
+            !['File', 'Directory'].includes(entry.type) ||
+            !(name === ARCHIVE_ROOT || name.startsWith(`${ARCHIVE_ROOT}/`)) ||
+            name.includes('\\') ||
+            name.split('/').includes('..') ||
+            posix.normalize(name) !== name ||
+            paths.has(name)
+          )
+            invalid = true;
+          paths.add(name);
+        },
+      });
       if (invalid) throw new Error('Cursor archive contains invalid entries.');
       signal.throwIfAborted();
       progress('installing');
       await mkdir(unpacked, { mode: 0o700 });
       // Download digest and entry topology are checked before extracting any entry.
-      await this.stream(
-        archive,
-        x({ cwd: unpacked, strip: 1, strict: true, noChmod: false }),
-        signal,
-      );
+      await x({
+        input: createReadStream(archive, { signal }),
+        cwd: unpacked,
+        strip: 1,
+        strict: true,
+        chmod: true,
+      });
       return await this.promote(unpacked, stage, signal);
     } finally {
       // Entries already handed to the filesystem may still be flushing after
@@ -391,36 +391,6 @@ export class CursorRuntimeInstaller {
     if (replaced) await rm(backup, { recursive: true, force: true });
     await this.pruneObsolete(stage);
     return this.launch;
-  }
-
-  /**
-   * Drive a tar parser from the archive file. The pipeline signal destroys the
-   * read stream, and because tar parsers offer abort() rather than destroy(),
-   * the same signal aborts the parser so no further entries are written. The
-   * parser is awaited to settle before returning so cleanup never races it.
-   */
-  private async stream(
-    archive: string,
-    parser: Parser,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const settled = new Promise<void>((resolve) => {
-      for (const event of ['end', 'finish', 'close', 'error', 'abort'])
-        parser.once(event, () => resolve());
-    });
-    const stop = (): void => {
-      parser.abort(new Error('Cursor setup stopped.'));
-    };
-    signal.addEventListener('abort', stop, { once: true });
-    try {
-      await pipeline(createReadStream(archive), parser, { signal });
-    } finally {
-      signal.removeEventListener('abort', stop);
-      await Promise.race([
-        settled,
-        new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
-      ]);
-    }
   }
 
   /** Reclaim stage directories orphaned by an earlier crash or cancel. */

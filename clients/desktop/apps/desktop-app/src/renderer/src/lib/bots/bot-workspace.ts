@@ -14,7 +14,6 @@ import type {
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
-  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotId,
   type BotId,
@@ -30,22 +29,6 @@ import {
 export function customBotIdForProject(projectId: string): BotId | null {
   const botId = botIdForProjectId(projectId);
   return botId === null || botId === APP_ADVISOR_BOT_ID ? null : botId;
-}
-
-/**
- * Whether a person can start a new chat tab in a scope. A Bot's Primary
- * scope, the Orchestrator's included (BOTS-20 slice 2), holds only its
- * Primary chat, and main refuses any other new tab there
- * (`assertBotChatScope`, CAN-7400 F2), so its tab strip offers no New Chat.
- * Every Bot's Tasks and every other project admit one.
- */
-export function botScopeAdmitsNewChats(
-  projectId: string,
-  worktreeId: string,
-): boolean {
-  return !(
-    worktreeId === BOT_PRIMARY_SCOPE_ID && botIdForProjectId(projectId) !== null
-  );
 }
 
 /**

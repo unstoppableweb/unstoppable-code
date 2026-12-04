@@ -61,6 +61,10 @@ export const CHAT_PLAN_SEND_FAILED_TITLE = 'Plan not sent';
 export const CHAT_MESSAGE_SEND_FAILED_TITLE = 'Message not sent';
 /** A tracked plan whose proposal couldn't be recorded. */
 export const CHAT_PLAN_SAVE_FAILED_TITLE = 'Plan not saved';
+/** A paired chat's plan approval that changed nothing on that computer. */
+export const CHAT_PLAN_APPROVE_FAILED_TITLE = 'Plan not approved';
+/** A paired chat's plan approved there, whose work didn't start. */
+export const CHAT_PLAN_START_FAILED_TITLE = 'Work not started';
 
 /**
  * Shown when a cloud change's answer never came, so it may have landed: the

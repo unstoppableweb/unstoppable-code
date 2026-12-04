@@ -278,6 +278,19 @@ export const USAGE_LIMIT_RESUME_COPY = {
     "Couldn't confirm that your limit has reset. If it has, send a message to continue.",
   /** The same chats' Resume once the account is clear (CAN-8413). */
   resetPassed: 'Your limit has reset. Send a message to continue.',
+  /**
+   * The same chats' notice when it offers no Resume and no reset is known
+   * (CAN-8555), such as in the Claude Code interface: nothing resumes them.
+   */
+  sendToContinue: 'Send a message after your limit resets to continue.',
+  /**
+   * The guidance of a notice that offers no Resume in these chats
+   * (CAN-8555): the reset when known, else the step.
+   */
+  noResumeGuidance: (timeLabel: string | null): string =>
+    timeLabel !== null
+      ? USAGE_LIMIT_RESUME_COPY.sendAfterReset(timeLabel)
+      : USAGE_LIMIT_RESUME_COPY.sendToContinue,
   /** Usage for the interrupted account can't be read, so nothing waits. */
   unreadable: (providerName: string): string =>
     `Couldn't check ${providerName}'s usage, so this chat won't resume by itself. Switch provider to keep going.`,

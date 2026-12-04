@@ -2,7 +2,10 @@ import {
   PERSON_WORKFLOW_ACTOR,
   type WorkflowProvenanceAuthor,
 } from '@canopy/protocol/pipelines';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  remoteBridgeCommitGuard,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
 import { app } from 'electron';
 import { createHash } from 'node:crypto';
 import { automationShareContentKey } from '@canopy/desktop-shared/lib/automation-sharing';
@@ -119,6 +122,11 @@ import {
   PipelineScheduleDestinationSchema,
 } from '@canopy/protocol/canopy-core';
 import { z } from 'zod';
+import {
+  ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS,
+  type ArchiveScheduleTarget,
+  type ArchiveScheduleImpact,
+} from '@canopy/protocol/automations';
 
 /** A move's confirmed models, with the preflight they were chosen for. */
 const MoveModelsSchema = z.strictObject({
@@ -661,6 +669,30 @@ export function registerAutomationsHandlers(
   >(IPC_CHANNELS.automationsList, async (_event, request) =>
     // CAN-7409: only the windows' list names who added each schedule.
     service.withAddedBy(await listAutomationsForCaller(request)),
+  );
+
+  registerIpcHandler<[ArchiveScheduleTarget], ArchiveScheduleImpact[]>(
+    IPC_CHANNELS.automationsListArchiveImpact,
+    async (event, request) => {
+      const target = z
+        .strictObject({
+          projectId: z.string().min(1),
+          worktreeId: z.string().min(1),
+          chatIds: z
+            .array(z.string().min(1))
+            .max(ARCHIVE_SCHEDULE_IMPACT_MAX_CHAT_IDS)
+            .optional(),
+        })
+        .parse(request);
+      validateId(target.projectId, 'project id');
+      validateId(target.worktreeId, 'task id');
+      for (const chatId of target.chatIds ?? []) validateId(chatId, 'chat id');
+      const stillAuthorized = remoteBridgeCommitGuard(event.sender);
+      const schedules = await service.listArchiveImpact(target);
+      if (stillAuthorized?.() === false)
+        throw new Error('Remote Control authorization ended.');
+      return schedules;
+    },
   );
 
   registerIpcHandler<

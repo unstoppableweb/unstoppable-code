@@ -2,22 +2,27 @@
 // Hook primitives and helpers — mirrors the scripts pattern but trigger-based.
 // ---------------------------------------------------------------------------
 
-import type { AgentModelConfig, ChatTabPluginSelections } from './types';
-import {
-  normalizeConfiguredPrompt,
-  type ConfiguredPromptReference,
-} from '@canopy/protocol/configured-prompt-references';
-import {
-  APPROVAL_MODES,
-  type ApprovalMode,
-} from '@canopy/execution-engine/types/approvals';
+import type {
+  CommandHookAction,
+  ChatHookAction,
+  PipelineHookSource,
+  PipelineHookAction,
+  HookAction,
+  HookValue,
+  HookOverrides,
+  HookInputMap,
+} from '@canopy/core-runtime/node/workspace/workspace-config-types';
+import type { AgentModelConfig } from './types';
+import { normalizeConfiguredPrompt } from '@canopy/protocol/configured-prompt-references';
+import { APPROVAL_MODES } from '@canopy/execution-engine/types/approvals';
 import {
   isChatTabPluginSelections,
   normalizePluginSelections,
 } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import type { ChatModel } from '@canopy/execution-engine/types/chat-models';
+
+// The daemon fills the shared manifest normalizer's port from this module (CAN-8809).
+export { isChatTabPluginSelections, normalizePluginSelections };
 import { isThinkingLevel } from '@canopy/execution-engine/thinking';
-import type { ThinkingLevel } from '@canopy/execution-engine/types/thinking';
 import {
   codexSpeedFastMode,
   isCodexSpeed,
@@ -36,10 +41,7 @@ import {
 } from './lib/scoped-config-utils';
 import { BRAND } from '@canopy/brand/current';
 import { brandEnvCandidates } from '@canopy/execution-engine/brand/env';
-import {
-  normalizeCommandShellDefinition,
-  type CommandShellDefinition,
-} from './scripts';
+import { normalizeCommandShellDefinition } from './scripts';
 import {
   HOOK_TRIGGER_DISPLAY_LABELS,
   hookTriggerIndex,
@@ -52,137 +54,16 @@ import {
 export type { HookTriggerName };
 export { isHookTriggerName };
 
-export interface CommandHookAction {
-  type: 'command';
-  command: string;
-  shell?: CommandShellDefinition;
-  /** Back this command with a writable workspace terminal. */
-  interactive?: true;
-}
-
-export interface ChatHookAction {
-  type: 'chat';
-  prompt: string;
-  /** Machine-local owner binding captured when the hook is enabled. */
-  executionContext?: string;
-  /** Machine-local binding stub; never executable or written to canopy.json. */
-  localExecutionContextOverlay?: boolean;
-  promptReferences?: ConfiguredPromptReference[];
-  planMode?: boolean;
-  /**
-   * Marks the compact, machine-local copy retained during source-control
-   * conversion solely to overlay runtime plugin selections onto a matching
-   * source-controlled action. Never written to canopy.json.
-   */
-  localPluginSelectionOverlay?: boolean;
-  /**
-   * Stable identity for the source-controlled chat action that this local
-   * selection overlay augments. Never written to canopy.json.
-   */
-  localPluginSelectionOverlayKey?: string;
-  model?: ChatModel;
-  /**
-   * Chat model tuning. `speed` supports all three Codex speeds; an absent
-   * speed (and absent legacy boolean) inherits the resolved default.
-   */
-  modelConfig?: AgentModelConfig;
-  /** @deprecated Read only; normalized to modelConfig.thinkingLevel. */
-  thinking?: ThinkingLevel;
-  /** @deprecated Read only; legacy alias read after modelConfig.speed/fastMode. */
-  codexFastMode?: boolean;
-  /**
-   * Approval mode for the chat launched by this hook. Absent falls back to
-   * the worktree's resolved default approval mode.
-   */
-  approvalMode?: ApprovalMode;
-  'if-command'?: string;
-  /**
-   * Optional list of portable plugin refs to inject into the chat created
-   * by this hook. Only shareable skill and plugin refs are allowed; bundle
-   * refs are rejected by the strict `canopy.json` parser because
-   * `canopy.json` is source-controlled and portable.
-   */
-  plugins?: ShareablePluginRef[];
-  /**
-   * Full runtime selections for locally persisted hooks. Source-controlled
-   * `canopy.json` rejects this field because Collections, installed sources,
-   * and MCP configs may resolve machine-local credentials. Use the portable
-   * `plugins` list in `canopy.json` instead.
-   */
-  pluginSelections?: ChatTabPluginSelections;
-  /**
-   * When `true`, this chat hook may run concurrently with other active chats
-   * in the same worktree. When absent or `false`, the hook chat defers
-   * (queues) until existing chat turns for that worktree finish. Only the
-   * literal `true` value is persisted; absent and `false` values are omitted
-   * from normalized JSON so unchecked UI saves do not churn `canopy.json`.
-   */
-  allowChatConcurrency?: boolean;
-  /**
-   * When `true`, the chat created by this hook is automatically archived as
-   * soon as its agent turn finishes (it may be archived in an unread state).
-   * When absent or `false`, the hook chat behaves like any other chat. Only the
-   * literal `true` value is persisted; absent and `false` values are omitted
-   * from normalized JSON so unchecked UI saves do not churn `canopy.json`.
-   */
-  autoArchive?: boolean;
-}
-
-export type PipelineHookSource = 'bundled' | 'local' | 'project' | 'curated';
-
-export interface PipelineHookAction {
-  executionContext?: string;
-  /** Machine-local binding stub; never executable or written to canopy.json. */
-  localExecutionContextOverlay?: boolean;
-  type: 'pipeline';
-  /**
-   * Identifies which pipeline registry to look the action up against.
-   * - `bundled`: `id` references a bundled or stored pipeline id.
-   * - `curated`: `id` is the canonical `curated:<key>` catalog identity.
-   * - `local`: `id` references a user-created local pipeline id (maps to
-   *   `PipelineInfo.source === "user"` internally).
-   * - `project`: `id` is a relative YAML path under the target repo's
-   *   `.canopy/pipelines/` directory (e.g. `"review.yaml"` or
-   *   `"ci/review.yaml"`). At execution time the relative path is converted
-   *   to a `pipelineId` via `getProjectPipelineId(relativePath)`.
-   */
-  source: PipelineHookSource;
-  id: string;
-  /**
-   * Optional pipeline inputs. Keys must be non-empty strings; values must be
-   * strings and support `{{CANOPY_...}}` interpolation with the same set of
-   * supported variables as chat prompts (see `interpolateHookTemplate`).
-   */
-  inputs?: Record<string, string>;
-  /**
-   * Pipeline hooks keep the legacy boolean authoring surface. `speed` is only
-   * ever retained for an `ultrafast` request read from shared/persisted data,
-   * so it is never dropped or downgraded: {@link pipelineHookUnsupportedSpeedError}
-   * rejects it before any pipeline side effect.
-   */
-  modelConfig?: Pick<AgentModelConfig, 'speed' | 'fastMode'>;
-  /** @deprecated Read only; normalized to modelConfig.fastMode. */
-  codexFastMode?: boolean;
-  /**
-   * When `true`, this pipeline hook may run concurrently with other active
-   * pipeline executions. When absent or `false`, the hook pipeline defers
-   * (queues) until all active pipeline executions finish. Only the literal
-   * `true` value is persisted; absent and `false` values are omitted from
-   * normalized JSON so unchecked UI saves do not churn `canopy.json`.
-   */
-  allowPipelineConcurrency?: boolean;
-}
-
-export type HookAction =
-  | CommandHookAction
-  | ChatHookAction
-  | PipelineHookAction;
-
-export type HookValue = HookAction[] | null;
-
-export type HookOverrides = Record<string, HookValue>;
-
-export type HookInputMap = Record<string, HookAction[] | null | undefined>;
+export type {
+  CommandHookAction,
+  ChatHookAction,
+  PipelineHookSource,
+  PipelineHookAction,
+  HookAction,
+  HookValue,
+  HookOverrides,
+  HookInputMap,
+} from '@canopy/core-runtime/node/workspace/workspace-config-types';
 
 export type HookScope = 'project' | 'workspace-root' | 'workspace-repo';
 

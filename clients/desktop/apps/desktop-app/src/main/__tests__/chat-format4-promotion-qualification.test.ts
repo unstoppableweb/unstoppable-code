@@ -23,8 +23,8 @@ import {
   promoteToFormat4Journal,
 } from '../lib/chat-delta-journal/writer';
 import type { DeltaJournalBoundary } from '../lib/chat-delta-journal/writer';
-import * as writerModule from '../lib/chat-delta-journal/writer';
-import * as journalReader from '../lib/chat-delta-journal/replay';
+import * as writerModule from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
+import * as journalReader from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/replay';
 import {
   parseStreamCatalog,
   streamCatalogPath,

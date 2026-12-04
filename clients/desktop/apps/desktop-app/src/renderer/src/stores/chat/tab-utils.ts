@@ -49,6 +49,11 @@ import {
 import { isClaudeTerminalEligibleChatTab } from '@/lib/chat-provider';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import { draftHasContent } from '@/lib/chat-draft-content';
+import {
+  usageLimitNoticeEnds,
+  type UsageLimitNoticeEnd,
+  type UsageLimitNoticeIdentity,
+} from '@/lib/usageLimitResumePlan';
 import { codexSpeedFields, retainedCodexSpeedFields } from './codex-speed';
 import type {
   ChatMessage,
@@ -489,6 +494,19 @@ export function clearUsageLimitBannerForNewUserMessage(
   // re-emits the runtime signal, so a premature clear only ever costs one
   // render, while never clearing would strand the banner forever.
   if (!preserveCreditWarning) delete nextTab.aiCreditsNoBillingSource;
+  return nextTab;
+}
+
+/** The no-billing-source half of {@link clearUsageLimitBannerForNewUserMessage}. */
+function clearNoBillingSourceForNewUserMessage(
+  tab: ChatTab,
+  preserveCreditWarning: boolean,
+): ChatTab {
+  if (preserveCreditWarning || tab.aiCreditsNoBillingSource === undefined) {
+    return tab;
+  }
+  const nextTab: ChatTab = { ...tab };
+  delete nextTab.aiCreditsNoBillingSource;
   return nextTab;
 }
 
@@ -1020,19 +1038,34 @@ export function cloneFileTabForPathRewrite(
   };
 }
 
+/**
+ * Clears a chat's usage-limit notice, in the banner store and on its loaded
+ * tab, when `end` names it (CAN-8555 I3): the one place a notice is cleared.
+ * A notice `end` doesn't name, such as the started turn's own newer limit,
+ * stays. The store's notice and the tab's saved notice are each decided by
+ * their own interruption: a window can show no notice, or an older one,
+ * while the tab holds the started turn's own limit. The no-billing-source
+ * signal clears on every started turn.
+ */
 export function clearUsageLimitBannerForDispatchedUserMessage(
   projectId: string,
   worktreeId: string,
   chatId: string,
   set: Parameters<StateCreator<ChatState>>[0],
+  end: UsageLimitNoticeEnd,
 ): void {
   const key = `${projectId}/${worktreeId}`;
   const bannerTarget = { projectId, worktreeId, chatId };
   const bannerKey = chatBannerKey(bannerTarget);
   const bannerStoreState = useAiCreditsBannerStore.getState();
+  const endsNotice = usageLimitNoticeEnds(
+    bannerStoreState.usageLimitByChat[bannerKey],
+    end,
+  );
   if (
-    bannerStoreState.usageLimitByChat[bannerKey] !== undefined ||
-    bannerStoreState.dismissedUsageLimitKeyByChat[bannerKey] !== undefined
+    endsNotice &&
+    (bannerStoreState.usageLimitByChat[bannerKey] !== undefined ||
+      bannerStoreState.dismissedUsageLimitKeyByChat[bannerKey] !== undefined)
   ) {
     bannerStoreState.clearUsageLimitForChat(bannerTarget);
   }
@@ -1053,10 +1086,22 @@ export function clearUsageLimitBannerForDispatchedUserMessage(
     let changed = false;
     const tabs = currentWc.tabs.map((tab) => {
       if (tab.id !== chatId) return tab;
-      const nextTab = clearUsageLimitBannerForNewUserMessage(
-        tab,
-        usesCommittedChatState,
-      );
+      const saved = tab.llmProviderUsageLimitBanner;
+      const endsSavedNotice =
+        saved === undefined
+          ? endsNotice
+          : usageLimitNoticeEnds(
+              {
+                provider: saved.provider,
+                ...(saved.interruptedTurnId === undefined
+                  ? {}
+                  : { interruptedTurnId: saved.interruptedTurnId }),
+              },
+              end,
+            );
+      const nextTab = endsSavedNotice
+        ? clearUsageLimitBannerForNewUserMessage(tab, usesCommittedChatState)
+        : clearNoBillingSourceForNewUserMessage(tab, usesCommittedChatState);
       if (nextTab !== tab) {
         changed = true;
       }
@@ -1076,11 +1121,18 @@ export function clearUsageLimitBannerForDispatchedUserMessage(
  */
 export function clearResumedChatUsageLimitBanner(
   target: ChatBannerTarget,
+  /**
+   * The notice the resume answered, read before it awaited (`undefined` when
+   * none showed): only that notice is cleared, so a newer interruption's
+   * notice stays (CAN-8555 I3).
+   */
+  answered: UsageLimitNoticeIdentity | undefined,
 ): void {
   clearUsageLimitBannerForDispatchedUserMessage(
     target.projectId,
     target.worktreeId,
     target.chatId,
     chatStoreApi().setState,
+    { kind: 'answered', notice: answered },
   );
 }

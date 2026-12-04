@@ -86,6 +86,8 @@ export interface CopySlotFixture {
   readonly copyWriter: VaultFamilyWriter;
   /** Reads the store's entries with material, as a trusted reader would. */
   readonly repository: Pick<VaultRepository, 'list' | 'get'>;
+  /** The write path's trusted reconcile, as a reopen-and-reconcile runs it. */
+  reconcile(): void;
 }
 
 /** Copilot and a copy slot on one store, each with its own journal. */
@@ -96,11 +98,11 @@ export function copySlotFixture(
 ): CopySlotFixture {
   const keys = deriveVaultSubkeys(new Uint8Array(32).fill(53), STORE_VAULT_ID);
   const view = replayVaultStore(store, STORE_VAULT_ID);
-  let reconcile = (): void => undefined;
   const copilot = createMigrationStorage(store, keys);
   const copy = createMigrationStorage(store, keys, {
     ...slot,
-    reconcile: () => reconcile(),
+    // Runs only from prepare, after the write path below exists.
+    forgetImport: (family, key) => writes.forgetRetiredImport(family, key),
   });
   const writes = createVaultWritePath({
     store,
@@ -123,7 +125,6 @@ export function copySlotFixture(
       copilot.bindIntent(draft) ?? copy.bindIntent(draft),
     ...hooks,
   });
-  reconcile = (): void => writes.reconcile();
   return {
     keys,
     view,
@@ -132,6 +133,7 @@ export function copySlotFixture(
     copilotWriter: writes.writer('copilot-account'),
     copyWriter: writes.writer(slot.id),
     repository: storeRepository(store, keys),
+    reconcile: () => writes.reconcile(),
   };
 }
 
@@ -212,11 +214,12 @@ export function importRequest(
 }
 
 /** A fresh device key, and its device ID by Electron's rule over the SPKI form. */
-export function deviceKey(): { pkcs8: Buffer; id: string } {
+export function deviceKey(): { pkcs8: Buffer; id: string; publicKey: string } {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
   return {
     pkcs8: privateKey.export({ format: 'der', type: 'pkcs8' }),
+    publicKey: raw.toString('base64url'),
     id: createHash('sha256')
       .update(raw)
       .digest()

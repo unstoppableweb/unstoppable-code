@@ -153,6 +153,9 @@ export interface ActiveComposerView {
   deferredToolsAllowed?: boolean;
   usage?: ChatTabUsage;
   trackedPlanId?: string;
+  /** What a paired chat's card checks before offering Approve (CAN-8569). */
+  trackedPlanSource?: ChatTab['trackedPlanSource'];
+  trackedPlanReviewStatus?: ChatTab['trackedPlanReviewStatus'];
   /** Mirror of `ChatTab.latestRevisionNumber`, for the revised plan heading. */
   latestRevisionNumber?: number;
   discovery?: WorktreeDiscovery;
@@ -404,6 +407,12 @@ export function toActiveComposerView(
       : {}),
     ...(tab.usage ? { usage: tab.usage } : {}),
     ...(tab.trackedPlanId ? { trackedPlanId: tab.trackedPlanId } : {}),
+    ...(tab.trackedPlanSource
+      ? { trackedPlanSource: tab.trackedPlanSource }
+      : {}),
+    ...(tab.trackedPlanReviewStatus
+      ? { trackedPlanReviewStatus: tab.trackedPlanReviewStatus }
+      : {}),
     ...(tab.latestRevisionNumber !== undefined
       ? { latestRevisionNumber: tab.latestRevisionNumber }
       : {}),

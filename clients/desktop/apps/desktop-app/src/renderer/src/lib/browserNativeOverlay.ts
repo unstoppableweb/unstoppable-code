@@ -49,6 +49,18 @@ export const BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE =
   'data-browser-native-view-available';
 
 /**
+ * Marks (`"true"`) an area where a native view other than a Browser page
+ * paints over this page: the docked Orchestrator page. The above-browser
+ * mirror treats it as a page: it draws marked elements (tooltips) over it,
+ * and, while the area's owner publishes it covered and not yet frozen
+ * ({@link publishNativePageAreaState}), the overlays covering it too, so
+ * nothing is cut off at its edge. The notification corner does not lift its
+ * toasts over it.
+ */
+export const ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE =
+  'data-above-browser-native-page';
+
+/**
  * `"true"` on a Browser page area while an overlay covers it. Set by the
  * pane's own overlay check, in the frame it runs in.
  */
@@ -96,6 +108,29 @@ export const BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE =
  */
 export const BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT =
   'canopy:browser-native-view-cover-changed';
+
+const NATIVE_PAGE_AREA_STATE_ATTRIBUTES = {
+  covered: BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE,
+  frozen: BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE,
+} as const;
+
+/**
+ * Publishes a native page area's covered or frozen state at once (not
+ * through React), and tells the above-browser mirror, which then answers in
+ * this same frame: an overlay over a covered page that is not frozen yet is
+ * drawn over the live page until the page's still frame stands in for it.
+ */
+export function publishNativePageAreaState(
+  area: Element,
+  state: keyof typeof NATIVE_PAGE_AREA_STATE_ATTRIBUTES,
+  on: boolean,
+): void {
+  const attribute = NATIVE_PAGE_AREA_STATE_ATTRIBUTES[state];
+  const value = on ? 'true' : 'false';
+  if (area.getAttribute(attribute) === value) return;
+  area.setAttribute(attribute, value);
+  window.dispatchEvent(new Event(BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT));
+}
 
 const HIDDEN_ATTRIBUTE_SELECTOR = '[hidden], [inert], [aria-hidden="true"]';
 
@@ -333,6 +368,7 @@ const OVERLAY_OBSERVED_ATTRIBUTES = [
   'class',
   BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE,
+  ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
   'hidden',
   'role',
   'style',
@@ -347,6 +383,7 @@ const OVERLAY_TOPOLOGY_SELECTOR = [
   BROWSER_NATIVE_VIEW_OVERLAY_MARKER_SELECTOR,
   ABOVE_BROWSER_SELECTOR,
   `[${BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE}]`,
+  `[${ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}]`,
 ].join(', ');
 
 /** A class or style value that put an element on a floating layer. */

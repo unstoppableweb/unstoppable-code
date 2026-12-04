@@ -17,6 +17,7 @@ import { blockedPersistenceKeys } from './persistence';
 import { chatStoreApi } from './store-ref';
 import { chatBackendFor } from './backend';
 import { isCloudTaskDeleted } from './web-core/task-deletions';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 export function mergeHydratedWorktreeChatState(
   hydratedState: WorktreeChatState,
@@ -369,6 +370,21 @@ export function clearWorktreeHydrationState(key: string): void {
   pendingHydrationEvents.delete(key);
   replayingHydrationKeys.delete(key);
 }
+
+// A torn-down paired computer's pushes held for its load, and its load
+// marks, go with its chats (CAN-8307).
+registerPairedTeardown('chat hydration', (drops) => {
+  const keys = new Set([
+    ...loadingKeys,
+    ...hydratedKeys,
+    ...revisionedSetupPendingKeys,
+    ...speculativeHydrationKeys,
+    ...hydrationLastTouchedAt.keys(),
+    ...pendingHydrationEvents.keys(),
+    ...replayingHydrationKeys,
+  ]);
+  for (const key of keys) if (drops(key)) clearWorktreeHydrationState(key);
+});
 
 export interface IdleWorktreeChatCandidate {
   key: string;

@@ -5,6 +5,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
 /** One tab of a {@link TabBar}. */
 export interface TabBarItem<T extends string> {
@@ -23,6 +24,12 @@ export interface TabBarItem<T extends string> {
   readonly tabId?: string;
   /** The panel this tab shows, when each tab has its own panel. */
   readonly panelId?: string;
+  /**
+   * `mask` hides a private label (a page title) in session replay and click
+   * autocapture. The mask goes on the tab button, whose text autocapture
+   * records; replay still shows the button.
+   */
+  readonly replay?: 'mask';
 }
 
 /** How the user picked a tab. */
@@ -233,13 +240,13 @@ export function TabBar<T extends string>({
             tabIndex={item.id === tabbableId ? 0 : -1}
             onClick={(): void => onChange(item.id, 'pointer')}
             onKeyDown={onKeyDown}
-            className={tabClassName(
+            className={`${tabClassName(
               orientation,
               density,
               scrollable,
               selected,
               item.tone === 'destructive',
-            )}
+            )}${item.replay === 'mask' ? ` ${REPLAY_MASK_CLASS}` : ''}`}
           >
             {item.icon}
             <span>{item.label}</span>

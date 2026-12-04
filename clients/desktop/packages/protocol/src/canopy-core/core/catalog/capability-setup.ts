@@ -178,6 +178,16 @@ export const CapabilitySetupConnectorItemSchema = z
     /** `needsSignIn` when it must be connected again. */
     status: z.enum(['pending', 'connected', 'needsSignIn', 'disconnected']),
     /**
+     * Who signed this connection in, for "Connected by". Returned on reads
+     * (null when never connected, unavailable, or user deleted); omitted from
+     * persisted mutation outcomes and servers that predate it.
+     */
+    connectedBy: z
+      .object({ name: z.string().max(CAPABILITY_SETUP_NAME_MAX_LENGTH) })
+      .catchall(CanopyJsonValueSchema)
+      .nullable()
+      .optional(),
+    /**
      * False when the connection was deleted or is no longer the
      * organization's. An unavailable connection loads nowhere; it stays listed
      * so an admin can remove it.
@@ -193,6 +203,107 @@ const ConnectorItemListSchema = z
   .array(CapabilitySetupConnectorItemSchema)
   .max(CAPABILITY_SETUP_ITEM_LIMIT * 4);
 
+// ---------------------------------------------------------------------------
+// Recommended connectors (CAN-8460): catalog servers each member connects
+// with their own account. A recommendation names a server by its catalog key
+// (`CuratedMcpServer.key`, equal to `McpConnection.serverKey`), never a
+// connection, and grants or loads nothing: a member turns it on through their
+// own project selection. Kept apart from items and shared connections, in
+// columns of their own (`recommended_connector_items` on the organization's
+// defaults, `recommended_connector_setup` on the project), so a reader or
+// writer from before them never sees or drops them.
+// ---------------------------------------------------------------------------
+
+/** The longest catalog server key (`CuratedMcpServer.key`). */
+export const CAPABILITY_SETUP_SERVER_KEY_MAX_LENGTH = 64;
+/** The longest recommended connector name a reader is given (the catalog's). */
+export const CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH = 96;
+/** The longest recommended connector logo URL a reader is given. */
+export const CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH = 512;
+/**
+ * The most recommended connectors one list holds: the organization's
+ * defaults, a project's additions or a project's switched-off defaults.
+ * Readers from before recommendations accept the whole `recommendedConnectors`
+ * block only as bounded JSON (32,768 characters), so the lists stay small
+ * enough that a project's block at its largest always fits.
+ */
+export const CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT = 10;
+
+/** A recommended connector: a catalog server by its key. */
+export const CapabilitySetupRecommendedConnectorRefSchema = z.strictObject({
+  kind: z.literal('recommendedConnector'),
+  // No control characters: PostgreSQL JSONB refuses NUL, so a malformed key
+  // is an invalid argument rather than a failed write.
+  serverKey: z
+    .string()
+    .min(1)
+    .max(CAPABILITY_SETUP_SERVER_KEY_MAX_LENGTH)
+    .refine(
+      (key) =>
+        !Array.from(key).some((character) => {
+          const code = character.charCodeAt(0);
+          return code < 0x20 || code === 0x7f;
+        }),
+      'Unexpected control character',
+    ),
+});
+export type CapabilitySetupRecommendedConnectorRef = z.output<
+  typeof CapabilitySetupRecommendedConnectorRefSchema
+>;
+
+const RecommendedConnectorRefListSchema = z
+  .array(CapabilitySetupRecommendedConnectorRefSchema)
+  .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT);
+
+/**
+ * A project's own recommended connectors, as stored
+ * (`TrackedWorkspace.recommendedConnectorSetup`) and as written.
+ */
+export const StoredProjectRecommendedConnectorSetupSchema = z.strictObject({
+  added: RecommendedConnectorRefListSchema,
+  removed: RecommendedConnectorRefListSchema,
+});
+export type StoredProjectRecommendedConnectorSetup = z.output<
+  typeof StoredProjectRecommendedConnectorSetupSchema
+>;
+
+/**
+ * The organization's recommended connectors for every project
+ * (`OrganizationCapabilityDefaults.recommendedConnectorItems`).
+ */
+export const StoredOrganizationRecommendedConnectorsSchema =
+  RecommendedConnectorRefListSchema;
+
+/** A recommended connector as a reader sees it. */
+export const CapabilitySetupRecommendedConnectorItemSchema = z
+  .object({
+    ref: CapabilitySetupRecommendedConnectorRefSchema,
+    /** The catalog server's name, else its key. */
+    name: z
+      .string()
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH),
+    logoUrl: z
+      .string()
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LOGO_URL_MAX_LENGTH)
+      .nullable(),
+    /** Whether the catalog marks the server desktop-only. */
+    desktopOnly: z.boolean(),
+    /**
+     * False when the server left the brand's catalog or can no longer be
+     * connected through the hosted sign-in. It recommends nothing; it stays
+     * listed so an admin can remove it.
+     */
+    available: z.boolean(),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CapabilitySetupRecommendedConnectorItem = z.output<
+  typeof CapabilitySetupRecommendedConnectorItemSchema
+>;
+
+const RecommendedConnectorItemListSchema = z
+  .array(CapabilitySetupRecommendedConnectorItemSchema)
+  .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT);
+
 /** An item as a reader sees it. */
 export const CapabilitySetupItemSchema = z
   .object({
@@ -202,6 +313,16 @@ export const CapabilitySetupItemSchema = z
       .string()
       .max(CAPABILITY_SETUP_DESCRIPTION_MAX_LENGTH)
       .nullable(),
+    /**
+     * Who shared this item with the organization, for "Shared by". Returned on
+     * reads (null for marketplace plugins, unavailable items, or when unknown);
+     * omitted from persisted mutation outcomes and servers that predate it.
+     */
+    sharedBy: z
+      .object({ name: z.string().max(CAPABILITY_SETUP_NAME_MAX_LENGTH) })
+      .catchall(CanopyJsonValueSchema)
+      .nullable()
+      .optional(),
     /**
      * False when the item was deleted or is no longer the organization's. An
      * unavailable item loads nowhere; it stays listed so an admin can remove
@@ -368,6 +489,49 @@ export function uniqueConnectorRefs(
   });
 }
 
+/** `refs` in order with later duplicates (by server key) dropped. */
+export function uniqueRecommendedConnectorRefs(
+  refs: readonly CapabilitySetupRecommendedConnectorRef[],
+): CapabilitySetupRecommendedConnectorRef[] {
+  const seen = new Set<string>();
+  return refs.filter((ref) => {
+    if (seen.has(ref.serverKey)) return false;
+    seen.add(ref.serverKey);
+    return true;
+  });
+}
+
+export interface ResolvedProjectRecommendedConnector {
+  readonly ref: CapabilitySetupRecommendedConnectorRef;
+  readonly source: CapabilitySetupItemSource;
+}
+
+/**
+ * The connectors recommended to a project's members, by the same rule as the
+ * other items: `added ∪ (organizationDefaults − removed)`. Organization
+ * defaults come first, in their order, then the project's additions; a server
+ * the project added is the project's even while it is also a default.
+ */
+export function resolveProjectRecommendedConnectorSet(input: {
+  readonly organizationDefaults: readonly CapabilitySetupRecommendedConnectorRef[];
+  readonly setup: StoredProjectRecommendedConnectorSetup | undefined;
+}): ResolvedProjectRecommendedConnector[] {
+  const added = uniqueRecommendedConnectorRefs(input.setup?.added ?? []);
+  const addedKeys = new Set(added.map((ref) => ref.serverKey));
+  const removedKeys = new Set(
+    (input.setup?.removed ?? []).map((ref) => ref.serverKey),
+  );
+  const inherited = uniqueRecommendedConnectorRefs(
+    input.organizationDefaults,
+  ).filter(
+    (ref) => !removedKeys.has(ref.serverKey) && !addedKeys.has(ref.serverKey),
+  );
+  return [
+    ...inherited.map((ref) => ({ ref, source: 'organization' as const })),
+    ...added.map((ref) => ({ ref, source: 'project' as const })),
+  ];
+}
+
 const SETUP_CODES = [
   'core.catalog.capabilitySetup.revisionConflict',
   'core.catalog.capabilitySetup.notFound',
@@ -404,6 +568,17 @@ export const CatalogOrganizationDefaultsGetResultSchema = z
       })
       .catchall(CanopyJsonValueSchema)
       .optional(),
+    /**
+     * The connectors recommended to every project (CAN-8460). Absent from a
+     * server from before them. The catalog servers an admin can recommend are
+     * not listed here, so the result stays within older readers' limits.
+     */
+    recommendedConnectors: z
+      .object({
+        items: RecommendedConnectorItemListSchema,
+      })
+      .catchall(CanopyJsonValueSchema)
+      .optional(),
   })
   .catchall(CanopyJsonValueSchema);
 export type CatalogOrganizationDefaultsGetResult = z.output<
@@ -419,6 +594,11 @@ export const CatalogOrganizationDefaultsUpdateParamsSchema = z.strictObject({
   items: ItemRefListSchema,
   /** The default connections; absent leaves them unchanged. */
   connectors: ConnectorRefListSchema.optional(),
+  /**
+   * The connectors recommended to every project (CAN-8460); absent leaves
+   * them unchanged.
+   */
+  recommendedConnectors: RecommendedConnectorRefListSchema.optional(),
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
   }),
@@ -431,6 +611,10 @@ export const CatalogOrganizationDefaultsUpdateResultSchema = z
     items: ItemListSchema,
     connectors: z
       .object({ items: ConnectorItemListSchema })
+      .catchall(CanopyJsonValueSchema)
+      .optional(),
+    recommendedConnectors: z
+      .object({ items: RecommendedConnectorItemListSchema })
       .catchall(CanopyJsonValueSchema)
       .optional(),
   })
@@ -497,6 +681,39 @@ export type CatalogProjectConnectorSetup = z.output<
   typeof CatalogProjectConnectorSetupSchema
 >;
 
+/**
+ * One recommendation in force for a project: its ref and where it comes
+ * from. Its name and availability are on the matching `organizationDefaults`
+ * or `added` item, so the block is not repeated.
+ */
+export const CatalogProjectRecommendedConnectorSetupItemSchema = z
+  .object({
+    ref: CapabilitySetupRecommendedConnectorRefSchema,
+    source: CapabilitySetupItemSourceSchema,
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CatalogProjectRecommendedConnectorSetupItem = z.output<
+  typeof CatalogProjectRecommendedConnectorSetupItemSchema
+>;
+
+/** A project's recommended connectors (CAN-8460), as a reader sees them. */
+export const CatalogProjectRecommendedConnectorSetupSchema = z
+  .object({
+    organizationDefaults: RecommendedConnectorItemListSchema,
+    added: RecommendedConnectorItemListSchema,
+    removed: RecommendedConnectorRefListSchema,
+    /** What is recommended to every member of the project, with source. */
+    effective: z
+      .array(CatalogProjectRecommendedConnectorSetupItemSchema)
+      .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT * 2),
+    /** Whether the caller may change them: the setup's own `canEdit`. */
+    canEdit: z.boolean(),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CatalogProjectRecommendedConnectorSetup = z.output<
+  typeof CatalogProjectRecommendedConnectorSetupSchema
+>;
+
 export const CatalogProjectSetupGetResultSchema = z
   .object({
     projectId: ProjectIdSchema,
@@ -516,6 +733,12 @@ export const CatalogProjectSetupGetResultSchema = z
     canEdit: z.boolean(),
     /** The project's connections (CAN-6246). Absent from an older server. */
     connectors: CatalogProjectConnectorSetupSchema.optional(),
+    /**
+     * The project's recommended connectors (CAN-8460). Absent from an older
+     * server.
+     */
+    recommendedConnectors:
+      CatalogProjectRecommendedConnectorSetupSchema.optional(),
   })
   .catchall(CanopyJsonValueSchema);
 export type CatalogProjectSetupGetResult = z.output<
@@ -535,6 +758,12 @@ export const CatalogProjectSetupUpdateParamsSchema = z.strictObject({
     .max(CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT),
   /** The project's connections; absent leaves them unchanged. */
   connectors: StoredProjectConnectorSetupSchema.optional(),
+  /**
+   * The project's recommended connectors (CAN-8460); absent leaves them
+   * unchanged.
+   */
+  recommendedConnectors:
+    StoredProjectRecommendedConnectorSetupSchema.optional(),
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
   }),

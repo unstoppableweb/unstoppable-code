@@ -61,7 +61,7 @@ const answerRequestSchema = z.union([
     answer: z.literal('accept'),
     /**
      * CAN-8702: the card's "Don't ask again" checkbox, sent only with Apply.
-     * The service allows it only for a pins and sidebar change.
+     * The service allows it only for a change of one standing scope.
      */
     dontAskAgain: z.boolean().optional(),
   }),

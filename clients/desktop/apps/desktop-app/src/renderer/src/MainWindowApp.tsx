@@ -6,6 +6,7 @@ import App from './App';
 import { BotChatNamesSync } from './components/bots/BotChatNamesSync';
 import { DesktopResourceContextProvider } from './components/DesktopResourceContextProvider';
 import { RemoteAccessConnectionNotice } from './components/remote-access/RemoteAccessConnectionNotice';
+import { RemotePreviewDock } from './components/remote-control/RemotePreviewDock';
 import { mainWindowSenderOpener } from './lib/agent-sent-sender-opener';
 
 /**
@@ -30,6 +31,9 @@ export function MainWindowApp(): JSX.Element {
         </ClientBotIdentityDirectoryProvider>
       </AgentSentSenderOpenerProvider>
       <RemoteAccessConnectionNotice />
+      {/* A paired computer's preview tabs (CAN-8744), beside App, which gives
+          up their width; renders nothing in this computer's own windows. */}
+      <RemotePreviewDock />
     </DesktopResourceContextProvider>
   );
 }

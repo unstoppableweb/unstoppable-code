@@ -7,8 +7,13 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   ControlButton,
+  Dot,
   SidebarProjectsReturn,
 } from '@canopy/ui-shared/components';
+import {
+  recommendedConnectorsNeedConnecting,
+  useRecommendedConnectorCues,
+} from '../../capability/recommended-connector-cues';
 import {
   SidebarAutoDeleteProvider,
   SidebarAutoDeleteNotice,
@@ -23,6 +28,7 @@ import {
   workspaceChildUnitLabel,
 } from '@canopy/ui-shared/components';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
+import type { ArchiveScheduleImpact } from '@canopy/protocol/automations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   recordSurfacedError,
@@ -31,6 +37,7 @@ import {
 import {
   offerLifecycleJournalQuarantine,
   offerProjectDeletionDiscard,
+  useOptionalCanopyClient,
 } from '@canopy/app-state';
 
 import {
@@ -52,6 +59,7 @@ import {
 } from 'react';
 import type {
   CanopyCapabilities,
+  CanopyClient,
   WorkspaceCreateResult,
   WorktreeCreateOptions,
   WorktreeCreateResult,
@@ -105,6 +113,8 @@ import {
   Tooltip,
   useMenuRowStyle,
   useIsMobile,
+  ArchiveScheduleConfirmDialog,
+  ArchiveScheduleWarning,
 } from '@canopy/ui-shared/components';
 import {
   ArchiveBoxIcon,
@@ -194,6 +204,7 @@ import {
   useSidebarSelectionRows,
   type SidebarRowMultiSelect,
 } from './sidebar/use-sidebar-bulk';
+import { useArchiveScheduleImpact } from './sidebar/use-archive-schedule-impact';
 
 /**
  * How many chats the hoisted Chats section lists before "Show all".
@@ -211,6 +222,7 @@ import type {
   WorkspaceBranchGrouping,
   WorkspaceContextMenuSlotContext,
   WorkspaceHeaderEmphasis,
+  WorkspaceSectionSlotContext,
   WorkspacesSidebarSectionsProps,
   WorktreeActionsSlot,
   WorktreeRowSlotContext,
@@ -542,6 +554,11 @@ export interface SidebarSurfaceProps {
    * absent, and no selection bar renders.
    */
   readonly onRemoveWorktreeInBatch?: RemoveWorktreeInBatch;
+  /**
+   * The schedules a bulk removal would break, read before its confirm. Absent:
+   * the surrounding client's read, if it has one (desktop).
+   */
+  readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
   /**
    * Host facts for a batch confirm row: local work to warn about and a
    * host-only reason the worktree can't be removed right now (desktop: the
@@ -1278,7 +1295,15 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
   ) => number | undefined;
   readonly renderArchivedSection?: WorkspacesSidebarSectionsProps['renderArchivedSection'];
-  readonly renderWorkspaceLeadingRows?: WorkspacesSidebarSectionsProps['renderWorkspaceLeadingRows'];
+  /**
+   * Replaces a workspace header's leading icon, given the default icon as
+   * `fallback`: the first Bot pinned to a project shows its glyph instead
+   * (CAN-8938). Omitted, every header keeps its own icon.
+   */
+  readonly renderWorkspaceIcon?: (
+    workspaceLocalId: string,
+    fallback: ReactNode,
+  ) => ReactNode;
   readonly renderCoworkArchivedSection?: (workspaceId: string) => ReactNode;
   /**
    * Per workspace, `'more'` moves hidden worktrees out of the list and onto
@@ -1637,6 +1662,8 @@ interface SidebarNavItemRowProps {
   /** Icon only, for the narrow-width strip; the label names it instead. */
   readonly compact?: boolean;
   readonly onNavigateHref?: (href: string) => void;
+  /** Accessible name of an attention dot on the row, when it has one. */
+  readonly attention?: string;
 }
 
 /**
@@ -1661,7 +1688,18 @@ function sidebarNavItemPresentation(
   active: boolean,
   touch: boolean,
   compact: boolean,
+  /** Something there waits on the member (CAN-8460: recommended tools). */
+  attention?: string,
 ): { className: string; content: ReactNode; ariaLabel: string | undefined } {
+  const dot =
+    attention === undefined ? null : (
+      <Dot
+        tone="attention"
+        label={attention}
+        className={compact ? 'absolute right-0.5 top-0.5' : 'ml-auto'}
+        data-testid="sidebar-nav-attention"
+      />
+    );
   if (!compact) {
     return {
       className: sidebarNavRowClassName(active, touch),
@@ -1669,6 +1707,7 @@ function sidebarNavItemPresentation(
         <>
           <span className={sidebarNavIconClassName(active)}>{icon}</span>
           {label}
+          {dot}
         </>
       ),
       ariaLabel: undefined,
@@ -1676,8 +1715,15 @@ function sidebarNavItemPresentation(
   }
   return {
     className: sidebarNavIconItemClassName(active),
-    content: <span className={sidebarNavIconClassName(active)}>{icon}</span>,
-    ariaLabel: label,
+    content: (
+      <span className={`relative ${sidebarNavIconClassName(active)}`}>
+        {icon}
+        {dot}
+      </span>
+    ),
+    // The icon-only row's name carries the dot's meaning too: the dot's own
+    // label sits inside a control whose aria-label replaces it.
+    ariaLabel: attention === undefined ? label : `${label}, ${attention}`,
   };
 }
 
@@ -1778,6 +1824,7 @@ function SidebarNavItemRow({
   touch,
   compact = false,
   onNavigateHref,
+  attention,
 }: SidebarNavItemRowProps): JSX.Element | null {
   const def = navItemDef(navKey);
   if (!def || !action) return null;
@@ -1791,6 +1838,7 @@ function SidebarNavItemRow({
     action.active === true,
     touch,
     compact,
+    attention,
   );
   const href = action.href;
   if (href !== undefined) {
@@ -1838,6 +1886,14 @@ function SidebarNavItemRow({
         onClick={(): void => activateSidebarNavItem(action)}
       >
         {def.label}
+        {attention === undefined ? null : (
+          <Dot
+            tone="attention"
+            label={attention}
+            className="ml-auto"
+            data-testid="sidebar-nav-attention"
+          />
+        )}
       </SidebarNavRow>
     );
   }
@@ -2223,6 +2279,16 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   // chrome — a `navigation-only` surface has no trigger, so folding there
   // would make the folded keys unreachable.
   const navStrip = narrow && commandChrome;
+  // The member's recommendations: Customize gets an attention dot while one
+  // still needs a connection (CAN-8460 phase 05a).
+  // Only where this surface renders a Customize row (desktop's own rail
+  // reads for its row; its nested surface has none).
+  const recommendationsRead = useRecommendedConnectorCues(
+    props.navItemActions?.plugins === undefined ? null : {},
+  );
+  const recommendedNeedConnecting =
+    recommendationsRead !== null &&
+    recommendedConnectorsNeedConnecting(recommendationsRead);
   const navRegions = sidebarNavRegions(
     props.navLayout,
     navItemActions,
@@ -2422,6 +2488,66 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     pendingRetentionDays === undefined
       ? "the project's retention window"
       : `${pendingRetentionDays} ${pendingRetentionDays === 1 ? 'day' : 'days'}`;
+  // The schedules removing it would break, read from the computer that runs
+  // them, as the bulk removal reads them. Confirm waits for the read.
+  const clientArchiveImpact = useOptionalCanopyClient()?.archiveScheduleImpact;
+  const archiveImpact = props.archiveScheduleImpact ?? clientArchiveImpact;
+  const pendingDeleteImpact = useArchiveScheduleImpact(
+    archiveImpact,
+    pendingDelete?.workspaceId,
+    pendingDelete?.worktreeId,
+  );
+  const pendingDeleteCopy = (
+    target: NonNullable<typeof pendingDelete>,
+  ): { title: ReactNode; message: ReactNode; confirmLabel: string } => {
+    const copy = worktreeRemovalConfirmCopy(
+      target,
+      pendingRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
+      remoteRetentionWindow,
+    );
+    const { schedules } = pendingDeleteImpact;
+    if (schedules.length === 0) return copy;
+    const action = target.mode ?? target.presentation;
+    return {
+      ...copy,
+      message: (
+        <Stack gap="inline">
+          <p>{copy.message}</p>
+          <ArchiveScheduleWarning
+            schedules={schedules}
+            scope="task"
+            action={action}
+            onOpenWorkflow={
+              archiveImpact?.openWorkflow
+                ? (schedule): void => {
+                    setPendingDeleteStatus('idle');
+                    setPendingDelete(null);
+                    archiveImpact.openWorkflow?.(schedule);
+                  }
+                : undefined
+            }
+          />
+        </Stack>
+      ),
+      confirmLabel: `${action === 'archive' ? 'Archive' : 'Delete'} anyway`,
+    };
+  };
+  // A Work Entry's row Archive has no confirmation of its own: when an
+  // enabled schedule depends on one of its chats, it asks first. A failed
+  // read archives as before.
+  const [standaloneScheduleWarning, setStandaloneScheduleWarning] = useState<
+    readonly ArchiveScheduleImpact[] | null
+  >(null);
+  // The open warning's answer: a second row's warning replaces it, which
+  // cancels the first archive rather than leaving it waiting.
+  const standaloneScheduleSettleRef = useRef<
+    ((confirmed: boolean) => void) | null
+  >(null);
+  const settleStandaloneScheduleWarning = (confirmed: boolean): void => {
+    standaloneScheduleSettleRef.current?.(confirmed);
+    standaloneScheduleSettleRef.current = null;
+    setStandaloneScheduleWarning(null);
+  };
   const [pendingWorkspaceRemoval, setPendingWorkspaceRemoval] = useState<{
     workspaceId: string;
     name: string;
@@ -2483,6 +2609,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     setLastDataOwnerId(props.dataOwnerId);
     setOwnerGeneration((generation) => generation + 1);
     setPendingDelete(null);
+    setStandaloneScheduleWarning(null);
     setPendingWorkspaceRemoval(null);
     setWorktreeDialog(null);
     setSettingsDialog(null);
@@ -2535,6 +2662,43 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   useLayoutEffect(() => {
     generationRef.current = ownerGeneration;
   }, [ownerGeneration]);
+  // A confirmation the owner change closed answers no, so its row stops
+  // waiting on it.
+  useLayoutEffect(() => {
+    standaloneScheduleSettleRef.current?.(false);
+    standaloneScheduleSettleRef.current = null;
+  }, [ownerGeneration]);
+  const archiveStandaloneChat = props.onArchiveStandaloneChat;
+  const archiveStandaloneChatChecked: SidebarSurfaceProps['onArchiveStandaloneChat'] =
+    archiveStandaloneChat === undefined
+      ? undefined
+      : async (chat): Promise<void> => {
+          // Tied to the owner it started under: a change of owner, or the
+          // sidebar going away, drops the read and its confirmation.
+          const generation = ownerGeneration;
+          const current = (): boolean =>
+            sidebarMountedRef.current && generationRef.current === generation;
+          const entryId = chat.workEntryId;
+          if (
+            archiveImpact !== undefined &&
+            entryId !== undefined &&
+            archiveImpact.supports(chat.projectLocalId)
+          ) {
+            const schedules = await archiveImpact
+              .list({ projectId: chat.projectLocalId, worktreeId: entryId })
+              .catch((): ArchiveScheduleImpact[] => []);
+            if (!current()) return;
+            if (schedules.length > 0) {
+              const confirmed = await new Promise<boolean>((settle) => {
+                standaloneScheduleSettleRef.current?.(false);
+                standaloneScheduleSettleRef.current = settle;
+                setStandaloneScheduleWarning(schedules);
+              });
+              if (!confirmed || !current()) return;
+            }
+          }
+          await archiveStandaloneChat(chat);
+        };
   // CAN-5337: a discard confirmation's Retry runs the current owner's
   // deletion, and only for the owner that offered it.
   const deleteWorkspaceRef = useRef(props.onDeleteWorkspace);
@@ -2783,6 +2947,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     chatsListId: chatsOwner?.localId,
     ...selectionRows,
     bindings: [worktreeBulk.binding, workEntryBulk.binding],
+    ...(props.archiveScheduleImpact
+      ? { archiveScheduleImpact: props.archiveScheduleImpact }
+      : {}),
   });
   // A row queued for bulk removal is muted and inert like one the host is
   // already removing; the binding itself keeps reading the host's own signal
@@ -3134,6 +3301,25 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     }
     publishSidebarMoreWorkspaces(published);
   });
+  // A workspace header's leading glyph: the host's override (the first Bot
+  // pinned to the project, CAN-8938) over the default kind/avatar badge. The
+  // glyph is the whole icon, as on cowork rows: a tinted tile behind it would
+  // ring the 16px badge and avatar with project color.
+  const renderWorkspaceGlyph = ({
+    workspace,
+    testIdSuffix,
+  }: WorkspaceSectionSlotContext): ReactNode => {
+    const badge = (
+      <ProjectAvatarBadge
+        testIdSuffix={testIdSuffix}
+        kind={workspaceKind(workspace)}
+        temporary={workspace.temporary}
+        color={workspaceColor(workspace)}
+        avatarUrl={workspace.avatarUrl}
+      />
+    );
+    return props.renderWorkspaceIcon?.(workspace.localId, badge) ?? badge;
+  };
   const renderActions = ({
     workspace,
     worktree,
@@ -3936,7 +4122,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       ? {}
       : {
           archiveErrorFor: props.standaloneChatArchiveErrorFor,
-          onArchiveChat: props.onArchiveStandaloneChat,
+          onArchiveChat: archiveStandaloneChatChecked,
           canArchiveChat: canArchiveStandaloneChat,
         };
 
@@ -4120,22 +4306,17 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         }
         onReorderWorkspace={readOnly ? undefined : props.onReorderWorkspaces}
         onReorderWorktree={readOnly ? undefined : props.onReorderWorktrees}
-        renderWorkspaceDragHandleContent={({
-          workspace,
-          testIdSuffix,
-          collapsed,
-        }) => {
-          // The glyph is the whole icon, as on cowork rows: a tinted tile
-          // behind it would ring the 16px badge and avatar with project color.
-          const icon = (
-            <ProjectAvatarBadge
-              testIdSuffix={testIdSuffix}
-              kind={workspaceKind(workspace)}
-              temporary={workspace.temporary}
-              color={workspaceColor(workspace)}
-              avatarUrl={workspace.avatarUrl}
-            />
-          );
+        // One icon resolver for every header: the drag handle's content and
+        // the built-in badge of a header with no drag handle (hidden, shared
+        // or not sortable) both show the host's override (CAN-8938).
+        renderWorkspaceIcon={
+          props.renderWorkspaceIcon === undefined
+            ? undefined
+            : renderWorkspaceGlyph
+        }
+        renderWorkspaceDragHandleContent={(context) => {
+          const icon = renderWorkspaceGlyph(context);
+          const { testIdSuffix, collapsed } = context;
           // The hover chevron is desktop's disclosure; other hosts keep the
           // header's trailing chevron beside the name.
           return props.workspaceNameTogglesCollapse === true ? (
@@ -4281,7 +4462,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             ) : null)
         }
         renderArchivedSection={props.renderArchivedSection}
-        renderWorkspaceLeadingRows={props.renderWorkspaceLeadingRows}
         hiddenWorktreesPlacement={props.hiddenWorktreesPlacement}
         hiddenWorktreeActions={hiddenWorktreeActions}
         archivedCount={props.archivedCount}
@@ -4947,6 +5127,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           touch={touch}
           compact={navStrip}
           onNavigateHref={props.onNavigateHref}
+          {...(key === 'plugins' && recommendedNeedConnecting
+            ? { attention: 'Recommended tools to connect' }
+            : {})}
         />
       ))}
       {props.currentDestination && (
@@ -5603,13 +5786,27 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
        * changes: a confirm that calls an absent `onArchiveWorktree` closes
        * the dialog anyway, so it would report a removal that never ran. The
        * settings dialog below has always been guarded this way. */}
+      {standaloneScheduleWarning && (
+        <ArchiveScheduleConfirmDialog
+          schedules={standaloneScheduleWarning}
+          scope="task"
+          onOpenWorkflow={
+            archiveImpact?.openWorkflow
+              ? (schedule): void => {
+                  settleStandaloneScheduleWarning(false);
+                  archiveImpact.openWorkflow?.(schedule);
+                }
+              : undefined
+          }
+          onConfirm={() => settleStandaloneScheduleWarning(true)}
+          onCancel={() => settleStandaloneScheduleWarning(false)}
+        />
+      )}
       {pendingDelete && props.onArchiveWorktree && (
         <ConfirmDialog
-          {...worktreeRemovalConfirmCopy(
-            pendingDelete,
-            pendingRetentionDays ?? DEFAULT_ARCHIVE_RETENTION_DAYS,
-            remoteRetentionWindow,
-          )}
+          {...pendingDeleteCopy(pendingDelete)}
+          confirmDisabled={pendingDeleteImpact.checking}
+          focusCancel={pendingDeleteImpact.schedules.length > 0}
           destructive={
             (pendingDelete.mode ?? pendingDelete.presentation) === 'delete'
           }

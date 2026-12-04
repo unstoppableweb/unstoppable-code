@@ -2,7 +2,9 @@
  * Mobile invokes and push filters in apps/mobile/lib/device_link/** and
  * apps/mobile/lib/ui/features/device_link/computer_connect/** (provider usage,
  * Orchestrator questions and windows, and execution-indicator pushes).
- * Includes conditional workspace/worktree branches and optional runtime reads.
+ * Includes conditional workspace/worktree branches and optional runtime reads,
+ * and the native app core's scoped attachment picture read
+ * (`chat:read-attachment-preview`, PM 262).
  */
 export const MOBILE_CONTROLLER_CHANNELS = [
   'account-proxy:changed',
@@ -31,6 +33,9 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'chat:get-transcript-page',
   'chat:queue-get-snapshot',
   'chat:queue-updated',
+  // A message's attachment pictures (PM 262), scoped to the files its stored
+  // record lists. The general `file:read-preview` stays off this list.
+  'chat:read-attachment-preview',
   'chat:send-message',
   'chat:set-interest',
   'chat:set-state-scopes',
@@ -441,6 +446,7 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'auth-terminal:output',
   'auth-terminal:start',
   'auth-terminal:stop',
+  'automations:list-archive-impact',
   'auth-terminal:write',
   'bots:archive',
   'bots:archive-progress',

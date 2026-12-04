@@ -34,6 +34,19 @@ import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/nod
 // The proposal-mode writer reads its chat through chat state; one plan-mode
 // tab stands in for it.
 const mockProposalTabs: Record<string, unknown>[] = [];
+// No daemon in this test: tracked plan reads run in process.
+jest.mock('../../lib/daemon-plan-read-route', () => ({
+  listPlansInDaemon: (
+    scope: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+  getPlanInDaemon: (
+    scope: unknown,
+    planId: unknown,
+    inProcess: () => Promise<unknown>,
+  ): Promise<unknown> => inProcess(),
+}));
+
 jest.mock('../../services/chat-state-service', () => ({
   getChatStateService: (): unknown => ({
     getState: (): Promise<unknown> =>

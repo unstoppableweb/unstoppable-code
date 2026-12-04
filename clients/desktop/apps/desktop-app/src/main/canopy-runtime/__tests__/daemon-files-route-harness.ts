@@ -36,7 +36,6 @@ import {
   type WorkerFilesystemSearchResult,
 } from '@canopy/protocol/canopy-core';
 import type {
-  FileTreeDirectoryRequest,
   FileTreeRootsRequest,
   WorkspaceType,
 } from '@canopy/desktop-shared/types';
@@ -485,7 +484,7 @@ export interface RouteHarness {
     >;
     readonly directory: jest.Mock<
       ReturnType<typeof listFileTreeDirectory>,
-      [FileTreeDirectoryRequest]
+      Parameters<typeof listFileTreeDirectory>
     >;
   };
   readonly route: ReturnType<typeof createDaemonFilesRoute>;

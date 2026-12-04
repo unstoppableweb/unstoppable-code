@@ -138,6 +138,30 @@ export function publishWorkspaceRegistry(
   return true;
 }
 
+/**
+ * Publishes one just-reserved worktree's member folders (each member not in
+ * its own folder) from the checkouts its create recorded (CAN-4097 L5-2b), so
+ * lookups before the next sidebar read serve them, not the owner fallback.
+ * Only a workspace the registry knows as multi-repo. It merges into the last
+ * read like a partial read's row, without a sequence of its own: the next
+ * read replaces or merges it by the usual rules, and a disk read of the row
+ * finds the same folders.
+ */
+export function publishCreatedWorktreeCheckoutDirs(
+  workspaceId: string,
+  worktreeId: string,
+  dirs: ReadonlyMap<string, string>,
+): void {
+  if (workspaceTypes.get(workspaceId) !== 'multi-repo') return;
+  const read = workspaceCheckoutDirs.get(workspaceId);
+  // No entry and nothing moved already serves each member's own folder.
+  if (!read && dirs.size === 0) return;
+  workspaceCheckoutDirs.set(workspaceId, {
+    dirs: new Map([...(read?.dirs ?? []), [worktreeId, dirs]]),
+    complete: read?.complete ?? true,
+  });
+}
+
 function forgetWorkspaceDecisions(id: string): void {
   workspaceRoots.delete(id);
   workspaceSharedMembers.delete(id);

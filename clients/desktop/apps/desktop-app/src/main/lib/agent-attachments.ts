@@ -27,9 +27,11 @@ import {
   getCoworkManagedSubdirCandidates,
 } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import {
+  getAppAdvisorHomeDir,
   getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
   getWorktreeAttachmentsDir,
+  getWorktreeAttachmentsParentDir,
 } from './paths';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
@@ -87,6 +89,52 @@ export function resolveAgentAttachmentsDirCandidates(
       'attachments',
     );
   return [getWorktreeAttachmentsDir(projectId, worktreeId)];
+}
+
+/**
+ * The Orchestrator home's attachments folder, shared by the default Bot and
+ * holding the items custom Bots wrote there before they had their own homes
+ * (CAN-7410): no record says which Bot or chat a file in it belongs to.
+ */
+export function sharedBotAttachmentsDirCandidates(): string[] {
+  return getCoworkManagedSubdirCandidates(
+    getAppAdvisorHomeDir(),
+    'attachments',
+  );
+}
+
+/**
+ * One folder a paired phone's attachment preview may read from, with the
+ * folder this app trusts it to sit under: the workspace's own data folder
+ * for a worktree. The preview proves the folder is reached from that parent
+ * through real directories, no link.
+ */
+export interface AttachmentPreviewRoot {
+  readonly anchor: string;
+  readonly root: string;
+}
+
+/**
+ * The folders a paired phone's attachment preview may read from (PM 262,
+ * CAN-8364): a worktree scope's own attachment folder, with its trusted
+ * parent, never the shared Bot folder. Every Work Entry scope gets none:
+ * Bot and Orchestrator chats keep their attachments in Bot homes (the
+ * shared Orchestrator-home folder, or a custom Bot's own since CAN-7410),
+ * not tied to one chat, and Cowork entries of one workspace share its registered folder,
+ * so no record says which entry a file belongs to; their previews are
+ * refused and the phone keeps its chips. Sends and every other reader keep
+ * {@link resolveAgentAttachmentsDirCandidates}.
+ */
+export function resolveAttachmentPreviewRoots(
+  projectId: string,
+  worktreeId: string,
+): AttachmentPreviewRoot[] {
+  if (isBotProjectId(projectId) || isCoworkWorkspace(projectId)) return [];
+  const shared = new Set(sharedBotAttachmentsDirCandidates());
+  const root = getWorktreeAttachmentsDir(projectId, worktreeId);
+  return shared.has(root)
+    ? []
+    : [{ anchor: getWorktreeAttachmentsParentDir(projectId), root }];
 }
 
 /**

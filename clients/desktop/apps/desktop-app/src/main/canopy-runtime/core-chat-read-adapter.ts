@@ -10,6 +10,8 @@ import {
   type CoreChatTranscriptSearchResult,
   type CoreChatToolOutputReadResult,
   type CoreChatVisualReadResult,
+  type CoreChatAttachmentPreviewErrorCode,
+  type CoreChatAttachmentPreviewReadResult,
   type CanopyQueryHandlerMap,
   type CanopyWorkspaceScope,
 } from '@canopy/protocol/canopy-core';
@@ -29,9 +31,39 @@ import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import { fitBoundedBlockPage } from './bounded-block-page';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { ChatVisualReadError } from '../lib/chat-visual-read-errors';
+import type {
+  AttachmentPreviewRootCandidate,
+  ChatAttachmentPreviewFailureReason,
+  ChatAttachmentPreviewSources,
+} from '../lib/chat-attachment-preview';
 
 export interface CoreChatReadServices {
   getPort(): ChatStateCommandPort | null;
+  /**
+   * Every folder a scope's chats store attachments in; the desktop's
+   * attachment folders by default.
+   */
+  attachmentRoots?: ChatAttachmentPreviewSources['attachmentRoots'];
+  /**
+   * Folders previews never read from; by default the shared Bot
+   * attachments folder (the Orchestrator home's).
+   */
+  excludedAttachmentRoots?: () => readonly string[];
+  /**
+   * Hears an attachment preview's host faults by stage and errno code (never
+   * a path); the main-process log by default.
+   */
+  diagnoseAttachmentPreview?: (stage: string, code: string) => void;
+  /**
+   * Screens a picture before it is served, as the scoped file read screens
+   * every file it shows: `hidden` when its bytes or its path hold a stored
+   * secret, `unavailable` when that cannot be told. The desktop's secret
+   * view by default.
+   */
+  screenAttachmentPreview?: (
+    bytes: Uint8Array,
+    paths: readonly string[],
+  ) => Promise<'shown' | 'hidden' | 'unavailable'>;
 }
 
 export interface CoreChatReadCapture {
@@ -50,6 +82,7 @@ type ChatReadHandlers = Pick<
   | 'core.chat.content.read'
   | 'core.chat.transcript.blocks.page'
   | 'core.chat.visual.read'
+  | 'core.chat.attachmentPreview.read'
   | 'core.chat.send.receipt'
 >;
 
@@ -142,6 +175,157 @@ function translateVisualError(error: unknown, chatId: string): never {
     },
     error,
   );
+}
+
+const ATTACHMENT_PREVIEW_ERRORS: Readonly<
+  Record<
+    ChatAttachmentPreviewFailureReason,
+    {
+      kind:
+        | 'not_found'
+        | 'failed_precondition'
+        | 'resource_exhausted'
+        | 'cancelled'
+        | 'unavailable';
+      code?: CoreChatAttachmentPreviewErrorCode;
+    }
+  >
+> = {
+  'not-attachment': {
+    kind: 'not_found',
+    code: 'core.chat.attachmentPreview.read.notAttachment',
+  },
+  missing: {
+    kind: 'not_found',
+    code: 'core.chat.attachmentPreview.read.missing',
+  },
+  refused: {
+    kind: 'failed_precondition',
+    code: 'core.chat.attachmentPreview.read.refused',
+  },
+  'unsupported-type': {
+    kind: 'failed_precondition',
+    code: 'core.chat.attachmentPreview.read.unsupportedType',
+  },
+  'too-large': {
+    kind: 'resource_exhausted',
+    code: 'core.chat.attachmentPreview.read.tooLarge',
+  },
+  cancelled: { kind: 'cancelled' },
+  // A cold or draining scope: its record is not loaded for a phone's read.
+  unavailable: { kind: 'unavailable' },
+};
+
+/**
+ * Attachment preview reads use fixed messages and codes: a filesystem
+ * message can carry a host path, which must not cross the portable boundary.
+ */
+async function translateAttachmentPreviewError(error: unknown): Promise<never> {
+  if (error instanceof CanopyOperationError) throw error;
+  const { ChatAttachmentPreviewError } =
+    await import('../lib/chat-attachment-preview');
+  if (error instanceof ChatAttachmentPreviewError) {
+    const mapped = ATTACHMENT_PREVIEW_ERRORS[error.reason];
+    throw new CanopyOperationError(
+      {
+        kind: mapped.kind,
+        ...(mapped.code === undefined ? {} : { code: mapped.code }),
+        message: error.message,
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+  if (isChatStateLoadError(error))
+    throw new CanopyOperationError(
+      {
+        kind:
+          error.code === 'unavailable' ? 'unavailable' : 'failed_precondition',
+        message: 'Chat state is unavailable for this attachment read.',
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  throw new CanopyOperationError(
+    {
+      kind: 'internal',
+      message: 'Chat attachment preview read failed.',
+      retry: { kind: 'never' },
+    },
+    error,
+  );
+}
+
+/**
+ * Attachment preview reads in flight in this process, across every caller:
+ * each holds at most one picture of up to 5 MiB and its base64 copy, so the
+ * memory they hold together stays bounded. A read over the limit is answered
+ * unavailable at once, before it allocates anything.
+ */
+const ATTACHMENT_PREVIEW_READ_LIMIT = 4;
+let attachmentPreviewReads = 0;
+
+function acquireAttachmentPreviewRead(): (() => void) | undefined {
+  if (attachmentPreviewReads >= ATTACHMENT_PREVIEW_READ_LIMIT) return undefined;
+  attachmentPreviewReads += 1;
+  let released = false;
+  return (): void => {
+    if (released) return;
+    released = true;
+    attachmentPreviewReads -= 1;
+  };
+}
+
+/** Host diagnostics carry the stage and the errno code only, never a path. */
+function diagnoseDesktop(stage: string, code: string): void {
+  void import('../lib/main-process-logging').then(
+    ({ logMainProcessError }) =>
+      logMainProcessError(
+        `[chat-state] attachment preview ${stage} failed (${code})`,
+        undefined,
+      ),
+    () => undefined,
+  );
+}
+
+/**
+ * The desktop's folders a preview may read from, loaded on first use: a
+ * worktree scope's attachments folder while its file-browser roots list it;
+ * none for a Bot, the Orchestrator or a Cowork Work Entry.
+ */
+async function desktopAttachmentRoots(scope: {
+  projectId: string;
+  worktreeId: string;
+}): Promise<readonly AttachmentPreviewRootCandidate[]> {
+  const { listAttachmentPreviewRoots } =
+    await import('../lib/attachment-preview-roots');
+  return listAttachmentPreviewRoots(scope.projectId, scope.worktreeId);
+}
+
+/**
+ * The desktop's secret view over a picture's bytes, exactly as
+ * `file:read-content` applies it to an image it shows (`withSecretSafeView`
+ * in `ipc/file-preview.ts`).
+ */
+async function desktopScreenAttachmentPreview(
+  bytes: Uint8Array,
+  paths: readonly string[],
+): Promise<'shown' | 'hidden' | 'unavailable'> {
+  const { secretSafeView, SecretViewHiddenError } =
+    await import('../agent-secrets/view-redaction');
+  try {
+    await secretSafeView({ kind: 'bytes', bytes, paths: [...paths] });
+    return 'shown';
+  } catch (error) {
+    return error instanceof SecretViewHiddenError ? 'hidden' : 'unavailable';
+  }
+}
+
+/** The shared Bot attachments folder, which previews never read. */
+async function desktopExcludedAttachmentRoots(): Promise<readonly string[]> {
+  const { sharedBotAttachmentsDirCandidates } =
+    await import('../lib/agent-attachments');
+  return sharedBotAttachmentsDirCandidates();
 }
 
 function requireScope(scope: CanopyWorkspaceScope): {
@@ -588,6 +772,101 @@ export function createCoreChatReadAdapter(
         });
       } catch (error) {
         return translateError(error, params.scope.chatId);
+      }
+    },
+    'core.chat.attachmentPreview.read': async (
+      params,
+      context,
+    ): Promise<CoreChatAttachmentPreviewReadResult> => {
+      const release = acquireAttachmentPreviewRead();
+      try {
+        if (release === undefined)
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'Too many attachment previews are being read.',
+            retry: { kind: 'never' },
+          });
+        const chatScope = requireScope(params.scope);
+        const port = requirePort(services);
+        const readRecord = port.readMessageAttachmentPaths?.bind(port);
+        if (readRecord === undefined)
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'This chat host does not read attachment previews.',
+            retry: { kind: 'never' },
+          });
+        const scope = {
+          projectId: chatScope.projectId,
+          worktreeId: chatScope.worktreeId,
+        };
+        const diagnose = services.diagnoseAttachmentPreview ?? diagnoseDesktop;
+        // A scope whose folders cannot be resolved grants no folder.
+        let roots: readonly AttachmentPreviewRootCandidate[];
+        try {
+          roots = services.attachmentRoots
+            ? services.attachmentRoots(scope)
+            : await desktopAttachmentRoots(scope);
+        } catch {
+          diagnose('attachment-root', 'resolve-failed');
+          roots = [];
+        }
+        const { readChatAttachmentPreview, ChatAttachmentPreviewError } =
+          await import('../lib/chat-attachment-preview');
+        // A scope with no folder of its own (a Bot or the Orchestrator,
+        // whose attachments live in a Bot home) is refused
+        // before its record is read, whether or not its chats are loaded.
+        if (roots.length === 0) throw new ChatAttachmentPreviewError('refused');
+        // Fails closed: without the shared Bot folder's location, no
+        // preview can be told apart from it, so none is served.
+        let excluded: readonly string[];
+        try {
+          excluded = services.excludedAttachmentRoots
+            ? services.excludedAttachmentRoots()
+            : await desktopExcludedAttachmentRoots();
+        } catch {
+          diagnose('attachment-root', 'exclusion-resolve-failed');
+          throw new ChatAttachmentPreviewError('refused');
+        }
+        const preview = await readChatAttachmentPreview(
+          {
+            attachmentPaths: async (target) => {
+              const record = await readRecord(target);
+              if (record.kind === 'unavailable')
+                throw new ChatAttachmentPreviewError('unavailable');
+              return record.attachmentPaths;
+            },
+            attachmentRoots: () => roots,
+            excludedRoots: () => excluded,
+          },
+          { ...chatScope, messageId: params.messageId, path: params.path },
+          { signal: context.signal, diagnose },
+        );
+        // Screened like the scoped file read: a picture holding a stored
+        // secret is refused, and one that cannot be screened is unavailable.
+        const screened = await (
+          services.screenAttachmentPreview ?? desktopScreenAttachmentPreview
+        )(preview.bytes, [params.path]);
+        if (screened === 'hidden')
+          throw new ChatAttachmentPreviewError('refused');
+        if (screened === 'unavailable')
+          throw new ChatAttachmentPreviewError('unavailable');
+        if (context.signal?.aborted)
+          throw new ChatAttachmentPreviewError('cancelled');
+        // One copy, into base64; the bytes are not copied first.
+        const bytes = Buffer.from(
+          preview.bytes.buffer,
+          preview.bytes.byteOffset,
+          preview.bytes.byteLength,
+        );
+        return {
+          mediaType: preview.mediaType,
+          data: bytes.toString('base64'),
+          byteLength: bytes.byteLength,
+        };
+      } catch (error) {
+        return translateAttachmentPreviewError(error);
+      } finally {
+        release?.();
       }
     },
     'core.chat.visual.read': async (

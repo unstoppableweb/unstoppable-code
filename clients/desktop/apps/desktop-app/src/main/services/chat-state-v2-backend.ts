@@ -3826,6 +3826,38 @@ export class ChatStateV2Backend {
     });
   }
 
+  /**
+   * One committed row of a live chat (PM 262), from indexes this backend
+   * already holds: never loads them, never reads archived chats or uses
+   * any repair path. `cold` when the indexes are not loaded;
+   * `uncommitted` when the row is one of the chat's active rows, written
+   * but not committed yet.
+   */
+  public readLiveCommittedMessage(
+    chatId: string,
+    messageId: string,
+  ): Promise<
+    | { readonly kind: 'cold' }
+    | { readonly kind: 'uncommitted' }
+    | { readonly kind: 'read'; readonly message?: PersistedChatMessage }
+  > {
+    return this.serial(async () => {
+      const indexes = this.indexes;
+      if (!indexes) return { kind: 'cold' };
+      if (!indexes.live.tabs.some((tab) => tab.id === chatId))
+        return { kind: 'read' };
+      const transcripts = this.storage.transcripts;
+      const message = await transcripts.readCommittedMessageWithoutRepair(
+        chatId,
+        messageId,
+      );
+      if (message !== undefined) return { kind: 'read', message };
+      return (await transcripts.holdsActiveRow(chatId, messageId))
+        ? { kind: 'uncommitted' }
+        : { kind: 'read' };
+    });
+  }
+
   public async state(
     selection: ChatReadSelection = {},
   ): Promise<CanonicalChatState> {

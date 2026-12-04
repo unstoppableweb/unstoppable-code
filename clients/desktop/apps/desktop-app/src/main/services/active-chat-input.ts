@@ -29,7 +29,6 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
   isBotPrimaryScopeTask,
-  isCurrentBotPrimary,
   NO_PRIMARY_CHAT_MESSAGE,
   resolveBotPrimaryAddress,
 } from '../bots/primary-chat';
@@ -89,12 +88,8 @@ export async function resolveCanonicalChatAddress(
     )
       return null;
     if (isBotPrimaryScopeTask(botId, address.taskId)) {
-      // The Orchestrator's home holds only its Primary (BOTS-20 slice 3).
-      if (
-        botId === APP_ADVISOR_BOT_ID &&
-        !isCurrentBotPrimary(botId, address.taskId, address.chatId)
-      )
-        return null;
+      // Every Bot's home holds its Primary and the chat tabs a person added
+      // beside it (owner decision 2026-12-03); the tab must be live.
       const snapshot = await readChatWatcherSnapshot({
         projectId,
         worktreeId: address.taskId,

@@ -2013,6 +2013,87 @@ describe('cloud chat thread binding (CAN-4185)', () => {
     expect(turn()).toEqual({ status: 'streaming', turnActive: true });
   });
 
+  it("a host-owned thread takes the transcript over only once its first transcript read lands, keeping the host's rows until then (CAN-6924)", async () => {
+    const store = createChatStore({
+      subscribe: (): (() => void) => () => undefined,
+      command: () => Promise.resolve({}),
+    } as never);
+    const hostRow = (messageId: string, text: string): void =>
+      store.getState().ingestMessageEvent({
+        scope: 'worktree',
+        workspaceLocalId: 'ws',
+        worktreeLocalId: 'wt',
+        chatId: target.key,
+        message: {
+          messageId,
+          chatId: target.key,
+          role: 'assistant',
+          status: 'complete',
+          text,
+          createdAtMs: 1,
+        },
+        occurredAt: '2026-11-10T12:00:00.000Z',
+      });
+    const ids = (): readonly string[] =>
+      (store.getState().threads[target.key]?.messages ?? []).map(
+        (each) => each.messageId,
+      );
+    // The host's binding has the chat's rows before the thread binds.
+    hostRow('m1', 'Hi');
+    let reads = 0;
+    const thread = bindCloudChatThread({
+      invoker: {
+        request: (method) =>
+          Promise.resolve(
+            method === 'core.chat.snapshot.get'
+              ? ok({ ...snapshot('idle'), sessionId: 'session-1' })
+              : (reads += 1) === 1
+                ? {
+                    ok: false,
+                    error: {
+                      kind: 'internal',
+                      message: 'The transcript history was not counted.',
+                      retry: { kind: 'same_request' },
+                    },
+                  }
+                : ok(transcript(message('m1', 'Hi'), message('m2', 'Done'))),
+          ),
+        openStream: () => Promise.resolve(controlledStream()),
+      },
+      target,
+      chatStore: store,
+      reopenDelayMs: 5,
+      liveReopenDelayMs: 5,
+      project: ({ messages }) =>
+        messages.map((each) => {
+          const row = each as { id: string; blocks: { text: string }[] };
+          return {
+            messageId: row.id,
+            chatId: target.key,
+            role: 'assistant',
+            status: 'complete',
+            text: row.blocks[0]?.text ?? '',
+            createdAtMs: 1,
+          };
+        }),
+      hostOwnsRuntime: true,
+    });
+    await flush();
+    // Its first transcript read failed; a host read through it names the
+    // session, and the host's rows keep flowing.
+    await thread.readConversation();
+    hostRow('m2', 'Done');
+    expect(ids()).toEqual(['m1', 'm2']);
+    // The next read lands: the thread's rows, none twice, none dropped.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(reads).toBe(2);
+    expect(ids()).toEqual(['m1', 'm2']);
+    // Taken over: the host's frames are dropped now.
+    hostRow('h3', 'From the host');
+    expect(ids()).toEqual(['m1', 'm2']);
+    thread.close();
+  });
+
   it("a host-owned thread clears its read failure to the turn the web core settled, not the host's stale raise", async () => {
     let reads = 0;
     const { store, turn } = hostOwnedOnStore('idle', () =>

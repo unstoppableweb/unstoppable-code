@@ -186,6 +186,7 @@ import { withPipelineScheduleGuard } from './pipeline-schedule-guard';
 import { isPersonApprovedUserPipeline } from './pipeline-person-approval';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { isRecord } from '../lib/type-guards';
+import { runAgentAuthor } from '../lib/workflow-assistant-authorship';
 import {
   isSourcelessProjectSchedule,
   saveChangesScheduleTriggers,
@@ -1308,8 +1309,8 @@ async function scheduleSaveRefusalFor(
 }
 
 /**
- * Who saves from the editor (CAN-7228): the person, or an agent: the
- * Pipeline Editor assistant writing the draft it holds (CAN-5822), or App
+ * Who saves from the editor (CAN-7228): the person, the workflow assistant
+ * (CAN-5822) in a turn the person started included, or an agent: App
  * Advisor pressing the editor's Save.
  */
 type EditorPipelineWriter = 'person' | 'agent';
@@ -1355,7 +1356,7 @@ export async function saveEditorPipeline(
       recordUserPipelineOwner(saved.id, ownerContext);
     // CAN-7228: a person's save makes the content it committed theirs, so a
     // schedule an agent wrote before it runs that content as the person's.
-    // The assistant's never does, and drops an earlier person's.
+    // An agent's never does, and drops an earlier person's.
     if (writer === 'person') {
       if (saved.revision !== undefined)
         stampPersonAuthored(saved.id, saved.revision);
@@ -4506,17 +4507,21 @@ async function startPipelineExecutionFromMainInternal(args: {
         ))
     )
       executionOptions.agentOrigin = personTakeover.agentOrigin;
+    // A workflow assistant author is the person's, so neither this run nor a
+    // child run it starts depends on that chat.
     executionOptions.agentOrigin ??=
       (initiator.kind === 'agent' || initiator.kind === 'app_advisor'
         ? initiator.chat
         : undefined) ??
       (userPipelineId === undefined
         ? undefined
-        : readPipelineLocalMetadata({
-            type: 'stored',
-            source: 'user',
-            value: userPipelineId,
-          }).agentAuthor?.chat);
+        : runAgentAuthor(
+            readPipelineLocalMetadata({
+              type: 'stored',
+              source: 'user',
+              value: userPipelineId,
+            }).agentAuthor,
+          )?.chat);
 
     // Shared definitions are captured and authorized after fetching above. Project
     // and curated sources can reload here, so refuse any changed definition

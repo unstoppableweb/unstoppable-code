@@ -1,3 +1,7 @@
+import type {
+  ArchiveScheduleImpact,
+  ArchiveScheduleTarget,
+} from '@canopy/protocol/automations';
 import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { workflowProvenanceLogReader } from '../lib/workflow-provenance-references';
@@ -67,7 +71,10 @@ import { isUuid } from '@canopy/protocol/uuid';
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { getSharedPipelineForExecutionContext } from '../pipelines/canopy-server-client';
-import { readStoredPipelineContext } from '../pipelines/pipeline-install-context';
+import {
+  assertStoredPipelineContext,
+  readStoredPipelineContext,
+} from '../pipelines/pipeline-install-context';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   loadExecutionState,
@@ -347,6 +354,7 @@ import {
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
+  isBotId,
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
@@ -411,6 +419,7 @@ import {
   pipelineMarkerRefusalMessage,
   restoreUserPipelinePersonAuthored,
   userPipelinePersonAuthorship,
+  userPipelineLocalMetadataSnapshot,
 } from '../pipelines/pipeline-local-metadata-store';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
@@ -425,6 +434,7 @@ import type {
   PipelineAgentChatAddress,
   PipelineData,
   PipelineExecutionInitiator,
+  PipelineInputValue,
   PipelinePreferenceLocator,
   PipelineModelAliasPreference,
   PipelinePluginCollectionPreference,
@@ -453,6 +463,8 @@ import {
   isSharedByOtherSchedules,
   keepLastScheduleValues,
   keptWorkflowPipeline,
+  calledUserPipelineIds,
+  calledUserPipelineIdsIn,
   markSharedWorkflowPage,
   pipelineOwnerRecord,
   pipelineSchedules,
@@ -461,6 +473,7 @@ import {
   targetsAgentHiddenPipeline,
   usesInputOnlyInRunScripts,
   schedulePersonTakeover,
+  schedulePersonTakeoverHolds,
   scheduleRunAgentAuthor,
   type SchedulePersonTakeover,
   userPipelineMetadata,
@@ -482,6 +495,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import { resolveConfiguredPrompt } from '../lib/configured-prompt-resolution';
 import { loadStandaloneProject } from '../lib/standalone-project-state';
 import { isRecord } from '../lib/type-guards';
+import { interpolateKnownInputs } from '@canopy/execution-engine/node/pipelines/executor/expression-evaluator';
 import { isE2eBuild } from '../lib/e2e-gate';
 import {
   isRealisticStartupPerformanceEnabled,
@@ -2760,6 +2774,126 @@ export class AutomationsService {
   }
 
   /**
+   * What a workflow schedule's workflow sends to, for a scheduled prompt
+   * saved as a workflow: the chat action it converts back to, or, when an
+   * edit stops it converting (or it can't be read as one), the project, task
+   * and chat each step names, as the run resolves them from the step's own
+   * values and the saved inputs. A workflow whose steps name none falls
+   * back to its saved inputs (unless it reads `project_id` only as text in
+   * scripts).
+   */
+  private workflowPrompt(activity: ScheduledActivity):
+    | {
+        readonly chat: NonNullable<
+          ReturnType<typeof ownedPipelineToChatAction>
+        >;
+      }
+    | { readonly inputs: readonly WorkflowDestination[] }
+    | undefined {
+    const { action } = activity;
+    // The stored workflow the fire runs, whether or not its Trigger tab
+    // lists the schedule (that only decides where Open workflow goes).
+    if (
+      action.type !== 'worktree_pipeline' ||
+      (action.pipelineSource !== undefined && action.pipelineSource !== 'user')
+    )
+      return undefined;
+    const { pipelineId } = action;
+    const stored = pipelineStore.getStoredPipelineBySource('user', pipelineId);
+    if (!stored.success || !stored.data) return undefined;
+    const inputs = action.inputs ?? {};
+    const { content } = stored.data;
+    // A stored document isn't normalized: one that can't convert is read
+    // step by step instead, so it never stops the scan for the rest.
+    let chat: ReturnType<typeof ownedPipelineToChatAction> = null;
+    try {
+      chat = ownedPipelineToChatAction(
+        content,
+        inputs,
+        isCoworkWorkspace,
+        ownedChatPipelineState(action, pipelineId),
+      );
+    } catch {
+      chat = null;
+    }
+    if (chat) return { chat };
+    // The inputs a run starts with: its trigger's defaults, then the
+    // schedule's saved values over them.
+    const runInputs = pipelineRunInputs(content, inputs);
+    const steps = stepDestinations(content, runInputs);
+    if (steps.length > 0) return { inputs: steps };
+    const fromInputs = destinationOf(
+      inputText(runInputs.values.project_id),
+      inputText(runInputs.values.bot_id),
+      inputText(runInputs.values.task_id),
+      inputText(runInputs.values.chat_id),
+    );
+    if (
+      fromInputs === undefined ||
+      (runInputs.values.project_id !== undefined &&
+        usesInputOnlyInRunScripts(content, 'project_id'))
+    )
+      return undefined;
+    return { inputs: [fromInputs] };
+  }
+
+  /**
+   * The project workflow a schedule's fire runs (a project source, or a
+   * source-less schedule that finds one), read where it looks; undefined
+   * when it runs a stored workflow or that can't be read.
+   */
+  async scheduleProjectPipeline(
+    activity: ScheduledActivity,
+  ): Promise<Pipeline | undefined> {
+    const action = automationActionWithCurrentWorktreeReferences(
+      activity.action,
+    );
+    if (
+      action.type !== 'worktree_pipeline' ||
+      (action.pipelineSource !== undefined &&
+        action.pipelineSource !== 'project')
+    )
+      return undefined;
+    const target = resolveAutomationPipelineTarget(action);
+    if (!target || target.kind === 'global') return undefined;
+    try {
+      const { items } = await readAllSidebarItems({
+        persistRemovalCleanup: false,
+      });
+      const workspace = items.find((item) => item.id === target.workspaceId);
+      if (!workspace) return undefined;
+      // A new worktree's checkout doesn't exist yet: the worktree it is
+      // built from stands in for it, or else the project folder.
+      let cwd: string | undefined;
+      const checkoutId =
+        workspace.type === 'cowork'
+          ? undefined
+          : target.kind === 'task'
+            ? target.taskId
+            : target.kind === 'new_worktree'
+              ? action.baseWorktreeId
+              : undefined;
+      if (checkoutId !== undefined) {
+        cwd = this.resolveWorktreeCwd(workspace.id, checkoutId, action.repoId);
+      } else {
+        const root = projectRootPipelineCwd(workspace, action.repoId);
+        cwd = 'sourceRepoPath' in root ? root.sourceRepoPath : root.cwd;
+      }
+      if (!cwd) return undefined;
+      const project = await readProjectPipelineWithinBounds(
+        cwd,
+        UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+        (info) => namesProjectPipeline(action, info),
+      );
+      return project.truncated || project.ambiguous
+        ? undefined
+        : project.pipeline;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Schedule history as last committed to disk. Takes no write lock, so a
    * read never waits for or stalls a save, and never sees a pending one.
    */
@@ -2783,6 +2917,419 @@ export class AutomationsService {
         log: read(entry.log),
       })),
     };
+  }
+
+  async listArchiveImpact({
+    projectId,
+    worktreeId,
+    chatIds,
+  }: ArchiveScheduleTarget): Promise<ArchiveScheduleImpact[]> {
+    // Read committed schedules: a change still being written (a disable
+    // whose save may yet fail and roll back) settles first.
+    await this.writeQueue;
+    const file = this.file ?? (await this.readFileFromDisk());
+    const ids = chatIds === undefined ? undefined : new Set(chatIds);
+    const matches = (chat: PipelineAgentChatAddress | undefined): boolean =>
+      chat?.projectId === projectId &&
+      (ids === undefined || ids.has(chat.chatId)) &&
+      isSavedWorktreeReference(projectId, worktreeId, chat.worktreeId);
+
+    let readWorkflowMetadata:
+      | ReturnType<typeof userPipelineLocalMetadataSnapshot>
+      | undefined;
+    // What a source-less schedule tied to a project runs, read where its
+    // fire looks (only for the few records whose answer matters).
+    const readRuns = async (
+      activity: ScheduledActivity,
+    ): Promise<'project' | 'stored' | 'unknown'> => {
+      const found = await this.sourcelessScheduleRuns(activity, {
+        persistRemovalCleanup: false,
+      });
+      if (found !== 'unknown') return found;
+      // A new code worktree's checkout doesn't exist yet, but a stored
+      // workflow's UUID with no project filename can't name a project
+      // workflow there, as `readWorkflowTarget` reads it.
+      const { action } = activity;
+      const target =
+        action.type === 'worktree_pipeline'
+          ? resolveAutomationPipelineTarget(action)
+          : undefined;
+      return action.type === 'worktree_pipeline' &&
+        target?.kind === 'new_worktree' &&
+        action.pipelineSource === undefined &&
+        action.projectPipelineFilename === undefined &&
+        isUuid(action.pipelineId) &&
+        pipelineStore.readStoredPipelineRevision(action.pipelineId)?.source ===
+          'user'
+        ? 'stored'
+        : 'unknown';
+    };
+    // Each record's answer, read once however many checks ask.
+    const runsCache = new Map<
+      string,
+      Promise<'project' | 'stored' | 'unknown'>
+    >();
+    const runs = (
+      activity: ScheduledActivity,
+    ): Promise<'project' | 'stored' | 'unknown'> => {
+      const cached = runsCache.get(activity.id);
+      if (cached !== undefined) return cached;
+      const answer = readRuns(activity);
+      runsCache.set(activity.id, answer);
+      return answer;
+    };
+    const candidates: ScheduledActivity[] = [];
+    // Copies taken before any await: a change queued after the wait above
+    // may run during the awaits below and must not shift or rewrite the
+    // records this loop reads (a disable whose save then rolls back).
+    const activities = file.activities.map(cloneActivity);
+    const messageIds = new Set<string>();
+    // Workflow schedules set to run in the task being removed.
+    const destinationIds = new Set<string>();
+    // The called workflow whose author a matched run takes, by schedule.
+    const calledBy = new Map<string, string>();
+    for (const activity of activities) {
+      if (!activity.enabled || !firesLocally(activity)) continue;
+      // A scheduled message sent from the chat (its saved sender) or into
+      // it: archiving the chat leaves it no sender or nowhere to send. An
+      // automatic usage-limit resume is moot once its chat is gone.
+      const sentFrom = scheduledSendSenderChat(activity);
+      // The workflow the fire runs decides: a project workflow it finds
+      // in place of the stored one is the only one read.
+      const sourcelessFire =
+        activity.action.type === 'worktree_pipeline' &&
+        activity.action.pipelineSource === undefined
+          ? await runs(activity)
+          : undefined;
+      const declaredProject =
+        activity.action.type === 'worktree_pipeline' &&
+        (activity.action.pipelineSource === 'project' ||
+          sourcelessFire === 'project');
+      // Where its fire looks can't be read yet (a new worktree): a project
+      // workflow found in the project folder is taken to be what it runs.
+      const project =
+        declaredProject || sourcelessFire === 'unknown'
+          ? await this.scheduleProjectPipeline(activity)
+          : undefined;
+      const runsProject = declaredProject || project !== undefined;
+      const workflowPrompt =
+        activity.action.type === 'worktree_pipeline' && !runsProject
+          ? this.workflowPrompt(activity)
+          : undefined;
+      const prompt =
+        workflowPrompt === undefined
+          ? activity.action
+          : 'chat' in workflowPrompt
+            ? workflowPrompt.chat
+            : undefined;
+      const stepFound =
+        workflowPrompt !== undefined && 'inputs' in workflowPrompt
+          ? workflowPrompt.inputs
+          : [];
+      const stepTargets = stepFound.filter((target) => !target.base);
+      const stepBases = stepFound.filter((target) => target.base);
+      const sentTo = [
+        ...(prompt?.type === 'worktree_session_prompt' &&
+        prompt.purpose !== 'usage_limit_resume'
+          ? [
+              {
+                projectId: prompt.workspaceId,
+                worktreeId: prompt.worktreeId,
+                chatId: prompt.chatId,
+              },
+            ]
+          : []),
+        ...stepTargets.flatMap((target) =>
+          target.chatId === undefined
+            ? []
+            : [{ ...target, chatId: target.chatId }],
+        ),
+      ];
+      // A prompt that opens a new chat in an existing task or Work Entry
+      // needs the task, not any one chat: only removing the whole task
+      // breaks it. Its destination is resolved as its run resolves it.
+      const promptTask =
+        prompt?.type === 'standalone_prompt' ||
+        prompt?.type === 'worktree_prompt' ||
+        prompt?.type === 'app_advisor_prompt'
+          ? targetForActivity({ ...activity, action: prompt })
+          : undefined;
+      const inTask = (
+        target: { projectId?: string; worktreeId?: string } | undefined,
+      ): boolean =>
+        chatIds === undefined &&
+        target?.projectId === projectId &&
+        target.worktreeId !== undefined &&
+        isSavedWorktreeReference(projectId, worktreeId, target.worktreeId);
+      // A new worktree built from the task's checkout needs the task too.
+      const buildsFromTask =
+        stepBases.some(inTask) ||
+        (prompt?.type === 'worktree_prompt' &&
+          prompt.existingWorktreeId === undefined &&
+          inTask(
+            prompt.baseWorktreeId === undefined
+              ? undefined
+              : {
+                  projectId: prompt.workspaceId,
+                  worktreeId: prompt.baseWorktreeId,
+                },
+          ));
+      if (buildsFromTask) {
+        destinationIds.add(activity.id);
+        candidates.push(activity);
+        continue;
+      }
+      const sentIntoTask =
+        inTask(
+          promptTask && {
+            projectId: promptTask.workspaceId,
+            ...(promptTask.worktreeId === undefined
+              ? {}
+              : { worktreeId: promptTask.worktreeId }),
+          },
+        ) || stepTargets.some(inTask);
+      if (
+        (sentFrom !== undefined && matches(sentFrom)) ||
+        sentTo.some(matches) ||
+        sentIntoTask
+      ) {
+        messageIds.add(activity.id);
+        candidates.push(activity);
+        continue;
+      }
+      if (activity.action.type !== 'worktree_pipeline') continue;
+      // A workflow schedule set to run in the task: removing the whole task
+      // leaves its runs nowhere to run, whoever wrote it.
+      const runTarget = targetForActivity(activity);
+      if (
+        inTask(
+          runTarget && {
+            projectId: runTarget.workspaceId,
+            ...(runTarget.worktreeId === undefined
+              ? {}
+              : { worktreeId: runTarget.worktreeId }),
+          },
+        )
+      ) {
+        destinationIds.add(activity.id);
+        candidates.push(activity);
+        continue;
+      }
+      // A project workflow the fire runs instead of a stored one: its own
+      // steps say where it sends and what it builds from.
+      if (project !== undefined) {
+        const found = stepDestinations(
+          project,
+          pipelineRunInputs(project, activity.action.inputs ?? {}),
+        );
+        if (
+          found.some(
+            (target) =>
+              !target.base &&
+              target.chatId !== undefined &&
+              matches({ ...target, chatId: target.chatId }),
+          ) ||
+          found.some((target) => !target.base && inTask(target))
+        ) {
+          messageIds.add(activity.id);
+          candidates.push(activity);
+          continue;
+        }
+        if (found.some((target) => target.base && inTask(target))) {
+          destinationIds.add(activity.id);
+          candidates.push(activity);
+          continue;
+        }
+      }
+      if (activity.agentAuthor) {
+        const origin = scheduleRunAgentAuthor(activity);
+        const takenOver = schedulePersonTakeoverHolds(activity);
+        // A person's takeover keeps the run off this chat only while it
+        // still holds against the stored content, as the scheduler checks,
+        // and only when the fire runs that stored workflow: a project
+        // workflow of the same id keeps the agent's origin.
+        if (
+          matches(activity.agentAuthor.chat) &&
+          (origin !== undefined ||
+            !takenOver ||
+            (await runs(activity)) !== 'stored')
+        ) {
+          candidates.push(activity);
+          continue;
+        }
+        // Only a takeover of the stored workflow leaves the run without the
+        // agent's origin; then, as for a schedule with no author, its
+        // workflow's author or the first one down its child workflows
+        // decides.
+        if (
+          origin !== undefined ||
+          !takenOver ||
+          (await runs(activity)) === 'project'
+        )
+          continue;
+      }
+      if (activity.action.pipelineSource === 'project') {
+        // A project workflow keeps a schedule author's origin; without one,
+        // the stored workflows it calls decide.
+        if (activity.agentAuthor) continue;
+        readWorkflowMetadata ??= userPipelineLocalMetadataSnapshot();
+        const projectChild =
+          project === undefined
+            ? undefined
+            : calledWorkflowAuthoredBy(
+                calledUserPipelineIdsIn(project, activity.action.pipelineId),
+                activity.action.pipelineId,
+                readWorkflowMetadata,
+                matches,
+              );
+        if (projectChild === undefined) continue;
+        calledBy.set(activity.id, projectChild);
+        candidates.push(activity);
+        continue;
+      }
+      if (
+        activity.action.pipelineSource !== undefined &&
+        activity.action.pipelineSource !== 'user'
+      )
+        continue;
+      // A run without an origin takes its stored user workflow's author,
+      // or the first author down its child workflows, unless its fire finds
+      // a project workflow of that id first; then that workflow's own stored
+      // children decide. When where it looks can't be read, it is listed
+      // anyway: a spare warning costs less than a missed one.
+      readWorkflowMetadata ??= userPipelineLocalMetadataSnapshot();
+      const { pipelineId } = activity.action;
+      const author = readWorkflowMetadata(pipelineId).agentAuthor;
+      const viaChild =
+        author === undefined
+          ? calledWorkflowAuthoredBy(
+              calledUserPipelineIds(pipelineId),
+              pipelineId,
+              readWorkflowMetadata,
+              matches,
+            )
+          : undefined;
+      const storedMatch =
+        author === undefined ? viaChild !== undefined : matches(author.chat);
+      const fire =
+        storedMatch || activity.action.pipelineSource === undefined
+          ? await runs(activity)
+          : 'stored';
+      // A project workflow found where the fire looks is what it runs, even
+      // when the read couldn't say so for sure (a new worktree).
+      if (fire === 'project' || project !== undefined) {
+        if (activity.agentAuthor) continue;
+        const projectChild =
+          project === undefined
+            ? undefined
+            : calledWorkflowAuthoredBy(
+                calledUserPipelineIdsIn(project, pipelineId),
+                pipelineId,
+                readWorkflowMetadata,
+                matches,
+              );
+        if (projectChild === undefined) continue;
+        calledBy.set(activity.id, projectChild);
+        candidates.push(activity);
+        continue;
+      }
+      if (!storedMatch) continue;
+      if (viaChild !== undefined) calledBy.set(activity.id, viaChild);
+      candidates.push(activity);
+    }
+    if (candidates.length === 0) return [];
+    // Each schedule is checked in its own owner context below, so only the
+    // account may not change during the read, not the selected context.
+    const account = resourceContextEnabled()
+      ? await resourceAccountSnapshot()
+      : undefined;
+    const result: ArchiveScheduleImpact[] = [];
+    for (const activity of candidates) {
+      // Each schedule is checked in the context it runs in, as its fire is,
+      // not the one this computer has selected: a chat's Personal schedule
+      // still warns while an organization is selected. An explicit context
+      // takes the read-only check, so the read records no install receipt.
+      const serializedContext = activity.executionContext ?? 'personal';
+      const ownerContext = parseWorkspaceContext(serializedContext);
+      if (!ownerContext) continue;
+      try {
+        await assertAutomationContext(activity, ownerContext);
+      } catch {
+        continue;
+      }
+      // Only a workflow whose Trigger tab lists this schedule: Open workflow
+      // lands there, and any other schedule opens through its own route.
+      const userWorkflowId = scheduledUserPipelineId(activity);
+      // A linked workflow's own name and id only when its read check passes,
+      // as `pipelines:get` applies it; a refused one is named by its
+      // schedule alone. Without a link, the schedule's recorded name stands.
+      let workflowRefused = false;
+      if (userWorkflowId !== undefined) {
+        try {
+          await assertStoredPipelineContext(
+            userWorkflowId,
+            undefined,
+            serializedContext,
+          );
+        } catch {
+          workflowRefused = true;
+        }
+      }
+      const linked =
+        userWorkflowId !== undefined && !workflowRefused
+          ? userWorkflowId
+          : undefined;
+      const workflow =
+        linked === undefined
+          ? undefined
+          : pipelineStore.getStoredPipelineBySource('user', linked).data;
+      const kind: ArchiveScheduleImpact['kind'] = messageIds.has(activity.id)
+        ? 'message'
+        : destinationIds.has(activity.id)
+          ? 'destination'
+          : undefined;
+      // The called workflow the dependency comes from, named only when its
+      // read check passes too: duplicating it, not the schedule's workflow,
+      // is the way out.
+      const calledId = calledBy.get(activity.id);
+      let calledWorkflow: ArchiveScheduleImpact['calledWorkflow'];
+      if (calledId !== undefined) {
+        try {
+          await assertStoredPipelineContext(
+            calledId,
+            undefined,
+            serializedContext,
+          );
+          const called = pipelineStore.getStoredPipelineBySource(
+            'user',
+            calledId,
+          ).data;
+          calledWorkflow = {
+            id: calledId,
+            name: called?.info.name ?? calledId,
+          };
+        } catch {
+          calledWorkflow = undefined;
+        }
+      }
+      result.push({
+        scheduleId: activity.id,
+        scheduleName: activity.name,
+        workflowName: workflowRefused
+          ? activity.name
+          : (workflow?.info.name ??
+            (activity.action.type === 'worktree_pipeline'
+              ? activity.action.pipelineName
+              : undefined) ??
+            activity.name),
+        ...(linked === undefined ? {} : { userWorkflowId: linked }),
+        ...(kind === undefined ? {} : { kind }),
+        ...(calledWorkflow === undefined ? {} : { calledWorkflow }),
+        executionContext: serializedContext,
+      });
+    }
+    if (account !== undefined) await assertResourceAccountSnapshot(account);
+    return result;
   }
 
   async list(): Promise<AutomationsListResponse> {
@@ -5533,6 +6080,9 @@ export class AutomationsService {
       const candidate = cloneActivity(activity);
       candidate.action = effectiveAction;
       candidate.enabled = effectiveEnabled;
+      // Checked with the author the write stores, as it is persisted below.
+      if (trusted.agentAuthor === null) delete candidate.agentAuthor;
+      else if (trusted.agentAuthor) candidate.agentAuthor = trusted.agentAuthor;
       // CAN-5782: a schedule whose run values change is checked where they
       // now point.
       if (
@@ -5571,10 +6121,15 @@ export class AutomationsService {
           delete candidate.targetRequirementCleared;
         }
       }
+      // Clearing the agent author changes which trigger its runs use, so the
+      // kept target and inputs are checked against the person's rules.
+      const clearsAgentAuthor =
+        trusted.agentAuthor === null && activity.agentAuthor !== undefined;
       if (
         request.action !== undefined ||
         request.targetRequirement !== undefined ||
-        request.enabled === true
+        request.enabled === true ||
+        clearsAgentAuthor
       ) {
         // One that stays on at the same target keeps the context it runs in;
         // one leaving "no project" is checked in the owner it keeps.
@@ -9544,6 +10099,8 @@ export class AutomationsService {
    */
   async sourcelessScheduleRuns(
     activity: ScheduledActivity,
+    /** `false` for a read that must not save sidebar removal cleanup. */
+    { persistRemovalCleanup = true }: { persistRemovalCleanup?: boolean } = {},
   ): Promise<'project' | 'stored' | 'unknown'> {
     // Look in the checkout the fire runs in: saved references resolve first.
     const action = automationActionWithCurrentWorktreeReferences(
@@ -9558,7 +10115,9 @@ export class AutomationsService {
     if (!target) return 'unknown';
     if (target.kind === 'global') return 'stored';
     try {
-      const { items } = await readAllSidebarItems();
+      const { items } = await readAllSidebarItems(
+        persistRemovalCleanup ? undefined : { persistRemovalCleanup: false },
+      );
       const workspace = items.find((item) => item.id === target.workspaceId);
       if (!workspace) return 'unknown';
       // A run in a new worktree reads the checkout it creates from a branch,
@@ -10961,8 +11520,20 @@ export class AutomationsService {
         (action.pipelineSource ?? 'user') !==
           (stub.action.pipelineSource ?? 'user'));
     // A cloud record has no agent provenance yet, so an agent's edit would
-    // lose who made it: refused until it can carry it.
-    if (trusted.agentAuthor)
+    // lose who made it: refused until it can carry it. That includes any
+    // other edit an agent tool makes, such as the workflow assistant's in a
+    // turn the person started, which records no agent author. Turning a
+    // schedule off stays allowed, as it always was for agents.
+    const pauseOnly =
+      request.enabled === false &&
+      Object.entries(request).every(
+        ([key, value]) =>
+          key === 'id' || key === 'enabled' || value === undefined,
+      );
+    if (
+      trusted.agentAuthor ||
+      (trusted.provenance?.via === 'agent_tool' && !pauseOnly)
+    )
       return { activity, refusal: CLOUD_SCHEDULE_MESSAGES.agentEdit };
     // Where it runs changes only by moving it: a destination other than the
     // one shown (the server's, or this computer's before it read it) would
@@ -11136,6 +11707,253 @@ export class AutomationsService {
     });
     return next;
   }
+}
+
+/** A project, task and optional chat a workflow's step sends to. */
+interface WorkflowDestination {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId?: string;
+  /** A task a new worktree is built from, not one sent to. */
+  readonly base?: true;
+}
+
+/**
+ * A step value as a run resolves it, with the saved inputs substituted as
+ * the run's interpolation does; a value still reading anything else is
+ * unknown here.
+ */
+function resolvedStepValue(
+  value: unknown,
+  inputs: RunInputs,
+): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined;
+  // Trimmed, and blank is none, as the send step reads it.
+  const resolved = interpolateKnownInputs(
+    value,
+    inputs.values,
+    inputs.absent,
+  ).trim();
+  return resolved === '' || resolved.includes('${{') ? undefined : resolved;
+}
+
+/**
+ * The default values a definition's `event` trigger declares for its
+ * inputs, as a run applies them before the schedule's own. A stored
+ * document isn't normalized, so a default that isn't a scalar is skipped.
+ */
+function triggerInputDefaults(
+  pipeline: unknown,
+  event: ReturnType<typeof scheduleRunEvent>,
+): Record<string, string> {
+  const defaults: Record<string, string> = {};
+  if (event === 'unsupported' || !isRecord(pipeline) || !isRecord(pipeline.on))
+    return defaults;
+  const trigger = pipeline.on[event];
+  if (!isRecord(trigger) || !isRecord(trigger.inputs)) return defaults;
+  for (const [name, definition] of Object.entries(trigger.inputs)) {
+    if (!isRecord(definition)) continue;
+    const value = definition.default;
+    if (typeof value === 'string') defaults[name] = value;
+    else if (typeof value === 'number' || typeof value === 'boolean')
+      defaults[name] = String(value);
+  }
+  return defaults;
+}
+
+/** An env layer's literal string values; an expression isn't known here. */
+function literalEnv(value: unknown): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (!isRecord(value)) return env;
+  for (const [name, entry] of Object.entries(value)) {
+    if (typeof entry === 'string' && !entry.includes('${{')) env[name] = entry;
+  }
+  return env;
+}
+
+const ENV_EXPRESSION =
+  /\$\{\{\s*env(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*['"]([^'"]+)['"]\s*\])\s*\}\}/g;
+
+/** `value` with each `${{ env.X }}` a known literal env value names filled in. */
+function withLiteralEnv(
+  value: unknown,
+  env: Readonly<Record<string, string>>,
+): unknown {
+  if (typeof value !== 'string') return value;
+  return value.replace(
+    ENV_EXPRESSION,
+    (match: string, dotted?: string, bracketed?: string) => {
+      const name = dotted ?? bracketed;
+      return name !== undefined &&
+        Object.prototype.hasOwnProperty.call(env, name)
+        ? (env[name] ?? match)
+        : match;
+    },
+  );
+}
+
+/** The destination a project (or a Bot's), task and chat name, if any. */
+function destinationOf(
+  projectId: string | undefined,
+  botId: string | undefined,
+  taskId: string | undefined,
+  chatId: string | undefined,
+): WorkflowDestination | undefined {
+  // A Bot message names its Bot, whose project it runs in.
+  const project =
+    projectId ||
+    (botId !== undefined && isBotId(botId)
+      ? projectIdForBotId(botId)
+      : undefined);
+  if (!project || !taskId) return undefined;
+  return {
+    projectId: project,
+    worktreeId: taskId,
+    ...(chatId ? { chatId } : {}),
+  };
+}
+
+/**
+ * The destinations a stored workflow's steps name in their `with` values.
+ * A stored document isn't normalized, so any part that isn't well formed
+ * is skipped.
+ */
+function stepDestinations(
+  pipeline: unknown,
+  inputs: RunInputs,
+): WorkflowDestination[] {
+  const found: WorkflowDestination[] = [];
+  if (!isRecord(pipeline) || !isRecord(pipeline.jobs)) return found;
+  for (const job of Object.values(pipeline.jobs)) {
+    if (!isRecord(job) || !Array.isArray(job.steps)) continue;
+    const steps: readonly unknown[] = job.steps;
+    for (const step of steps) {
+      if (!isRecord(step) || !isRecord(step.with)) continue;
+      const values = step.with;
+      // Env values a step's `with` reads: the job's over the workflow's.
+      // A step's own env applies only after, as the executor layers them.
+      const env = {
+        ...literalEnv(pipeline.env),
+        ...literalEnv(job.env),
+      };
+      const read = (value: unknown): string | undefined =>
+        resolvedStepValue(withLiteralEnv(value, env), inputs);
+      // `workspace_id` is the run's alias for `project_id`.
+      const project = read(values.project_id) ?? read(values.workspace_id);
+      const destination = destinationOf(
+        project,
+        read(values.bot_id),
+        read(values.task_id),
+        read(values.chat_id),
+      );
+      if (destination !== undefined) found.push(destination);
+      // A new worktree built from a task's checkout needs that task.
+      if (step.uses === 'builtin/create-worktree') {
+        const base = destinationOf(
+          project,
+          read(values.bot_id),
+          read(values.base_task_id) ?? read(values.base_worktree_id),
+          undefined,
+        );
+        if (base !== undefined) found.push({ ...base, base: true });
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The inputs a run of `pipeline` starts with: its run trigger's declared
+ * defaults, then the schedule's saved values over them.
+ */
+function pipelineRunInputs(
+  pipeline: Pipeline,
+  inputs: Readonly<Record<string, string>>,
+): RunInputs {
+  const event = scheduleRunEvent(getTriggerTypes(pipeline.on));
+  // Resolved by type as the run resolves them, so a JSON input's
+  // properties read through; inputs the run would refuse are read raw.
+  if (event !== 'unsupported') {
+    try {
+      const declared = normalizePipelineInputs(
+        getTriggerInputDefs(pipeline.on, event),
+      );
+      const values = resolvePipelineInputs(declared, { ...inputs });
+      // A declared input left without a value reads as empty, as a run
+      // renders it.
+      const absent = Object.keys(declared ?? {}).filter(
+        (name) => !Object.prototype.hasOwnProperty.call(values, name),
+      );
+      return { values, absent };
+    } catch {
+      // Fall through to the raw values.
+    }
+  }
+  return {
+    values: { ...triggerInputDefaults(pipeline, event), ...inputs },
+    absent: [],
+  };
+}
+
+/** A run's resolved inputs, and the declared ones it leaves without a value. */
+interface RunInputs {
+  readonly values: Record<string, PipelineInputValue>;
+  readonly absent: readonly string[];
+}
+
+/** A resolved input's text, when it is text. */
+function inputText(value: PipelineInputValue | undefined): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * The first child workflow, down the calls in `called` from a run of
+ * `pipelineId` that has no origin, whose author a chat `matches` accepts. A
+ * child run takes its parent's origin, or else its own stored author, so
+ * each call path stops at its first author.
+ */
+function calledWorkflowAuthoredBy(
+  called: Iterable<string>,
+  pipelineId: string,
+  readWorkflowMetadata: ReturnType<typeof userPipelineLocalMetadataSnapshot>,
+  matches: (chat: PipelineAgentChatAddress | undefined) => boolean,
+): string | undefined {
+  const seen = new Set([pipelineId]);
+  const queue = [...called];
+  for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const author = readWorkflowMetadata(id).agentAuthor;
+    if (author === undefined) queue.push(...calledUserPipelineIds(id));
+    else if (matches(author.chat)) return id;
+  }
+  return undefined;
+}
+/**
+ * The agent chat a scheduled message was sent from, from its saved sender:
+ * the project or Bot chat, or the agent chat behind a pipeline's send.
+ */
+function scheduledSendSenderChat(
+  activity: ScheduledActivity,
+): PipelineAgentChatAddress | undefined {
+  const provenance = activity.agentScheduledSend?.provenance;
+  if (provenance === undefined) return undefined;
+  const { sender } = provenance;
+  if (sender.kind === 'project')
+    return {
+      projectId: sender.projectId,
+      worktreeId: sender.taskId,
+      chatId: sender.chatId,
+    };
+  if (sender.kind === 'bot')
+    return isBotId(sender.botId)
+      ? {
+          projectId: projectIdForBotId(sender.botId),
+          worktreeId: sender.taskId,
+          chatId: sender.chatId,
+        }
+      : undefined;
+  return 'agentOrigin' in provenance ? provenance.agentOrigin : undefined;
 }
 
 /** The user pipeline whose schedule guard a write of `action` takes. */

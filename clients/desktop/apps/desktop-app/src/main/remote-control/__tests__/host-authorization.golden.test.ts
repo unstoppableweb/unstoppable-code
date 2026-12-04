@@ -14,6 +14,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from 'node:fs/promises';
@@ -30,6 +31,8 @@ import {
   DESKTOP_ONE_WINDOW_MODE,
   HOSTED_DELEGATION_MAX_MS,
   HelloResultSchema,
+  PreviewHtmlFileResultSchema,
+  type RemoteFileTarget,
   REMOTE_EVENTS,
   REMOTE_METHODS,
   REMOTE_PROTOCOL_VERSION,
@@ -172,6 +175,8 @@ import { RpcPeer, RpcPublicError, RpcRemoteError } from '../transport/rpc-peer';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { TunnelStreamMux } from '../tunnel/stream-mux';
 import { webPreviewFlagOn } from '../host/web-preview-flag';
+import { HtmlFileServers } from '../host/html-file-servers';
+import type { AuthorizedFileRoots } from '../../lib/authorized-file-open';
 import { RemoteWebPreviewStore } from '../remote-web-preview-store';
 import {
   CLIENT_FEATURE_FLAGS,
@@ -182,6 +187,7 @@ import { TunnelOpenError } from '../tunnel/tunnel-socket';
 import { NEXT_PAGE, startDevServers } from './helpers/dev-servers';
 import {
   RemoteSessionManager,
+  SecureSession as SecureSessionClass,
   type RelayTransport,
   type SecureSession,
 } from '../transport/session-manager';
@@ -435,6 +441,11 @@ interface HostOptions {
   expectedPairingMs?: number;
   /** The web preview flag (CAN-7705); off by default. */
   webPreviewFlag?: boolean;
+  /** This computer's HTML file servers (CAN-8743); none by default. */
+  htmlFiles?: {
+    servers: HtmlFileServers;
+    authorize(target: RemoteFileTarget): Promise<AuthorizedFileRoots | null>;
+  };
   /**
    * This computer's saved web preview consent (CAN-7712) when no file is
    * there yet: on by default, so the flag's goldens see preview served;
@@ -453,6 +464,8 @@ interface HostOptions {
 
 interface Host {
   service: RemoteControlService;
+  /** `<account>|<device ID>` the host asked the relay to revoke (CAN-7468). */
+  relayRevocations: string[];
   store: TestStore;
   hub: Hub;
   dir: string;
@@ -720,10 +733,20 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
       });
     },
   });
+  const relayRevocations: string[] = [];
   const service = new RemoteControlService({
     store,
     createRelay: (relay: RemoteRelayFactoryOptions): RemoteRelay =>
       new Endpoint(hub, relay.deviceInfo(), relay.onStatusChange),
+    prepareRelayRevocation: () => {
+      const bound = options.account
+        ? options.account.current
+        : (options.signedInAccount ?? `account:${ACCOUNT_USER_ID}`);
+      return (deviceId: string): Promise<void> => {
+        relayRevocations.push(`${String(bound)}|${deviceId}`);
+        return Promise.resolve();
+      };
+    },
     fetchToken: (): ReturnType<RemoteControlServiceDeps['fetchToken']> =>
       Promise.resolve({
         token: 't',
@@ -862,6 +885,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
           };
         },
       },
+      ...(options.htmlFiles ? { htmlFiles: options.htmlFiles } : {}),
     },
     readLegacyPortalOptIn: (): Promise<LegacyPortalOptInRead> => {
       portal.reads += 1;
@@ -882,6 +906,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
   await service.initialize();
   return {
     service,
+    relayRevocations,
     store,
     hub,
     dir,
@@ -2254,10 +2279,10 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     ]);
   });
 
-  it("replays a paired plan approval's resolution with exactly its values, and nothing a host predating planResolution would be assumed to serve (CAN-8569)", async () => {
+  it('replays a paired plan approval with exactly its values, and nothing a host predating planResolution or planReview would be assumed to serve (CAN-8569)', async () => {
     const { host, rpc, answer } = await oneWindowSession({});
-    expect(answer.features?.oneWindow?.capabilities).toContain(
-      'planResolution',
+    expect(answer.features?.oneWindow?.capabilities).toEqual(
+      expect.arrayContaining(['planResolution', 'planReview']),
     );
     const request = (command: Record<string, unknown>): unknown[] => [
       {
@@ -2310,15 +2335,27 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       approvedAt: '2026-12-01T10:00:00.000Z',
       dismissedAt: null,
     };
+    // The write bound to what the approval read (CAN-8678), as the shared
+    // resolvePlanExit sends it under planReview (part 3a-2).
+    const bound = {
+      ...review,
+      expectedRevision: 3,
+      expectedSource: 'claude',
+      expectedReviewStatus: 'pending',
+    };
     const accepted: Array<[string, unknown[]]> = [
       [IPC_CHANNELS.chatCommand, decide()],
+      [IPC_CHANNELS.trackedPlansUpdate, [bound]],
+      [IPC_CHANNELS.chatCommand, start('Approved')],
+      [IPC_CHANNELS.chatCommand, start('Approved. Implement the plan.')],
     ];
     for (const [channel, args] of accepted)
       expect(await invokeCodeWith(rpc, channel, args)).toBe('ok');
     expect(host.bridge.invokeArgs).toEqual(accepted.map(([, args]) => args));
     // Refused before replay: a patch that turns plan mode on or writes any
     // other key, a missing or mistyped guard, other text, a link to another
-    // message or a written outcome, and a plan write that isn't an approval.
+    // message or a written outcome, a write unbound from what was read, and
+    // a plan write that isn't an approval.
     const refused: Array<[string, unknown[]]> = [
       [IPC_CHANNELS.chatCommand, decide({ ...resolution, planMode: true })],
       [IPC_CHANNELS.chatCommand, decide({ ...resolution, autoArchive: true })],
@@ -2333,13 +2370,13 @@ describe('one-window desktop controllers (CAN-7758)', () => {
           expectedPendingPlanExitRequestId: 'plan-req-1',
         }),
       ],
-      // The implementation send waits for the host's terminal rule
-      // (CAN-8704, CAN-8569 part 3), so even the approval text is refused.
-      [IPC_CHANNELS.chatCommand, start('Approved')],
-      [IPC_CHANNELS.chatCommand, start('Approved. Implement the plan.')],
-      // So does the tracked plan's write, even the approval's own: it lands
-      // with the source check under the plan lock (CAN-8678, part 3).
+      // An approval write that doesn't name the revision, source and pending
+      // review it read.
       [IPC_CHANNELS.trackedPlansUpdate, [review]],
+      [
+        IPC_CHANNELS.trackedPlansUpdate,
+        [{ ...bound, expectedSource: 'opencode' }],
+      ],
       [IPC_CHANNELS.chatCommand, start('Approved. Also push to main.')],
       [IPC_CHANNELS.chatCommand, start('Approved', { userMessageId: 'other' })],
       [IPC_CHANNELS.chatCommand, start('Approved', { outcome: 'completed' })],
@@ -2347,9 +2384,9 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         IPC_CHANNELS.trackedPlansUpdate,
         [{ ...review, reviewStatus: 'pending' }],
       ],
-      [IPC_CHANNELS.trackedPlansUpdate, [{ ...review, content: '# Mine' }]],
-      [IPC_CHANNELS.trackedPlansUpdate, [{ ...review, hidden: true }]],
-      [IPC_CHANNELS.trackedPlansUpdate, [review, {}]],
+      [IPC_CHANNELS.trackedPlansUpdate, [{ ...bound, content: '# Mine' }]],
+      [IPC_CHANNELS.trackedPlansUpdate, [{ ...bound, hidden: true }]],
+      [IPC_CHANNELS.trackedPlansUpdate, [bound, {}]],
     ];
     for (const [channel, args] of refused)
       expect(await invokeCodeWith(rpc, channel, args)).toBe(
@@ -2358,9 +2395,10 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     expect(host.bridge.invokeArgs).toHaveLength(accepted.length);
     // The controlling side sends none of them to a host that announces
     // `send` and `settings` without `planResolution`, as a host released before
-    // it does: there the paired chat's plan card stays read-only.
+    // it does: there the paired chat's plan card stays read-only. A host that
+    // announces `planResolution` without `planReview` gets the decision only.
     const policy = createOneWindowSessionPolicy(VERSION);
-    const olderHost: HelloResult = {
+    const hostWithout = (...missing: string[]): HelloResult => ({
       ...answer,
       features: {
         controllerProfiles: true,
@@ -2368,15 +2406,22 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         hostedDelegation: true,
         oneWindow: {
           capabilities: ONE_WINDOW_CAPABILITIES.filter(
-            (capability) => capability !== 'planResolution',
+            (capability) => !missing.includes(capability),
           ),
         },
       },
-    };
+    });
+    const olderHost = hostWithout('planResolution', 'planReview');
+    const decisionOnlyHost = hostWithout('planReview');
     for (const [channel, args] of accepted) {
       expect(policy.allowsInvocation(channel, args, answer)).toBe(true);
       expect(policy.allowsInvocation(channel, args, olderHost)).toBe(false);
     }
+    expect(
+      accepted.map(([channel, args]) =>
+        policy.allowsInvocation(channel, args, decisionOnlyHost),
+      ),
+    ).toEqual([true, false, false, false]);
   });
 
   it('holds every call that changes something to its reviewed fields, one case per call', async () => {
@@ -2681,6 +2726,58 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         oneWindowInvocationAllowed('chat:command', call, withoutDelivery),
       ).toBe(false);
     }
+    // An edit session's token (CAN-8815) needs `deliveryEditTokens`, and
+    // only a UUID passes. The same actions without one, as an older
+    // controller sends them, still need only `deliveryActions`.
+    const token = '5f0c1d2e-3b4a-4c5d-8e6f-7a8b9c0d1e2f';
+    const withoutTokens = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((c) => c !== 'deliveryEditTokens'),
+    );
+    for (const action of ['edit', 'save-draft', 'save', 'close-editor']) {
+      const tokened = [delivery({ action, text: '', editToken: token })];
+      expect(oneWindowInvocationAllowed('chat:command', tokened, all)).toBe(
+        true,
+      );
+      expect(
+        oneWindowInvocationAllowed('chat:command', tokened, withoutTokens),
+      ).toBe(false);
+      expect(
+        oneWindowInvocationAllowed(
+          'chat:command',
+          [delivery({ action, text: '' })],
+          withoutTokens,
+        ),
+      ).toBe(true);
+    }
+    // chat-state's own validation, which every host route runs, refuses a
+    // malformed token as invalid input (not as a stale row) and never echoes
+    // it back.
+    expect(() =>
+      validateChatCommandRequest(
+        delivery({ action: 'save', text: '', editToken: token }),
+      ),
+    ).not.toThrow();
+    for (const editToken of ['not-a-token', `${token}0`, '', 42]) {
+      expect(
+        oneWindowInvocationAllowed(
+          'chat:command',
+          [delivery({ action: 'save', text: '', editToken })],
+          all,
+        ),
+      ).toBe(false);
+      let refusal: unknown;
+      try {
+        validateChatCommandRequest(
+          delivery({ action: 'save', text: '', editToken }),
+        );
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal).toMatchObject({ code: 'invalid_request' });
+      const message = refusal instanceof Error ? refusal.message : '';
+      expect(message).toContain('command.editToken');
+      if (editToken !== '') expect(message).not.toContain(String(editToken));
+    }
     for (const fields of [
       { action: 'queue' },
       { action: 'cancel' },
@@ -2796,6 +2893,95 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       IPC_CHANNELS.sidebarItemGroupsMoveItem,
       IPC_CHANNELS.sidebarItemGroupsUngroup,
     ]);
+  });
+
+  it("replays a paired task's changed files and diffs only in their reviewed shapes, never a revert (CAN-7777)", async () => {
+    const { host, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toContain('changes');
+    const worktree = { projectId: 'shop', worktreeId: 'release' };
+    const diff = { ...worktree, filePath: 'src/app.ts', source: 'combined' };
+    const turn = {
+      ...worktree,
+      filePath: 'src/app.ts',
+      startTree: 'a'.repeat(40),
+      endTree: 'b'.repeat(40),
+    };
+    // Outside its shape: a path out of the repository, another computer's
+    // ids, this computer's shared-container viewer or a Bot's home, an
+    // unknown source; a revert, which stays off (CAN-8580); and a turn's
+    // snapshot diff, even well formed, until it is bound to a recorded turn
+    // (review 4).
+    for (const [channel, args] of [
+      [IPC_CHANNELS.activityFileDiff, [{ ...diff, filePath: '../.ssh/id' }]],
+      [IPC_CHANNELS.activityFileDiff, [{ ...diff, filePath: '/etc/hosts' }]],
+      [IPC_CHANNELS.activityFileDiff, [{ ...diff, source: 'index' }]],
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        [{ ...worktree, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+      ],
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        [{ ...worktree, projectId: 'shared-container-viewer' }],
+      ],
+      // A Bot's home is not a task (review 2).
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        [{ ...worktree, projectId: 'app-advisor' }],
+      ],
+      [IPC_CHANNELS.activityFileDiff, [{ ...diff, projectId: 'app-advisor' }]],
+      // Nor is the standalone chat's Cowork folder (review 3).
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        [{ ...worktree, projectId: 'standalone-chat' }],
+      ],
+      [
+        IPC_CHANNELS.activityFileDiff,
+        [{ ...diff, projectId: 'standalone-chat' }],
+      ],
+      // Nor is the Pipeline Editor's sentinel pair (#11701).
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        [
+          {
+            projectId: PIPELINE_EDITOR_PROJECT_ID,
+            worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+          },
+        ],
+      ],
+      [IPC_CHANNELS.activityTurnFileDiff, [turn]],
+      [
+        IPC_CHANNELS.activityRevertFile,
+        [{ ...worktree, filePath: 'src/app.ts', status: 'modified' }],
+      ],
+    ] as const)
+      expect([channel, await invokeCodeWith(rpc, channel, [...args])]).toEqual([
+        channel,
+        'remote_channel_unavailable',
+      ]);
+    expect(host.bridge.invokes).toEqual([]);
+    // A send of a read would get no reply, so it is dropped.
+    rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: IPC_CHANNELS.activityChangedFiles,
+      args: [worktree],
+    });
+    // In shape, each reaches the host with exactly its arguments.
+    // A real project named `pipeline-editor` is a task.
+    const allowed = [
+      [IPC_CHANNELS.activityChangedFiles, worktree],
+      [
+        IPC_CHANNELS.activityChangedFiles,
+        { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: 'release' },
+      ],
+      [IPC_CHANNELS.activityFileDiff, { ...diff, repoId: 'api' }],
+    ] as const;
+    for (const [channel, request] of allowed)
+      expect(await invokeCodeWith(rpc, channel, [request])).toBe('ok');
+    await settle(20);
+    expect(host.bridge.posts).toEqual([]);
+    expect(host.bridge.invokes).toEqual(allowed.map(([channel]) => channel));
+    expect(host.bridge.invokeArgs).toEqual(
+      allowed.map(([, request]) => [request]),
+    );
   });
 
   it("replays a paired task's summary, plans and live background work only for its own ids, and forwards their pushes (CAN-7777)", async () => {
@@ -3060,9 +3246,12 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.pluginCatalog,
       // A paired chat's plan approval (CAN-8569).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.planResolution,
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.planReview,
       // Read only, but only where a host announces it: a paired task's
       // summary, plans and live background work (CAN-7777).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.activityReads,
+      // And a paired task's changes (CAN-7777).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.changes,
     ];
     expect(readOnly).toEqual(
       new Set(
@@ -3924,6 +4113,39 @@ describe('browser controller channels', () => {
     ]);
   });
 
+  it('advertises scoped schedule impact reads to a paired browser', async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(answer.features).toMatchObject({ archiveScheduleImpact: true });
+    const channel = IPC_CHANNELS.automationsListArchiveImpact;
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+
+    const task = { projectId: 'project-one', worktreeId: 'worktree-one' };
+    const chat = { ...task, chatIds: ['chat-one'] };
+    expect(await invokeCodeWith(rpc, channel, [{ ...task, chatIds: [] }])).toBe(
+      ARGUMENTS_REFUSED_CODE,
+    );
+    expect(
+      await invokeCodeWith(rpc, channel, [{ ...chat, path: '/tmp' }]),
+    ).toBe(ARGUMENTS_REFUSED_CODE);
+    expect(
+      await invokeCodeWith(rpc, channel, [{ ...task, chatIds: ['../secret'] }]),
+    ).toBe(ARGUMENTS_REFUSED_CODE);
+    // A tab close names its chats; a bulk removal reads the whole task.
+    expect(await invokeCodeWith(rpc, channel, [chat])).toBe('ok');
+    expect(await invokeCodeWith(rpc, channel, [task])).toBe('ok');
+    expect(host.bridge.invokeArgs).toEqual([[chat], [task]]);
+  });
+
   it('serves script review to browsers only, and never the found push or a terminal', async () => {
     // The script review the desktop's own dialog makes, and the push its
     // snapshot refreshes on (CAN-6038). Execution stays terminal-bound.
@@ -4184,6 +4406,288 @@ describe('browser controller channels', () => {
     });
     expect(await invokeCode(fromBrowser.rpc, channel)).toBe('ok');
     expect(host.bridge.invokes).toEqual([channel]);
+  });
+
+  it("serves a chat attachment's picture to phones only, never the general file preview (PM 262)", async () => {
+    // A paired phone reads the pictures a chat's messages carry through the
+    // scoped `chat:read-attachment-preview`, which the computer serves only
+    // for a file the named message's record lists. The general
+    // `file:read-preview` takes any path, so it stays off the mobile list.
+    const channel = IPC_CHANNELS.chatReadAttachmentPreview;
+    expect(channel).toBe('chat:read-attachment-preview');
+    expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
+    expect(MOBILE_CONTROLLER_CHANNELS).toContain(channel);
+    expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(channel);
+    const preview = IPC_CHANNELS.fileReadPreview;
+    expect(preview).toBe('file:read-preview');
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(preview);
+    const request = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      messageId: 'message-1',
+      path: '/attachments/picture.png',
+    };
+    const hub = new Hub();
+    const root = generateDeviceKeyPair();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const stranger = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          {
+            deviceId: root.deviceId,
+            name: 'Agents',
+            platform: 'linux',
+            kind: 'hosted',
+            publicKey: root.publicKey,
+            pairedAt: new Date(0).toISOString(),
+          },
+        ],
+      },
+    });
+    // A phone this computer never paired is not served at all.
+    await expect(control(host, stranger)).rejects.toThrow();
+    const fromPhone = await control(host, phone);
+    await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(
+      await invokeCodeWith(fromPhone.rpc, preview, [
+        { absolutePath: request.path },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromPhone.rpc, channel, [request])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([channel]);
+    expect(host.bridge.invokeArgs).toEqual([[request]]);
+    const fromBrowser = await control(host, browser);
+    await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(await invokeCodeWith(fromBrowser.rpc, channel, [request])).toBe(
+      'remote_channel_unavailable',
+    );
+    const child = addController(hub, 'hosted');
+    const hosted = await control(
+      host,
+      child,
+      delegate(root, child.identity.publicKey, Date.now() + 60_000),
+    );
+    await hello(hosted.rpc);
+    expect(await invokeCodeWith(hosted.rpc, channel, [request])).toBe(
+      'remote_channel_unavailable',
+    );
+    expect(host.bridge.invokes).toEqual([channel]);
+  });
+
+  const PICTURE_REQUEST = {
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+    path: '/attachments/picture.png',
+  };
+  const PICTURE_REPLY = {
+    ok: true,
+    mediaType: 'image/png',
+    data: 'iVBORw0KGgo=',
+    byteLength: 8,
+  };
+
+  it("drops a phone's held frames when it is unpaired after a chat attachment picture, and only then (PM 262, CAN-8364)", async () => {
+    const request = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      messageId: 'message-1',
+      path: '/attachments/picture.png',
+    };
+    const hub = new Hub();
+    const viewer = addController(hub, 'mobile');
+    const reader = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [pinned(viewer, 'mobile'), pinned(reader, 'mobile')],
+      },
+      // Only a reply carrying the picture's bytes is marked.
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.chatReadAttachmentPreview
+          ? PICTURE_REPLY
+          : 'ok',
+    });
+    const sessions = new Map<string, SecureSession>();
+    for (const phone of [viewer, reader]) {
+      const { session, rpc } = await control(host, phone);
+      await hello(rpc, {
+        version: VERSION,
+        controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+      });
+      sessions.set(phone.deviceId, session);
+      // Both read the transcript; only the viewer reads a picture.
+      expect(await invokeCodeWith(rpc, IPC_CHANNELS.chatGetState, [])).toBe(
+        'ok',
+      );
+      if (phone === viewer)
+        expect(
+          await invokeCodeWith(rpc, IPC_CHANNELS.chatReadAttachmentPreview, [
+            request,
+          ]),
+        ).toBe('ok');
+    }
+    const resume = jest.spyOn(
+      SecureSessionClass.prototype,
+      'setResumeNegotiated',
+    );
+    try {
+      // The host's session of each, as it ends: dropping its held frames
+      // is setResumeNegotiated(false) on the host's side.
+      for (const phone of [reader, viewer]) {
+        resume.mockClear();
+        await host.service.forgetDevice({
+          deviceId: phone.deviceId,
+          role: 'controller',
+        });
+        const controllerSession = sessions.get(phone.deviceId);
+        await until(() => controllerSession?.isClosed === true);
+        const dropped = resume.mock.calls.filter(([value]) => !value).length;
+        expect([phone === viewer ? 'viewer' : 'reader', dropped > 0]).toEqual([
+          phone === viewer ? 'viewer' : 'reader',
+          phone === viewer,
+        ]);
+      }
+    } finally {
+      resume.mockRestore();
+    }
+  });
+
+  /** A phone's resumable control session that records its endings. */
+  async function resumablePhone(
+    host: Host,
+    phone: Controller,
+  ): Promise<{ session: SecureSession; rpc: RpcPeer; ended: unknown[] }> {
+    const session = await phone.sessions.connect({
+      peerDeviceId: host.identity.deviceId,
+      purpose: 'control',
+      pinnedPeerPublicKey: host.identity.publicKey,
+    });
+    const ended: unknown[] = [];
+    const rpc = new RpcPeer(session, {
+      onRequest: (): Promise<never> => Promise.reject(new Error('Not served.')),
+      onEvent: (name, payload): void => {
+        if (name === REMOTE_EVENTS.ended) ended.push(payload);
+      },
+    });
+    await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+      transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION },
+    });
+    // The phone's side of the agreed resume, as its transport records it.
+    session.setResumeNegotiated(true);
+    return { session, rpc, ended };
+  }
+
+  it("stops a phone's pictures the moment it revokes its own pairing, while the save is pending, and still answers its revoke (PM 262, CAN-8364)", async () => {
+    const hub = new Hub();
+    const phone = addController(hub, 'mobile');
+    const held: Array<() => void> = [];
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(phone, 'mobile')] },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.chatReadAttachmentPreview
+          ? new Promise((resolve) => held.push(() => resolve(PICTURE_REPLY)))
+          : 'ok',
+    });
+    const { session, rpc } = await resumablePhone(host, phone);
+    // One picture delivered, one still being read.
+    const first = rpc.request(REMOTE_METHODS.invoke, {
+      channel: IPC_CHANNELS.chatReadAttachmentPreview,
+      args: [PICTURE_REQUEST],
+    });
+    await until(() => held.length === 1);
+    held[0]?.();
+    await expect(first).resolves.toEqual(PICTURE_REPLY);
+    const inFlight = rpc.request(REMOTE_METHODS.invoke, {
+      channel: IPC_CHANNELS.chatReadAttachmentPreview,
+      args: [PICTURE_REQUEST],
+    });
+    await until(() => held.length === 2);
+
+    const revocable = jest.spyOn(
+      SecureSessionClass.prototype,
+      'revokeRevocable',
+    );
+    const resume = jest.spyOn(
+      SecureSessionClass.prototype,
+      'setResumeNegotiated',
+    );
+    let save = (): void => undefined;
+    host.store.gate = new Promise<void>((resolve) => {
+      save = resolve;
+    });
+    try {
+      const revoke = rpc.request(REMOTE_METHODS.pairRevoke, {});
+      // The authority change, before the removal is saved and the session
+      // ends: pictures stop and its held frames are dropped.
+      await until(() => revocable.mock.calls.length > 0);
+      expect(resume.mock.calls.some(([value]) => !value)).toBe(true);
+      expect(session.isClosed).toBe(false);
+      // The picture still being read is answered without its bytes.
+      held[1]?.();
+      await expect(inFlight).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      save();
+      await expect(revoke).resolves.toEqual({ revoked: true });
+      await until(() => session.isClosed);
+    } finally {
+      host.store.gate = null;
+      revocable.mockRestore();
+      resume.mockRestore();
+    }
+  });
+
+  it('lets a suspended phone that read a picture resume after Disconnect to hear its ending (PM 262, CAN-8364)', async () => {
+    const hub = new Hub();
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(phone, 'mobile')] },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.chatReadAttachmentPreview
+          ? PICTURE_REPLY
+          : 'ok',
+    });
+    const { session, rpc, ended } = await resumablePhone(host, phone);
+    await expect(
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.chatReadAttachmentPreview,
+        args: [PICTURE_REQUEST],
+      }),
+    ).resolves.toEqual(PICTURE_REPLY);
+    const hostId = host.identity.deviceId;
+    host.hub.cut.add(`${hostId}>${phone.deviceId}`);
+    host.hub.cut.add(`${phone.deviceId}>${hostId}`);
+    host.hub.endpoints.get(hostId)?.peerWent(phone.deviceId, 'offline');
+    phone.endpoint.peerWent(hostId, 'offline');
+    expect(session.state).toBe('suspended');
+    // Disconnect is no authority change: the phone stays paired, so it
+    // keeps its resume and reads the ending that tells it to stay away.
+    await host.service.disconnectController(phone.deviceId);
+    host.hub.cut.delete(`${hostId}>${phone.deviceId}`);
+    host.hub.cut.delete(`${phone.deviceId}>${hostId}`);
+    phone.endpoint.peerWent(hostId, 'online');
+    await until(() => ended.length > 0 || session.isClosed);
+    await until(() => session.isClosed);
+    expect(ended).toEqual([{ reason: 'disconnected' }]);
   });
 
   it('announces Bots and serves the Bot registry read and Bot archive to desktops and browsers only (CAN-7400, CAN-8299)', async () => {
@@ -7013,6 +7517,86 @@ describe('pairing', () => {
     expect((await repairing).approved).toBe(false);
     expect((await host.readSettings()).pairedControllers).toEqual([]);
   });
+
+  it('asks the relay to revoke a forgotten controller, and never a forgotten host (CAN-7468)', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const phone = addController(hub, 'mobile');
+    const office = addController(hub, 'desktop');
+    await host.store.update((current) => ({
+      ...current,
+      pairedControllers: [pinned(phone, 'mobile')],
+      pairedHosts: [pinned(office)],
+    }));
+    await host.service.forgetDevice({
+      deviceId: phone.deviceId,
+      role: 'controller',
+    });
+    const revoked = `account:${ACCOUNT_USER_ID}|${phone.deviceId}`;
+    expect(host.relayRevocations).toEqual([revoked]);
+    // A paired host this computer controls is removed, and never revoked.
+    await host.service.forgetDevice({
+      deviceId: office.deviceId,
+      role: 'host',
+    });
+    expect((await host.readSettings()).pairedHosts).toEqual([]);
+    expect(host.relayRevocations).toEqual([revoked]);
+  });
+
+  it('still asks the relay to revoke a forgotten controller when saving the pairing fails (CAN-7468)', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const phone = addController(hub, 'mobile');
+    await host.store.update((current) => ({
+      ...current,
+      pairedControllers: [pinned(phone, 'mobile')],
+    }));
+    const saveFailure = Promise.reject(new Error('disk full'));
+    saveFailure.catch(() => undefined);
+    host.store.gate = saveFailure;
+    try {
+      await expect(
+        host.service.forgetDevice({
+          deviceId: phone.deviceId,
+          role: 'controller',
+        }),
+      ).rejects.toThrow('disk full');
+    } finally {
+      host.store.gate = null;
+    }
+    // Local authorization was cut before the save, so the relay cuts it too.
+    expect(host.relayRevocations).toEqual([
+      `account:${ACCOUNT_USER_ID}|${phone.deviceId}`,
+    ]);
+  });
+
+  it('revokes a forgotten controller under the account that forgot it, even if the account changes during the save (CAN-7468)', async () => {
+    const hub = new Hub();
+    const account: { current: string | null } = {
+      current: `account:${ACCOUNT_USER_ID}`,
+    };
+    const host = await createHost(hub, { settings: {}, account });
+    const phone = addController(hub, 'mobile');
+    await host.store.update((current) => ({
+      ...current,
+      pairedControllers: [pinned(phone, 'mobile')],
+    }));
+    let release = (): void => undefined;
+    host.store.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const forgetting = host.service.forgetDevice({
+      deviceId: phone.deviceId,
+      role: 'controller',
+    });
+    account.current = 'account:someone-else';
+    host.store.gate = null;
+    release();
+    await forgetting;
+    expect(host.relayRevocations).toEqual([
+      `account:${ACCOUNT_USER_ID}|${phone.deviceId}`,
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -9564,6 +10148,28 @@ describe('web preview', () => {
     };
   }
 
+  /** Fetches `path` from `host:port` by that name: the answer, or the open's code. */
+  function fetchPath(
+    tunnels: TunnelStreamMux,
+    served: { host: string; port: number },
+    path: string,
+  ): Promise<string> {
+    const socket = tunnels.openStream(served.host, served.port, {
+      class: 'loopback',
+    });
+    return new Promise((resolve) => {
+      const parts: Buffer[] = [];
+      socket.on('data', (part: Buffer) => parts.push(part));
+      socket.once('end', () => resolve(Buffer.concat(parts).toString()));
+      socket.once('error', (error: Error) =>
+        resolve(error instanceof TunnelOpenError ? error.code : error.message),
+      );
+      socket.write(
+        `GET ${path} HTTP/1.1\r\nHost: ${served.host}:${String(served.port)}\r\nConnection: close\r\n\r\n`,
+      );
+    });
+  }
+
   /** Fetches a page through one stream: the answer, or the open's code. */
   function fetchPage(tunnels: TunnelStreamMux, port: number): Promise<string> {
     const socket = tunnels.openStream('localhost', port, {
@@ -9580,6 +10186,23 @@ describe('web preview', () => {
         'GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
       );
     });
+  }
+
+  /**
+   * `fetchPage`, followed by the reason the host logged when it refused the
+   * open, so a refusal names the check that made it.
+   */
+  async function fetchPageOrReason(
+    host: Host,
+    tunnels: TunnelStreamMux,
+    port: number,
+  ): Promise<string> {
+    const logged = host.logs.length;
+    const answer = await fetchPage(tunnels, port);
+    const refusal = host.logs
+      .slice(logged)
+      .find((line) => line.startsWith('Remote web preview stream refused'));
+    return refusal === undefined ? answer : `${answer}: ${refusal}`;
   }
 
   /**
@@ -9657,7 +10280,9 @@ describe('web preview', () => {
     });
     const asking = await previewSession(host, studio);
     expect(asking.features).toEqual(ADVERTISED);
-    expect(await fetchPage(asking.tunnels, servers.port)).toContain(NEXT_PAGE);
+    expect(
+      await fetchPageOrReason(host, asking.tunnels, servers.port),
+    ).toContain(NEXT_PAGE);
     // A desktop controller that didn't ask is neither told nor served.
     const silent = await previewSession(host, studio, {});
     expect(silent.features).toBeUndefined();
@@ -9666,6 +10291,76 @@ describe('web preview', () => {
     const fromBrowser = await previewSession(host, browser);
     expect(fromBrowser.features).toBeUndefined();
     expect(host.service.webPreviewAllowed()).toBe(true);
+  });
+
+  it("serves a project's HTML file only to a desktop controller that negotiated preview, and its server to that controller's tunnel alone (CAN-8743)", async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'can-8743-')));
+    cleanups.push(() => rm(base, { recursive: true, force: true }));
+    const project = join(base, 'project');
+    await mkdir(join(project, 'site'), { recursive: true });
+    await writeFile(
+      join(project, 'site', 'index.html'),
+      '<h1>Studio page</h1>',
+    );
+    await writeFile(join(base, 'elsewhere.html'), '<h1>Elsewhere</h1>');
+    const htmlServers = new HtmlFileServers({ now: Date.now, maxBytes: 1024 });
+    cleanups.push(() => htmlServers.closeAll());
+    const hub = new Hub();
+    const laptop = addController(hub, 'desktop');
+    const studio = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(laptop), pinned(studio)] },
+      webPreviewFlag: true,
+      htmlFiles: {
+        servers: htmlServers,
+        // Only a request that names its project has roots.
+        authorize: (target) =>
+          Promise.resolve(
+            target.projectId === undefined ? null : { paths: [project] },
+          ),
+      },
+    });
+    const page = {
+      absolutePath: join(project, 'site', 'index.html'),
+      projectId: 'studio-project',
+      worktreeId: 'main',
+    };
+    const asking = await previewSession(host, laptop);
+    const served = PreviewHtmlFileResultSchema.parse(
+      await asking.rpc.request(REMOTE_METHODS.previewHtmlFile, page),
+    );
+    expect(await fetchPath(asking.tunnels, served, served.path)).toContain(
+      '<h1>Studio page</h1>',
+    );
+    // Another controller with preview can't reach that server's port.
+    const other = await previewSession(host, studio);
+    expect(await fetchPath(other.tunnels, served, served.path)).toBe('policy');
+    // A session whose hello didn't negotiate preview gets no server.
+    const silent = await previewSession(host, studio, {});
+    await expect(
+      silent.rpc.request(REMOTE_METHODS.previewHtmlFile, page),
+    ).rejects.toThrow('is not available to this controller');
+    // A request that names no project, a file outside the project, or
+    // another file type is refused.
+    await expect(
+      asking.rpc.request(REMOTE_METHODS.previewHtmlFile, {
+        absolutePath: page.absolutePath,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      asking.rpc.request(REMOTE_METHODS.previewHtmlFile, {
+        ...page,
+        absolutePath: join(base, 'elsewhere.html'),
+      }),
+    ).rejects.toThrow();
+    expect(htmlServers.size).toBe(1);
+    // Turning preview off closes every server and refuses new ones.
+    host.setWebPreviewFlag(false);
+    await until(() => htmlServers.size === 0);
+    await expect(
+      asking.rpc.request(REMOTE_METHODS.previewHtmlFile, page),
+    ).rejects.toThrow();
+    expect(htmlServers.size).toBe(0);
   });
 
   it('serves opens once a hello negotiates preview, even after an earlier open was refused', async () => {

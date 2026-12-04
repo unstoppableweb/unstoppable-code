@@ -31,6 +31,10 @@ import {
   type PipelineDefinitionImportParams,
   type PipelineDefinitionImportResult,
   type PipelineDefinitionListParams,
+  type PipelineDefinitionRemoteClearParams,
+  type PipelineDefinitionRemoteClearResult,
+  type PipelineDefinitionRemoteSetParams,
+  type PipelineDefinitionRemoteSetResult,
   type PipelineDefinitionSetEnabledParams,
   type PipelineDefinitionSetEnabledResult,
   type PipelineDefinitionSource,
@@ -38,6 +42,7 @@ import {
   type PipelineDefinitionUpsertParams,
   type PipelineDefinitionUpsertResult,
 } from '@canopy/protocol/canopy-core';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import type {
   IPCResultWithOutcome,
   Pipeline,
@@ -133,7 +138,9 @@ export type PipelineDefinitionWriteOperation =
   | 'delete'
   | 'duplicate'
   | 'setEnabled'
-  | 'import';
+  | 'import'
+  | 'remoteSet'
+  | 'remoteClear';
 
 /**
  * The daemon route for main's definition writes. `serves` is the routing
@@ -176,6 +183,16 @@ export interface PipelineDefinitionWriteRoute {
     params: PipelineDefinitionImportParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<PipelineDefinitionImportResult>;
+  /** A route that serves `remoteSet` sends it here. */
+  remoteSet?(
+    params: PipelineDefinitionRemoteSetParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<PipelineDefinitionRemoteSetResult>;
+  /** A route that serves `remoteClear` sends it here. */
+  remoteClear?(
+    params: PipelineDefinitionRemoteClearParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<PipelineDefinitionRemoteClearResult>;
 }
 
 let definitionWriteRoute: (() => PipelineDefinitionWriteRoute | null) | null =
@@ -268,8 +285,19 @@ async function sendDefinitionWrite<Result>(
     );
   }
   if (!route?.serves(operation)) return inProcess();
+  if (!routeImplements(route, operation)) throw unservedRouteWrite();
   const pending = typeof owner === 'function' ? await owner() : owner;
   return sendRoutedDefinitionWrite(route, idempotencyKey, routed, { pending });
+}
+
+/** Whether a route that serves a write has the method that sends it. */
+function routeImplements(
+  route: PipelineDefinitionWriteRoute,
+  operation: PipelineDefinitionWriteOperation,
+): boolean {
+  if (operation === 'remoteSet') return route.remoteSet !== undefined;
+  if (operation === 'remoteClear') return route.remoteClear !== undefined;
+  return true;
 }
 
 /**
@@ -540,6 +568,11 @@ function failedDefinitionWrite(
 export interface UserPipelineWrite {
   /** Absent creates a pipeline under a new id. */
   id?: string;
+  /**
+   * For a create, the id the new pipeline takes; an id in use refuses the
+   * write. Only without `id`.
+   */
+  createId?: string;
   /** The revision the caller loaded; absent writes without a precondition. */
   expectedRevision?: number;
   name: string;
@@ -636,6 +669,7 @@ export async function saveUserPipeline(
   const idempotencyKey = randomUUID();
   const params: PipelineDefinitionUpsertParams = {
     definitionId: write.id ?? null,
+    ...(write.createId !== undefined && { createId: write.createId }),
     expectedRevision: write.expectedRevision ?? null,
     scope: {},
     source: 'user',
@@ -783,6 +817,98 @@ export async function deleteUserPipeline(
       (route, options) => route.delete(params, options),
     );
     return { success: true };
+  } catch (error) {
+    return failedDefinitionWrite(error);
+  }
+}
+
+/**
+ * A write a route says it serves but has no method for. It's refused before
+ * anything is sent, so it's a definite refusal, never an unknown outcome.
+ */
+function unservedRouteWrite(): CanopyOperationError {
+  return pipelineDefinitionError(
+    'core.pipeline.sourceUnavailable',
+    'This host cannot record share links.',
+  );
+}
+
+/**
+ * Records a user definition's share link through core, replacing the one it
+ * had. `remote.sharedAt` must be the share's real update time: an older link
+ * than the recorded one is refused, so a late resend can't put it back.
+ */
+export async function setPipelineDefinitionRemoteLink(
+  id: string,
+  remote: ShareRemoteMetadata,
+  caller: CanopyCallerDescriptor = PIPELINE_DEFINITION_DESKTOP_CALLER,
+): Promise<IPCResultWithOutcome<PipelineInfo>> {
+  const idempotencyKey = randomUUID();
+  const params: PipelineDefinitionRemoteSetParams = {
+    scope: {},
+    source: 'user',
+    definitionId: id,
+    remote,
+    _meta: { idempotencyKey },
+  };
+  try {
+    const { definition } = await sendDefinitionWrite(
+      'remoteSet',
+      idempotencyKey,
+      () =>
+        getDesktopCanopyRuntime().instruction(
+          'core.pipeline.definition.remote.set',
+          params,
+          { caller, metadata: { idempotencyKey } },
+        ),
+      (route, options) => {
+        if (!route.remoteSet) throw unservedRouteWrite();
+        return route.remoteSet(params, options);
+      },
+    );
+    return {
+      success: true,
+      data: savedPipelineInfo(
+        definition,
+        parsePipelineText(definition.document),
+      ),
+    };
+  } catch (error) {
+    return failedDefinitionWrite(error);
+  }
+}
+
+/**
+ * Removes the share link from every user definition linked to `remoteId`,
+ * through core, and answers how many lost it.
+ */
+export async function clearPipelineDefinitionRemoteLinks(
+  remoteId: string,
+  caller: CanopyCallerDescriptor = PIPELINE_DEFINITION_DESKTOP_CALLER,
+): Promise<IPCResultWithOutcome<number>> {
+  const idempotencyKey = randomUUID();
+  const params: PipelineDefinitionRemoteClearParams = {
+    scope: {},
+    source: 'user',
+    remoteId,
+    _meta: { idempotencyKey },
+  };
+  try {
+    const { cleared } = await sendDefinitionWrite(
+      'remoteClear',
+      idempotencyKey,
+      () =>
+        getDesktopCanopyRuntime().instruction(
+          'core.pipeline.definition.remote.clear',
+          params,
+          { caller, metadata: { idempotencyKey } },
+        ),
+      (route, options) => {
+        if (!route.remoteClear) throw unservedRouteWrite();
+        return route.remoteClear(params, options);
+      },
+    );
+    return { success: true, data: cleared };
   } catch (error) {
     return failedDefinitionWrite(error);
   }

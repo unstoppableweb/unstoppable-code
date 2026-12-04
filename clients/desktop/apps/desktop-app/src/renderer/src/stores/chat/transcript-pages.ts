@@ -1,4 +1,8 @@
-import { readTurnOutcomeCounts } from '@canopy/protocol/remote-control/shell';
+import {
+  readRecoveredTurnFailures,
+  readTurnOutcomeCounts,
+  type TurnOutcomeCounts,
+} from '@canopy/protocol/remote-control/shell';
 import {
   isTranscriptPageForCurrentWindow,
   type TranscriptWindowIdentity,
@@ -231,6 +235,32 @@ function withPageTurnEnds<T extends Pick<PersistedChatTab, 'turnEnds'>>(
     : { ...tab, turnEnds: { ...tab.turnEnds, ...page.turnEnds } };
 }
 
+/**
+ * Normalize a received turn projection's counts at the wire boundary: legacy
+ * two-count outcomes, and a recovered-error count only when it fits them.
+ */
+function readProjectionOutcomes<
+  T extends { outcomes?: unknown; recoveredFailed?: unknown },
+>(
+  projection: T,
+): Omit<T, 'outcomes' | 'recoveredFailed'> & {
+  outcomes: TurnOutcomeCounts | undefined;
+  recoveredFailed?: number;
+} {
+  const {
+    outcomes: wireOutcomes,
+    recoveredFailed: wireRecovered,
+    ...fields
+  } = projection;
+  const outcomes = readTurnOutcomeCounts(wireOutcomes);
+  const recoveredFailed = readRecoveredTurnFailures(wireRecovered, outcomes);
+  return {
+    ...fields,
+    outcomes,
+    ...(recoveredFailed === undefined ? {} : { recoveredFailed }),
+  };
+}
+
 export function installTranscriptPage<
   T extends Pick<
     PersistedChatTab,
@@ -260,8 +290,7 @@ export function installTranscriptPage<
       // Remote peers may still send the two-count projection. Normalize only
       // at the wire boundary; persisted index validation stays strict.
       const turn = {
-        ...wireTurn,
-        outcomes: readTurnOutcomeCounts(wireTurn.outcomes),
+        ...readProjectionOutcomes(wireTurn),
         ...(wireTurn.continuations === undefined
           ? {}
           : {
@@ -269,10 +298,7 @@ export function installTranscriptPage<
                 Object.entries(wireTurn.continuations).map(
                   ([id, continuation]) => [
                     id,
-                    {
-                      ...continuation,
-                      outcomes: readTurnOutcomeCounts(continuation.outcomes),
-                    },
+                    readProjectionOutcomes(continuation),
                   ],
                 ),
               ),

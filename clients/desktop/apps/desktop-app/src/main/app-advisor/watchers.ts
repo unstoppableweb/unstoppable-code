@@ -285,6 +285,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   isBotPrimaryAlias,
+  isBotPrimaryScopeTask,
   isCurrentBotPrimary,
   NO_PRIMARY_CHAT_MESSAGE,
   resolveBotPrimaryAddress,
@@ -4407,12 +4408,13 @@ async function resolveBotDestinationWorktreeId(
       return null;
     throw error;
   }
-  // A custom Bot's home chat, or the Orchestrator's current Primary while
-  // Bots are on (BOTS-20 slice 3).
+  // A custom Bot's home chat, or a chat in the Orchestrator's home while it
+  // has a Primary (Bots on, BOTS-20 slice 3; chat tabs beside the Primary,
+  // owner decision 2026-12-03).
   if (
     destination.worktreeId === BOT_PRIMARY_SCOPE_ID &&
     (bot.kind === 'custom' ||
-      isCurrentBotPrimary(botId, BOT_PRIMARY_SCOPE_ID, destination.chatId))
+      isBotPrimaryScopeTask(botId, BOT_PRIMARY_SCOPE_ID))
   ) {
     const persisted = await findPersistedChatTab(
       destination.projectId,
@@ -8432,6 +8434,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     void import('../bots/monitors-host')
       .then(({ noteBotMonitorChatTerminal }) =>
         noteBotMonitorChatTerminal(event),
+      )
+      .catch(() => undefined);
+    // CAN-8875: a Bot-opened turn's reply is posted into that Bot chat once,
+    // without a Bot turn, independent of watchers and monitors. Never blocks
+    // them.
+    void import('../bots/task-result-delivery')
+      .then(({ noteBotTaskResultChatTerminal }) =>
+        noteBotTaskResultChatTerminal(event),
       )
       .catch(() => undefined);
     void (await this.dispatchCanonicalTerminal(event, { admission }));

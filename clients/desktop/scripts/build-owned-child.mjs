@@ -82,6 +82,7 @@ export function buildOwnedChild({ out } = {}) {
       files: [
         'binding.gyp',
         join('src', 'owned_child_win.c'),
+        join('src', 'owned_child_win_internal.h'),
         join('src', 'confined_read_win.c'),
         join('src', 'confined_read_win.h'),
         join('src', 'recycle_item_win.c'),

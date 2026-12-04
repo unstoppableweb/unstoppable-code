@@ -20,6 +20,8 @@ export interface DirectoryReadOptions {
   /** Called once when a failed ignore check made the listing use defaults. */
   onIgnoreStateUnknown?: () => void;
   readBoundary?: FileSystemReadBoundary;
+  /** A request's deadline or cancellation: stops before per-entry lookups. */
+  signal?: AbortSignal;
 }
 
 /** Local read metadata; absolutePath is projected out by protocol adapters. */
@@ -222,6 +224,7 @@ export async function readDirectoryEntries(
   directoryAbsolutePath: string,
   excludedDescendantRoots: readonly string[],
   readBoundary?: FileSystemReadBoundary,
+  signal?: AbortSignal,
 ): Promise<DirectoryEntryData[]> {
   let entries: Dirent[];
   try {
@@ -234,6 +237,7 @@ export async function readDirectoryEntries(
     }
     throw error instanceof Error ? error : new Error(String(error));
   }
+  signal?.throwIfAborted();
 
   const classified = await Promise.all(
     entries.map((entry) =>
@@ -310,6 +314,7 @@ export async function readFilesystemDirectory(
     directoryAbsolutePath,
     excludedDescendantRoots,
     options.readBoundary,
+    options.signal,
   );
   const relativePaths = entries.map((entry) => entry.relativePath);
   const ignoredPaths = await getIgnoredPaths(

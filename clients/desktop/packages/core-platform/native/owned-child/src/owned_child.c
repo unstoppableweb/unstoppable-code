@@ -38,6 +38,7 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <sys/socket.h>
+#include <sys/ucred.h>
 #include <sys/un.h>
 #else
 #include <dirent.h>
@@ -1762,6 +1763,46 @@ done:
   return make_bool(env, true);
 }
 
+// socketPeer(fd) -> { uid, pid } | null: the credentials the kernel recorded
+// when the peer connected an accepted local stream socket (CAN-6986). Null when
+// the kernel reports none, so callers refuse.
+static napi_value socket_peer(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  int32_t fd;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok ||
+      argc != 1 || napi_get_value_int32(env, argv[0], &fd) != napi_ok ||
+      fd < 0) {
+    throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Socket peer refused.");
+    return NULL;
+  }
+#ifdef __APPLE__
+  struct xucred cred;
+  socklen_t size = sizeof cred;
+  pid_t pid = 0;
+  socklen_t pid_size = sizeof pid;
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &size) != 0 ||
+      size != sizeof cred || cred.cr_version != XUCRED_VERSION ||
+      getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_size) != 0 ||
+      pid_size != sizeof pid || pid <= 0)
+    return make_null(env);
+  uid_t uid = cred.cr_uid;
+#else
+  struct ucred cred;
+  socklen_t size = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) != 0 ||
+      size != sizeof cred || cred.pid <= 0)
+    return make_null(env);
+  uid_t uid = cred.uid;
+  pid_t pid = cred.pid;
+#endif
+  napi_value out;
+  if (napi_create_object(env, &out) != napi_ok) return NULL;
+  napi_set_named_property(env, out, "uid", make_int(env, uid));
+  napi_set_named_property(env, out, "pid", make_int(env, pid));
+  return out;
+}
+
 NAPI_MODULE_INIT() {
   instance *inst = calloc(1, sizeof *inst);
   if (!inst || napi_add_env_cleanup_hook(env, env_cleanup, inst) != napi_ok) {
@@ -1792,6 +1833,8 @@ NAPI_MODULE_INIT() {
        inst},
       {"folderEntryCommit", NULL, folder_entry_commit, NULL, NULL, NULL,
        napi_enumerable, inst},
+      {"socketPeer", NULL, socket_peer, NULL, NULL, NULL, napi_enumerable,
+       inst},
 #ifdef __linux__
       {"linuxMigrationImage", NULL, linux_migration_image, NULL, NULL, NULL, napi_enumerable, inst},
       {"linuxMigrationCurrent", NULL, linux_migration_current, NULL, NULL, NULL, napi_enumerable, inst},

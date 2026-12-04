@@ -227,6 +227,7 @@ function answer(world: World, command: GitReadCommand): GitReadOutput {
     case 'git-untracked-files':
     case 'git-unmerged-files':
     case 'git-object-exists':
+    case 'git-review-read':
       return world.repository[command.kind] ?? output('', 128);
   }
 }

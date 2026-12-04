@@ -29,5 +29,6 @@ export type {
 
 export * from './workflows-panel-client';
 export * from './bots-client';
+export * from './recommended-connectors-client';
 export * from './orchestrator-settings';
 export * from './unsupported-operation';

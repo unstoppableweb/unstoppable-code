@@ -1,4 +1,14 @@
+import { projectRemoteControlPlanReview } from '../remote-control-plan-review';
+import { subscribeDesktopSessionSnapshotInvalidation } from '../desktop-session-snapshot-invalidation';
 import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
+import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client/chat-recovery';
+import { restoreIpcRejection } from '@canopy/protocol/app-errors/ipc-rejection';
+import {
+  PLAN_ERROR_CODES,
+  PLAN_RESOURCE,
+} from '@canopy/protocol/canopy-core/core';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   ChatSecretStore,
   setChatSecretStoreForTests,
@@ -14,6 +24,7 @@ import {
 } from '../../agent-messaging/terminal-input';
 import * as watcherIngress from '../active-chat-input';
 import * as botMemorySession from '../../bots/memory-session';
+import * as sessionSnapshotInvalidation from '../desktop-session-snapshot-invalidation';
 import { noteWatcherDeliveryAuthorityChange } from '../watcher-delivery-authority';
 import * as activePlan from '../../lib/active-plan-instruction';
 import * as senderContext from '../../agent-messaging/sender-context';
@@ -211,7 +222,10 @@ import { readDeliveryHistory } from '../chat-input-delivery-history';
 import { closeRejectedSplitAgentStartup } from '../split-agent-startup';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { delegationTranscriptMessages } from '@canopy/agent-transcript';
-import { format4Scope } from '../../__tests__/helpers/chat-format4-scope';
+import {
+  format4Scope,
+  snapshotFormat4Files,
+} from '../../__tests__/helpers/chat-format4-scope';
 import { scopeSource } from '../../__tests__/helpers/chat-delta-journal-harness';
 import {
   createChatCommandDispatchOptions,
@@ -226,6 +240,7 @@ import {
   CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatSendAuthorizationRevokedError,
   ChatSendPromptWithdrawnError,
+  TerminalDeliveryRefusedError,
   consumeDispatchAuthorization,
   handOffWithPairingCheck,
   pairingCheckAtPublish,
@@ -2296,6 +2311,119 @@ describe('chat state service', () => {
     );
   });
 
+  it('reads a phone preview record from live committed rows of a loaded scope only, never loading or writing (PM 262)', async () => {
+    const user = (
+      id: string,
+      attachmentPaths: string[],
+    ): PersistedChatMessage => ({
+      id,
+      role: 'user',
+      timestamp: 1,
+      blocks: [{ type: 'text', text: 'See the picture' }],
+      attachmentPaths,
+    });
+    const seeded = await format4Scope(
+      tempDir,
+      'chats',
+      scopeSource([
+        {
+          id: 'chat-1',
+          messages: [
+            user('user-1', ['/attachments/a.png']),
+            {
+              id: 'assistant-1',
+              role: 'assistant',
+              timestamp: 2,
+              blocks: [{ type: 'text', text: 'Seen' }],
+            },
+          ],
+        },
+        { id: 'chat-2', messages: [user('user-2', ['/attachments/b.png'])] },
+      ]),
+    );
+    seeded.backend.releaseJournal();
+    await seeded.backend.disposeArtifactMaintenance();
+    await seeded.backend.storage.transcripts.writeActive('chat-1', [
+      user('user-active', ['/attachments/c.png']),
+    ]);
+
+    const { target, repository } = serviceWithRepository({}, paths, {
+      enableFormat4: true,
+    });
+    const general = jest.spyOn(repository, 'readStoredParentMessage');
+    const request = { ...SCOPE, chatId: 'chat-1', messageId: 'user-1' };
+
+    // Cold: the scope is not loaded, so nothing is read, loaded or written.
+    const cold = await snapshotFormat4Files(tempDir);
+    await expect(target.readMessageAttachmentPaths(request)).resolves.toEqual({
+      kind: 'unavailable',
+    });
+    expect(await snapshotFormat4Files(tempDir)).toEqual(cold);
+
+    // Loaded by an ordinary read: the live committed user row is read, and
+    // reading it changes no file.
+    await target.getState(SCOPE);
+    const warm = await snapshotFormat4Files(tempDir);
+    await expect(target.readMessageAttachmentPaths(request)).resolves.toEqual({
+      kind: 'read',
+      attachmentPaths: ['/attachments/a.png'],
+    });
+    expect(await snapshotFormat4Files(tempDir)).toEqual(warm);
+    for (const missing of [
+      { ...request, messageId: 'assistant-1' },
+      { ...request, messageId: 'user-unknown' },
+      { ...request, chatId: 'chat-unknown' },
+      { ...request, chatId: 'chat-2' },
+    ])
+      await expect(target.readMessageAttachmentPaths(missing)).resolves.toEqual(
+        { kind: 'read' },
+      );
+    await expect(
+      target.readMessageAttachmentPaths({
+        ...request,
+        chatId: 'chat-2',
+        messageId: 'user-2',
+      }),
+    ).resolves.toEqual({
+      kind: 'read',
+      attachmentPaths: ['/attachments/b.png'],
+    });
+
+    // A row written but not committed yet (seeded as an active row) stays
+    // unavailable, while the general reader, which reads active rows, finds
+    // it.
+    await expect(
+      target.readMessageAttachmentPaths({
+        ...request,
+        messageId: 'user-active',
+      }),
+    ).resolves.toEqual({ kind: 'unavailable' });
+    await expect(
+      target.readStoredParentMessage(SCOPE, 'chat-1', 'user-active'),
+    ).resolves.toMatchObject({ attachmentPaths: ['/attachments/c.png'] });
+
+    // Archived: the preview record no longer lists it, while the general
+    // stored-row reader, unchanged, still reads the archived row.
+    await target.command(
+      envelope('archive-preview', {
+        type: 'chat.archive_tab',
+        tabId: 'chat-2',
+      }),
+    );
+    await expect(
+      target.readMessageAttachmentPaths({
+        ...request,
+        chatId: 'chat-2',
+        messageId: 'user-2',
+      }),
+    ).resolves.toEqual({ kind: 'read' });
+    await expect(
+      target.readStoredParentMessage(SCOPE, 'chat-2', 'user-2'),
+    ).resolves.toMatchObject({ attachmentPaths: ['/attachments/b.png'] });
+    // Only the explicit general reads used the general reader.
+    expect(general).toHaveBeenCalledTimes(2);
+  });
+
   function stateBackedQueue(
     target: ChatStateService,
     dispatch: ChatQueueServiceDependencies['dispatch'],
@@ -3570,6 +3698,97 @@ describe('chat state service', () => {
       ).toBeDefined();
       expect(JSON.stringify(await atHandoff.target.getState(SCOPE))).toBe(
         JSON.stringify(settled),
+      );
+    });
+
+    it('CAN-8775: keeps a terminal-refused prompt as a failed turn with its reason, live and after a restart', async () => {
+      const refusal = 'This chat runs in a terminal on that computer.';
+      const { target } = serviceWithRepository();
+      await createChat(target);
+      // A queued prompt enters the transcript only at dispatch, so the
+      // refused one exists only as its queue row. While its keep save
+      // retries, a queue save in between carries it as in flight, so a
+      // restart then would find it and refuse it again.
+      const refusedRow = {
+        id: 'row-1',
+        request: {
+          ...SCOPE,
+          chatId: 'chat-1',
+          userMessageId: 'user-1',
+          text: 'Implement the plan',
+          remoteInput: true as const,
+        },
+        origin: 'desktop' as const,
+        enqueuedAtMs: 1,
+      };
+      await target.reconcileHostQueue(
+        { ...SCOPE, chatId: 'chat-1' },
+        [],
+        false,
+        undefined,
+        [],
+        undefined,
+        refusedRow,
+      );
+      const waiting = await serviceWithRepository().target.getState(SCOPE);
+      expect(waiting.runtimeByChatId['chat-1']?.queuedMessages).toEqual([
+        expect.objectContaining({ id: 'row-1', dispatching: true }),
+      ]);
+      await target.reconcileHostQueue(
+        { ...SCOPE, chatId: 'chat-1' },
+        [],
+        false,
+        {
+          type: 'cancel',
+          request: {
+            ...SCOPE,
+            chatId: 'chat-1',
+            userMessageId: 'user-1',
+            text: 'Implement the plan',
+            remoteInput: true,
+          },
+          lastErrorMessage: refusal,
+          keepPromptAsFailed: true,
+        },
+        [],
+        undefined,
+        refusedRow,
+      );
+      const expectKept = async (service: ChatStateService): Promise<void> => {
+        // The prompt stays, with its text: no message.removed.
+        const page = await service.getTranscriptPage({
+          ...SCOPE,
+          chatId: 'chat-1',
+        });
+        expect(
+          JSON.stringify(page.messages.find(({ id }) => id === 'user-1')),
+        ).toContain('Implement the plan');
+        const state = await service.getState(SCOPE);
+        const chat = state.tabsFile.tabs.find(({ id }) => id === 'chat-1');
+        expect(chat?.unacceptedTurnEnds?.['user-1']).toBe('failed');
+        // It keeps another computer's mark but never ran, so it doesn't latch
+        // the chat as running a remote turn: a local turn's browser actions
+        // stay allowed.
+        expect(page.messages.find(({ id }) => id === 'user-1')).toMatchObject({
+          remoteInput: true,
+        });
+        expect(chat?.remoteTurnLatch).toBeUndefined();
+        // The keep's own save retires the in-flight row with it.
+        expect(
+          JSON.stringify(state.runtimeByChatId['chat-1']?.queuedMessages ?? []),
+        ).not.toContain('row-1');
+        // Shown as a failed chat with the reason.
+        expect(state.runtimeByChatId['chat-1']).toMatchObject({
+          status: 'failed',
+          error: { message: refusal },
+        });
+      };
+      await expectKept(target);
+      // Replaying the saved log after a restart gives the same state.
+      const restarted = serviceWithRepository();
+      await expectKept(restarted.target);
+      expect(JSON.stringify(await restarted.target.getState(SCOPE))).toBe(
+        JSON.stringify(await target.getState(SCOPE)),
       );
     });
 
@@ -5144,6 +5363,10 @@ describe('chat state service', () => {
       turn: {
         live: boolean;
         dispatchedTexts: string[];
+        /** Each dispatched request, when a case reads its settings. */
+        dispatchedRequests?: ChatSendMessageRequest[];
+        /** The request each dispatch names as its caller's (CAN-8798). */
+        dispatchedCallers?: ChatSendMessageRequest[];
         published?: Array<
           Parameters<ChatQueueServiceDependencies['broadcast']>[0]
         >;
@@ -5165,8 +5388,10 @@ describe('chat state service', () => {
       let nextId = 0;
       const queue = stateBackedQueue(
         target,
-        async (request) => {
+        async (request, _origin, _fromQueue, _authorization, options) => {
           turn.dispatchedTexts.push(request.text);
+          turn.dispatchedRequests?.push(request);
+          turn.dispatchedCallers?.push(options?.callerRequest ?? request);
         },
         {
           hasActiveProviderTurn: () => turn.live,
@@ -5350,6 +5575,159 @@ describe('chat state service', () => {
             queue.edit({ ...chat, entryId: 'row-1', text: 'Edited here' }),
           ).resolves.toBe('applied');
           expect(queuedText()).toBe('Edited here');
+        } finally {
+          queue.resetForTests();
+        }
+      },
+    );
+
+    const agentSender: ChatAgentSentInfo['sender'] = {
+      kind: 'bot',
+      botId: 'app_advisor',
+      taskId: 'source-task',
+      chatId: 'source-chat',
+    };
+    it.each<[string, Partial<ChatSendMessageRequest>]>([
+      [
+        'its sender',
+        {
+          agentSent: {
+            sender: agentSender,
+            chatTitle: 'Release notes',
+            projectLabel: 'App Advisor',
+          },
+        },
+      ],
+      [
+        "its sender's provenance",
+        {
+          agentSenderProvenance: {
+            version: 1,
+            sender: agentSender,
+            owner: { kind: 'none' },
+            capturedAt: '2026-12-01T00:00:00.000Z',
+            acceptedInputId: 'u-1',
+          },
+        },
+      ],
+      [
+        "its sender's hidden context",
+        {
+          hiddenContext: {
+            kind: 'agent-sender-context',
+            text: 'Sent by the release agent',
+          },
+        },
+      ],
+    ])(
+      "refuses another computer's edit of a row an agent sent, carrying %s (CAN-8824)",
+      async (_marker, marker) => {
+        const { target } = serviceWithRepository({ dispatch: undefined });
+        chatStateServiceModule.resetChatStateServiceForTests(target);
+        await createChat(target);
+        const queue = stateBackedQueue(target, async () => undefined, {
+          hasActiveProviderTurn: () => true,
+        });
+        mockedGetChatQueueService.mockReturnValue(queue);
+        const request = {
+          ...chat,
+          userMessageId: 'u-1',
+          text: 'Agent prompt',
+          ...marker,
+        };
+        queue.hydratePersistedInput(request, 'row-1', 'desktop', 1);
+        await target.reconcileHostQueue(
+          chat,
+          ['row-1'],
+          true,
+          undefined,
+          [{ id: 'row-1', request, origin: 'desktop', enqueuedAtMs: 1 }],
+          'u-running',
+        );
+        const queuedRow = () =>
+          queue
+            .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+            .flatMap((snapshot) => snapshot.queue)
+            .find((view) => view.id === 'row-1');
+        const refusedCode = (refusal: unknown): string | undefined =>
+          readErrorClassification(refusal)?.code;
+        try {
+          // The edit, and the hold that would open an editor on it.
+          expect(
+            refusedCode(
+              await queue
+                .edit(
+                  {
+                    ...chat,
+                    entryId: 'row-1',
+                    text: 'Edited there',
+                    remoteInput: true,
+                  },
+                  undefined,
+                  'replace',
+                  undefined,
+                  () => true,
+                )
+                .catch((error: unknown) => error),
+            ),
+          ).toBe('input.remote_edit_refused');
+          expect(
+            refusedCode(
+              await queue
+                .setEditLock(
+                  chat,
+                  'row-1',
+                  true,
+                  'browser-editor',
+                  undefined,
+                  () => true,
+                )
+                .catch((error: unknown) => error),
+            ),
+          ).toBe('input.remote_edit_refused');
+          // Through a chat command, from a browser and from a one-window
+          // controller alike.
+          for (const [commandId, oneWindowController] of [
+            ['browser', false],
+            ['one-window', true],
+          ] as const) {
+            for (const command of [
+              {
+                type: 'chat.set_queued_message_edit_lock' as const,
+                chatId: chat.chatId,
+                queuedMessageId: 'row-1',
+                locked: true,
+              },
+              {
+                type: 'chat.edit_queued_message' as const,
+                chatId: chat.chatId,
+                queuedMessageId: 'row-1',
+                text: 'Edited there',
+              },
+            ])
+              expect(
+                refusedCode(
+                  await target
+                    .command(
+                      envelope(`${commandId}-${command.type.length}`, command),
+                      {
+                        canCommitSend: () => true,
+                        remoteInput: true,
+                        remoteController: true,
+                        ...(oneWindowController ? { oneWindowController } : {}),
+                      },
+                    )
+                    .catch((error: unknown) => error),
+                ),
+              ).toBe('input.remote_edit_refused');
+          }
+          expect(queuedRow()).toMatchObject({ text: 'Agent prompt' });
+          expect(queuedRow()?.editLocked).toBeUndefined();
+          // This computer's own edit is unchanged.
+          await expect(
+            queue.edit({ ...chat, entryId: 'row-1', text: 'Edited here' }),
+          ).resolves.toBe('applied');
+          expect(queuedRow()?.text).toBe('Edited here');
         } finally {
           queue.resetForTests();
         }
@@ -7210,32 +7588,35 @@ describe('chat state service', () => {
       },
     );
 
-    it("waits for a remote edit hold that starts during another computer's Run now (CAN-8532)", async () => {
+    it("refuses another computer's edit hold during another computer's Run now of an agent's row, and stops that Run now for this computer's hold (CAN-8532, CAN-8824)", async () => {
       // No provider turn is running, so Run now would send the row at once.
       const turn = { live: false, dispatchedTexts: [] as string[] };
       // An agent-sent row, so Run now awaits its sender check first.
       const f = await queuedChat(turn, {
         agentSent: reviewAgentRequest('u-1').agentSent,
       });
-      const held = holdFirstGuardedSave(f.target);
-      let lock: Promise<unknown> | undefined;
+      const target = { ...SCOPE, chatId: 'chat-1' };
+      let remoteHold: unknown;
       const validation = jest
         .spyOn(senderContext, 'revalidateAgentSenderRequest')
         .mockImplementation(async () => {
-          // A browser takes the edit hold while Run now checks the sender;
-          // its save is still pending when the check returns.
-          lock ??= f.queue.setEditLock(
-            { ...SCOPE, chatId: 'chat-1' },
-            'row-1',
-            true,
-            'browser-editor',
-            undefined,
-            () => true,
-          );
-          await until(() => held.state.held);
+          // While Run now checks the sender, a browser's hold is refused: an
+          // agent's row never carries another computer's text (CAN-8824).
+          remoteHold ??= await f.queue
+            .setEditLock(
+              target,
+              'row-1',
+              true,
+              'browser-editor',
+              undefined,
+              () => true,
+            )
+            .catch((error: unknown) => error);
+          // This computer's own hold, taken then, still stops it (CAN-8532).
+          await f.queue.setEditLock(target, 'row-1', true, 'local-editor');
         });
       try {
-        const forced = f.target.command(
+        const result = await f.target.command(
           envelope('remote-run-now-during-hold', {
             type: 'chat.force_queued_message',
             chatId: 'chat-1',
@@ -7243,11 +7624,9 @@ describe('chat state service', () => {
           }),
           { canCommitSend: () => true, remoteInput: true },
         );
-        await until(() => held.state.held);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        held.release();
-        const result = await forced;
-        await lock;
+        expect(readErrorClassification(remoteHold)?.code).toBe(
+          'input.remote_edit_refused',
+        );
         expect(result.outcome).not.toBe('applied');
         expect(turn.dispatchedTexts).toEqual([]);
         expect(f.liveRows()[0]).toEqual({
@@ -7257,7 +7636,6 @@ describe('chat state service', () => {
         });
       } finally {
         validation.mockRestore();
-        held.spy.mockRestore();
         f.queue.resetForTests();
       }
     });
@@ -8022,6 +8400,180 @@ describe('chat state service', () => {
         ]);
       } finally {
         rewrite.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
+    // CAN-8630: a queued prompt runs with the chat's committed plugins,
+    // whatever selection its row still carries.
+    const WITH_A = {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [{ marketplaceId: 'market', pluginName: 'connector-a' }],
+    };
+    const WITHOUT_A = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+    const removeA = (
+      f: Awaited<ReturnType<typeof queuedChat>>,
+      commandId: string,
+      remote: boolean,
+    ): Promise<unknown> =>
+      expect(
+        f.target.command(
+          envelope(commandId, {
+            type: 'chat.patch_tab_settings',
+            tabId: 'chat-1',
+            patch: { pluginSelections: WITHOUT_A },
+          }),
+          remote
+            ? { remoteController: true, canCommitSettings: () => true }
+            : undefined,
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    const endTurns = async (
+      f: Awaited<ReturnType<typeof queuedChat>>,
+      turn: { live: boolean },
+    ): Promise<void> => {
+      turn.live = false;
+      f.queue.onTurnTerminal(chat, 'complete');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    };
+
+    it.each([
+      ['this computer', false],
+      ['a remote Save', true],
+    ])(
+      "sends a queued prompt with the chat's committed plugins when the queue rewrite after %s's change is lost (CAN-8630)",
+      async (_source, remote) => {
+        const turn = {
+          live: true,
+          dispatchedTexts: [] as string[],
+          dispatchedRequests: [] as ChatSendMessageRequest[],
+        };
+        const f = await queuedChat(turn, { pluginSelections: WITH_A });
+        // The tab commits; the queue rewrite never lands.
+        const rewrite = jest
+          .spyOn(f.queue, 'updateQueuedPluginSelections')
+          .mockImplementation(() => undefined);
+        try {
+          await removeA(f, `remove-a-${String(remote)}`, remote);
+          await endTurns(f, turn);
+          expect(turn.dispatchedRequests[0]).toMatchObject({
+            text: 'First queued',
+            pluginSelections: WITHOUT_A,
+          });
+        } finally {
+          rewrite.mockRestore();
+          f.queue.resetForTests();
+        }
+      },
+    );
+
+    it('admits a queued request with the committed plugins, naming it as its caller and never changing it (CAN-8630, CAN-8798)', async () => {
+      const turn = {
+        live: true,
+        dispatchedTexts: [] as string[],
+        dispatchedRequests: [] as ChatSendMessageRequest[],
+        dispatchedCallers: [] as ChatSendMessageRequest[],
+      };
+      const f = await queuedChat(turn);
+      const rewrite = jest
+        .spyOn(f.queue, 'updateQueuedPluginSelections')
+        .mockImplementation(() => undefined);
+      try {
+        const third: ChatSendMessageRequest = {
+          ...chat,
+          userMessageId: 'u-3',
+          text: 'Third queued',
+          pluginSelections: WITH_A,
+        };
+        await f.queue.submit(third, 'portal');
+        await removeA(f, 'remove-a-identity', false);
+        for (let turns = 0; turns < 4; turns += 1) await endTurns(f, turn);
+        const index = turn.dispatchedRequests.findIndex(
+          (request) => request.text === 'Third queued',
+        );
+        expect(turn.dispatchedRequests[index]?.pluginSelections).toEqual(
+          WITHOUT_A,
+        );
+        // Its caller's options are keyed by the request it queued, which a
+        // pending save may still hold: it names that request and leaves it.
+        expect(turn.dispatchedCallers[index]).toBe(third);
+        expect(third.pluginSelections).toEqual(WITH_A);
+      } finally {
+        rewrite.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
+    it("steers into the admitted turn by the plugins it was sent with, not the row's old ones (CAN-8630)", async () => {
+      const turn = {
+        live: true,
+        dispatchedTexts: [] as string[],
+        dispatchedRequests: [] as ChatSendMessageRequest[],
+      };
+      const f = await queuedChat(turn, { pluginSelections: WITH_A });
+      const rewrite = jest
+        .spyOn(f.queue, 'updateQueuedPluginSelections')
+        .mockImplementation(() => undefined);
+      try {
+        await removeA(f, 'remove-a-steer', false);
+        await endTurns(f, turn);
+        expect(turn.dispatchedTexts).toEqual(['First queued']);
+        // The admitted turn runs; the next row matches what it was sent with.
+        turn.live = true;
+        const second = f.queue
+          .getWorktreeSnapshots(SCOPE.projectId, SCOPE.worktreeId)
+          .flatMap((snapshot) => snapshot.queue)
+          .find((view) => view.id === 'row-2');
+        expect(second).toBeDefined();
+        expect(second?.steerBlockedByCapabilityChange).toBeUndefined();
+      } finally {
+        rewrite.mockRestore();
+        f.queue.resetForTests();
+      }
+    });
+
+    it("sends a row whose failed cancel overlapped a plugin change with the chat's committed plugins (CAN-8630)", async () => {
+      const turn = {
+        live: true,
+        dispatchedTexts: [] as string[],
+        dispatchedRequests: [] as ChatSendMessageRequest[],
+      };
+      const f = await queuedChat(turn, { pluginSelections: WITH_A });
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const state = { held: false };
+      const real = f.target.reconcileHostQueue.bind(f.target);
+      // The cancel's save fails, after the plugin change has passed it by.
+      const spy = jest
+        .spyOn(f.target, 'reconcileHostQueue')
+        .mockImplementation(async (...args) => {
+          if (!state.held) {
+            state.held = true;
+            await gate;
+            throw new Error('Cancel save failed');
+          }
+          return real(...args);
+        });
+      try {
+        const cancelling = f.queue.cancel(chat, 'row-1').catch(() => undefined);
+        await until(() => state.held);
+        await removeA(f, 'remove-a-during-cancel', false);
+        f.queue.updateQueuedPluginSelections(chat, WITHOUT_A, undefined);
+        release();
+        await cancelling;
+        expect(f.liveRows().map((row) => row.id)).toContain('row-1');
+        await endTurns(f, turn);
+        expect(
+          turn.dispatchedRequests.find(
+            (request) => request.text === 'First queued',
+          ),
+        ).toMatchObject({ pluginSelections: WITHOUT_A });
+      } finally {
+        release();
+        spy.mockRestore();
         f.queue.resetForTests();
       }
     });
@@ -16886,6 +17438,196 @@ describe('chat state service', () => {
         ).toMatchObject({ text: 'Drafted there', remoteInput: true });
       },
     );
+
+    it("stales the session snapshot when a delivery row changes, so a remote controller's view follows it (CAN-8909)", async () => {
+      const f = await deliveryFixture();
+      await cancelledRow(f);
+      const invalidate = jest.spyOn(
+        sessionSnapshotInvalidation,
+        'requestDesktopSessionSnapshotInvalidation',
+      );
+      try {
+        let n = 0;
+        const remote = async (
+          action: 'edit' | 'save-draft',
+          rowRevision?: number,
+        ): Promise<unknown> => {
+          const row = await f.getRow();
+          n += 1;
+          return f.target.command(
+            envelope(`snapshot-${String(n)}`, {
+              type: 'chat.input_delivery_action',
+              chatId: f.scope.chatId,
+              rowId: row.id,
+              rowRevision: rowRevision ?? row.revision,
+              action,
+              ...(action === 'save-draft' ? { text: 'Typed there' } : {}),
+            }),
+            { canCommitSend: () => true, remoteInput: true },
+          );
+        };
+        await remote('edit');
+        expect(invalidate).toHaveBeenCalledWith('chat.input-delivery');
+        invalidate.mockClear();
+        await remote('save-draft');
+        expect(invalidate).toHaveBeenCalledWith('chat.input-delivery');
+        // A refused action changes nothing, so nothing is staled.
+        invalidate.mockClear();
+        await expect(remote('save-draft', 1)).rejects.toThrow(
+          'The message changed.',
+        );
+        expect(invalidate).not.toHaveBeenCalledWith('chat.input-delivery');
+      } finally {
+        invalidate.mockRestore();
+      }
+    });
+
+    it("stales the session snapshot when the provider's answer completes a delivery row's cancel (CAN-8909)", async () => {
+      const f = await deliveryFixture();
+      await f.steer();
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: ledger.rows.map((row) => ({ ...row, state: 'cancelling' })),
+      }));
+      const row = await f.getRow();
+      const attempt = row.attempts.find(
+        (candidate) => candidate.id === row.currentAttemptId,
+      );
+      if (!attempt) throw new Error('The steered row has no current attempt');
+      const invalidate = jest.spyOn(
+        sessionSnapshotInvalidation,
+        'requestDesktopSessionSnapshotInvalidation',
+      );
+      try {
+        await f.target.inputDelivery.observe(f.scope, {
+          type: 'canopy_input_delivery',
+          provider: attempt.provider,
+          generation: attempt.generation,
+          attemptId: attempt.id,
+          phase: 'withdrawn',
+        });
+        expect((await f.getRow()).state).toBe('cancelled');
+        expect(invalidate).toHaveBeenCalledWith('chat.input-delivery');
+      } finally {
+        invalidate.mockRestore();
+      }
+    });
+
+    it('keeps an edit session to the controller that opened it, while untokened writes work as before (CAN-8815)', async () => {
+      const f = await deliveryFixture();
+      await cancelledRow(f);
+      const mine = '5f0c1d2e-3b4a-4c5d-8e6f-7a8b9c0d1e2f';
+      const theirs = '6a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d';
+      let n = 0;
+      const remote = async (
+        action: 'edit' | 'save-draft' | 'save' | 'close-editor',
+        fields: { text?: string; editToken?: string } = {},
+      ): Promise<unknown> => {
+        const row = await f.getRow();
+        n += 1;
+        return f.target.command(
+          envelope(`remote-${String(n)}`, {
+            type: 'chat.input_delivery_action',
+            chatId: f.scope.chatId,
+            rowId: row.id,
+            rowRevision: row.revision,
+            action,
+            ...fields,
+          }),
+          { canCommitSend: () => true, remoteInput: true },
+        );
+      };
+      await expect(remote('edit', { editToken: mine })).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      expect(await f.getRow()).toMatchObject({
+        state: 'editing',
+        editToken: mine,
+      });
+      // Its own session drafts.
+      await expect(
+        remote('save-draft', { text: 'Mine', editToken: mine }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      // A write naming another session is stale, and changes nothing.
+      for (const action of ['save-draft', 'save', 'close-editor'] as const) {
+        const before = await f.getRow();
+        await expect(
+          remote(action, { text: 'Theirs', editToken: theirs }),
+        ).rejects.toThrow('The message changed.');
+        expect(await f.getRow()).toEqual(before);
+      }
+      // An untokened write, as this computer and an older controller send
+      // it, behaves as before.
+      await expect(
+        remote('save-draft', { text: 'Older' }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await expect(f.action('save-draft', 'Here')).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      // A reopen here, untokened, ends the controller's session.
+      await f.action('close-editor', 'Here');
+      expect((await f.getRow()).editToken).toBeUndefined();
+      await f.action('edit');
+      expect((await f.getRow()).editToken).toBeUndefined();
+      const reopened = await f.getRow();
+      await expect(
+        remote('save-draft', { text: 'Stale', editToken: mine }),
+      ).rejects.toThrow('The message changed.');
+      expect(await f.getRow()).toEqual(reopened);
+      // A Save in its own session closes it and clears the token.
+      await remote('close-editor', {});
+      await expect(remote('edit', { editToken: mine })).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      await expect(
+        remote('save', { text: 'Saved', editToken: mine }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await f.getRow()).toMatchObject({
+        state: 'cancelled',
+        text: 'Saved',
+      });
+      expect((await f.getRow()).editToken).toBeUndefined();
+      // Stop closes the editor and its session, so the session's Save after
+      // it is stale, not answered applied with nothing saved.
+      await remote('edit', { editToken: mine });
+      await f.target.inputDelivery.stop(f.scope, async () => undefined);
+      const stopped = await f.getRow();
+      expect(stopped).toMatchObject({ state: 'cancelled', text: 'Saved' });
+      expect(stopped.editToken).toBeUndefined();
+      await expect(
+        remote('save', { text: 'Lost', editToken: mine }),
+      ).rejects.toThrow('The message changed.');
+      expect(await f.getRow()).toEqual(stopped);
+      // A malformed stored token is no session: its row and every other row
+      // stay listed, and a tokened write to it is stale.
+      await f.updateLedger((ledger) => ({
+        ...ledger,
+        rows: [
+          { ...stopped, state: 'editing', editToken: 'not-a-token' },
+          {
+            ...stopped,
+            id: 'row-2',
+            payload: { ...stopped.payload, userMessageId: 'row-2' },
+            attempts: [],
+            currentAttemptId: undefined,
+          },
+        ],
+      }));
+      const corrupt = await f.getRow();
+      expect(
+        inputDeliveryViews(await f.getLedger()).map((view) => [
+          view.id,
+          view.editToken,
+        ]),
+      ).toEqual([
+        [corrupt.id, undefined],
+        ['row-2', undefined],
+      ]);
+      await expect(
+        remote('save', { text: 'Lost', editToken: mine }),
+      ).rejects.toThrow('The message changed.');
+      expect(await f.getRow()).toEqual(corrupt);
+    });
 
     it("CAN-8712 F2: a controller unpaired during a resend's history lookup reconciles nothing and isn't answered applied", async () => {
       const f = await deliveryFixture();
@@ -32882,6 +33624,176 @@ describe('chat state service', () => {
     );
   });
 
+  describe('a send while a Codex proposal waits requires a new proposal (CAN-8901)', () => {
+    const waitingCodex = {
+      providerType: 'codex' as const,
+      model: 'gpt-6-sol',
+      planMode: true,
+      trackedPlanId: 'codex-plan',
+      trackedPlanSource: 'codex' as const,
+      trackedPlanReviewStatus: 'pending' as const,
+      latestRevisionNumber: 1,
+      hasOutstandingProposal: true,
+      pendingPlanExitRequestId: 'codex-request',
+      pendingPlanExit: {
+        source: 'codex' as const,
+        plan: '# Ship it',
+        reviewMode: 'proposal' as const,
+      },
+    };
+    async function seeded(
+      patch: Record<string, unknown>,
+    ): Promise<ChatStateService> {
+      const target = service();
+      await createChat(target);
+      const initial = await target.getState(SCOPE);
+      await target.replaceCompatibilityTabs(
+        SCOPE,
+        {
+          ...initial.tabsFile,
+          tabs: [{ ...initial.tabsFile.tabs[0], ...waitingCodex, ...patch }],
+        },
+        { authoritative: true },
+      );
+      return target;
+    }
+
+    it.each([
+      ['a paired window, which sends text only', {}],
+      [
+        "web Remote Control, which sends its composer's optional mode",
+        { codexProposalMode: 'optional' as const },
+      ],
+    ])('as this computer would, from %s', async (_caller, fields) => {
+      const target = await seeded({});
+      await target.command(
+        envelope('revise', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'revise-1',
+          text: 'Split the summary into two steps',
+          ...fields,
+        }),
+      );
+      expect(dispatched.at(-1)).toMatchObject({
+        userMessageId: 'revise-1',
+        codexProposalMode: 'required',
+      });
+      expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+        proposalMode: 'required',
+      });
+    });
+
+    it('when the proposal lands after the first read, before the send commits', async () => {
+      const target = await seeded({ hasOutstandingProposal: false });
+      // The chat's Codex turn publishes its proposal while the send resolves
+      // its model, after the send first read the tab.
+      const original: unknown = Reflect.get(target, 'resolveSendModel');
+      if (typeof original !== 'function')
+        throw new Error('resolveSendModel is not a method.');
+      Object.defineProperty(target, 'resolveSendModel', {
+        value: async (...args: unknown[]): Promise<unknown> => {
+          const current = await target.getState(SCOPE);
+          await target.replaceCompatibilityTabs(
+            SCOPE,
+            {
+              ...current.tabsFile,
+              tabs: [
+                { ...current.tabsFile.tabs[0], hasOutstandingProposal: true },
+              ],
+            },
+            { authoritative: true },
+          );
+          const result: unknown = Reflect.apply(original, target, args);
+          return Promise.resolve(result);
+        },
+      });
+      await target.command(
+        envelope('late', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'late-revise',
+          text: 'Split the summary into two steps',
+        }),
+      );
+      expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+        hasOutstandingProposal: true,
+        proposalMode: 'required',
+      });
+      expect(dispatched.at(-1)).toMatchObject({
+        userMessageId: 'late-revise',
+        codexProposalMode: 'required',
+      });
+    });
+
+    it('leaves an approval that lands before the send commits in optional mode', async () => {
+      const target = await seeded({});
+      // Another controller approves the proposal while the send resolves its
+      // model, after the send first read the tab.
+      const original: unknown = Reflect.get(target, 'resolveSendModel');
+      if (typeof original !== 'function')
+        throw new Error('resolveSendModel is not a method.');
+      Object.defineProperty(target, 'resolveSendModel', {
+        value: async (...args: unknown[]): Promise<unknown> => {
+          const current = await target.getState(SCOPE);
+          await target.replaceCompatibilityTabs(
+            SCOPE,
+            {
+              ...current.tabsFile,
+              tabs: [
+                {
+                  ...current.tabsFile.tabs[0],
+                  planMode: false,
+                  pendingPlanExit: undefined,
+                  pendingPlanExitRequestId: undefined,
+                  trackedPlanReviewStatus: 'approved',
+                  hasOutstandingProposal: false,
+                  proposalMode: 'optional',
+                },
+              ],
+            },
+            { authoritative: true },
+          );
+          const result: unknown = Reflect.apply(original, target, args);
+          return Promise.resolve(result);
+        },
+      });
+      await target.command(
+        envelope('after-approval', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'after-approval',
+          text: 'Also add a total row',
+        }),
+      );
+      expect(
+        (await target.getState(SCOPE)).tabsFile.tabs[0]?.proposalMode,
+      ).toBe('optional');
+      expect(dispatched.at(-1)?.codexProposalMode).not.toBe('required');
+    });
+
+    it.each([
+      ['no proposal waits', { hasOutstandingProposal: false }],
+      ['the plan is not Codex', { trackedPlanSource: 'claude' as const }],
+      ['the chat is out of plan mode', { planMode: false }],
+    ])('leaves the mode alone when %s', async (_state, patch) => {
+      const target = await seeded(patch);
+      await target.command(
+        envelope('send', {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'send-1',
+          text: 'Carry on',
+          codexProposalMode: 'optional',
+        }),
+      );
+      expect(dispatched.at(-1)).toMatchObject({
+        userMessageId: 'send-1',
+        codexProposalMode: 'optional',
+      });
+    });
+  });
+
   it('claims the first-send watcher transition atomically at acceptance, not before dispatch', async () => {
     const target = service();
     await createChat(target);
@@ -37810,6 +38722,75 @@ describe('chat state service', () => {
         };
       }
 
+      it("admits a paired window's implementation send only for the plan its chat approved at that revision (CAN-8569 part 3a-2)", async () => {
+        // A one-window controller can't rewrite the chat's tracked plan (its
+        // settings patch carries no trackedPlanId), so the chat's own
+        // approved plan and revision bind its linked send.
+        const oneWindow = {
+          ...remoteCallers[0][1],
+          oneWindowController: true as const,
+        };
+        const f = await terminalPlanChat();
+        mockTerminalState.mockReturnValue(undefined);
+        const tracking = async (
+          fields: Partial<PersistedChatTab>,
+        ): Promise<void> => {
+          await f.repository.transactWith(
+            SCOPE,
+            (current) => {
+              const tab = current.tabsFile.tabs[0];
+              if (!tab) throw new Error('Missing chat');
+              return [{ type: 'tab.created', tab: { ...tab, ...fields } }];
+            },
+            { source: 'terminal' },
+          );
+        };
+        const approved = {
+          planMode: false,
+          trackedPlanId: link.planId,
+          trackedPlanReviewStatus: 'approved' as const,
+          latestRevisionNumber: link.revisionNumber,
+        };
+        try {
+          for (const [key, fields] of [
+            ['other-plan', { ...approved, trackedPlanId: 'plan-other' }],
+            [
+              'not-approved',
+              { ...approved, trackedPlanReviewStatus: 'pending' as const },
+            ],
+            ['other-revision', { ...approved, latestRevisionNumber: 1 }],
+            // Back in Plan mode since the approval: a turn there would plan.
+            ['plan-mode', { ...approved, planMode: true }],
+          ] as const) {
+            await tracking(fields);
+            await expect(
+              outcome(
+                f.target.command(
+                  envelope(`one-window-${key}`, send),
+                  oneWindow,
+                ),
+              ),
+            ).resolves.toBe('rejected');
+            await expect(f.savedLink()).resolves.toBeUndefined();
+          }
+          await tracking(approved);
+          await expect(
+            outcome(
+              f.target.command(
+                envelope('one-window-approved', send),
+                oneWindow,
+              ),
+            ),
+          ).resolves.toBe('applied');
+          await expect(f.savedLink()).resolves.toMatchObject({
+            planId: link.planId,
+            revisionNumber: link.revisionNumber,
+          });
+        } finally {
+          f.restore();
+        }
+      });
+
       it.each(remoteCallers)(
         "refuses %s's implementation send into a chat a managed terminal drives",
         async (_label, options) => {
@@ -37974,6 +38955,63 @@ describe('chat state service', () => {
             f.restore();
             mode.mockRestore();
           }
+        },
+      );
+
+      it("shows another computer's implementation the terminal refused at immediate delivery as a failed turn that keeps its text (CAN-8775)", async () => {
+        const refusal = 'This chat runs in a terminal on that computer.';
+        // A terminal-backed chat whose terminal hasn't started yet passes
+        // admission; delivery is where the terminal is refused.
+        const f = await terminalPlanChat({
+          submit: async (_request, _origin, beforeImmediateDispatch) => {
+            await beforeImmediateDispatch({
+              cancelledBeforeDispatch: false,
+              startsTurn: true,
+            });
+            throw new TerminalDeliveryRefusedError();
+          },
+        });
+        mockTerminalState.mockReturnValue(undefined);
+        const [, browser] = remoteCallers[1];
+        try {
+          await f.target.command(envelope('remote-delivery', send), browser);
+          const state = await f.target.getState(SCOPE);
+          expect(state.runtimeByChatId['chat-1']?.error?.message).toBe(refusal);
+          // The prompt stays in the chat, with its text, for a retry.
+          const page = await f.target.getTranscriptPage({
+            ...SCOPE,
+            chatId: 'chat-1',
+          });
+          expect(
+            JSON.stringify(
+              page.messages.find(({ id }) => id === send.userMessageId),
+            ),
+          ).toContain(send.text);
+        } finally {
+          f.restore();
+        }
+      });
+
+      it.each(remoteCallers)(
+        "dispatches %s's send marked remoteInput, which delivery reads (CAN-8775)",
+        async (_label, options) => {
+          dispatched.length = 0;
+          const target = service();
+          await createChat(target);
+          await target.command(
+            envelope('remote-marked', {
+              type: 'chat.send_message',
+              chatId: 'chat-1',
+              userMessageId: 'remote-marked',
+              text: 'Sent from another computer.',
+            }),
+            options,
+          );
+          expect(
+            dispatched.find(
+              ({ userMessageId }) => userMessageId === 'remote-marked',
+            )?.remoteInput,
+          ).toBe(true);
         },
       );
 
@@ -38539,6 +39577,272 @@ describe('chat state service', () => {
           ?.trackedPlanImplementation,
       ).toEqual(accepted);
       expect(before?.outcome).toBe('completed');
+    });
+  });
+
+  describe('a plan approval waits for the revision its request produced (CAN-8890)', () => {
+    // Codex publishes a revised proposal's request before the host saves its
+    // revision, so the tab still names revision 1 for request review-2.
+    const proposal = {
+      ...SCOPE,
+      chatId: 'chat-1',
+      requestId: 'review-2',
+      source: 'codex' as const,
+      reviewMode: 'proposal' as const,
+      toolInput: { plan: 'Parser plan, revised' },
+    };
+    function decision(requestId: string): ChatCommand {
+      return {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        expectedPendingPlanExitRequestId: requestId,
+        patch: {
+          pendingPlanExit: null,
+          pendingPlanExitRequestId: null,
+          planMode: false,
+          trackedPlanReviewStatus: 'approved',
+        },
+      };
+    }
+    async function codexWindow(target: ChatStateService): Promise<void> {
+      await createChat(target);
+      await target.command(
+        envelope('revision-1', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: {
+            planMode: true,
+            trackedPlanId: 'tracked-plan',
+            trackedPlanSource: 'codex',
+            latestRevisionNumber: 1,
+          },
+        }),
+      );
+      await target.commitPlanExit(proposal);
+    }
+    const tab = async (
+      target: ChatStateService,
+    ): Promise<PersistedChatTab | undefined> =>
+      (await target.getState(SCOPE)).tabsFile.tabs[0];
+
+    it('refuses an approval until that revision is saved, keeping the review and the local plan state, then applies it', async () => {
+      const { target } = serviceWithRepository();
+      await codexWindow(target);
+      // The local plan state is untouched: the same plan and revision, so the
+      // host window's plan heading and card don't change in the window.
+      expect(await tab(target)).toMatchObject({
+        pendingPlanExitRequestId: 'review-2',
+        trackedPlanId: 'tracked-plan',
+        latestRevisionNumber: 1,
+        trackedPlanReviewStatus: 'pending',
+      });
+      expect(
+        target.isProposalRevisionPending(SCOPE, 'chat-1', 'review-2'),
+      ).toBe(true);
+      // An approval in the window would approve revision 1: refused before
+      // anything is cleared.
+      await expect(
+        target.command(envelope('approve-early', decision('review-2'))),
+      ).resolves.toMatchObject({ outcome: 'conflict' });
+      expect(await tab(target)).toMatchObject({
+        pendingPlanExitRequestId: 'review-2',
+        trackedPlanReviewStatus: 'pending',
+      });
+
+      // The host saves revision 2 and records it on the chat, guarded by the
+      // same request, as the renderer's plan slice sends it.
+      await expect(
+        target.command(
+          envelope('revision-2', {
+            type: 'chat.patch_tab_settings',
+            tabId: 'chat-1',
+            expectedPendingPlanExitRequestId: 'review-2',
+            patch: { latestRevisionNumber: 2 },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(
+        target.isProposalRevisionPending(SCOPE, 'chat-1', 'review-2'),
+      ).toBe(false);
+      await expect(
+        target.command(envelope('approve', decision('review-2'))),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await tab(target)).toMatchObject({
+        trackedPlanReviewStatus: 'approved',
+        latestRevisionNumber: 2,
+      });
+    });
+
+    it("keeps a newer proposal waiting when an older request's revision save finishes after it", async () => {
+      // Codex proposes again after review-2's revision save applied, before
+      // that save's call clears its wait.
+      let proposeAgain: (() => Promise<unknown>) | undefined;
+      const { target } = serviceWithRepository({
+        beforeProposalWaitClears: async () => {
+          const propose = proposeAgain;
+          proposeAgain = undefined;
+          await propose?.();
+        },
+      });
+      await codexWindow(target);
+      proposeAgain = () =>
+        target.commitPlanExit({ ...proposal, requestId: 'review-3' });
+      await target.command(
+        envelope('revision-2', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          expectedPendingPlanExitRequestId: 'review-2',
+          patch: { latestRevisionNumber: 2 },
+        }),
+      );
+      expect(await tab(target)).toMatchObject({
+        pendingPlanExitRequestId: 'review-3',
+        latestRevisionNumber: 2,
+      });
+      expect(
+        target.isProposalRevisionPending(SCOPE, 'chat-1', 'review-3'),
+      ).toBe(true);
+      await expect(
+        target.command(envelope('approve-early-3', decision('review-3'))),
+      ).resolves.toMatchObject({ outcome: 'conflict' });
+    });
+
+    it('tells open Remote Control chats to reread the review once its revision is saved', async () => {
+      const { target } = serviceWithRepository();
+      await codexWindow(target);
+      const stale = jest.fn();
+      const stop = subscribeDesktopSessionSnapshotInvalidation(stale);
+      try {
+        await target.command(
+          envelope('revision-2', {
+            type: 'chat.patch_tab_settings',
+            tabId: 'chat-1',
+            expectedPendingPlanExitRequestId: 'review-2',
+            patch: { latestRevisionNumber: 2 },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(stale).toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    });
+
+    it("keeps the saved proposal's wait when a newer proposal's write fails", async () => {
+      const { target, repository } = serviceWithRepository();
+      await codexWindow(target);
+      const transactWith = repository.transactWith.bind(repository);
+      jest
+        .spyOn(repository, 'transactWith')
+        .mockImplementationOnce((scope, build, options) =>
+          transactWith(
+            scope,
+            async (...args) => {
+              await build(...args);
+              throw new Error('The chat state write failed.');
+            },
+            options,
+          ),
+        );
+      await expect(
+        target.commitPlanExit({ ...proposal, requestId: 'review-3' }),
+      ).rejects.toThrow('The chat state write failed.');
+      expect(await tab(target)).toMatchObject({
+        pendingPlanExitRequestId: 'review-2',
+      });
+      await expect(
+        target.command(envelope('approve-early', decision('review-2'))),
+      ).resolves.toMatchObject({ outcome: 'conflict' });
+    });
+
+    it('still dismisses the proposal while its revision is pending', async () => {
+      const { target } = serviceWithRepository();
+      await codexWindow(target);
+      await expect(
+        target.command(
+          envelope('dismiss', {
+            type: 'chat.patch_tab_settings',
+            tabId: 'chat-1',
+            expectedPendingPlanExitRequestId: 'review-2',
+            patch: {
+              pendingPlanExit: null,
+              pendingPlanExitRequestId: null,
+              planMode: false,
+              trackedPlanReviewStatus: 'dismissed',
+            },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(await tab(target)).toMatchObject({
+        trackedPlanReviewStatus: 'dismissed',
+      });
+      expect(
+        target.isProposalRevisionPending(SCOPE, 'chat-1', 'review-2'),
+      ).toBe(false);
+    });
+
+    it('approves a Claude plan at once, since its revision is saved before its request', async () => {
+      const { target } = serviceWithRepository();
+      await createChat(target);
+      await target.command(
+        envelope('planning-on', {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          patch: { planMode: true },
+        }),
+      );
+      await target.commitPlanExit({
+        ...SCOPE,
+        chatId: 'chat-1',
+        requestId: 'review-claude',
+        source: 'claude',
+        reviewMode: 'manual',
+        planId: 'tracked-plan',
+        revisionNumber: 2,
+        toolInput: { plan: 'Parser plan' },
+      });
+      expect(
+        target.isProposalRevisionPending(SCOPE, 'chat-1', 'review-claude'),
+      ).toBe(false);
+      await expect(
+        target.command(envelope('approve-claude', decision('review-claude'))),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    });
+
+    it('keeps the request off Remote Control until then', () => {
+      const waiting = {
+        planMode: true,
+        pendingPlanExit: { source: 'codex', reviewMode: 'proposal' },
+        pendingPlanExitRequestId: 'review-2',
+        trackedPlanId: 'tracked-plan',
+        trackedPlanSource: 'codex',
+        trackedPlanReviewStatus: 'pending',
+        latestRevisionNumber: 1,
+      };
+      expect(projectRemoteControlPlanReview('worktree', waiting, true)).toBe(
+        null,
+      );
+      expect(projectRemoteControlPlanReview('worktree', waiting)).toEqual({
+        source: 'codex',
+        requestId: 'review-2',
+        planId: 'tracked-plan',
+        revisionNumber: 1,
+      });
+    });
+
+    it('never holds an approval past a restart: the wait lives only in this process', async () => {
+      const { target } = serviceWithRepository();
+      await codexWindow(target);
+      // The host never saved revision 2 (its window closed), then restarted.
+      const { target: restarted } = serviceWithRepository();
+      expect(
+        restarted.isProposalRevisionPending(SCOPE, 'chat-1', 'review-2'),
+      ).toBe(false);
+      await expect(
+        restarted.command(
+          envelope('approve-after-restart', decision('review-2')),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
     });
   });
 
@@ -39987,6 +41291,313 @@ describe('chat state service', () => {
       planMode: false,
       trackedPlanReviewStatus: 'approved',
     });
+  });
+
+  it("refuses every remote controller's resolution of a read-only chat's plan, approving or dismissing, and leaves this computer's own windows as they were (CAN-8726)", async () => {
+    const target = service();
+    const seed = async (): Promise<void> => {
+      await target.replaceCompatibilityTabs(
+        SCOPE,
+        {
+          version: 1,
+          activeTabId: 'restored-chat',
+          tabs: [
+            {
+              id: 'restored-chat',
+              title: 'Restored',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              readOnly: true,
+              planMode: true,
+              pendingPlanExit: { plan: 'Ship it', source: 'claude' },
+              pendingPlanExitRequestId: 'restored-plan',
+              messages: [],
+            },
+          ],
+        },
+        { authoritative: true, activeTabId: 'restored-chat' },
+      );
+    };
+    const resolve = (
+      id: string,
+      status: 'approved' | 'dismissed',
+      options?: Parameters<typeof target.command>[1],
+    ): Promise<unknown> =>
+      target.command(
+        envelope(id, {
+          type: 'chat.patch_tab_settings',
+          tabId: 'restored-chat',
+          expectedPendingPlanExitRequestId: 'restored-plan',
+          patch: {
+            pendingPlanExit: null,
+            pendingPlanExitRequestId: null,
+            planMode: false,
+            proposalMode: 'optional',
+            trackedPlanReviewStatus: status,
+            hasOutstandingProposal: false,
+          },
+        }),
+        options,
+      );
+    await seed();
+    // A browser or a separate window: the full tunnel's controller.
+    for (const status of ['approved', 'dismissed'] as const) {
+      await expect(
+        resolve(`remote-read-only-${status}`, status, {
+          remoteController: true,
+          canCommitSettings: () => true,
+        }),
+      ).resolves.toMatchObject({
+        outcome: 'rejected',
+        reason: 'This chat is read-only.',
+      });
+      expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+        readOnly: true,
+        planMode: true,
+        pendingPlanExitRequestId: 'restored-plan',
+        pendingPlanExit: { plan: 'Ship it' },
+      });
+    }
+    // The one-window controller gets the same answer.
+    await expect(
+      resolve('one-window-read-only-dismissed', 'dismissed', {
+        remoteController: true,
+        oneWindowController: true,
+        canCommitSettings: () => true,
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'rejected',
+      reason: 'This chat is read-only.',
+    });
+    // This computer's own window resolves it as before.
+    await expect(
+      resolve('local-read-only-dismissed', 'dismissed'),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    const local = (await target.getState(SCOPE)).tabsFile.tabs[0];
+    expect(local).toMatchObject({
+      planMode: false,
+      trackedPlanReviewStatus: 'dismissed',
+    });
+    expect(local?.pendingPlanExit).toBeUndefined();
+  });
+
+  it("answers conflict to a remote controller's resolution of a chat with no plan waiting, and leaves this computer's own windows as they were (CAN-8732)", async () => {
+    const target = service();
+    // Resumed before its request ID was cleared: the ID stays, the plan
+    // is gone.
+    await target.replaceCompatibilityTabs(
+      SCOPE,
+      {
+        version: 1,
+        activeTabId: 'chat-1',
+        tabs: [
+          {
+            id: 'chat-1',
+            title: 'Resumed',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            planMode: true,
+            pendingPlanExitRequestId: 'kept-plan',
+            messages: [],
+          },
+        ],
+      },
+      { authoritative: true, activeTabId: 'chat-1' },
+    );
+    const resolve = (
+      id: string,
+      requestId: string,
+      status: 'approved' | 'dismissed',
+      options?: Parameters<typeof target.command>[1],
+    ): Promise<unknown> =>
+      target.command(
+        envelope(id, {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat-1',
+          expectedPendingPlanExitRequestId: requestId,
+          patch: {
+            pendingPlanExit: null,
+            pendingPlanExitRequestId: null,
+            planMode: false,
+            proposalMode: 'optional',
+            trackedPlanReviewStatus: status,
+            hasOutstandingProposal: false,
+          },
+        }),
+        options,
+      );
+    const remote = {
+      remoteController: true,
+      canCommitSettings: () => true,
+    } as const;
+    for (const status of ['approved', 'dismissed'] as const) {
+      await expect(
+        resolve(`remote-kept-${status}`, 'kept-plan', status, remote),
+      ).resolves.toMatchObject({ outcome: 'conflict' });
+      const kept = (await target.getState(SCOPE)).tabsFile.tabs[0];
+      expect(kept).toMatchObject({
+        planMode: true,
+        pendingPlanExitRequestId: 'kept-plan',
+      });
+      expect(kept?.trackedPlanReviewStatus).toBeUndefined();
+    }
+
+    // A waiting plan still resolves remotely.
+    await target.commitPlanExit({
+      requestId: 'claude-plan',
+      ...SCOPE,
+      chatId: 'chat-1',
+      toolInput: { plan: 'Ship it' },
+      source: 'claude',
+    });
+    await expect(
+      resolve('remote-pending', 'claude-plan', 'approved', remote),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+      planMode: false,
+      trackedPlanReviewStatus: 'approved',
+    });
+
+    // This computer's own window clears a kept ID as before.
+    await target.command(
+      envelope('plan-mode-again', {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { planMode: true, pendingPlanExitRequestId: 'kept-again' },
+      }),
+    );
+    await expect(
+      resolve('local-kept', 'kept-again', 'dismissed'),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    const local = (await target.getState(SCOPE)).tabsFile.tabs[0];
+    expect(local).toMatchObject({
+      planMode: false,
+      trackedPlanReviewStatus: 'dismissed',
+    });
+    expect(local?.pendingPlanExitRequestId).toBeUndefined();
+  });
+
+  it("refuses a remote approval's plan write when a new revision lands after the chat decision, answers conflict, starts nothing, and leaves the new plan waiting (CAN-8678)", async () => {
+    const target = service();
+    await createChat(target);
+    await target.command(
+      envelope('plan-mode', {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { planMode: true },
+      }),
+    );
+    await target.commitPlanExit({
+      requestId: 'plan-req-1',
+      ...SCOPE,
+      chatId: 'chat-1',
+      toolInput: { plan: 'Ship it' },
+      source: 'claude',
+      planId: 'plan-1',
+      revisionNumber: 2,
+    });
+    const writes: unknown[] = [];
+    // Between the chat decision and the plan write, the agent's next revision
+    // arrives; the plan engine then refuses the write bound to revision 2, as
+    // core.plan.update does (plan-lifecycle golden).
+    const landRevisionThenRefuse = async (request: unknown): Promise<never> => {
+      writes.push(request);
+      await target.commitPlanExit({
+        requestId: 'plan-req-2',
+        ...SCOPE,
+        chatId: 'chat-1',
+        toolInput: { plan: 'Ship it, revised' },
+        source: 'claude',
+        planId: 'plan-1',
+        revisionNumber: 3,
+      });
+      // The engine's refusal as main sends it and the controller restores
+      // it: Electron wraps the handler's rejection in its invoke message.
+      const rejection = toIpcRejection(
+        'tracked-plans:update',
+        new CanopyOperationError({
+          kind: 'conflict',
+          code: PLAN_ERROR_CODES.REVISION_CONFLICT,
+          message: 'The plan changed since it was read.',
+          details: { reason: 'REVISION_CONFLICT', currentRevision: 3 },
+          retry: { kind: 'after_refresh', resource: PLAN_RESOURCE },
+        }),
+      );
+      return restoreIpcRejection(
+        new Error(
+          `Error invoking remote method 'tracked-plans:update': ${rejection.name}: ${rejection.message}`,
+        ),
+      );
+    };
+    const remote = createChatRecoveryHandlers({
+      channels: {
+        invoke: async <T>(
+          channel: string,
+          decode: (value: unknown) => value is T,
+          ...args: unknown[]
+        ): Promise<T> => {
+          const reply: unknown =
+            channel === 'tracked-plans:update'
+              ? await landRevisionThenRefuse(args[0])
+              : await target.getState(SCOPE);
+          if (!decode(reply)) throw new Error(`Unexpected reply on ${channel}`);
+          return reply;
+        },
+        invokeVoid: () => Promise.reject(new Error('unused')),
+        invokeWithInstallRefreshToken: () =>
+          Promise.reject(new Error('unused')),
+        listen: () => () => undefined,
+      },
+      now: () => '2026-12-01T10:00:00.000Z',
+      chatCommand: async (scope, command) => {
+        const commandId = `remote-${writes.length}-${String(command.type)}`;
+        const reply = await target.command(
+          {
+            schemaVersion: 1,
+            commandId,
+            ...scope,
+            command: command as ChatCommand,
+          },
+          {
+            remoteController: true,
+            oneWindowController: true,
+            canCommitSettings: () => true,
+          },
+        );
+        return { commandId, reply };
+      },
+    });
+    const result = await remote.resolvePlanExit({
+      ...SCOPE,
+      chatId: 'chat-1',
+      approval: {
+        requestId: 'plan-req-1',
+        planId: 'plan-1',
+        revisionNumber: 2,
+      },
+    });
+    // The write carried what the approval read.
+    expect(writes).toEqual([
+      expect.objectContaining({
+        planId: 'plan-1',
+        reviewStatus: 'approved',
+        expectedRevision: 2,
+        expectedSource: 'claude',
+        expectedReviewStatus: 'pending',
+      }),
+    ]);
+    // Nothing was approved, so it says the plan changed, not that work
+    // didn't start; nothing started, and the new revision is still waiting
+    // for review, not approved unseen.
+    expect(result).toEqual({ outcome: 'conflict' });
+    const tab = (await target.getState(SCOPE)).tabsFile.tabs[0];
+    expect(tab).toMatchObject({
+      pendingPlanExitRequestId: 'plan-req-2',
+      pendingPlanExit: { plan: 'Ship it, revised', source: 'claude' },
+      trackedPlanReviewStatus: 'pending',
+      latestRevisionNumber: 3,
+    });
+    expect(tab?.messages.some((message) => message.role === 'user')).toBe(
+      false,
+    );
   });
 
   it('rejects a plan resolution correlated to a superseded proposal', async () => {
@@ -44161,6 +45772,125 @@ describe('chat state service', () => {
       (await target.getState(SCOPE)).tabsFile.tabs[0]
         ?.lastAcceptedUserMessageId,
     ).toBe('user-accepted');
+  });
+
+  describe('CAN-8555 I2/I3: a persisted acceptance ends only earlier interruptions', () => {
+    const limitEvent = {
+      claude: {
+        type: 'assistant',
+        error: 'rate_limit',
+        request_id: 'req-limit-t2',
+        message: { id: 'msg-limit-t2', role: 'assistant', content: [] },
+      },
+      codex: {
+        type: 'codex',
+        event: { type: 'rate_limit.reached', resetsAt: 1_900_000_000 },
+      },
+    } as const;
+
+    async function ingest(
+      target: ChatStateService,
+      step: 'prompt' | 'limit' | 'accepted',
+      provider: 'claude' | 'codex',
+    ): Promise<void> {
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'chat-1',
+        turnUserMessageId: 'turn-2',
+        mutationId: `turn-2:${step}`,
+        data:
+          step === 'prompt'
+            ? {
+                type: 'canopy_user_prompt',
+                provider,
+                original_text: 'Resume',
+                canopy_turn_user_message_id: 'turn-2',
+              }
+            : step === 'accepted'
+              ? {
+                  type: 'canopy_user_prompt_accepted',
+                  canopy_turn_user_message_id: 'turn-2',
+                }
+              : limitEvent[provider],
+      });
+    }
+
+    it.each([
+      ['claude', 'limit first'],
+      ['codex', 'limit first'],
+      ['claude', 'acceptance first'],
+      ['codex', 'acceptance first'],
+    ] as const)(
+      'keeps turn-2’s own %s limit stamped with turn-2 (%s), after a restart too',
+      async (provider, order) => {
+        const target = service();
+        await createChat(target);
+        await ingest(target, 'prompt', provider);
+        if (order === 'limit first') {
+          await ingest(target, 'limit', provider);
+          await ingest(target, 'accepted', provider);
+        } else {
+          await ingest(target, 'accepted', provider);
+          await ingest(target, 'limit', provider);
+        }
+        const expected = { provider, interruptedTurnId: 'turn-2' };
+        expect(
+          (await target.getState(SCOPE)).tabsFile.tabs[0]
+            ?.llmProviderUsageLimitBanner,
+        ).toMatchObject(expected);
+        const restarted = await readThroughFreshRepository(target, (reader) =>
+          reader.getState(SCOPE),
+        );
+        expect(
+          restarted.tabsFile.tabs[0]?.llmProviderUsageLimitBanner,
+        ).toMatchObject(expected);
+      },
+    );
+
+    it.each([
+      ['its own turn-2', 'turn-2', true],
+      ['an earlier turn-1', 'turn-1', false],
+      ['no (saved before CAN-8555)', undefined, false],
+    ] as const)(
+      'a turn-2 acceptance keeps a saved notice only when it names turn-2: %s',
+      async (_label, interruptedTurnId, kept) => {
+        const target = service();
+        await createChat(target);
+        const created = await target.getState(SCOPE);
+        const createdTab = created.tabsFile.tabs[0];
+        if (!createdTab) throw new Error('Expected created chat tab');
+        const banner = {
+          provider: 'claude' as const,
+          message: 'Usage limit reached',
+          detectedAt: 1,
+          dismissKey: 'usage-limit:claude:saved',
+          ...(interruptedTurnId === undefined ? {} : { interruptedTurnId }),
+        };
+        await target.replaceCompatibilityTabs(SCOPE, {
+          ...created.tabsFile,
+          tabs: [
+            {
+              ...createdTab,
+              llmProviderUsageLimitBanner: banner,
+              dismissedLlmProviderUsageLimitBannerKey: banner.dismissKey,
+            },
+          ],
+        });
+        await ingest(target, 'accepted', 'claude');
+        const tab = (await target.getState(SCOPE)).tabsFile.tabs[0];
+        if (kept) {
+          expect(tab).toMatchObject({
+            llmProviderUsageLimitBanner: banner,
+            dismissedLlmProviderUsageLimitBannerKey: banner.dismissKey,
+          });
+        } else {
+          expect(tab).not.toHaveProperty('llmProviderUsageLimitBanner');
+          expect(tab).not.toHaveProperty(
+            'dismissedLlmProviderUsageLimitBannerKey',
+          );
+        }
+      },
+    );
   });
 
   it('reduces Codex thread, assistant, tool, and terminal events without subscribers', async () => {

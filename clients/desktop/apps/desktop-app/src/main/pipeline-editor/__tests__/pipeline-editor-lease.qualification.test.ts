@@ -68,6 +68,7 @@ import {
   createPipelineEditorToolRuntime,
   type PipelineEditorToolRuntime,
 } from '../runtime';
+import { noteWorkflowAssistantInput } from '../turn-initiator';
 
 const EDITOR_TOOLS: readonly InterfaceToolName[] = INTERFACE_TOOL_NAMES.filter(
   (name) => name.startsWith('ui.pipeline_editor.'),
@@ -111,11 +112,14 @@ function mainWindowLease(respond: Responder): Lease {
   return { registry, calls };
 }
 
+/** The root message of the turn the chat has running. */
+let runningTurn = 'person-message';
+
 function runtime(
   getMainWindow = jest.fn((): null => null),
 ): PipelineEditorToolRuntime {
   return createPipelineEditorToolRuntime(
-    { getMainWindow },
+    { getMainWindow, readTurnUserMessageId: () => runningTurn },
     {
       projectId: PIPELINE_EDITOR_PROJECT_ID,
       worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
@@ -168,6 +172,9 @@ function saveReply(snapshotId = 'snap-1'): Record<string, unknown> {
 beforeEach(() => {
   mockBoundTools = EDITOR_TOOLS;
   mockInstruction.mockReset();
+  // The person started the running turn, from the assistant's composer.
+  runningTurn = 'person-message';
+  noteWorkflowAssistantInput(CHAT_ID, runningTurn, true);
 });
 afterEach(() => setSessionInterfaceToolRegistry(null));
 
@@ -298,6 +305,28 @@ describe('pipeline editor tools through the interface lease (CAN-5822)', () => {
       validation: [],
       readonly: false,
     });
+  });
+
+  it("a turn the person didn't start saves nothing and the editor keeps its draft", async () => {
+    // A turn rooted at a message the person didn't send, such as one the
+    // provider started on its own after their turn.
+    runningTurn = 'provider-wakeup';
+    const lease = mainWindowLease((call) =>
+      call.toolName === 'ui.pipeline_editor.prepare_save'
+        ? saveReply()
+        : { ok: true },
+    );
+    const result = await runtime().dispatchEditorAction(
+      { type: 'pipeline.save' },
+      'r-unattended-save',
+    );
+    expect(mockInstruction).not.toHaveBeenCalled();
+    expect(lease.calls.map((call) => call.toolName)).toEqual([
+      'ui.pipeline_editor.prepare_save',
+      'ui.pipeline_editor.adopt_saved',
+    ]);
+    expect(lease.calls[1]?.input).not.toHaveProperty('saved');
+    expect(result).toMatchObject({ ok: false, isDirty: true });
   });
 
   it('SetPipelineYaml applies in the window and saves the applied draft through core', async () => {

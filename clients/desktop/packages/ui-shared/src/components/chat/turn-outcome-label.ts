@@ -3,14 +3,22 @@ import type { TurnOutcomeCounts } from '@canopy/protocol/remote-control/shell';
 /**
  * One outcome count in words: "2 blocked", "1 error", "3 errors",
  * "1 interrupted". Callers pass nonzero counts only.
+ *
+ * Errors say how many a later call of the same kind recovered:
+ * "3 errors, all recovered", "3 errors, 1 recovered", "1 error, recovered".
+ * With none recovered, or no count known, the plain count stays.
  */
 export function formatTurnOutcomeLabel(
   key: keyof TurnOutcomeCounts,
   count: number,
+  recoveredFailed = 0,
 ): string {
   if (key === 'blocked') return `${count} blocked`;
   if (key === 'interrupted') return `${count} interrupted`;
-  return `${count} ${count === 1 ? 'error' : 'errors'}`;
+  const errors = `${count} ${count === 1 ? 'error' : 'errors'}`;
+  if (recoveredFailed <= 0) return errors;
+  if (recoveredFailed < count) return `${errors}, ${recoveredFailed} recovered`;
+  return count === 1 ? `${errors}, recovered` : `${errors}, all recovered`;
 }
 
 /** The order every outcome surface reads in: blocked, errors, interrupted. */

@@ -22,6 +22,32 @@ import {
   type SettingsSessionPort,
 } from '../account-organization-settings';
 import type { OrganizationDefaultsSettingsCalls } from '../../organization-capabilities/web-core-calls';
+import { createWebCoreOrganizationDefaultsSettingsCalls } from '../../organization-capabilities/web-core-calls';
+
+const mockInstruction = jest.fn<Promise<unknown>, [string, unknown]>();
+const mockClientClose = jest.fn(() => Promise.resolve());
+const mockQuery = jest.fn<Promise<unknown>, [string, unknown]>();
+const mockHasOperation = jest.fn(() => true);
+
+jest.mock('@canopy/core-client', () => ({
+  ...jest.requireActual<object>('@canopy/core-client'),
+  createCanopyClient: (): Promise<unknown> =>
+    Promise.resolve({
+      manifest: { has: mockHasOperation },
+      instruction: mockInstruction,
+      query: mockQuery,
+      close: mockClientClose,
+    }),
+}));
+jest.mock('../../canopy-cloud/web-core-connection', () => ({
+  connectWebCore: (): Promise<object> => Promise.resolve({}),
+}));
+jest.mock('../../ipc/cloud-chats', () => ({
+  desktopWebCoreBindingOptions: (): object => ({}),
+}));
+jest.mock('electron', () => ({
+  app: { getVersion: (): string => 'test-version' },
+}));
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 const SKILL = '22222222-2222-4222-8222-222222222222';
@@ -39,6 +65,7 @@ function webCore(overrides: Partial<OrganizationDefaultsSettingsCalls> = {}): {
 } {
   const calls: unknown[] = [];
   const fake: OrganizationDefaultsSettingsCalls = {
+    candidates: () => Promise.resolve({ items: [], nextCursor: null }),
     read: (organizationId) => {
       calls.push(['core.catalog.organizationDefaults.get', organizationId]);
       return Promise.resolve({
@@ -76,6 +103,68 @@ function refusal(
 }
 
 describe('Project defaults settings entries on desktop', () => {
+  it('forwards the candidates settings read through the production web-core factory', async () => {
+    const page = {
+      items: [
+        {
+          ref: { kind: 'recommendedConnector', serverKey: 'linear' },
+          name: 'Linear',
+          logoUrl: null,
+          desktopOnly: false,
+          available: true,
+        },
+      ],
+      nextCursor: '3',
+    };
+    mockQuery.mockResolvedValueOnce(page);
+    const resolve = createSettingsOrchestratedOperations(noPromotion);
+    const filter = { query: 'lin', cursor: '2', limit: 1 };
+    const read = resolve(
+      'organization.settings.projectDefaults.recommendedConnectorCandidates',
+      { organizationId: ORG, ...filter },
+    );
+    await expect(read?.()).resolves.toEqual(page);
+    expect(mockQuery).toHaveBeenLastCalledWith(
+      'core.catalog.recommendedConnectors.candidates',
+      { scope: { kind: 'organization', organizationId: ORG }, ...filter },
+    );
+  });
+
+  it('reports unsupported_server when the web core does not advertise candidates', async () => {
+    mockHasOperation.mockReturnValueOnce(false);
+    const resolve = createSettingsOrchestratedOperations(noPromotion);
+    const read = resolve(
+      'organization.settings.projectDefaults.recommendedConnectorCandidates',
+      { organizationId: ORG },
+    );
+    const queryCalls = mockQuery.mock.calls.length;
+    await expect(read?.()).rejects.toMatchObject({
+      code: 'unsupported_server',
+    });
+    expect(mockQuery).toHaveBeenCalledTimes(queryCalls);
+  });
+
+  it('forwards recommended connectors on the production web-core writer', async () => {
+    mockInstruction.mockResolvedValue({
+      organizationId: ORG,
+      revision: 3,
+      items: [],
+    });
+    const calls = createWebCoreOrganizationDefaultsSettingsCalls();
+    const recommendedConnectors = [
+      { kind: 'recommendedConnector' as const, serverKey: 'linear' },
+    ];
+    await calls.update({ ...UPDATE_INPUT, recommendedConnectors });
+    await calls.update({ ...UPDATE_INPUT, recommendedConnectors: [] });
+    await calls.update(UPDATE_INPUT);
+
+    expect(mockInstruction).toHaveBeenCalledTimes(3);
+    const payloads = mockInstruction.mock.calls.map(([, params]) => params);
+    expect(payloads[0]).toMatchObject({ recommendedConnectors });
+    expect(payloads[1]).toMatchObject({ recommendedConnectors: [] });
+    expect(payloads[2]).not.toHaveProperty('recommendedConnectors');
+  });
+
   it('reads and saves through the web core operations', async () => {
     const { fake, calls } = webCore();
     const resolve = createSettingsOrchestratedOperations(noPromotion, () =>

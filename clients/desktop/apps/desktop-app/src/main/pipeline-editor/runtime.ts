@@ -26,6 +26,8 @@ import {
   type PipelineEditorInterfaceToolName,
 } from './editor-tools';
 import { savePipelineEditorSnapshot } from './editor-save';
+import { isPersonWorkflowAssistantTurn } from './turn-initiator';
+import { getChatTurnOwnership } from '../services/chat-turn-ownership';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
   PipelineEditorAction,
@@ -66,6 +68,24 @@ export interface PipelineEditorToolRuntime extends CanopyInjectedToolRuntime {
 
 export interface PipelineEditorToolRuntimeSurfaces {
   getMainWindow: () => BrowserWindow | null;
+  /**
+   * The root message id of the turn running in assistant chat `chatId`, if
+   * known. Defaults to the chat's canonical turn state.
+   */
+  readTurnUserMessageId?: (chatId: string) => string | undefined;
+}
+
+/** The root message id of the turn the chat's canonical state has running. */
+function canonicalTurnUserMessageId(chatId: string): string | undefined {
+  const ownership = getChatTurnOwnership();
+  if (!ownership.isBound()) return undefined;
+  const snapshot = ownership.getSnapshot({
+    projectId: PIPELINE_EDITOR_PROJECT_ID,
+    worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+    chatId,
+  });
+  return (snapshot.receipt?.state.current ?? snapshot.committed?.state.current)
+    ?.userMessageId;
 }
 
 export interface PipelineEditorToolRuntimeIdentity {
@@ -124,6 +144,23 @@ function createOnce<T>(): (
 const once = createOnce<PipelineEditorRendererToolResponse>();
 const onceAutomation = createOnce<AppAdvisorActionResponse>();
 
+/**
+ * A schedule an unattended turn wrote would name the assistant chat as its
+ * agent author, which fire time reads as the person's; so only a turn the
+ * person started creates or changes one (as only one saves a workflow).
+ */
+function unattendedScheduleWriteResponse(): AppAdvisorActionResponse {
+  return {
+    requestId: '',
+    ok: false,
+    error: {
+      code: 'authorization_conflict',
+      message:
+        "The workflow assistant creates and changes schedules only in a turn the person started from its chat. Ask the person to request it there, or to change the schedule on the workflow's page.",
+    },
+  };
+}
+
 function stoppedTurnResponse(): AppAdvisorActionResponse {
   return {
     requestId: '',
@@ -160,6 +197,7 @@ async function saveFromWindow(
     args?: Record<string, unknown>,
   ) => Promise<PipelineEditorRendererToolResponse>,
   identity: PipelineEditorToolRuntimeIdentity,
+  personTurn: boolean,
 ): Promise<PipelineEditorRendererToolResponse> {
   if (!prepared.ok) return normalized(prepared);
   const { snapshot } = prepared;
@@ -169,7 +207,11 @@ async function saveFromWindow(
       ok: false,
       error: INVALID_RESULT,
     });
-  const outcome = await savePipelineEditorSnapshot(snapshot, identity);
+  const outcome = await savePipelineEditorSnapshot(
+    snapshot,
+    identity,
+    personTurn,
+  );
   // Reported whatever happened, so the editor frees its save guard. An
   // editor that cannot adopt keeps showing unsaved edits; its next save
   // is refused as stale rather than overwriting this one.
@@ -199,6 +241,7 @@ async function saveFromWindow(
 async function runEditorAction(
   action: PipelineEditorAction,
   identity: PipelineEditorToolRuntimeIdentity,
+  personTurn: boolean,
   call: (
     toolName: PipelineEditorInterfaceToolName,
     args?: Record<string, unknown>,
@@ -218,12 +261,14 @@ async function runEditorAction(
         await call('ui.pipeline_editor.set_yaml', { yaml: action.yaml }),
         call,
         identity,
+        personTurn,
       );
     case 'pipeline.save':
       return saveFromWindow(
         await call('ui.pipeline_editor.prepare_save'),
         call,
         identity,
+        personTurn,
       );
     case 'navigation.to_list':
       return call('ui.pipeline_editor.to_list');
@@ -234,6 +279,13 @@ export function createPipelineEditorToolRuntime(
   surfaces: PipelineEditorToolRuntimeSurfaces,
   identity: PipelineEditorToolRuntimeIdentity,
 ): PipelineEditorToolRuntime {
+  const readTurn = surfaces.readTurnUserMessageId ?? canonicalTurnUserMessageId;
+  // Whether the person started the turn running now: its root is a message
+  // they sent. Read once per call, before the call awaits anything, since the
+  // session and this runtime outlive a turn and a later turn, or a turn the
+  // provider started on its own, must never lend a call its authority.
+  const personTurnNow = (): boolean =>
+    isPersonWorkflowAssistantTurn(identity.chatId, readTurn(identity.chatId));
   return {
     deferredToolsRuntime: {
       scope: {
@@ -275,10 +327,11 @@ export function createPipelineEditorToolRuntime(
 
     dispatchEditorAction: (action, requestId = randomUUID()) =>
       once(identity.chatId, requestId, async () => {
+        const personTurn = personTurnNow();
         const boundTools = await boundPipelineEditorInterfaceTools(
           identity.chatId,
         );
-        return runEditorAction(action, identity, (toolName, args) =>
+        return runEditorAction(action, identity, personTurn, (toolName, args) =>
           invokePipelineEditorTool({
             toolName,
             requestId,
@@ -323,12 +376,19 @@ export function createPipelineEditorToolRuntime(
         identity.chatId,
         options?.requestId ?? randomUUID(),
         async () => {
+          const personTurn = personTurnNow();
           if (options?.signal?.aborted) return stoppedTurnResponse();
           // Deferred: the resource actions pull in the automation service graph.
           const { dispatchAgentResourceAction } =
             await import('../canopy-tools/resource-actions');
           // The turn may have stopped while the module loaded.
           if (options?.signal?.aborted) return stoppedTurnResponse();
+          if (
+            !personTurn &&
+            (action.type === 'automation.create' ||
+              action.type === 'automation.update')
+          )
+            return unattendedScheduleWriteResponse();
           return dispatchAgentResourceAction(action, {
             projectId: identity.projectId,
             worktreeId: identity.worktreeId,
@@ -341,6 +401,8 @@ export function createPipelineEditorToolRuntime(
             ...(options?.requestId
               ? { scheduleChangeAsk: { toolUseId: options.requestId } }
               : {}),
+            // The person's turn: a schedule it writes is theirs.
+            ...(personTurn ? { personTurn: true as const } : {}),
           });
         },
       ),

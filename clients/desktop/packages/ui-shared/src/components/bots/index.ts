@@ -4,13 +4,27 @@ export { BotGlyphControl, type BotGlyphControlProps } from './BotGlyphControl';
 export { BotProposalCard, type BotProposalCardProps } from './BotProposalCard';
 export {
   BOT_PROPOSAL_CARD_LABELS,
+  botProposalCardStandingScope,
   deriveBotProposalCardModel,
   type BotProposalCardLocal,
   type BotProposalCardModel,
+  type BotProposalCardPreview,
   type BotProposalCardRefusal,
   type BotProposalCardSource,
+  type BotProposalCardStandingScope,
 } from './bot-proposal-card-model';
 export { readBotProposalToolCall } from './bot-proposal-tool-call';
+export {
+  WorkCard,
+  type WorkCardProps,
+  type WorkCardRow,
+  type WorkCardStatus,
+} from './WorkCard';
+export {
+  readWorkStartToolCall,
+  type WorkStart,
+  type WorkStartKind,
+} from './work-start-tool-call';
 export {
   BotIdentityDirectoryProvider,
   botTintColor,

@@ -143,12 +143,16 @@ describe('createWorkerFilesystemAdapter', () => {
       projectId: 'workspace-1',
       worktreeId: 'worktree-1',
     });
-    expect(listFileTreeDirectory).toHaveBeenCalledWith({
-      projectId: 'workspace-1',
-      worktreeId: 'worktree-1',
-      repoId: 'repo-1',
-      relativeDir: '',
-    });
+    // No handler context here, so no abort signal to pass on.
+    expect(listFileTreeDirectory).toHaveBeenCalledWith(
+      {
+        projectId: 'workspace-1',
+        worktreeId: 'worktree-1',
+        repoId: 'repo-1',
+        relativeDir: '',
+      },
+      undefined,
+    );
   });
 
   it.each([

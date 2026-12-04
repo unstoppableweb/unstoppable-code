@@ -13,6 +13,15 @@ import type {
   WorktreeListRead,
 } from '../w5/worktree-list-repository';
 import type { WorkspaceIndexReadEntry } from './read-formats';
+import { normalizeSuppressedRepoIds } from './source-overlay';
+import type { WorkspaceConfigNormalizer } from './workspace-config-normalizer';
+import {
+  assertCheckoutResolves,
+  readOverlaidRepos,
+  type CheckoutRepo,
+  type CheckoutWorkspaceConfig,
+  type WorkspaceCheckoutReads,
+} from './workspace-checkout-reads';
 import {
   normalizeCoreWorkspaceActivitySectionOrder,
   workspaceStorageUnavailable,
@@ -28,10 +37,10 @@ import {
  * The projection's read port over W5 record images alone (CAN-7239). It
  * decides what W5 data can: an unreadable manifest's direct-read fallback, a
  * workspace left out for an unreadable manifest or a single-repo without an
- * absolute `repoPath`, unreadable entries and rows. What only Electron main
- * decides stays out: RR1 tombstones, the source overlay's repositories
- * (declared `external`), and workspaces its script, hook or work-entry
- * resolution fails to project.
+ * absolute `repoPath`, unreadable entries and rows. With checkout reads
+ * (CAN-8809) it also applies the source overlay and leaves out a workspace
+ * whose checkout configs the sidebar's resolution can't read, as Electron
+ * main does. What only Electron main decides stays out: RR1 tombstones.
  */
 
 /** A manifest read as the desktop config read normalizes it. */
@@ -172,10 +181,40 @@ async function memoized<T>(
   return value;
 }
 
+/** The fields of a read manifest the checkout reads use. */
+function checkoutConfig(
+  document: Readonly<Record<string, unknown>>,
+): CheckoutWorkspaceConfig {
+  const { view } = readW5ManifestView(document);
+  return {
+    type: view.type,
+    ...(view.repoPath !== undefined && { repoPath: view.repoPath }),
+    ...(view.sourceRepoPath !== undefined && {
+      sourceRepoPath: view.sourceRepoPath,
+    }),
+    repos: view.repos,
+    ...(view.scripts !== undefined && { scripts: view.scripts }),
+    suppressedRepoIds: normalizeSuppressedRepoIds(document.suppressedRepoIds),
+  };
+}
+
+/** What the projection reads a workspace manifest and its checkouts with. */
+export interface CoreWorkspaceW5ReadSources {
+  /** The manifest normalizer Electron main reads with (CAN-8809); required, so a manifest it rejects is never projected. */
+  readonly normalizer: WorkspaceConfigNormalizer;
+  /**
+   * The checkout reads, per call, uncached and read-only; without them the
+   * overlay and resolution are left to Electron main.
+   */
+  readonly checkout?: WorkspaceCheckoutReads;
+}
+
 export function createW5CoreWorkspaceProjectionReads(
   readers: W5RecordImageReaders,
-  images?: CoreWorkspaceW5ReadImages,
+  images: CoreWorkspaceW5ReadImages | undefined,
+  sources: CoreWorkspaceW5ReadSources,
 ): CoreWorkspaceProjectionReads {
+  const { normalizer, checkout } = sources;
   const indexReader = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
   const manifests = readers.manifest();
   const worktrees = readers.worktrees<CoreWorktreeListRow>(readRow);
@@ -185,17 +224,40 @@ export function createW5CoreWorkspaceProjectionReads(
         indexReader.readStored(),
       ),
   };
+  const readStoredManifest = (
+    workspaceId: string,
+  ): Promise<WorkspaceManifestRead> =>
+    memoized(manifestMemo, images, { kind: 'manifest', workspaceId }, () =>
+      manifests.read(workspaceId),
+    );
+  /** The manifest with its overlay applied, and what the checkout reads used. */
+  async function readCheckedManifest(workspaceId: string): Promise<{
+    manifest: ReturnType<typeof w5CoreWorkspaceManifestRead>;
+    checked?: {
+      config: CheckoutWorkspaceConfig;
+      repos: readonly CheckoutRepo[];
+    };
+  }> {
+    const stored = await readStoredManifest(workspaceId);
+    // A manifest the desktop normalizers reject reads as unreadable, as main reads it.
+    const read: WorkspaceManifestRead =
+      stored.authority === 'ok' &&
+      normalizer.normalizeWorkspaceConfig(stored).authority === 'unreadable'
+        ? { authority: 'unreadable' }
+        : stored;
+    const manifest = w5CoreWorkspaceManifestRead(read);
+    if (!checkout || read.authority !== 'ok') return { manifest };
+    const config = checkoutConfig(read.document);
+    const repos = await readOverlaidRepos(config, checkout);
+    return {
+      manifest: { ...manifest, repositories: repos },
+      checked: { config, repos },
+    };
+  }
   const readManifest = async (
     workspaceId: string,
   ): Promise<ReturnType<typeof w5CoreWorkspaceManifestRead>> =>
-    w5CoreWorkspaceManifestRead(
-      await memoized(
-        manifestMemo,
-        images,
-        { kind: 'manifest', workspaceId },
-        () => manifests.read(workspaceId),
-      ),
-    );
+    (await readCheckedManifest(workspaceId)).manifest;
   const readWorktrees = async (
     workspaceId: string,
   ): Promise<CoreWorktreeListRead> =>
@@ -213,8 +275,8 @@ export function createW5CoreWorkspaceProjectionReads(
     entry: WorkspaceIndexReadEntry<string>,
     indexStored: Record<string, unknown> | undefined,
   ): Promise<CoreWorkspaceSidebarWorkspace | null> {
-    const [manifest, list] = await Promise.all([
-      readManifest(entry.id),
+    const [{ manifest, checked }, list] = await Promise.all([
+      readCheckedManifest(entry.id),
       entry.type === 'cowork' ? undefined : readWorktrees(entry.id),
     ]);
     if (manifest.authority === 'unreadable') return null;
@@ -223,6 +285,13 @@ export function createW5CoreWorkspaceProjectionReads(
       (!manifest.repoPath || !isAbsolute(manifest.repoPath))
     )
       return null;
+    if (checkout && checked)
+      await assertCheckoutResolves(
+        entry.type,
+        checked.config,
+        checked.repos,
+        checkout,
+      );
     const sourceRepoPath = overlaySource(manifest);
     return {
       index: entry,

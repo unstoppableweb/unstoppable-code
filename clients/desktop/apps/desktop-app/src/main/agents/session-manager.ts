@@ -1991,6 +1991,16 @@ export function getSession(
 }
 
 /** The selections materialized into the current provider session. */
+/** Whether the chat's registered session allows deferred tools (CAN-8830). */
+export function getSessionDeferredToolsAllowed(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): boolean | undefined {
+  return sessions.get(sessionKey(projectId, worktreeId, chatId))
+    ?.deferredToolsAllowed;
+}
+
 export function getSessionPluginSelections(
   projectId: string,
   worktreeId: string,

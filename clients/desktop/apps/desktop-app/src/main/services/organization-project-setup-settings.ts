@@ -15,6 +15,7 @@ import { projectDefaultsSettingsError } from './organization-project-defaults-se
 // ---------------------------------------------------------------------------
 
 const READ = 'organization.projects.setup';
+const CANDIDATES = 'organization.projects.setup.recommendedConnectorCandidates';
 const UPDATE = 'organization.projects.setup.update';
 
 /** The project a validated project setup save is for, or null. */
@@ -45,6 +46,20 @@ export function projectSetupOrchestration(
     return async (): Promise<unknown> => {
       try {
         return await (await getCalls()).read(input.data.projectId);
+      } catch (error) {
+        throw projectDefaultsSettingsError(error, false);
+      }
+    };
+  }
+  if (name === CANDIDATES) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[CANDIDATES].input.safeParse(
+        validatedInput,
+      );
+    if (!input.success) return null;
+    return async (): Promise<unknown> => {
+      try {
+        return await (await getCalls()).candidates(input.data);
       } catch (error) {
         throw projectDefaultsSettingsError(error, false);
       }

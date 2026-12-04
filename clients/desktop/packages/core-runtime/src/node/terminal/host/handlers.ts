@@ -981,10 +981,15 @@ export function createWorkerTerminalHandlers(
               'capability_unavailable',
               'This worker starts the shell its client selected.',
             );
-          const root = await options.resolveRoot(
-            params.scope,
-            params.cwdRootId,
-          );
+          // Only the web core picks a waking shell's root (CAN-6924); a local
+          // terminal never sleeps, so its client names where it starts.
+          const { cwdRootId } = params;
+          if (cwdRootId === undefined)
+            throw terminalError(
+              'invalid_argument',
+              'A local terminal starts in the root its client names.',
+            );
+          const root = await options.resolveRoot(params.scope, cwdRootId);
           const cwd = directoryIn(root, params.cwdRelativePath);
           const recorded = recordAttribution(params);
           const persist =
@@ -1016,7 +1021,7 @@ export function createWorkerTerminalHandlers(
                 known = {
                   kind,
                   scope: params.scope,
-                  cwdRootId: params.cwdRootId,
+                  cwdRootId,
                   cwdRelativePath: params.cwdRelativePath,
                   profileId: params.profileId ?? null,
                   initialCommand: params.initialCommand ?? null,

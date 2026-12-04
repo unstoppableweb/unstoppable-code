@@ -40,11 +40,23 @@ import {
   type AgentChatSearchFilter,
 } from '../../chat-search/query';
 import type { CoreMemoryChatsHost } from '../core-memory-chats-adapter';
+import type * as BotsGate from '../../bots/gate';
 jest.mock('../../lib/preferences-store', () => ({
   ...jest.requireActual<object>('../../lib/preferences-store'),
   readPreferencesFile: (): Promise<object> =>
     Promise.resolve({ localMemoryEnabled: true }),
 }));
+// CAN-8876: Labs turns Bots on by default. A case that pins the experiment
+// sets this and hands Labs its choice back afterwards.
+let mockBotsExperiment: boolean | undefined;
+jest.mock('../../bots/gate', () => {
+  const actual = jest.requireActual<typeof BotsGate>('../../bots/gate');
+  return {
+    ...actual,
+    isBotsExperimentEnabled: (): boolean =>
+      mockBotsExperiment ?? actual.isBotsExperimentEnabled(),
+  };
+});
 
 import {
   existsSync,
@@ -934,6 +946,11 @@ describe('core.memory.entry.append over the real store (CAN-5993)', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'core-memory-store-'));
     const previous = process.env.CANOPY_DATA_DIR;
     process.env.CANOPY_DATA_DIR = dataDir;
+    // CAN-8876: this case covers the store's redaction and size limit for a
+    // generic caller's user note in App Advisor. With Bots on, App Advisor is
+    // the default Bot and refuses a caller with no Bot chat (N1, R7-D06),
+    // which has its own cases above, so this case pins Bots off.
+    mockBotsExperiment = false;
     try {
       const append =
         createCoreMemoryAdapter().instructions?.['core.memory.entry.append'];
@@ -964,6 +981,7 @@ describe('core.memory.entry.append over the real store (CAN-5993)', () => {
         ),
       ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
     } finally {
+      mockBotsExperiment = undefined;
       if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = previous;
       expect(isPathInside(tmpdir(), dataDir)).toBe(true);

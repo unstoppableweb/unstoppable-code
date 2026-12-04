@@ -986,7 +986,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     projectId: z.string().min(1),
     worktreeId: z.string().min(1).optional(),
     chatId: z.string().min(1),
-    userMessageId: z.string().min(1),
+    userMessageId: z.string().min(1).optional(),
   }),
   z.object({
     type: z.literal('navigation.open_settings'),

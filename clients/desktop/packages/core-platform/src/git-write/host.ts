@@ -478,6 +478,20 @@ function credentialRefusal(): CanopyOperationError {
   });
 }
 
+/**
+ * CAN-4731: a locked vault is the one lease refusal the user can repair, so
+ * it is typed. It still refuses: the user's own credential helper could push
+ * as a different GitHub identity.
+ */
+function lockedVaultRefusal(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    message: 'The vault that holds the GitHub credential is locked.',
+    details: { credential: 'locked' },
+    retry: { kind: 'never' },
+  });
+}
+
 function hasForwardedCredential(environment: GitChildEnvironment): boolean {
   for (const [key, value] of Object.entries(environment)) {
     const name = key.toUpperCase();
@@ -679,6 +693,19 @@ export function createGitWriteHostWith(
         ...request,
         expiresAt: performance.now() + 30_000,
       });
+      // CAN-4731: with no GitHub credential in the vault, push as main's
+      // in-process push does, with the request's token-free environment, so
+      // an SSH remote uses its agent and an HTTPS remote the user's own
+      // credential helper. Forwarded credential authority is refused above,
+      // and every other refusal (blocked, stale, failed) stays a refusal.
+      if (minted?.kind === 'refused' && minted.reason === 'absent') {
+        // The mint may have waited past stop(), as a minted lease's delivery does.
+        if (stopping.signal.aborted)
+          throw new GitRepositoryWriteError('stopped');
+        return await execute(plan(executable), cwd);
+      }
+      if (minted?.kind === 'refused' && minted.reason === 'locked')
+        throw lockedVaultRefusal();
       if (minted?.kind !== 'minted') throw credentialRefusal();
       try {
         const delivered = await minted.lease.deliver(request, (material) => {

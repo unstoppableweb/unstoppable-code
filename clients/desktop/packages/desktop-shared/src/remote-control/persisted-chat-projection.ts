@@ -75,6 +75,7 @@ export function persistedParts(
   return persistedPartsCore(message, getRemoteControlChatToolFamily, {
     includeAccountProxySwitches: true,
     includeClaudeModsSkipped: true,
+    includeVoiceTurns: true,
     extractAgentArtifacts: extractDesktopAgentArtifacts,
   });
 }

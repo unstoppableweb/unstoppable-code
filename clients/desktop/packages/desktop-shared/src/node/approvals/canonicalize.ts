@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { join, parse, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { ApprovalCheck } from '../../types';
 import {
@@ -59,13 +59,18 @@ export function createApprovalCanonicalizer(
   protectedPaths: () => Promise<string[]>,
   resolveExistingAncestorPathFrom = resolvePath,
   pathCaseInsensitiveAt = isPathCaseInsensitiveAt,
+  writeOnlyPaths: () => Promise<string[]> = () => Promise.resolve([]),
 ): {
   canonicalizeCheck: (check: ApprovalCheck) => Promise<CanonicalApprovalCheck>;
   canonicalProtectedFileWritePaths: () => Promise<string[]>;
+  canonicalProtectedFileWriteOnlyPaths: () => Promise<string[]>;
 } {
   let canonicalWorkspaceRootPromise: Promise<string | undefined> | undefined;
   let canonicalProtectedRootsPromise: Promise<string[]> | undefined;
   let canonicalProtectedFileWritePathsPromise: Promise<string[]> | undefined;
+  let canonicalProtectedFileWriteOnlyPathsPromise:
+    | Promise<string[]>
+    | undefined;
   let pathCaseInsensitivePromise: Promise<boolean> | undefined;
 
   function resolveExistingAncestorPath(
@@ -96,6 +101,12 @@ export function createApprovalCanonicalizer(
   function canonicalProtectedFileWritePaths(): Promise<string[]> {
     canonicalProtectedFileWritePathsPromise ??= protectedPaths();
     return canonicalProtectedFileWritePathsPromise;
+  }
+
+  /** Resolved once per session, like `canonicalProtectedFileWritePaths`. */
+  function canonicalProtectedFileWriteOnlyPaths(): Promise<string[]> {
+    canonicalProtectedFileWriteOnlyPathsPromise ??= writeOnlyPaths();
+    return canonicalProtectedFileWriteOnlyPathsPromise;
   }
 
   function pathCaseInsensitive(): Promise<boolean> {
@@ -223,13 +234,32 @@ export function createApprovalCanonicalizer(
     if (approvalCheck.kind !== 'file-write') {
       return { check: approvalCheck, workspaceRoot: workspaceRootPath };
     }
-    const [resolvedPath, workspaceRoot, caseInsensitive] = await Promise.all([
-      resolveExistingAncestorPath(approvalCheck.path),
-      canonicalWorkspaceRoot(),
-      pathCaseInsensitive(),
-    ]);
+    const [resolvedPath, resolvedFolder, workspaceRoot, caseInsensitive] =
+      await Promise.all([
+        resolveExistingAncestorPath(approvalCheck.path),
+        resolveExistingAncestorPath(dirname(approvalCheck.path)),
+        canonicalWorkspaceRoot(),
+        pathCaseInsensitive(),
+      ]);
+    const name = basename(approvalCheck.path);
+    // Only this branch sets `resolvedNamePath`; a caller's copy is dropped.
+    const writeCheck: ApprovalCheck = {
+      kind: 'file-write',
+      path: approvalCheck.path,
+      ...(approvalCheck.isGrant === undefined
+        ? {}
+        : { isGrant: approvalCheck.isGrant }),
+      ...(resolvedPath
+        ? { resolvedPath }
+        : approvalCheck.resolvedPath === undefined
+          ? {}
+          : { resolvedPath: approvalCheck.resolvedPath }),
+      ...(resolvedFolder && name
+        ? { resolvedNamePath: join(resolvedFolder, name) }
+        : {}),
+    };
     return {
-      check: resolvedPath ? { ...approvalCheck, resolvedPath } : approvalCheck,
+      check: writeCheck,
       ...(resolvedPath && workspaceRoot ? { workspaceRoot } : {}),
       ...(resolvedPath && workspaceRoot
         ? { pathCaseInsensitive: caseInsensitive }
@@ -237,5 +267,9 @@ export function createApprovalCanonicalizer(
     };
   }
 
-  return { canonicalizeCheck, canonicalProtectedFileWritePaths };
+  return {
+    canonicalizeCheck,
+    canonicalProtectedFileWritePaths,
+    canonicalProtectedFileWriteOnlyPaths,
+  };
 }

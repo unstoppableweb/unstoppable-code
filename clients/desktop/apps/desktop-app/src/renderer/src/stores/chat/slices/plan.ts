@@ -1,10 +1,18 @@
 import { isScopeRevisionedLive } from './revisioned';
 import { withCommandFailedNotice } from '../chat-state-notices';
+import { canonicalTurnStateFor } from '../turn-confirmation';
 import {
+  CHAT_PLAN_APPROVE_FAILED_TITLE,
   CHAT_PLAN_SAVE_FAILED_TITLE,
   CHAT_PLAN_SEND_FAILED_TITLE,
+  CHAT_PLAN_START_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
 } from '../revisioned-copy';
+import { PlanApprovalOutcomeError } from '@canopy/app-core';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import type { PairedFenceToken } from '../paired-computer/account-generation';
+import { resolvePairedComputerPlanExit } from '../paired-computer';
 import {
   isPlanProposal,
   PLAN_EXIT_APPROVAL_MESSAGE,
@@ -142,6 +150,78 @@ function commitPlanExitResolution(
 }
 
 const planApprovalsInFlight = new Map<string, Promise<void>>();
+/** Each paired chat's latest approval; an older one's outcome is dropped. */
+const latestPairedApproval = new Map<string, symbol>();
+
+/**
+ * Approves a paired chat's plan on that computer (CAN-8569), through the
+ * fenced dispatch under the click's fence, never this computer's IPC. That
+ * computer's next push shows the result; a failure says why under the chat,
+ * in the words web Remote Control uses.
+ */
+async function approvePairedPlanExit(
+  fence: PairedFenceToken,
+  target: PlanExitTarget,
+  set: (fn: (state: ChatState) => Partial<ChatState>) => void,
+): Promise<void> {
+  const requestId =
+    target.pending?.requestId ?? target.tab.pendingPlanExitRequestId;
+  const planId = target.tab.trackedPlanId;
+  const revisionNumber = target.tab.latestRevisionNumber;
+  const chatKey = `${target.key}/${target.targetChatId}`;
+  const attempt = Symbol(chatKey);
+  latestPairedApproval.set(chatKey, attempt);
+  // A retry clears the last approval's notice, and only that one.
+  set((state) => {
+    const shown = state.chatStateNotices[target.key];
+    if (
+      shown?.chatId !== target.targetChatId ||
+      (shown.title !== CHAT_PLAN_APPROVE_FAILED_TITLE &&
+        shown.title !== CHAT_PLAN_START_FAILED_TITLE)
+    )
+      return {};
+    const chatStateNotices = { ...state.chatStateNotices };
+    delete chatStateNotices[target.key];
+    return { chatStateNotices };
+  });
+  let error: PlanApprovalOutcomeError | null = null;
+  if (!requestId || !planId || revisionNumber === undefined) {
+    error = new PlanApprovalOutcomeError('rejected');
+  } else {
+    try {
+      const { outcome } = await resolvePairedComputerPlanExit(fence, {
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.targetChatId,
+        approval: { requestId, planId, revisionNumber },
+      });
+      if (outcome !== 'started') error = new PlanApprovalOutcomeError(outcome);
+    } catch (caught: unknown) {
+      reportClientAppError(caught, { source: 'chat_plan.paired_approve' });
+      error = new PlanApprovalOutcomeError('disconnected');
+    }
+  }
+  // Another account, an unpair or One Window off meanwhile, or a later
+  // approval of this chat: nothing to say.
+  if (latestPairedApproval.get(chatKey) !== attempt) return;
+  latestPairedApproval.delete(chatKey);
+  if (error === null || !fence.isCurrent()) return;
+  const notice = {
+    kind: 'command_failed' as const,
+    title: error.persistsAfterReview
+      ? CHAT_PLAN_START_FAILED_TITLE
+      : CHAT_PLAN_APPROVE_FAILED_TITLE,
+    message: error.message,
+    chatId: target.targetChatId,
+  };
+  set((state) =>
+    // A turn already running there is the work this notice would ask for.
+    canonicalTurnStateFor(state.runtimeByChatId[target.targetChatId]) ===
+    'active'
+      ? {}
+      : withCommandFailedNotice(state.chatStateNotices, target.key, notice),
+  );
+}
 
 async function approveResolvedPlanExit(
   target: PlanExitTarget,
@@ -725,8 +805,8 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     }
   },
 
-  approvePlanExit: (requestId): Promise<void> => {
-    const target = getPlanExitTarget(requestId, get());
+  approvePlanExit: (requestId, expected): Promise<void> => {
+    const target = getPlanExitTarget(requestId, get(), expected);
     if (!target) return Promise.resolve();
     if (
       !target.pending &&
@@ -745,6 +825,16 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     const inFlightKey = `${target.key}/${target.targetChatId}/${approvalId}`;
     const inFlight = planApprovalsInFlight.get(inFlightKey);
     if (inFlight) return inFlight;
+
+    // A paired computer's chat: minted here, at the click (CAN-8569).
+    const pairedFence = mintFenceTokenFor(target.projectId);
+    if (pairedFence !== undefined) {
+      const paired = approvePairedPlanExit(pairedFence, target, set).finally(
+        () => planApprovalsInFlight.delete(inFlightKey),
+      );
+      planApprovalsInFlight.set(inFlightKey, paired);
+      return paired;
+    }
 
     const release =
       target.tab.trackedPlanId && target.tab.latestRevisionNumber !== undefined

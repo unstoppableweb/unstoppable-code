@@ -43,6 +43,22 @@ const updateSource: BotProposalCardSource = {
   refusal: null,
 };
 
+// CAN-8925: the markdown Sergii's screenshot showed raw over five lines.
+const instructionsSource: BotProposalCardSource = {
+  kind: 'instructions',
+  state: 'open',
+  botName: 'Paperwork Explainer',
+  pinsAdded: [],
+  pinsRemoved: [],
+  instructionsEdit: {
+    op: 'append',
+    text: '# Paperwork Explainer: product lead\n\nYou lead one startup: **Paperwork Explainer** ("Snap the letter, get the next step").\n\n## Source of truth\n\n- [Design doc](https://example.com/design)\n',
+  },
+  expiresAt: LATER,
+  acceptInterrupted: false,
+  refusal: null,
+};
+
 const idle: BotProposalCardLocal = { pending: null, error: null };
 
 const iconGlyph: BotGlyph = {
@@ -286,7 +302,19 @@ export function BotProposalCardSpecimen(): JSX.Element {
           }}
         />
         <Cell
-          label="Long title and long row values wrap"
+          label="Instructions change: first line, markdown removed, preview"
+          source={instructionsSource}
+        />
+        <Cell
+          label="Instructions change applied without asking: one line"
+          source={{
+            ...instructionsSource,
+            state: 'accepted',
+            appliedWithoutAsking: true,
+          }}
+        />
+        <Cell
+          label="Long title and long row values truncate"
           source={{
             ...create,
             name: LONG_NAME,

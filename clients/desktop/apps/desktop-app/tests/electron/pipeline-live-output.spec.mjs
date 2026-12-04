@@ -227,7 +227,9 @@ async function dispatchPipeline(window, pipelineName) {
 }
 
 async function openRunningJob(window, runCard, jobId, jobName) {
-  await expect(runCard).toContainText('running', { timeout: 30_000 });
+  await expect(runCard).toHaveAttribute('data-run-status', 'running', {
+    timeout: 30_000,
+  });
   const jobDot = runCard.locator(`[data-job-id="${jobId}"]`);
   await expect(jobDot).toHaveAttribute('aria-label', `${jobName}: running`, {
     timeout: 30_000,
@@ -351,7 +353,9 @@ test.describe('live pipeline output and controls', () => {
         timeout: 30_000,
       });
       await expectExactMarkers(output, 'E2E_PLAIN_LINE_', 32);
-      await expect(runCard).toContainText('success', { timeout: 30_000 });
+      await expect(runCard).toHaveAttribute('data-run-status', 'success', {
+        timeout: 30_000,
+      });
       await expect(jobDot).toHaveAttribute(
         'aria-label',
         'Plain Stream: success',
@@ -401,7 +405,9 @@ test.describe('live pipeline output and controls', () => {
       );
       await expect(cancelButton).toBeEnabled();
       await cancelButton.click();
-      await expect(runCard).toContainText('cancelled', { timeout: 30_000 });
+      await expect(runCard).toHaveAttribute('data-run-status', 'cancelled', {
+        timeout: 30_000,
+      });
 
       const retryButton = window.getByTestId(
         `pipeline-detail-retry-${executionId}`,
@@ -416,7 +422,9 @@ test.describe('live pipeline output and controls', () => {
 
       // Retry reuses the execution id and keeps the panel open. Verify the
       // second process streams into that live surface before it terminates.
-      await expect(runCard).toContainText('running', { timeout: 30_000 });
+      await expect(runCard).toHaveAttribute('data-run-status', 'running', {
+        timeout: 30_000,
+      });
       const retryOutput = window
         .getByTestId('pipeline-step-log-output-work')
         .last();
@@ -427,7 +435,9 @@ test.describe('live pipeline output and controls', () => {
         timeout: 30_000,
       });
       await expectExactMarkers(retryOutput, 'E2E_RETRY_LINE_', 16);
-      await expect(runCard).toContainText('success', { timeout: 30_000 });
+      await expect(runCard).toHaveAttribute('data-run-status', 'success', {
+        timeout: 30_000,
+      });
       await expect(
         runCard.locator('[data-job-id="controllable"]'),
       ).toHaveAttribute('aria-label', 'Controllable: success');
@@ -451,10 +461,10 @@ test('pipeline streams stdout and stderr before failure and preserves partial li
   try {
     await expect(output).toContainText('RUNNER_STDOUT_READY');
     await expect(output).toContainText('RUNNER_STDERR_READY');
-    await expect(runCard).toContainText('running');
+    await expect(runCard).toHaveAttribute('data-run-status', 'running');
     expect(persistedState(userDataDir, executionId).status).toBe('running');
     await releasePartialAndExit(dir);
-    await expect(runCard).toContainText('failure');
+    await expect(runCard).toHaveAttribute('data-run-status', 'failure');
     await expect(jobDot).toHaveAttribute(
       'aria-label',
       'Runner contract: failure',
@@ -492,7 +502,7 @@ for (const mode of ['cooperative', 'ignore-term']) {
       await expect(output).toContainText('RUNNER_DESCENDANT_READY');
       expect(readOwnedPids(dir).every(processExists)).toBe(true);
       await window.getByTestId(`pipeline-detail-cancel-${executionId}`).click();
-      await expect(runCard).toContainText('cancelled');
+      await expect(runCard).toHaveAttribute('data-run-status', 'cancelled');
       await expectSettledState(userDataDir, executionId, 'cancelled');
       await expectOwnedProcessesGone(dir);
       await closePipelineRunPanels(window);

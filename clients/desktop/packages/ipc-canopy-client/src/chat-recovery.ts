@@ -31,6 +31,9 @@ import {
   PLAN_EXIT_APPROVAL_MESSAGE,
   PLAN_PROPOSAL_APPROVAL_MESSAGE,
 } from '@canopy/protocol/canopy-core';
+import { toAppError } from '@canopy/protocol/app-errors';
+import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core/core';
+import { readRemoteOperationFailure } from '@canopy/protocol/remote-control';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import { isRemoteControlPlanReviewSource } from '@canopy/protocol/remote-control/shell';
 import type { ChannelClient } from './channel-client';
@@ -231,6 +234,24 @@ export interface ChatRecoveryHandlers {
   ) => Promise<ChatFailedTurnRetryResult>;
 }
 
+/**
+ * The plan engine's refusal of a bound write, in process (the operation's
+ * payload), across IPC (the restored AppError's operation code), or over
+ * Remote Control, whose curated advice drops the code: there a conflict to
+ * retry after a refresh is the refusal, since nothing else on this write
+ * answers it and a refused write wrote nothing.
+ */
+function isPlanRevisionConflict(error: unknown): boolean {
+  const code = PLAN_ERROR_CODES.REVISION_CONFLICT;
+  const payload = isRecord(error) ? error.payload : undefined;
+  const advice = readRemoteOperationFailure(error);
+  return (
+    (isRecord(payload) && payload.code === code) ||
+    toAppError(error)?.detail.operationCode === code ||
+    (advice?.status === 'conflict' && advice.retry.kind === 'after_refresh')
+  );
+}
+
 export function createChatRecoveryHandlers(
   deps: ChatRecoveryDeps,
 ): ChatRecoveryHandlers {
@@ -297,24 +318,38 @@ export function createChatRecoveryHandlers(
     // pending, and the user starts the work by sending a message.
     try {
       // 3. The tracked plan's review. Main links an implementation only to an
-      // approved revision, so nothing is sent unless this applied.
+      // approved revision, so nothing is sent unless this applied. It binds
+      // the revision, source and pending review that were read, checked under
+      // the plan's lock (CAN-8678); step 2 already bound the request.
       const review: WireUpdateTrackedPlanRequest = {
         projectId: args.projectId,
         worktreeId: args.worktreeId,
         planId: approval.planId,
+        expectedRevision: approval.revisionNumber,
+        expectedSource: source,
+        expectedReviewStatus: 'pending',
         chatId: args.chatId,
         initiationSource: 'user',
         reviewStatus: 'approved',
         approvedAt: deps.now(),
         dismissedAt: null,
       };
-      const plan: unknown = deps.plans
-        ? await deps.plans.update(review)
-        : await channels.invoke(
-            C.trackedPlansUpdate,
-            anyReply<unknown>(),
-            review,
-          );
+      let plan: unknown;
+      try {
+        plan = deps.plans
+          ? await deps.plans.update(review)
+          : await channels.invoke(
+              C.trackedPlansUpdate,
+              anyReply<unknown>(),
+              review,
+            );
+      } catch (error) {
+        // The bound write was refused: the plan moved on since it was read,
+        // so nothing was approved and the latest plan is the one to check.
+        // Any other failure may have applied, so it stays not started.
+        if (isPlanRevisionConflict(error)) return { outcome: 'conflict' };
+        throw error;
+      }
       if (
         !isRecord(plan) ||
         plan.id !== approval.planId ||

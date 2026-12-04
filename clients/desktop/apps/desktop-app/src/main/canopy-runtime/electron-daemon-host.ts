@@ -8,6 +8,7 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { selectElectronOwnedChildAddon } from '../w5-commit-log/confinement-addon';
 import { createDaemonStartDiagnostics } from './daemon-start-diagnostics';
 import {
   type AcceptedPathRole,
@@ -64,6 +65,10 @@ import {
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
+  CORE_QUERY_DEFINITIONS,
+  CORE_RUNTIME_CLAIM_OWNER_CODES,
+  CORE_RUNTIME_OWNER_INSTRUCTIONS,
+  CORE_SCRIPT_DEFINITION_INSTRUCTIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
@@ -82,9 +87,19 @@ import {
   WORKER_CODE_GRAPH_STREAM_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_STREAM_DEFINITIONS,
   WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
   WORKER_SCRIPT_QUERY_DEFINITIONS,
+  CORE_SCRIPT_DEFINITION_QUERIES,
+  CORE_PULL_REQUEST_QUERY_DEFINITIONS,
+  CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
+  ANNOTATION_QUERY_DEFINITIONS,
   WORKER_SCRIPT_STREAM_DEFINITIONS,
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_QUERY_DEFINITIONS,
@@ -158,6 +173,9 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // Eligible local window workflows without model steps (CAN-5086).
     'worker.pipeline.execution.get':
       WORKER_PIPELINE_QUERY_DEFINITIONS['worker.pipeline.execution.get'],
+    // Merged with Electron main's own runs on macOS and Linux.
+    'worker.pipeline.execution.list':
+      WORKER_PIPELINE_QUERY_DEFINITIONS['worker.pipeline.execution.list'],
     // Script run reads: each key's latest run, one run, and an orphaned
     // run's group members for a Force stop's confirmation (CAN-7663).
     'worker.script.execution.get':
@@ -166,6 +184,20 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
       WORKER_SCRIPT_QUERY_DEFINITIONS['worker.script.execution.list'],
     'worker.script.execution.groupMembers':
       WORKER_SCRIPT_QUERY_DEFINITIONS['worker.script.execution.groupMembers'],
+    // Script definition reads of workspace targets (CAN-7973).
+    'core.script.definition.list':
+      CORE_SCRIPT_DEFINITION_QUERIES['core.script.definition.list'],
+    'core.script.definition.get':
+      CORE_SCRIPT_DEFINITION_QUERIES['core.script.definition.get'],
+    // Pull request reads outside a projection (CAN-4109).
+    'core.pullRequest.get':
+      CORE_PULL_REQUEST_QUERY_DEFINITIONS['core.pullRequest.get'],
+    'core.pullRequest.list':
+      CORE_PULL_REQUEST_QUERY_DEFINITIONS['core.pullRequest.list'],
+    'core.pullRequest.mergeQueue.get':
+      CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS[
+        'core.pullRequest.mergeQueue.get'
+      ],
     // CAN-5092 S1a: typing only; production daemons do not serve operation
     // records, so the manifest refuses each call capability_unavailable.
     ...OPERATION_QUERY_DEFINITIONS,
@@ -178,13 +210,31 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     // CAN-7991: typing only; no daemon serves the preferences document until
     // the CAN-5722 flip, so the manifest refuses each call.
     ...CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+    // Canonical workspace list and get where W5 is the daemon's (CAN-8809).
+    'core.workspace.list': CORE_QUERY_DEFINITIONS['core.workspace.list'],
+    'core.workspace.get': CORE_QUERY_DEFINITIONS['core.workspace.get'],
     // Eligible local detected-plan list reads.
     'core.plan.detected.list':
       CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
+    // Eligible local tracked plan reads.
+    'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
+    'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
+    // Eligible local workspace instruction reads (CAN-8801).
+    'core.workspace.instructions.get':
+      CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
+    // Eligible local annotation document and thread reads (CAN-4735).
+    ...ANNOTATION_QUERY_DEFINITIONS,
   },
   instructions: {
     // CAN-5908: typing only; no production entry route is selected.
     ...WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
+    // CAN-4731: the Git writes the daemon grants this desktop's proven peer;
+    // DAEMON_GIT_WRITE_PRODUCTION_SELECTION decides which ones leave.
+    ...WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
     ...CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
     // CAN-6997: provisioning the daemon's own account from this app's
     // sign-in; typing only until account authority is selected.
@@ -240,6 +290,11 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
       WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execution.clear'],
     'worker.script.execution.stop':
       WORKER_SCRIPT_INSTRUCTION_DEFINITIONS['worker.script.execution.stop'],
+    // Eligible local script definition writes (CAN-7973).
+    'core.script.definition.upsert':
+      CORE_SCRIPT_DEFINITION_INSTRUCTIONS['core.script.definition.upsert'],
+    'core.script.definition.delete':
+      CORE_SCRIPT_DEFINITION_INSTRUCTIONS['core.script.definition.delete'],
     // CAN-5092 S1a: typing only, as the operation record queries.
     ...OPERATION_INSTRUCTION_DEFINITIONS,
     // CAN-5092 S1b: typing only, as the definition queries. No import: it is
@@ -259,6 +314,14 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     'core.pipeline.definition.setEnabled':
       PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
         'core.pipeline.definition.setEnabled'
+      ],
+    'core.pipeline.definition.remote.set':
+      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
+        'core.pipeline.definition.remote.set'
+      ],
+    'core.pipeline.definition.remote.clear':
+      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
+        'core.pipeline.definition.remote.clear'
       ],
     // CAN-7991: typing only, as the document queries. The owner writes go
     // over the owner connection alone.
@@ -307,6 +370,24 @@ type ConnectOptions = CanopyConnectOptions &
   Omit<
     CanopyClientOptions<D['queries'], D['instructions'], D['streams']>,
     'connection'
+  >;
+/** An ordinary connection's calls for taking over a dead owner's daemon (CAN-6986). */
+export const ELECTRON_DAEMON_CLAIM_DEFINITIONS = {
+  queries: CORE_TRANSPORT_QUERY_DEFINITIONS,
+  instructions: CORE_RUNTIME_OWNER_INSTRUCTIONS,
+  streams: {},
+};
+type C = typeof ELECTRON_DAEMON_CLAIM_DEFINITIONS;
+export type ElectronDaemonClaimClient = CanopyClient<
+  C['queries'],
+  C['instructions'],
+  C['streams']
+>;
+/** The takeover connection's options (CAN-6986); it never carries a proof. */
+export type ClaimConnectOptions = CanopyConnectOptions &
+  Omit<
+    CanopyClientOptions<C['queries'], C['instructions'], C['streams']>,
+    'connection' | 'ownerProof' | 'definitions'
   >;
 type O = typeof ELECTRON_DAEMON_OWNER_DEFINITIONS;
 /** The owner session's connect options; the proof comes from this launch's credential. */
@@ -372,6 +453,15 @@ export function selectWindowsProcessPath(
     : '';
 }
 
+/** Fixed packaged or checkout-staged owned-child addon, selected strictly from `app.isPackaged`. */
+export function selectOwnedChildNativePath(
+  inputs: ElectronDaemonHostInputs = {},
+): string | undefined {
+  return (
+    inputs.ownedChildNativePath ?? selectElectronOwnedChildAddon(app.isPackaged)
+  );
+}
+
 function e2eCloudAccountEnvironment(
   os: string,
 ): Readonly<Record<string, string>> {
@@ -390,6 +480,16 @@ function e2eCloudAccountEnvironment(
       ? { DBUS_SESSION_BUS_ADDRESS: bus }
       : {}),
   };
+}
+
+/** CAN-6986: the daemon answered a takeover with a refusal, so it changed nothing. */
+function claimRefused(error: unknown): boolean {
+  const codes: readonly unknown[] = Object.values(
+    CORE_RUNTIME_CLAIM_OWNER_CODES,
+  );
+  return (
+    error instanceof CanopyClientError && codes.includes(error.payload.code)
+  );
 }
 
 /** A desktop consumer of a daemon stream or lease eviction threw (CAN-7116). */
@@ -441,6 +541,20 @@ export async function createElectronDaemonHost(
     hasSpawned(): boolean;
     /** `connect` with `ownerProof` over this launch's credential. */
     connect(options: OwnerConnectOptions): Promise<ElectronDaemonOwnerClient>;
+    /**
+     * CAN-6986: takes over the published daemon from its dead owner. `send`
+     * hands the daemon a fresh secret over an ordinary connection; once it
+     * accepts, this launch owns that daemon. Throws `send`'s refusal. Absent
+     * where this launch cannot take over: Windows, or no identity of its own.
+     */
+    readonly claim?: (
+      signal: AbortSignal,
+      send: (secret: string) => Promise<void>,
+    ) => Promise<void>;
+    /** CAN-6986: an ordinary connection offering only the takeover; with `claim`. */
+    readonly connectClaim?: (
+      options: ClaimConnectOptions,
+    ) => Promise<ElectronDaemonClaimClient>;
   };
 }> {
   const os = hostPlatformOperatingSystem();
@@ -448,11 +562,13 @@ export async function createElectronDaemonHost(
   onInternalRootTrusteesAccepted(({ path, role, acceptance }) =>
     reportAcceptedForeignTrustees(path, role, acceptance),
   );
-  // One selection serves both process inspection and the authority principal.
+  // One selection serves process inspection, authority principal, and owned child services.
   const windowsProcessPath =
     os === 'win32' ? selectWindowsProcessPath(inputs) : undefined;
+  const ownedChildPath = selectOwnedChildNativePath(inputs);
   const platform = hostPlatformServices(createPlatformEndpointServices(os), {
     ...(windowsProcessPath !== undefined && { windowsProcessPath }),
+    ...(ownedChildPath !== undefined && { ownedChildPath }),
   });
   const runtimeMode =
     inputs.runtimeMode ?? (app.isPackaged ? getCanopyRuntimeMode() : 'dev');
@@ -466,7 +582,7 @@ export async function createElectronDaemonHost(
       { brandId: BRAND.id, dataRoot: requestedRoot },
       hostLocalAuthorityObservation(
         windowsProcessPath
-          ? windowsPrincipalObserver(windowsProcessPath)
+          ? windowsPrincipalObserver(windowsProcessPath, ownedChildPath)
           : undefined,
       ),
     );
@@ -636,21 +752,24 @@ export async function createElectronDaemonHost(
   // Windows spawns keep today's handoff.
   const ownerCredential =
     os !== 'win32' ? createDaemonOwnerCredential() : undefined;
+  // CAN-6986: this process's identity goes with the owner secret, so a
+  // reopened desktop can take over the daemon once this process is gone.
+  const ownerSelf = ownerCredential
+    ? await platform.supervision.inspectProcess({ pid: process.pid })
+    : undefined;
+  const ownerHandover =
+    ownerSelf?.state === 'running'
+      ? {
+          process: { pid: process.pid, startIdentity: ownerSelf.startIdentity },
+        }
+      : undefined;
   const migration = createElectronMigrationLaunch({
     enabled: ELECTRON_MIGRATION_ROLE.enabled,
   });
   const beforeSpawn = inputs.w5?.beforeSpawn;
   const ownedChildren = createOwnedChildServices({
     os,
-    nativePath:
-      inputs.ownedChildNativePath ??
-      (app.isPackaged
-        ? join(process.resourcesPath, 'cli/core-owned-child.node')
-        : resolve(
-            '.cache/native-owned-child',
-            `${os}-${process.arch}`,
-            'core-owned-child.node',
-          )),
+    nativePath: ownedChildPath ?? '',
   });
   const diagnostics =
     os === 'linux'
@@ -742,6 +861,7 @@ export async function createElectronDaemonHost(
       claim: createRecoverableCanopyStartupClaim(claimPort),
     }),
     ...(ownerCredential && { ownerCredential }),
+    ...(ownerHandover && { ownerHandover }),
   });
   /** Verifies the runtime around one connection; closes it when the second check fails. */
   async function verifiedConnect<
@@ -792,6 +912,36 @@ export async function createElectronDaemonHost(
       hasSpawned(): boolean {
         return (ownerCredential?.spawnedPid() ?? null) !== null;
       },
+      ...(ownerCredential &&
+        ownerHandover && {
+          async claim(signal, send): Promise<void> {
+            const parsed = CanopyRuntimeDescriptorSchema.safeParse(
+              await launch.ports.descriptor.read(signal),
+            );
+            if (!parsed.success)
+              throw unavailable('The background service is not running.');
+            try {
+              await send(ownerCredential.candidate());
+            } catch (error) {
+              // A typed refusal means the daemon kept its owner; anything else
+              // may have been accepted, so the candidate is kept for the retry.
+              if (claimRefused(error)) ownerCredential.discardCandidate();
+              throw error;
+            }
+            ownerCredential.adoptCandidate({ pid: parsed.data.pid });
+          },
+          connectClaim(options): Promise<ElectronDaemonClaimClient> {
+            return verifiedConnect(
+              options.signal ?? new AbortController().signal,
+              () =>
+                connectCanopyClient({
+                  onListenerError: reportDaemonListenerError,
+                  ...options,
+                  definitions: ELECTRON_DAEMON_CLAIM_DEFINITIONS,
+                }),
+            );
+          },
+        }),
       connect(options): Promise<ElectronDaemonOwnerClient> {
         const credential = ownerCredential;
         if (!credential)

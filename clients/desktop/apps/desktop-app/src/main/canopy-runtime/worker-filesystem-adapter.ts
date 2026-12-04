@@ -6,6 +6,7 @@ import {
   type WorkerFilesystemDirectoryListResult,
   type WorkerFilesystemRootsListResult,
 } from '@canopy/protocol/canopy-core';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   FileTreeDirectoryRequest,
   FileTreeDirectoryResponse,
@@ -22,6 +23,7 @@ export interface WorkerFilesystemServices {
   ): Promise<FileTreeRootsResponse>;
   listFileTreeDirectory(
     request: FileTreeDirectoryRequest,
+    signal?: AbortSignal,
   ): Promise<FileTreeDirectoryResponse>;
 }
 
@@ -31,7 +33,7 @@ export interface WorkerFilesystemProjectionCapture {
 }
 
 type WorkerFilesystemHandlerMap = Pick<
-  CanopyQueryHandlerMap,
+  CanopyQueryHandlerMap<CanopyHandlerContext | undefined>,
   'worker.filesystem.roots.list' | 'worker.filesystem.directory.list'
 >;
 
@@ -153,15 +155,19 @@ export function createWorkerFilesystemAdapter(
     },
     'worker.filesystem.directory.list': async (
       params,
+      context,
     ): Promise<WorkerFilesystemDirectoryListResult> => {
       try {
         const scope = requireDesktopScope(params.scope);
-        const result = await services.listFileTreeDirectory({
-          projectId: scope.projectId,
-          worktreeId: scope.worktreeId,
-          repoId: params.fileRootId,
-          relativeDir: params.relativePath,
-        });
+        const result = await services.listFileTreeDirectory(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            repoId: params.fileRootId,
+            relativeDir: params.relativePath,
+          },
+          context?.signal,
+        );
         projectionCapture?.captureDirectory(result);
         return {
           entries: result.entries.map((entry) => ({

@@ -7,11 +7,11 @@ const CHECKSUM_OFFSET = 64;
 const CERTIFICATE_DIRECTORY_INDEX = 4;
 
 const IMAGE_FILE_MACHINE_AMD64 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64 = 0xaa64;
 // e_lfanew bound for the header read; real images keep it far below this.
 export const PE_HEADER_SEARCH_BYTES = 4096;
 
-/** Whether `bytes` begin an x64 (AMD64, PE32+) executable or DLL image. */
-export function isX64PeImage(bytes) {
+function isPe32PlusMachine(bytes, expectedMachine) {
   if (bytes.length < 64 || bytes.readUInt16LE(0) !== 0x5a4d) return false;
   const offset = bytes.readUInt32LE(DOS_HEADER_PE_OFFSET);
   return (
@@ -19,11 +19,27 @@ export function isX64PeImage(bytes) {
     offset <= PE_HEADER_SEARCH_BYTES &&
     offset + PE_SIGNATURE_SIZE + COFF_HEADER_SIZE + 2 <= bytes.length &&
     bytes.readUInt32LE(offset) === 0x4550 &&
-    bytes.readUInt16LE(offset + PE_SIGNATURE_SIZE) ===
-      IMAGE_FILE_MACHINE_AMD64 &&
+    bytes.readUInt16LE(offset + PE_SIGNATURE_SIZE) === expectedMachine &&
     bytes.readUInt16LE(offset + PE_SIGNATURE_SIZE + COFF_HEADER_SIZE) ===
       PE32_PLUS_MAGIC
   );
+}
+
+/** Whether `bytes` begin an x64 (AMD64, PE32+) executable or DLL image. */
+export function isX64PeImage(bytes) {
+  return isPe32PlusMachine(bytes, IMAGE_FILE_MACHINE_AMD64);
+}
+
+/** Whether `bytes` begin an ARM64 (PE32+) executable or DLL image. */
+export function isArm64PeImage(bytes) {
+  return isPe32PlusMachine(bytes, IMAGE_FILE_MACHINE_ARM64);
+}
+
+/** Whether `bytes` begin a PE32+ image matching `arch` (`'x64'` or `'arm64'`). */
+export function isPeImageForArch(bytes, arch) {
+  if (arch === 'x64') return isX64PeImage(bytes);
+  if (arch === 'arm64') return isArm64PeImage(bytes);
+  return false;
 }
 
 function requireRange(buffer, offset, length, description) {

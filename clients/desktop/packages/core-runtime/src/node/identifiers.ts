@@ -1,4 +1,4 @@
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isReservedProjectId } from '@canopy/protocol/chat-targets';
 
 /** A caller-supplied identifier failed {@link validateId}. */
 export class IdentifierValidationError extends Error {
@@ -68,7 +68,8 @@ function safeWorkspaceIdCandidate(base: string, suffix: number): string {
 
 /**
  * A new project's ID: the name's slug, suffixed past every taken ID and past
- * every Bot project ID (`app-advisor`, `bot--<ulid>`), which belong to Bots.
+ * every reserved project ID: Bots' (`app-advisor`, `bot--<ulid>`) and the
+ * app's own scopes' (`APP_SCOPE_PROJECT_IDS`).
  */
 export function allocateSafeWorkspaceId(
   name: string,
@@ -78,7 +79,7 @@ export function allocateSafeWorkspaceId(
   const base = safeWorkspaceIdBase(name);
   let suffix = 1;
   let candidate = base;
-  while (taken.has(candidate.toLowerCase()) || isBotProjectId(candidate)) {
+  while (taken.has(candidate.toLowerCase()) || isReservedProjectId(candidate)) {
     candidate = safeWorkspaceIdCandidate(base, ++suffix);
   }
   return candidate;

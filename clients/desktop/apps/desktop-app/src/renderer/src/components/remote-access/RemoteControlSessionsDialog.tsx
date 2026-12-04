@@ -2,7 +2,10 @@ import { useEffect, useState, type JSX } from 'react';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import type { RemoteControlController } from '@canopy/desktop-shared/types';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
-import { deviceKindLabel } from '@canopy/ui-app/remote-control';
+import {
+  deviceKindLabel,
+  HOSTED_CONTROLLER_LIMITS,
+} from '@canopy/ui-app/remote-control';
 import { Button, DialogModal } from '@canopy/ui-shared/components';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import {
@@ -44,6 +47,11 @@ function SessionsDialog({
   const setFailure = useRemoteControlStatusUi((s) => s.setFailure);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
   const busy = busyDeviceId !== null;
+  // Hosted agents work here with limits, which their rows state; only the
+  // other devices can see and change everything.
+  const fullControl = controllers.filter(
+    (controller) => controller.kind !== 'hosted',
+  ).length;
 
   const disconnect = (controller: RemoteControlController): void => {
     setBusyDeviceId(controller.deviceId);
@@ -64,9 +72,11 @@ function SessionsDialog({
       // so the title does not repeat them.
       title={REMOTE_CONTROL_LABEL}
       subtitle={
-        controllers.length === 1
-          ? '1 device can see and change everything here.'
-          : `${controllers.length} devices can see and change everything here.`
+        fullControl === 0
+          ? undefined
+          : fullControl === 1
+            ? '1 device can see and change everything here.'
+            : `${fullControl} devices can see and change everything here.`
       }
     >
       {/* No default margin: the body's gap spaces it. */}
@@ -96,6 +106,11 @@ function SessionsDialog({
               <span className="text-xs fg-tertiary">
                 {deviceKindLabel(controller.kind)}
               </span>
+              {controller.kind === 'hosted' ? (
+                <span className="text-xs fg-tertiary">
+                  {HOSTED_CONTROLLER_LIMITS}
+                </span>
+              ) : null}
             </span>
             <Button
               variant="secondary"

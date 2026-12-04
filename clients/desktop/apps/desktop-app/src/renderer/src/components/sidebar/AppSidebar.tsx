@@ -1,4 +1,8 @@
-import { SidebarProjectsReturn } from '@canopy/ui-shared/components';
+import { Dot, SidebarProjectsReturn } from '@canopy/ui-shared/components';
+import {
+  recommendedConnectorsNeedConnecting,
+  useRecommendedConnectorCues,
+} from '@canopy/ui-app/capability';
 import { SidebarWorkspaceHoverPanel } from '@canopy/ui-shared/components';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
@@ -2807,8 +2811,23 @@ export function AppSidebar({
   // Nav keys any Labs experiment owns. Off keys never render, so the marker
   // only appears on pages whose experiment is on.
   const labsOwnedKeys = useLabsOwnedSidebarKeys();
+  // Customize waits on the member while a recommendation still needs a
+  // connection (CAN-8460 phase 05a).
+  const recommendations = useRecommendedConnectorCues({});
+  const recommendedNeedConnecting =
+    recommendations !== null &&
+    recommendedConnectorsNeedConnecting(recommendations);
   const navKeyMarker = (key: string): JSX.Element | null =>
-    labsOwnedKeys.includes(key) ? <SidebarNavMarker kind="labs" /> : null;
+    labsOwnedKeys.includes(key) ? (
+      <SidebarNavMarker kind="labs" />
+    ) : key === 'plugins' && recommendedNeedConnecting ? (
+      <Dot
+        tone="attention"
+        label="Recommended tools to connect"
+        className="ml-auto"
+        data-testid="sidebar-nav-attention"
+      />
+    ) : null;
 
   // Shared artifacts follows its page gate (`canopy-shared-artifacts`).
   const sharedArtifactsVisible = useIsPageAvailable('shared-artifacts');
@@ -2838,9 +2857,6 @@ export function AppSidebar({
     [onNavigate],
   );
   const botsSidebar = useDesktopBotsSidebar({
-    appAdvisorEntries,
-    appAdvisorActiveEntryId,
-    appAdvisorDocked,
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
@@ -4030,7 +4046,9 @@ export function AppSidebar({
           workersVisible={workersVisible}
           ledgerEnabled={ledgerEnabled}
           sharedArtifactsVisible={sharedArtifactsVisible}
-          experimentHiddenKeys={experimentHiddenKeys}
+          // The sidebar's own hidden keys: with Bots on, the Orchestrator
+          // lives in the Bots section, so the dialog does not list it.
+          experimentHiddenKeys={navHiddenKeys}
         />
       )}
     </DesktopBotsSidebarProvider>

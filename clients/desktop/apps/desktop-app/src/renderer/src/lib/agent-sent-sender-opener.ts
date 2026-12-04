@@ -1,5 +1,9 @@
 import type { AgentSentSender, AgentSentSenderOpener } from '@canopy/ui-shared';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isBotId, projectIdForBotId } from '@canopy/protocol/chat-targets';
+import { ipcCanopyClient } from '@/client/ipc-canopy-client';
+import { openAgentArtifactNavigation } from '@/components/chat/agent-artifact-navigation';
+import { openBotTaskInPlace } from '@/lib/bots/open-bot-task-in-place';
 import { isArchivedChat } from '@/lib/chat-archive-status';
 import { navigateToUnreadChat } from '@/stores/chat/notifications';
 
@@ -42,11 +46,35 @@ export const mainWindowSenderOpener: AgentSentSenderOpener = {
 };
 
 /**
- * The Bot renderer opens chats for every Bot.
- * shortcut: project senders need an App Advisor to main window navigation
- * bridge; add one if the Bot renderer should open project chats.
+ * The Bot renderer opens a sender the way the inline work card opens the
+ * work (CAN-8874 `workOpenRoute`, CAN-8875): a Bot's Task in place in this
+ * Orchestrator view, a project's chat in the main window.
  */
+async function openSenderFromBotWindow(sender: AgentSentSender): Promise<void> {
+  if (sender.kind === 'bot') {
+    if (!isBotId(sender.botId)) return;
+    await openBotTaskInPlace(
+      { botId: sender.botId, taskId: sender.taskId, chatId: sender.chatId },
+      ipcCanopyClient.bots,
+    );
+    return;
+  }
+  if (sender.kind !== 'project') return;
+  await openAgentArtifactNavigation({
+    kind: 'worktree_chat',
+    projectId: sender.projectId,
+    worktreeId: sender.taskId,
+    chatId: sender.chatId,
+  });
+}
+
 export const appAdvisorWindowSenderOpener: AgentSentSenderOpener = {
-  canOpen: (sender) => sender.kind === 'bot' && isBotId(sender.botId),
-  open,
+  canOpen: (sender) =>
+    sender.kind === 'project' ||
+    (sender.kind === 'bot' && isBotId(sender.botId)),
+  open: (sender) => {
+    void openSenderFromBotWindow(sender).catch((error: unknown) => {
+      reportClientAppError(error);
+    });
+  },
 };

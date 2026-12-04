@@ -528,9 +528,14 @@ export interface PairedComputersApi {
   /**
    * Keeps the computer's connection open until released, the window closes,
    * the computer is unpaired or the one-window switch turns off. Refused
-   * when the computer isn't paired or the switch is off.
+   * when the computer isn't paired or the switch is off. `joinOnly` only
+   * joins a live session another hold keeps open, and is refused rather
+   * than opening or waiting for one.
    */
-  hold(deviceId: string): Promise<PairedComputerHoldResult>;
+  hold(
+    deviceId: string,
+    options?: { joinOnly?: boolean },
+  ): Promise<PairedComputerHoldResult>;
   release(holdId: string): Promise<void>;
   /** Calls a one-window channel on a computer this window holds. */
   invoke(deviceId: string, channel: string, args: unknown[]): Promise<unknown>;

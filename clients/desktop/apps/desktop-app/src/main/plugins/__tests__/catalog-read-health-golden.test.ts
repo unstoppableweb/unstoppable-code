@@ -3829,9 +3829,11 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
   /*
    * Each isolated lifetime evaluates the plugin service's module graph afresh,
    * about 0.65 s on a laptop. A test that simulates restarts needs one per
-   * lifetime it proves, and three of them went past Jest's 5 s default on a
-   * busy 6-worker CI runner (CAN-8484), so a test that starts more than one
-   * gets that 5 s default for each lifetime it starts.
+   * lifetime it proves. On a busy 6-worker CI runner that cost went past
+   * Jest's 5 s default (CAN-8484). A test that starts more than one lifetime
+   * gets at least 5 s for each lifetime it starts. The one-lifetime reinstall
+   * whose catalog publication failed also gets 10 s: that single lifetime
+   * crossed 5 s on a busy shard.
    */
   const lifetimesInFlight = new Set<Promise<void>>();
   /** Starts a fresh module lifetime that teardown waits for. */
@@ -4617,6 +4619,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
         );
       });
     },
+    10_000,
   );
 
   test('after a restart a legacy row repairs at the policy of the copy its literal-name reinstall bound', async () => {

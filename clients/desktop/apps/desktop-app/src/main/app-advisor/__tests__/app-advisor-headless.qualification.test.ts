@@ -341,4 +341,32 @@ describe('App Advisor turns with no window (CAN-4133)', () => {
   it('the system prompt names the no-window case', () => {
     expect(APP_ADVISOR_SYSTEM_PROMPT.split(NO_WINDOW_LINE)).toHaveLength(2);
   });
+
+  it('the system prompt acts on clear instructions, asks once and ends turns with a short reply', () => {
+    expect(APP_ADVISOR_SYSTEM_PROMPT).toContain(
+      "When the user's instruction is clear, act on it.",
+    );
+    expect(APP_ADVISOR_SYSTEM_PROMPT).toContain(
+      'ask it once through this tool with short reply options',
+    );
+    const replies = APP_ADVISOR_SYSTEM_PROMPT.slice(
+      APP_ADVISOR_SYSTEM_PROMPT.indexOf('Replies (this overrides'),
+    );
+    // The reply-length rule is the last section, so nothing in the base
+    // prompt follows it, and the per-action narration line it replaced is gone.
+    expect(replies.startsWith('Replies (this overrides')).toBe(true);
+    expect(replies).toContain(
+      'The final message of a turn is at most two short sentences, written as plain prose: no bullets, no headings, no second paragraph.',
+    );
+    expect(replies).toContain('Do not add follow-up offers');
+    expect(replies).toContain(
+      'Never repeat an unanswered question, in prose or as an offer.',
+    );
+    expect(replies).toContain(
+      'A turn that only puts up a proposal card may end without text',
+    );
+    expect(APP_ADVISOR_SYSTEM_PROMPT).not.toContain(
+      'After you use a tool/action, briefly state what changed',
+    );
+  });
 });

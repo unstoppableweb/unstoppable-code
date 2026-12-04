@@ -1186,4 +1186,91 @@ describe('CAN-5788 generation-fenced daemon GitHub custody', () => {
       reason: 'unconfirmed',
     });
   });
+
+  describe('CAN-4731: a push falls back only when no credential exists', () => {
+    const mint = (
+      source: GitHubCredentialAuthority,
+    ): ReturnType<ReturnType<typeof createGitHubCredentialLeasePort>['mint']> =>
+      createGitHubCredentialLeasePort({ source }).mint({
+        purpose: 'git-push',
+        audience: { operation: 'worker.git.push', key: 'absent-only' },
+        expiresAt: performance.now() + 1000,
+      });
+
+    it('refuses absent only for a vault that holds no GitHub credential', async () => {
+      expect(await mint(authority)).toEqual({
+        kind: 'refused',
+        reason: 'absent',
+      });
+    });
+
+    it('refuses a locked vault as locked, never absent', async () => {
+      await seed();
+      await vault.dispose();
+      slots.inject({ kind: 'locked' });
+      vault = createDaemonVault({
+        secureDataRoot: root,
+        platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
+        slots: slots.port,
+      });
+      repository = await vault.repository();
+      writer = await vault.writer('github-pat');
+      authority = create();
+      expect(await mint(authority)).toEqual({
+        kind: 'refused',
+        reason: 'locked',
+      });
+      // The credential is kept for when the vault unlocks.
+      expect(await vault.list()).toHaveLength(1);
+    });
+
+    it('refuses a vault store that cannot be opened, never absent', async () => {
+      await seed();
+      const owner = createGitHubCredentialAuthority({
+        identity,
+        repository: () => Promise.reject(new Error('store unreadable')),
+        probeKeyIfDue: () => vault.probeKeyIfDue(),
+        writer: () => Promise.resolve(writer),
+        fences,
+        legacyGeneration: () => Promise.resolve(generation),
+      });
+      expect(await mint(owner)).toEqual({
+        kind: 'refused',
+        reason: 'unavailable',
+      });
+    });
+
+    it('refuses a corrupt credential entry, never absent', async () => {
+      await seed();
+      const corrupt: VaultRepository = {
+        ...repository,
+        get: () => Promise.resolve({ kind: 'blocked', reason: 'corrupt' }),
+      };
+      const owner = createGitHubCredentialAuthority({
+        identity,
+        repository: () => Promise.resolve(corrupt),
+        probeKeyIfDue: () => vault.probeKeyIfDue(),
+        writer: () => Promise.resolve(writer),
+        fences,
+        legacyGeneration: () => Promise.resolve(generation),
+      });
+      expect(await mint(owner)).toEqual({
+        kind: 'refused',
+        reason: 'unavailable',
+      });
+    });
+
+    it('refuses a source that throws as source_failed, never absent', async () => {
+      const leases = createGitHubCredentialLeasePort({
+        source: { resolve: () => Promise.reject(new Error('source failed')) },
+      });
+      expect(
+        await leases.mint({
+          purpose: 'git-push',
+          audience: { operation: 'worker.git.push', key: 'absent-only' },
+          expiresAt: performance.now() + 1000,
+        }),
+      ).toEqual({ kind: 'refused', reason: 'source_failed' });
+    });
+  });
 });

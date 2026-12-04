@@ -1,3 +1,4 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { getFeatureFlagService } from '../feature-flags';
 
@@ -11,5 +12,21 @@ import { getFeatureFlagService } from '../feature-flags';
 export function voiceFeaturesEnabled(): boolean {
   return getFeatureFlagService().isEnabled(
     CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key,
+  );
+}
+
+/**
+ * Whether this computer serves phone voice calls (CAN-8781): the
+ * `canopy-shared-phone-voice-calls` flag and the voice flag, and not on Linux,
+ * where voice mode's speech engine can't read the recognition model yet
+ * (CAN-8627). Read on every call, as the voice flag is.
+ */
+export function phoneVoiceCallsEnabled(): boolean {
+  return (
+    hostPlatformOperatingSystem() !== 'linux' &&
+    voiceFeaturesEnabled() &&
+    getFeatureFlagService().isEnabled(
+      CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key,
+    )
   );
 }

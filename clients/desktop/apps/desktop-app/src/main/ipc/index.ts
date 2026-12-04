@@ -38,6 +38,7 @@ import { registerRepoHandlers } from './repos';
 import { registerCloneJobHandlers } from './clone-jobs';
 import { registerWorktreeHandlers } from './worktrees';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
+import type { DesktopGitWriteDispatcher } from '../canopy-runtime/daemon-git-write-route';
 import { registerWorktreeDiscardHandlers } from './worktree-discard';
 import { registerWorktreeDiscoveryHandlers } from './worktree-discovery';
 import { registerHomeSurfaceHandlers } from './home-surface';
@@ -139,6 +140,7 @@ import { registerResourceMonitorHandlers } from './resource-monitor';
 import { registerTerminalSettingsHandlers } from './terminal-settings';
 import { registerMemoryDiagnosticsHandlers } from './memory-diagnostics';
 import { registerRecommendedPluginHandlers } from './recommended-plugins';
+import { registerRecommendedConnectorsHandlers } from './recommended-connectors';
 import { registerInvocableInventoryHandlers } from './invocable-inventory';
 import { setDesktopChatWaitPresence } from '../chat-waits/desktop-chat-waits';
 import { getRemoteControlRuntime } from '../remote-control/electron-remote-control';
@@ -245,6 +247,8 @@ export interface WindowAccessors {
 export interface DesktopCanopyRuntimeAccessors {
   dispatcher: DesktopCanopyDispatcher;
   daemonGitRoute?: () => DaemonGitRoute;
+  /** A window's Git write dispatcher: the daemon where selected (CAN-4731). */
+  gitWriteDispatcher?: (event: IpcMainInvokeEvent) => DesktopGitWriteDispatcher;
   resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor;
   resolveRelaySurface: (
     event: RendererRelayEvent,
@@ -546,6 +550,7 @@ export function registerAllIpcHandlers(
   registerSharedMultiRepoHandlers(canopyRuntime);
   const closeAccountOrganizationSettings =
     registerAccountOrganizationSettingsHandlers();
+  registerRecommendedConnectorsHandlers(canopyRuntime);
   registerSpaceNotificationHandlers();
   registerGlobalFocusShortcutHandlers();
   registerLaunchAtLoginHandlers();

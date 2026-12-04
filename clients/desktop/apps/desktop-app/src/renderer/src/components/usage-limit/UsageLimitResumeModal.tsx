@@ -43,6 +43,10 @@ import {
   useUsageLimitResumePromptStore,
 } from '@/stores/usageLimitResumePromptStore';
 import { clearResumedChatUsageLimitBanner } from '@/stores/chatStore';
+import {
+  chatBannerKey,
+  useAiCreditsBannerStore,
+} from '@/stores/aiCreditsBannerStore';
 import { useResumeQueueStore } from '@/stores/resumeQueueStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useScheduledResumeAutomations } from '@/hooks/useScheduledResumeAutomations';
@@ -1401,6 +1405,21 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         targets.push(target);
       }
     }
+    // The notice each chat showed before the resume awaited (CAN-8555 I3):
+    // its acceptance clears only that, never a limit hit meanwhile.
+    const bannerState = useAiCreditsBannerStore.getState();
+    const answeredNotices = new Map(
+      targets.flatMap((target) =>
+        target.kind === 'chat'
+          ? [
+              [
+                targetKey(target),
+                bannerState.usageLimitByChat[chatBannerKey(target)],
+              ] as const,
+            ]
+          : [],
+      ),
+    );
     // Set after the synchronous eligibility checks, so an early return never
     // leaves confirmation locked.
     confirmingRef.current = true;
@@ -1478,11 +1497,14 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       }
       for (const target of targets) {
         if (!failedKeys.has(targetKey(target)) && target.kind === 'chat') {
-          clearResumedChatUsageLimitBanner({
-            projectId: target.projectId,
-            worktreeId: target.worktreeId,
-            chatId: target.chatId,
-          });
+          clearResumedChatUsageLimitBanner(
+            {
+              projectId: target.projectId,
+              worktreeId: target.worktreeId,
+              chatId: target.chatId,
+            },
+            answeredNotices.get(targetKey(target)),
+          );
         }
       }
       if (failedKeys.size === 0) {

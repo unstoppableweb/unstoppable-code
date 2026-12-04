@@ -7,7 +7,7 @@ import {
   PROCESS_HELPER,
   PROCESS_SOURCE,
   PROCESS_FLAGS,
-  PROCESS_LINK,
+  processLinkFlags,
   processSourceDigest,
   processImageDigest,
   runProcessBuildCommand,
@@ -29,14 +29,18 @@ async function run(file, args, options) {
 const root = fileURLToPath(new URL('..', import.meta.url));
 if (
   process.platform !== 'win32' ||
-  process.arch !== 'x64' ||
+  (process.arch !== 'x64' && process.arch !== 'arm64') ||
   (process.argv.length !== 2 &&
     !(process.argv.length === 3 && process.argv[2] === '--test'))
 )
-  throw new Error('Build the Windows process helper with Windows x64 Node');
+  throw new Error(
+    'Build the Windows process helper with Windows x64 or arm64 Node',
+  );
+const arch = process.arch;
+const linkFlags = processLinkFlags(arch);
 let fresh = false;
 try {
-  assertProcessHelper(root);
+  assertProcessHelper(root, arch);
   fresh = true;
 } catch {
   /* First or stale build. */
@@ -46,6 +50,10 @@ if (!fresh || process.argv[2] === '--test') {
   const systemRoot = process.env.SystemRoot;
   if (!programFiles || !systemRoot)
     throw new Error('Windows C++ build tools required');
+  const vcComponent =
+    arch === 'arm64'
+      ? 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+      : 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64';
   const found = await run(
     join(programFiles, 'Microsoft Visual Studio/Installer/vswhere.exe'),
     [
@@ -53,7 +61,7 @@ if (!fresh || process.argv[2] === '--test') {
       '-products',
       '*',
       '-requires',
-      'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+      vcComponent,
       '-property',
       'installationPath',
     ],
@@ -68,7 +76,7 @@ if (!fresh || process.argv[2] === '--test') {
       '/d',
       '/s',
       '/c',
-      `"call "${join(installation, 'Common7/Tools/VsDevCmd.bat')}" -no_logo -arch=x64 >nul && set"`,
+      `"call "${join(installation, 'Common7/Tools/VsDevCmd.bat')}" -no_logo -arch=${arch} >nul && set"`,
     ],
     { windowsVerbatimArguments: true, timeout: 30000, maxBuffer: 1048576 },
   );
@@ -78,12 +86,12 @@ if (!fresh || process.argv[2] === '--test') {
       return at > 0 ? [[line.slice(0, at), line.slice(at + 1)]] : [];
     }),
   );
-  const directory = join(root, '.cache/bin/win32-x64');
+  const directory = join(root, `.cache/bin/win32-${arch}`);
   await mkdir(directory, { recursive: true });
   const testing = process.argv[2] === '--test';
   const binary = join(directory, PROCESS_HELPER);
   const temporary = `${binary}.${randomUUID()}.exe`;
-  const sourceDigest = processSourceDigest(root);
+  const sourceDigest = processSourceDigest(root, arch);
   await withProcessBuildArtifacts([temporary, `${temporary}.obj`], async () => {
     await run(
       'cl.exe',
@@ -96,7 +104,7 @@ if (!fresh || process.argv[2] === '--test') {
         `/Fe:${temporary}`,
         `/Fo:${temporary}.obj`,
         '/link',
-        ...PROCESS_LINK,
+        ...linkFlags,
       ],
       { cwd: directory, env, timeout: 60000, maxBuffer: 1048576 },
     );
@@ -104,18 +112,22 @@ if (!fresh || process.argv[2] === '--test') {
       await run(temporary, [], { timeout: 4000, maxBuffer: 65536 });
     } else {
       const bytes = await readFile(temporary);
-      if (processSourceDigest(root) !== sourceDigest)
+      if (processSourceDigest(root, arch) !== sourceDigest)
         throw new Error('Windows process source changed during compilation');
       const marker = {
         source: sourceDigest,
-        binary: processImageDigest(bytes),
+        binary: processImageDigest(bytes, arch),
       };
       await rename(temporary, binary);
       await writeFile(`${binary}.source.json`, JSON.stringify(marker));
-      assertProcessHelper(root);
+      assertProcessHelper(root, arch);
     }
   });
-  if (testing) {
+  if (testing && arch === 'arm64') {
+    console.log(
+      'Windows ARM64 process-identity self-test passed; cold-observation-test.c is deferred on win32-arm64 (cold-observation.h currently supports x64 native hosts only).',
+    );
+  } else if (testing) {
     const fixture = `${binary}.${randomUUID()}.exe`;
     await withProcessBuildArtifacts([fixture, `${fixture}.obj`], async () => {
       await run(
@@ -129,7 +141,7 @@ if (!fresh || process.argv[2] === '--test') {
           `/Fe:${fixture}`,
           `/Fo:${fixture}.obj`,
           '/link',
-          ...PROCESS_LINK,
+          ...linkFlags,
         ],
         { cwd: directory, env, timeout: 60000, maxBuffer: 1048576 },
       );

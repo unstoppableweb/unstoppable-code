@@ -49,8 +49,10 @@
  * its chat group is seeded with the active chat tab's binding, or empty —
  * so these only exist transiently in pre-rework in-memory layouts.)
  */
+import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
+import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
 import {
   hasPendingAttentionLanding,
   takeAttentionLandingPanelTarget,
@@ -574,16 +576,58 @@ function startBoundFileTabClose(
   return !stillExists || closePending;
 }
 
+function checkPanelArchiveSchedules(
+  layoutKey: string,
+  groupId: string,
+  panelIds: readonly string[],
+  onConfirm: () => void,
+): boolean {
+  const group =
+    usePanelLayoutStore.getState().layouts[layoutKey]?.groups[groupId];
+  if (!group) return false;
+  const target = splitWorktreeKey(
+    getAuxPanelLayoutOwnerKey(layoutKey) ?? layoutKey,
+  );
+  const chatIds = group.tabs.flatMap((tab) =>
+    tab.kind === 'chat' &&
+    panelIds.includes(tab.panelId) &&
+    tab.instance?.chatTabId
+      ? [tab.instance.chatTabId]
+      : [],
+  );
+  // A popped-out group's close shows its warning in that window.
+  const auxWindow = Object.values(
+    usePanelWindowsStore.getState().auxWindows,
+  ).find((record) => record.layoutKey === layoutKey);
+  return (
+    chatIds.length > 0 &&
+    checkArchiveSchedules(
+      { ...target, chatIds },
+      onConfirm,
+      'archive',
+      auxWindow?.childWindow.document,
+    )
+  );
+}
+
 /** Close one panel tab while preserving an emptied final-chat group in place. */
 export function closePanelTab(
   layoutKey: string,
   groupId: string,
   panelId: string,
+  scheduleChecked = false,
 ): void {
   // A busy chat (active turn or live delegates) stays open: refuse before the
   // panel is removed rather than letting the sweep's refused close bring it
   // back somewhere else.
   if (refuseBusyChatPanelClose(layoutKey, groupId, panelId)) return;
+  if (
+    !scheduleChecked &&
+    checkPanelArchiveSchedules(layoutKey, groupId, [panelId], () =>
+      closePanelTab(layoutKey, groupId, panelId, true),
+    )
+  )
+    return;
   if (!startBoundFileTabClose(layoutKey, groupId, panelId)) return;
   if (!preserveGroupForLastChatClose(layoutKey, groupId, [panelId])) return;
   suppressClosingChatPanels(layoutKey, groupId, [panelId]);
@@ -595,12 +639,20 @@ export function closePanelTabs(
   layoutKey: string,
   groupId: string,
   panelIds: string[],
+  scheduleChecked = false,
 ): void {
   const closeablePanelIds = filterCloseablePanelIds(
     layoutKey,
     groupId,
     panelIds,
   );
+  if (
+    !scheduleChecked &&
+    checkPanelArchiveSchedules(layoutKey, groupId, closeablePanelIds, () =>
+      closePanelTabs(layoutKey, groupId, closeablePanelIds, true),
+    )
+  )
+    return;
   if (!preserveGroupForLastChatClose(layoutKey, groupId, closeablePanelIds)) {
     return;
   }
@@ -615,23 +667,43 @@ export function closePanelTabs(
  * turn or live delegates) stays: its other tabs close through
  * {@link closePanelTabs}, and the notice explains when delegates are why.
  */
-export function closePanelGroup(layoutKey: string, groupId: string): void {
+export function closePanelGroup(
+  layoutKey: string,
+  groupId: string,
+  /** The panels a schedule check already covered; absent: check them now. */
+  checkedPanelIds?: readonly string[],
+): void {
   const group =
     usePanelLayoutStore.getState().layouts[layoutKey]?.groups[groupId];
   if (!group) return;
+  const panelIds = group.tabs.map((tab) => tab.panelId);
+  // A tab that joined the group during the check was never checked: close
+  // only the checked tabs, and leave it open.
+  const checked =
+    checkedPanelIds === undefined
+      ? undefined
+      : panelIds.filter((panelId) => checkedPanelIds.includes(panelId));
   const blockers = group.tabs.map((tab) =>
     panelChatCloseBlocker(layoutKey, tab),
   );
   if (blockers.every((blocker) => blocker === null)) {
+    if (checked === undefined) {
+      if (
+        checkPanelArchiveSchedules(layoutKey, groupId, panelIds, () =>
+          closePanelGroup(layoutKey, groupId, panelIds),
+        )
+      )
+        return;
+    } else if (checked.length < panelIds.length) {
+      closePanelTabs(layoutKey, groupId, checked, true);
+      return;
+    }
     usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
     return;
   }
   // `closePanelTabs` filters the busy chats out and raises the notice.
-  closePanelTabs(
-    layoutKey,
-    groupId,
-    group.tabs.map((tab) => tab.panelId),
-  );
+  if (checked === undefined) closePanelTabs(layoutKey, groupId, panelIds);
+  else closePanelTabs(layoutKey, groupId, checked, true);
 }
 
 /**

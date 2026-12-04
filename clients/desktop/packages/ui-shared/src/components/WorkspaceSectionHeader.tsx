@@ -105,6 +105,13 @@ export interface WorkspaceSectionHeaderProps {
    */
   avatarUrl?: string;
   /**
+   * Replaces the built-in badge's kind/avatar glyph when no `dragHandleSlot`
+   * is supplied, so a host's icon override (such as a pinned Bot's glyph)
+   * also shows on headers that are not sortable. The badge wrapper and its
+   * hover disclosure swap still apply. Omitted, the kind/avatar glyph shows.
+   */
+  icon?: ReactNode;
+  /**
    * Where this workspace's work executes, rendered as a small trailing pip.
    * Omitted — every host that fronts a single backend — nothing renders and the
    * header DOM is unchanged.
@@ -331,6 +338,7 @@ export function WorkspaceSectionHeader({
   disableDrag,
   showCollapseChevron = true,
   inlineCollapseChevron = false,
+  icon,
   addDisabled,
   addDisabledTitle,
   onToggleCollapse,
@@ -618,7 +626,7 @@ export function WorkspaceSectionHeader({
     onSelectBadge && disableDrag ? 'cursor-pointer' : 'cursor-default'
   }`;
 
-  const badgeKind = (
+  const badgeKind = icon ?? (
     <ProjectAvatarBadge
       testIdSuffix={testIdSuffix}
       kind={workspaceType}

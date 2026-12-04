@@ -7,6 +7,12 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
+  PLAN_ERROR_CODES,
+  PLAN_RESOURCE,
+} from '@canopy/protocol/canopy-core/core';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { getChatStateService } from '../services/chat-state-service';
+import {
   IPC_CHANNELS,
   type CreateTrackedPlanRequest,
   type DeleteTrackedPlanRequest,
@@ -156,6 +162,7 @@ export async function updateTrackedPlanForIpc(
   assertWritableScope(scope.projectId);
   validateId(request.planId, 'planId');
   const params = planUpdateParams(scope, request);
+  if (canCommit) await assertRemoteApprovalDecided(scope, request);
   return projected(async () => {
     // Checked again as the write is issued (CAN-8632).
     assertPlanChangeAuthorized(canCommit);
@@ -165,6 +172,53 @@ export async function updateTrackedPlanForIpc(
       metadata: { idempotencyKey },
     });
     return plan ? writtenTrackedPlan(plan) : null;
+  });
+}
+
+/**
+ * A remote controller's approval bound to the chat review it read (its chat
+ * and revision, as the shared resolvePlanExit sends it) records that chat's
+ * decision (CAN-8569 part 3a-2): it lands only after the chat committed the
+ * decision for this plan and revision, in a chat that isn't read-only, with
+ * no newer request waiting. Otherwise it is refused as the plan's revision
+ * conflict, before anything is written. An unbound approval (a separate
+ * window's renderer approval or Implement, web's plan-level Approve) is
+ * unchanged (CAN-8808).
+ */
+async function assertRemoteApprovalDecided(
+  scope: { projectId: string; worktreeId: string },
+  request: UpdateTrackedPlanRequest,
+): Promise<void> {
+  if (
+    request.reviewStatus !== 'approved' ||
+    request.chatId === undefined ||
+    request.expectedRevision === undefined
+  )
+    return;
+  validateId(request.chatId, 'chatId');
+  // The chat's committed record only: getState would also recover the
+  // worktree's runtime, writing to other chats on a refused approval.
+  const { tabs } = await getChatStateService().getCompatibilityTabs(scope, {
+    chatIds: [request.chatId],
+    pageOnly: true,
+  });
+  const tab = tabs.find(({ id }) => id === request.chatId);
+  if (
+    tab &&
+    tab.kind !== 'file' &&
+    tab.readOnly !== true &&
+    tab.trackedPlanId === request.planId &&
+    tab.trackedPlanReviewStatus === 'approved' &&
+    !tab.pendingPlanExit &&
+    !tab.pendingPlanExitRequestId &&
+    tab.latestRevisionNumber === request.expectedRevision
+  )
+    return;
+  throw new CanopyOperationError({
+    kind: 'conflict',
+    code: PLAN_ERROR_CODES.REVISION_CONFLICT,
+    message: 'The plan changed since it was read.',
+    retry: { kind: 'after_refresh', resource: PLAN_RESOURCE },
   });
 }
 

@@ -369,6 +369,9 @@ export function createDaemonDefinitionSidecarWriter(
       options.localMetadata.deleteUserPipeline(definitionId);
       return revision;
     },
+    setRemoteLink: writer.setRemoteLink?.bind(writer),
+    clearRemoteLinks: writer.clearRemoteLinks?.bind(writer),
+    remoteLinks: writer.remoteLinks?.bind(writer),
   };
 }
 
@@ -522,6 +525,10 @@ export const DAEMON_PIPELINE_DEFINITION_DEFINITIONS = {
       I['core.pipeline.definition.duplicate'],
     'core.pipeline.definition.setEnabled':
       I['core.pipeline.definition.setEnabled'],
+    'core.pipeline.definition.remote.set':
+      I['core.pipeline.definition.remote.set'],
+    'core.pipeline.definition.remote.clear':
+      I['core.pipeline.definition.remote.clear'],
   },
 };
 
@@ -553,6 +560,10 @@ export function createCorePipelineDefinitionModule(
           served['core.pipeline.definition.duplicate'],
         'core.pipeline.definition.setEnabled':
           served['core.pipeline.definition.setEnabled'],
+        'core.pipeline.definition.remote.set':
+          served['core.pipeline.definition.remote.set'],
+        'core.pipeline.definition.remote.clear':
+          served['core.pipeline.definition.remote.clear'],
       },
       streams: {},
     },

@@ -1,4 +1,5 @@
 import { createContext, useEffect } from 'react';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { ModelHarness } from '@canopy/desktop-shared/types';
 import {
   clearEndedBackgroundTaskStops,
@@ -40,7 +41,10 @@ export function deriveNativeTaskStopTarget(
     input.readOnly ||
     input.target === null ||
     input.target === undefined ||
-    input.lockedHarness !== 'claude'
+    input.lockedHarness !== 'claude' ||
+    // A paired task's work runs on its own computer, which stopping here
+    // can't reach (CAN-7777; stopping there is CAN-8580).
+    isPairedComputerId(input.target.projectId)
   ) {
     return null;
   }

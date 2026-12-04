@@ -43,7 +43,10 @@ import {
   PULL_REQUEST_REVIEW_ACTION_TYPES,
   pullRequestReviewActionCatalog,
 } from '../families/pull-request-review';
-import { sharedArtifactActionCatalog } from '../families/shared-artifacts';
+import {
+  SHARED_ARTIFACT_ACTION_TYPES,
+  sharedArtifactActionCatalog,
+} from '../families/shared-artifacts';
 import {
   SHARED_RUN_COMMENT_ACTION_TYPES,
   sharedRunCommentActionCatalog,
@@ -583,6 +586,7 @@ function sharedActionOffer(
     ),
     ...PULL_REQUEST_ACTION_TYPES,
     ...PULL_REQUEST_REVIEW_ACTION_TYPES,
+    ...SHARED_ARTIFACT_ACTION_TYPES,
     ...SHARED_RUN_COMMENT_ACTION_TYPES,
     ...PROJECT_ACTION_TYPES,
     ...CHAT_CONTROL_ACTION_TYPES,

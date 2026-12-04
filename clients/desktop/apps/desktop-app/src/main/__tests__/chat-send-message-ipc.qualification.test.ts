@@ -1024,6 +1024,7 @@ const mockClaudeTerminalCleanup = jest.fn();
 const mockClaudeTerminalUpdateDeferredToolsContext = jest.fn();
 const mockClaudeTerminalSetPlanMode = jest.fn();
 const mockClaudeTerminalSetApprovalMode = jest.fn();
+const mockClaudeTerminalRetainPlanImplementationDelivery = jest.fn();
 
 jest.mock('../integration/claude-terminal-session-service', () => ({
   getClaudeTerminalSessionService: jest.fn(() => ({
@@ -1041,6 +1042,9 @@ jest.mock('../integration/claude-terminal-session-service', () => ({
     },
     get setApprovalMode() {
       return mockClaudeTerminalSetApprovalMode;
+    },
+    get retainPlanImplementationDelivery() {
+      return mockClaudeTerminalRetainPlanImplementationDelivery;
     },
   })),
 }));
@@ -3031,6 +3035,266 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
         ),
       ).toHaveLength(0);
+    } finally {
+      tuiModeSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it("never types another computer's plan implementation into the managed terminal (CAN-8775)", async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const { sendWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockReturnValue('claude-code');
+    // A terminal-backed chat whose terminal hasn't started, so admission
+    // let the implementation through and delivery is the last boundary.
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Terminal Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'claude-code',
+          trackedPlanImplementation: {
+            planId: 'plan-1',
+            revisionNumber: 1,
+            userMessageId: 'implement-plan',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    const implementation = {
+      ...send,
+      userMessageId: 'implement-plan',
+      text: 'Implement the approved plan',
+      interfaceMode: 'claude-code' as const,
+    };
+    const typed = (): number =>
+      mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      ).length;
+    mockedSendToWindowDetailed.mockClear();
+    mockClaudeTerminalRetainPlanImplementationDelivery.mockClear();
+    try {
+      const { TerminalDeliveryRefusedError } =
+        await import('../services/chat-dispatch-authorization');
+      // Main marks another computer's send remoteInput, whatever its path.
+      const refused = sendWorktreeChatMessage(
+        { ...implementation, remoteInput: true },
+        { getWindow: () => null, canCommit: () => true },
+      );
+      await expect(refused).rejects.toThrow(
+        'This chat runs in a terminal on that computer.',
+      );
+      // A final refusal: the queue retires the row and keeps its prompt.
+      await expect(refused).rejects.toBeInstanceOf(
+        TerminalDeliveryRefusedError,
+      );
+      // Stale captured settings don't turn the refusal into a retry.
+      await expect(
+        sendWorktreeChatMessage(
+          { ...implementation, interfaceMode: 'canopy', remoteInput: true },
+          { getWindow: () => null, canCommit: () => true },
+        ),
+      ).rejects.toBeInstanceOf(TerminalDeliveryRefusedError);
+      expect(
+        mockClaudeTerminalRetainPlanImplementationDelivery,
+      ).not.toHaveBeenCalled();
+      expect(typed()).toBe(0);
+
+      // This computer's own Execute still types the plan into the terminal.
+      await expect(
+        sendWorktreeChatMessage(implementation, { getWindow: () => null }),
+      ).resolves.toEqual({ ok: true, chatId: send.chatId });
+      expect(
+        mockClaudeTerminalRetainPlanImplementationDelivery,
+      ).toHaveBeenCalledTimes(1);
+      const prompts = mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      );
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.[2]).toMatchObject({
+        terminalPlanImplementation: true,
+        userMessageId: implementation.userMessageId,
+        text: implementation.text,
+      });
+    } finally {
+      tuiModeSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it("still types this computer's own queued implementation that another computer's Run now dispatches (CAN-8775)", async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const { dispatchHostQueuedWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockReturnValue('claude-code');
+    // A terminal-backed chat whose terminal hasn't started, so admission
+    // let the implementation through and delivery is the last boundary.
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Terminal Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'claude-code',
+          trackedPlanImplementation: {
+            planId: 'plan-1',
+            revisionNumber: 1,
+            userMessageId: 'implement-plan',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    const implementation = {
+      ...send,
+      userMessageId: 'implement-plan',
+      text: 'Implement the approved plan',
+      interfaceMode: 'claude-code' as const,
+    };
+    const typed = (): number =>
+      mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      ).length;
+    mockedSendToWindowDetailed.mockClear();
+    mockClaudeTerminalRetainPlanImplementationDelivery.mockClear();
+    try {
+      // A remote Run now: the queue dispatches this computer's own row with
+      // the remote actor's check as its canDispatch, as production does.
+      await expect(
+        dispatchHostQueuedWorktreeChatMessage(implementation, 'desktop', true, {
+          authorizationToken: Symbol('authorization'),
+          scope: {
+            projectId: send.projectId,
+            worktreeId: send.worktreeId,
+            chatId: send.chatId,
+          },
+          dispatchOwner: Symbol('dispatch-owner'),
+          userMessageId: implementation.userMessageId,
+          operationEpoch: 0,
+          kind: 'ordinary',
+          canDispatch: () => true,
+        }),
+      ).resolves.toBeUndefined();
+      expect(typed()).toBe(1);
+    } finally {
+      tuiModeSpy.mockRestore();
+      resolveTargetSpy.mockRestore();
+    }
+  });
+
+  it("never types another computer's plan implementation from the immediate chat:command dispatch, which carries no pairing check (CAN-8775)", async () => {
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const claudeTuiChats = await import('../lib/claude-tui-chats');
+    const { sendWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const resolveTargetSpy = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    const tuiModeSpy = jest
+      .spyOn(claudeTuiChats, 'getEffectiveClaudeChatInterfaceMode')
+      .mockReturnValue('claude-code');
+    // A terminal-backed chat whose terminal hasn't started, so admission
+    // let the implementation through and delivery is the last boundary.
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: send.chatId,
+      tabs: [
+        {
+          id: send.chatId,
+          title: 'Terminal Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          messages: [],
+          kind: 'chat',
+          interfaceMode: 'claude-code',
+          trackedPlanImplementation: {
+            planId: 'plan-1',
+            revisionNumber: 1,
+            userMessageId: 'implement-plan',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      ],
+    });
+    const implementation = {
+      ...send,
+      userMessageId: 'implement-plan',
+      text: 'Implement the approved plan',
+      interfaceMode: 'claude-code' as const,
+    };
+    const typed = (): number =>
+      mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      ).length;
+    mockedSendToWindowDetailed.mockClear();
+    mockClaudeTerminalRetainPlanImplementationDelivery.mockClear();
+    try {
+      // The queue's immediate dispatch drops the pairing check; the
+      // host-only remoteInput mark (CAN-8335) still names the sender.
+      const { TerminalDeliveryRefusedError } =
+        await import('../services/chat-dispatch-authorization');
+      const refused = sendWorktreeChatMessage(
+        { ...implementation, remoteInput: true },
+        { getWindow: () => null },
+      );
+      await expect(refused).rejects.toThrow(
+        'This chat runs in a terminal on that computer.',
+      );
+      await expect(refused).rejects.toBeInstanceOf(
+        TerminalDeliveryRefusedError,
+      );
+      expect(
+        mockClaudeTerminalRetainPlanImplementationDelivery,
+      ).not.toHaveBeenCalled();
+      expect(typed()).toBe(0);
+
+      // This computer's own Execute still types the plan into the terminal.
+      await expect(
+        sendWorktreeChatMessage(implementation, { getWindow: () => null }),
+      ).resolves.toEqual({ ok: true, chatId: send.chatId });
+      expect(
+        mockClaudeTerminalRetainPlanImplementationDelivery,
+      ).toHaveBeenCalledTimes(1);
+      const prompts = mockedSendToWindowDetailed.mock.calls.filter(
+        (call) => call[1] === IPC_CHANNELS.claudeTerminalScheduledPrompt,
+      );
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.[2]).toMatchObject({
+        terminalPlanImplementation: true,
+        userMessageId: implementation.userMessageId,
+        text: implementation.text,
+      });
     } finally {
       tuiModeSpy.mockRestore();
       resolveTargetSpy.mockRestore();

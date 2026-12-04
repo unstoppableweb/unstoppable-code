@@ -3,17 +3,13 @@ import { isAbsolute, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  emptyCodeReviewFile,
   isLogicDiffDiagram,
   isDataModelDiffDiagram,
   isReviewAnnotationSet,
   isReviewCommentThread,
-  normalizeCodeReviewFile,
   type CodeReviewArtifact,
   type CodeReviewFile,
-  type CodeReviewGetResponse,
   type CodeReviewSaveCommentsRequest,
-  type CodeReviewStateMutationFailure,
   type DataModelDiffDiagram,
   type LogicDiffDiagram,
   type ReviewAnnotationSet,
@@ -21,10 +17,20 @@ import {
   type ReviewCommentThread,
 } from '@canopy/desktop-shared/types';
 import {
-  readReviewStateText,
   withReviewStateLock,
   writeReviewStateText,
 } from '@canopy/core-runtime/node/review';
+import {
+  readCodeReviewStateProjection as readReviewStateProjection,
+  readProjectedState as readReviewStateFile,
+  recordSkipped,
+  scopeKey,
+  skippedThreadCounts,
+  type ReviewStateProjection,
+  type StoredReview,
+} from '@canopy/core-runtime/node/review';
+
+export { CodeReviewStateAdmissionError } from '@canopy/core-runtime/node/review';
 import { getCodeReviewStateFilePath } from './paths';
 import { isPathInside } from './path-safety';
 import { resolveWorktreeCwd } from './resolve-worktree';
@@ -44,106 +50,17 @@ export type AnyCodeReviewArtifact =
  */
 const withFileLock = withReviewStateLock;
 
-interface StoredReview {
-  readonly file: CodeReviewFile;
-  readonly mutationError?: CodeReviewStateAdmissionError;
-  /**
-   * Stored threads the reader rejects (CAN-6667). They aren't shown, and
-   * writes carry them on disk as they were instead of erasing them.
-   */
-  readonly unreadable: readonly unknown[];
-}
-
-/** Refuses only this review file, never the application or another scope. */
-export class CodeReviewStateAdmissionError extends Error {
-  readonly code = 'code_review_state_unavailable';
-  readonly namespace = 'code_review_state';
-
-  constructor(
-    readonly projectId: string,
-    readonly worktreeId: string,
-    readonly filePath: string,
-    readonly reason: CodeReviewStateMutationFailure['reason'],
-    // Compiled with both ES2020 and ES2022 libs; don't redeclare Error.cause.
-    readonly underlyingError?: unknown,
-  ) {
-    super(
-      "Couldn't update this code review because code-review.json could not be read safely. Keep the original file and repair it before trying again.",
-    );
-    this.name = 'CodeReviewStateAdmissionError';
-  }
-}
-
-/** Each scope's unreadable thread count as of its last read or write. */
-const skippedThreadCounts = new Map<string, number>();
-const scopeKey = (projectId: string, worktreeId: string): string =>
-  `${projectId}\u0000${worktreeId}`;
-
-async function readProjectedState(
+function readProjectedState(
   projectId: string,
   worktreeId: string,
   filePath = getCodeReviewStateFilePath(projectId, worktreeId),
 ): Promise<StoredReview> {
-  const refused = (
-    reason: CodeReviewStateMutationFailure['reason'],
-    cause?: unknown,
-    file = emptyCodeReviewFile(),
-    unreadable: readonly unknown[] = [],
-  ): StoredReview => ({
-    file,
-    unreadable,
-    mutationError: new CodeReviewStateAdmissionError(
-      projectId,
-      worktreeId,
-      filePath,
-      reason,
-      cause,
-    ),
-  });
-  let raw: string | null;
-  try {
-    raw = await readReviewStateText(filePath);
-  } catch (error) {
-    recordSkipped(projectId, worktreeId, 0);
-    return refused('read_failed', error);
-  }
-  recordSkipped(projectId, worktreeId, 0);
-  if (raw === null) return { file: emptyCodeReviewFile(), unreadable: [] };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    return refused('invalid_json', error);
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return refused('lossy_state');
-  }
-  if (!('version' in parsed) || parsed.version !== 1) {
-    return refused('unsupported_version');
-  }
-  const file = normalizeCodeReviewFile(parsed);
-  const unreadable =
-    'commentThreads' in parsed && Array.isArray(parsed.commentThreads)
-      ? parsed.commentThreads.filter(
-          (thread: unknown) => !isReviewCommentThread(thread),
-        )
-      : [];
-  recordSkipped(projectId, worktreeId, unreadable.length);
-  if (unreadable.length > 0)
-    logMainProcessWarn(
-      `[code-review] skipped ${unreadable.length} unreadable comment thread${unreadable.length === 1 ? '' : 's'}`,
-      { projectId, worktreeId, skipped: unreadable.length },
-    );
-  // Only unreadable array members have a lossless carry-through path (CAN-6667).
-  // Refuse every other dropped/coerced field, including unknown extensions.
-  if (
-    !('commentThreads' in parsed) ||
-    !Array.isArray(parsed.commentThreads) ||
-    !isDeepStrictEqual({ ...parsed, commentThreads: file.commentThreads }, file)
-  ) {
-    return refused('lossy_state', undefined, file, unreadable);
-  }
-  return { file, unreadable };
+  return readReviewStateFile(
+    projectId,
+    worktreeId,
+    filePath,
+    logMainProcessWarn,
+  );
 }
 
 async function readStoredState(
@@ -154,16 +71,6 @@ async function readStoredState(
   const stored = await readProjectedState(projectId, worktreeId, filePath);
   if (stored.mutationError) throw stored.mutationError;
   return stored;
-}
-
-function recordSkipped(
-  projectId: string,
-  worktreeId: string,
-  skipped: number,
-): void {
-  if (skipped > 0)
-    skippedThreadCounts.set(scopeKey(projectId, worktreeId), skipped);
-  else skippedThreadCounts.delete(scopeKey(projectId, worktreeId));
 }
 
 async function readFileState(
@@ -232,35 +139,16 @@ export async function readCodeReviewState(
   return readFileState(projectId, worktreeId);
 }
 
-/** Forgiving read-only projection; never use it as read-modify-write input. */
-export async function readCodeReviewStateProjection(
+export function readCodeReviewStateProjection(
   projectId: string,
   worktreeId: string,
-): Promise<
-  Pick<
-    CodeReviewGetResponse,
-    'review' | 'mutationFailure' | 'skippedCommentThreads'
-  >
-> {
-  const { file, unreadable, mutationError } = await readProjectedState(
+): Promise<ReviewStateProjection> {
+  return readReviewStateProjection(
     projectId,
     worktreeId,
+    getCodeReviewStateFilePath(projectId, worktreeId),
+    logMainProcessWarn,
   );
-  return {
-    review: file,
-    ...(unreadable.length > 0
-      ? { skippedCommentThreads: unreadable.length }
-      : {}),
-    ...(mutationError
-      ? {
-          mutationFailure: {
-            code: mutationError.code,
-            reason: mutationError.reason,
-            message: mutationError.message,
-          },
-        }
-      : {}),
-  };
 }
 
 export async function setCodeReviewArmed(

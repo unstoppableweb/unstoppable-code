@@ -33,6 +33,7 @@ import {
   withStoredPipelineIndexSnapshot,
 } from '../pipelines/pipeline-service';
 import type { PipelineLocalMetadata } from '../pipelines/pipeline-local-metadata-store';
+import { runAgentAuthor } from '../lib/workflow-assistant-authorship';
 import { ownedChatPipelineState, ownedPipelineId } from './owned-pipeline';
 import { cachedCloudRecord, projectCloudScheduleStub } from './cloud-schedules';
 import {
@@ -119,13 +120,14 @@ function scheduledTriggerStop(
 /**
  * Whose restrictions a run of `activity` keeps now (CAN-8149), as the run
  * resolves them: the pipeline's agent author, else the schedule's unless a
- * person's later save of the pipeline took its runs over.
+ * person's later save of the pipeline took its runs over. A workflow
+ * assistant author is the person's.
  */
 function scheduleAgentOrigin(
   activity: ScheduledActivity,
   metadata: PipelineLocalMetadata,
 ): { agentOrigin: boolean; agentOriginScope?: 'workflow' | 'schedule' } {
-  if (metadata.agentAuthor !== undefined)
+  if (runAgentAuthor(metadata.agentAuthor) !== undefined)
     return { agentOrigin: true, agentOriginScope: 'workflow' };
   return scheduleRunAgentAuthor(activity) === undefined
     ? { agentOrigin: false }

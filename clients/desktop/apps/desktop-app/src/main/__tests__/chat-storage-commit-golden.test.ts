@@ -31,7 +31,7 @@ import type {
   ChatCoreMutation,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
-import * as workCounters from '@canopy/desktop-shared/node/work-counters';
+import * as workCounters from '@canopy/core-runtime/node/chat/chat-storage-activity';
 import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import {
   ChatStorageV2,
@@ -39,7 +39,7 @@ import {
   type ChatMigrationSource,
 } from '../lib/chat-storage-v2';
 import { ChatStorageTransactions } from '../lib/chat-storage-transactions';
-import * as cooperativeJson from '../lib/cooperative-json';
+import * as cooperativeJson from '@canopy/core-runtime/node/chat/storage/cooperative-json';
 import * as directorySync from '../lib/fsync-directory';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { isErrnoException, isRecord } from '../lib/type-guards';

@@ -70,8 +70,8 @@ export interface MigrationStorage {
 export interface MigrationStorageSlot {
   readonly id: string;
   readonly copy: boolean;
-  /** Refreshes the live write path after a copy slot retires a stopped import. */
-  readonly reconcile?: () => void;
+  /** Tells the live write path a superseded import can never land. */
+  readonly forgetImport?: (family: string, idempotencyKey: string) => void;
 }
 const COPILOT: MigrationStorageSlot = {
   id: COPILOT_MIGRATION_SLOT,
@@ -444,7 +444,10 @@ export function createMigrationStorage(
         },
         retire,
       );
-      if (retire !== undefined) slot.reconcile?.();
+      // Retired here, or its intent never landed (then its bind rolled back
+      // too); a lost intent is never rewritten, so that put can never land.
+      if (supersedes && previous && (retire !== undefined || stopped === null))
+        slot.forgetImport?.(family, importKey(previous.id));
       return attempt;
     },
     /** Called only at the repository's mint/intent seam, before any await. */

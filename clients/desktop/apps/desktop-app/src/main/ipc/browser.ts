@@ -61,6 +61,8 @@ import {
   type BrowserAnswerPrintRequestResult,
   type BrowserAuthRequest,
   type BrowserAnswerAuthRequestRequest,
+  type BrowserAnswerCertificateRequestRequest,
+  type BrowserAnswerCertificateRequestResult,
   type BrowserTransfer,
   type BrowserTransferStatus,
   type DefaultBrowserRegistrationStatus,
@@ -72,7 +74,8 @@ import { BrowserService } from '../browser/browser-service';
 import { validateBrowserAutomationCommand } from '../browser/actions/automation-validation';
 import { registerBrowserAutomationCancellation } from '../browser/automation-cancellation';
 import { assertNotSplitLocked } from '../services/split-lock-service';
-import { registerIpcHandler } from './register';
+import { registerIpcHandler as registerAnyIpcHandler } from './register';
+import { getRemotePreviewBrowserPort } from '../browser/remote-preview-port';
 import {
   resolveAppLinkRequest,
   routeAppLink,
@@ -325,6 +328,22 @@ function parseBrowserAnswerPrintRequestRequest(
   return {
     browserId: request.browserId,
     printRequestId: request.printRequestId,
+    answer,
+  };
+}
+
+function parseBrowserAnswerCertificateRequestRequest(
+  request: unknown,
+): BrowserAnswerCertificateRequestRequest {
+  if (!isProfileRecord(request)) throw new Error('Invalid certificate answer');
+  validateId(request.browserId, 'browserId');
+  validateId(request.certificateRequestId, 'certificateRequestId');
+  const answer = request.answer;
+  if (answer !== 'trust' && answer !== 'cancel')
+    throw new Error('Invalid certificate answer');
+  return {
+    browserId: request.browserId,
+    certificateRequestId: request.certificateRequestId,
     answer,
   };
 }
@@ -601,6 +620,87 @@ function validateBrowserSetActiveRequest(
   }
 }
 
+/**
+ * Browser channels a paired computer's window may call directly (CAN-8744):
+ * the ones its preview dock uses for that computer's preview tabs. Their
+ * remote-control disposition is `local`; the rest stay `blocked`.
+ */
+const REMOTE_PREVIEW_CHANNELS: ReadonlySet<string> = new Set([
+  IPC_CHANNELS.browserDestroy,
+  IPC_CHANNELS.browserDisposeLiveView,
+  IPC_CHANNELS.browserSetActive,
+  IPC_CHANNELS.browserSetBounds,
+  IPC_CHANNELS.browserSetVisible,
+  IPC_CHANNELS.browserNavigate,
+  IPC_CHANNELS.browserBack,
+  IPC_CHANNELS.browserForward,
+  IPC_CHANNELS.browserReload,
+  IPC_CHANNELS.browserStop,
+  IPC_CHANNELS.browserSetTheme,
+  IPC_CHANNELS.browserScreenshot,
+  IPC_CHANNELS.browserGetDialog,
+  IPC_CHANNELS.browserHandleDialog,
+  IPC_CHANNELS.browserFindInPage,
+  IPC_CHANNELS.browserStopFindInPage,
+  IPC_CHANNELS.browserGetFileChooser,
+  IPC_CHANNELS.browserAnswerFileChooser,
+  IPC_CHANNELS.browserGetPrintRequest,
+  IPC_CHANNELS.browserAnswerPrintRequest,
+  IPC_CHANNELS.browserGetAuthRequest,
+  IPC_CHANNELS.browserAnswerAuthRequest,
+  IPC_CHANNELS.browserAnswerCertificateRequest,
+]);
+
+/** Set once the browser service exists; see `guardRemoteSender`. */
+let isRemotePreviewTab:
+  | ((browserId: string, deviceId: string) => boolean)
+  | null = null;
+
+/**
+ * A paired computer's main window reaches only that computer's preview tabs,
+ * and only through `REMOTE_PREVIEW_CHANNELS`, whatever its renderer sends.
+ * Its other remote windows (App Advisor) share the preload but host no
+ * preview, so they reach no browser tab. This computer's own windows are not
+ * affected.
+ */
+function guardRemoteSender(
+  channel: string,
+  event: IpcMainInvokeEvent,
+  request: unknown,
+): void {
+  const sender =
+    getRemotePreviewBrowserPort()?.remoteSender(event.sender) ?? null;
+  if (sender === null) return;
+  const browserId =
+    isProfileRecord(request) && typeof request.browserId === 'string'
+      ? request.browserId
+      : null;
+  if (
+    !sender.hostsPreview ||
+    !REMOTE_PREVIEW_CHANNELS.has(channel) ||
+    browserId === null ||
+    isRemotePreviewTab?.(browserId, sender.deviceId) !== true
+  )
+    throw classifyError(
+      new Error("This window can only use the other computer's preview tabs."),
+      'external.state_changed',
+    );
+}
+
+/** Registers a browser handler behind `guardRemoteSender`. */
+function registerIpcHandler<Args extends unknown[], Result>(
+  channel: string,
+  handler: (
+    event: IpcMainInvokeEvent,
+    ...args: Args
+  ) => Result | Promise<Result>,
+): void {
+  registerAnyIpcHandler<Args, Result>(channel, (event, ...args) => {
+    guardRemoteSender(channel, event, args[0]);
+    return handler(event, ...args);
+  });
+}
+
 export function registerBrowserHandlers(
   getWindow: () => BrowserWindow | null,
   service?: BrowserService,
@@ -610,6 +710,8 @@ export function registerBrowserHandlers(
   const browserService =
     service ??
     new BrowserService({ getWindow, resolveHostWindow, onViewAttached });
+  isRemotePreviewTab = (browserId, deviceId): boolean =>
+    browserService.isRemotePreviewTab(browserId, deviceId);
 
   // Recover durable jobs and owner retirement even if no browser/profile UI is
   // opened this run. Existing recovery is asynchronous, bounded, and acquires
@@ -1446,6 +1548,30 @@ export function registerBrowserHandlers(
       browserService.answerAuthRequest(
         parseBrowserAnswerAuthRequestRequest(request),
       ),
+  );
+  // A paired computer's certificate prompt (CAN-8745): answered only from
+  // that computer's main window, never by this computer's own windows, App
+  // Advisor or an agent.
+  registerIpcHandler<[unknown], Promise<BrowserAnswerCertificateRequestResult>>(
+    IPC_CHANNELS.browserAnswerCertificateRequest,
+    (event, request) => {
+      const answer = parseBrowserAnswerCertificateRequestRequest(request);
+      const sender =
+        getRemotePreviewBrowserPort()?.remoteSender(event.sender) ?? null;
+      if (
+        sender === null ||
+        !sender.hostsPreview ||
+        !browserService.isRemotePreviewTab(answer.browserId, sender.deviceId)
+      )
+        throw classifyError(
+          new Error("Only the other computer's window can answer this."),
+          'external.state_changed',
+        );
+      return browserService.answerRemotePreviewCertificate(
+        answer,
+        sender.deviceId,
+      );
+    },
   );
   // App Advisor's `browser.save_pdf`.
   registerIpcHandler<[unknown], Promise<BrowserSavePdfResult>>(

@@ -113,6 +113,7 @@ import {
   type VisualToolTarget,
 } from './visual-tool-identity';
 import { publishForeignChatActivity } from './foreign-activity-sources';
+import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
 import type { AgentSession } from '../agents/types';
 import { settleInputExecution } from './chat-input-delivery-state';
 import type { ChatTurnStopIdentity } from '../lib/chat-turn-cancel';
@@ -315,6 +316,7 @@ import {
   mergePersistedMessagesById,
 } from '@canopy/desktop-shared/persisted-chat-state';
 import { normalizeOrgMemoryTurn } from '@canopy/desktop-shared/lib/org-memory';
+import { usageLimitInterruptionEndedByTurn } from '@canopy/desktop-shared/lib/usage-limit-interruption';
 import {
   claudeTerminalTurnStates,
   isTerminalBackedClaudeTab,
@@ -329,6 +331,7 @@ import {
   autoMovesStartingChat,
   chatTabHasStarted,
   remoteAutoTurnOnRefusal,
+  REMOTE_READ_ONLY_CHAT_REFUSAL,
   remoteModesRefusal,
   remotePlanApprovalRefusal,
 } from '../lib/remote-chat-settings';
@@ -576,6 +579,14 @@ interface PlanReviewApprovalRecordRequest extends ChatScopeKey {
   approvedAt: string;
 }
 
+/** A chat's key for its proposal's pending revision (CAN-8890). */
+function proposalChatKey(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+): string {
+  return `${scope.projectId}/${scope.worktreeId}/${chatId}`;
+}
+
 /** A new turn retires the tab's waiting non-proposal plan request. */
 function retiresSupersededPlanExit(tab: PersistedChatTab | undefined): boolean {
   return (
@@ -695,6 +706,8 @@ export interface ChatStateServiceOptions {
     requested: string | undefined,
   ) => Promise<string | undefined>;
   cleanupSession?: (target: ChatScopeKey & { chatId: string }) => Promise<void>;
+  /** Test seam: runs before a saved revision clears its wait (CAN-8890). */
+  beforeProposalWaitClears?: () => Promise<void>;
   chatCloseBlockReason?: (
     projectId: string,
     worktreeId: string,
@@ -1997,6 +2010,16 @@ function promptTextDigest(message: PersistedChatMessage): string | undefined {
   }
   const reference = texts.length === 1 ? texts[0]?.textRef : undefined;
   return reference?.encoding === 'utf-8' ? reference.sha256 : undefined;
+}
+
+/** How a queue cancel ends its turn: failed, with the reason, when kept. */
+function cancelledTurnEnd(mutation: {
+  keepPromptAsFailed?: true;
+  lastErrorMessage?: string;
+}): ['cancelled' | 'failed', string] {
+  return mutation.keepPromptAsFailed
+    ? ['failed', mutation.lastErrorMessage ?? 'Failed']
+    : ['cancelled', 'Cancelled'];
 }
 
 function recordUnacceptedTurnEnd(
@@ -3479,8 +3502,17 @@ function applyTrustedEventMetadata(
       if (Object.keys(ends).length > 0) acceptedTab.unacceptedTurnEnds = ends;
       else delete acceptedTab.unacceptedTurnEnds;
     }
-    delete acceptedTab.llmProviderUsageLimitBanner;
-    delete acceptedTab.dismissedLlmProviderUsageLimitBannerKey;
+    // The accepted turn's own limit can be committed before its acceptance;
+    // only a notice of an earlier interruption ends (CAN-8555 I3).
+    if (
+      usageLimitInterruptionEndedByTurn(
+        tab.llmProviderUsageLimitBanner?.interruptedTurnId,
+        acceptedId,
+      )
+    ) {
+      delete acceptedTab.llmProviderUsageLimitBanner;
+      delete acceptedTab.dismissedLlmProviderUsageLimitBannerKey;
+    }
     delete acceptedTab.claudeUsageLimitBanner;
     delete acceptedTab.dismissedClaudeUsageLimitBannerKey;
     const consumedIds = new Set(
@@ -3843,6 +3875,25 @@ function withQueuedRevision(
   return revision === undefined ? options : [{ ...options[0], revision }];
 }
 
+/**
+ * A send while a chat's Codex proposal waits asks for a new proposal, as this
+ * computer's composer does, whoever sends it (CAN-8901). Otherwise Codex could
+ * answer a revision in prose and leave the old plan approvable.
+ */
+function withRequiredCodexProposal(
+  command: SendMessageCommand,
+  tab: ChatTabsFile['tabs'][number] | undefined,
+): SendMessageCommand {
+  return tab !== undefined &&
+    tab.kind !== 'file' &&
+    tab.planMode === true &&
+    tab.trackedPlanSource === 'codex' &&
+    tab.hasOutstandingProposal === true &&
+    command.codexProposalMode !== 'required'
+    ? { ...command, codexProposalMode: 'required' }
+    : command;
+}
+
 export class ChatStateService implements ChatStateCommandPort {
   public readonly inputDelivery: ChatInputDeliveryCoordinator;
   private readonly repository: ChatStateRepositoryPort;
@@ -3855,6 +3906,11 @@ export class ChatStateService implements ChatStateCommandPort {
     ChatSendMessageRequest,
     { row: InputRow; revision: number }
   >();
+  /**
+   * By chat, a proposal request whose revision isn't saved yet (CAN-8890).
+   * In memory only: no peer can set it, and a restart forgets it.
+   */
+  private readonly proposalRevisionPending = new Map<string, string>();
   private readonly now: () => number;
   private readonly createId: () => string;
   private readonly dispatch: (
@@ -3894,6 +3950,7 @@ export class ChatStateService implements ChatStateCommandPort {
   private readonly cleanupSession: (
     target: ChatScopeKey & { chatId: string },
   ) => Promise<void>;
+  private readonly beforeProposalWaitClears: (() => Promise<void>) | undefined;
   private readonly schedule: (
     callback: () => void,
     delayMs: number,
@@ -4340,6 +4397,7 @@ export class ChatStateService implements ChatStateCommandPort {
           );
         }
       });
+    this.beforeProposalWaitClears = options.beforeProposalWaitClears;
     this.cleanupSession =
       options.cleanupSession ??
       (async (target): Promise<void> => {
@@ -6365,6 +6423,35 @@ export class ChatStateService implements ChatStateCommandPort {
     | undefined
   > {
     return this.repository.visualReference(scope, chatId, match);
+  }
+
+  /**
+   * The stored `attachmentPaths` of one message of a live chat (PM 262), for
+   * the scoped attachment preview. Archived and standalone-history chats are
+   * not searched; a chat or message the scope lacks reads as undefined.
+   */
+  public async readMessageAttachmentPaths(request: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    messageId: string;
+  }): Promise<
+    | { readonly kind: 'read'; readonly attachmentPaths?: readonly string[] }
+    | { readonly kind: 'unavailable' }
+  > {
+    // PM 262: live, committed rows of an already loaded scope only; never
+    // the general stored-row reader, which loads and reads archives.
+    const read = await this.repository.readLiveCommittedMessage(
+      { projectId: request.projectId, worktreeId: request.worktreeId },
+      request.chatId,
+      request.messageId,
+    );
+    // Cold or draining scopes and rows not committed yet stay unavailable.
+    if (read.kind !== 'read') return { kind: 'unavailable' };
+    const message = read.message;
+    return message?.role === 'user' && message.attachmentPaths !== undefined
+      ? { kind: 'read', attachmentPaths: message.attachmentPaths }
+      : { kind: 'read' };
   }
 
   public async readVisual(
@@ -8860,6 +8947,21 @@ export class ChatStateService implements ChatStateCommandPort {
       ...(clearPendingPlanExit ? { pendingPlanExit: undefined } : {}),
       ...(clearPendingPlanExit ? { pendingPlanExitRequestId: undefined } : {}),
     };
+    // A notice this event raised names the turn it interrupted, so an
+    // acceptance ends only earlier interruptions, after a restart too
+    // (CAN-8555 I2).
+    const raisedUsageLimitBanner =
+      persistedMetadata.llmProviderUsageLimitBanner;
+    if (
+      raisedUsageLimitBanner !== undefined &&
+      raisedUsageLimitBanner !== eventTab.llmProviderUsageLimitBanner &&
+      effectiveTurnUserMessageId !== undefined
+    ) {
+      metadataTab.llmProviderUsageLimitBanner = {
+        ...raisedUsageLimitBanner,
+        interruptedTurnId: effectiveTurnUserMessageId,
+      };
+    }
     // The prompt that starts the chat turns off an Auto that would move it
     // to another provider (CAN-8186, CAN-8210). It has no pairing check of
     // its own: it rides this prompt commit. A remote send's pairing is
@@ -9797,6 +9899,14 @@ export class ChatStateService implements ChatStateCommandPort {
       /** Placed right after this earlier voice turn when it is there. */
       readonly afterTurnId?: string;
     },
+    /**
+     * Checked as the turn commits: a paired phone's turn commits only while
+     * its pairing holds (CAN-8781), as its typed sends do. It guards the
+     * first commit only: a repeat of a turn already committed answers from
+     * the mutation's receipt without running the check again, so it still
+     * reports the turn saved after the phone lost its pairing.
+     */
+    canCommit?: () => boolean,
   ): Promise<boolean> {
     const scope: ChatScopeKey = {
       projectId: target.projectId,
@@ -9809,6 +9919,7 @@ export class ChatStateService implements ChatStateCommandPort {
       scope,
       (current, _revision, context) => {
         ran = true;
+        if (canCommit?.() === false) return [];
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === target.chatId,
         );
@@ -10907,8 +11018,7 @@ export class ChatStateService implements ChatStateCommandPort {
             chatId: scope.chatId,
             userMessageId: mutation.request.userMessageId,
           },
-          'cancelled',
-          'Cancelled',
+          ...cancelledTurnEnd(mutation),
         );
       }
       deliverSetupEnds();
@@ -10931,11 +11041,16 @@ export class ChatStateService implements ChatStateCommandPort {
         // how the renderer recognizes a dispatch. Its payload stays durable,
         // flagged, until the prompt commit removes it; once its row exists it
         // must not be written back.
+        // A cancel of the in-flight row's own prompt retires it too (CAN-8775).
         const keepInFlight =
           inFlight !== undefined &&
           !queuedMessageIds.includes(inFlight.id) &&
           !tab?.messages.some(
             (message) => message.id === inFlight.request.userMessageId,
+          ) &&
+          !(
+            mutation?.type === 'cancel' &&
+            mutation.request.userMessageId === inFlight.request.userMessageId
           );
         const dispatchingInFlight =
           keepInFlight &&
@@ -11030,6 +11145,9 @@ export class ChatStateService implements ChatStateCommandPort {
               : previous.status === 'queued'
                 ? 'idle'
                 : previous.status;
+        // A refused prompt kept as failed shows its reason (CAN-8775).
+        const keptFailed =
+          mutation?.type === 'cancel' && mutation.keepPromptAsFailed === true;
         // A canonical `starting` outlives its dispatch once the turn it
         // started ends (35c4 binds dispatches at start). With no dispatch
         // still awaiting its start, settle it from canonical state.
@@ -11098,6 +11216,8 @@ export class ChatStateService implements ChatStateCommandPort {
           },
           !settlesStaleStart,
         );
+        if (keptFailed && reconciled.status === 'idle')
+          reconciled.status = 'failed';
         // Host-queued prompts enter the transcript at dispatch. A send its
         // setup ended never dispatches, so its prompt is kept with its end.
         const setupPrompts =
@@ -11423,17 +11543,37 @@ export class ChatStateService implements ChatStateCommandPort {
             });
           }
           mutations.push(
-            {
-              type: 'message.removed',
-              chatId: scope.chatId,
-              messageId: mutation.request.userMessageId,
-            },
+            // A queued prompt enters the transcript at dispatch, so one
+            // refused before it is written here to stay (CAN-8775).
+            ...(mutation.keepPromptAsFailed &&
+            tab &&
+            !tab.messages.some(
+              ({ id }) => id === mutation.request.userMessageId,
+            )
+              ? [
+                  {
+                    type: 'message.upserted' as const,
+                    chatId: scope.chatId,
+                    message: buildUserMessage(mutation.request, this.now()),
+                  },
+                ]
+              : []),
+            // A refused prompt that stays is a failed turn (CAN-8775).
+            ...(mutation.keepPromptAsFailed
+              ? []
+              : [
+                  {
+                    type: 'message.removed' as const,
+                    chatId: scope.chatId,
+                    messageId: mutation.request.userMessageId,
+                  },
+                ]),
             ...(tab
               ? [
                   recordUnacceptedTurnEnd(
                     tab,
                     mutation.request.userMessageId,
-                    'cancelled',
+                    cancelledTurnEnd(mutation)[0],
                     this.now(),
                   ),
                 ]
@@ -11463,6 +11603,10 @@ export class ChatStateService implements ChatStateCommandPort {
             )
           : {}),
         ...(setupEnds.length > 0 ? { checkpoint: true } : {}),
+        // A kept refused prompt never ran: it sets no remote-turn latch.
+        ...(mutation?.type === 'cancel' && mutation.keepPromptAsFailed
+          ? { unsentRemoteInputId: mutation.request.userMessageId }
+          : {}),
         chatIds: [scope.chatId],
         ...(write ? { onQueued: write.onQueued } : {}),
         // A remote action's save commits only while its pairing holds.
@@ -11473,8 +11617,7 @@ export class ChatStateService implements ChatStateCommandPort {
       this.deliverUnacceptedTurnEnd(
         scope,
         { chatId: scope.chatId, userMessageId: mutation.request.userMessageId },
-        'cancelled',
-        'Cancelled',
+        ...cancelledTurnEnd(mutation),
       );
     }
     if (
@@ -11774,6 +11917,65 @@ export class ChatStateService implements ChatStateCommandPort {
     return updated;
   }
 
+  /**
+   * Appends one host-owned display row to an idle chat without starting a
+   * turn (CAN-8875: a Bot-started task's result, `bots/task-result-delivery`).
+   * Idempotent by message id, checked inside the transaction: a row already
+   * held, or one a person removed, is never written again. A missing,
+   * file or read-only tab reports `missing`. A chat with a running or queued
+   * turn reports `busy`, so the row never lands inside another turn's
+   * messages.
+   */
+  public async appendIdleChatDisplayMessage(
+    scope: ChatScopeKey,
+    chatId: string,
+    message: PersistedChatMessage,
+  ): Promise<'written' | 'exists' | 'busy' | 'missing'> {
+    let outcome: 'written' | 'exists' | 'busy' | 'missing' = 'missing';
+    await this.repository.transactWith(
+      scope,
+      (current, _revision, context) => {
+        const tab = current.tabsFile.tabs.find(
+          (candidate) => candidate.id === chatId,
+        );
+        if (!tab || tab.kind === 'file' || tab.readOnly) {
+          outcome = 'missing';
+          return [];
+        }
+        if (
+          tab.messages.some((candidate) => candidate.id === message.id) ||
+          context.hasRemovedMessage(message.id, chatId)
+        ) {
+          outcome = 'exists';
+          return [];
+        }
+        const runtime = current.runtimeByChatId[chatId];
+        if (
+          runtime &&
+          (runtime.activeTurn !== undefined ||
+            runtime.queuedMessageIds.length > 0 ||
+            runtime.status === 'queued' ||
+            runtime.status === 'starting' ||
+            runtime.status === 'streaming' ||
+            runtime.status === 'awaiting_input' ||
+            runtime.status === 'completing')
+        ) {
+          outcome = 'busy';
+          return [];
+        }
+        outcome = 'written';
+        return [{ type: 'message.upserted', chatId, message }];
+      },
+      {
+        source: 'automation',
+        mutationId: `${chatId}:${message.id}:display-row`,
+        chatIds: [chatId],
+        messageAnchor: { messageId: message.id },
+      },
+    );
+    return outcome;
+  }
+
   /** Atomically update one compatibility tab against the latest canonical state. */
   public async updateCompatibilityTab(
     scope: ChatScopeKey,
@@ -11957,6 +12159,19 @@ export class ChatStateService implements ChatStateCommandPort {
     return commit.applied && retired;
   }
 
+  /** Whether `requestId` still waits for its revision (CAN-8890). */
+  public isProposalRevisionPending(
+    scope: ChatScopeKey,
+    chatId: string,
+    requestId: string | undefined,
+  ): boolean {
+    return (
+      requestId !== undefined &&
+      this.proposalRevisionPending.get(proposalChatKey(scope, chatId)) ===
+        requestId
+    );
+  }
+
   /** Persist every durable field that the renderer projects for plan review. */
   public async commitPlanExit(
     event: PlanExitRequestEvent,
@@ -11966,7 +12181,12 @@ export class ChatStateService implements ChatStateCommandPort {
       isCurrent?: () => boolean;
     },
   ): Promise<boolean> {
-    const commit = await this.repository.transactWith(
+    // The chat's revision wait before this proposal, and the one its build
+    // staged (CAN-8890): a failed write puts the saved proposal's back.
+    const chatKey = proposalChatKey(event, event.chatId);
+    const previousWait = this.proposalRevisionPending.get(chatKey);
+    let stagedWait: string | undefined | null = null;
+    const writing = this.repository.transactWith(
       { projectId: event.projectId, worktreeId: event.worktreeId },
       (current) => {
         const tab = current.tabsFile.tabs.find(
@@ -11994,6 +12214,22 @@ export class ChatStateService implements ChatStateCommandPort {
           event.source === 'antigravity' &&
           event.reviewMode === 'proposal' &&
           tab.trackedPlanReviewStatus === 'dismissed';
+        // The renderer saves these proposals' revisions after publishing them
+        // (CAN-8890); set before the commit is broadcast.
+        stagedWait =
+          event.revisionNumber === undefined &&
+          (event.source === 'codex' ||
+            event.source === 'cursor' ||
+            event.source === 'antigravity') &&
+          isPlanProposal({
+            reviewMode: event.reviewMode ?? event.toolInput.reviewMode,
+            source: event.source,
+          })
+            ? event.requestId
+            : undefined;
+        if (stagedWait === undefined)
+          this.proposalRevisionPending.delete(chatKey);
+        else this.proposalRevisionPending.set(chatKey, stagedWait);
         return [
           {
             type: 'tab.created',
@@ -12030,6 +12266,17 @@ export class ChatStateService implements ChatStateCommandPort {
         mutationId: `plan-exit-${event.requestId}`,
       },
     );
+    const commit = await writing.catch((error: unknown) => {
+      if (
+        stagedWait !== null &&
+        this.proposalRevisionPending.get(chatKey) === stagedWait
+      ) {
+        if (previousWait === undefined)
+          this.proposalRevisionPending.delete(chatKey);
+        else this.proposalRevisionPending.set(chatKey, previousWait);
+      }
+      throw error;
+    });
     return commit.state.tabsFile.tabs.some(
       (tab) =>
         tab.id === event.chatId &&
@@ -13654,6 +13901,8 @@ export class ChatStateService implements ChatStateCommandPort {
     let reason: string | null = null;
     // A remote controller's selections as written, for its queued prompts.
     let remoteSelections: ChatTabPluginSelections | undefined;
+    // The request this patch saved a revision for or settled (CAN-8890).
+    let patchedRequestId: string | undefined;
     try {
       const commit = await this.repository.transactWith(
         scope,
@@ -13702,6 +13951,16 @@ export class ChatStateService implements ChatStateCommandPort {
               return [];
             }
           }
+          // A remote plan resolution, approving or dismissing, never touches
+          // a read-only chat (CAN-8726).
+          const remoteResolution =
+            options.remoteController === true &&
+            command.expectedPendingPlanExitRequestId !== undefined;
+          if (remoteResolution && tab.readOnly === true) {
+            reason = REMOTE_READ_ONLY_CHAT_REFUSAL;
+            outcome = 'rejected';
+            return [];
+          }
           if (
             command.expectedPendingPlanExitRequestId !== undefined &&
             (tab.pendingPlanExitRequestId !==
@@ -13715,6 +13974,13 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome = 'conflict';
             return [];
           }
+          // Nor a tab with no plan waiting: a chat resumed before its request
+          // ID was cleared keeps that ID with no plan left (CAN-8732).
+          if (remoteResolution && !tab.pendingPlanExit) {
+            outcome = 'conflict';
+            return [];
+          }
+          patchedRequestId = tab.pendingPlanExitRequestId;
           // Only the one-window path this capability opens, after a stale
           // request has answered conflict: a separate window's workflow
           // launch clears its review with this same patch.
@@ -13727,16 +13993,28 @@ export class ChatStateService implements ChatStateCommandPort {
               outcome = 'rejected';
               return [];
             }
-            // A resumed chat keeps its old request ID with no review left:
-            // only a waiting, tracked plan can be resolved from here
+            // Only a waiting, tracked plan can be resolved from here
             // (CAN-8731).
-            if (
-              !tab.pendingPlanExit ||
-              tab.trackedPlanReviewStatus !== 'pending'
-            ) {
+            if (tab.trackedPlanReviewStatus !== 'pending') {
               outcome = 'conflict';
               return [];
             }
+          }
+          // Nor may a request approve the previous revision before the
+          // revision it produced is saved (CAN-8890); a lasting refusal above
+          // still answers first. Saving that revision, or dismissing, applies.
+          if (
+            command.expectedPendingPlanExitRequestId !== undefined &&
+            command.patch.trackedPlanReviewStatus === 'approved' &&
+            command.patch.latestRevisionNumber === undefined &&
+            this.isProposalRevisionPending(
+              scope,
+              command.tabId,
+              command.expectedPendingPlanExitRequestId,
+            )
+          ) {
+            outcome = 'conflict';
+            return [];
           }
           if (
             command.expectedPendingPlanExitRequestId !== undefined &&
@@ -13813,6 +14091,23 @@ export class ChatStateService implements ChatStateCommandPort {
       );
       if (!commit.applied && outcome === 'applied') {
         outcome = 'already_applied';
+      }
+      // Its revision was saved, or its review settled (CAN-8890): clear only
+      // that request's wait, never a newer proposal's, and have open Remote
+      // Control chats reread the review.
+      const chatKey = proposalChatKey(scope, command.tabId);
+      if (
+        outcome === 'applied' &&
+        patchedRequestId !== undefined &&
+        (command.patch.latestRevisionNumber !== undefined ||
+          command.patch.pendingPlanExitRequestId === null)
+      ) {
+        if (this.beforeProposalWaitClears)
+          await this.beforeProposalWaitClears();
+        if (this.proposalRevisionPending.get(chatKey) === patchedRequestId) {
+          this.proposalRevisionPending.delete(chatKey);
+          requestDesktopSessionSnapshotInvalidation('chat.plan-revision-ready');
+        }
       }
       // As this computer's own plugin change does, prompts still queued take
       // the saved selection; the running turn keeps its own (CAN-8601).
@@ -14826,6 +15121,12 @@ export class ChatStateService implements ChatStateCommandPort {
             precommitResult = { outcome: 'not_found' };
             return [];
           }
+          // Only the tab this send commits against decides (CAN-8901): a
+          // proposal can land, or be approved, while the send waits.
+          const proposalMode = withRequiredCodexProposal(
+            command,
+            persistedTab,
+          ).codexProposalMode;
           // A model change that landed after the stored model was read wins
           // over a pin taken from it.
           const tab = tabWithSendModel(
@@ -14929,9 +15230,19 @@ export class ChatStateService implements ChatStateCommandPort {
                   ))
               );
             });
+            // A paired window names only the plan its chat approved at that
+            // revision, out of Plan mode; it can't rewrite the chat's tracked
+            // plan (CAN-8569).
+            const otherPlan =
+              options.oneWindowController === true &&
+              (tab.planMode === true ||
+                tab.trackedPlanId !== implementation.planId ||
+                tab.trackedPlanReviewStatus !== 'approved' ||
+                tab.latestRevisionNumber !== implementation.revisionNumber);
             if (
               busy ||
               anotherAttempt ||
+              otherPlan ||
               tab.providerType === 'cursor' ||
               tab.executionHarness === 'cursor' ||
               implementationSource === undefined ||
@@ -15037,7 +15348,7 @@ export class ChatStateService implements ChatStateCommandPort {
             ...(command.selectedRepoId !== undefined ||
             command.modelConfig !== undefined ||
             command.planMode !== undefined ||
-            command.codexProposalMode !== undefined ||
+            proposalMode !== undefined ||
             command.modelSelectionMode !== undefined
               ? [
                   {
@@ -15053,9 +15364,7 @@ export class ChatStateService implements ChatStateCommandPort {
                       ...(command.planMode !== undefined
                         ? { planMode: command.planMode }
                         : {}),
-                      ...(command.codexProposalMode !== undefined
-                        ? { proposalMode: command.codexProposalMode }
-                        : {}),
+                      ...(proposalMode !== undefined ? { proposalMode } : {}),
                       ...(command.modelSelectionMode !== undefined
                         ? { modelSelectionMode: command.modelSelectionMode }
                         : {}),

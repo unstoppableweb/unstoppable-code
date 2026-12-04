@@ -8,6 +8,7 @@ import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { hostOperatingSystem } from '../../../packages/core-platform/src/host-platform';
 import { windowsPrincipalObserver } from '../../../packages/core-platform/src';
+import { configureW5RootPresenceWindowsHost } from '../../../packages/desktop-shared/src/node/w5-root-presence';
 import { internalRootFilesystemHost } from '../../../packages/desktop-shared/src/node/internal-root-migration/filesystem-host';
 import { readInternalRootAbandonmentPlan } from '../../../packages/desktop-shared/src/node/internal-root-migration/filesystem';
 import { repairCompletedInternalRootPipelineRecords } from '../../../packages/desktop-shared/src/node/internal-root-migration/pipeline-records';
@@ -101,26 +102,59 @@ async function main(): Promise<void> {
     options.sourceDirectory,
   );
   const os = hostOperatingSystem();
-  const ownedChildPath =
-    os === 'win32' || os === 'linux'
-      ? resolve(
-          '.cache/native-owned-child',
-          `${os}-${process.arch}`,
-          'core-owned-child.node',
-        )
+  const repoRoot = resolve(__dirname, '../../..');
+  const windowsTarget =
+    os === 'win32'
+      ? process.arch === 'x64'
+        ? 'win32-x64'
+        : process.arch === 'arm64'
+          ? 'win32-arm64'
+          : undefined
       : undefined;
-  const windowsProcessPath = resolve(
-    '.cache/bin/win32-x64/canopy-process-identity.exe',
-  );
+  const ownedChildPath =
+    os === 'win32'
+      ? windowsTarget !== undefined
+        ? resolve(
+            repoRoot,
+            '.cache/native-owned-child',
+            windowsTarget,
+            'core-owned-child.node',
+          )
+        : undefined
+      : os === 'linux'
+        ? resolve(
+            repoRoot,
+            '.cache/native-owned-child',
+            `${os}-${process.arch}`,
+            'core-owned-child.node',
+          )
+        : undefined;
+  const windowsProcessPath =
+    windowsTarget !== undefined
+      ? resolve(
+          repoRoot,
+          '.cache/bin',
+          windowsTarget,
+          'canopy-process-identity.exe',
+        )
+      : '';
+  if (os === 'win32' && windowsProcessPath && ownedChildPath) {
+    configureW5RootPresenceWindowsHost({
+      windowsProcessPath,
+      ownedChildPath,
+    });
+  }
   const windowsPrincipal =
-    os === 'win32' ? windowsPrincipalObserver(windowsProcessPath) : undefined;
+    os === 'win32'
+      ? windowsPrincipalObserver(windowsProcessPath, ownedChildPath)
+      : undefined;
   const filesystemHost = internalRootFilesystemHost(ownedChildPath);
   const baseWorker = createInternalRootMigrationWorker({
     filesystemHost,
     ownedChildPath,
     ...(os === 'win32' || os === 'linux'
       ? {
-          nativeColdHost: { kind: 'repository', root: resolve('.') } as const,
+          nativeColdHost: { kind: 'repository', root: repoRoot } as const,
         }
       : {}),
     executableBrands: [canopy, unstoppableCode],
@@ -138,7 +172,7 @@ async function main(): Promise<void> {
         await import('../src/main/lib/internal-root-migration-maintenance');
       await settleInternalRootW5(
         source,
-        resolve('dist/core-daemon/w5-commit-log-worker.js'),
+        resolve(repoRoot, 'dist/core-daemon/w5-commit-log-worker.js'),
         qualification,
         {
           ownedChildPath,

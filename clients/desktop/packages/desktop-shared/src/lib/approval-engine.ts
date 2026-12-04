@@ -2445,7 +2445,7 @@ function commandTargetsProtectedFile(
   check: Extract<ApprovalCheck, { kind: 'command' }>,
   ctx: ApprovalEvaluationContext,
 ): boolean {
-  if (!ctx.protectedFileWritePaths?.length) {
+  if (writeProtectedPaths(ctx).length === 0) {
     return false;
   }
   if (check.pathResolutionFailed) {
@@ -2464,14 +2464,24 @@ function commandTargetsProtectedFile(
   );
 }
 
+/** Every entry a write, write grant or command must not touch silently. */
+function writeProtectedPaths(ctx: ApprovalEvaluationContext): string[] {
+  return [
+    ...(ctx.protectedFileWritePaths ?? []),
+    ...(ctx.protectedFileWriteOnlyPaths ?? []),
+  ];
+}
+
 /**
  * How the absolute `path` relates to the context's protected entries: one it
  * names (`exact`) beats a folder above one (`ancestor`). A path at or below a
- * `protectedFileExemptPaths` folder relates to none.
+ * `protectedFileExemptPaths` folder relates to none. A read skips the
+ * write-only entries.
  */
 function protectedPathRelation(
   path: string,
   ctx: ApprovalEvaluationContext,
+  access: 'read' | 'write' = 'write',
 ): 'exact' | 'ancestor' | undefined {
   if (
     ctx.protectedFileExemptPaths?.some((folder) =>
@@ -2481,7 +2491,11 @@ function protectedPathRelation(
     return undefined;
   }
   let relation: 'ancestor' | undefined;
-  for (const protectedPath of ctx.protectedFileWritePaths ?? []) {
+  const entries =
+    access === 'read'
+      ? (ctx.protectedFileWritePaths ?? [])
+      : writeProtectedPaths(ctx);
+  for (const protectedPath of entries) {
     const next = protectedFileRelation(
       path,
       protectedPath,
@@ -2647,7 +2661,7 @@ function readTargetsProtectedFile(
   const target = check.resolvedReadPath;
   if (target === undefined) return false;
   const traverses = check.toolName === 'Glob' || check.toolName === 'Grep';
-  const relation = protectedPathRelation(target, ctx);
+  const relation = protectedPathRelation(target, ctx, 'read');
   return relation === 'exact' || (traverses && relation === 'ancestor');
 }
 
@@ -2712,16 +2726,22 @@ export function evaluateApproval(
     ctx.mode !== 'full-access' &&
     ((check.kind === 'file-write' &&
       (check.isGrant
-        ? ctx.protectedFileWritePaths?.some((path) =>
-            fileGrantMayContainProtectedFile(
-              check.resolvedPath ?? check.path,
-              path,
-              ctx.workspaceRoot,
-              ctx.pathCaseInsensitive ?? false,
+        ? writeProtectedPaths(ctx).some((path) =>
+            [check.resolvedPath ?? check.path, check.resolvedNamePath].some(
+              (grant) =>
+                grant !== undefined &&
+                fileGrantMayContainProtectedFile(
+                  grant,
+                  path,
+                  ctx.workspaceRoot,
+                  ctx.pathCaseInsensitive ?? false,
+                ),
             ),
-          ) === true
+          )
         : protectedPathRelation(check.resolvedPath ?? check.path, ctx) ===
-          'exact')) ||
+            'exact' ||
+          (check.resolvedNamePath !== undefined &&
+            protectedPathRelation(check.resolvedNamePath, ctx) === 'exact'))) ||
       (check.kind === 'command' && commandTargetsProtectedFile(check, ctx)) ||
       (check.kind === 'tool' && readTargetsProtectedFile(check, ctx)))
   ) {

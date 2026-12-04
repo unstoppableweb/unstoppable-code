@@ -127,6 +127,8 @@ import {
   CanopyCloudClientError,
   requestCanopyCloudJson,
   revokeCurrentOAuthDesktopKey,
+  revokeDeviceRelayAccess,
+  trackSignOutRevocation,
 } from '../canopy-cloud/client';
 import {
   probeEntitlementsWithModelLibrary,
@@ -195,6 +197,17 @@ import {
   starSourceRepository,
 } from '../canopy-runtime/github-integration-dispatch';
 import { validateLinearTokenForIpc } from '../canopy-runtime/linear-integration-dispatch';
+import {
+  desktopCredentialValidateRoute,
+  validateCanopyCloudApiKeyThroughCore,
+  validateModelGatewayCredentialForIpc,
+  type CredentialValidateRoute,
+} from '../canopy-runtime/credential-validate-dispatch';
+import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github';
+import {
+  REQUIRED_CANOPY_CLOUD_CAPABILITIES,
+  type CoreIntegrationCredentialValidateResult,
+} from '@canopy/protocol/canopy-core';
 import { getFeatureFlagService } from '../feature-flags';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
@@ -228,12 +241,21 @@ import {
   authorizeModelGatewayCredential,
   clearModelGatewayCredential,
   clearModelGatewayCredentialsForEndpoint,
+  GatewayCredentialAccountChangedError,
+  GatewayCredentialAuthorizationUnavailableError,
   GatewayCredentialStorageUnavailableError,
   hasModelGatewayCredential,
   isModelGatewayCredentialStorageAvailable,
   loadModelGatewayCredential,
   saveModelGatewayCredential,
 } from '../lib/model-gateway-credential-store';
+import {
+  legacyModelGatewayCredentialSave,
+  runModelGatewayCredentialSave,
+  type ModelGatewayCredentialSaveProgress,
+  type ModelGatewayCredentialSaveRun,
+  type ModelGatewayCredentialSaveSettlement,
+} from '../lib/model-gateway-credential-save-outcome';
 import {
   getCurrentModelGatewayIndex,
   refreshPersonalGatewayKey,
@@ -242,12 +264,6 @@ import { isModelGatewayUsedOnThisComputer } from '../lib/model-gateway-device-us
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 
-const REQUIRED_CANOPY_CLOUD_CAPABILITIES = [
-  'pipelines-crud-v1',
-  'account-v1',
-  'organizations-v1',
-  'teams-v1',
-] as const;
 const CANOPY_CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 const GUEST_MANUAL_KEY_REPLACEMENT_ERROR =
@@ -311,6 +327,7 @@ function isAbortError(error: unknown): boolean {
 async function fetchCanopyCloud(
   url: string,
   init: RequestInit,
+  signal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
@@ -320,7 +337,9 @@ async function fetchCanopyCloud(
   try {
     const response = await fetch(url, {
       ...init,
-      signal: controller.signal,
+      signal: signal
+        ? AbortSignal.any([controller.signal, signal])
+        : controller.signal,
     });
     // Fetch resolves at headers. Keep the deadline active through the body,
     // otherwise a stalled account response can hold a settings write forever.
@@ -400,21 +419,43 @@ function reportCanopyCloudProbeThrown(
   );
 }
 
+/** One Cloud probe: the legacy status and what it says about the key. */
+interface CanopyCloudProbe {
+  status: DesktopCanopyServerStatus;
+  outcome: CredentialProbeOutcome;
+}
+
+const unreachableCloudVerdict: CredentialProbeOutcome = {
+  kind: 'verdict',
+  verdict: { valid: false, errorKind: 'unreachable' },
+};
+
 async function probeCanopyCloud(
   apiKey: string,
 ): Promise<DesktopCanopyServerStatus> {
+  return (await probeCanopyCloudWithOutcome(apiKey)).status;
+}
+
+/** `signal` is the dispatcher call's; the legacy channel's aborts only at shutdown. */
+async function probeCanopyCloudWithOutcome(
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<CanopyCloudProbe> {
   let baseUrl: string;
   try {
     baseUrl = getCanopyCloudBaseUrl();
   } catch (error) {
     return {
-      authenticated: false,
-      capabilities: [],
-      missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
-      account: null,
-      organizations: [],
-      teams: [],
-      error: error instanceof Error ? error.message : String(error),
+      status: {
+        authenticated: false,
+        capabilities: [],
+        missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
+        account: null,
+        organizations: [],
+        teams: [],
+        error: error instanceof Error ? error.message : String(error),
+      },
+      outcome: { kind: 'not-configured', cause: error },
     };
   }
 
@@ -427,17 +468,21 @@ async function probeCanopyCloud(
           Accept: 'application/json',
         },
       },
+      signal,
     );
     if (!wellKnownResponse.ok) {
       reportCanopyCloudProbeRefusal('well-known', wellKnownResponse.status);
       return {
-        authenticated: false,
-        capabilities: [],
-        missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
-        account: null,
-        organizations: [],
-        teams: [],
-        error: await readErrorResponse(wellKnownResponse),
+        status: {
+          authenticated: false,
+          capabilities: [],
+          missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
+          account: null,
+          organizations: [],
+          teams: [],
+          error: await readErrorResponse(wellKnownResponse),
+        },
+        outcome: unreachableCloudVerdict,
       };
     }
 
@@ -450,19 +495,24 @@ async function probeCanopyCloud(
         )
       : [];
   } catch (error) {
+    // A caller's cancellation is not a Cloud failure.
+    if (signal?.aborted) throw error;
     reportCanopyCloudProbeThrown('well-known', error);
     return {
-      authenticated: false,
-      capabilities: [],
-      missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
-      account: null,
-      organizations: [],
-      teams: [],
-      error: isAbortError(error)
-        ? `${CLOUD_DISPLAY_NAME} request timed out.`
-        : error instanceof Error
-          ? error.message
-          : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+      status: {
+        authenticated: false,
+        capabilities: [],
+        missingCapabilities: [...REQUIRED_CANOPY_CLOUD_CAPABILITIES],
+        account: null,
+        organizations: [],
+        teams: [],
+        error: isAbortError(error)
+          ? `${CLOUD_DISPLAY_NAME} request timed out.`
+          : error instanceof Error
+            ? error.message
+            : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+      },
+      outcome: unreachableCloudVerdict,
     };
   }
 
@@ -472,35 +522,59 @@ async function probeCanopyCloud(
 
   if (!apiKey) {
     return {
-      authenticated: false,
-      capabilities,
-      missingCapabilities,
-      account: null,
-      organizations: [],
-      teams: [],
-      error: `${CLOUD_DISPLAY_NAME} API key is required.`,
-    };
-  }
-
-  try {
-    const accountResponse = await fetchCanopyCloud(buildAccountUrl(baseUrl), {
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-    });
-
-    if (!accountResponse.ok) {
-      reportCanopyCloudProbeRefusal('account', accountResponse.status);
-      return {
-        ...(accountResponse.status === 401 ? { credentialRejected: true } : {}),
+      status: {
         authenticated: false,
         capabilities,
         missingCapabilities,
         account: null,
         organizations: [],
         teams: [],
-        error: await readErrorResponse(accountResponse),
+        error: `${CLOUD_DISPLAY_NAME} API key is required.`,
+      },
+      outcome: {
+        kind: 'verdict',
+        verdict: { valid: false, errorKind: 'invalid' },
+      },
+    };
+  }
+
+  // The key leaves only for a caller still waiting.
+  signal?.throwIfAborted();
+  try {
+    const accountResponse = await fetchCanopyCloud(
+      buildAccountUrl(baseUrl),
+      {
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+      },
+      signal,
+    );
+
+    if (!accountResponse.ok) {
+      reportCanopyCloudProbeRefusal('account', accountResponse.status);
+      return {
+        status: {
+          ...(accountResponse.status === 401
+            ? { credentialRejected: true }
+            : {}),
+          authenticated: false,
+          capabilities,
+          missingCapabilities,
+          account: null,
+          organizations: [],
+          teams: [],
+          error: await readErrorResponse(accountResponse),
+        },
+        // Only 401 marks a stored session rejected, but a 403 also refuses this key.
+        outcome:
+          accountResponse.status === 401 || accountResponse.status === 403
+            ? {
+                kind: 'verdict',
+                verdict: { valid: false, errorKind: 'unauthorized' },
+              }
+            : unreachableCloudVerdict,
       };
     }
 
@@ -513,57 +587,99 @@ async function probeCanopyCloud(
         (capability) => !snapshot.capabilities.includes(capability),
       );
     return {
-      ...snapshot,
-      authenticated: true,
-      missingCapabilities: effectiveMissingCapabilities,
-      account: payload.account ?? null,
-      error:
-        effectiveMissingCapabilities.length > 0
-          ? `${CLOUD_DISPLAY_NAME} is missing required capabilities: ${effectiveMissingCapabilities.join(', ')}`
-          : null,
+      status: {
+        ...snapshot,
+        authenticated: true,
+        missingCapabilities: effectiveMissingCapabilities,
+        account: payload.account ?? null,
+        error:
+          effectiveMissingCapabilities.length > 0
+            ? `${CLOUD_DISPLAY_NAME} is missing required capabilities: ${effectiveMissingCapabilities.join(', ')}`
+            : null,
+      },
+      outcome: {
+        kind: 'verdict',
+        verdict:
+          effectiveMissingCapabilities.length > 0
+            ? {
+                valid: true,
+                missingCapabilities: [...effectiveMissingCapabilities],
+              }
+            : { valid: true },
+      },
     };
   } catch (error) {
+    if (signal?.aborted) throw error;
     reportCanopyCloudProbeThrown('account', error);
     return {
-      authenticated: false,
-      capabilities,
-      missingCapabilities,
-      account: null,
-      organizations: [],
-      teams: [],
-      error: isAbortError(error)
-        ? `${CLOUD_DISPLAY_NAME} request timed out.`
-        : error instanceof Error
-          ? error.message
-          : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+      status: {
+        authenticated: false,
+        capabilities,
+        missingCapabilities,
+        account: null,
+        organizations: [],
+        teams: [],
+        error: isAbortError(error)
+          ? `${CLOUD_DISPLAY_NAME} request timed out.`
+          : error instanceof Error
+            ? error.message
+            : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+      },
+      outcome: unreachableCloudVerdict,
     };
   }
 }
 
-async function validateCanopyCloudApiKey(request: {
-  apiKey?: string;
-}): Promise<CanopyServerStatus> {
-  const requestApiKey = String(request.apiKey ?? '').trim();
-  const storedRead = requestApiKey
-    ? null
-    : await readCanopyCloudAccountWithStatus();
+/**
+ * The Cloud kind of `core.integration.credential.validate`, as the desktop
+ * host's port: `secret`, or without it the key the app's account store holds.
+ * A secure-storage failure on that read is a failed status and a typed
+ * outcome; any other read error is rethrown.
+ */
+export async function probeCanopyCloudApiKey(
+  secret: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ legacy: CanopyServerStatus; outcome: CredentialProbeOutcome }> {
+  const storedRead = secret ? null : await readCanopyCloudAccountWithStatus();
   if (storedRead && storedRead.status !== 'ok') {
     if (storedRead.status === 'error' && !storedRead.secureStorageFailure)
       throw storedRead.error;
-    return failedCanopyCloudStatus(
-      CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR,
-      storedRead.secureStorageFailure,
-    );
+    return {
+      legacy: failedCanopyCloudStatus(
+        CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR,
+        storedRead.secureStorageFailure,
+      ),
+      outcome: { kind: 'storage-unavailable', cause: storedRead.error },
+    };
   }
   const storedApiKey =
     storedRead?.status === 'ok' ? (storedRead.entry?.apiKey ?? '') : '';
-  const apiKey = requestApiKey || storedApiKey;
+  const apiKey = secret || storedApiKey;
   if (!apiKey) {
-    return failedCanopyCloudStatus(
-      `${CLOUD_DISPLAY_NAME} API key is required.`,
-    );
+    return {
+      legacy: failedCanopyCloudStatus(
+        `${CLOUD_DISPLAY_NAME} API key is required.`,
+      ),
+      outcome: {
+        kind: 'verdict',
+        verdict: { valid: false, errorKind: 'invalid' },
+      },
+    };
   }
-  return probeCanopyCloud(apiKey);
+  const probe = await probeCanopyCloudWithOutcome(apiKey, signal);
+  return { legacy: probe.status, outcome: probe.outcome };
+}
+
+async function validateCanopyCloudApiKey(
+  request: { apiKey?: string },
+  route: CredentialValidateRoute,
+): Promise<CanopyServerStatus> {
+  const requestApiKey = String(request.apiKey ?? '').trim();
+  return validateCanopyCloudApiKeyThroughCore(
+    route,
+    requestApiKey || undefined,
+    async (secret) => (await probeCanopyCloudApiKey(secret)).legacy,
+  );
 }
 
 /**
@@ -1343,16 +1459,55 @@ function failedCanopyCloudStatus(
   };
 }
 
+/**
+ * This computer's saved relay device ID, or null when it has none. A failed
+ * read logs only the error's name: the identity file holds key material.
+ */
+async function readSavedRelayDeviceId(reason: string): Promise<string | null> {
+  // Dynamic: keeps the Remote Control stack out of this module's graph,
+  // which App Advisor and other main modules load; index.ts bundles it.
+  const { savedRelayDeviceId } =
+    await import('../remote-control/electron-remote-control');
+  try {
+    return await savedRelayDeviceId();
+  } catch (error) {
+    process.stderr.write(
+      `[settings] Could not read this computer's relay identity during ${reason}: ${error instanceof Error ? error.name : typeof error}\n`,
+    );
+    return null;
+  }
+}
+
+/**
+ * Has the relay close this computer's open connections and refuse its
+ * earlier tokens (CAN-7468), for a key that sign-out doesn't revoke.
+ */
+async function bestEffortRevokeRelayDevice(
+  entry: CanopyCloudAccountEntry | null,
+  deviceId: string | null,
+  reason: string,
+): Promise<void> {
+  if (entry === null || deviceId === null) return;
+  try {
+    await revokeDeviceRelayAccess(entry.apiKey, deviceId);
+  } catch (error) {
+    process.stderr.write(
+      `[settings] Failed to revoke this computer's relay access during ${reason}: ${formatErrorMessage(error)}\n`,
+    );
+  }
+}
+
 async function bestEffortRevokeOAuthDesktopKey(
   entry: CanopyCloudAccountEntry | null,
   reason: string,
+  relayDeviceId: string | null = null,
 ): Promise<void> {
   if (entry?.credentialSource !== 'oauth_desktop') {
     return;
   }
 
   try {
-    await revokeCurrentOAuthDesktopKey(entry.apiKey);
+    await revokeCurrentOAuthDesktopKey(entry.apiKey, relayDeviceId);
   } catch (error) {
     process.stderr.write(
       `[settings] Failed to revoke ${CLOUD_DISPLAY_NAME} OAuth key during ${reason}: ${formatErrorMessage(error)}\n`,
@@ -1468,15 +1623,47 @@ export async function disconnectCanopyCloudAccount(): Promise<CanopyCloudAccount
   // The guard and local deletion are one account-store operation. Guest minting
   // uses the same lock, so a guest committed while disconnect is queued cannot
   // be deleted after this check.
-  const clearResult = await clearCanopyCloudAccountUnlessGuest((persist) =>
-    getSharedContainerReconciliationService().withReplicaPurgeFence(persist),
+  // The relay identity read and the local teardown run under the account lock,
+  // so a sign-in's save waits and its policies always apply after them. The
+  // revocations below use only the cleared account's key, which the teardown
+  // doesn't touch. Safe under the lock: appliers only read the account and
+  // never take the account lock.
+  let relayDeviceId: string | null = null;
+  const clearResult = await clearCanopyCloudAccountUnlessGuest(
+    async (persist) => {
+      await getSharedContainerReconciliationService().withReplicaPurgeFence(
+        persist,
+      );
+      relayDeviceId = await readSavedRelayDeviceId('disconnect');
+      await applyLocalCloudIdentityTeardown(`${CLOUD_DISPLAY_NAME} disconnect`);
+    },
   );
   if (clearResult.status === 'guest-protected') {
     return toPublicCanopyCloudAccountState(clearResult.account);
   }
   const previousAccount = clearResult.previousAccount;
-  await bestEffortRevokeOAuthDesktopKey(previousAccount, 'disconnect');
-  await applyLocalCloudIdentityTeardown(`${CLOUD_DISPLAY_NAME} disconnect`);
+  // An OAuth key and this computer's relay device are revoked in one request,
+  // so the key can't mint a relay token after the cutoff (CAN-7468). Other
+  // keys survive sign-out, so the device is revoked on its own. Relay token
+  // mints wait for it, so a sign-in meanwhile isn't cut off; tracked after
+  // the account lock is released. With no account, nothing is revoked.
+  if (previousAccount !== null)
+    await trackSignOutRevocation(
+      previousAccount.credentialSource === 'oauth_desktop'
+        ? bestEffortRevokeOAuthDesktopKey(
+            previousAccount,
+            'disconnect',
+            relayDeviceId,
+          )
+        : bestEffortRevokeRelayDevice(
+            previousAccount,
+            relayDeviceId,
+            'disconnect',
+          ),
+    );
+  // A sign-in completed meanwhile: report that account, not a signed-out one.
+  const replacement = await loadCanopyCloudAccount();
+  if (replacement !== null) return toPublicCanopyCloudAccountState(replacement);
 
   // In guest-mode builds, drop back to an anonymous guest session rather than
   // leaving the app credential-less (which would dead-end AI Credits / UD
@@ -1643,13 +1830,18 @@ async function loadLinearToken(): Promise<string | CredentialReadFailure> {
  */
 interface ModelGatewayCredentialProbe extends ModelGatewayCredentialValidation {
   rejected: boolean;
+  /** The same probe as the typed verdict, so callers never read `error` text. */
+  verdict: CoreIntegrationCredentialValidateResult;
 }
 
 async function probeModelGatewayCredential(
   input: ModelGatewayCredentialInput,
+  signal?: AbortSignal,
 ): Promise<ModelGatewayCredentialProbe> {
   await authorizeModelGatewayCredential(input.organizationId, input.baseUrl);
-  const result = await probeModelGateway(input);
+  // The key leaves only for a caller still waiting.
+  signal?.throwIfAborted();
+  const result = await probeModelGateway({ ...input, signal });
   return {
     valid: result.status === 'connected',
     rejected: result.status === 'unauthorized',
@@ -1663,7 +1855,24 @@ async function probeModelGatewayCredential(
             : result.status === 'unauthorized'
               ? 'The gateway rejected this API key.'
               : 'Unable to reach the AI gateway.',
+    verdict: gatewayVerdict(result.status),
   };
+}
+
+function gatewayVerdict(
+  status: Awaited<ReturnType<typeof probeModelGateway>>['status'],
+): CoreIntegrationCredentialValidateResult {
+  switch (status) {
+    case 'connected':
+      return { valid: true };
+    // The caller knows which input it sent.
+    case 'invalid_url':
+    case 'key_required':
+      return { valid: false, errorKind: 'invalid' };
+    case 'unauthorized':
+    case 'unreachable':
+      return { valid: false, errorKind: status };
+  }
 }
 
 async function validateModelGatewayCredential(
@@ -1671,6 +1880,45 @@ async function validateModelGatewayCredential(
 ): Promise<ModelGatewayCredentialValidation> {
   const { valid, error } = await probeModelGatewayCredential(input);
   return { valid, error };
+}
+
+/**
+ * The gateway kind of `core.integration.credential.validate`, as the desktop
+ * host's port. A secure-storage failure and an authorization refusal are
+ * typed outcomes that carry the error the legacy channel rejects with, and
+ * have no legacy value; any other error is rethrown.
+ */
+export async function probeModelGatewayCredentialOutcome(
+  input: ModelGatewayCredentialInput,
+  signal?: AbortSignal,
+): Promise<{
+  legacy: ModelGatewayCredentialValidation | null;
+  outcome: CredentialProbeOutcome;
+}> {
+  let probe: ModelGatewayCredentialProbe;
+  try {
+    probe = await probeModelGatewayCredential(input, signal);
+  } catch (error) {
+    // The device store also wraps a plain file-read error; that one is internal.
+    if (
+      error instanceof GatewayCredentialStorageUnavailableError &&
+      error.secureStorageFailure
+    )
+      return {
+        legacy: null,
+        outcome: { kind: 'storage-unavailable', cause: error },
+      };
+    if (error instanceof GatewayCredentialAuthorizationUnavailableError)
+      return {
+        legacy: null,
+        outcome: { kind: 'outside-account-policy', cause: error },
+      };
+    throw error;
+  }
+  return {
+    legacy: { valid: probe.valid, error: probe.error },
+    outcome: { kind: 'verdict', verdict: probe.verdict },
+  };
 }
 
 const modelGatewayCredentialSaveQueues = new Map<string, Promise<void>>();
@@ -1757,14 +2005,32 @@ async function observeGatewayConnection(
   });
 }
 
-export async function saveModelGatewayCredentialInOrder(
+interface ModelGatewayCredentialSaveOptions {
+  signal?: AbortSignal;
+  beforeSave?: () => Promise<void>;
+  expectedAccountId?: string;
+}
+
+/**
+ * The gateway key save, for the IPC save and both connects: its typed
+ * internal outcome (`core.integration.modelGatewayCredential.save`, not
+ * registered) beside the legacy value or rejection of the same run. Callers
+ * serialize it per organization.
+ */
+export function saveModelGatewayCredentialInOrder(
   input: ModelGatewayCredentialInput,
-  options: {
-    signal?: AbortSignal;
-    beforeSave?: () => Promise<void>;
-    expectedAccountId?: string;
-  } = {},
-): Promise<ModelGatewayCredentialValidation> {
+  options: ModelGatewayCredentialSaveOptions = {},
+): Promise<ModelGatewayCredentialSaveRun> {
+  return runModelGatewayCredentialSave(input, options.signal, (progress) =>
+    saveModelGatewayCredentialSteps(input, options, progress),
+  );
+}
+
+async function saveModelGatewayCredentialSteps(
+  input: ModelGatewayCredentialInput,
+  options: ModelGatewayCredentialSaveOptions,
+  progress: ModelGatewayCredentialSaveProgress,
+): Promise<ModelGatewayCredentialSaveSettlement> {
   options.signal?.throwIfAborted();
   const authorized = await authorizeModelGatewayCredential(
     input.organizationId,
@@ -1774,7 +2040,7 @@ export async function saveModelGatewayCredentialInOrder(
     options.expectedAccountId !== undefined &&
     authorized.accountId !== options.expectedAccountId
   )
-    throw new Error('Gateway account changed');
+    throw new GatewayCredentialAccountChangedError('Gateway account changed');
   const scope = await readGatewayConnectionScope(input.organizationId);
   const readGeneration = gatewayCredentialSaveGeneration(scope);
   let previous: Awaited<ReturnType<typeof loadModelGatewayCredential>> = null;
@@ -1800,12 +2066,14 @@ export async function saveModelGatewayCredentialInOrder(
     baseUrl: normalizeModelGatewayBaseUrl(input.baseUrl) ?? input.baseUrl,
   };
   if (!input.apiKey.trim()) {
+    progress.writing = true;
     await saveModelGatewayCredential({
       organizationId: input.organizationId,
       apiKey: '',
       expectedAccountId: authorized.accountId,
       baseUrlAtSave: normalizedInput.baseUrl,
     });
+    progress.writing = false;
     advanceGatewayCredentialSaveGeneration(scope);
     await observeGatewayConnection(
       input.organizationId,
@@ -1815,14 +2083,26 @@ export async function saveModelGatewayCredentialInOrder(
       'in_app',
     );
     await afterModelGatewayCredentialChanged(input.organizationId);
-    return { valid: false, error: null };
+    return {
+      result: { organizationId: input.organizationId, action: 'cleared' },
+      legacy: { valid: false, error: null },
+    };
   }
   const probe = await probeModelGatewayCredential(normalizedInput);
   options.signal?.throwIfAborted();
   // A failed replacement never destroys a working key or changes its endpoint.
-  if (!probe.valid) return { valid: false, error: probe.error };
+  if (!probe.verdict.valid)
+    return {
+      result: {
+        organizationId: input.organizationId,
+        action: 'notSaved',
+        validation: probe.verdict,
+      },
+      legacy: { valid: false, error: probe.error },
+    };
   await options.beforeSave?.();
   options.signal?.throwIfAborted();
+  progress.writing = true;
   await saveModelGatewayCredential({
     organizationId: input.organizationId,
     apiKey: input.apiKey,
@@ -1844,6 +2124,7 @@ export async function saveModelGatewayCredentialInOrder(
     // reads; see `probeModelGatewayCredential`.
     lastError: probe.rejected ? (probe.error ?? undefined) : undefined,
   });
+  progress.writing = false;
   advanceGatewayCredentialSaveGeneration(scope);
   if (probe.valid)
     await observeGatewayConnection(
@@ -1860,7 +2141,14 @@ export async function saveModelGatewayCredentialInOrder(
       probe.rejected ? 'authentication' : 'network',
     );
   await afterModelGatewayCredentialChanged(input.organizationId);
-  return { valid: probe.valid, error: probe.error };
+  return {
+    result: {
+      organizationId: input.organizationId,
+      action: 'saved',
+      validation: { valid: true },
+    },
+    legacy: { valid: probe.valid, error: probe.error },
+  };
 }
 
 /**
@@ -2385,11 +2673,15 @@ export async function cancelCanopyCloudOAuthLoginForWindow(): Promise<void> {
   cancelCanopyCloudOAuthLogin();
 }
 
-/** The Settings API key check, shared with App Advisor (CAN-6008). */
-export async function validateCanopyCloudApiKeyForWindow(request: {
-  apiKey?: string;
-}): Promise<CanopyServerStatus> {
-  const status = await validateCanopyCloudApiKey(request);
+/**
+ * The Settings API key check, shared with App Advisor (CAN-6008). Without a
+ * route it dispatches as the desktop main process.
+ */
+export async function validateCanopyCloudApiKeyForWindow(
+  request: { apiKey?: string },
+  route: CredentialValidateRoute = desktopCredentialValidateRoute(),
+): Promise<CanopyServerStatus> {
+  const status = await validateCanopyCloudApiKey(request, route);
   if (status.authenticated) {
     refreshFeatureFlagContextAfterSettingsChange(
       `${CLOUD_DISPLAY_NAME} validation`,
@@ -2615,10 +2907,17 @@ export function registerSettingsHandlers(runtime: {
   registerIpcHandler(
     IPC_CHANNELS.modelGatewayValidateCredential,
     async (
-      _event,
+      event,
       input: ModelGatewayCredentialInput,
     ): Promise<ModelGatewayCredentialValidation> =>
-      validateModelGatewayCredential(input),
+      validateModelGatewayCredentialForIpc(
+        {
+          dispatcher: () => runtime.dispatcher,
+          caller: () => runtime.resolveCaller(event),
+        },
+        input,
+        validateModelGatewayCredential,
+      ),
   );
 
   registerIpcHandler(
@@ -2633,7 +2932,10 @@ export function registerSettingsHandlers(runtime: {
             'model_gateway',
             'api_key',
             undefined,
-            () => saveModelGatewayCredentialInOrder(input),
+            async () =>
+              legacyModelGatewayCredentialSave(
+                await saveModelGatewayCredentialInOrder(input),
+              ),
           );
         } catch (error) {
           const secureStorageFailure = getSecureStorageFailure(error);
@@ -3008,8 +3310,11 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsValidateCanopyCloudApiKey,
-    (_event, request: { apiKey?: string } | undefined) =>
-      validateCanopyCloudApiKeyForWindow(request ?? {}),
+    (event, request: { apiKey?: string } | undefined) =>
+      validateCanopyCloudApiKeyForWindow(request ?? {}, {
+        dispatcher: () => runtime.dispatcher,
+        caller: () => runtime.resolveCaller(event),
+      }),
   );
 
   registerIpcHandler(

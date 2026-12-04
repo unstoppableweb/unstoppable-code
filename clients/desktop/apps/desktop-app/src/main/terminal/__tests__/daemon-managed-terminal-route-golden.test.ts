@@ -261,6 +261,9 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
                 if (mockState.failure) throw mockState.failure;
                 if (operation === 'worker.terminal.create') {
                   const p = WorkerTerminalCreateParamsSchema.parse(raw);
+                  // The daemon refuses a create that names no root (CAN-6924).
+                  if (p.cwdRootId === undefined)
+                    throw new Error('A local terminal names its root');
                   mockState.creates.push(p);
                   const terminal: WorkerTerminalCreateResult = {
                     terminalId: `daemon-${mockState.creates.length}`,

@@ -73,8 +73,12 @@ export function createPairedComputersApi(
   };
 
   return {
-    hold: (deviceId): Promise<PairedComputerHoldResult> =>
-      ipc.invoke(IPC_CHANNELS.remoteControlComputerHold, deviceId),
+    hold: (deviceId, options): Promise<PairedComputerHoldResult> =>
+      ipc.invoke(
+        IPC_CHANNELS.remoteControlComputerHold,
+        deviceId,
+        options?.joinOnly === true,
+      ),
     release: async (holdId): Promise<void> => {
       await ipc.invoke(IPC_CHANNELS.remoteControlComputerRelease, holdId);
     },

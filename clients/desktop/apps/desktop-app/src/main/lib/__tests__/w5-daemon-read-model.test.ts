@@ -65,6 +65,8 @@ import type { W5Resource } from '@canopy/core-runtime/node/w5/commit-log';
 import type { W5DaemonReadWork } from '@canopy/core-runtime/node/w5/daemon-read-model';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as ReadHandlers from '@canopy/core-runtime/node/workspace/core-workspace-read-handlers';
+import type * as ConfigNormalizer from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
+import type * as Hooks from '@canopy/desktop-shared/hooks';
 import type * as RecordImages from '@canopy/core-runtime/node/w5/record-image-repositories';
 import { CORE_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import {
@@ -97,9 +99,16 @@ function readModules(events: W5CommitEventSource): CoreRuntime.RuntimeModule[] {
   const { defineRuntimeModule } = jest.requireActual<typeof CoreRuntime>(
     '@canopy/core-runtime',
   );
+  const { createWorkspaceConfigNormalizer } = jest.requireActual<
+    typeof ConfigNormalizer
+  >('@canopy/core-runtime/node/workspace/workspace-config-normalizer');
   const served = createCoreWorkspaceReads({
     events,
     authorityId: 'w5d1',
+    // The daemon composes the manifest normalizer from desktop-shared's hooks (CAN-8809).
+    normalizer: createWorkspaceConfigNormalizer(
+      jest.requireActual<typeof Hooks>('@canopy/desktop-shared/hooks'),
+    ),
     onWork: (kind) => work.push(kind),
     log: (message, { reason }) => logged.push({ message, reason }),
   });

@@ -110,8 +110,9 @@ export async function listBotChatRows(
     throw new DiscoveryError('not_found', 'Task was not found.');
   const items: BotChatRow[] = [];
 
-  // A custom Bot's home chats; the Orchestrator's home lists only its
-  // Primary, and only while Bots are on and the Primary is named (BOTS-20).
+  // A Bot's home chats: its Primary first, then the chat tabs a person added
+  // beside it (owner decision 2026-12-03). The Orchestrator's home lists
+  // only while Bots are on and the Primary is named (BOTS-20).
   const defaultBotHome =
     bot.kind === 'default' &&
     isBotPrimaryScopeTask(bot.botId, BOT_PRIMARY_SCOPE_ID);
@@ -124,7 +125,6 @@ export async function listBotChatRows(
     for (const tab of snapshot.tabsFile.tabs) {
       if (tab.kind === 'file') continue;
       const row = botChatRow(bot.botId, BOT_PRIMARY_SCOPE_ID, tab, snapshot);
-      if (defaultBotHome && row.role !== 'primary') continue;
       if (matchesChatFilters(action, row)) homeRows.push(row);
     }
     homeRows.sort(

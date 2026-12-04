@@ -1,4 +1,5 @@
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { pairedLoopbackHost } from './web-preview/destination';
 
 const LOCAL_LINK_CHANNELS = new Set<string>([
   IPC_CHANNELS.browserOpenLink,
@@ -30,4 +31,24 @@ export function linkUrlForLocalOpen(
   } catch {
     return null;
   }
+}
+
+/**
+ * The URL to open in a paired computer's preview tab for a link its window
+ * opened (CAN-8744): an http(s) URL naming that computer's loopback, with
+ * `0.0.0.0` and `[::]`, which dev servers print, read as `localhost`.
+ * Null for any other URL, which keeps opening in this computer's browser.
+ */
+export function previewUrlForLink(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname;
+  if (pairedLoopbackHost(host) === null) return null;
+  if (host === '0.0.0.0' || host === '[::]') parsed.hostname = 'localhost';
+  return parsed.toString();
 }

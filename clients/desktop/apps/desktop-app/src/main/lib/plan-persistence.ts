@@ -37,6 +37,7 @@ import {
   type PlanScopeIds,
   type StoredPlan,
 } from '@canopy/core-runtime/node/plans';
+import { readablePlans, toTrackedPlan } from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
@@ -558,49 +559,6 @@ function recordPlanUsageEvent(
   );
 }
 
-/** A stored plan desktop can type; any other plan is left out of reads. */
-function toTrackedPlan(plan: StoredPlan | null): TrackedPlanData | null {
-  return plan && isTrackedPlanData(plan) ? withReadableDiagrams(plan) : null;
-}
-
-/**
- * A diagram's `generatedAt` and `error` as their readers show them: the store
- * never checks either, so a value that isn't a string is left out rather than
- * handed to a view as something else (CAN-4167).
- */
-function withReadableDiagrams(plan: TrackedPlanData): TrackedPlanData {
-  const diagrams = plan.diagrams;
-  if (!diagrams) return plan;
-  let changed = false;
-  const next: PlanDiagramArtifacts = { ...diagrams };
-  for (const key of ['sequence', 'logicDiff', 'dataModelDiff'] as const) {
-    const artifact = next[key];
-    if (!artifact) continue;
-    const { generatedAt, error, ...rest } = artifact;
-    if (
-      (generatedAt === undefined || typeof generatedAt === 'string') &&
-      (error === undefined || typeof error === 'string')
-    )
-      continue;
-    changed = true;
-    Object.assign(next, {
-      [key]: {
-        ...rest,
-        ...(typeof generatedAt === 'string' ? { generatedAt } : {}),
-        ...(typeof error === 'string' ? { error } : {}),
-      },
-    });
-  }
-  return changed ? { ...plan, diagrams: next } : plan;
-}
-
-function readablePlans(plans: readonly StoredPlan[]): TrackedPlanData[] {
-  return plans.flatMap((plan) => {
-    const tracked = toTrackedPlan(plan);
-    return tracked ? [tracked] : [];
-  });
-}
-
 function usageRequest(
   input: { chatId?: string; initiationSource?: string } | undefined,
 ): { chatId?: string; initiationSource?: UsageInitiationSource } {
@@ -828,6 +786,7 @@ export async function updateTrackedPlan(
   request: UpdateTrackedPlanRequest & {
     expectedRevision?: number;
     expectedSource?: TrackedPlanData['source'];
+    expectedReviewStatus?: TrackedPlanData['reviewStatus'];
   },
 ): Promise<TrackedPlanData | null> {
   const plan = await trackedPlanEngine.update({
@@ -836,6 +795,7 @@ export async function updateTrackedPlan(
     planId: request.planId,
     expectedRevision: request.expectedRevision,
     expectedSource: request.expectedSource,
+    expectedReviewStatus: request.expectedReviewStatus,
     proposalRequestId: request.proposalRequestId,
     content: request.content,
     title: request.title,

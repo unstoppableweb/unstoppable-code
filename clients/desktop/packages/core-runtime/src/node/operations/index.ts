@@ -47,3 +47,7 @@ export {
   type LocalWorkerDispatchResult,
 } from './local-worker';
 export { KeyedOutcomes, MAX_KEYED_OUTCOMES } from './keyed-outcomes';
+export {
+  DAEMON_OPERATION_LEDGER_PLATFORMS,
+  operationLedgerPath,
+} from './ledger-path';

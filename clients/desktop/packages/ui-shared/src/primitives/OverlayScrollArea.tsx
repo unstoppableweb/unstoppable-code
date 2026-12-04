@@ -67,6 +67,8 @@ export interface OverlayScrollAreaProps {
     Record<`data-${string}`, string>;
   /** Forwarded ref to the scrollable viewport element. */
   readonly viewportRef?: ForwardedRef<HTMLDivElement>;
+  /** Names the viewport and adds a keyboard tab stop while it overflows. */
+  readonly keyboardScrollLabel?: string;
   readonly contentClassName?: string;
   /**
    * Positioning classes for the scrollbar rail (default `right-0`). Hosts
@@ -149,6 +151,7 @@ export function OverlayScrollArea({
   viewportClassName = '',
   viewportProps,
   viewportRef: forwardedViewportRef,
+  keyboardScrollLabel,
   contentInset = false,
   contentClassName = '',
   railClassName = 'right-0',
@@ -169,6 +172,7 @@ export function OverlayScrollArea({
   const hideTimerRef = useRef<number | null>(null);
   const isRevealedRef = useRef(false);
   const [hasOverflow, setHasOverflow] = useState(false);
+  const focusableViewport = hasOverflow && keyboardScrollLabel !== undefined;
   const [isRevealed, setIsRevealed] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const scrollbarBehavior = useScrollbarBehavior(viewportRef);
@@ -441,9 +445,12 @@ export function OverlayScrollArea({
       onPointerLeave={() => setIsHovered(false)}
     >
       <div
+        role={focusableViewport ? 'region' : undefined}
+        aria-label={focusableViewport ? keyboardScrollLabel : undefined}
+        tabIndex={focusableViewport ? 0 : undefined}
         {...viewportProps}
         ref={attachViewport}
-        className={`scrollbar-hide min-h-0 flex-1 overflow-y-auto${viewportRoleClassName} ${viewportClassName}`}
+        className={`scrollbar-hide min-h-0 flex-1 overflow-y-auto${viewportRoleClassName} ${focusableViewport ? 'focus-ring focus-ring-inset' : ''} ${viewportClassName}`}
         onScroll={(event) => {
           updateRef.current();
           viewportProps?.onScroll?.(event);

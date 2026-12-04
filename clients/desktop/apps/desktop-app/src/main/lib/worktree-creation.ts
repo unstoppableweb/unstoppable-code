@@ -6,6 +6,10 @@ import { runKeyedW5Operation } from './w5-keyed-operation';
 import { isRecord } from './type-guards';
 import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  isWorktreeCreationPreEffectRefusal,
+  worktreeCreationKeyedRequest,
+} from '@canopy/core-runtime/node/worktree/create-orchestration';
 import type {
   CreateWorkspaceWorktreeResponse,
   CreateWorktreeResponse,
@@ -13,11 +17,10 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
-import { validateId, IdentifierValidationError } from './validation';
+import { validateId } from './validation';
 import {
   projectWorktreeCreationSelection,
   refuseWorktreeCreation,
-  WorktreeCreationRefusedError,
   resolveWorktreeCreationSelection,
   type WorktreeBaseSelection,
   type WorktreeBranchSelection,
@@ -320,34 +323,10 @@ export async function createWorktreeFromSelection(
   if (request.workspaceKind === 'multi-repo')
     await assertSharedMultiRepoWorkReady(request.workspaceId);
   if (request.idempotencyKey !== undefined) {
-    const parameters = {
-      workspaceId: options.workspaceId,
-      workspaceKind: request.workspaceKind,
-      branchName: options.branchName,
-      existingBranch: options.existingBranch,
-      existingBranchRepoPaths: options.existingBranchRepoPaths,
-      suggestedBranch: options.suggestedBranch,
-      baseBranch: options.baseBranch,
-      baseBranchIsQualified: options.baseBranchIsQualified,
-      baseWorktreeId: options.baseWorktreeId,
-      baseBranchesByRepo: options.baseBranchesByRepo,
-      includedRepoIds: options.includedRepoIds,
-      sidebarItemGroupId: options.sidebarItemGroupId,
-      allowBaseBranchNetwork: options.allowBaseBranchNetwork,
-      repairWorkspaceRoot: options.repairWorkspaceRoot,
-      restoreClaudeMd: options.restoreClaudeMd,
-      startPostCreateSetup: options.startPostCreateSetup,
-      seedPanelLayoutMode: options.seedPanelLayoutMode,
-      surfaceNeedsRepairInResponse: options.surfaceNeedsRepairInResponse,
-      deferGitSetup: options.deferGitSetup,
-      // Undefined parameters are omitted from the fingerprint, so receipts
-      // of callers that keep the timestamped default are unchanged.
-      defaultBranchNaming: options.defaultBranchNaming,
-      // A retry of one attempt resends its key and claim; a replay returns
-      // the id the first call actually got, including a fallback id.
-      claimedWorktreeId: options.claimedWorktreeId,
-      claimedWorktreeName: options.claimedWorktreeName,
-    };
+    const parameters = worktreeCreationKeyedRequest(
+      options,
+      request.workspaceKind,
+    );
     return runKeyedW5Operation(
       {
         caller:
@@ -356,9 +335,7 @@ export async function createWorktreeFromSelection(
         operation: 'core.worktree.create',
         idempotencyKey: request.idempotencyKey,
         parameters,
-        isPreEffectRefusal: (error) =>
-          error instanceof WorktreeCreationRefusedError ||
-          error instanceof IdentifierValidationError,
+        isPreEffectRefusal: isWorktreeCreationPreEffectRefusal,
         onReplay: request.onKeyedReplay,
       },
       (outcome) =>

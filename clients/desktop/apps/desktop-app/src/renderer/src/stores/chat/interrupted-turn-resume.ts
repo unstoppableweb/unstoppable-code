@@ -13,6 +13,7 @@ import { latestRootUserMessageId } from './latest-root-user-message';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import { chatStoreApi } from './store-ref';
 import {
+  chatBannerKey,
   selectVisibleUsageLimitBanner,
   useAiCreditsBannerStore,
 } from '../aiCreditsBannerStore';
@@ -316,6 +317,10 @@ export async function resumeInterruptedTurn(
   sessionTargets.set(key, { target, userMessageId });
   const requestSession: InterruptedTurnResumeSession = { phase: 'resuming' };
   updateSession(key, () => requestSession);
+  // The notice state this resume answers (CAN-8555 I3): its acceptance
+  // clears only that, never a limit the resumed turn hit meanwhile.
+  const answeredNotice =
+    useAiCreditsBannerStore.getState().usageLimitByChat[chatBannerKey(target)];
   let accepted = false;
   try {
     const response = await window.api.resumeUsageLimitedChats({
@@ -347,7 +352,7 @@ export async function resumeInterruptedTurn(
     return;
   if (accepted) {
     updateSession(key, () => ({ phase: 'accepted' }));
-    clearResumedChatUsageLimitBanner(target);
+    clearResumedChatUsageLimitBanner(target, answeredNotice);
     return;
   }
   updateSession(key, () => ({ error: INTERRUPTED_TURN_RESUME_FAILED_MESSAGE }));

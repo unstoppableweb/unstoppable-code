@@ -30,14 +30,14 @@ import {
   encodeDeltaJournalFrame,
   type DeltaJournalTranscriptEffect,
 } from '../lib/chat-delta-journal/format';
-import * as journalReader from '../lib/chat-delta-journal/replay';
+import * as journalReader from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/replay';
 import { readDeltaJournal } from '../lib/chat-delta-journal/replay';
 import {
   ChatDeltaJournalWriter,
   promoteToDeltaJournal,
   type DeltaJournalBoundary,
 } from '../lib/chat-delta-journal/writer';
-import * as writerModule from '../lib/chat-delta-journal/writer';
+import * as writerModule from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import { ChatStateV2Repository } from '../services/chat-state-v2-repository';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
@@ -373,7 +373,10 @@ function boundaryNamesFromSource(source: string): string[] {
 describe('the seam is covered', () => {
   it('classifies every DeltaJournalBoundary in the writer, once', async () => {
     const source = await readFile(
-      join(__dirname, '..', 'lib', 'chat-delta-journal', 'writer.ts'),
+      join(
+        __dirname,
+        '../../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer.ts',
+      ),
       'utf8',
     );
     const declared = boundaryNamesFromSource(source);

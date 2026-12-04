@@ -195,8 +195,8 @@ it('with the daemon port selected, nothing read and the daemon down, a theme or 
   };
   const route: PreferencesDocumentRoute = {
     clientInstanceId: 'electron-main-preferences',
+    session: () => null,
     get: down('get'),
-    legacyClientLocal: down('legacyClientLocal'),
     update: down('update'),
     ownerUpdate: down('ownerUpdate'),
     acknowledgeLoadError: down('acknowledgeLoadError'),
@@ -250,8 +250,10 @@ it("a daemon read landing during a cold client-only save never makes that save's
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
+  const session = {};
   const route: PreferencesDocumentRoute = {
     clientInstanceId: 'electron-main-preferences',
+    session: () => session,
     get: async () => {
       await held;
       return {
@@ -259,9 +261,9 @@ it("a daemon read landing during a cold client-only save never makes that save's
         value: { keepSystemAwakeWhileAgentsActive: false },
         enforcedPaths: [],
         loadError: null,
+        legacyClientLocal: { kind: 'missing' },
       };
     },
-    legacyClientLocal: () => Promise.resolve({ kind: 'missing' }),
     update: () => Promise.reject(new Error('no write is sent')),
     ownerUpdate: () => Promise.reject(new Error('no write is sent')),
     acknowledgeLoadError: () => Promise.resolve(undefined),
@@ -299,6 +301,7 @@ it("a daemon read landing during a cold client-only save never makes that save's
         value: { keepSystemAwakeWhileAgentsActive: false },
         enforcedPaths: [],
         loadError: null,
+        legacyClientLocal: { kind: 'missing' },
       };
     },
   });

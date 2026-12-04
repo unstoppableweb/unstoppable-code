@@ -19,6 +19,7 @@ export {
   createStoredPipelineDefinitionPort,
   createStoredPipelineDefinitionWriter,
   type StoredPipelineDefinitionPortOptions,
+  type StoredPipelineDefinitionWriter,
 } from './definition-sources';
 export {
   createPipelineLocalMetadataStore,

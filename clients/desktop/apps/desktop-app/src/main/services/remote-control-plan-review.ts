@@ -22,13 +22,17 @@ export interface PlanReviewProjectionTab {
  * review and every id the approval must echo. Fails closed: a missing source
  * is never read as Claude (unlike the renderer's fallback), a Codex proposal
  * the renderer hasn't linked to a tracked plan stays hidden until it does,
- * and Cursor and Antigravity stay unprojected.
+ * and Cursor and Antigravity stay unprojected. So does a proposal whose
+ * revision isn't saved yet (`revisionPending`, CAN-8890): the chat would
+ * still name the previous revision.
  */
 export function projectRemoteControlPlanReview(
   surface: string,
   tab: PlanReviewProjectionTab,
+  revisionPending = false,
 ): RemoteControlChatPlanReview | null {
-  if (surface !== 'worktree' || tab.planMode !== true) return null;
+  if (surface !== 'worktree' || tab.planMode !== true || revisionPending)
+    return null;
   const source = tab.pendingPlanExit?.source;
   if (!isRemoteControlPlanReviewSource(source)) return null;
   if (tab.trackedPlanSource !== source) return null;

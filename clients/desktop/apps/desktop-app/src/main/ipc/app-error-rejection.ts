@@ -4,6 +4,7 @@ import { W5RecordOverloadedError } from '@canopy/core-runtime/node/w5/file-store
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
+import { PAIRED_SESSION_REFRESH_RESOURCE } from '@canopy/protocol/remote-control';
 import {
   AppErrorDetailSchema,
   AppErrorSchema,
@@ -158,17 +159,23 @@ function backgroundServiceRefusal(
 /**
  * A paired computer's advice on a failed call (CAN-8603): status and retry
  * only. Its code and effects never cross, so effects read as unknown, and
- * `after_refresh` advice, sent without its resource, fails validation and is
- * dropped. A miss proves nothing.
+ * `after_refresh` advice, sent without its resource, names the paired
+ * session's (CAN-8569 part 3b-1). A miss proves nothing.
  */
 function remoteOperationFailure(
   thrown: unknown,
 ): IpcOperationFailure | undefined {
   if (!(thrown instanceof RpcRemoteError) || !thrown.operationFailure)
     return undefined;
+  const { status, retry } = thrown.operationFailure;
   const parsed = IpcOperationFailureSchema.safeParse({
-    status: thrown.operationFailure.status,
-    retry: thrown.operationFailure.retry,
+    status,
+    // The session never carries the host's resource: a refresh rereads what
+    // this window shows from that computer (CAN-8569 part 3b-1).
+    retry:
+      retry.kind === 'after_refresh'
+        ? { ...retry, resource: PAIRED_SESSION_REFRESH_RESOURCE }
+        : retry,
     effects: 'unknown',
   });
   return parsed.success ? parsed.data : undefined;

@@ -38,10 +38,12 @@ interface ModelFake {
   state: ModelState;
   received: number;
   installs: number;
+  readonly sizeBytes: number;
 }
 
 interface ModelStatusFake {
   readonly state: ModelState;
+  readonly model: { sizeBytes: number } | null;
   readonly progress: { receivedBytes: number; totalBytes: number } | null;
   readonly failure: { message: string } | null;
 }
@@ -74,9 +76,11 @@ interface Harness {
 function modelApi(model: ModelFake): ModelApiFake {
   const status = (): ModelStatusFake => ({
     state: model.state,
+    model:
+      model.state === 'unsupported' ? null : { sizeBytes: model.sizeBytes },
     progress:
       model.state === 'downloading'
-        ? { receivedBytes: model.received, totalBytes: 100 }
+        ? { receivedBytes: model.received, totalBytes: model.sizeBytes }
         : null,
     failure: model.state === 'failed' ? { message: 'Network lost.' } : null,
   });
@@ -106,11 +110,13 @@ function harness(
     state: options.recognition ?? 'installed',
     received: 0,
     installs: 0,
+    sizeBytes: 300,
   };
   const voices: ModelFake = {
     state: options.voices ?? 'installed',
     received: 0,
     installs: 0,
+    sizeBytes: 100,
   };
   const calls: {
     op: string;
@@ -123,7 +129,7 @@ function harness(
   const media: { disposed: boolean }[] = [];
   const timers: { callback: () => void; ms: number }[] = [];
   const capabilities: VoiceCallCapabilities = {
-    version: 1,
+    version: 2,
     available: true,
     iceServers: [],
     relayOnly: false,
@@ -218,7 +224,7 @@ function composer(target: VoiceChatTarget | null): VoiceModeComposer {
 }
 
 describe('desktop voice mode (CAN-8468)', () => {
-  it('downloads what is missing with progress in the composer, then starts voice mode in its chat', async () => {
+  it('downloads what is missing with one progress across both models, then starts voice mode in its chat', async () => {
     const h = harness({ recognition: 'notInstalled', voices: 'notInstalled' });
     h.voiceMode.start(composer(CHAT_A));
     expect(h.voiceMode.snapshot()).toMatchObject({
@@ -228,16 +234,24 @@ describe('desktop voice mode (CAN-8468)', () => {
     await flush();
     expect(h.recognition.installs).toBe(1);
 
-    h.recognition.received = 40;
+    // One percent covers both downloads: 120 of the 400 bytes.
+    h.recognition.received = 120;
     await h.tick();
     expect(h.voiceMode.snapshot()).toMatchObject({
       phase: 'preparing',
-      percent: 40,
+      percent: 30,
     });
     h.recognition.state = 'installed';
     await h.tick();
-    // The voices follow, then the call starts in this composer's chat.
+    // The voices follow and carry on from there instead of starting over.
     expect(h.voices.installs).toBe(1);
+    h.voices.received = 60;
+    await h.tick();
+    expect(h.voiceMode.snapshot()).toMatchObject({
+      phase: 'preparing',
+      percent: 90,
+    });
+    // Then the call starts in this composer's chat.
     h.voices.state = 'installed';
     await h.tick();
     expect(h.calls).toEqual([

@@ -97,6 +97,21 @@ export function useWorktreeChatSelection(): WorktreeSelection | null {
   );
 }
 
+/**
+ * The interface mode a chat's composer works from. A paired computer's chat
+ * keeps that computer's own; this computer's Claude Code setting doesn't
+ * change it (CAN-8569).
+ */
+export function composerInterfaceMode(
+  projectId: string,
+  mode: ChatInterfaceMode | undefined,
+  claudeTuiChatsEnabled: boolean,
+): ChatInterfaceMode {
+  return isPairedComputerId(projectId)
+    ? (mode ?? 'canopy')
+    : getEffectiveClaudeChatInterfaceMode(mode, claudeTuiChatsEnabled);
+}
+
 /** Interface-mode context for one (non-file) chat tab. */
 export interface WorktreeChatInterfaceContext {
   chatId: string;
@@ -257,7 +272,8 @@ export function useWorktreeChatTabSurfaceState(
           includeActiveAgentStep: true,
           lastActivityAt: runtime?.lastActivityAt,
         }),
-        interfaceMode: getEffectiveClaudeChatInterfaceMode(
+        interfaceMode: composerInterfaceMode(
+          chatTarget?.projectId ?? '',
           tab.interfaceMode,
           claudeTuiChatsEnabled,
         ),

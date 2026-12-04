@@ -207,6 +207,11 @@ export const PlanUpdateParamsSchema = z.strictObject({
   expectedRevision: z.number().int().min(1).optional(),
   /** With it, a write against a plan from another source is refused as a revision conflict. */
   expectedSource: PlanSourceSchema.optional(),
+  /**
+   * With it, a write against a plan in another review status is refused as a
+   * revision conflict: a remote approval binds the review it read (CAN-8678).
+   */
+  expectedReviewStatus: PlanReviewStatusSchema.optional(),
   proposalRequestId: id.optional(),
   content: z.string().optional(),
   title: z.string().min(1).max(512).optional(),

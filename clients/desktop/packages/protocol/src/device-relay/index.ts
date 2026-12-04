@@ -126,6 +126,60 @@ export type DeviceRelayTokenRequest = z.infer<
   typeof DeviceRelayTokenRequestSchema
 >;
 
+/** A token's mint time: its expiry minus the fixed token lifetime. */
+export function deviceRelayTokenMintedAt(
+  claims: Pick<DeviceRelayTokenClaims, 'expiresAt'>,
+): number {
+  return claims.expiresAt - DEVICE_RELAY_TOKEN_TTL_MS;
+}
+
+/**
+ * Revoking one device's relay tokens (CAN-7468): every token for the account
+ * and device minted at or before the revocation is refused and its open
+ * connections are closed. The idempotency key makes a retry a no-op.
+ */
+export const DeviceRelayRevokeRequestSchema = z.object({
+  deviceId: z.string().regex(DEVICE_ID_PATTERN),
+  idempotencyKey: z.string().uuid(),
+});
+export type DeviceRelayRevokeRequest = z.infer<
+  typeof DeviceRelayRevokeRequestSchema
+>;
+
+/**
+ * Optional body of the desktop's current-key revoke: the computer's relay
+ * device, whose cutoff is recorded with the key's deletion (CAN-7468).
+ */
+export const DesktopKeyRevokeRequestSchema = z.object({
+  relayDeviceId: z.string().regex(DEVICE_ID_PATTERN),
+});
+
+/** Revocations in one page of the relay's pull; bounds each pulled body. */
+export const DEVICE_RELAY_REVOCATIONS_PAGE_SIZE = 1000;
+/** Query parameter naming the id after which a page starts. */
+export const DEVICE_RELAY_REVOCATIONS_AFTER_PARAM = 'after';
+
+/**
+ * One page of the web app's revoked-token list, pulled by the relay in id
+ * order. `nextAfter` is the cursor for the next page, or null at the end.
+ */
+export const DeviceRelayRevocationsResponseSchema = z.object({
+  revocations: z
+    .array(
+      z.object({
+        userId: z.string().min(1).max(256),
+        deviceId: z.string().regex(DEVICE_ID_PATTERN),
+        /** Milliseconds since the epoch. */
+        revokedAt: z.number().int().nonnegative(),
+      }),
+    )
+    .max(DEVICE_RELAY_REVOCATIONS_PAGE_SIZE),
+  nextAfter: z.number().int().nonnegative().nullable(),
+});
+export type DeviceRelayRevocationsResponse = z.infer<
+  typeof DeviceRelayRevocationsResponseSchema
+>;
+
 export const DEVICE_RELAY_TOKEN_ERROR_CODES = [
   'unauthorized',
   'personal_account_required',
@@ -135,6 +189,8 @@ export const DEVICE_RELAY_TOKEN_ERROR_CODES = [
   'origin_mismatch',
   'entitlement_denied',
   'entitlement_unavailable',
+  /** Too many requests for one account at once (CAN-7468); retry shortly. */
+  'busy',
 ] as const;
 export type DeviceRelayTokenErrorCode =
   (typeof DEVICE_RELAY_TOKEN_ERROR_CODES)[number];

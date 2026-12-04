@@ -1257,7 +1257,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'navigation.open_chat_turn',
       category: 'navigation',
       summary:
-        'Open a chat and focus one user-authored turn by its message id.',
+        'Open a chat, and focus one user-authored turn when its message id is given.',
       fields: [
         field('projectId', 'string', true, 'Owning project or workspace id.'),
         field(
@@ -1270,8 +1270,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         field(
           'userMessageId',
           'string',
-          true,
-          'Target user-message id within the chat transcript.',
+          false,
+          'Target user-message id within the chat transcript. Omit to open the chat without focusing a turn.',
         ),
       ],
       example: {

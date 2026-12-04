@@ -186,6 +186,13 @@ const SELECT_RECOMMENDED: WorkspacePluginsUserChange = {
   optOutKeys: [],
   clearOptOutKeys: [],
 };
+// Needs you's Use here (CAN-8460): one personal account, only if none is.
+const ADD_ACCOUNT: WorkspacePluginsUserChange = {
+  kind: 'addMcpAccount',
+  ref: { serverId: 'tracker', configId: 'work' },
+  replaceConfigIds: [],
+  onlyIfNoneSelected: true,
+};
 
 /** Every barrier a test opened or not, opened after it so a failure cannot hang. */
 let barriers: Array<() => void> = [];
@@ -258,7 +265,9 @@ function update(
     source:
       change.kind === 'setDefaults'
         ? 'project_settings'
-        : 'recommended_plugins',
+        : change.kind === 'addMcpAccount'
+          ? 'recommended_connectors'
+          : 'recommended_plugins',
     idempotencyKey,
   });
 }
@@ -582,6 +591,7 @@ describe.each(['single-repo', 'cowork'] as const)('%s deletion', (kind) => {
     ['setDefaults', 'shared_container_fork', SET_NEW],
     ['setDefaults', 'org-member-multi-repo-create', SET_NEW],
     ['selectRecommended', 'multi_repo_workspace_delete', SELECT_RECOMMENDED],
+    ['addMcpAccount', 'multi_repo_workspace_delete', ADD_ACCOUNT],
   ])(
     'a %s same-key replay between the removal and the deletion refresh (source %s) repeats nothing: the deletion advances the revision once',
     async (_name, source, change) => {
@@ -620,6 +630,164 @@ describe.each(['single-repo', 'cowork'] as const)('%s deletion', (kind) => {
       expect(survivor?.revision).toBeLessThan(revision());
     },
   );
+
+  it('a guarded account add rechecks in the write queue: of two queued adds one writes, the other skips and replays its skip', async () => {
+    await seed();
+    const home: WorkspacePluginsUserChange = {
+      ...ADD_ACCOUNT,
+      ref: { serverId: 'tracker', configId: 'home' },
+    };
+    const outcomes = await Promise.all([
+      update(ADD_ACCOUNT, 'add-work'),
+      update(home, 'add-home'),
+    ]);
+    expect(outcomes.map((outcome) => outcome.written).sort()).toEqual([
+      false,
+      true,
+    ]);
+    const skipped = outcomes.find((outcome) => !outcome.written);
+    expect(skipped?.skipped).toBe('alreadySelected');
+    const { defaultPluginSelections } =
+      await readProjectPluginDefaults(workspaceId);
+    expect(
+      (defaultPluginSelections?.mcpServerRefs ?? []).filter(
+        (ref) => ref.serverId === 'tracker',
+      ),
+    ).toHaveLength(1);
+    // The skip is the key's decision: a replay returns it and writes nothing.
+    const commits = jest.spyOn(host, 'commit');
+    const skippedKey = outcomes[0]?.written ? 'add-home' : 'add-work';
+    const skippedChange = skippedKey === 'add-home' ? home : ADD_ACCOUNT;
+    await expect(update(skippedChange, skippedKey)).resolves.toEqual(skipped);
+    expect(commits).not.toHaveBeenCalled();
+  });
+
+  it('a guarded account add leaves a workspace no longer bound to the expected organization project', async () => {
+    await seed();
+    // The fixture workspace is Personal: no organization owner.
+    const moved = await update(
+      {
+        ...ADD_ACCOUNT,
+        expectedOwner: { organizationId: 'org-1', projectId: 'p-1' },
+      },
+      freshKey(),
+    );
+    expect(moved).toMatchObject({ written: false, skipped: 'ownerChanged' });
+    const { defaultPluginSelections } =
+      await readProjectPluginDefaults(workspaceId);
+    expect(
+      (defaultPluginSelections?.mcpServerRefs ?? []).filter(
+        (ref) => ref.serverId === 'tracker',
+      ),
+    ).toEqual([]);
+  });
+
+  it('a guarded account add never adds beside an unresolved legacy account ref', async () => {
+    // A legacy `account:<connectionId>` ref the read couldn't resolve (no
+    // account inventory here) may be one of their accounts of this server.
+    await updateWorkspaceConfig(workspaceId, (config): void => {
+      config.defaultPluginSelections = {
+        ...OLD,
+        mcpServerRefs: [{ serverId: 'account:conn-1', configId: 'default' }],
+      };
+    });
+    const outcome = await update(ADD_ACCOUNT, freshKey());
+    expect(outcome).toMatchObject({
+      written: false,
+      skipped: 'unresolvedSelection',
+    });
+    const { defaultPluginSelections } =
+      await readProjectPluginDefaults(workspaceId);
+    expect(
+      (defaultPluginSelections?.mcpServerRefs ?? []).filter(
+        (ref) => ref.serverId === 'tracker',
+      ),
+    ).toEqual([]);
+  });
+
+  it('a guarded account add keeps every other field of the stored selections', async () => {
+    await updateWorkspaceConfig(workspaceId, (config): void => {
+      config.defaultPluginSelections = {
+        ...OLD,
+        unresolvedCapabilities: [
+          {
+            kind: 'skill',
+            sourceId: 'marketplace:s',
+            catalogId: 'kept',
+            name: 'Kept',
+          },
+        ],
+      };
+    });
+    const added = await update(ADD_ACCOUNT, freshKey());
+    expect(added).toMatchObject({ written: true });
+    const { config } =
+      await workspacePersistence.readWorkspaceConfigDetailed(workspaceId);
+    expect(config.defaultPluginSelections?.unresolvedCapabilities).toEqual([
+      {
+        kind: 'skill',
+        sourceId: 'marketplace:s',
+        catalogId: 'kept',
+        name: 'Kept',
+      },
+    ]);
+  });
+
+  it('a write that commits against its own read refuses a manifest changed after that read instead of overwriting it', async () => {
+    await seed();
+    const configPath = getWorkspaceConfigPath(workspaceId);
+    await expect(
+      updateWorkspaceConfig(
+        workspaceId,
+        (config): void => {
+          // Another writer (the daemon) lands its edit after this read.
+          writeFileSync(
+            configPath,
+            JSON.stringify({ ...config, alwaysShow: true }, null, 2),
+          );
+          config.defaultPluginSelections = NEW;
+        },
+        { commitAgainstRead: true },
+      ),
+    ).rejects.toThrow();
+    const { config } =
+      await workspacePersistence.readWorkspaceConfigDetailed(workspaceId);
+    expect(config.alwaysShow).toBe(true);
+    expect(layerName(config.defaultPluginSelections)).toBe(layerName(OLD));
+    // A change that leaves the file as that earlier read had it is no
+    // unchanged success either: the newer file is not what it read.
+    await expect(
+      updateWorkspaceConfig(
+        workspaceId,
+        (current): void => {
+          writeFileSync(
+            configPath,
+            JSON.stringify({ ...current, alwaysShow: false }, null, 2),
+          );
+        },
+        { commitAgainstRead: true },
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("a guarded account add counts only the person's accounts, keeping an organization's connection", async () => {
+    const owner = { type: 'organization' as const, organizationId: 'o' };
+    await updateWorkspaceConfig(workspaceId, (config): void => {
+      config.defaultPluginSelections = {
+        ...OLD,
+        mcpServerRefs: [{ serverId: 'tracker', configId: 'work', owner }],
+      };
+    });
+    const added = await update(ADD_ACCOUNT, freshKey());
+    expect(added).toMatchObject({ written: true });
+    expect(added.skipped).toBeUndefined();
+    const { defaultPluginSelections } =
+      await readProjectPluginDefaults(workspaceId);
+    expect(defaultPluginSelections?.mcpServerRefs).toEqual([
+      { serverId: 'tracker', configId: 'work', owner },
+      { serverId: 'tracker', configId: 'work' },
+    ]);
+  });
 
   it('a same-key replay in the gap with no session since the save advances nothing; the deletion advances once', async () => {
     await seed();
@@ -1024,6 +1192,7 @@ describe.each(['single-repo', 'cowork'] as const)('%s deletion', (kind) => {
   it.each<[string, WorkspacePluginsUserChange]>([
     ['setDefaults', SET_NEW],
     ['selectRecommended', SELECT_RECOMMENDED],
+    ['addMcpAccount', ADD_ACCOUNT],
   ])(
     'B4 %s: a session read in flight across a layer change, then a lost response owed at the new revision, then a same-key replay in the gap advances nothing; the deletion advances once',
     async (_name, change) => {

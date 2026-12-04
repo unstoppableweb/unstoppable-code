@@ -1,4 +1,5 @@
-import { resolve, join } from 'node:path';
+import { resolve, win32 } from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 import { realpath } from 'node:fs/promises';
 import {
@@ -8,21 +9,77 @@ import {
 } from '@canopy/core-platform/w5-root-presence';
 
 import { W5HostCohortRefusedError } from './w5-host-cohort';
-import { getBundledBinDir } from '../pipelines/config-paths';
+
+export interface W5RootPresenceWindowsHost {
+  readonly windowsProcessPath: string;
+  readonly ownedChildPath: string;
+}
 
 const readOnlyRoots = new Set<string>();
 const roots = new Map<string, Promise<W5RootPresence>>();
+let configuredWindowsHost: W5RootPresenceWindowsHost | undefined;
 
-async function inspectSelf(): Promise<PlatformProcessInspection> {
+function isQualifiedWindowsDrivePath(value: string): boolean {
+  return (
+    /^[A-Za-z]:\\/.test(value) &&
+    !Array.from(value).some((character) => character.charCodeAt(0) < 32) &&
+    win32.normalize(value) === value
+  );
+}
+
+/**
+ * Write-once Windows helper and owned-child addon host configuration for W5
+ * root presence. Rejects empty, relative, unnormalized, or UNC paths and
+ * survives `leaveW5RootPresenceSync()`.
+ */
+export function configureW5RootPresenceWindowsHost(
+  host: W5RootPresenceWindowsHost,
+): void {
+  if (
+    !isQualifiedWindowsDrivePath(host.windowsProcessPath) ||
+    !isQualifiedWindowsDrivePath(host.ownedChildPath)
+  ) {
+    throw new Error(
+      'W5 root presence Windows host requires normalized local drive paths.',
+    );
+  }
+  if (configuredWindowsHost !== undefined) {
+    if (
+      configuredWindowsHost.windowsProcessPath === host.windowsProcessPath &&
+      configuredWindowsHost.ownedChildPath === host.ownedChildPath
+    )
+      return;
+    throw new Error(
+      'W5 root presence Windows host is already configured with different paths.',
+    );
+  }
+  configuredWindowsHost = Object.freeze({
+    windowsProcessPath: host.windowsProcessPath,
+    ownedChildPath: host.ownedChildPath,
+  });
+}
+
+function captureConfiguredWindowsHost(): W5RootPresenceWindowsHost | undefined {
+  const snapshot = configuredWindowsHost;
+  if (hostOperatingSystem() === 'win32' && snapshot === undefined) {
+    throw new Error('W5 root presence Windows host paths are not configured.');
+  }
+  return snapshot;
+}
+
+async function inspectSelf(
+  windowsHostConfig: W5RootPresenceWindowsHost | undefined,
+): Promise<PlatformProcessInspection> {
   const platform = await import('@canopy/core-platform');
   const os = platform.hostPlatformOperatingSystem();
+  if (os === 'win32' && windowsHostConfig === undefined) {
+    throw new Error('W5 root presence Windows host paths are not configured.');
+  }
   const host =
-    os === 'win32'
+    os === 'win32' && windowsHostConfig !== undefined
       ? {
-          windowsProcessPath: join(
-            getBundledBinDir(),
-            platform.WINDOWS_PROCESS_FILE,
-          ),
+          windowsProcessPath: windowsHostConfig.windowsProcessPath,
+          ownedChildPath: windowsHostConfig.ownedChildPath,
         }
       : {};
   return platform
@@ -44,6 +101,7 @@ const registering = new Set<Promise<unknown>>();
 async function registerJoin(
   dataRoot: string,
   kind: string,
+  windowsHostConfig: W5RootPresenceWindowsHost | undefined,
 ): Promise<{
   readonly root: string;
   readonly pending: Promise<W5RootPresence>;
@@ -53,7 +111,9 @@ async function registerJoin(
     throw new W5HostCohortRefusedError('cohort-unavailable');
   let pending = roots.get(root);
   if (!pending) {
-    pending = acquireW5RootPresence(root, 'host', kind, inspectSelf);
+    pending = acquireW5RootPresence(root, 'host', kind, () =>
+      inspectSelf(windowsHostConfig),
+    );
     roots.set(root, pending);
   }
   return { root, pending };
@@ -64,9 +124,10 @@ export async function joinW5RootPresence(
   dataRoot: string,
   kind: string,
 ): Promise<void> {
+  const windowsHostConfig = captureConfiguredWindowsHost();
   if (readOnlyRoots.has(resolve(dataRoot)))
     throw new W5HostCohortRefusedError('cohort-unavailable');
-  const registration = registerJoin(dataRoot, kind);
+  const registration = registerJoin(dataRoot, kind, windowsHostConfig);
   registering.add(registration);
   let root: string;
   let pending: Promise<W5RootPresence>;
@@ -127,6 +188,7 @@ export function leaveW5RootPresenceSync(): void {
 
 /** Atomic-writer backstop reacquires after each natural CLI drain. */
 export async function ensureW5RootPresence(): Promise<void> {
+  captureConfiguredWindowsHost();
   const { getCanopyDataDir } = await import('../canopy-paths');
   await joinW5RootPresence(getCanopyDataDir(), 'lazy-writer');
 }

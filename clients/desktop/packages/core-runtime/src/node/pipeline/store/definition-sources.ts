@@ -2,6 +2,7 @@ import type {
   PipelineIndexEntry,
   PipelineInfo,
 } from '@canopy/protocol/pipelines';
+import type { PipelineDefinitionRemoteLink } from '@canopy/protocol/canopy-core';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import {
   PipelineDefinitionSourceError,
@@ -140,7 +141,7 @@ function storedRevision(
   store: PipelineDefinitionStore,
   definitionId: string,
   expectedRevision: number | null,
-  verb: 'update' | 'delete',
+  verb: 'update' | 'delete' | 'link',
 ): number {
   const stored = store.readStoredPipelineRevision(definitionId);
   if (stored === null)
@@ -177,8 +178,10 @@ function refusalError(
       undefined,
       { namespaceId: 'pipeline_definitions', owner: result.owner ?? null },
     );
+  // A create id another definition holds is a conflict to refresh, not a
+  // source to retry.
   const code =
-    result.reason === 'revision_conflict'
+    result.reason === 'revision_conflict' || result.reason === 'exists'
       ? 'core.pipeline.revisionConflict'
       : result.reason === 'not_found'
         ? 'core.pipeline.definitionNotFound'
@@ -188,6 +191,15 @@ function refusalError(
   return new PipelineDefinitionSourceError(code, result.message, result);
 }
 
+/** The store's writer, which always keeps share links. */
+export type StoredPipelineDefinitionWriter = PipelineDefinitionWritePort &
+  Required<
+    Pick<
+      PipelineDefinitionWritePort,
+      'setRemoteLink' | 'clearRemoteLinks' | 'remoteLinks'
+    >
+  >;
+
 /**
  * Writes the user definitions of the local pipeline store, which stays their
  * writer. Each expected revision is checked under the cross-process writer
@@ -196,7 +208,7 @@ function refusalError(
 export function createStoredPipelineDefinitionWriter(
   store: PipelineDefinitionStore,
   options: StoredPipelineDefinitionPortOptions = {},
-): PipelineDefinitionWritePort {
+): StoredPipelineDefinitionWriter {
   return {
     upsert: (write): Promise<PipelineDefinitionSourceDocument> => {
       try {
@@ -282,9 +294,16 @@ export function createStoredPipelineDefinitionWriter(
     revision: (definitionId): Promise<number | null> => {
       try {
         const stored = store.readStoredPipelineRevision(definitionId);
-        return Promise.resolve(
-          stored?.source === 'user' ? stored.revision : null,
-        );
+        if (stored?.source === 'user') return Promise.resolve(stored.revision);
+        // An index that can't be read is not one without the definition.
+        const status = store.readStoredPipelineIndexStatus();
+        if (status === 'unreadable' || status === 'newer')
+          throw refusalError({
+            ok: false,
+            reason: status === 'newer' ? 'index_newer' : 'index_unreadable',
+            message: 'The workflow list cannot be read.',
+          });
+        return Promise.resolve(null);
       } catch (error) {
         return Promise.reject(asError(error));
       }
@@ -297,6 +316,38 @@ export function createStoredPipelineDefinitionWriter(
         });
         if (!deleted.ok) throw refusalError(deleted);
         return Promise.resolve(deleted.value.revision);
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    setRemoteLink: (definitionId, remote): Promise<void> => {
+      try {
+        storedRevision(store, definitionId, null, 'link');
+        // A link is never replaced by an older one, so a resend whose replay
+        // receipt was lost can't put back a link a later share replaced.
+        const linked = store.setStoredPipelineRemoteLink(definitionId, remote);
+        if (!linked.ok) throw refusalError(linked);
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    clearRemoteLinks: (remoteId): Promise<number> => {
+      try {
+        const cleared = store.clearStoredPipelineRemoteLinks(remoteId);
+        if (!cleared.ok) throw refusalError(cleared);
+        return Promise.resolve(cleared.value);
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    remoteLinks: (): Promise<
+      ReadonlyMap<string, PipelineDefinitionRemoteLink>
+    > => {
+      try {
+        const links = store.readStoredPipelineRemoteLinks();
+        if (!links.ok) throw refusalError(links);
+        return Promise.resolve(links.value);
       } catch (error) {
         return Promise.reject(asError(error));
       }

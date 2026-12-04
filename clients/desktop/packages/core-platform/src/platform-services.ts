@@ -82,7 +82,12 @@ export function createPlatformServices(
     supervision: createSupervisionServices(
       platform,
       platform === 'win32' && host.windowsProcessPath
-        ? { windowsProcess: windowsProcessObserver(host.windowsProcessPath) }
+        ? {
+            windowsProcess: windowsProcessObserver(
+              host.windowsProcessPath,
+              host.ownedChildPath,
+            ),
+          }
         : {},
     ),
     power: createPowerServices(platform, host),

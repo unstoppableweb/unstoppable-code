@@ -40,8 +40,13 @@ export function electronBinarySnapshot(): Record<string, string> {
   return result;
 }
 
-/** A writer still running after this long is killed with its group. */
-const HARD_TIMEOUT_MS = 50_000;
+/**
+ * A writer still running after this long is killed with its group. Every
+ * suite reaps its writers after each test, so this is only a backstop for a
+ * reap that never ran: it must outlast the suite's per-test budget, or it
+ * kills a slow but healthy cold start mid-test.
+ */
+const HARD_TIMEOUT_MS = 150_000;
 
 /** macOS caps a Unix socket path at 104 bytes, including the terminator. */
 const MAX_SOCKET_PATH_BYTES = 103;
@@ -150,10 +155,15 @@ export async function startChildWriter(options: {
   );
   const pid = child.pid;
   if (pid === undefined) throw new Error('The child writer did not start');
+  const spawnedAt = Date.now();
+  let hardTimeoutFired = false;
   const entry: Started = {
     child,
     pgid: pid,
-    timeout: setTimeout(() => killGroup(pid), HARD_TIMEOUT_MS),
+    timeout: setTimeout(() => {
+      hardTimeoutFired = true;
+      killGroup(pid);
+    }, HARD_TIMEOUT_MS),
   };
   started.set(pid, entry);
   groups.add(pid);
@@ -164,7 +174,12 @@ export async function startChildWriter(options: {
   });
   const lines = createInterface({ input: child.stdout ?? process.stdin });
   const exited = once(child, 'exit').then((): never => {
-    throw new Error(`The child writer exited: ${stderr.slice(-2000)}`);
+    const cause = hardTimeoutFired
+      ? `, killed by the ${HARD_TIMEOUT_MS} ms hard timeout`
+      : '';
+    throw new Error(
+      `The child writer exited (code ${String(child.exitCode)}, signal ${String(child.signalCode)}${cause}) ${Date.now() - spawnedAt} ms after spawn: ${stderr.slice(-2000)}`,
+    );
   });
   exited.catch(() => undefined);
   const marker = (prefix: string): Promise<string> =>

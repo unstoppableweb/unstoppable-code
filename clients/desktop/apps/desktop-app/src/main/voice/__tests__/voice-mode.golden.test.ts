@@ -7,7 +7,14 @@ import type {
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { VoiceAgentUnavailableError } from '@canopy/core-runtime/voice';
+import {
+  VoiceAgentUnavailableError,
+  VoiceChatUnavailableError,
+} from '@canopy/core-runtime/voice';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
+} from '@canopy/desktop-shared/types';
 import type { VoiceMediaEvent } from '@canopy/desktop-shared/voice-call/media-channels';
 import type { SpeechEngines, SpeechWorker } from '../../voice-call/speech-host';
 import type { VoiceCall } from '../../voice-call/call';
@@ -40,15 +47,23 @@ import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
  */
 
 const mockState = {
-  dispatched: [] as { request: ChatCommandRequest; caller: unknown }[],
+  dispatched: [] as {
+    request: ChatCommandRequest;
+    caller: unknown;
+    executionOptions?: Record<string, unknown>;
+  }[],
+  /** Remote-control bridges by webContents ID (CAN-8781). */
+  bridges: new Map<number, { device: string; authorized: boolean }>(),
   outcome: 'applied' as 'applied' | 'rejected',
   committed: [] as unknown[],
   workspaceType: 'multi-repo' as string,
   replyModel: { model: 'claude-haiku' } as { model: string } | null,
-  replyPurpose: [] as string[],
+  replyChoices: [] as unknown[],
   replyScopes: [] as unknown[],
   modelError: null as Error | null,
   preferences: { voiceHandoffAsksFirst: true } as Record<string, unknown>,
+  /** Reads of a handed-off turn's state or reply (CAN-8781). */
+  handoffReads: 0,
 };
 
 jest.mock('../../canopy-runtime/desktop-runtime', (): unknown => ({
@@ -67,9 +82,15 @@ jest.mock('../../canopy-runtime/core-chat-command-adapter', (): unknown => ({
   ): unknown => ({ caller }),
   dispatchTrustedChatCommand: (
     request: ChatCommandRequest,
-    options: { caller: unknown },
+    options: { caller: unknown; executionOptions?: Record<string, unknown> },
   ): Promise<unknown> => {
-    mockState.dispatched.push({ request, caller: options.caller });
+    mockState.dispatched.push({
+      request,
+      caller: options.caller,
+      ...(options.executionOptions
+        ? { executionOptions: options.executionOptions }
+        : {}),
+    });
     return Promise.resolve({
       commandId: request.commandId,
       revision: 1,
@@ -77,6 +98,22 @@ jest.mock('../../canopy-runtime/core-chat-command-adapter', (): unknown => ({
       ...(mockState.outcome === 'rejected' ? { reason: 'Not now.' } : {}),
     });
   },
+}));
+jest.mock('../../remote-control/host/bridge-window', (): unknown => ({
+  resolveRemoteBridgeSender: (sender: { id: number }): string | null =>
+    mockState.bridges.get(sender.id)?.device ?? null,
+  remoteBridgeCommitGuard: (sender: {
+    id: number;
+  }): (() => boolean) | undefined =>
+    mockState.bridges.has(sender.id)
+      ? (): boolean => mockState.bridges.get(sender.id)?.authorized === true
+      : undefined,
+  remoteBridgeHoldOwner: (sender: { id: number }): string | undefined =>
+    mockState.bridges.has(sender.id) ? `hold-${String(sender.id)}` : undefined,
+}));
+jest.mock('../../remote-control/host/remote-sender-label', (): unknown => ({
+  remoteBridgeSenderLabel: (sender: { id: number }): string | undefined =>
+    mockState.bridges.has(sender.id) ? 'Pixel' : undefined,
 }));
 jest.mock('../../ipc/chat-state', (): unknown => ({
   getChatStateCommandPort: (): unknown => ({}),
@@ -127,21 +164,26 @@ jest.mock('../../remote-control/host/hosted-chat-desktop', (): unknown => ({
 jest.mock(
   '../../remote-control/host/hosted-orchestrator-desktop',
   (): unknown => ({
-    readChatTurnStatus: (): Promise<string> => Promise.resolve('running'),
+    readChatTurnStatus: (): Promise<string> => {
+      mockState.handoffReads += 1;
+      return Promise.resolve('running');
+    },
   }),
 );
 jest.mock('../../voice-call/handoff-reply', (): unknown => ({
-  readHandoffReply: (): Promise<string> => Promise.resolve('Done.'),
+  readHandoffReply: (): Promise<string> => {
+    mockState.handoffReads += 1;
+    return Promise.resolve('Done.');
+  },
 }));
 jest.mock('../../voice-call/provider-language-model', (): unknown => ({
-  resolveReplyModel: (purpose: string): Promise<unknown> => {
-    mockState.replyPurpose.push(purpose);
-    return Promise.resolve(mockState.replyModel);
-  },
+  resolveReplyModel: (): Promise<unknown> =>
+    Promise.resolve(mockState.replyModel),
   runReplyModel: (
-    _choice: unknown,
+    choice: unknown,
     request: { scope?: unknown },
   ): Promise<unknown> => {
+    mockState.replyChoices.push(choice);
     mockState.replyScopes.push(request.scope);
     return mockState.modelError
       ? Promise.reject(mockState.modelError)
@@ -306,7 +348,175 @@ describe('voice turns in the chat (CAN-8468)', () => {
     await restarted.repository.drainAll();
     await first.repository.drainAll();
   });
+
+  it('keeps the person’s spoken yes or no between a proposal and its answer after a restart (CAN-8621)', async () => {
+    const first = serviceOver(dir);
+    await first.service.command({
+      schemaVersion: 1,
+      commandId: 'create-chat',
+      ...SCOPE,
+      command: {
+        type: 'chat.create_tab',
+        tabId: 'chat-1',
+        title: 'Voice chat',
+        providerType: 'claude',
+        model: 'claude-opus-4-6',
+      },
+    });
+    // Core's voice agent over this chat's real store, asking first.
+    const replies = [
+      { say: '', handoffTask: 'Run the test suite.' },
+      { say: '', handoffTask: 'Deploy the app.' },
+      { say: '', handoffTask: 'Open a pull request.' },
+      { say: 'It is three in the afternoon.', handoffTask: '' },
+    ];
+    let ids = 0;
+    const voiceHost: CoreVoiceConversationHost = {
+      enabled: (): boolean => true,
+      productName: 'Unstoppable Code',
+      chatContext: (): Promise<{
+        agentLabel: string;
+        messages: [];
+      }> => Promise.resolve({ agentLabel: 'the Orchestrator', messages: [] }),
+      recordTurn: async (target, turn): Promise<void> => {
+        await first.service.commitVoiceTurn(target, turn);
+      },
+      // The handed-off message stands in as a later row in the chat.
+      sendHandoff: async (target, message): Promise<void> => {
+        await first.service.commitVoiceTurn(target, {
+          turnId: message.messageId,
+          sessionId: 'handed-off-message',
+          speaker: 'user',
+          text: '(handed-off message)',
+        });
+      },
+      handoffState: (): Promise<'running'> => Promise.resolve('running'),
+      handoffReply: (): Promise<null> => Promise.resolve(null),
+      sentMessageId: (): Promise<null> => Promise.resolve(null),
+      runModel: <T>(request: {
+        isResult: (value: unknown) => value is T;
+      }): Promise<T> => {
+        const value = {
+          conversationSummary: '',
+          handoffKind: 'task',
+          ...replies.shift(),
+        };
+        return request.isResult(value)
+          ? Promise.resolve(value)
+          : Promise.reject(new Error('bad fake reply'));
+      },
+      handoffAsksFirst: (): Promise<boolean> => Promise.resolve(true),
+      newId: (): string =>
+        `generated-id-${String((ids += 1)).padStart(8, '0')}`,
+      now: (): number => 1_786_104_000_000,
+    };
+    const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+    const { createCoreVoiceConversationHandlers } =
+      await import('@canopy/core-runtime/voice');
+    const { VOICE_CONVERSATION_INSTRUCTION_DEFINITIONS, VOICE_GRANTS } =
+      await import('@canopy/protocol/canopy-core');
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: {},
+        instructions: VOICE_CONVERSATION_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+      handlers: {
+        queries: {},
+        instructions:
+          createCoreVoiceConversationHandlers(voiceHost).instructions,
+        streams: {},
+      },
+    });
+    const options = {
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'voice-mode-test',
+        authorityId: 'local',
+        interfaceKind: 'desktop' as const,
+        grants: [VOICE_GRANTS.read, VOICE_GRANTS.write],
+      },
+    };
+    const session = 'session-aaaaaaaaaaaaaaaa';
+    let utterances = 0;
+    const say = (
+      text: string,
+    ): Promise<{ handoff: { handoffId: string } | null }> =>
+      dispatcher.instruction(
+        'core.voice.agent.reply',
+        {
+          target: TARGET,
+          sessionId: session,
+          utteranceId: `utterance-${String((utterances += 1)).padStart(10, '0')}`,
+          text,
+        },
+        options,
+      );
+    const answer = (
+      handoffId: string,
+      send: boolean,
+      text: string,
+    ): Promise<unknown> =>
+      dispatcher.instruction(
+        'core.voice.handoff.answer',
+        {
+          target: TARGET,
+          sessionId: session,
+          handoffId,
+          answer: send ? 'send' : 'decline',
+          spoken: {
+            utteranceId: `utterance-${String((utterances += 1)).padStart(10, '0')}`,
+            text,
+          },
+        },
+        options,
+      );
+
+    const tests = await say('Run the tests.');
+    await answer(tests.handoff?.handoffId ?? '', true, 'Yes, send it.');
+    const deploy = await say('Deploy it.');
+    await answer(deploy.handoff?.handoffId ?? '', false, 'No, not yet.');
+    await say('Open a PR.');
+    // Neither yes nor no: the proposal lapses and this is the next turn.
+    await say('What time is it?');
+    await first.repository.drainAll();
+
+    const restarted = serviceOver(dir);
+    const state = await restarted.repository.getState(SCOPE, {
+      chatIds: ['chat-1'],
+      fullTranscript: true,
+    });
+    const tab = state.tabsFile.tabs.find(
+      (candidate) => candidate.id === 'chat-1',
+    );
+    const transcript = (tab?.messages ?? []).flatMap((message) =>
+      message.blocks.flatMap((block) =>
+        block.type === 'voice_turn' ? [`${block.speaker}: ${block.text}`] : [],
+      ),
+    );
+    expect(transcript).toEqual([
+      'user: Run the tests.',
+      'agent: I can hand that to the Orchestrator: Run the test suite. Should I send it?',
+      'user: Yes, send it.',
+      'agent: Sent. The Orchestrator has it now.',
+      'user: (handed-off message)',
+      'user: Deploy it.',
+      'agent: I can hand that to the Orchestrator: Deploy the app. Should I send it?',
+      'user: No, not yet.',
+      "agent: Okay, I won't send it.",
+      'user: Open a PR.',
+      'agent: I can hand that to the Orchestrator: Open a pull request. Should I send it?',
+      'user: What time is it?',
+      'agent: It is three in the afternoon.',
+    ]);
+    await restarted.repository.drainAll();
+  });
 });
+
+function isCommitGuard(value: unknown): value is () => boolean {
+  return typeof value === 'function';
+}
 
 describe('the desktop voice agent host (CAN-8468)', () => {
   beforeEach(() => {
@@ -315,9 +525,11 @@ describe('the desktop voice agent host (CAN-8468)', () => {
     mockState.outcome = 'applied';
     mockState.workspaceType = 'multi-repo';
     mockState.replyModel = { model: 'claude-haiku' };
-    mockState.replyPurpose = [];
+    mockState.replyChoices = [];
     mockState.replyScopes = [];
     mockState.modelError = null;
+    mockState.bridges = new Map();
+    mockState.handoffReads = 0;
   });
 
   async function host(): Promise<CoreVoiceConversationHost> {
@@ -394,9 +606,180 @@ describe('the desktop voice agent host (CAN-8468)', () => {
     expect(mockState.dispatched.at(-1)?.caller).toEqual(other);
   });
 
+  it('sends a paired phone’s handoff as that phone’s input, held to its pairing (CAN-8781)', async () => {
+    const voiceHost = await host();
+    const { phoneCallCaller } = await import('../voice-mode-caller');
+    mockState.bridges.set(7, { device: 'phone-1', authorized: true });
+    const phone = phoneCallCaller({
+      controllerDeviceId: 'phone-1',
+      bridgeId: 7,
+    });
+    // The phone acts as itself on its bridge, as its other bridge calls do.
+    expect(phone).toMatchObject({
+      principalId: 'remote-device:phone-1',
+      clientInstanceId: 'remote-bridge:7',
+      interfaceKind: 'desktop',
+    });
+    await voiceHost.sendHandoff(
+      TARGET,
+      { messageId: 'handoff-00000000005', text: 'Add dark mode.' },
+      phone,
+    );
+    const sent = mockState.dispatched.at(-1);
+    expect(sent?.caller).toEqual(phone);
+    expect(sent?.executionOptions).toMatchObject({
+      remoteController: true,
+      remoteInput: true,
+      remoteSenderLabel: 'Pixel',
+      remoteHoldOwner: 'hold-7',
+    });
+    const canCommit = sent?.executionOptions?.canCommitSend;
+    if (!isCommitGuard(canCommit)) throw new Error('No commit guard.');
+    expect(canCommit()).toBe(true);
+    // Unpaired while the send is queued: it doesn't commit.
+    mockState.bridges.set(7, { device: 'phone-1', authorized: false });
+    expect(canCommit()).toBe(false);
+  });
+
+  it('refuses a phone’s chat reads, handoffs and voice turns once its pairing or bridge is gone (CAN-8781)', async () => {
+    const voiceHost = await host();
+    const { phoneCallCaller } = await import('../voice-mode-caller');
+    const commitVoiceTurn = jest.fn(
+      (_target: unknown, turn: unknown, canCommit?: () => boolean) => {
+        if (canCommit?.() === false) return Promise.resolve(false);
+        mockState.committed.push(turn);
+        return Promise.resolve(true);
+      },
+    );
+    const spy = jest
+      .spyOn(chatStateServiceModule, 'getChatStateService')
+      .mockReturnValue(
+        Object.assign(
+          Object.create(ChatStateService.prototype) as ChatStateService,
+          { commitVoiceTurn },
+        ),
+      );
+    const turn = {
+      turnId: 'utterance-0000000002',
+      sessionId: 'session-bbbbbbbbbbbbbbbb',
+      speaker: 'user' as const,
+      text: 'Hello.',
+    };
+    const phone = phoneCallCaller({
+      controllerDeviceId: 'phone-1',
+      bridgeId: 7,
+    });
+    const refusedEverywhere = async (
+      caller: CanopyCallerDescriptor,
+    ): Promise<void> => {
+      await expect(voiceHost.chatContext(TARGET, caller)).resolves.toBeNull();
+      await expect(
+        voiceHost.recordTurn(TARGET, turn, caller),
+      ).rejects.toThrow();
+      await expect(
+        voiceHost.sendHandoff(
+          TARGET,
+          { messageId: 'handoff-00000000006', text: 'X' },
+          caller,
+        ),
+      ).rejects.toBeInstanceOf(VoiceChatUnavailableError);
+      // Nothing of a handed-off turn is read for it, so core never
+      // summarizes the result for a lapsed phone.
+      await expect(
+        voiceHost.handoffState(TARGET, 'handoff-00000000006', caller),
+      ).rejects.toBeInstanceOf(VoiceChatUnavailableError);
+      await expect(
+        voiceHost.handoffReply(TARGET, 'handoff-00000000006', caller),
+      ).rejects.toBeInstanceOf(VoiceChatUnavailableError);
+    };
+    // Unpaired, on another device's bridge, with no live bridge, or naming
+    // no well-formed bridge.
+    mockState.bridges.set(7, { device: 'phone-1', authorized: false });
+    await refusedEverywhere(phone);
+    mockState.bridges.set(7, { device: 'phone-2', authorized: true });
+    await refusedEverywhere(phone);
+    mockState.bridges = new Map();
+    await refusedEverywhere(phone);
+    mockState.bridges.set(7, { device: 'phone-1', authorized: true });
+    for (const clientInstanceId of [
+      'remote-session:7',
+      'remote-bridge:',
+      'remote-bridge:0x7',
+    ])
+      await refusedEverywhere({ ...phone, clientInstanceId });
+    expect(mockState.dispatched).toEqual([]);
+    expect(mockState.committed).toEqual([]);
+    expect(mockState.handoffReads).toBe(0);
+    // Paired: the handed-off turn reads, and the turn saves, checked again
+    // as it commits.
+    await expect(
+      voiceHost.handoffState(TARGET, 'handoff-00000000006', phone),
+    ).resolves.toBe('running');
+    await expect(
+      voiceHost.handoffReply(TARGET, 'handoff-00000000006', phone),
+    ).resolves.toBe('Done.');
+    expect(mockState.handoffReads).toBe(2);
+    await voiceHost.recordTurn(TARGET, turn, phone);
+    expect(mockState.committed).toEqual([turn]);
+    const guard = commitVoiceTurn.mock.calls.at(-1)?.[2];
+    expect(guard?.()).toBe(true);
+    mockState.bridges.set(7, { device: 'phone-1', authorized: false });
+    expect(guard?.()).toBe(false);
+    spy.mockRestore();
+  });
+
+  it('keeps a paired phone out of the Pipeline Editor, which takes voice only on this computer (CAN-8781)', async () => {
+    const { voiceChatWritable } = await import('../voice-agent-host');
+    const voiceHost = await host();
+    const { phoneCallCaller, voiceModeCaller } =
+      await import('../voice-mode-caller');
+    const spy = jest
+      .spyOn(chatStateServiceModule, 'getChatStateService')
+      .mockReturnValue(
+        Object.assign(
+          Object.create(ChatStateService.prototype) as ChatStateService,
+          {
+            commitVoiceTurn: (_target: unknown, turn: unknown) => {
+              mockState.committed.push(turn);
+              return Promise.resolve(true);
+            },
+          },
+        ),
+      );
+    const editors = [
+      { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: 'w', chatId: 'c' },
+      { projectId: 'p', worktreeId: PIPELINE_EDITOR_WORKTREE_ID, chatId: 'c' },
+    ];
+    const turn = {
+      turnId: 'utterance-0000000003',
+      sessionId: 'session-cccccccccccccccc',
+      speaker: 'user' as const,
+      text: 'Hello.',
+    };
+    mockState.bridges.set(7, { device: 'phone-1', authorized: true });
+    const phone = phoneCallCaller({
+      controllerDeviceId: 'phone-1',
+      bridgeId: 7,
+    });
+    // A phone call can't start there, and its voice turns are refused.
+    await expect(voiceChatWritable(TARGET)).resolves.toBe(true);
+    for (const editor of editors) {
+      await expect(voiceChatWritable(editor)).resolves.toBe(false);
+      await expect(
+        voiceHost.recordTurn(editor, turn, phone),
+      ).rejects.toBeInstanceOf(VoiceChatUnavailableError);
+    }
+    expect(mockState.committed).toEqual([]);
+    // This computer's voice mode still saves there.
+    await voiceHost.recordTurn(editors[0] ?? TARGET, turn, voiceModeCaller());
+    expect(mockState.committed).toEqual([turn]);
+    spy.mockRestore();
+  });
+
   it('gives the voice agent the chat and its earlier voice turns, and names the chat’s agent', async () => {
     const voiceHost = await host();
-    await expect(voiceHost.chatContext(TARGET)).resolves.toEqual({
+    const reader = (await import('../voice-mode-caller')).voiceModeCaller();
+    await expect(voiceHost.chatContext(TARGET, reader)).resolves.toEqual({
       agentLabel: "the chat's agent",
       messages: [
         { role: 'user', text: 'Fix the flaky test.' },
@@ -404,11 +787,11 @@ describe('the desktop voice agent host (CAN-8468)', () => {
       ],
     });
     mockState.workspaceType = 'cowork';
-    await expect(voiceHost.chatContext(TARGET)).resolves.toMatchObject({
+    await expect(voiceHost.chatContext(TARGET, reader)).resolves.toMatchObject({
       agentLabel: 'the Work agent',
     });
     await expect(
-      voiceHost.chatContext({ ...TARGET, projectId: 'app-advisor' }),
+      voiceHost.chatContext({ ...TARGET, projectId: 'app-advisor' }, reader),
     ).resolves.toMatchObject({ agentLabel: 'the Orchestrator' });
     await expect(voiceHost.handoffAsksFirst()).resolves.toBe(true);
   });
@@ -464,7 +847,8 @@ describe('the desktop voice agent host (CAN-8468)', () => {
         typeof value === 'object' && value !== null && 'say' in value,
     };
     await expect(voiceHost.runModel(request)).resolves.toEqual({ say: 'Hi.' });
-    expect(mockState.replyPurpose).toEqual(['voice-mode']);
+    // The voice agent model the Voice tab resolves, and no other.
+    expect(mockState.replyChoices).toEqual([{ model: 'claude-haiku' }]);
     // Run as the chat's project: its organization's model policy and
     // billing apply, not Personal's.
     expect(mockState.replyScopes).toEqual([
@@ -499,7 +883,8 @@ describe('the desktop voice agent host (CAN-8468)', () => {
       speaker: 'user' as const,
       text: 'Hello.',
     };
-    await voiceHost.recordTurn(TARGET, turn);
+    const caller = (await import('../voice-mode-caller')).voiceModeCaller();
+    await voiceHost.recordTurn(TARGET, turn, caller);
     expect(mockState.committed).toEqual([turn]);
     spy.mockRestore();
   });
@@ -562,12 +947,6 @@ describe('voice mode in the voice call (CAN-8468)', () => {
         models: {
           asr: { root: '/models/asr', model: 'small' },
           tts: { root: '/models/tts', voice: 'af_heart' },
-        },
-        languageModel: {
-          generate: (): AsyncIterable<string> => {
-            throw new Error('Voice mode answers through core.');
-          },
-          summarize: (): Promise<string> => Promise.resolve(''),
         },
         target: null,
         agent: {
@@ -846,12 +1225,6 @@ describe('voice mode on Home when its turn is hard to follow (CAN-8468)', () => 
           asr: { root: '/models/asr', model: 'small' },
           tts: { root: '/models/tts', voice: 'af_heart' },
         },
-        languageModel: {
-          generate: (): AsyncIterable<string> => {
-            throw new Error('Voice mode answers through core.');
-          },
-          summarize: (): Promise<string> => Promise.resolve(''),
-        },
         target: null,
         agent: {
           reply: (): Promise<VoiceAgentTurn> =>
@@ -1052,45 +1425,42 @@ describe('voice mode on Home when its turn is hard to follow (CAN-8468)', () => 
   });
 });
 
+async function conversationWith(
+  agent: NonNullable<ConversationPorts['agent']>,
+  now: () => number = (): number => 0,
+): Promise<{
+  conversation: VoiceConversation;
+  events: ConversationEvent[];
+  spoken: string[];
+}> {
+  const conversationModule = await import('../../voice-call/conversation');
+  const events: ConversationEvent[] = [];
+  const spoken: string[] = [];
+  let ids = 0;
+  const conversation = new conversationModule.VoiceConversation({
+    agent,
+    speak: (_id, text): void => {
+      spoken.push(text);
+    },
+    stopSpeaking: (): void => undefined,
+    emit: (event): void => {
+      events.push(event);
+    },
+    newId: (): string => `id-${String((ids += 1))}`,
+    now,
+  });
+  return { conversation, events, spoken };
+}
+
+const handoffs = (events: readonly ConversationEvent[]): string[] =>
+  events.flatMap((event) =>
+    event.kind === 'handoff' ? [`${event.handoffId}:${event.status}`] : [],
+  );
+
 describe('voice mode turns that the person cuts off (CAN-8468)', () => {
   interface Deferred {
     resolve(turn: VoiceAgentTurn): void;
   }
-
-  async function conversationWith(
-    agent: NonNullable<ConversationPorts['agent']>,
-    now: () => number = (): number => 0,
-  ): Promise<{
-    conversation: VoiceConversation;
-    events: ConversationEvent[];
-    spoken: string[];
-  }> {
-    const conversationModule = await import('../../voice-call/conversation');
-    const events: ConversationEvent[] = [];
-    const spoken: string[] = [];
-    let ids = 0;
-    const conversation = new conversationModule.VoiceConversation({
-      agent,
-      generate: (): AsyncIterable<string> => {
-        throw new Error('Voice mode answers through core.');
-      },
-      speak: (_id, text): void => {
-        spoken.push(text);
-      },
-      stopSpeaking: (): void => undefined,
-      emit: (event): void => {
-        events.push(event);
-      },
-      newId: (): string => `id-${String((ids += 1))}`,
-      now,
-    });
-    return { conversation, events, spoken };
-  }
-
-  const handoffs = (events: readonly ConversationEvent[]): string[] =>
-    events.flatMap((event) =>
-      event.kind === 'handoff' ? [`${event.handoffId}:${event.status}`] : [],
-    );
 
   it('still reports a handoff core sent while the person spoke over the reply, so it is followed', async () => {
     const pending: Deferred[] = [];
@@ -1225,6 +1595,53 @@ describe('voice mode turns that the person cuts off (CAN-8468)', () => {
     expect(spoken).toEqual(["It's sunny and seventy degrees in Raleigh."]);
     conversation.speakPending();
     expect(spoken).toHaveLength(1);
+  });
+});
+
+describe('voice mode’s answers to a proposal (CAN-8621)', () => {
+  it('passes what the person said with their yes or no, so core saves it, and nothing for a button answer', async () => {
+    const answers: { send: boolean; spoken: string | undefined }[] = [];
+    let proposals = 0;
+    const { conversation } = await conversationWith({
+      reply: (): Promise<VoiceAgentTurn> =>
+        Promise.resolve({
+          say: 'I can hand that over. Should I send it?',
+          handoff: {
+            handoffId: `handoff-000000000000000${String((proposals += 1))}`,
+            title: 'Run the tests',
+            request: 'Run the tests.',
+            status: 'proposed',
+          },
+        }),
+      answer: (handoffId, send, _signal, spoken): Promise<VoiceAgentTurn> => {
+        answers.push({ send, spoken });
+        return Promise.resolve({
+          say: send ? 'Sent.' : "Okay, I won't send it.",
+          handoff: {
+            handoffId,
+            title: 'Run the tests',
+            request: 'Run the tests.',
+            status: send ? 'sent' : 'declined',
+          },
+        });
+      },
+    });
+
+    await conversation.final('Run the tests.');
+    await conversation.final('Yes, send it.');
+    await flushAll();
+    await conversation.final('Run them again.');
+    await conversation.final('No, not yet.');
+    await flushAll();
+    await conversation.final('Run them once more.');
+    conversation.confirmHandoff('handoff-0000000000000003');
+    await flushAll();
+
+    expect(answers).toEqual([
+      { send: true, spoken: 'Yes, send it.' },
+      { send: false, spoken: 'No, not yet.' },
+      { send: true, spoken: undefined },
+    ]);
   });
 });
 

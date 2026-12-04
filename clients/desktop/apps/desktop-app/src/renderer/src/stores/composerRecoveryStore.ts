@@ -9,6 +9,7 @@ import type { AttachmentMeta } from '@canopy/desktop-shared/types';
 import { messageHasAgentActivity } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import type { EditorSelectionContext } from '@/lib/editorSelectionContext';
 import { chatBannerKey } from '@/stores/aiCreditsBannerStore';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import type {
   ChatMessage,
   QueuedChatMessage,
@@ -33,6 +34,12 @@ export const composerRecoveryStore = createComposerRecoveryStore<
 >();
 
 export const composerRecoveryKey = chatBannerKey;
+
+// A torn-down paired computer's sent composer text goes (CAN-8307).
+registerPairedTeardown('composer recovery', (drops) => {
+  for (const key of composerRecoveryStore.keys())
+    if (drops(key)) composerRecoveryStore.forget(key);
+});
 
 /** Reservation rollback belongs to its send even after recovery is superseded. */
 export function restoreRejectedComposerInputs(

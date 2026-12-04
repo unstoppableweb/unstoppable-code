@@ -32,6 +32,7 @@ import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { INSTALLED_ITEM_CHANNELS } from '@canopy/desktop-shared/types/installed-items';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
+import { createAppError } from '@canopy/protocol/app-errors';
 import { IpcAppErrorRejection } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
   REMOTE_COMMAND_CHANNELS,
@@ -3025,9 +3026,14 @@ const PLAN_DECISION = chatEnvelope(WORKTREE, {
   },
   expectedPendingPlanExitRequestId: 'request-1',
 });
+// Bound to what the approval read: its revision, the plan's source and a
+// pending review, checked under the plan's lock (CAN-8678).
 const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
   ...WORKTREE,
   planId: 'plan-1',
+  expectedRevision: 2,
+  expectedSource: 'claude',
+  expectedReviewStatus: 'pending',
   chatId: 'chat-1',
   initiationSource: 'user',
   reviewStatus: 'approved',
@@ -3035,6 +3041,30 @@ const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
   dismissedAt: null,
 });
 const APPROVED_PLAN = { ...PLAN, reviewStatus: 'approved' };
+/** A plan write's rejection as main sends it over IPC, with its operation code. */
+function planWriteRejection(operationCode: string): Error {
+  const carrier = new IpcAppErrorRejection(
+    'Error: The plan changed since it was read.',
+    createAppError('app.unexpected', { detail: { operationCode } }),
+    undefined,
+  );
+  return new Error(
+    `Error invoking remote method '${C.trackedPlansUpdate}': ${carrier.name}: ${carrier.message}`,
+  );
+}
+/**
+ * A plan write's rejection as Remote Control delivers it: the host's curated
+ * advice (status and retry) without the operation code.
+ */
+function remotePlanWriteRejection(
+  status: 'conflict' | 'unavailable',
+  retry: 'after_refresh' | 'never' | 'same_request',
+): Error {
+  return Object.assign(new Error('Something went wrong.'), {
+    code: 'app.unexpected',
+    operationFailure: { status, retry: { kind: retry } },
+  });
+}
 const RETRY_ARGS = {
   ...CHAT,
   turnUserMessageId: 'user-1',
@@ -4350,6 +4380,74 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       },
       calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION],
       result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
+    },
+    {
+      name: 'answers a conflict and starts nothing when the bound plan write is refused (CAN-8678)',
+      args: { ...CHAT, approval: PLAN_APPROVAL },
+      replies: {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        [C.trackedPlansUpdate]: () => {
+          throw planWriteRejection('core.plan.revisionConflict');
+        },
+      },
+      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
+      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
+    },
+    {
+      name: 'answers approved_not_started, not a conflict, when the plan write fails for another reason (CAN-8678)',
+      args: { ...CHAT, approval: PLAN_APPROVAL },
+      replies: {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        [C.trackedPlansUpdate]: () => {
+          throw planWriteRejection('core.plan.damagedState');
+        },
+      },
+      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
+      result: (value) =>
+        expect(value).toEqual({ outcome: 'approved_not_started' }),
+    },
+    {
+      name: "answers a conflict when Remote Control reports the bound plan write's refusal by its advice alone (CAN-8678)",
+      args: { ...CHAT, approval: PLAN_APPROVAL },
+      replies: {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        [C.trackedPlansUpdate]: () => {
+          throw remotePlanWriteRejection('conflict', 'after_refresh');
+        },
+      },
+      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
+      result: (value) => expect(value).toEqual({ outcome: 'conflict' }),
+    },
+    ...(
+      [
+        ['conflict', 'never'],
+        ['unavailable', 'same_request'],
+      ] as const
+    ).map(([status, retry]) => ({
+      name: `answers approved_not_started when Remote Control reports ${status} to retry ${retry} for the plan write (CAN-8678)`,
+      args: { ...CHAT, approval: PLAN_APPROVAL },
+      replies: {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        [C.trackedPlansUpdate]: (): never => {
+          throw remotePlanWriteRejection(status, retry);
+        },
+      },
+      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
+      result: (value: unknown): void =>
+        expect(value).toEqual({ outcome: 'approved_not_started' }),
+    })),
+    {
+      name: 'answers approved_not_started, not a conflict, when the connection drops during the plan write (CAN-8678)',
+      args: { ...CHAT, approval: PLAN_APPROVAL },
+      replies: {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        [C.trackedPlansUpdate]: () => {
+          throw new Error('The connection to the computer closed.');
+        },
+      },
+      calls: [call(C.chatGetState, WORKTREE), PLAN_DECISION, PLAN_REVIEW_SYNC],
+      result: (value) =>
+        expect(value).toEqual({ outcome: 'approved_not_started' }),
     },
     {
       name: 'sends nothing when the plan review did not sync',
@@ -7613,6 +7711,56 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:sharedMultiRepo',
       context.fake.calls.map((entryCall) => entryCall.channel),
     );
+  });
+
+  test('archiveScheduleImpact reads the schedules a removal would break', async () => {
+    const schedule = {
+      scheduleId: 'schedule-1',
+      scheduleName: 'Hourly CI fix',
+      workflowName: 'CI follow-up',
+      kind: 'message',
+      executionContext: 'personal',
+    };
+    let announced = false;
+    const context = harness(
+      { [C.automationsListArchiveImpact]: () => [schedule] },
+      { archiveScheduleImpactSupported: () => announced },
+    );
+    const impact = context.client.archiveScheduleImpact;
+    if (impact === undefined) throw new Error('missing archiveScheduleImpact');
+    // Read at call time: the session announces it after the client exists.
+    expect(impact.supports('project-1')).toBe(false);
+    announced = true;
+    expect(impact.supports('project-1')).toBe(true);
+    const target = {
+      projectId: 'project-1',
+      worktreeId: 'task-1',
+      chatIds: ['chat-1'],
+    };
+    await expect(impact.list(target)).resolves.toEqual([schedule]);
+    expect(context.fake.calls).toEqual([
+      call(C.automationsListArchiveImpact, target),
+    ]);
+    // A malformed reply fails rather than reading as no schedules.
+    const malformed = harness(
+      { [C.automationsListArchiveImpact]: () => [{ scheduleId: 1 }] },
+      { archiveScheduleImpactSupported: () => true },
+    );
+    await expect(
+      malformed.client.archiveScheduleImpact?.list(target),
+    ).rejects.toThrow();
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.archiveScheduleImpact,
+      context.fake.calls.map((entry) => entry.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:archiveScheduleImpact',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    // A host without the announcement port has no member.
+    expect(harness().client.archiveScheduleImpact).toBeUndefined();
   });
 
   // CAN-8318: the paired computer's Bots, read-only over `bots:list` and

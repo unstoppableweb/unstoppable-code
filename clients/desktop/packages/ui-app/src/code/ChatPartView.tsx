@@ -22,6 +22,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  readRemoteControlChatVoiceTurn,
   readTurnTimerAutoRoutedModelLabel,
   type RemoteControlAskUserQuestionAnswer,
   type RemoteControlAskUserQuestionState,
@@ -45,6 +46,7 @@ import {
   DeferredAccountProxySwitchPart,
   compactionHeadline,
   FileDeliverableCard,
+  ChatVoiceTurn,
   ToolCallCard,
   TurnTimer,
   askUserQuestionCount,
@@ -474,6 +476,8 @@ export const CHAT_PART_REPLAY_POLICY = {
   compaction: 'content-blocked',
   account_switch: 'blocked',
   mods_skipped: 'blocked',
+  // The turn's text takes the replay block class; its copy button stays.
+  voice_turn: 'content-blocked',
 } as const satisfies Record<
   RemoteControlChatPart['kind'],
   'blocked' | 'content-blocked'
@@ -1369,6 +1373,13 @@ function ChatPartContent({
             : {})}
         />
       );
+
+    case 'voice_turn': {
+      const turn = readRemoteControlChatVoiceTurn(data);
+      return turn ? (
+        <ChatVoiceTurn speaker={turn.speaker} text={turn.text} />
+      ) : null;
+    }
 
     default: {
       // Exhaustiveness guard: a new part kind must be handled explicitly here

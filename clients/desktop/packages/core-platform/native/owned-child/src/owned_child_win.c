@@ -48,6 +48,7 @@
 #include "confined_read_win.h"
 #include "migration_image_win.h"
 #include "migration_fs_win.h"
+#include "owned_child_win_internal.h"
 #include "recycle_item_win.h"
 
 // Windows 10 headers only define it for _WIN32_WINNT >= 0x0A00.
@@ -61,42 +62,6 @@
 #define MAX_VECTOR 4096
 // CreateProcessW's limit, including the terminating NUL.
 #define MAX_COMMAND_LINE 32767
-#define DEADLINE_MS 2000
-// Exit code of every process this addon terminates. observe() reports it as
-// SIGKILL only once the addon has terminated the job.
-#define TERMINATED_CODE 0x4F430009u
-#define SIGKILL_NUMBER 9
-// An execution child's stdin, stdout and stderr.
-#define STDIO_COUNT 3
-// libuv's stdio pipe buffers.
-#define PIPE_BUFFER 65536
-// Hex digits of the caller's pipe-name nonce.
-#define NONCE_CHARS 32
-
-typedef enum { OWNED, COMMITTED } handle_state;
-
-typedef struct record {
-  uint64_t serial;
-  HANDLE process;
-  HANDLE job;
-  HANDLE channel;
-  bool channel_seen;
-  DWORD pid;
-  handle_state state;
-  bool delivered;
-  // Set before the first job termination this addon requests.
-  bool terminated;
-  // An execution child created suspended keeps its initial thread and the
-  // server ends of its stdio pipes here until resume().
-  HANDLE thread;
-  HANDLE pipes[STDIO_COUNT];
-  struct record *next;
-} record;
-
-// One list per load: a handle from another load or env is unrelated.
-typedef struct {
-  record *head;
-} instance;
 
 // Process-wide, so a serial never resolves in a load that did not issue it.
 static volatile LONG64 next_serial = 0;
@@ -109,13 +74,20 @@ typedef struct {
 static const napi_type_tag HANDLE_TAG = {0x6f776e6564636869ULL,
                                          0x6c642d77696e3332ULL};
 
-typedef enum { ROOT_LOST, ROOT_RUNNING, ROOT_EXITED } root_state;
-
 static void throw_code(napi_env env, const char *code, const char *message) {
   napi_throw_error(env, code, message);
 }
 
+void owned_child_instance_retain(instance *inst) {
+  if (inst) InterlockedIncrement(&inst->ref_count);
+}
+
+void owned_child_instance_release(instance *inst) {
+  if (inst && InterlockedDecrement(&inst->ref_count) == 0) free(inst);
+}
+
 static root_state inspect_root(const record *item) {
+  if (!item || !item->process) return ROOT_LOST;
   switch (WaitForSingleObject(item->process, 0)) {
     case WAIT_TIMEOUT:
       return ROOT_RUNNING;
@@ -130,6 +102,7 @@ static root_state inspect_root(const record *item) {
 // A running root counts itself, and the hidden console host of a console root
 // is a member too, until it exits after its last client.
 static int64_t job_active(HANDLE job) {
+  if (!job) return -1;
   JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
   if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
                                  &info, (DWORD)sizeof info, NULL))
@@ -140,14 +113,16 @@ static int64_t job_active(HANDLE job) {
 // Ends every process in the job, nested jobs included. The root is also ended
 // through its own handle, which is safe because the handle pins its identity.
 static bool terminate_job(record *item) {
+  if (!item) return false;
   item->terminated = true;
-  bool ended = TerminateJobObject(item->job, TERMINATED_CODE) != 0;
-  if (inspect_root(item) == ROOT_RUNNING)
+  bool ended =
+      item->job && TerminateJobObject(item->job, TERMINATED_CODE) != 0;
+  if (item->process && inspect_root(item) == ROOT_RUNNING)
     TerminateProcess(item->process, TERMINATED_CODE);
   return ended;
 }
 
-static void close_pipes(record *item) {
+void owned_child_close_pipes(record *item) {
   for (size_t n = 0; n < STDIO_COUNT; n++)
     if (item->pipes[n]) {
       CloseHandle(item->pipes[n]);
@@ -155,28 +130,67 @@ static void close_pipes(record *item) {
     }
 }
 
-static void close_record(record *item) {
+static void destroy_record(record *item) {
+  if (!item) return;
   if (item->channel) CloseHandle(item->channel);
-  close_pipes(item);
+  owned_child_close_pipes(item);
   if (item->thread) CloseHandle(item->thread);
   if (item->process) CloseHandle(item->process);
   if (item->job) CloseHandle(item->job);
+  if (item->image_pin) CloseHandle(item->image_pin);
+  if (item->cancel_event) CloseHandle(item->cancel_event);
+  if (item->worker_thread) CloseHandle(item->worker_thread);
   free(item);
 }
 
-static void unlink_record(instance *inst, record *target) {
-  for (record **at = &inst->head; *at; at = &(*at)->next)
+void owned_child_record_retain(record *item) {
+  if (item) InterlockedIncrement(&item->ref_count);
+}
+
+void owned_child_record_release(record *item) {
+  if (item && InterlockedDecrement(&item->ref_count) == 0) destroy_record(item);
+}
+
+HANDLE owned_child_dup_handle(HANDLE source) {
+  if (!source || source == INVALID_HANDLE_VALUE) return NULL;
+  HANDLE copy = NULL;
+  if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy,
+                       0, FALSE, DUPLICATE_SAME_ACCESS))
+    return NULL;
+  return copy;
+}
+
+void owned_child_link_record(instance *inst, record *item) {
+  if (!inst || !item) return;
+  owned_child_record_retain(item);
+  AcquireSRWLockExclusive(&inst->lock);
+  item->next = inst->head;
+  inst->head = item;
+  ReleaseSRWLockExclusive(&inst->lock);
+}
+
+bool owned_child_unlink_record(instance *inst, record *target) {
+  if (!inst || !target) return false;
+  bool removed = false;
+  AcquireSRWLockExclusive(&inst->lock);
+  for (record **at = &inst->head; *at; at = &(*at)->next) {
     if (*at == target) {
       *at = target->next;
-      close_record(target);
-      return;
+      target->next = NULL;
+      removed = true;
+      break;
     }
+  }
+  ReleaseSRWLockExclusive(&inst->lock);
+  if (removed) owned_child_record_release(target);
+  return removed;
 }
 
 // Synchronous rollback for paths that cannot wait on the event loop: host
 // exit, env teardown, and a failed start. Returns true once the root has
 // exited and the job holds no live process.
-static bool rollback_blocking(record *item) {
+bool owned_child_rollback_blocking(record *item) {
+  if (!item || !item->process || !item->job) return false;
   ULONGLONG deadline = GetTickCount64() + DEADLINE_MS;
   for (;;) {
     root_state root = inspect_root(item);
@@ -197,20 +211,97 @@ static void report_teardown_failure(void) {
     WriteFile(err, line, (DWORD)(sizeof line - 1), &written, NULL);
 }
 
-// Env teardown: an uncommitted handle is a startup that never committed, so
-// its job is rolled back; committed daemons are left running. Closing a job
-// handle that still kills on close also ends what a failed rollback left.
+typedef struct {
+  record *item;
+  HANDLE worker_copy;
+} helper_teardown_entry;
+
+// Env teardown: signal and cancel any in-flight helper workers first without
+// holding inst->lock, then roll back uncommitted daemons and helper jobs while
+// preserving committed daemons untouched. Per-record and instance refcounts
+// prevent freeing structs while an orphaned worker still holds a reference.
 static void env_cleanup(void *data) {
   instance *inst = data;
-  record *item = inst->head;
+  if (!inst) return;
+  InterlockedExchange(&inst->env_closing, 1);
+
+  size_t helper_count = 0;
+  AcquireSRWLockExclusive(&inst->lock);
+  for (record *item = inst->head; item; item = item->next) {
+    if (item->helper_mode) helper_count++;
+  }
+  helper_teardown_entry *helpers =
+      helper_count ? calloc(helper_count, sizeof *helpers) : NULL;
+  size_t filled = 0;
+  for (record *item = inst->head; item; item = item->next) {
+    if (!item->helper_mode) continue;
+    if (item->cancel_event) SetEvent(item->cancel_event);
+    if (helpers && filled < helper_count) {
+      owned_child_record_retain(item);
+      helpers[filled].item = item;
+      helpers[filled].worker_copy = owned_child_dup_handle(item->worker_thread);
+      filled++;
+    }
+  }
+  ReleaseSRWLockExclusive(&inst->lock);
+
+  if (helpers) {
+    for (size_t i = 0; i < filled; i++) {
+      if (helpers[i].worker_copy) CancelSynchronousIo(helpers[i].worker_copy);
+    }
+    ULONGLONG deadline = GetTickCount64() + DEADLINE_MS;
+    for (size_t i = 0; i < filled; i++) {
+      HANDLE worker = helpers[i].worker_copy;
+      if (worker) {
+        ULONGLONG now = GetTickCount64();
+        DWORD wait_ms = now < deadline ? (DWORD)(deadline - now) : 0;
+        DWORD waited = WaitForSingleObject(worker, wait_ms);
+        if (waited != WAIT_OBJECT_0) {
+          HANDLE job_copy = NULL;
+          HANDLE proc_copy = NULL;
+          AcquireSRWLockExclusive(&inst->lock);
+          helpers[i].item->orphaned = true;
+          job_copy = owned_child_dup_handle(helpers[i].item->job);
+          proc_copy = owned_child_dup_handle(helpers[i].item->process);
+          ReleaseSRWLockExclusive(&inst->lock);
+          if (job_copy) {
+            TerminateJobObject(job_copy, TERMINATED_CODE);
+            CloseHandle(job_copy);
+          }
+          if (proc_copy) {
+            TerminateProcess(proc_copy, TERMINATED_CODE);
+            CloseHandle(proc_copy);
+          }
+          report_teardown_failure();
+        }
+        CloseHandle(worker);
+      }
+      owned_child_record_release(helpers[i].item);
+    }
+    free(helpers);
+  }
+
+  AcquireSRWLockExclusive(&inst->lock);
+  record *detached = inst->head;
+  inst->head = NULL;
+  ReleaseSRWLockExclusive(&inst->lock);
+
+  record *item = detached;
   while (item) {
     record *next = item->next;
-    if (item->state == OWNED && !rollback_blocking(item))
-      report_teardown_failure();
-    close_record(item);
+    item->next = NULL;
+    if (item->helper_mode) {
+      if (!item->orphaned && item->process && item->job &&
+          !owned_child_rollback_blocking(item))
+        report_teardown_failure();
+    } else if (item->state == OWNED) {
+      if (!owned_child_rollback_blocking(item)) report_teardown_failure();
+    }
+    // Committed daemons (!helper_mode && state == COMMITTED) are left running.
+    owned_child_record_release(item);
     item = next;
   }
-  free(inst);
+  owned_child_instance_release(inst);
 }
 
 static void finalize_token(napi_env env, void *data, void *hint) {
@@ -219,9 +310,9 @@ static void finalize_token(napi_env env, void *data, void *hint) {
   free(data);
 }
 
-// Resolves a handle issued by this load's spawn and not yet released. The
-// instance arrives as callback data: env instance data is shared by every
-// addon in the env, so it cannot identify this load.
+// Resolves a handle issued by this load's spawn and not yet released, returning
+// a retained record reference. Callers must call owned_child_record_release().
+// Helper-mode records are isolated from daemon/execution token lookups.
 static record *resolve_handle(napi_env env, instance *inst, napi_value value) {
   napi_valuetype type;
   bool tagged = false;
@@ -233,8 +324,17 @@ static record *resolve_handle(napi_env env, instance *inst, napi_value value) {
       tagged && napi_unwrap(env, value, &data) == napi_ok && data &&
       ((token *)data)->owner == inst) {
     uint64_t serial = ((token *)data)->serial;
-    for (record *item = inst->head; item; item = item->next)
-      if (item->serial == serial) return item;
+    record *found = NULL;
+    AcquireSRWLockShared(&inst->lock);
+    for (record *item = inst->head; item; item = item->next) {
+      if (item->serial == serial && !item->helper_mode) {
+        owned_child_record_retain(item);
+        found = item;
+        break;
+      }
+    }
+    ReleaseSRWLockShared(&inst->lock);
+    if (found) return found;
   }
   throw_code(env, "ERR_OWNED_CHILD_HANDLE", "Owned child handle is invalid.");
   return NULL;
@@ -464,7 +564,7 @@ static HANDLE open_nul(DWORD access) {
 // Unnamed and not inheritable. No breakaway flag: a descendant that asks to
 // break away is refused, and silent breakaway from nested libuv jobs stops
 // here. Die-on-unhandled-exception keeps Windows Error Reporting dialogs off.
-static bool set_kill_on_close(HANDLE job, bool kill) {
+bool owned_child_set_kill_on_close(HANDLE job, bool kill) {
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
   memset(&limits, 0, sizeof limits);
   limits.BasicLimitInformation.LimitFlags =
@@ -474,10 +574,10 @@ static bool set_kill_on_close(HANDLE job, bool kill) {
                                  &limits, (DWORD)sizeof limits) != 0;
 }
 
-static HANDLE create_job(void) {
+HANDLE owned_child_create_job(void) {
   HANDLE job = CreateJobObjectW(NULL, NULL);
   if (!job) return NULL;
-  if (!set_kill_on_close(job, true)) {
+  if (!owned_child_set_kill_on_close(job, true)) {
     CloseHandle(job);
     return NULL;
   }
@@ -551,8 +651,8 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
 // A record whose handle cannot be delivered: roll the child back here.
 static napi_value fail_undelivered(napi_env env, instance *inst,
                                    record *item) {
-  bool cleaned = rollback_blocking(item);
-  if (cleaned) unlink_record(inst, item);
+  bool cleaned = owned_child_rollback_blocking(item);
+  if (cleaned) owned_child_unlink_record(inst, item);
   throw_code(env, cleaned ? "ERR_OWNED_CHILD_SPAWN" : "ERR_OWNED_CHILD_CLEANUP",
              cleaned ? "Owned child could not be started."
                      : "Owned child cleanup did not complete.");
@@ -595,13 +695,14 @@ static napi_value make_handle(napi_env env, instance *inst, record *item,
     ok = set_text(env, result, STDIO_NAMES[n], pipe_names[n]);
   free(tok);
   if (ok) {
+    AcquireSRWLockExclusive(&inst->lock);
     item->delivered = true;
+    ReleaseSRWLockExclusive(&inst->lock);
     return result;
   }
   return fail_undelivered(env, inst, item);
 }
 
-static PSECURITY_DESCRIPTOR user_only_descriptor(void);
 static bool valid_nonce(const wchar_t *nonce);
 #define MIGRATION_NAME_CHARS 100
 
@@ -653,7 +754,7 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   wchar_t *block = valid ? environment_block(environment, env_count) : NULL;
   valid = line && block;
   record *item = valid ? calloc(1, sizeof *item) : NULL;
-  HANDLE job = item ? create_job() : NULL;
+  HANDLE job = item ? owned_child_create_job() : NULL;
   HANDLE in = INVALID_HANDLE_VALUE, writer = NULL;
   bool has_input = with_channel || stdin_type == napi_string;
   if (job && has_input) {
@@ -668,7 +769,7 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   HANDLE channel = NULL;
   if (job && with_channel) {
     wchar_t name[MIGRATION_NAME_CHARS];
-    PSECURITY_DESCRIPTOR descriptor = user_only_descriptor();
+    PSECURITY_DESCRIPTOR descriptor = owned_child_user_only_descriptor();
     SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, descriptor, FALSE};
     if (descriptor && migration_name(name, GetCurrentProcessId(), nonce)) {
       channel = CreateNamedPipeW(name,
@@ -725,21 +826,23 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
     return NULL;
   }
   instance *inst = data;
+  item->ref_count = 1;
   item->serial = (uint64_t)InterlockedIncrement64(&next_serial);
   item->process = created.hProcess;
   item->job = job;
   item->channel = channel;
   item->pid = created.dwProcessId;
   item->state = OWNED;
-  item->next = inst->head;
-  inst->head = item;
+  owned_child_link_record(inst, item);
   // Resumed only inside the job; otherwise it is ended before it ever runs.
   BOOL member = FALSE;
   bool contained = IsProcessInJob(created.hProcess, job, &member) && member &&
                    ResumeThread(created.hThread) != (DWORD)-1;
   CloseHandle(created.hThread);
-  if (!contained) return fail_undelivered(env, inst, item);
-  return make_handle(env, inst, item, NULL);
+  napi_value out_value = contained ? make_handle(env, inst, item, NULL)
+                                   : fail_undelivered(env, inst, item);
+  owned_child_record_release(item);
+  return out_value;
 }
 
 static napi_value spawn_child(napi_env env, napi_callback_info info) {
@@ -757,23 +860,31 @@ static napi_value observe(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
   if (!item) return NULL;
+  napi_value out = NULL;
   switch (inspect_root(item)) {
     case ROOT_RUNNING:
-      return make_state(env, "running");
-    case ROOT_LOST:
-      return make_state(env, "lost");
-    case ROOT_EXITED:
+      out = make_state(env, "running");
       break;
+    case ROOT_LOST:
+      out = make_state(env, "lost");
+      break;
+    case ROOT_EXITED: {
+      DWORD code = 0;
+      if (!GetExitCodeProcess(item->process, &code)) {
+        out = make_state(env, "lost");
+      } else {
+        bool killed = item->terminated && code == TERMINATED_CODE;
+        out = make_state(env, "exited");
+        napi_set_named_property(env, out, "code",
+                                killed ? make_null(env) : make_int(env, code));
+        napi_set_named_property(env, out, "signal",
+                                killed ? make_int(env, SIGKILL_NUMBER)
+                                       : make_null(env));
+      }
+      break;
+    }
   }
-  DWORD code = 0;
-  if (!GetExitCodeProcess(item->process, &code)) return make_state(env, "lost");
-  bool killed = item->terminated && code == TERMINATED_CODE;
-  napi_value out = make_state(env, "exited");
-  napi_set_named_property(env, out, "code",
-                          killed ? make_null(env) : make_int(env, code));
-  napi_set_named_property(env, out, "signal",
-                          killed ? make_int(env, SIGKILL_NUMBER)
-                                 : make_null(env));
+  owned_child_record_release(item);
   return out;
 }
 
@@ -802,14 +913,18 @@ static napi_value stop_group(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
   root_state root;
-  if (!item || !require_owned(env, item) || !require_waitable(env, item, &root))
-    return NULL;
-  if (!terminate_job(item) && job_active(item->job) != 0) {
-    throw_code(env, "ERR_OWNED_CHILD_SIGNAL",
-               "Owned child could not be signaled.");
-    return NULL;
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_owned(env, item) && require_waitable(env, item, &root)) {
+    if (!terminate_job(item) && job_active(item->job) != 0) {
+      throw_code(env, "ERR_OWNED_CHILD_SIGNAL",
+                 "Owned child could not be signaled.");
+    } else {
+      out = make_bool(env, true);
+    }
   }
-  return make_bool(env, true);
+  owned_child_record_release(item);
+  return out;
 }
 
 // members(handle) -> live job members other than the root, nested jobs and
@@ -818,11 +933,19 @@ static napi_value members(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
   root_state root;
-  if (!item || !require_waitable(env, item, &root)) return NULL;
-  int64_t count = job_active(item->job);
-  if (count < 0) return enumeration_failed(env);
-  if (root == ROOT_RUNNING && count > 0) count--;
-  return make_int(env, count);
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_waitable(env, item, &root)) {
+    int64_t count = job_active(item->job);
+    if (count < 0) {
+      out = enumeration_failed(env);
+    } else {
+      if (root == ROOT_RUNNING && count > 0) count--;
+      out = make_int(env, count);
+    }
+  }
+  owned_child_record_release(item);
+  return out;
 }
 
 // release(handle) -> true once the handles are closed; false while the root
@@ -831,15 +954,28 @@ static napi_value release(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
   root_state root;
-  if (!item || !require_waitable(env, item, &root)) return NULL;
-  if (root != ROOT_EXITED) return make_bool(env, false);
-  if (item->state == OWNED) {
-    int64_t count = job_active(item->job);
-    if (count < 0) return enumeration_failed(env);
-    if (count > 0) return make_bool(env, false);
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_waitable(env, item, &root)) {
+    if (root != ROOT_EXITED) {
+      out = make_bool(env, false);
+    } else if (item->state == OWNED) {
+      int64_t count = job_active(item->job);
+      if (count < 0) {
+        out = enumeration_failed(env);
+      } else if (count > 0) {
+        out = make_bool(env, false);
+      } else {
+        owned_child_unlink_record(inst, item);
+        out = make_bool(env, true);
+      }
+    } else {
+      owned_child_unlink_record(inst, item);
+      out = make_bool(env, true);
+    }
   }
-  unlink_record(inst, item);
-  return make_bool(env, true);
+  owned_child_record_release(item);
+  return out;
 }
 
 // commit(handle): clears kill-on-close, so neither the launcher's exit nor a
@@ -849,28 +985,33 @@ static napi_value commit(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
   root_state root;
-  if (!item || !require_owned(env, item) || !require_waitable(env, item, &root))
-    return NULL;
-  if (root == ROOT_EXITED) {
-    throw_code(env, "ERR_OWNED_CHILD_EXITED", "Owned child exited before commit.");
-    return NULL;
-  }
-  if (!set_kill_on_close(item->job, false)) {
-    throw_code(env, "ERR_OWNED_CHILD_COMMIT", "Owned child could not be committed.");
-    return NULL;
-  }
-  // A root that exited meanwhile leaves its job to rollback, as above.
-  if (inspect_root(item) != ROOT_RUNNING) {
-    if (!set_kill_on_close(item->job, true)) {
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_owned(env, item) && require_waitable(env, item, &root)) {
+    if (root == ROOT_EXITED) {
+      throw_code(env, "ERR_OWNED_CHILD_EXITED",
+                 "Owned child exited before commit.");
+    } else if (!owned_child_set_kill_on_close(item->job, false)) {
       throw_code(env, "ERR_OWNED_CHILD_COMMIT",
                  "Owned child could not be committed.");
-      return NULL;
+    } else if (inspect_root(item) != ROOT_RUNNING) {
+      // A root that exited meanwhile leaves its job to rollback, as above.
+      if (!owned_child_set_kill_on_close(item->job, true)) {
+        throw_code(env, "ERR_OWNED_CHILD_COMMIT",
+                   "Owned child could not be committed.");
+      } else {
+        throw_code(env, "ERR_OWNED_CHILD_EXITED",
+                   "Owned child exited before commit.");
+      }
+    } else {
+      AcquireSRWLockExclusive(&inst->lock);
+      item->state = COMMITTED;
+      ReleaseSRWLockExclusive(&inst->lock);
+      out = make_bool(env, true);
     }
-    throw_code(env, "ERR_OWNED_CHILD_EXITED", "Owned child exited before commit.");
-    return NULL;
   }
-  item->state = COMMITTED;
-  return make_bool(env, true);
+  owned_child_record_release(item);
+  return out;
 }
 
 // rollbackSync(handle) -> true once the job is empty and the handles closed.
@@ -878,34 +1019,66 @@ static napi_value commit(napi_env env, napi_callback_info info) {
 static napi_value rollback_sync(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
-  if (!item || !require_owned(env, item)) return NULL;
-  if (!rollback_blocking(item)) return make_bool(env, false);
-  unlink_record(inst, item);
-  return make_bool(env, true);
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_owned(env, item)) {
+    if (!owned_child_rollback_blocking(item)) {
+      out = make_bool(env, false);
+    } else {
+      owned_child_unlink_record(inst, item);
+      out = make_bool(env, true);
+    }
+  }
+  owned_child_record_release(item);
+  return out;
 }
 
-// Only failed handle constructions: never touches another caller's delivered child.
+// Only failed daemon/execution handle constructions: never touches delivered
+// children, committed daemons, or helper_mode records. Traverses one record at
+// a time with zero heap allocation so OOM never skips rolling back live trees.
+bool owned_child_rollback_undelivered(instance *inst) {
+  if (!inst) return false;
+  AcquireSRWLockExclusive(&inst->lock);
+  uint64_t pass = ++inst->rollback_pass;
+  if (pass == 0) pass = ++inst->rollback_pass;
+  ReleaseSRWLockExclusive(&inst->lock);
+
+  bool complete = true;
+  for (;;) {
+    record *target = NULL;
+    AcquireSRWLockExclusive(&inst->lock);
+    for (record *item = inst->head; item; item = item->next) {
+      if (!item->helper_mode && !item->delivered && item->state == OWNED &&
+          item->last_rollback_pass != pass) {
+        item->last_rollback_pass = pass;
+        owned_child_record_retain(item);
+        target = item;
+        break;
+      }
+    }
+    ReleaseSRWLockExclusive(&inst->lock);
+    if (!target) break;
+
+    if (owned_child_rollback_blocking(target))
+      owned_child_unlink_record(inst, target);
+    else
+      complete = false;
+    owned_child_record_release(target);
+  }
+  return complete;
+}
+
 static napi_value rollback_undelivered(napi_env env, napi_callback_info info) {
   size_t argc = 0;
   void *data = NULL;
   if (napi_get_cb_info(env, info, &argc, NULL, NULL, &data) != napi_ok || !data)
     return NULL;
-  instance *inst = data;
-  bool complete = true;
-  for (record *item = inst->head; item;) {
-    record *next = item->next;
-    if (!item->delivered && item->state == OWNED) {
-      if (rollback_blocking(item)) unlink_record(inst, item);
-      else complete = false;
-    }
-    item = next;
-  }
-  return make_bool(env, complete);
+  return make_bool(env, owned_child_rollback_undelivered((instance *)data));
 }
 
 // The token user alone: owner, and the only allow ACE (generic read and
 // write), as the secured daemon pipe grants. LocalFree the result.
-static PSECURITY_DESCRIPTOR user_only_descriptor(void) {
+PSECURITY_DESCRIPTOR owned_child_user_only_descriptor(void) {
   union {
     TOKEN_USER user;
     BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
@@ -1051,8 +1224,9 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
   wchar_t *block = valid ? environment_block(environment, env_count) : NULL;
   valid = line && block;
   record *item = valid ? calloc(1, sizeof *item) : NULL;
-  HANDLE job = item ? create_job() : NULL;
-  PSECURITY_DESCRIPTOR descriptor = job ? user_only_descriptor() : NULL;
+  HANDLE job = item ? owned_child_create_job() : NULL;
+  PSECURITY_DESCRIPTOR descriptor =
+      job ? owned_child_user_only_descriptor() : NULL;
   wchar_t names[STDIO_COUNT][PIPE_NAME_CHARS];
   wchar_t *named[STDIO_COUNT] = {NULL, NULL, NULL};
   HANDLE stdio[STDIO_COUNT] = {NULL, NULL, NULL};
@@ -1083,7 +1257,7 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
   free(block);
   if (!started) {
     free(nonce);
-    if (item) close_pipes(item);
+    if (item) owned_child_close_pipes(item);
     if (job) CloseHandle(job);
     free(item);
     throw_code(env, valid ? "ERR_OWNED_CHILD_SPAWN" : "ERR_OWNED_CHILD_ARGUMENT",
@@ -1093,18 +1267,21 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
   }
   free(nonce);
   instance *inst = data;
+  item->ref_count = 1;
   item->serial = (uint64_t)InterlockedIncrement64(&next_serial);
   item->process = created.hProcess;
   item->thread = created.hThread;
   item->job = job;
   item->pid = created.dwProcessId;
   item->state = OWNED;
-  item->next = inst->head;
-  inst->head = item;
+  owned_child_link_record(inst, item);
   BOOL member = FALSE;
-  if (!IsProcessInJob(created.hProcess, job, &member) || !member)
-    return fail_undelivered(env, inst, item);
-  return make_handle(env, inst, item, named);
+  napi_value out_value =
+      (!IsProcessInJob(created.hProcess, job, &member) || !member)
+          ? fail_undelivered(env, inst, item)
+          : make_handle(env, inst, item, named);
+  owned_child_record_release(item);
+  return out_value;
 }
 
 // resume(handle) -> true once the launched child runs. Each of its pipes must
@@ -1115,26 +1292,32 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
 static napi_value resume_child(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
-  if (!item || !require_owned(env, item)) return NULL;
-  bool ok = item->thread != NULL;
-  DWORD self = GetCurrentProcessId();
-  for (size_t n = 0; ok && n < STDIO_COUNT; n++) {
-    ULONG client = 0;
-    ok = !item->pipes[n] ||
-         (GetNamedPipeClientProcessId(item->pipes[n], &client) &&
-          client == self);
+  if (!item) return NULL;
+  napi_value out = NULL;
+  if (require_owned(env, item)) {
+    bool ok = item->thread != NULL;
+    DWORD self = GetCurrentProcessId();
+    for (size_t n = 0; ok && n < STDIO_COUNT; n++) {
+      ULONG client = 0;
+      ok = !item->pipes[n] ||
+           (GetNamedPipeClientProcessId(item->pipes[n], &client) &&
+            client == self);
+    }
+    if (ok) {
+      owned_child_close_pipes(item);
+      ok = ResumeThread(item->thread) != (DWORD)-1;
+      CloseHandle(item->thread);
+      item->thread = NULL;
+    }
+    if (!ok) {
+      throw_code(env, "ERR_OWNED_CHILD_SPAWN",
+                 "Owned child could not be started.");
+    } else {
+      out = make_bool(env, true);
+    }
   }
-  if (ok) {
-    close_pipes(item);
-    ok = ResumeThread(item->thread) != (DWORD)-1;
-    CloseHandle(item->thread);
-    item->thread = NULL;
-  }
-  if (!ok) {
-    throw_code(env, "ERR_OWNED_CHILD_SPAWN", "Owned child could not be started.");
-    return NULL;
-  }
-  return make_bool(env, true);
+  owned_child_record_release(item);
+  return out;
 }
 
 // Windows connection custody is deliberately not Darwin audit evidence.
@@ -1252,10 +1435,12 @@ typedef struct {
   bool server;
   bool *seen;
   HANDLE *client_process;
+  record *owner_record;
 } channel_view;
 
 static bool channel_arg(napi_env env, napi_value handle, instance *inst,
                          channel_view *view) {
+  memset(view, 0, sizeof *view);
   bool tagged = false;
   void *data = NULL;
   if (napi_check_object_type_tag(env, handle, &LAUNCHER_TAG, &tagged) == napi_ok &&
@@ -1281,6 +1466,7 @@ static bool channel_arg(napi_env env, napi_value handle, instance *inst,
   view->server = true;
   view->seen = &item->channel_seen;
   view->client_process = NULL;
+  view->owner_record = item;
   return true;
 }
 
@@ -1348,37 +1534,54 @@ static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
     return NULL;
   }
   if (!channel_arg(env, argv[0], data, &view)) return NULL;
+  napi_value out = NULL;
   if (op == 3) {
     retire_channel(&view);
-    return make_bool(env, true);
+    out = make_bool(env, true);
+    goto done;
   }
   // Custody needs a live peer; EOF instead follows the pipe after queued bytes.
   // A custody observation must not discard those bytes by retiring the pipe.
   if ((op == 2 || op == 4) && (!view.process ||
-      WaitForSingleObject(view.process, 0) != WAIT_TIMEOUT))
-    return make_state(env, "refused");
+      WaitForSingleObject(view.process, 0) != WAIT_TIMEOUT)) {
+    out = make_state(env, "refused");
+    goto done;
+  }
   int connected = channel_connected(&view);
   if (op == 2) {
     napi_value result = make_state(env, connected == 1 ? "connected" : "refused");
     if (connected == 1) {
       napi_value ticks;
       uint64_t created = creation_ticks(view.process);
-      if (!created) return make_state(env, "refused");
+      if (!created) {
+        out = make_state(env, "refused");
+        goto done;
+      }
       napi_create_bigint_uint64(env, created, &ticks);
       napi_set_named_property(env, result, "pid", make_int(env, view.pid));
       napi_set_named_property(env, result, "creationTime", ticks);
     }
-    return result;
+    out = result;
+    goto done;
   }
   if (op == 4) {
-    if (connected != 1) return make_null(env);
+    if (connected != 1) {
+      out = make_null(env);
+      goto done;
+    }
     napi_value result = capture_migration_image(env, view.process, data), ticks, side;
     napi_valuetype type;
-    if (napi_typeof(env, result, &type) != napi_ok || type != napi_object) return result;
+    if (napi_typeof(env, result, &type) != napi_ok || type != napi_object) {
+      out = result;
+      goto done;
+    }
     bool is_null = false;
     napi_value null_value = make_null(env);
     napi_strict_equals(env, result, null_value, &is_null);
-    if (is_null) return result;
+    if (is_null) {
+      out = result;
+      goto done;
+    }
     napi_create_bigint_uint64(env, creation_ticks(view.process), &ticks);
     napi_set_named_property(env, result, "creationTime", ticks);
     napi_set_named_property(env, result, "pid", make_int(env, view.pid));
@@ -1386,25 +1589,31 @@ static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
     napi_set_named_property(env, result, "localParentPid", make_int(env, migration_parent_pid(GetCurrentProcess())));
     napi_create_string_utf8(env, view.server ? "daemon" : "launcher", NAPI_AUTO_LENGTH, &side);
     napi_set_named_property(env, result, "role", side);
-    return result;
+    out = result;
+    goto done;
   }
   DWORD count = 0;
   if (op == 0) {
     uint32_t max = 0;
     if (napi_get_value_uint32(env, argv[1], &max) != napi_ok ||
         !max || max > PIPE_BUFFER) goto argument;
-    if (connected < 0) return make_null(env);
+    if (connected < 0) {
+      out = make_null(env);
+      goto done;
+    }
     char bytes[PIPE_BUFFER];
     if (connected == 1 && !ReadFile(*view.pipe, bytes, max, &count, NULL)) {
       DWORD error = GetLastError();
       if (error != ERROR_NO_DATA && error != ERROR_PIPE_LISTENING) {
         retire_channel(&view);
-        return make_null(env);
+        out = make_null(env);
+        goto done;
       }
     }
     napi_value result;
     napi_create_buffer_copy(env, count, bytes, NULL, &result);
-    return result;
+    out = result;
+    goto done;
   }
   napi_typedarray_type type;
   size_t length = 0, offset = 0;
@@ -1418,14 +1627,17 @@ static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
       !WriteFile(*view.pipe, bytes, (DWORD)length, &count, NULL)) {
     goto closed;
   }
-  return make_int(env, count);
+  out = make_int(env, count);
+  goto done;
 argument:
   throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Owned child call is invalid.");
-  return NULL;
+  goto done;
 closed:
   retire_channel(&view);
   throw_code(env, "ERR_OWNED_CHILD_CHANNEL", "Launcher channel is unavailable.");
-  return NULL;
+done:
+  owned_child_record_release(view.owner_record);
+  return out;
 }
 
 static napi_value channel_read(napi_env env, napi_callback_info info) {
@@ -1463,7 +1675,14 @@ static napi_value set_execution_state(napi_env env, napi_callback_info info) {
 
 NAPI_MODULE_INIT() {
   instance *inst = calloc(1, sizeof *inst);
-  if (!inst || napi_add_env_cleanup_hook(env, env_cleanup, inst) != napi_ok) {
+  if (!inst) {
+    throw_code(env, "ERR_OWNED_CHILD_LOAD", "Owned child support is unavailable.");
+    return NULL;
+  }
+  InitializeSRWLock(&inst->lock);
+  inst->ref_count = 1;
+  inst->env_closing = 0;
+  if (napi_add_env_cleanup_hook(env, env_cleanup, inst) != napi_ok) {
     free(inst);
     throw_code(env, "ERR_OWNED_CHILD_LOAD", "Owned child support is unavailable.");
     return NULL;

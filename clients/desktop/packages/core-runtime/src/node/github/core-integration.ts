@@ -55,6 +55,49 @@ export interface CoreIntegrationHost {
   ): Promise<GitHubCliStarOutcome>;
   /** The machine's Linear connection; a host without it lists no `linear`. */
   readonly linear?: LinearIntegrationPort;
+  /** Probes Cloud API keys; a host without it validates no `canopyCloud.apiKey`. */
+  readonly cloudAccount?: CloudAccountCredentialPort;
+  /** Probes AI gateway keys; a host without it validates no `modelGateway.apiKey`. */
+  readonly modelGateway?: ModelGatewayCredentialPort;
+}
+
+/**
+ * One credential probe as the host observed it. A verdict about the key is a
+ * result; the other outcomes say nothing about the key and carry the host's
+ * own error, so a legacy caller can still surface it.
+ */
+export type CredentialProbeOutcome =
+  | {
+      readonly kind: 'verdict';
+      readonly verdict: CoreIntegrationCredentialValidateResult;
+    }
+  | { readonly kind: 'storage-unavailable'; readonly cause: unknown }
+  | { readonly kind: 'outside-account-policy'; readonly cause: unknown }
+  | { readonly kind: 'not-configured'; readonly cause: unknown };
+
+/** Host port for Cloud API key probes; stores nothing. */
+export interface CloudAccountCredentialPort {
+  /**
+   * Probes `secret`, or without it the key the account authority in use
+   * stores. A blank stored key is an `invalid` verdict.
+   */
+  validate(
+    secret: string | undefined,
+    options: { readonly signal: AbortSignal },
+  ): Promise<CredentialProbeOutcome>;
+}
+
+/** Host port for AI gateway key probes; stores nothing. */
+export interface ModelGatewayCredentialPort {
+  /** Checks the account's gateway policy for the target, then probes. */
+  validate(
+    input: {
+      readonly organizationId: string;
+      readonly baseUrl: string;
+      readonly secret: string;
+    },
+    options: { readonly signal: AbortSignal },
+  ): Promise<CredentialProbeOutcome>;
 }
 
 /**
@@ -800,15 +843,78 @@ export function createCoreIntegrationInstructionHandlers(
         repository: { owner: repository.owner, repo: repository.repo },
       };
     },
-    // `linear.apiToken` is the only kind; the secret goes to the probe alone.
-    'core.integration.credential.validate': async ({ secret }, context) => {
-      if (!host.linear)
-        throw new CanopyOperationError({
-          kind: 'capability_unavailable',
-          message: 'This host validates no Linear credential.',
-          retry: { kind: 'never' },
-        });
-      return host.linear.validate(secret, { signal: context.signal });
+    // The secret goes to the kind's probe alone.
+    'core.integration.credential.validate': async (params, context) => {
+      const options = { signal: context.signal };
+      switch (params.credentialKind) {
+        case 'linear.apiToken':
+          if (!host.linear) throw credentialKindUnavailable('Linear');
+          return host.linear.validate(params.secret, options);
+        case 'canopyCloud.apiKey':
+          if (!host.cloudAccount) throw credentialKindUnavailable('Cloud');
+          return credentialVerdict(
+            await host.cloudAccount.validate(params.secret, options),
+          );
+        case 'modelGateway.apiKey':
+          if (!host.modelGateway) throw credentialKindUnavailable('AI gateway');
+          return credentialVerdict(
+            await host.modelGateway.validate(
+              {
+                organizationId: params.organizationId,
+                baseUrl: params.baseUrl,
+                secret: params.secret,
+              },
+              options,
+            ),
+          );
+      }
     },
   };
+}
+
+function credentialKindUnavailable(label: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: `This host validates no ${label} credential.`,
+    retry: { kind: 'never' },
+  });
+}
+
+/** A verdict as the result; any other outcome as its typed error. */
+function credentialVerdict(
+  outcome: CredentialProbeOutcome,
+): CoreIntegrationCredentialValidateResult {
+  switch (outcome.kind) {
+    case 'verdict':
+      return outcome.verdict;
+    case 'storage-unavailable':
+      throw new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          code: 'core.integration.credential.storageUnavailable',
+          message: 'Secure storage is unavailable for this credential.',
+          retry: { kind: 'never' },
+        },
+        outcome.cause,
+      );
+    case 'outside-account-policy':
+      throw new CanopyOperationError(
+        {
+          kind: 'permission_denied',
+          code: 'core.integration.credential.outsideAccountPolicy',
+          message: "The account's policy does not cover this credential.",
+          retry: { kind: 'never' },
+        },
+        outcome.cause,
+      );
+    case 'not-configured':
+      throw new CanopyOperationError(
+        {
+          kind: 'capability_unavailable',
+          message: 'This host has no provider configured for this credential.',
+          retry: { kind: 'never' },
+        },
+        outcome.cause,
+      );
+  }
 }

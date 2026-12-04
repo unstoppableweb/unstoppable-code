@@ -183,6 +183,8 @@ async function preview(
     budget?: TunnelBudget;
     /** Whether the controller is still authorized; true unless changed. */
     authorized?: { value: boolean };
+    /** Which ports are HTML file servers (CAN-8743), and whose. */
+    htmlServerPort?: (port: number) => 'own' | 'other' | null;
   } = {},
 ): Promise<Preview> {
   const hub = new InMemoryRelayHub();
@@ -201,6 +203,9 @@ async function preview(
     allowed: (): boolean => allowed.value,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.budget ? { budget: options.budget } : {}),
+    ...(options.htmlServerPort
+      ? { htmlServerPort: options.htmlServerPort }
+      : {}),
     deps: {
       lookup: testLookup,
       log: (message, fields): void => {
@@ -734,6 +739,53 @@ describe('web preview through a host session', () => {
     } finally {
       canopy.close();
       await stopChild(busy);
+    }
+  });
+
+  it("reaches Canopy's own HTML file server only for the controller that started it (CAN-8743)", async () => {
+    // Every listener reads as Canopy's, as an HTML file server's does.
+    const canopyOwned = {
+      listenerOwner: (): Promise<'canopy'> => Promise.resolve('canopy'),
+    };
+    const own = await open({
+      deps: canopyOwned,
+      htmlServerPort: (port) => (port === servers.port ? 'own' : null),
+    });
+    expect(await openOutcome(own, '127.0.0.1', servers.port)).toBe('ok');
+    const other = await open({
+      deps: canopyOwned,
+      htmlServerPort: (port) => (port === servers.port ? 'other' : null),
+    });
+    expect(await outcomeWithReason(other, '127.0.0.1', servers.port)).toEqual({
+      outcome: 'policy',
+      reason: 'canopy-listener',
+    });
+    // Another controller's server is refused before anything is dialed,
+    // even where listener owners can't be looked up.
+    const unlookable = await open({
+      deps: { listenerOwner: () => Promise.resolve('unavailable') },
+      htmlServerPort: (port) => (port === servers.port ? 'other' : null),
+    });
+    expect(await openOutcome(unlookable, '127.0.0.1', servers.port)).toBe(
+      'policy',
+    );
+    const none = await open({
+      deps: canopyOwned,
+      htmlServerPort: () => null,
+    });
+    expect(await openOutcome(none, '127.0.0.1', servers.port)).toBe('policy');
+    // The exception holds only at 127.0.0.1, where the server binds: a
+    // Canopy listener on ::1 at that port is still refused.
+    const v6Port = servers.v6Port;
+    if (v6Port !== null) {
+      const v6 = await open({
+        deps: canopyOwned,
+        htmlServerPort: (port) => (port === v6Port ? 'own' : null),
+      });
+      expect(await outcomeWithReason(v6, '[::1]', v6Port)).toEqual({
+        outcome: 'policy',
+        reason: 'canopy-listener',
+      });
     }
   });
 

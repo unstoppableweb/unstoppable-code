@@ -16,6 +16,8 @@ import { pairedLoopbackHost } from './destination';
  *   tab's first load and a typed address. Its redirects keep that initiator.
  *   A public page, an opaque origin (`null`, as a `data:` page has) or any
  *   other origin can't reach the paired computer's servers.
+ * - A tab's page itself, at every redirect hop, is always one of the paired
+ *   computer's local servers (CAN-8762; {@link allowPreviewMainFrame}).
  *
  * A name that only resolves to loopback isn't loopback here; the proxy
  * refuses it after its lookup.
@@ -23,7 +25,15 @@ import { pairedLoopbackHost } from './destination';
 export function allowPreviewRequest(request: {
   url: string;
   initiatorOrigin?: string | undefined;
+  resourceType?: string;
 }): boolean {
+  // A tab's page must be the paired computer's, and still passes the rules
+  // below, so a public frame can't send the tab there either.
+  if (
+    request.resourceType === 'mainFrame' &&
+    !allowPreviewMainFrame(request.url)
+  )
+    return false;
   let url: URL;
   try {
     url = new URL(request.url);
@@ -46,12 +56,25 @@ export function allowPreviewRequest(request: {
   if (pairedLoopbackHost(url.hostname) === null) return true;
   const initiator = request.initiatorOrigin;
   if (initiator === undefined) return true;
-  if (initiator === 'null') return false;
+  // An opaque origin (`null`) isn't a URL, so it is refused here too.
+  return isPairedLoopbackPage(initiator);
+}
+
+/**
+ * Whether a preview tab may show `url` as its page, at every redirect hop:
+ * only the paired computer's local servers, so no public page sits in it.
+ */
+export function allowPreviewMainFrame(url: string): boolean {
+  return isPairedLoopbackPage(url);
+}
+
+/** Whether `url` is a page or origin served from the paired computer's loopback. */
+function isPairedLoopbackPage(url: string): boolean {
   try {
-    const origin = new URL(initiator);
+    const page = new URL(url);
     return (
-      (origin.protocol === 'http:' || origin.protocol === 'https:') &&
-      pairedLoopbackHost(origin.hostname) !== null
+      (page.protocol === 'http:' || page.protocol === 'https:') &&
+      pairedLoopbackHost(page.hostname) !== null
     );
   } catch {
     return false;

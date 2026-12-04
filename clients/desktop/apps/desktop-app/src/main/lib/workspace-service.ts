@@ -30,7 +30,7 @@ import type {
 } from './org-project-setup-journal';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import type { WorkspaceOwnerBinding } from '@canopy/desktop-shared/types';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   type AddWorkspaceFromFolderCheck,
@@ -50,12 +50,7 @@ import {
   cloneRepositoryThroughWorker,
   initializeRepositoryThroughWorker,
 } from '../canopy-runtime/worker-git-repository-creation-dispatch';
-import {
-  getDataDir,
-  getDefaultReposDir,
-  getWorkspaceClaudeMdPath,
-  getWorkspaceDir,
-} from './paths';
+import { getDataDir, getDefaultReposDir, getWorkspaceDir } from './paths';
 import { validateId } from './validation';
 import {
   redactRemoteUrlCredentials,
@@ -101,6 +96,7 @@ import {
 import { prepareNewWorkspaceSourceRepo } from './workspace-source-control';
 import { refreshOrganizationOwner } from './workspace-ownership';
 import { ensureAgentsMdSymlink } from './instruction-files';
+import { createWorkspaceClaudeMd } from './workspace-claude-md';
 import { scaffoldWorkspaceInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
 import { createExternalCoworkWorkspace } from './cowork-workspace-crud';
 import {
@@ -483,8 +479,7 @@ async function createAdmittedTemporaryWorkspace(
       await scaffoldWorkspaceInstructions(
         { content: getDefaultWorkspaceClaudeMd(name), agentsMdAlias: true },
         {
-          writeClaudeMd: (content) =>
-            writeFile(getWorkspaceClaudeMdPath(id), content, 'utf8'),
+          writeClaudeMd: (content) => createWorkspaceClaudeMd(id, content),
           ensureAgentsMdAlias: () => ensureAgentsMdSymlink(wsDir),
         },
       );
@@ -1290,8 +1285,7 @@ async function prepareNewMultiRepoWorkspace(
       agentsMdAlias: false,
     },
     {
-      writeClaudeMd: (content) =>
-        writeFile(getWorkspaceClaudeMdPath(id), content, 'utf8'),
+      writeClaudeMd: (content) => createWorkspaceClaudeMd(id, content),
       ensureAgentsMdAlias: () => ensureAgentsMdSymlink(wsDir),
     },
   );
@@ -1622,11 +1616,7 @@ export async function registerBoundMultiRepoWorkspace(
               },
               {
                 writeClaudeMd: (content) =>
-                  writeFile(
-                    getWorkspaceClaudeMdPath(input.localWorkspaceId),
-                    content,
-                    'utf8',
-                  ),
+                  createWorkspaceClaudeMd(input.localWorkspaceId, content),
                 ensureAgentsMdAlias: () =>
                   ensureAgentsMdSymlink(
                     getWorkspaceDir(input.localWorkspaceId),
@@ -1715,11 +1705,7 @@ export async function registerCloudProjectMultiRepoWorkspace(input: {
               },
               {
                 writeClaudeMd: (content) =>
-                  writeFile(
-                    getWorkspaceClaudeMdPath(input.localWorkspaceId),
-                    content,
-                    'utf8',
-                  ),
+                  createWorkspaceClaudeMd(input.localWorkspaceId, content),
                 ensureAgentsMdAlias: () =>
                   ensureAgentsMdSymlink(
                     getWorkspaceDir(input.localWorkspaceId),

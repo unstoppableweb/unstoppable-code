@@ -135,6 +135,7 @@ export function controllerMayInvoke(
 const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   ...REMOTE_MEMBER_CHANNELS.harnessSetup.invoke,
   REMOTE_IPC_CHANNELS.installedItemsListStatus,
+  REMOTE_IPC_CHANNELS.automationsListArchiveImpact,
 ]);
 
 /**

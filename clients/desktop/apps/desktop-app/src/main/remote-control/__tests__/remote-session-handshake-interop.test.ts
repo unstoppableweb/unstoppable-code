@@ -16,6 +16,7 @@ import {
 import {
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
+  PAIRED_SESSION_REFRESH_RESOURCE,
   RemoteTransportDisconnectedError,
   hostedDelegationSigningBytes,
   type HelloResult,
@@ -511,6 +512,18 @@ describe('handshake interop with the desktop', () => {
           }),
         );
       }
+      // A refused plan write's advice (CAN-8569 part 3b-1).
+      if (method === 'conflict-refusal') {
+        return Promise.reject(
+          Object.assign(new RpcPublicError('Plan changed.'), {
+            operationFailure: {
+              status: 'conflict',
+              code: 'core.plan.revisionConflict',
+              retry: { kind: 'after_refresh', resource: 'core.plan' },
+            },
+          }),
+        );
+      }
       if (method === 'legacy-refusal') {
         return Promise.reject(new RpcPublicError('Legacy refusal.'));
       }
@@ -608,7 +621,8 @@ describe('handshake interop with the desktop', () => {
     }
     // The controller carries the host's status and retry advice (CAN-8603)
     // with unknown effects, since effects and codes never cross. After-refresh
-    // advice arrives without its resource, so it is dropped.
+    // advice arrives without its resource, so it names the paired session's
+    // refresh (CAN-8569 part 3b-1): a refused plan write reads as conflict.
     expect(await shown('never-refusal')).toEqual({
       v: 1,
       legacy: 'RpcRemoteError: Never refusal.',
@@ -621,6 +635,27 @@ describe('handshake interop with the desktop', () => {
     expect(await shown('typed-refusal')).toEqual({
       v: 1,
       legacy: 'RpcRemoteError: Safe refusal.',
+      operationFailure: {
+        status: 'unavailable',
+        retry: {
+          kind: 'after_refresh',
+          resource: PAIRED_SESSION_REFRESH_RESOURCE,
+          delayMs: 12,
+        },
+        effects: 'unknown',
+      },
+    });
+    expect(await shown('conflict-refusal')).toEqual({
+      v: 1,
+      legacy: 'RpcRemoteError: Plan changed.',
+      operationFailure: {
+        status: 'conflict',
+        retry: {
+          kind: 'after_refresh',
+          resource: PAIRED_SESSION_REFRESH_RESOURCE,
+        },
+        effects: 'unknown',
+      },
     });
     // One main record per catalog code: the editor and restart refusals.
     expect(report).toHaveBeenCalledTimes(2);

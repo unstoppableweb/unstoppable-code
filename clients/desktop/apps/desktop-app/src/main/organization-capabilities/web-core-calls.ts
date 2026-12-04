@@ -1,4 +1,5 @@
 import { app } from 'electron';
+import { createHmac, randomBytes } from 'node:crypto';
 import {
   CanopyClientError,
   createCanopyClient,
@@ -7,6 +8,17 @@ import {
 import {
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
+  CatalogRecommendedConnectorCandidatesResultSchema,
+  CatalogRecommendedConnectorsDismissResultSchema,
+  CatalogRecommendedConnectorsListResultSchema,
+  type CatalogRecommendedConnectorsDismissParamsSchema,
+  type CatalogRecommendedConnectorsDismissResult,
+  type CatalogRecommendedConnectorsListParamsSchema,
+  type CatalogRecommendedConnectorsListResult,
+  type CatalogRecommendedConnectorCandidatesParams,
+  type CatalogRecommendedConnectorCandidatesResult,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CatalogOrganizationDefaultsGetResultSchema,
@@ -16,6 +28,7 @@ import {
   composeCanopyInstructionRegistries,
   composeCanopyQueryRegistries,
   type CapabilitySetupItemRef,
+  type CapabilitySetupRecommendedConnectorRef,
   type CatalogOrganizationDefaultsGetResult,
   type CatalogProjectSetupGetResult,
   CORE_ORGANIZATION_TRANSCRIPT_INSTRUCTIONS,
@@ -40,9 +53,14 @@ import {
   type OrgTranscriptSessionsListResult,
   type CapabilitySetupConnectorRef,
   type StoredProjectConnectorSetup,
+  type StoredProjectRecommendedConnectorSetup,
 } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
-import { connectWebCore } from '../canopy-cloud/web-core-connection';
+import {
+  connectWebCore,
+  type WebCoreBindingOptions,
+  type WebCoreCredentials,
+} from '../canopy-cloud/web-core-connection';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 
 /**
@@ -79,10 +97,12 @@ const DEFINITIONS = {
   queries: composeCanopyQueryRegistries(
     CORE_TRANSPORT_QUERY_DEFINITIONS,
     CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
+    CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
   ),
   instructions: composeCanopyInstructionRegistries(
     CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
+    CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
   ),
   streams: {},
 };
@@ -95,10 +115,11 @@ type Client = CanopyClient<
 /** One connection as the signed-in account, closed once `call` settles. */
 async function withWebCoreClient<T>(
   call: (client: Client) => Promise<T>,
+  accountBinding: WebCoreBindingOptions = desktopWebCoreBindingOptions(),
 ): Promise<T> {
   // Not behind the cloud chats flag: the web core gates these calls itself.
   const binding = {
-    ...desktopWebCoreBindingOptions(),
+    ...accountBinding,
     isEnabled: (): boolean => true,
   };
   const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
@@ -113,6 +134,90 @@ async function withWebCoreClient<T>(
     return await call(client);
   } finally {
     await client.close();
+  }
+}
+
+let recommendationKeySecret: Buffer | undefined;
+
+function recommendationAccountKey(
+  credentials: Pick<WebCoreCredentials, 'accountId' | 'apiKey'>,
+): string {
+  recommendationKeySecret ??= randomBytes(32);
+  return createHmac('sha256', recommendationKeySecret)
+    .update(JSON.stringify([credentials.accountId, credentials.apiKey]))
+    .digest('hex');
+}
+
+function recommendationAccountChanged(): CanopyClientError {
+  return new CanopyClientError({
+    kind: 'failed_precondition',
+    message: 'The recommendation account changed.',
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * Refuses unless the signed-in account is the one `accountKey` names: a Use
+ * here started under one account never writes after a switch (CAN-8460).
+ */
+export async function requireRecommendationAccount(
+  accountKey: string,
+): Promise<void> {
+  let credentials: WebCoreCredentials;
+  try {
+    credentials = await desktopWebCoreBindingOptions().readCredentials();
+  } catch {
+    throw recommendationAccountChanged();
+  }
+  if (recommendationAccountKey(credentials) !== accountKey)
+    throw recommendationAccountChanged();
+}
+
+/** Whether `signedIn`, read under the account fence, is what `accountKey` names. */
+export function isRecommendationAccount(
+  accountKey: string,
+  signedIn: Pick<WebCoreCredentials, 'accountId' | 'apiKey'>,
+): boolean {
+  return recommendationAccountKey(signedIn) === accountKey;
+}
+
+/** The account a recommendation write was authorized for is gone. */
+export function recommendationAccountGone(): CanopyClientError {
+  return recommendationAccountChanged();
+}
+
+async function withRecommendationAccount<T>(
+  expectedAccountKey: string | undefined,
+  call: (client: Client) => Promise<T>,
+): Promise<{ accountKey: string; value: T }> {
+  const binding = desktopWebCoreBindingOptions();
+  let accountKey: string | undefined;
+  let mismatch: CanopyClientError | undefined;
+  try {
+    return await withWebCoreClient(
+      async (client): Promise<{ accountKey: string; value: T }> => {
+        if (accountKey === undefined) throw recommendationAccountChanged();
+        return { accountKey, value: await call(client) };
+      },
+      {
+        ...binding,
+        readCredentials: async (): Promise<WebCoreCredentials> => {
+          const credentials = await binding.readCredentials();
+          accountKey = recommendationAccountKey(credentials);
+          if (
+            expectedAccountKey !== undefined &&
+            accountKey !== expectedAccountKey
+          ) {
+            mismatch = recommendationAccountChanged();
+            throw mismatch;
+          }
+          return credentials;
+        },
+      },
+    );
+  } catch (error) {
+    // The binding maps credential failures to a generic signed-out error.
+    throw mismatch ?? error;
   }
 }
 
@@ -165,7 +270,12 @@ export type OrganizationDefaultsUpdateResult = z.output<
  * tell a stale revision from lost access. A web core that does not offer the
  * operation answers `capability_unavailable`.
  */
+type CandidatePage = Omit<CatalogRecommendedConnectorCandidatesParams, 'scope'>;
+
 export interface OrganizationDefaultsSettingsCalls {
+  candidates(
+    input: CandidatePage & { organizationId: string },
+  ): Promise<CatalogRecommendedConnectorCandidatesResult>;
   read(organizationId: string): Promise<CatalogOrganizationDefaultsGetResult>;
   update(input: {
     readonly organizationId: string;
@@ -173,6 +283,8 @@ export interface OrganizationDefaultsSettingsCalls {
     readonly items: readonly CapabilitySetupItemRef[];
     /** The default connections (CAN-6246); absent leaves them unchanged. */
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
+    /** Recommended catalog connectors (CAN-8460); absent leaves them unchanged. */
+    readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
     readonly idempotencyKey: string;
   }): Promise<OrganizationDefaultsUpdateResult>;
 }
@@ -186,8 +298,60 @@ function requireOperation(client: Client, method: string): void {
     });
 }
 
+export function listRecommendedConnectors(
+  params: z.output<typeof CatalogRecommendedConnectorsListParamsSchema>,
+): Promise<{
+  accountKey: string;
+  value: CatalogRecommendedConnectorsListResult;
+}> {
+  const method = 'core.catalog.recommendedConnectors.list';
+  return withRecommendationAccount(
+    undefined,
+    async (client): Promise<CatalogRecommendedConnectorsListResult> => {
+      requireOperation(client, method);
+      return CatalogRecommendedConnectorsListResultSchema.parse(
+        await client.query(method, params),
+      );
+    },
+  );
+}
+
+export async function dismissRecommendedConnector(
+  accountKey: string,
+  params: z.output<typeof CatalogRecommendedConnectorsDismissParamsSchema>,
+): Promise<CatalogRecommendedConnectorsDismissResult> {
+  const method = 'core.catalog.recommendedConnectors.dismiss';
+  const { value } = await withRecommendationAccount(
+    accountKey,
+    async (client): Promise<CatalogRecommendedConnectorsDismissResult> => {
+      requireOperation(client, method);
+      return CatalogRecommendedConnectorsDismissResultSchema.parse(
+        await client.instruction(method, params),
+      );
+    },
+  );
+  return value;
+}
+
+async function readRecommendedConnectorCandidates(
+  params: CatalogRecommendedConnectorCandidatesParams,
+): Promise<CatalogRecommendedConnectorCandidatesResult> {
+  const method = 'core.catalog.recommendedConnectors.candidates';
+  return withWebCoreClient(async (client) => {
+    requireOperation(client, method);
+    return CatalogRecommendedConnectorCandidatesResultSchema.parse(
+      await client.query(method, params),
+    );
+  });
+}
+
 export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDefaultsSettingsCalls {
   return {
+    candidates: ({ organizationId, ...page }) =>
+      readRecommendedConnectorCandidates({
+        ...page,
+        scope: { kind: 'organization', organizationId },
+      }),
     read: (organizationId) =>
       withWebCoreClient(async (client) => {
         requireOperation(client, 'core.catalog.organizationDefaults.get');
@@ -202,6 +366,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       expectedRevision,
       items,
       connectors,
+      recommendedConnectors,
       idempotencyKey,
     }) =>
       withWebCoreClient(async (client) => {
@@ -214,6 +379,9 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
             ...(connectors === undefined
               ? {}
               : { connectors: [...connectors] }),
+            ...(recommendedConnectors === undefined
+              ? {}
+              : { recommendedConnectors: [...recommendedConnectors] }),
             _meta: { idempotencyKey },
           }),
         );
@@ -227,6 +395,9 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
  * signed-in account, refusals left as the web core's `CanopyClientError`.
  */
 export interface ProjectSetupSettingsCalls {
+  candidates(
+    input: CandidatePage & { projectId: string },
+  ): Promise<CatalogRecommendedConnectorCandidatesResult>;
   read(projectId: string): Promise<CatalogProjectSetupGetResult>;
   update(input: {
     readonly projectId: string;
@@ -239,12 +410,19 @@ export interface ProjectSetupSettingsCalls {
      * absent leaves them unchanged.
      */
     readonly connectors?: StoredProjectConnectorSetup;
+    /** Recommended catalog connectors (CAN-8460); absent leaves them unchanged. */
+    readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
     readonly idempotencyKey: string;
   }): Promise<CatalogProjectSetupGetResult>;
 }
 
 export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCalls {
   return {
+    candidates: ({ projectId, ...page }) =>
+      readRecommendedConnectorCandidates({
+        ...page,
+        scope: { kind: 'project', projectId },
+      }),
     read: (projectId) =>
       withWebCoreClient(async (client) => {
         requireOperation(client, 'core.catalog.projectSetup.get');
@@ -267,6 +445,14 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
             added: [...added],
             removed: [...removed],
             dismissedRecommendations: [...dismissedRecommendations],
+            ...(input.recommendedConnectors === undefined
+              ? {}
+              : {
+                  recommendedConnectors: {
+                    added: [...input.recommendedConnectors.added],
+                    removed: [...input.recommendedConnectors.removed],
+                  },
+                }),
             _meta: { idempotencyKey },
           }),
         );

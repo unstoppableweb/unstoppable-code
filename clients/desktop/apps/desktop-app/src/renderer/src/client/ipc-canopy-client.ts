@@ -1,3 +1,8 @@
+import { archiveImpactReadable } from '@/lib/archive-schedule-warning';
+import type {
+  ArchiveScheduleTarget,
+  ArchiveScheduleImpact,
+} from '@canopy/protocol/automations';
 import {
   McpRemovalCandidatesResultSchema,
   InspectMcpRemovalResultSchema,
@@ -12,10 +17,15 @@ import type {
   AccountOrganizationSettingsApi,
   CanopyApi,
   FileTreeRoot,
+  RecommendedConnectorsIpcFailure,
   VoiceCallApi,
 } from '@canopy/desktop-shared/types';
 import { getRemoteControlChatToolFamily } from '@canopy/desktop-shared/lib/remote-control-tool-family';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
+import {
+  CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+  mayChangeCanopyCloudIdentity,
+} from '@/lib/canopyCloudAccountChange';
 import type {
   CanopyCapabilities,
   CanopyClient,
@@ -24,6 +34,7 @@ import type {
 import type {
   CreditsHandoffClient,
   MarketplaceSourcesClient,
+  RecommendedConnectorsClient,
   VoiceFeaturesClient,
 } from '@canopy/app-core/client';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
@@ -172,6 +183,7 @@ const LOCAL_ONLY_DESKTOP_CAPABILITY_OVERRIDES = {
   cloudCapabilityLinks: false,
   cloudReachBack: false,
   accountOrganizationSettings: false,
+  recommendedConnectors: false,
   personalOrganizationUpgrade: false,
   organizationInvites: false,
   personalProjectConversion: false,
@@ -253,6 +265,9 @@ function createNormalDesktopCapabilities(
     // bridge, so they are on only when the preload exposes it.
     accountOrganizationSettings:
       hostedSettings.accountOrganizationSettings === true,
+    recommendedConnectors:
+      typeof window !== 'undefined' &&
+      window.api?.recommendedConnectors !== undefined,
     terminalPty: true,
     // Main persists names; a cloud scope's durable client keeps them in memory.
     terminalRename: true,
@@ -317,6 +332,8 @@ function createNormalDesktopCapabilities(
     chatWorkflows: {
       planMode: true,
       planReview: true,
+      // OpenCode approves through its own atomic send (CAN-8661).
+      atomicPlanApproval: true,
       deferredCapabilities: true,
       independentFork: true,
       // `resumeUsageLimitedChats` resumes an app-closed turn in place.
@@ -645,6 +662,175 @@ function createLazyWorkflowsPanelClient(): WorkflowsPanelClient {
   };
 }
 
+/** A recommendation read or Not now the host refused or could not finish. */
+class RecommendedConnectorsRequestError extends Error {
+  constructor(
+    readonly payload: { readonly kind: string; readonly message: string },
+  ) {
+    super(payload.message);
+    this.name = 'RecommendedConnectorsRequestError';
+  }
+}
+
+async function readRecommendationReply<T extends { readonly ok: true }>(
+  request: () => Promise<T | RecommendedConnectorsIpcFailure>,
+): Promise<T> {
+  let changed = false;
+  // A same-account refresh (billing, for one) keeps the identity, so a
+  // write main already saved for it still counts.
+  const markChanged = (event: Event): void => {
+    if (mayChangeCanopyCloudIdentity(event)) changed = true;
+  };
+  window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, markChanged);
+  try {
+    const reply = await request();
+    if (changed)
+      // As main refuses another account's key, so callers tell an account
+      // change from a read that timed out (`cancelled`).
+      throw new RecommendedConnectorsRequestError({
+        kind: 'failed_precondition',
+        message: 'The recommendation account changed.',
+      });
+    if (!reply.ok) throw new RecommendedConnectorsRequestError(reply.error);
+    return reply;
+  } finally {
+    window.removeEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, markChanged);
+  }
+}
+
+function createDesktopRecommendedConnectors(
+  capabilities: CanopyCapabilities,
+): RecommendedConnectorsClient | undefined {
+  if (
+    capabilities.recommendedConnectors !== true ||
+    isLocalOnlyBuild() ||
+    typeof window === 'undefined'
+  )
+    return undefined;
+  const bridge = window.api?.recommendedConnectors;
+  if (bridge === undefined) return undefined;
+  let accountKey: string | undefined;
+  // Cue readers, told when an account change or a write may change a read.
+  const changeListeners = new Set<() => void>();
+  let stopAuthChanges: (() => void) | undefined;
+  const notifyChange = (): void => {
+    for (const listener of [...changeListeners]) listener();
+  };
+  const onAccountEvent = (event: Event): void => {
+    if (mayChangeCanopyCloudIdentity(event)) notifyChange();
+  };
+  return {
+    accountSession: (): string | undefined => accountKey,
+    onChange: (listener): (() => void) => {
+      if (changeListeners.size === 0) {
+        window.addEventListener(
+          CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT,
+          onAccountEvent,
+        );
+        // Sign-out and credential changes from main (the Orchestrator's,
+        // for one) arrive on their own event.
+        window.addEventListener(
+          CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+          notifyChange,
+        );
+        // An account connection connected or disconnected changes whether
+        // a recommendation still needs connecting.
+        stopAuthChanges = window.mcpServers?.onAuthChanged?.(notifyChange);
+      }
+      changeListeners.add(listener);
+      return (): void => {
+        changeListeners.delete(listener);
+        if (changeListeners.size > 0) return;
+        window.removeEventListener(
+          CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT,
+          onAccountEvent,
+        );
+        window.removeEventListener(
+          CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+          notifyChange,
+        );
+        stopAuthChanges?.();
+        stopAuthChanges = undefined;
+      };
+    },
+    // Cues read without touching the account Not now and Use here act for.
+    peek: async (
+      filter = {},
+    ): ReturnType<RecommendedConnectorsClient['list']> =>
+      (await readRecommendationReply(() => bridge.list(filter))).value,
+    list: async (
+      filter = {},
+    ): ReturnType<RecommendedConnectorsClient['list']> => {
+      const reply = await readRecommendationReply(() => bridge.list(filter));
+      // Only the unfiltered read is what Needs you shows, so Not now, Undo
+      // and Use here act for its account. A project's read (a background
+      // listing, or Use here's fresh read) never moves it: after a switch,
+      // those writes are refused instead of saved for the new account.
+      if (filter.projectId === undefined) accountKey = reply.accountKey;
+      else if (accountKey !== undefined && reply.accountKey !== accountKey)
+        // A project read as another account answers nothing about the rows
+        // on screen: refused as an account change, as main refuses writes.
+        throw new RecommendedConnectorsRequestError({
+          kind: 'failed_precondition',
+          message: 'The recommendation account changed.',
+        });
+      return reply.value;
+    },
+    dismiss: async (
+      request,
+    ): ReturnType<RecommendedConnectorsClient['dismiss']> => {
+      const expectedAccountKey = accountKey;
+      if (expectedAccountKey === undefined)
+        throw new RecommendedConnectorsRequestError({
+          kind: 'failed_precondition',
+          message: 'Read recommendations before changing a dismissal.',
+        });
+      const reply = await readRecommendationReply(() =>
+        bridge.dismiss({ ...request, accountKey: expectedAccountKey }),
+      );
+      notifyChange();
+      return reply.value;
+    },
+    useHere: async (
+      request,
+    ): Promise<{
+      readonly outcome:
+        | 'added'
+        | 'skipped'
+        | 'unchanged'
+        | 'excluded'
+        | 'unresolved';
+    }> => {
+      const expectedAccountKey = accountKey;
+      if (expectedAccountKey === undefined)
+        throw new RecommendedConnectorsRequestError({
+          kind: 'failed_precondition',
+          message: 'Read recommendations before using an account here.',
+        });
+      const { projectId } = request.expectedOwner;
+      // Desktop writes only tracked organization projects, each bound to a
+      // project: an organization-only expectation is not one of them.
+      if (projectId === undefined)
+        throw new RecommendedConnectorsRequestError({
+          kind: 'invalid_argument',
+          message: 'Name the organization project to use the account in.',
+        });
+      const reply = await readRecommendationReply(() =>
+        bridge.useHere({
+          ...request,
+          expectedOwner: {
+            organizationId: request.expectedOwner.organizationId,
+            projectId,
+          },
+          accountKey: expectedAccountKey,
+        }),
+      );
+      notifyChange();
+      return { outcome: reply.outcome };
+    },
+  };
+}
+
 export function createDesktopCanopyClient(
   capabilities: CanopyCapabilities = createDesktopCapabilities(
     resolveDesktopPlatform(),
@@ -653,14 +839,19 @@ export function createDesktopCanopyClient(
   ),
 ): CanopyClient {
   const marketplaceSources = createDesktopMarketplaceSources(capabilities);
+  const recommendedConnectors =
+    createDesktopRecommendedConnectors(capabilities);
   const settings = createHostedSettings(capabilities);
   const reviewApprovals =
     settings === undefined ? undefined : createDesktopReviewApprovals(settings);
   const client = createIpcCanopyClient(desktopTransport, {
-    capabilities:
-      reviewApprovals === undefined
-        ? capabilities
-        : { ...capabilities, reviewApprovalReadiness: true },
+    capabilities: {
+      ...capabilities,
+      recommendedConnectors: recommendedConnectors !== undefined,
+      ...(reviewApprovals === undefined
+        ? {}
+        : { reviewApprovalReadiness: true }),
+    },
     openExternalUrl: (url) => {
       void window.api.browser.openExternal({ url });
     },
@@ -705,7 +896,18 @@ export function createDesktopCanopyClient(
     ...(settings ? { settings } : {}),
   });
   return Object.assign(client, {
+    archiveScheduleImpact: {
+      supports: archiveImpactReadable,
+      list: (target: ArchiveScheduleTarget) =>
+        window.api.automations.listArchiveImpact(target),
+      openWorkflow: (schedule: ArchiveScheduleImpact): void => {
+        void import('@/lib/open-affected-workflow').then(
+          ({ openAffectedWorkflow }) => openAffectedWorkflow(schedule),
+        );
+      },
+    },
     ...(reviewApprovals ? { reviewApprovals } : {}),
+    ...(recommendedConnectors === undefined ? {} : { recommendedConnectors }),
     ...(capabilities.mcpRemoval === true
       ? {
           mcpRemoval: {
@@ -809,6 +1011,7 @@ export function createDesktopCanopyClient(
     | 'bots'
     | 'creditsHandoff'
     | 'orchestratorSettingsDraft'
+    | 'archiveScheduleImpact'
     | 'autoDeleteAttentionReceipts'
     | 'capabilitiesFor'
     | 'listWorkEntryAutoDelete'

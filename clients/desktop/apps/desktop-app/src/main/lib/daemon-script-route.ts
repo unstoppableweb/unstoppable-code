@@ -20,6 +20,7 @@ import { recordScriptStopRoute } from '@canopy/desktop-shared/node/work-counters
 import { getResolvedCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import {
   CanopyHostExecutionSchema,
+  CORE_SCRIPT_GRANTS,
   WORKER_SCRIPT_GRANTS,
   type CanopyCallerDescriptor,
   type CanopyHostExecution,
@@ -148,7 +149,12 @@ async function scriptSession(): Promise<
     clientInstanceId: 'electron-main:scripts',
     authorityId,
     interfaceKind: 'desktop',
-    grants: [WORKER_SCRIPT_GRANTS.execute, WORKER_SCRIPT_GRANTS.read],
+    grants: [
+      WORKER_SCRIPT_GRANTS.execute,
+      WORKER_SCRIPT_GRANTS.read,
+      CORE_SCRIPT_GRANTS.read,
+      CORE_SCRIPT_GRANTS.write,
+    ],
   };
   return getElectronDaemonConnections().get(caller, owner.signal);
 }

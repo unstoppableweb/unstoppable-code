@@ -97,7 +97,11 @@ function refuseRemote(context: CanopyHandlerContext): void {
     return;
   }
   // A download of hundreds of megabytes, or deleting the model, is for the
-  // person at this computer to start.
+  // person at this computer to start. One exception is deliberate: a paired
+  // phone that asks for a voice call while the models are missing makes the
+  // desktop download them as Electron main's own caller, so a call works
+  // without setup at the computer (CAN-8781). Settings → Voice shows that
+  // download as it runs.
   throw new CanopyOperationError({
     kind: 'permission_denied',
     message: 'Only someone at this computer can change its speech model.',

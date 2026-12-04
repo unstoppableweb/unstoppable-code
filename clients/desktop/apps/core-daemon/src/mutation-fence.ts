@@ -665,19 +665,29 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
 }
 
 /**
- * The core's guard on every forwarded `worker.filesystem.*` instruction
- * (CAN-4730 E2-G): every one is a write, so a future one is fenced by
- * default. A reserved workspace is refused as the desktop refuses it; any
- * other write needs a resolvable worktree that no owner has fenced.
+ * The core's guard on every forwarded `worker.filesystem.*` and `worker.git.*`
+ * instruction (CAN-4730 E2-G, CAN-4731): every one is a write, so a future one
+ * is fenced by default. A reserved workspace is refused as the desktop refuses
+ * it; any other write needs a resolvable worktree that no owner has fenced, and
+ * a Git write must name that worktree.
  */
 export function createMutationFenceGuard(options: {
   readonly registry: MutationFenceRegistry;
   readonly lookupWorktreeRoot: WorktreeRootLookup<string | undefined>;
 }): RuntimeInstructionGuard {
   return async (operation, params) => {
-    if (!operation.startsWith('worker.filesystem.')) return;
+    if (
+      !operation.startsWith('worker.filesystem.') &&
+      !operation.startsWith('worker.git.')
+    )
+      return;
     const scope = scopeOf(params);
-    if (!scope?.workspaceId)
+    // A Git write's fence is its worktree's. A repository-scoped one, such as
+    // a branch delete, names none, so no worktree fence could hold it.
+    if (
+      !scope?.workspaceId ||
+      (operation.startsWith('worker.git.') && scope.worktreeId === undefined)
+    )
       throw new CanopyOperationError({
         kind: 'failed_precondition',
         message: 'This write names no worktree, so it is treated as fenced.',

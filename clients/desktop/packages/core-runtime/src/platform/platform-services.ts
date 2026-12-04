@@ -82,6 +82,11 @@ export interface PlatformByteStream {
   read(options?: { readonly signal?: AbortSignal }): Promise<Uint8Array | null>;
   write(bytes: Uint8Array): Promise<void>;
   close(): Promise<void>;
+  /**
+   * Host only: the accepted local socket's descriptor while it is open, for
+   * the kernel's peer credentials (CAN-6986). Undefined when there is none.
+   */
+  readonly descriptor?: () => number | undefined;
 }
 
 export interface PlatformEndpointListener<TAddress> {

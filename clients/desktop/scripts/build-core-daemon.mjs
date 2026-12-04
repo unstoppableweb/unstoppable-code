@@ -61,6 +61,10 @@
  * On Windows, host and win32-x64 staging builds also
  * stage the owned-child addon beside them as core-owned-child.node, which the
  * worker loads for confined capture reads (CAN-5530).
+ * On macOS and Linux every build also stages core-owned-child.node beside the
+ * daemon, which reads local socket peer credentials through it for the owner
+ * handover (CAN-6986): universal on macOS, the build host's architecture on
+ * Linux, and signed with the daemon in the app's signing pass.
  * A successful host build last writes <name>.sources.json
  * (scripts/lib/core-daemon-sources.mjs): the hashes of every bundled input,
  * this script's own modules and the staged runtime packages, which dev runs
@@ -75,6 +79,7 @@ import {
 } from './lib/windows-process-helper.mjs';
 import {
   cpSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -105,6 +110,7 @@ import {
 import { listBrandIds, loadBrand } from './brand/load-brand.mjs';
 import { renderBrandedPipelines } from './brand/render-branded-resources.mjs';
 import { prepareBrand } from './brand/prepare-brand.mjs';
+import { coreDaemonBrandAlias } from './lib/core-daemon-brand-alias.mjs';
 import {
   readCloudBaseUrlForBundle,
   readLocalOnlyBuildEnv,
@@ -250,6 +256,22 @@ if (stagesWindows) {
 const executableName = (name, platformTarget) =>
   `${name}${platformTarget.startsWith('win32-') ? '.exe' : ''}`;
 const exePath = join(outDir, executableName(daemonName(brand), target));
+/**
+ * CAN-6986: whether this host's POSIX owned-child addon runs on `target`: the
+ * Darwin build is universal, the Linux one matches the build host.
+ */
+const ownedChildFits = (target) =>
+  process.platform === 'darwin'
+    ? target.startsWith('darwin-')
+    : process.platform === 'linux' && target === `linux-${process.arch}`;
+
+/** Copies the owned-child addon beside a daemon; Linux packages need 0644. */
+function stageOwnedChild(addon, destination) {
+  const staged = join(destination, DAEMON_W5_CONFINEMENT_ADDON_FILE);
+  cpSync(addon, staged);
+  if (process.platform === 'linux') chmodSync(staged, 0o644);
+}
+
 const stagingDirectory = (stagingTarget) =>
   join(root, '.cache', 'bin', stagingTarget);
 const stagedPaths = (stagingTargets ?? []).map((stagingTarget) =>
@@ -374,6 +396,10 @@ try {
     outfile: bundlePath,
     external: ['node:*'],
     metafile: true,
+    // CAN-7973: the canopy.json filler reads the brand being built.
+    alias: coreDaemonBrandAlias(root, brand.id, (id) =>
+      prepareBrand(id, { log: false }),
+    ),
     define: {
       __CANOPY_COMPILED_RUNTIME__: 'true',
       // CAN-6997: the Cloud account E2E composition also needs its runtime
@@ -655,6 +681,18 @@ try {
       console.log('Building the W5 confinement addon…');
       buildOwnedChild({ out: workingConfinementAddon });
     }
+    // CAN-6986: one POSIX owned-child build, copied beside each daemon it fits.
+    const posixOwnedChild =
+      process.platform !== 'win32' &&
+      stagingTargets.some((staged) => ownedChildFits(staged))
+        ? buildOwnedChild({
+            out: join(
+              outDir,
+              'posix-owned-child',
+              DAEMON_W5_CONFINEMENT_ADDON_FILE,
+            ),
+          })
+        : null;
     for (const [index, stagingTarget] of stagingTargets.entries()) {
       const stagedPath = stagedPaths[index];
       console.log(`Building staged core daemon for ${stagingTarget}…`);
@@ -703,6 +741,8 @@ try {
         destination: dirname(stagedPath),
         target: stagingTarget,
       });
+      if (posixOwnedChild && ownedChildFits(stagingTarget))
+        stageOwnedChild(posixOwnedChild, dirname(stagedPath));
       renameSync(workingPath, stagedPath);
       writeIdentity(stagedPath);
       assertFinalNativeVaultBytes({
@@ -739,6 +779,24 @@ try {
     writeIdentity(exePath);
     if (secretProtection)
       assertFinalNativeVaultBytes({ daemonPath: exePath, target });
+    // A dev host without the addon's toolchain still gets a daemon; it then
+    // composes no owner handover, so a reopened app fails closed (CAN-6986).
+    if (process.platform !== 'win32') {
+      try {
+        const addon = buildOwnedChild({
+          out: join(
+            outDir,
+            'posix-owned-child',
+            DAEMON_W5_CONFINEMENT_ADDON_FILE,
+          ),
+        });
+        if (addon) stageOwnedChild(addon, outDir);
+      } catch (error) {
+        console.warn(
+          `Skipped ${DAEMON_W5_CONFINEMENT_ADDON_FILE} beside the dev daemon: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     stageDaemonCodeGraphRuntime(outDir, target);
     stageDaemonPipelineDefinitions(outDir);
     await stageExecutionHostEntries(outDir);

@@ -177,6 +177,7 @@ function toTypeError(error: unknown): TypeError {
 interface VaultWritePath {
   writer(family: string): VaultFamilyWriter;
   reconcile(): void;
+  forgetRetiredImport(family: string, idempotencyKey: string): void;
 }
 
 /** Mints each family's writer: put here, delete through the delete path. */
@@ -308,27 +309,38 @@ export function createVaultWritePath(
   }
 
   /**
-   * Forgets a stopped put whose intent a copy-slot migration retired, with
-   * the closure it alone holds: a create's placeholder goes, and a replace's
-   * entry shows its committed row again.
+   * Forgets a put whose copy-slot import a newer generation retired. Its
+   * intent is gone, so it can never land: the receipt goes, a create's
+   * placeholder goes, and a replace's entry shows its committed row again,
+   * whether this process or a restart's replay closed it.
    */
-  function forgetRetired(key: string, receipt: PutReceipt): void {
-    const { kind } = receipt.outcome;
+  function forgetRetiredImport(family: string, idempotencyKey: string): void {
+    const key = receiptKey(family, idempotencyKey);
+    const receipt = receipts.get(key);
     if (
-      (kind !== 'unavailable' && kind !== 'outcome_unknown') ||
+      !receipt ||
+      receipt.outcome.kind === 'committed' ||
       receipt.superseded ||
-      receipt.sequence === null
+      store.findIntent(family, idempotencyKey) !== null
     )
       return;
-    const intent = store.findIntent(receipt.family, receipt.idempotencyKey);
-    if (intent?.sequence === receipt.sequence) return;
     receipts.delete(key);
-    if (closedBy.get(receipt.entryId) !== receipt) return;
-    closedBy.delete(receipt.entryId);
-    if (entries.get(receipt.entryId)?.closure !== 'put_pending') return;
-    const row = store.readEntry(receipt.entryId);
-    if (row === null) entries.delete(receipt.entryId);
-    else entries.set(receipt.entryId, committedEntry(vaultId, row));
+    const { entryId } = receipt;
+    const holder = closedBy.get(entryId);
+    if (holder !== undefined && holder !== receipt) return;
+    closedBy.delete(entryId);
+    if (
+      entries.get(entryId)?.closure !== 'put_pending' ||
+      store
+        .listIntents()
+        .some(
+          (intent) => intent.state === 'pending' && intent.entryId === entryId,
+        )
+    )
+      return;
+    const row = store.readEntry(entryId);
+    if (row === null) entries.delete(entryId);
+    else entries.set(entryId, committedEntry(vaultId, row));
   }
 
   /** Retention without a restart; receipts are untouched, so keys replay. */
@@ -353,10 +365,13 @@ export function createVaultWritePath(
   function reconcile(): void {
     recover();
     if (store.state !== 'open') return;
-    receipts.forEach((receipt, key) => {
+    receipts.forEach((receipt) => {
       if (receipt.outcome.kind === 'outcome_unknown' && !receipt.superseded)
         promote(receipt);
-      forgetRetired(key, receipt);
+      // Catches a retire whose journal write was uncertain, so its hook never
+      // ran; a lost intent (no sequence) stays closed until a restart.
+      if (receipt.sequence !== null)
+        forgetRetiredImport(receipt.family, receipt.idempotencyKey);
     });
     deletes.reconcile();
     expireTombstones();
@@ -783,5 +798,6 @@ export function createVaultWritePath(
       });
     },
     reconcile,
+    forgetRetiredImport,
   };
 }

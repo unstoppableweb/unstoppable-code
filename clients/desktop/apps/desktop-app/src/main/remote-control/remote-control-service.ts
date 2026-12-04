@@ -91,10 +91,17 @@ import {
 import type { MainWindowPushSource } from './host/main-window-pushes';
 import type { RemoteUploadStore } from './host/uploads';
 import { TunnelBudget, TunnelDialer } from './host/tunnel-dialer';
+import {
+  isServableHtmlFile,
+  type HtmlFileServers,
+} from './host/html-file-servers';
+import type { AuthorizedFileRoots } from '../lib/authorized-file-open';
 import type { RemoteWebPreviewStore } from './remote-web-preview-store';
 import {
   RemoteWebPreviews,
   type WebPreviewPartition,
+  type WebPreviewTrust,
+  type WebPreviewTrustOutcome,
   type WebPreviewProxy,
 } from './client/web-preview/web-previews';
 import {
@@ -110,6 +117,7 @@ import {
   buildPairingLink,
   REMOTE_METHODS,
   RemoteChannelUnavailableError,
+  RemoteControllerRefusedError,
   isUnknownRemoteMethodError,
   type AppAdvisorWindowStateParams,
   type AccountProxySignInCallbackParams,
@@ -120,6 +128,9 @@ import {
   type PairRequestResult,
   type RemoteVersion,
   type RemoteSessionEndReason,
+  type PreviewHtmlFileParams,
+  type PreviewHtmlFileResult,
+  type RemoteFileTarget,
 } from './remote-protocol';
 import type {
   RelayClientDiagnostic,
@@ -171,6 +182,14 @@ export interface RemoteControlServiceDeps {
   createRelay: (options: RemoteRelayFactoryOptions) => RemoteRelay;
   fetchToken: (deviceId: string) => Promise<DeviceRelayTokenResponse>;
   /**
+   * Binds a relay revocation to the account signed in now, or null when
+   * there is none: the returned call has the relay close a device's open
+   * connections and refuse its earlier tokens (CAN-7468). Used for a
+   * forgotten controller; best effort, since the host has already ended
+   * that controller's sessions.
+   */
+  prepareRelayRevocation?: () => ((deviceId: string) => Promise<void>) | null;
+  /**
    * A stable key for the signed-in account, or null when signed out. The
    * relay and every session belong to the account they started under.
    */
@@ -203,6 +222,16 @@ export interface RemoteControlServiceDeps {
       /** Told whenever the evaluated flags change; returns the removal. */
       onChange(listener: () => void): () => void;
     };
+    /**
+     * Serves this computer's HTML files to the controllers that open them
+     * (CAN-8743). Without it `preview.html-file` is unknown and remote
+     * windows copy HTML files as before.
+     */
+    htmlFiles?: {
+      servers: HtmlFileServers;
+      /** The roots a request's file must be inside; null when it names none. */
+      authorize(target: RemoteFileTarget): Promise<AuthorizedFileRoots | null>;
+    };
   };
   /**
    * Previews of paired computers' local web servers, this computer being
@@ -218,6 +247,7 @@ export interface RemoteControlServiceDeps {
     preparePartition(
       deviceId: string,
       proxy: WebPreviewProxy,
+      trust: WebPreviewTrust,
     ): Promise<WebPreviewPartition>;
   };
   /** This computer's version; sessions need the same protocol on both sides. */
@@ -267,6 +297,11 @@ export interface RemoteControlServiceDeps {
   markDownloaded: (path: string) => Promise<void>;
   /** Opens a file on this computer in its default app. */
   openLocalFile: (path: string) => Promise<void>;
+  /**
+   * Opens `url` in a paired computer's preview dock (CAN-8744), for an HTML
+   * file that computer serves (CAN-8743). Without it HTML files are copied.
+   */
+  openPreviewTab?: (deviceId: string, url: string) => Promise<void>;
   /** Bytes per `file.read`; tests shorten it. */
   fileReadChunkBytes?: number;
   /** Core operations served to paired controllers, whatever their protocol. */
@@ -678,8 +713,12 @@ export class RemoteControlService {
                   this.connections.get(deviceId)?.hostInfo?.name ??
                   'the other computer',
               ),
-            preparePartition: (deviceId, proxy): Promise<WebPreviewPartition> =>
-              controller.preparePartition(deviceId, proxy),
+            preparePartition: (
+              deviceId,
+              proxy,
+              trust,
+            ): Promise<WebPreviewPartition> =>
+              controller.preparePartition(deviceId, proxy, trust),
             ...(deps.log
               ? {
                   log: (message, fields): void => deps.log?.(message, fields),
@@ -816,6 +855,7 @@ export class RemoteControlService {
     this.stopRelay({ cause: 'dispose' });
     this.stopWatchingWebPreviewFlag?.();
     this.webPreviews?.closeAll();
+    this.deps.webPreview?.htmlFiles?.servers.closeAll();
     this.deps.webPreview?.store.dispose();
   }
 
@@ -919,6 +959,15 @@ export class RemoteControlService {
    */
   loadedDeviceId(): string | null {
     return this.identityCache?.deviceId ?? null;
+  }
+
+  /**
+   * This device's relay id from its saved key, or null when it has none.
+   * Reads the key after a restart but never creates one (CAN-7468).
+   */
+  async savedDeviceId(): Promise<string | null> {
+    if (this.identityCache) return this.identityCache.deviceId;
+    return (await this.deps.store.savedIdentity())?.deviceId ?? null;
   }
 
   /**
@@ -1405,6 +1454,7 @@ export class RemoteControlService {
     if (allowed === this.lastWebPreviewAllowed) return;
     this.lastWebPreviewAllowed = allowed;
     if (allowed) return;
+    this.deps.webPreview?.htmlFiles?.servers.closeAll();
     const endingAllControl =
       this.disallowingIncoming > 0 || !this.settingsCache.allowIncoming;
     for (const [hostSession, entry] of Array.from(this.webPreviewDialers)) {
@@ -1419,6 +1469,44 @@ export class RemoteControlService {
         entry.dialer = entry.create();
       }
     }
+  }
+
+  /**
+   * Serves one HTML file, with its folder, to `controllerDeviceId`'s preview
+   * tabs (CAN-8743). The host session already checked that this controller
+   * negotiated preview and that preview is allowed; the file must name its
+   * project and be inside that project's roots.
+   */
+  private async serveHtmlFile(
+    controllerDeviceId: string,
+    params: PreviewHtmlFileParams,
+  ): Promise<PreviewHtmlFileResult> {
+    const htmlFiles = this.deps.webPreview?.htmlFiles;
+    if (!htmlFiles || this.webPreviewPaused.has(controllerDeviceId))
+      throw new RemoteControllerRefusedError(
+        'Web preview is not available for this computer.',
+      );
+    const roots = await htmlFiles.authorize(params);
+    if (roots === null)
+      throw new RemoteControllerRefusedError(
+        'Only a project file opens in a preview tab.',
+      );
+    const served = await htmlFiles.servers.serve(
+      controllerDeviceId,
+      params.absolutePath,
+      roots,
+    );
+    // Preview may have been revoked while the file was checked.
+    if (
+      !this.webPreviewAllowed() ||
+      this.webPreviewPaused.has(controllerDeviceId)
+    ) {
+      htmlFiles.servers.closeFor(controllerDeviceId);
+      throw new RemoteControllerRefusedError(
+        'Web preview is not available for this computer.',
+      );
+    }
+    return served;
   }
 
   private webPreviewBudget(deviceId: string): TunnelBudget {
@@ -1437,6 +1525,7 @@ export class RemoteControlService {
    * allowed on every open once resumed.
    */
   private pauseWebPreviewFor(deviceId: string): () => void {
+    this.deps.webPreview?.htmlFiles?.servers.closeFor(deviceId);
     this.webPreviewPaused.set(
       deviceId,
       (this.webPreviewPaused.get(deviceId) ?? 0) + 1,
@@ -1737,7 +1826,20 @@ export class RemoteControlService {
         this.deps.windows.close(request.deviceId);
       }
     } else {
-      await this.removeController(request.deviceId, { cutOffFirst: true });
+      // Bound before the save, so an account change during it can't move
+      // the revocation to another account.
+      const revokeAtRelay = this.deps.prepareRelayRevocation?.() ?? null;
+      try {
+        await this.removeController(request.deviceId, { cutOffFirst: true });
+      } finally {
+        // Local authorization is already cut, even if the save failed.
+        revokeAtRelay?.(request.deviceId).catch((error: unknown) => {
+          this.deps.log?.(
+            'Remote control could not revoke a forgotten controller at the relay',
+            error,
+          );
+        });
+      }
     }
     await this.reconcile();
     return this.snapshot();
@@ -1775,6 +1877,15 @@ export class RemoteControlService {
     }));
     // Refused at once, even before the save lands and if saving fails.
     this.revokingControllers.add(deviceId);
+    // Attachment pictures stop now, not when the session ends: a controller
+    // revoking its own pairing gets its reply first and its ending later.
+    for (const session of Array.from(this.hostSessions)) {
+      if (
+        session.controllerDeviceId === deviceId ||
+        session.attributedDeviceId === deviceId
+      )
+        session.stopAttachmentPreviews();
+    }
     if (options.cutOffFirst) {
       this.closeControllerSessions(deviceId, 'revoked', 'removed');
     }
@@ -2163,6 +2274,15 @@ export class RemoteControlService {
                 : Promise.resolve({ ok: false, code: 'unavailable' });
             },
             webPreview: { allowed: (): boolean => this.webPreviewAllowed() },
+            ...(this.deps.webPreview.htmlFiles
+              ? {
+                  serveHtmlFile: (
+                    controllerDeviceId: string,
+                    params: PreviewHtmlFileParams,
+                  ): Promise<PreviewHtmlFileResult> =>
+                    this.serveHtmlFile(controllerDeviceId, params),
+                }
+              : {}),
             // One stream ceiling for the session, its hello and its dialer:
             // the paired computer's budget.
             tunnelMaxStreams:
@@ -2223,6 +2343,15 @@ export class RemoteControlService {
         this.webPreviewDialers.get(hostSession)?.dialer.close();
         this.webPreviewDialers.delete(hostSession);
         this.hostSessions.delete(hostSession);
+        // Its HTML file servers close with the controller's last session.
+        if (
+          !Array.from(this.hostSessions).some(
+            (other) => other.controllerDeviceId === session.peerDeviceId,
+          )
+        )
+          this.deps.webPreview?.htmlFiles?.servers.closeFor(
+            session.peerDeviceId,
+          );
         this.setHostWakeLock(this.hostSessions.size > 0);
         this.appAdvisorSurfaces.delete(hostSession);
         const expiry = this.sessionExpiries.get(hostSession);
@@ -2274,6 +2403,13 @@ export class RemoteControlService {
             this.sessionStillAuthorized(session),
           allowed: (): boolean => this.webPreviewAllowed(),
           budget: this.webPreviewBudget(attributedDeviceId),
+          htmlServerPort: (port): 'own' | 'other' | null => {
+            const servers = this.deps.webPreview?.htmlFiles?.servers;
+            if (!servers?.isServerPort(port)) return null;
+            return servers.ownsPort(session.peerDeviceId, port)
+              ? 'own'
+              : 'other';
+          },
           deps: {
             log: (message, fields): void => this.deps.log?.(message, fields),
           },
@@ -3085,6 +3221,54 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
+  /**
+   * The partition a paired computer's preview tabs load in (CAN-8762);
+   * fails unless that computer offers web preview now.
+   */
+  openWebPreview(deviceId: string): Promise<string> {
+    if (!this.webPreviews)
+      return Promise.reject(
+        classifyError(
+          new Error('Web preview is not available.'),
+          'external.state_changed',
+        ),
+      );
+    return this.webPreviews.open(deviceId);
+  }
+
+  /**
+   * A person's grant of one certificate in `deviceId`'s preview (CAN-8745):
+   * its preview moves to a partition that also trusts `key`.
+   */
+  trustWebPreviewCertificate(
+    deviceId: string,
+    key: string,
+    session: object,
+  ): Promise<WebPreviewTrustOutcome> {
+    if (!this.webPreviews) return Promise.resolve('unavailable');
+    return this.webPreviews.trust(deviceId, key, session);
+  }
+
+  /** `deviceId`'s open preview session, which a grant is bound to (CAN-8745). */
+  webPreviewSession(deviceId: string): object | null {
+    return this.webPreviews?.session(deviceId) ?? null;
+  }
+
+  /** Whether `deviceId` offers web preview to this computer now. */
+  webPreviewAvailable(deviceId: string): boolean {
+    return this.webPreviews?.available(deviceId) ?? false;
+  }
+
+  /** Told when a paired computer's preview closes, so its tabs close too. */
+  onWebPreviewClosed(listener: (deviceId: string) => void): () => void {
+    return this.webPreviews?.onClosed(listener) ?? ((): void => undefined);
+  }
+
+  /** Told when a computer's open preview loses its session (CAN-8745). */
+  onWebPreviewSessionLost(listener: (deviceId: string) => void): () => void {
+    return this.webPreviews?.onSessionLost(listener) ?? ((): void => undefined);
+  }
+
   /** Called when a remote window closes. */
   releaseMachine(deviceId: string): void {
     this.connections.get(deviceId)?.release();
@@ -3172,9 +3356,12 @@ export class RemoteControlService {
    * the computer is unpaired, remote control stops or the app quits. Calls
    * and sends go through `invokeComputer` and `sendToComputer`; what the
    * computer reports reaches `onComputerEvent`. Refused unless
-   * `windowlessSession` was given.
+   * `windowlessSession` was given. `joinOnly` never opens a session.
    */
-  async holdComputer(deviceId: string): Promise<PairedComputerHold> {
+  async holdComputer(
+    deviceId: string,
+    options?: { joinOnly?: boolean },
+  ): Promise<PairedComputerHold> {
     this.assertCanHold();
     await this.deps.store.read();
     // The cache, not the read: an unpairing that started during the read
@@ -3192,7 +3379,7 @@ export class RemoteControlService {
     }
     // Remote control may have stopped during the read.
     this.assertCanHold();
-    return this.windowless.hold(host);
+    return this.windowless.hold(host, options);
   }
 
   private assertCanHold(): void {
@@ -3314,7 +3501,7 @@ export class RemoteControlService {
     surface: RemoteSurface = 'main',
   ): Promise<unknown> {
     if (channel === IPC_CHANNELS.fileOpenExternal) {
-      return this.openFileLocally(deviceId, args);
+      return this.openFileLocally(deviceId, args, surface);
     }
     if (getRemoteChannelDisposition(channel) !== 'tunnel') {
       return Promise.reject(
@@ -3335,11 +3522,14 @@ export class RemoteControlService {
   private async openFileLocally(
     deviceId: string,
     args: unknown[],
+    surface: RemoteSurface,
   ): Promise<void> {
     const target = parseFileOpenTarget(args);
     // One session carries the whole copy: if the window closes or the session
     // drops, the copy fails instead of reconnecting, and nothing opens.
     const session = await this.connectionForDevice(deviceId).pinSession();
+    if (await this.openHtmlFileInPreview(deviceId, target, surface, session))
+      return;
     let path: string;
     try {
       path = await copyRemoteFile({
@@ -3374,6 +3564,56 @@ export class RemoteControlService {
       throw error;
     }
     await this.deps.openLocalFile(path);
+  }
+
+  /**
+   * A person's click on a paired computer's HTML file, in that computer's
+   * main window, opens in its preview dock with the file's folder served by
+   * that computer (CAN-8743). Returns false to copy the file as before: the
+   * window isn't the main one, the click names no project, the computer
+   * offers no preview, it refused, or it predates `preview.html-file`.
+   */
+  private async openHtmlFileInPreview(
+    deviceId: string,
+    target: RemoteFileTarget,
+    surface: RemoteSurface,
+    session: PinnedHostSession,
+  ): Promise<boolean> {
+    const openPreviewTab = this.deps.openPreviewTab;
+    const { absolutePath, projectId, worktreeId } = target;
+    if (
+      !openPreviewTab ||
+      surface !== 'main' ||
+      projectId === undefined ||
+      worktreeId === undefined ||
+      !isServableHtmlFile(absolutePath) ||
+      !this.webPreviewAvailable(deviceId)
+    )
+      return false;
+    let served: PreviewHtmlFileResult;
+    try {
+      served = await session.serveHtmlFile({
+        absolutePath,
+        projectId,
+        worktreeId,
+      });
+    } catch (error) {
+      if (!session.active) throw error;
+      this.deps.log?.('An HTML file opens as a copy', {
+        reason: isUnknownRemoteMethodError(
+          error,
+          REMOTE_METHODS.previewHtmlFile,
+        )
+          ? 'unsupported'
+          : 'refused',
+      });
+      return false;
+    }
+    await openPreviewTab(
+      deviceId,
+      `http://${served.host}:${String(served.port)}${served.path}`,
+    );
+    return true;
   }
 
   /**

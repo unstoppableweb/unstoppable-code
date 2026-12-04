@@ -472,6 +472,106 @@ posix('Git write host', () => {
     });
   });
 
+  it('pushes with the request environment and no token when the vault holds no credential, and refuses every other mint refusal (CAN-4731)', async () => {
+    const executable = fakeGit(`env > "${dir}/env"; exit 0`);
+    const reasons: GitHubCredentialLeaseRefusal['reason'][] = [
+      'absent',
+      'stale',
+      'locked',
+      'unavailable',
+      'source_failed',
+    ];
+    for (const reason of reasons) {
+      rmSync(join(dir, 'argv'), { force: true });
+      rmSync(join(dir, 'env'), { force: true });
+      const host = createGitWriteHostWith(
+        {
+          os: process.platform === 'darwin' ? 'darwin' : 'linux',
+          environment,
+          selectExecutable: () => Promise.resolve(executable),
+          githubLeases: {
+            mint: (): Promise<GitHubCredentialLeaseRefusal> =>
+              Promise.resolve({ kind: 'refused', reason }),
+          },
+        },
+        {},
+      );
+      const push = host.port.run(
+        {
+          kind: 'push-head',
+          key: 'one-dispatch',
+          branch: 'main',
+          headSha: 'a'.repeat(40),
+        },
+        dir,
+        { ...environment, FORWARDED_ONLY: 'request' },
+      );
+      if (reason === 'absent') {
+        await expect(push).resolves.toMatchObject({ exitCode: 0 });
+        expect(readFileSync(join(dir, 'argv'), 'utf8')).toBe(
+          `push\norigin\n${'a'.repeat(40)}:refs/heads/main\n`,
+        );
+        const childEnvironment = readFileSync(join(dir, 'env'), 'utf8');
+        expect(childEnvironment).toContain('FORWARDED_ONLY=request\n');
+        expect(childEnvironment).not.toContain('GH_TOKEN');
+      } else if (reason === 'locked') {
+        // The one refusal the user can repair: typed, and still no push.
+        await expect(push).rejects.toMatchObject({
+          payload: {
+            kind: 'failed_precondition',
+            details: { credential: 'locked' },
+            retry: { kind: 'never' },
+          },
+        });
+        expect(() => readFileSync(join(dir, 'argv'))).toThrow();
+      } else {
+        await expect(push).rejects.toMatchObject({
+          payload: { kind: 'permission_denied', retry: { kind: 'never' } },
+        });
+        expect(() => readFileSync(join(dir, 'argv'))).toThrow();
+      }
+      await host.stop(new AbortController().signal);
+    }
+  });
+
+  it('fails a credential-less push to a password-demanding remote at once, never on a prompt (CAN-4731)', async () => {
+    // Git prompts only when the switches allow it; this stand-in then hangs.
+    const executable = fakeGit(
+      [
+        `if [ "$GIT_TERMINAL_PROMPT" != 0 ] || [ "$GCM_INTERACTIVE" != never ] || [ -t 0 ]; then sleep 60; fi`,
+        `echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2`,
+        'exit 128',
+      ].join('\n'),
+    );
+    const host = createGitWriteHostWith(
+      {
+        os: process.platform === 'darwin' ? 'darwin' : 'linux',
+        environment,
+        selectExecutable: () => Promise.resolve(executable),
+        githubLeases: {
+          mint: (): Promise<GitHubCredentialLeaseRefusal> =>
+            Promise.resolve({ kind: 'refused', reason: 'absent' }),
+        },
+      },
+      {},
+    );
+    const started = performance.now();
+    await expect(
+      host.port.run(
+        {
+          kind: 'push-head',
+          key: 'one-dispatch',
+          branch: 'main',
+          headSha: 'a'.repeat(40),
+        },
+        dir,
+        { ...environment, GIT_TERMINAL_PROMPT: '1', GCM_INTERACTIVE: 'always' },
+      ),
+    ).resolves.toEqual({ exitCode: 128, stdout: '', failure: 'authFailed' });
+    expect(performance.now() - started).toBeLessThan(10_000);
+    await host.stop(new AbortController().signal);
+  });
+
   it('waits for pending mint admission on stop and never spawns its admitted push', async () => {
     const executable = fakeGit('exit 0');
     let admit: (() => void) | undefined;
@@ -533,6 +633,52 @@ posix('Git write host', () => {
     await outcome;
     await expect(stopping).resolves.toEqual({ state: 'stopped' });
     expect(revoke).toHaveBeenCalledTimes(1);
+    expect(() => readFileSync(join(dir, 'argv'))).toThrow();
+  });
+
+  it('never spawns a credential-less push whose absent mint settles after stop (CAN-4731)', async () => {
+    const executable = fakeGit('exit 0');
+    let answer: (() => void) | undefined;
+    let mintStarted: (() => void) | undefined;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      mintStarted = resolve;
+    });
+    const host = createGitWriteHostWith(
+      {
+        os: process.platform === 'darwin' ? 'darwin' : 'linux',
+        environment,
+        selectExecutable: () => Promise.resolve(executable),
+        githubLeases: {
+          mint: async (): Promise<GitHubCredentialLeaseRefusal> => {
+            mintStarted?.();
+            await answered;
+            return { kind: 'refused', reason: 'absent' };
+          },
+        },
+      },
+      {},
+    );
+    const running = host.port.run(
+      {
+        kind: 'push-head',
+        key: 'absent-after-stop',
+        branch: 'main',
+        headSha: 'a'.repeat(40),
+      },
+      dir,
+      environment,
+    );
+    const outcome = expect(running).rejects.toEqual(
+      new GitRepositoryWriteError('stopped'),
+    );
+    await started;
+    const stopping = host.stop(new AbortController().signal);
+    answer?.();
+    await outcome;
+    await expect(stopping).resolves.toEqual({ state: 'stopped' });
     expect(() => readFileSync(join(dir, 'argv'))).toThrow();
   });
 

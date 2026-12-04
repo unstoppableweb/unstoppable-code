@@ -2,11 +2,14 @@ import { type JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared';
 import { useBrowserStore } from '@/stores/browserStore';
 import { Surface } from '@canopy/ui-shared/components';
+import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserAuthRequestNoticeProps {
   browserId: string;
   /** Opens the credentials dialog for the pending sign-in. */
   onSignIn: () => void;
+  /** Masks the server's host in session replay (a paired computer's). */
+  maskServer?: boolean;
 }
 
 function authRequestHost(origin: string): string {
@@ -26,6 +29,7 @@ function authRequestHost(origin: string): string {
 export function BrowserAuthRequestNotice({
   browserId,
   onSignIn,
+  maskServer = false,
 }: BrowserAuthRequestNoticeProps): JSX.Element {
   const request = useBrowserStore((s) => s.authRequests[browserId]);
   if (!request) return <></>;
@@ -62,9 +66,13 @@ export function BrowserAuthRequestNotice({
             </>
           }
         >
-          <span className="block truncate" title={request.origin}>
+          <BrowserServerOrigin
+            className="block truncate"
+            title={request.origin}
+            masked={maskServer}
+          >
             {`${authRequestHost(request.origin)} needs you to sign in`}
-          </span>
+          </BrowserServerOrigin>
         </Notice>
       </div>
     </Surface>

@@ -7,6 +7,7 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
+import type { BotProposalStandingScope } from '@canopy/desktop-shared/lib/bot-proposals';
 import {
   BOT_GRANTS,
   type BotRecord,
@@ -123,25 +124,62 @@ export function botMayHoldStandingChoice(botId: string): boolean {
   return botId !== APP_ADVISOR_BOT_ID;
 }
 
-/** The pins and sidebar change's Bot, when it may hold a standing choice. */
-function standingChoiceTarget(change: BotProposalChange): string | null {
-  return isBotPlacementChange(change) &&
-    change.kind === 'update' &&
-    botMayHoldStandingChoice(change.botId)
-    ? change.botId
+/**
+ * The kind of change a "Don't ask again" choice would cover (CAN-8925):
+ * an instructions change, a pins and sidebar change, or a change of only
+ * the name, description and avatar. A new Bot, and an update mixing
+ * placement with other fields, have none and always ask.
+ */
+export function botProposalStandingScope(
+  change: BotProposalChange,
+): BotProposalStandingScope | null {
+  if (change.kind === 'instructions') return 'instructions';
+  if (change.kind !== 'update') return null;
+  if (isBotPlacementChange(change)) return 'placement';
+  const { name, description, glyph, ...others } = change.patch;
+  return Object.values(others).every((value) => value === undefined) &&
+    (name !== undefined || description !== undefined || glyph !== undefined)
+    ? 'details'
     : null;
 }
 
-/** The person's choice for this Bot, when it is still the Bot it was for. */
+/** An entry's kind; entries from before CAN-8925 covered placement only. */
+function entryScope(entry: BotProposalAutoApply): BotProposalStandingScope {
+  return entry.scope ?? 'placement';
+}
+
+/** The change's Bot and kind, when a standing choice may cover it. */
+function standingChoiceTarget(
+  change: BotProposalChange,
+): { botId: string; scope: BotProposalStandingScope } | null {
+  const scope = botProposalStandingScope(change);
+  return scope !== null &&
+    change.kind !== 'create' &&
+    botMayHoldStandingChoice(change.botId)
+    ? { botId: change.botId, scope }
+    : null;
+}
+
+/**
+ * The person's choice for this kind of change to this Bot, when it is still
+ * the Bot it was for.
+ */
 function standingChoiceFor(
   autoApply: readonly BotProposalAutoApply[],
   bot: BotRecord | undefined,
+  scope: BotProposalStandingScope | null,
 ): BotProposalAutoApply | undefined {
-  if (bot === undefined || !botMayHoldStandingChoice(bot.botId))
+  if (
+    scope === null ||
+    bot === undefined ||
+    !botMayHoldStandingChoice(bot.botId)
+  )
     return undefined;
   return autoApply.find(
     (entry) =>
-      entry.botId === bot.botId && entry.botCreatedAt === bot.createdAt,
+      entry.botId === bot.botId &&
+      entry.botCreatedAt === bot.createdAt &&
+      entryScope(entry) === scope,
   );
 }
 
@@ -155,16 +193,20 @@ class StandingChoiceUnavailable extends Error {
 
 /** How an accept was asked for. */
 type AcceptMode =
-  /** The person's Apply; `dontAskAgain` only with a pins and sidebar change. */
+  /** The person's Apply; `dontAskAgain` only with a change of one scope. */
   | { by: 'person'; dontAskAgain: boolean }
-  /** At once, under the person's standing choice for this Bot (CAN-8702). */
+  /**
+   * At once, under the person's standing choice for this kind of change to
+   * this Bot (CAN-8702, CAN-8925).
+   */
   | { by: 'standing_choice'; assertCurrent?: () => true };
 
 export interface BotProposalProposeResult {
   proposalId: string;
   /**
    * Set when the proposal applied at once under the person's standing
-   * choice for this Bot (CAN-8702); null when its card waits for them.
+   * choice for this kind of change to this Bot (CAN-8702, CAN-8925); null
+   * when its card waits for them.
    */
   applied: BotProposalAcceptResult | null;
 }
@@ -182,9 +224,9 @@ export interface BotProposalService {
   get(proposalId: string): Promise<BotProposalRecord | undefined>;
   /**
    * The person's Create or Apply. Never reachable by an agent.
-   * `dontAskAgain` (CAN-8702): the card's checkbox, allowed only for a pins
-   * and sidebar change; once the change applies, later such proposals for
-   * this Bot apply without a card.
+   * `dontAskAgain` (CAN-8702, CAN-8925): the card's checkbox, allowed only
+   * for a change of one standing scope (never a new Bot); once the change
+   * applies, later proposals of that kind for this Bot apply without a card.
    */
   accept(
     proposalId: string,
@@ -192,13 +234,23 @@ export interface BotProposalService {
   ): Promise<BotProposalAcceptResult>;
   /** The person's Not now. Never reachable by an agent. */
   decline(proposalId: string): Promise<void>;
-  /** Whether this Bot's pin and sidebar proposals apply without a card. */
-  readAutoApply(botId: BotRecord['botId']): Promise<boolean>;
   /**
-   * Bot settings' Ask again: later proposals for this Bot get a card. Takes
-   * effect for every proposal not yet applied. Never reachable by an agent.
+   * Whether this Bot's proposals of this kind (pins and sidebar unless
+   * named) apply without a card.
    */
-  revokeAutoApply(botId: BotRecord['botId']): Promise<void>;
+  readAutoApply(
+    botId: BotRecord['botId'],
+    scope?: BotProposalStandingScope,
+  ): Promise<boolean>;
+  /**
+   * Bot settings' Ask again: later proposals of this kind (every kind when
+   * none is named) for this Bot get a card. Takes effect for every proposal
+   * not yet applied. Never reachable by an agent.
+   */
+  revokeAutoApply(
+    botId: BotRecord['botId'],
+    scope?: BotProposalStandingScope,
+  ): Promise<void>;
 }
 
 function refusalReason(
@@ -580,16 +632,13 @@ export function createBotProposalService(
     let record = initial;
     const resumed = record.acceptStartedAt !== null;
     const placement = isBotPlacementChange(record.change);
+    const standing = standingChoiceTarget(record.change);
     // Refused before anything is read or written: the checkbox covers only
-    // a pins and sidebar change of a Bot other than the default one, and the
-    // standing choice nothing else.
-    if (
-      mode.by === 'person' &&
-      mode.dontAskAgain &&
-      standingChoiceTarget(record.change) === null
-    )
+    // a change of one standing scope to a Bot other than the default one
+    // (never a new Bot), and the standing choice nothing else.
+    if (mode.by === 'person' && mode.dontAskAgain && standing === null)
       throw new BotProposalError('invalid_input');
-    if (mode.by === 'standing_choice' && (resumed || !placement))
+    if (mode.by === 'standing_choice' && (resumed || standing === null))
       throw new StandingChoiceUnavailable();
     const tell = mode.by === 'person';
     // A started accept skips admission: it only finishes that attempt.
@@ -625,7 +674,10 @@ export function createBotProposalService(
         // transaction that Bot settings' Ask again also runs in, against
         // the Bot as it is now: a choice turned off, or one for an earlier
         // Bot under this ID, leaves the card for the person.
-        if (standingChoiceFor(tx.autoApply, target) === undefined)
+        if (
+          standingChoiceFor(tx.autoApply, target, standing?.scope ?? null) ===
+          undefined
+        )
           throw new StandingChoiceUnavailable();
         mode.assertCurrent?.();
       }
@@ -670,9 +722,10 @@ export function createBotProposalService(
       acceptedBy: mode.by,
     };
     let autoApply: BotProposalAutoApply[] | undefined;
-    if (mode.by === 'person' && mode.dontAskAgain) {
-      // The choice is for the Bot just changed, as it is now; a Bot deleted
-      // meanwhile gets none. Entries for Bots gone are dropped with it.
+    if (mode.by === 'person' && mode.dontAskAgain && standing !== null) {
+      // The choice is for this kind of change to the Bot just changed, as it
+      // is now; a Bot deleted meanwhile gets none. Entries for Bots gone are
+      // dropped with it.
       let bots: BotRecord[] = [];
       try {
         bots = await dependencies.readVisibleBots();
@@ -685,24 +738,32 @@ export function createBotProposalService(
         autoApply = [
           ...tx.autoApply.filter(
             (entry) =>
-              entry.botId !== bot.botId &&
-              botMayHoldStandingChoice(entry.botId) &&
-              bots.some((candidate) => candidate.botId === entry.botId),
+              // This Bot's other kinds stay while it is the same Bot.
+              (entry.botId !== bot.botId
+                ? bots.some((candidate) => candidate.botId === entry.botId)
+                : entry.botCreatedAt === bot.createdAt &&
+                  entryScope(entry) !== standing.scope) &&
+              botMayHoldStandingChoice(entry.botId),
           ),
           {
             botId: bot.botId,
             botCreatedAt: bot.createdAt,
             grantedAt: tx.now.toISOString(),
             proposalId: record.proposalId,
+            scope: standing.scope,
           },
         ];
     }
-    // The person's answer is told to the chat; one applied under their
-    // standing choice returns to the proposing call instead.
+    // A person's Apply of a new Bot is told to the chat, so it can offer the
+    // Bot's first job (CAN-8700). An applied edit owes no notice: the card
+    // already shows it applied, and a notice would start a turn with
+    // nothing to do (CAN-8935). One applied under their standing choice
+    // returns to the proposing call instead. Refusals still tell the chat.
+    const wakesChat = tell && record.change.kind === 'create';
     await tx.write(
       replaced(
         tx.records,
-        tell
+        wakesChat
           ? withNotice(accepted, notice('accepted', null, tx.now))
           : accepted,
       ),
@@ -794,12 +855,16 @@ export function createBotProposalService(
           result: null,
         };
         await tx.write([...tx.records, record]);
-        // CAN-8702: a pins and sidebar change for a Bot the person chose not
-        // to be asked about applies now, through the same accept as their
-        // Apply; anything that stops it leaves the card for them.
+        // CAN-8702, CAN-8925: a change of a kind the person chose not to be
+        // asked about for this Bot applies now, through the same accept and
+        // admission as their Apply; anything that stops it leaves the card
+        // for them. A new Bot never applies on its own.
         if (
-          !isBotPlacementChange(change) ||
-          standingChoiceFor(tx.autoApply, target) === undefined
+          standingChoiceFor(
+            tx.autoApply,
+            target,
+            botProposalStandingScope(change),
+          ) === undefined
         )
           return { proposalId: record.proposalId, applied: null };
         try {
@@ -855,7 +920,7 @@ export function createBotProposalService(
       });
     },
 
-    async readAutoApply(botId) {
+    async readAutoApply(botId, scope = 'placement') {
       requireEnabled();
       const entries = await dependencies.store.run((tx) =>
         Promise.resolve(tx.autoApply.filter((entry) => entry.botId === botId)),
@@ -864,16 +929,20 @@ export function createBotProposalService(
       const bot = (await dependencies.readVisibleBots()).find(
         (candidate) => candidate.botId === botId,
       );
-      return standingChoiceFor(entries, bot) !== undefined;
+      return standingChoiceFor(entries, bot, scope) !== undefined;
     },
 
-    async revokeAutoApply(botId) {
+    async revokeAutoApply(botId, scope) {
       requireEnabled();
+      // Without a scope every kind for this Bot is turned off.
+      const revoked = (entry: BotProposalAutoApply): boolean =>
+        entry.botId === botId &&
+        (scope === undefined || entryScope(entry) === scope);
       await dependencies.store.run(async (tx) => {
-        if (!tx.autoApply.some((entry) => entry.botId === botId)) return;
+        if (!tx.autoApply.some(revoked)) return;
         await tx.write(
           tx.records,
-          tx.autoApply.filter((entry) => entry.botId !== botId),
+          tx.autoApply.filter((entry) => !revoked(entry)),
         );
       });
     },

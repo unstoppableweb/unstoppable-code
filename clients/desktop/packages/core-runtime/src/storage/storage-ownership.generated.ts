@@ -305,9 +305,9 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "operation_ledger",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 3,
     "backupPolicy": "required_before_flip",
@@ -532,6 +532,17 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/lib/approvals-persistence"
     ]
+  },
+  {
+    "id": "workspace_claude_md",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "desktop_cli",
+      "electron_main",
+      "provider_native"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
   },
   {
     "id": "workspace_index",

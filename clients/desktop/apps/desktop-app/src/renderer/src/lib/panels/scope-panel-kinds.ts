@@ -89,6 +89,26 @@ export function scopeServesActivitySection(
   );
 }
 
+/**
+ * What an empty Activity card says for a scope that serves only some
+ * sections (a task on another computer, a cloud chat), naming them, so it
+ * doesn't read as nothing having happened there (CAN-8862). `undefined` for
+ * a scope that serves them all.
+ */
+export function partialScopeActivityCardEmptyTitle(
+  capabilities: CanopyCapabilities,
+  sections: readonly { readonly id: string; readonly title: string }[],
+): string | undefined {
+  if (capabilities.activitySectionIds === undefined) return undefined;
+  const served = sections
+    .filter((section) => scopeServesActivitySection(capabilities, section.id))
+    .map((section) => section.title);
+  const last = served.pop();
+  if (last === undefined) return undefined;
+  const named = served.length === 0 ? last : `${served.join(', ')} or ${last}`;
+  return `Nothing yet in ${named}. Other activity for this task doesn't show here.`;
+}
+
 /** A layout's scope's capabilities, outside React. */
 function layoutScopeCapabilities(worktreeKey: string): CanopyCapabilities {
   const { projectId } = splitWorktreeKey(worktreeKey);

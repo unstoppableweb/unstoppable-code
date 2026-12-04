@@ -248,6 +248,7 @@ export const REMOTE_IPC_CHANNELS = {
   workEntriesDelete: 'work-entries:delete',
   workEntriesList: 'work-entries:list',
   workEntriesListArchived: 'work-entries:list-archived',
+  automationsListArchiveImpact: 'automations:list-archive-impact',
   workspaceAddFromRemote: 'workspace:add-from-remote',
   workspaceArchiveWorktree: 'workspace:archive-worktree',
   workspaceContextChanged: 'workspace-context:changed',

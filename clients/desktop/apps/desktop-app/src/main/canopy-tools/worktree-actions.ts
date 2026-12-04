@@ -13,9 +13,10 @@ import {
   withWorkflowMakers,
 } from '../pipelines/workflow-provenance-reads';
 import { browserHandoffs } from '../browser/browser-handoffs';
-import type {
-  BrowserSavePdfRequest,
-  BrowserTransferStatus,
+import {
+  isRemotePreviewBrowserScope,
+  type BrowserSavePdfRequest,
+  type BrowserTransferStatus,
 } from '@canopy/execution-engine/types/browser';
 import type { BrowserPostDispatchUnknown } from '@canopy/desktop-shared/types';
 import type { CustomSkillActionFile } from '@canopy/desktop-shared/lib/custom-skill-action-files';
@@ -2276,6 +2277,10 @@ function getRequiredBrowserService(): NonNullable<
   return service;
 }
 
+/** Agents never see a paired computer's preview tabs (CAN-8762). */
+const AGENTS_REFUSED_PREVIEW =
+  "Agents can't use a paired computer's preview tabs.";
+
 function browserNotFound(): AppAdvisorActionResponse {
   return error(
     'not_found',
@@ -3296,6 +3301,11 @@ export async function dispatchScopedBrowserAction(
     runtime,
   );
   if (unavailable) return unavailable;
+  // Agents can't see or use a paired computer's preview tabs (CAN-8762),
+  // whichever browser action names that scope; BrowserService refuses an
+  // agent's create there too.
+  if (isRemotePreviewBrowserScope(runtime.projectId))
+    return error('not_found', AGENTS_REFUSED_PREVIEW);
   // A turn another computer's input drives cannot use this computer's in-app
   // browser: its panels would join the layout that window shows. The calling
   // turn's own inputs decide, not who sent the chat's latest message

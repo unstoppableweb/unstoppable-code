@@ -1,10 +1,8 @@
-import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import {
   getCombinedDiffText,
-  getHeadCommitSha,
-  getMergeBaseForBranch,
+  gitReviewFingerprintReads,
   listUntrackedFiles,
 } from './git';
 import { isPathInside } from './path-safety';
@@ -12,6 +10,7 @@ import { isMultiRepoWorkspace } from './workspace-registry';
 import { getWorktreeDir } from './paths';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import { resolveEffectiveBaseBranchForRepo } from './worktree-base-branches';
+import { computeReviewFingerprint as computeCanonicalReviewFingerprint } from '@canopy/core-runtime/node/review';
 
 export interface ReviewRepoRef {
   repoId: string;
@@ -85,42 +84,14 @@ export async function listReviewRepos(
 export async function computeReviewFingerprint(
   repos: ReviewRepoRef[],
 ): Promise<string> {
-  const hash = createHash('sha256');
-  const sorted = [...repos].sort((a, b) => a.repoId.localeCompare(b.repoId));
-  for (const repo of sorted) {
-    const [head, mergeBase, untracked] = await Promise.all([
-      getHeadCommitSha(repo.repoPath),
-      getMergeBaseForBranch(repo.repoPath, repo.baseBranch ?? undefined),
-      listUntrackedFiles(repo.repoPath),
-    ]);
-    const diffText = await getCombinedDiffText(
-      repo.repoPath,
-      repo.baseBranch ?? undefined,
-      mergeBase,
-    );
-    hash.update(repo.repoId);
-    hash.update('\0');
-    hash.update(repo.baseBranch ?? '');
-    hash.update('\0');
-    hash.update(head ?? '');
-    hash.update('\0');
-    hash.update(mergeBase ?? '');
-    hash.update('\0');
-    hash.update(diffText);
-    hash.update('\0');
-    for (const file of [...untracked].sort()) {
-      let signature = `${file}:missing`;
-      try {
-        const info = await lstat(join(repo.repoPath, file));
-        signature = `${file}:${info.size}:${Math.floor(info.mtimeMs)}`;
-      } catch {
-        // Keep the 'missing' signature — the file vanished mid-scan.
-      }
-      hash.update(signature);
-      hash.update('\n');
-    }
-  }
-  return hash.digest('hex');
+  return computeCanonicalReviewFingerprint(
+    repos.map(({ repoId, repoPath, baseBranch }) => ({
+      repoId,
+      repoPath,
+      baseBranch: baseBranch ?? null,
+    })),
+    gitReviewFingerprintReads(),
+  );
 }
 
 const MAX_FILE_DIFF_LINES = 400;

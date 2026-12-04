@@ -2,9 +2,12 @@ import { type JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared';
 import { useBrowserStore } from '@/stores/browserStore';
 import { Surface } from '@canopy/ui-shared/components';
+import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserFileChooserNoticeProps {
   browserId: string;
+  /** Masks the page's server in session replay (a paired computer's). */
+  maskServer?: boolean;
 }
 
 function originHost(origin: string): string {
@@ -22,6 +25,7 @@ function originHost(origin: string): string {
  */
 export function BrowserFileChooserNotice({
   browserId,
+  maskServer = false,
 }: BrowserFileChooserNoticeProps): JSX.Element {
   const chooser = useBrowserStore((s) => s.fileChoosers[browserId]);
   if (!chooser) return <></>;
@@ -55,11 +59,15 @@ export function BrowserFileChooserNotice({
             </>
           }
         >
-          <span className="block truncate" title={chooser.frameOrigin}>
+          <BrowserServerOrigin
+            className="block truncate"
+            title={chooser.frameOrigin}
+            masked={maskServer}
+          >
             {chooser.multiple
               ? `${host} is asking for files`
               : `${host} is asking for a file`}
-          </span>
+          </BrowserServerOrigin>
         </Notice>
       </div>
     </Surface>

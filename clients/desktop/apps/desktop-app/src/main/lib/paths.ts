@@ -226,7 +226,7 @@ function isAppManagedChatWorkspaceId(workspaceId: string): boolean {
   );
 }
 
-function isAppManagedChatWorkspace(workspaceId: string): boolean {
+export function isAppManagedChatWorkspace(workspaceId: string): boolean {
   const identity = codeReviewStorageIdentity.getStore();
   if (identity?.active && workspaceId === CODE_REVIEW_CHAT_PROJECT_ID)
     return identity.appManaged;
@@ -309,6 +309,11 @@ export function getBotProposalsFilePath(): string {
 /** The project tasks each Bot monitors (BOTS-21). */
 export function getBotMonitorsFilePath(): string {
   return join(getDataDir(), 'bot-monitors.json');
+}
+
+/** Task results owed to the Bot chats that started the work (CAN-8875). */
+export function getBotTaskResultsFilePath(): string {
+  return join(getDataDir(), 'bot-task-results.json');
 }
 
 /** What each Bot chat's provider session started with (CAN-8236). */
@@ -825,6 +830,17 @@ export function getArchivedContainerCostDir(
   containerId: string,
 ): string {
   return join(getArchivedContainerDir(projectId, containerId), 'cost');
+}
+
+/**
+ * The folder a worktree's attachments folder lives under, which this app
+ * owns: an app-managed chat workspace's folder or the workspace's own data
+ * folder. {@link getWorktreeAttachmentsDir} is always inside it.
+ */
+export function getWorktreeAttachmentsParentDir(projectId: string): string {
+  return isAppManagedChatWorkspace(projectId)
+    ? getAppManagedChatWorkspaceDir(projectId)
+    : getWorkspaceDir(projectId);
 }
 
 export function getWorktreeAttachmentsDir(

@@ -1,3 +1,4 @@
+import { DUPLICATE_WORKFLOW_TO_RUN_AS_YOURS } from '@canopy/ui-shared/components';
 /**
  * A workflow page's schedules (CAN-5782): the automation records that run its
  * pipeline on a time, edited on its Trigger tab. Each is a draft of its
@@ -51,6 +52,7 @@ import {
   type PipelineTriggerSchedules,
   type UnsavedChangesSaveResult,
 } from '@canopy/ui-app/workflows';
+import { SHARED_ARTIFACT_COPY } from '@canopy/ui-app/shared-artifacts';
 import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { automationTrigger } from '@/lib/workflows/library-projection';
 import { workflowScheduleDiscardSnapshot } from '@canopy/desktop-shared/lib/stored-automation-activity';
@@ -86,6 +88,7 @@ import {
   savedScheduleOrder,
   useScheduleDrafts,
   type ScheduleDraft,
+  type ScheduleDraftError,
   type ScheduleDraftSource,
 } from './useScheduleDrafts';
 import { scheduleRunsIn, type ScheduleRunsIn } from '@/lib/scheduleRunsIn';
@@ -170,7 +173,7 @@ const AGENT_ORIGIN_NOTICE = {
   schedule:
     "An agent created this schedule. Its runs keep the agent's restrictions.",
 } as const;
-const AGENT_ORIGIN_DUPLICATE = 'Duplicate the workflow to run it as yours.';
+
 const AGENT_ORIGIN_SAVE_FIRST =
   'Save your changes, then duplicate the workflow to run it as yours.';
 const NEW_SCHEDULE = 'New schedule';
@@ -475,7 +478,10 @@ export function useWorkflowSchedules({
   const carriedRef = useRef(
     new Map<
       string,
-      { pending: FormState | undefined; message: string | undefined }
+      {
+        pending: FormState | undefined;
+        refusal: ScheduleDraftError | undefined;
+      }
     >(),
   );
   // Discard clears drafts, but a create receipt is saved until the list catches up.
@@ -533,24 +539,17 @@ export function useWorkflowSchedules({
             ? receipt
             : undefined;
         const carried = carriedRef.current.get(activity.id);
-        const message =
-          carried?.message ??
+        const initialError: ScheduleDraftError | undefined =
+          carried?.refusal ??
           (createError?.activityId === activity.id
-            ? createError.message
+            ? { message: createError.message, section: 'trigger' }
             : undefined);
         return {
           key: activity.id,
           activity: newerReceipt?.activity ?? activity,
           stored: true,
           ...(carried?.pending ? { pending: carried.pending } : {}),
-          ...(message !== undefined
-            ? {
-                initialError: {
-                  message,
-                  section: 'trigger',
-                },
-              }
-            : {}),
+          ...(initialError !== undefined ? { initialError } : {}),
         };
       }),
       ...newRows,
@@ -571,7 +570,7 @@ export function useWorkflowSchedules({
         expanded === key ? (replacement?.key ?? null) : expanded,
       );
     },
-    onCreated: (key, activity, pending, message) => {
+    onCreated: (key, activity, pending, refusal) => {
       const listed = records.find((record) => record.id === activity.id);
       if (listed === undefined || savedScheduleOrder(listed, activity) < 0) {
         createdReceiptsRef.current.set(activity.id, {
@@ -581,8 +580,8 @@ export function useWorkflowSchedules({
         });
         void hydrate();
       }
-      if (pending !== undefined || message !== undefined)
-        carriedRef.current.set(activity.id, { pending, message });
+      if (pending !== undefined || refusal !== undefined)
+        carriedRef.current.set(activity.id, { pending, refusal });
       // The row stays, read-only, until its record is listed: until then
       // the page still counts as unsaved and Save can't report its edits
       // as written.
@@ -970,6 +969,108 @@ export function useWorkflowSchedules({
     [draftRefusal, drafts, loadMachinePreferences, name, pipeline],
   );
 
+  // CAN-8019: an agent's last change to the workflow refuses its schedules'
+  // artifact grants. One click takes the saved content over, as Approve for
+  // schedules does, then saves the schedules again so the grant is issued.
+  // The takeover is the workflow's, but it starts from one schedule: that
+  // row shows its progress and failure; the others wait while it runs.
+  const [takeover, setTakeover] = useState<{
+    readonly key: string;
+    readonly busy: boolean;
+    readonly error?: string;
+  } | null>(null);
+  const agentWrittenFacts = workflowPage?.agentWritten;
+  const makeWorkflowMine = useCallback(
+    async (key: string): Promise<void> => {
+      if (pipelineId === undefined || agentWrittenFacts === undefined) return;
+      setTakeover({ key, busy: true });
+      // Once the approval lands the workflow is the person's, so a later
+      // failure says so instead of that the takeover failed.
+      let approved = false;
+      const failed = (): string =>
+        approved
+          ? SHARED_ARTIFACT_COPY.autoUpdateWorkflowMineSaveAgain
+          : SHARED_ARTIFACT_COPY.autoUpdateWorkflowMakeMineFailed;
+      try {
+        const result = await window.pipelines.approveForSchedules({
+          pipelineId,
+          revision: agentWrittenFacts.revision,
+          contentDigest: agentWrittenFacts.contentDigest,
+          packageDigest: agentWrittenFacts.packageDigest,
+        });
+        approved = result.success;
+        // The page's facts and the schedules' agent notes reload either way.
+        await Promise.all([pipelines.refresh(), automations.reload()]);
+        if (!result.success) {
+          setTakeover({ key, busy: false, error: result.error ?? failed() });
+          return;
+        }
+        // `saveAll` reads the drafts live; the name and pipeline it holds
+        // are unchanged, since the takeover rewrote no content.
+        const saved = await saveAll();
+        // A failure on a schedule shows there; any other shows here.
+        setTakeover(
+          saved.ok || saved.onSchedule === true
+            ? null
+            : { key, busy: false, error: saved.message ?? failed() },
+        );
+      } catch (error) {
+        reportClientAppError(error);
+        setTakeover({ key, busy: false, error: failed() });
+      }
+    },
+    [agentWrittenFacts, automations, pipelineId, pipelines, saveAll],
+  );
+  const artifactTakeover = useCallback(
+    (draft: ScheduleDraft): ScheduleArtifactTakeover | undefined => {
+      if (draft.error?.artifactWorkflowAgentWritten !== true) return undefined;
+      const own = takeover?.key === draft.key ? takeover : undefined;
+      const onMakeMine = (): void => {
+        void makeWorkflowMine(draft.key);
+      };
+      if (agentGranted)
+        return { detail: SHARED_ARTIFACT_COPY.autoUpdateWorkflowAgentGranted };
+      if (pipelineDirty)
+        return {
+          detail: SHARED_ARTIFACT_COPY.autoUpdateWorkflowSaveChangesFirst,
+        };
+      // No facts: the workflow is already the person's. This row's takeover
+      // may still be saving, or have failed after its approval landed;
+      // otherwise saving again issues the grant.
+      if (agentWrittenFacts === undefined)
+        return own?.busy === true
+          ? {
+              busy: true,
+              detail: SHARED_ARTIFACT_COPY.autoUpdateWorkflowMakeMineApproves,
+              onMakeMine,
+            }
+          : {
+              detail:
+                own?.error ?? SHARED_ARTIFACT_COPY.autoUpdateWorkflowSaveAgain,
+            };
+      // The page holds another revision than the list read, so what the
+      // person sees isn't what a takeover would name. An entry with no
+      // revision is at 0, as Approve for schedules reads it.
+      if ((info?.revision ?? 0) !== agentWrittenFacts.revision)
+        return { detail: SHARED_ARTIFACT_COPY.autoUpdateWorkflowReopen };
+      return {
+        busy: own?.busy === true,
+        disabled: takeover?.busy === true && own === undefined,
+        detail:
+          own?.error ?? SHARED_ARTIFACT_COPY.autoUpdateWorkflowMakeMineApproves,
+        onMakeMine,
+      };
+    },
+    [
+      agentGranted,
+      agentWrittenFacts,
+      info?.revision,
+      makeWorkflowMine,
+      pipelineDirty,
+      takeover,
+    ],
+  );
+
   const { discard: discardDrafts, captureDiscardCheck: captureDraftCheck } =
     drafts;
   const captureDiscardCheck = useCallback((): (() => boolean) => {
@@ -1288,6 +1389,9 @@ export function useWorkflowSchedules({
               ? rowError.message
               : (draft.error?.message ?? null)
           }
+          {...(rowError?.key !== draft.key
+            ? { artifactTakeover: artifactTakeover(draft) }
+            : {})}
           {...(resetAliasId !== undefined
             ? {
                 onUseWorkflowDefault: (): void => {
@@ -1352,6 +1456,7 @@ export function useWorkflowSchedules({
       );
     },
     [
+      artifactTakeover,
       automations,
       botInputs,
       cloudRuns,
@@ -1420,7 +1525,7 @@ export function useWorkflowSchedules({
                 ? AGENT_ORIGIN_NOTICE[agentOrigin]
                 : unsaved
                   ? `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${AGENT_ORIGIN_SAVE_FIRST}`
-                  : `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${AGENT_ORIGIN_DUPLICATE}`}
+                  : `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${DUPLICATE_WORKFLOW_TO_RUN_AS_YOURS}`}
             </Notice>
           ) : null;
         const stopNotice =
@@ -1628,6 +1733,19 @@ export function useWorkflowSchedules({
   };
 }
 
+/**
+ * What a schedule shows beside an artifact grant an agent's change to the
+ * workflow refused (CAN-8019): the one-step takeover when the person can
+ * take it, else what they can do instead.
+ */
+interface ScheduleArtifactTakeover {
+  readonly detail?: string;
+  readonly busy?: boolean;
+  /** Another schedule's takeover of the same workflow is running. */
+  readonly disabled?: boolean;
+  readonly onMakeMine?: () => void;
+}
+
 interface ScheduleBodyProps {
   readonly draft: ScheduleDraft;
   /** Whether its section is on screen: a hidden form doesn't scan. */
@@ -1652,6 +1770,8 @@ interface ScheduleBodyProps {
   readonly error: string | null;
   /** Offered when a model alias choice blocks the save and has a default. */
   readonly onUseWorkflowDefault?: () => void;
+  /** The error is an artifact grant an agent's change refused (CAN-8019). */
+  readonly artifactTakeover?: ScheduleArtifactTakeover;
   readonly running: boolean;
   readonly onChange: (next: FormState) => void;
   readonly onMount: (next: FormState) => void;
@@ -1676,6 +1796,7 @@ function ScheduleBody({
   botInputs,
   error,
   onUseWorkflowDefault,
+  artifactTakeover,
   running,
   onChange,
   onMount,
@@ -1709,7 +1830,7 @@ function ScheduleBody({
         saving={draft.saving || moving}
         projects={projects}
         scope={scope}
-        error={onUseWorkflowDefault ? null : error}
+        error={onUseWorkflowDefault || artifactTakeover ? null : error}
         fieldGroup="trigger"
         active={active}
         showEnabledField={false}
@@ -1733,6 +1854,34 @@ function ScheduleBody({
           data-testid="workflow-schedule-model-alias-error"
         >
           {error}
+        </Notice>
+      ) : null}
+      {artifactTakeover && error ? (
+        <Notice
+          intent="destructive"
+          errorSource="workflow-schedule-artifact-agent-written"
+          {...(artifactTakeover.onMakeMine
+            ? {
+                actions: (
+                  <NoticeButton
+                    busy={artifactTakeover.busy === true}
+                    disabled={artifactTakeover.disabled === true}
+                    onClick={artifactTakeover.onMakeMine}
+                    data-testid="workflow-schedule-artifact-make-mine"
+                  >
+                    {SHARED_ARTIFACT_COPY.autoUpdateWorkflowMakeMine}
+                  </NoticeButton>
+                ),
+              }
+            : {})}
+          data-testid="workflow-schedule-artifact-agent-written"
+        >
+          <p>{error}</p>
+          {artifactTakeover.detail ? (
+            <p data-testid="workflow-schedule-artifact-agent-written-detail">
+              {artifactTakeover.detail}
+            </p>
+          ) : null}
         </Notice>
       ) : null}
       {!inCloud && state.actionType === 'worktree_pipeline' ? (

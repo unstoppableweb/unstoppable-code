@@ -9,6 +9,7 @@ import {
 } from '@canopy/desktop-shared/lib/workflow-target';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
 import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   inlineFailureReason,
   inlineFailureText,
@@ -1497,7 +1498,10 @@ function uncardedLiveTasks(
     .flatMap((entry) => {
       const tab = tabs.find((candidate) => candidate.id === entry.chatId);
       const harness = tab?.executionHarness ?? getLockedHarness(tab);
-      const canStop = harness === undefined || harness === 'claude';
+      // Only its own computer can stop a paired task's work.
+      const canStop =
+        !isPairedComputerId(projectId) &&
+        (harness === undefined || harness === 'claude');
       return entry.liveTasks
         .filter(
           (task) => !carded.has(JSON.stringify([entry.chatId, task.taskId])),
@@ -1782,7 +1786,12 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'navigation.open_chat_turn': {
       if (!readString(action, 'projectId')) return missing('projectId');
       if (!readString(action, 'chatId')) return missing('chatId');
-      if (!readString(action, 'userMessageId')) return missing('userMessageId');
+      if (
+        action.userMessageId !== undefined &&
+        !readString(action, 'userMessageId')
+      ) {
+        return invalid('userMessageId');
+      }
       if (
         action.worktreeId !== undefined &&
         !readString(action, 'worktreeId')
@@ -10226,7 +10235,9 @@ async function routeAction(
         projectId: action.projectId,
         ...(action.worktreeId ? { worktreeId: action.worktreeId } : {}),
         chatId: action.chatId,
-        userMessageId: action.userMessageId,
+        ...(action.userMessageId
+          ? { userMessageId: action.userMessageId }
+          : {}),
       });
       if (!result.ok) {
         return {
@@ -12979,7 +12990,7 @@ async function routeAction(
               kind: process.kind,
               description: process.advisorDescription ?? process.toolName,
               status: process.status,
-              canStop: process.canStop,
+              canStop: process.canStop && !isPairedComputerId(action.projectId),
             })),
             // Provider descriptions can carry prompt text, so these rows
             // have none.
@@ -13023,13 +13034,14 @@ async function routeAction(
           },
         };
       }
-      if (!process.canStop) {
+      if (!process.canStop || isPairedComputerId(action.projectId)) {
         return {
           ok: false,
           error: {
             code: 'surface_unavailable',
-            message:
-              'task' in process
+            message: isPairedComputerId(action.projectId)
+              ? `Background process ${action.taskId} runs on another computer. Stop it there.`
+              : 'task' in process
                 ? `Background task ${action.taskId} has no per-task Stop in this chat's provider.`
                 : `Background process ${action.taskId} is no longer running.`,
           },

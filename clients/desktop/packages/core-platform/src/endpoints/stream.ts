@@ -3,6 +3,17 @@ import type { PlatformByteStream } from '@canopy/core-runtime';
 
 export const MAX_BYTES = 64 * 1024;
 
+/** The socket's open descriptor; undefined for a pipe handle or once closed. */
+function socketDescriptor(socket: Socket): number | undefined {
+  const handle: unknown = Reflect.get(socket, '_handle');
+  if (socket.destroyed || typeof handle !== 'object' || handle === null)
+    return undefined;
+  const fd: unknown = Reflect.get(handle, 'fd');
+  return typeof fd === 'number' && Number.isSafeInteger(fd) && fd >= 0
+    ? fd
+    : undefined;
+}
+
 /** One outstanding read/write per stream; no application-side unbounded queue. */
 export function byteStream(socket: Socket): PlatformByteStream {
   const controller = new AbortController();
@@ -45,6 +56,7 @@ export function byteStream(socket: Socket): PlatformByteStream {
 
   return {
     signal: controller.signal,
+    descriptor: (): number | undefined => socketDescriptor(socket),
     read: async (options): Promise<Uint8Array | null> => {
       if (reading) throw new Error('Concurrent read.');
       reading = true;

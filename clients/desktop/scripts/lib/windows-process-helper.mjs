@@ -4,7 +4,10 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { readFileSync, copyFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isX64PeImage, stripPeAuthenticodeSignature } from './pe-signature.mjs';
+import {
+  isPeImageForArch,
+  stripPeAuthenticodeSignature,
+} from './pe-signature.mjs';
 
 export const PROCESS_HELPER = 'canopy-process-identity.exe';
 export const PROCESS_SOURCE =
@@ -22,63 +25,94 @@ export const PROCESS_FLAGS = [
   '/WX',
   '/D_WIN32_WINNT=0x0600',
 ];
-// advapi32 supplies OpenProcessToken/GetTokenInformation for --token-user.
-export const PROCESS_LINK = [
-  '/MACHINE:X64',
+const PROCESS_LINK_LIBS = Object.freeze([
   'advapi32.lib',
   'wtsapi32.lib',
   'psapi.lib',
-];
-export const PROCESS_RECIPE = JSON.stringify([
-  'v21:msvc-x64-cold-observation-file-type-fail-closed',
-  ...PROCESS_FLAGS,
-  ...PROCESS_LINK,
-  'authenticode-image-digest',
 ]);
+function assertSupportedHelperArch(arch) {
+  if (arch !== 'x64' && arch !== 'arm64') {
+    throw new Error(`Unsupported Windows process helper architecture: ${arch}`);
+  }
+  return arch;
+}
+export function processLinkFlags(arch = 'x64') {
+  const valid = assertSupportedHelperArch(arch);
+  return [
+    valid === 'arm64' ? '/MACHINE:ARM64' : '/MACHINE:X64',
+    ...PROCESS_LINK_LIBS,
+  ];
+}
+export function processRecipe(arch = 'x64') {
+  const valid = assertSupportedHelperArch(arch);
+  return JSON.stringify([
+    `v21:msvc-${valid}-cold-observation-file-type-fail-closed`,
+    ...PROCESS_FLAGS,
+    ...processLinkFlags(valid),
+    'authenticode-image-digest',
+  ]);
+}
+// advapi32 supplies OpenProcessToken/GetTokenInformation for --token-user.
+export const PROCESS_LINK = processLinkFlags('x64');
+export const PROCESS_RECIPE = processRecipe('x64');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-export function processSourceDigest(root) {
+export function processSourceDigest(root, arch = 'x64') {
   return hash(
     Buffer.concat([
       ...PROCESS_SOURCES.map((source) => readFileSync(join(root, source))),
-      Buffer.from(PROCESS_RECIPE),
+      Buffer.from(processRecipe(arch)),
     ]),
   );
 }
 // Compare executable content across release signing, not signature bytes.
 // Existing release signature verification remains responsible for signer trust.
-export function processImageDigest(bytes) {
-  if (!isX64PeImage(bytes))
-    throw new Error('Windows process helper is not x64 PE');
+export function processImageDigest(bytes, arch = 'x64') {
+  const valid = assertSupportedHelperArch(arch);
+  if (!isPeImageForArch(bytes, valid))
+    throw new Error(`Windows process helper is not ${valid} PE`);
   const offset = bytes.readUInt32LE(60);
   const image = Buffer.from(stripPeAuthenticodeSignature(bytes).buffer);
   image.writeUInt32LE(0, offset + 24 + 64);
   return hash(image);
 }
-export function assertProcessHelper(root) {
-  const file = join(root, '.cache/bin/win32-x64', PROCESS_HELPER);
+export function assertProcessHelper(root, arch = 'x64') {
+  const valid = assertSupportedHelperArch(arch);
+  const file = join(root, `.cache/bin/win32-${valid}`, PROCESS_HELPER);
   const bytes = readFileSync(file);
   const marker = JSON.parse(readFileSync(`${file}.source.json`, 'utf8'));
   if (
-    marker.source !== processSourceDigest(root) ||
-    marker.binary !== processImageDigest(bytes)
+    marker.source !== processSourceDigest(root, valid) ||
+    marker.binary !== processImageDigest(bytes, valid)
   )
     throw new Error('Windows process helper is stale');
   return file;
 }
-export function stageProcessHelper(root, directory) {
-  const source = assertProcessHelper(root);
+/**
+ * Defaults to `'x64'` for existing x64 release/host callers. The host-only
+ * call in `scripts/build-core-daemon.mjs` (lines 752-758) cannot be reached on
+ * `win32-arm64` in this change because `assertSecretProtectionTarget`
+ * (`scripts/build-core-daemon.mjs:270-271`, `scripts/lib/daemon-secret-protection.mjs:23-41`)
+ * rejects `win32-arm64` up front before bundling or staging (and `--targets`
+ * rejects `win32-arm64` / cross-arch `win32-x64` even earlier at lines 192 and 217).
+ * The host CLI build (`scripts/build-cli.mjs:545-546`) passes `process.arch` explicitly,
+ * while CLI release staging (`scripts/build-cli.mjs:588-589`) remains `win32-x64`.
+ * Multi-arch daemon and release staging pass explicit target architectures separately.
+ */
+export function stageProcessHelper(root, directory, arch = 'x64') {
+  const source = assertProcessHelper(root, arch);
   const target = join(directory, PROCESS_HELPER);
   mkdirSync(dirname(target), { recursive: true });
   copyFileSync(source, target);
   return target;
 }
 
-export function assertStagedProcessHelper(root, directory) {
-  const source = assertProcessHelper(root);
+export function assertStagedProcessHelper(root, directory, arch = 'x64') {
+  const valid = assertSupportedHelperArch(arch);
+  const source = assertProcessHelper(root, valid);
   const staged = join(directory, PROCESS_HELPER);
   if (
-    processImageDigest(readFileSync(source)) !==
-    processImageDigest(readFileSync(staged))
+    processImageDigest(readFileSync(source), valid) !==
+    processImageDigest(readFileSync(staged), valid)
   )
     throw new Error(
       'Staged Windows process helper differs from fresh source build',

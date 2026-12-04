@@ -49,7 +49,9 @@ const HELPER = path.join(
   ROOT,
   '.cache',
   'bin',
-  'win32-x64',
+  process.platform === 'win32' && process.arch === 'arm64'
+    ? 'win32-arm64'
+    : 'win32-x64',
   WINDOWS_PROCESS_FILE,
 );
 // Loaded addons stay mapped on Windows, so they live outside the deleted `dir`.

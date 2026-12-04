@@ -25,6 +25,8 @@ import type { SettingsOrchestratedOperation } from './account-organization-setti
 // ---------------------------------------------------------------------------
 
 const READ = 'organization.settings.projectDefaults';
+const CANDIDATES =
+  'organization.settings.projectDefaults.recommendedConnectorCandidates';
 const UPDATE = 'organization.settings.projectDefaults.update';
 
 const REVISION_CONFLICT = 'core.catalog.capabilitySetup.revisionConflict';
@@ -108,6 +110,20 @@ export function projectDefaultsOrchestration(
     return async (): Promise<unknown> => {
       try {
         return await (await getCalls()).read(input.data.organizationId);
+      } catch (error) {
+        throw projectDefaultsSettingsError(error, false);
+      }
+    };
+  }
+  if (name === CANDIDATES) {
+    const input =
+      ORGANIZATION_SETTINGS_OPERATIONS[CANDIDATES].input.safeParse(
+        validatedInput,
+      );
+    if (!input.success) return null;
+    return async (): Promise<unknown> => {
+      try {
+        return await (await getCalls()).candidates(input.data);
       } catch (error) {
         throw projectDefaultsSettingsError(error, false);
       }

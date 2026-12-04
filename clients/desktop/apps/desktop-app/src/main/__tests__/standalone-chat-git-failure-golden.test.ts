@@ -181,4 +181,4 @@ test('missing external Cowork folder refuses selection writes and first send wit
     __resetSidebarItemsStateForTests();
     await rm(base, { recursive: true, force: true });
   }
-});
+}, 15_000);

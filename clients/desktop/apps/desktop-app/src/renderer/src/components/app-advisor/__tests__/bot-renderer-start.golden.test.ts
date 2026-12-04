@@ -171,6 +171,13 @@ async function startRenderer(): Promise<Renderer> {
   return { scope, handled };
 }
 
+// The first startRenderer() in a process evaluates the Bot renderer, the
+// desktop Bots client, and the standalone chat store. That cold evaluation
+// is several seconds and went past Jest's 5 s default on a busy CI shard.
+// Later calls in the same process are about a second, and any test here can
+// be the cold one, so the budget is the file's rather than one test's.
+jest.setTimeout(15_000);
+
 describe('the Bot renderer started by the first new Bot (CAN-7405)', () => {
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);

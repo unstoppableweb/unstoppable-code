@@ -16,7 +16,10 @@ import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
  * schedule when the owner is removed.
  */
 import { isWorkflowOnlyTriggerTypes } from '@canopy/desktop-shared/lib/schedule-run-event';
-import { scheduleApprovalFacts } from '../pipelines/pipeline-person-approval';
+import {
+  scheduleApprovalFacts,
+  userPipelineContentHash,
+} from '../pipelines/pipeline-person-approval';
 import type {
   AutomationAction,
   ScheduledActivity,
@@ -36,6 +39,7 @@ import type {
 import { resolveChildPipelineRef } from '@canopy/desktop-shared/node/pipelines/child-pipeline-ref';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
+import { runAgentAuthor } from '../lib/workflow-assistant-authorship';
 import {
   getStoredPipelineBySource,
   readStoredPipelineRevision,
@@ -43,8 +47,10 @@ import {
 import {
   markUserPipelineAgentHidden,
   markUserPipelineWorkflowPage,
+  personTakeoverHolds,
   readPipelineLocalMetadata,
   releaseUserPipelineOwnerAutomation,
+  userPipelineLocalMetadataSnapshot,
   setUserPipelineOwnerAutomation,
   type PipelineLocalMetadata,
 } from '../pipelines/pipeline-local-metadata-store';
@@ -122,12 +128,13 @@ export function userPipelineMetadata(
  * unless a person saved the user pipeline it runs after the agent wrote
  * the schedule and no agent has written the pipeline since. That run is
  * the person's, and may use what they chose, plugin selections included.
- * A later agent write of either makes it the agent's again.
+ * A later agent write of either makes it the agent's again. A workflow
+ * assistant author is the person's (`runAgentAuthor`).
  */
 export function scheduleRunAgentAuthor(
   activity: Pick<ScheduledActivity, 'action' | 'agentAuthor'>,
 ): PipelineAgentAuthor | undefined {
-  const author = activity.agentAuthor;
+  const author = runAgentAuthor(activity.agentAuthor);
   if (author === undefined) return undefined;
   const pipelineId = scheduledUserPipelineId(activity);
   if (pipelineId === undefined) return author;
@@ -153,11 +160,32 @@ export interface SchedulePersonTakeover {
   agent: PipelineAgentAuthor;
 }
 
+/**
+ * Whether a run of `activity` would still run as the person who took it
+ * over: their takeover holds against the workflow's stored content, as the
+ * scheduler checks it at fire (CAN-7228). False when there is no takeover.
+ */
+export function schedulePersonTakeoverHolds(
+  activity: Pick<ScheduledActivity, 'action' | 'agentAuthor'>,
+): boolean {
+  const takeover = schedulePersonTakeover(activity);
+  if (takeover === undefined) return false;
+  const contentHash = userPipelineContentHash(takeover.pipelineId);
+  return (
+    contentHash !== null &&
+    personTakeoverHolds(
+      takeover.pipelineId,
+      takeover.personAuthoredAt,
+      contentHash,
+    )
+  );
+}
+
 /** The takeover {@link scheduleRunAgentAuthor} applies to `activity`, if any. */
 export function schedulePersonTakeover(
   activity: Pick<ScheduledActivity, 'action' | 'agentAuthor'>,
 ): SchedulePersonTakeover | undefined {
-  const agent = activity.agentAuthor;
+  const agent = runAgentAuthor(activity.agentAuthor);
   if (agent === undefined || scheduleRunAgentAuthor(activity) !== undefined)
     return undefined;
   const pipelineId = scheduledUserPipelineId(activity);
@@ -775,11 +803,22 @@ function envLayer(value: unknown): Record<string, string> | undefined {
  * parsed without being validated, so a job or step that isn't well formed is
  * skipped rather than failing the whole list.
  */
-function calledUserPipelineIds(pipelineId: string): ReadonlySet<string> {
+export function calledUserPipelineIds(pipelineId: string): ReadonlySet<string> {
   const stored = getStoredPipelineBySource('user', pipelineId);
+  if (!stored.success || !stored.data) return new Set();
+  return calledUserPipelineIdsIn(stored.data.content, pipelineId);
+}
+
+/**
+ * {@link calledUserPipelineIds} for a definition already read, such as a
+ * project workflow; `pipelineId` is the definition's own id, never its own
+ * child.
+ */
+export function calledUserPipelineIdsIn(
+  pipeline: unknown,
+  pipelineId: string,
+): ReadonlySet<string> {
   const called = new Set<string>();
-  if (!stored.success || !stored.data) return called;
-  const pipeline: unknown = stored.data.content;
   if (!isRecord(pipeline) || !isRecord(pipeline.jobs)) return called;
   for (const job of Object.values(pipeline.jobs)) {
     if (!isRecord(job) || !Array.isArray(job.steps)) continue;
@@ -873,6 +912,7 @@ export async function withWorkflowPageInfo(
       installedDistributionMode(record.distributionMode),
     ]),
   );
+  const metadataFor = userPipelineLocalMetadataSnapshot();
   return Promise.all(
     rows.map(async (rawRow) => {
       if (rawRow.source !== 'user') return rawRow;
@@ -909,9 +949,30 @@ export async function withWorkflowPageInfo(
           : automationPackage
             ? { ...facts, approved: false, automationPackage: true as const }
             : facts;
+      // CAN-8019: an agent's last write refuses its schedules' artifact
+      // grants; the page offers the person a takeover of the saved content.
+      // Only a schedule offers it, so a workflow with none reads nothing.
+      // One whose runs keep the agent's grant is taken over by saving its
+      // steps instead, as Approve for schedules refuses it.
+      const metadata = metadataFor(row.id);
+      const agentWritten =
+        metadata.agentAuthor !== undefined &&
+        !isAgentGrantedPipeline(metadata) &&
+        pipelineSchedules(activities, row.id).length > 0
+          ? (facts ?? (await scheduleApprovalFacts(row.id)))
+          : undefined;
       const workflowPage = {
         ...page,
         ...(scheduleApproval ? { scheduleApproval } : {}),
+        ...(agentWritten
+          ? {
+              agentWritten: {
+                revision: agentWritten.revision,
+                contentDigest: agentWritten.contentDigest,
+                packageDigest: agentWritten.packageDigest,
+              },
+            }
+          : {}),
       };
       const workflowCallers = callers.get(row.id);
       const workflowTriggerCallers = triggerCallers.get(row.id);

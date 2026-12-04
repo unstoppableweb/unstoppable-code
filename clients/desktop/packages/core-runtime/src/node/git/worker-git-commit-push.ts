@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type {
   CanopyInstructionHandler,
+  WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WorkerGitCheckoutScope,
-  WorkerGitOperationHandle,
+  WorkerGitCommitResult,
 } from '@canopy/protocol/canopy-core';
 import {
   CanopyOperationError,
@@ -57,6 +58,15 @@ export interface WorkerGitCommitPushHandlers {
 
 type Kind = 'worker.git.commit' | 'worker.git.push';
 
+export interface WorkerGitCommitPushOptions {
+  /**
+   * The `worker.git.commit` revision this runtime advertises on its manifest
+   * (CAN-4731: the daemon's 2, so a routed commit returns its new head).
+   * Absent, a request for any revision is refused as unserved.
+   */
+  readonly commitRevision?: typeof WORKER_GIT_COMMIT_SCHEMA_REVISION;
+}
+
 function refuse(
   kind:
     | 'conflict'
@@ -83,13 +93,14 @@ function refuse(
 /** The synchronous desktop/daemon handle is not retained (CAN-4733). */
 export function createWorkerGitCommitPushHandlers<Checkout>(
   host: WorkerGitCommitPushHost<Checkout>,
+  options: WorkerGitCommitPushOptions = {},
 ): WorkerGitCommitPushHandlers {
   const run = async (
     kind: Kind,
     scope: WorkerGitCheckoutScope,
     context: CanopyHandlerContext,
-    effect: (port: GitCommitPushPort) => Promise<void>,
-  ): Promise<WorkerGitOperationHandle> => {
+    effect: (port: GitCommitPushPort) => Promise<string | void>,
+  ): Promise<WorkerGitCommitResult> => {
     if (!isWorkerGitWriteCaller(context.caller))
       throw refuse(
         'permission_denied',
@@ -99,8 +110,13 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
     assertWorkerGitServedSelection(scope, host);
     try {
       const checkout = await host.resolveCheckout(scope, context);
-      await effect(host.port(checkout, context));
-      return { operationId: randomUUID(), kind, status: 'completed' };
+      const headSha = await effect(host.port(checkout, context));
+      return {
+        operationId: randomUUID(),
+        kind,
+        status: 'completed',
+        ...(headSha !== undefined && { headSha }),
+      };
     } catch (error) {
       if (error instanceof WorkerGitScopeError)
         throw new CanopyOperationError(
@@ -122,8 +138,12 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
     'worker.git.commit': (params, context) =>
       run('worker.git.commit', params.scope, context, async (port) => {
         const { message } = params;
-        // The web core's head revision (CAN-6093); this host advertises none.
-        if (params.revision !== undefined)
+        // Revision 2 adds the new head (CAN-6093). A runtime serves only the
+        // revision it advertises; the desktop's in-process one advertises none.
+        if (
+          params.revision !== undefined &&
+          params.revision !== options.commitRevision
+        )
           throw new CanopyOperationError({
             kind: 'capability_unavailable',
             message: 'This worker does not serve this revision.',
@@ -180,7 +200,8 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
             'The branch changed. Start a new push.',
           );
         if (context.signal.aborted) throw canopyCancelledError();
-        await port.commit(message);
+        const headSha = await port.commit(message);
+        return params.revision === undefined ? undefined : headSha;
       }),
     'worker.git.push': (params, context) =>
       run('worker.git.push', params.scope, context, async (port) => {

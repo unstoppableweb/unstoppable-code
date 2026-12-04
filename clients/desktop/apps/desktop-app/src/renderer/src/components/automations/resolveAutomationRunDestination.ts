@@ -543,33 +543,40 @@ async function openPipelineExecutionDestination(
   }
 }
 
-/** Open the chat named by a generic turn deep link, then request turn focus. */
+/**
+ * Open the chat named by a generic turn deep link, then request turn focus
+ * when the link names a turn.
+ */
 export async function openChatTurnDestination(link: {
   projectId: string;
   worktreeId?: string;
   chatId: string;
-  userMessageId: string;
+  /** Omitted opens the chat without focusing a turn. */
+  userMessageId?: string;
 }): Promise<OpenAutomationRunDestinationResult> {
+  const turn = link.userMessageId ? { userMessageId: link.userMessageId } : {};
   if (isBotProjectId(link.projectId)) {
     return await openAppAdvisorChat({
       ...botChatDestination(link.projectId, link.chatId),
-      userMessageId: link.userMessageId,
+      ...turn,
     });
   }
   if (link.worktreeId) {
-    return await openWorktreeChat({
+    // A Cowork project's Task id is a Work Entry, not a listed worktree: the
+    // destination opener reads the project type and opens it on the chat page.
+    return await openAutomationRunDestination({
       kind: 'worktree-chat',
       projectId: link.projectId,
       worktreeId: link.worktreeId,
       chatId: link.chatId,
-      userMessageId: link.userMessageId,
+      ...turn,
     });
   }
   return await openCoworkChat({
     kind: 'cowork-chat',
     workspaceId: link.projectId,
     chatId: link.chatId,
-    userMessageId: link.userMessageId,
+    ...turn,
   });
 }
 

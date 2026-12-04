@@ -432,9 +432,15 @@ export async function updateTrackedPlanReview(
   return reconciled ? 'updated' : 'reconcile-failed';
 }
 
+/**
+ * The chat a plan exit approval resolves to. With `expected`, only that chat:
+ * a paired chat's card names its own, so a request ID it carries never
+ * resolves to this computer's request of the same ID (CAN-8569).
+ */
 export function getPlanExitTarget(
   requestId: string,
   state: ChatState,
+  expected?: { projectId: string; worktreeId: string; chatId: string },
 ): PlanExitTarget | null {
   const pending = state.pendingPlanExits[requestId];
   let fallbackSelection = state.selectedWorktree;
@@ -477,6 +483,13 @@ export function getPlanExitTarget(
   ) {
     return null;
   }
+  if (
+    expected &&
+    (projectId !== expected.projectId ||
+      worktreeId !== expected.worktreeId ||
+      targetChatId !== expected.chatId)
+  )
+    return null;
 
   return { pending, projectId, worktreeId, key, wc, targetChatId, tab };
 }

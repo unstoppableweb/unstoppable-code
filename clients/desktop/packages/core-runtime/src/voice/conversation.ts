@@ -119,12 +119,25 @@ export interface CoreVoiceConversationHost {
   /** The product's display name, for the prompt. */
   readonly productName: string;
   /**
-   * The chat's recent context, or null when the chat is gone, read-only or
-   * not a chat.
+   * The chat's recent context for `reader` (the voice operation's caller),
+   * or null when the chat is gone, read-only or not a chat, or the host
+   * refuses that caller (a phone that lost its pairing).
    */
-  chatContext(target: VoiceChatTarget): Promise<VoiceChatContext | null>;
-  /** Saves one voice turn in the chat, through its main-owned commit. */
-  recordTurn(target: VoiceChatTarget, turn: VoiceTurnRecord): Promise<void>;
+  chatContext(
+    target: VoiceChatTarget,
+    reader: CanopyCallerDescriptor,
+  ): Promise<VoiceChatContext | null>;
+  /**
+   * Saves one voice turn in the chat, through its main-owned commit, for
+   * `recorder`: the caller of the voice operation that saves it. A host may
+   * refuse a caller that can no longer write the chat (a phone that lost its
+   * pairing) with {@link VoiceChatUnavailableError}.
+   */
+  recordTurn(
+    target: VoiceChatTarget,
+    turn: VoiceTurnRecord,
+    recorder: CanopyCallerDescriptor,
+  ): Promise<void>;
   /**
    * Sends `text` to the chat's own agent as a normal message with the id
    * `messageId`, through the host's chat send path, as `sender`: the caller
@@ -136,14 +149,24 @@ export interface CoreVoiceConversationHost {
     message: { readonly messageId: string; readonly text: string },
     sender: CanopyCallerDescriptor,
   ): Promise<void>;
+  /**
+   * The handed-off turn's state, read for `reader` (the voice operation's
+   * caller). A host may refuse a caller that can no longer read the chat (a
+   * phone that lost its pairing) with {@link VoiceChatUnavailableError}.
+   */
   handoffState(
     target: VoiceChatTarget,
     messageId: string,
+    reader: CanopyCallerDescriptor,
   ): Promise<VoiceHandoffTurnState>;
-  /** The handed-off turn's final reply, once it completed. */
+  /**
+   * The handed-off turn's final reply, once it completed, read for `reader`
+   * and refused as {@link handoffState} is.
+   */
   handoffReply(
     target: VoiceChatTarget,
     messageId: string,
+    reader: CanopyCallerDescriptor,
   ): Promise<string | null>;
   /**
    * The id of the message the person sent the chat at or after `sentAfter`
@@ -535,11 +558,12 @@ export function createCoreVoiceConversationHandlers(
 
   /** Saves a voice turn; a chat that can't take it is unavailable. */
   const recordOrRefuse = async (
+    caller: CanopyCallerDescriptor,
     target: VoiceChatTarget,
     turn: VoiceTurnRecord,
   ): Promise<void> => {
     try {
-      await host.recordTurn(target, turn);
+      await host.recordTurn(target, turn, caller);
     } catch (error) {
       if (error instanceof VoiceChatUnavailableError) throw chatUnavailable();
       throw error;
@@ -566,6 +590,7 @@ export function createCoreVoiceConversationHandlers(
   };
 
   const say = async (
+    caller: CanopyCallerDescriptor,
     target: VoiceChatTarget,
     sessionId: string,
     text: string,
@@ -582,7 +607,7 @@ export function createCoreVoiceConversationHandlers(
   ): Promise<string> => {
     const line = clip(speakable(text));
     if (line.length === 0) return line;
-    const recorded = recordOrRefuse(target, {
+    const recorded = recordOrRefuse(caller, target, {
       turnId: placement.turnId ?? host.newId(),
       sessionId,
       speaker: 'agent',
@@ -692,13 +717,13 @@ export function createCoreVoiceConversationHandlers(
       ): Promise<VoiceAgentReply> => {
         requireEnabled();
         const { target, sessionId } = params;
-        const context = await host.chatContext(target);
+        const context = await host.chatContext(target, caller);
         if (context === null) throw chatUnavailable();
         const session = sessionFor(sessionId, target, context.agentLabel);
         // Only proposals made before this turn lapse with it: one a
         // concurrent turn makes meanwhile stays answerable.
         const lapsing = [...session.proposals.keys()];
-        await recordOrRefuse(target, {
+        await recordOrRefuse(caller, target, {
           turnId: params.utteranceId,
           sessionId,
           speaker: 'user',
@@ -730,7 +755,7 @@ export function createCoreVoiceConversationHandlers(
         };
         if (task.length === 0)
           return {
-            say: await say(target, sessionId, result.say),
+            say: await say(caller, target, sessionId, result.say),
             handoff: null,
           };
 
@@ -759,6 +784,7 @@ export function createCoreVoiceConversationHandlers(
             ? withoutClosingPunctuation(spokenTask)
             : `${speakable(proposed.title)}. The whole request is in the chat`;
           const line = await say(
+            caller,
             target,
             sessionId,
             `I can hand that to ${context.agentLabel}: ${spoken}. Should I send it?`,
@@ -790,6 +816,7 @@ export function createCoreVoiceConversationHandlers(
             : `${acknowledgement ? `${acknowledgement} ` : ''}I've handed that to ${context.agentLabel}.`;
         return {
           say: await say(
+            caller,
             target,
             sessionId,
             handoff.status === 'sent'
@@ -816,14 +843,31 @@ export function createCoreVoiceConversationHandlers(
         if (!proposed) throw handoffNotFound();
         const proposal = proposed.handoff;
         // A "yes" is already sending it: this answer, whichever it is, can't
-        // change that. It reports how that send went, and says nothing, so
-        // the person hears its outcome once.
+        // change that. It reports how that send went, saves nothing and says
+        // nothing, so the chat and the person hear its outcome once.
         if (proposed.sending)
           return { say: '', handoff: await proposed.sending };
+        // What the person said goes in the chat first, after the proposal
+        // (CAN-8621): a chat that won't take it sends nothing.
+        const { spoken } = params;
+        if (spoken !== undefined) {
+          await recordOrRefuse(caller, target, {
+            turnId: spoken.utteranceId,
+            sessionId,
+            speaker: 'user',
+            text: spoken.text,
+          });
+          // While it was saved, another answer may have sent or declined the
+          // proposal, or a new turn let it lapse: act only on one still open.
+          const open = session.proposals.get(handoffId);
+          if (open !== proposed) throw handoffNotFound();
+          if (open.sending) return { say: '', handoff: await open.sending };
+        }
         if (params.answer === 'decline') {
           session.proposals.delete(handoffId);
           return {
             say: await say(
+              caller,
               target,
               sessionId,
               "Okay, I won't send it.",
@@ -846,6 +890,7 @@ export function createCoreVoiceConversationHandlers(
         if (handoff.status === 'sent') session.proposals.delete(handoffId);
         return {
           say: await say(
+            caller,
             target,
             sessionId,
             handoff.status === 'sent'
@@ -854,9 +899,13 @@ export function createCoreVoiceConversationHandlers(
                 : `Sent. ${capitalized(session.agentLabel)} has it now.`
               : `I couldn't send that to ${session.agentLabel}. Say yes to try again.`,
             handoffId,
-            // Before the message it sent, right after the proposal.
+            // Before the message it sent, right after the person's yes
+            // (or the proposal, for an answer given without speaking).
             handoff.status === 'sent'
-              ? { afterTurnId: proposed.turnId, bestEffort: true }
+              ? {
+                  afterTurnId: spoken?.utteranceId ?? proposed.turnId,
+                  bestEffort: true,
+                }
               : {},
           ),
           handoff,
@@ -865,10 +914,11 @@ export function createCoreVoiceConversationHandlers(
 
       'core.voice.handoff.follow': async (
         params,
+        { caller },
       ): Promise<VoiceHandoffFollowResult> => {
         requireEnabled();
         const { target, sessionId, text, sentAfter } = params;
-        const context = await host.chatContext(target);
+        const context = await host.chatContext(target, caller);
         if (context === null) throw chatUnavailable();
         const session = sessionFor(sessionId, target, context.agentLabel);
         const request = clip(text.trim());
@@ -907,6 +957,7 @@ export function createCoreVoiceConversationHandlers(
 
       'core.voice.handoff.report': async (
         params,
+        { caller },
       ): Promise<VoiceHandoffReport> => {
         requireEnabled();
         const { target, sessionId, handoffId } = params;
@@ -924,13 +975,21 @@ export function createCoreVoiceConversationHandlers(
           const said =
             line === null
               ? null
-              : await say(target, sessionId, line, handoffId);
+              : await say(caller, target, sessionId, line, handoffId);
           entry.reported = status;
           if (status === 'done' || status === 'failed')
             finish(session, entry.handoff, status);
           return { status, say: said };
         };
-        const state = await host.handoffState(target, handoffId);
+        // A caller the host refuses (a lapsed phone) hears nothing of the
+        // turn, and nothing is summarized for it.
+        const state = await host
+          .handoffState(target, handoffId, caller)
+          .catch((error: unknown) => {
+            if (error instanceof VoiceChatUnavailableError)
+              throw chatUnavailable();
+            throw error;
+          });
         if (state !== 'unknown') entry.undecided = 0;
         const answer = entry.kind === 'answer';
         switch (state) {
@@ -969,8 +1028,10 @@ export function createCoreVoiceConversationHandlers(
             if (entry.summary === undefined) {
               let reply: string | null;
               try {
-                reply = await host.handoffReply(target, handoffId);
-              } catch {
+                reply = await host.handoffReply(target, handoffId, caller);
+              } catch (error) {
+                if (error instanceof VoiceChatUnavailableError)
+                  throw chatUnavailable();
                 // A failed read isn't an empty reply: the next report reads
                 // it again, and only after a few failures says it is done
                 // without the summary.
@@ -1009,6 +1070,7 @@ export function createCoreVoiceConversationHandlers(
             if (entry.undecided < limits.undecidedReports)
               return { status: entry.reported, say: null };
             const said = await say(
+              caller,
               target,
               sessionId,
               `I can't follow ${title} from here. It's in the chat.`,

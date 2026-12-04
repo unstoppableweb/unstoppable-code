@@ -3,16 +3,16 @@
  * CAN-8682 golden: a person starts a new chat in a custom Bot.
  *
  * ⌘T, the floating panel and the tab strip all start a Bot's new chat
- * through `startNewChat`. A Bot's Primary scope holds only its Primary, and
- * main refuses any other tab there for every Bot, so on the Primary the new
- * chat is a new Task of the Bot shown, never a draft tab in the Primary
- * scope that main refuses ("Chat not created") and that then vanishes with
- * "Chat changed elsewhere". In a Task the new chat is a tab of that Task, and
- * a workspace that is not a Bot keeps its home scope's new tab.
+ * through `startNewChat`. On a Bot's Primary, the Orchestrator's included,
+ * the new chat is a chat tab beside the Primary in its Primary scope, which
+ * main admits while the Bot has a Primary (owner decision 2026-12-03,
+ * CAN-8872); the Primary itself is never reused as the empty new chat. In a
+ * Task the new chat is a tab of that Task, and a workspace that is not a Bot
+ * keeps its home scope's new tab.
  *
- * The docked header offers New chat for a custom Bot as it does for the
- * Orchestrator, and its request names the Bot it shows, so the Bot page makes
- * the Task in that Bot. The Orchestrator's request is unchanged.
+ * CAN-8870: the docked header offers neither New chat nor Open in separate
+ * window, for a custom Bot or the Orchestrator. The tab strip's + starts a new
+ * chat, and a Bot already has its own panel.
  *
  * CAN-8689: the Bot page mounts a Task's grid only once that Task has loaded
  * its tabs, as the Cowork page does. A grid mounted first records the tab
@@ -270,18 +270,61 @@ describe("a custom Bot's new chat (CAN-8682)", () => {
     jest.restoreAllMocks();
   });
 
-  it("starts a new Task, never a tab in the Primary scope, from a custom Bot's Primary", async () => {
+  it("opens a chat tab beside a custom Bot's Primary, never a new Task (CAN-8872)", async () => {
     const calls = showing(BOT_PROJECT_ID, BOT_PRIMARY_SCOPE_ID);
     await useStandaloneChatStore.getState().startNewChat();
-    expect(calls.createdTasks).toEqual([BOT_PROJECT_ID]);
-    expect(calls.createdTabs).toEqual([]);
+    expect(calls.createdTasks).toEqual([]);
+    expect(calls.createdTabs).toEqual([
+      { projectId: BOT_PROJECT_ID, worktreeId: BOT_PRIMARY_SCOPE_ID },
+    ]);
   });
 
-  it("starts a new Task from the Orchestrator's Primary too", async () => {
+  it("opens a chat tab beside the Orchestrator's Primary too (CAN-8872)", async () => {
     const calls = showing(APP_ADVISOR_PROJECT_ID, BOT_PRIMARY_SCOPE_ID);
     await useStandaloneChatStore.getState().startNewChat();
-    expect(calls.createdTasks).toEqual([APP_ADVISOR_PROJECT_ID]);
-    expect(calls.createdTabs).toEqual([]);
+    expect(calls.createdTasks).toEqual([]);
+    expect(calls.createdTabs).toEqual([
+      { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: BOT_PRIMARY_SCOPE_ID },
+    ]);
+  });
+
+  it('never reuses an empty Primary as the new chat, but reuses an empty tab beside it (CAN-8872)', async () => {
+    const calls = showing(BOT_PROJECT_ID, BOT_PRIMARY_SCOPE_ID);
+    const homeKey = `${BOT_PROJECT_ID}/${BOT_PRIMARY_SCOPE_ID}`;
+    const emptyTab = (id: string, role?: 'primary'): object => ({
+      id,
+      title: 'New chat',
+      messages: [],
+      ...(role ? { role } : {}),
+    });
+    useChatStore.setState({
+      syncActiveEmptyTabToDefaults: (): Promise<void> => Promise.resolve(),
+      worktreeChats: {
+        [homeKey]: {
+          tabs: [emptyTab(record.primaryChatId ?? '', 'primary')],
+          activeTabId: record.primaryChatId,
+        },
+      },
+    } as never);
+    await useStandaloneChatStore.getState().startNewChat();
+    expect(calls.createdTabs).toEqual([
+      { projectId: BOT_PROJECT_ID, worktreeId: BOT_PRIMARY_SCOPE_ID },
+    ]);
+
+    useChatStore.setState({
+      worktreeChats: {
+        [homeKey]: {
+          tabs: [
+            emptyTab(record.primaryChatId ?? '', 'primary'),
+            emptyTab('chat-beside'),
+          ],
+          activeTabId: 'chat-beside',
+        },
+      },
+    } as never);
+    await useStandaloneChatStore.getState().startNewChat();
+    expect(calls.createdTasks).toEqual([]);
+    expect(calls.createdTabs).toHaveLength(1);
   });
 
   it('opens a new tab in the Task a custom Bot shows', async () => {
@@ -302,7 +345,7 @@ describe("a custom Bot's new chat (CAN-8682)", () => {
     ]);
   });
 
-  it('docked, offers New chat for a custom Bot and asks for a new Task in that Bot', async () => {
+  it('docked, shows no New chat or separate-window button for a custom Bot (CAN-8870)', async () => {
     useLabsExperimentsStore.setState({ snapshot: labsSnapshot() as never });
     useCurrentUiStateStore
       .getState()
@@ -311,25 +354,18 @@ describe("a custom Bot's new chat (CAN-8682)", () => {
       root.render(<AppAdvisorDockPage />);
     });
     await settle();
-    const newChat = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="New chat"]',
-    );
-    expect(newChat).not.toBeNull();
+    expect(
+      container.querySelector('button[aria-label="Release Lead settings"]'),
+    ).not.toBeNull();
+    expect(container.querySelector('button[aria-label="New chat"]')).toBeNull();
+    expect(
+      container.querySelector('button[aria-label="Open in separate window"]'),
+    ).toBeNull();
     // Its own Archived and deleted view is not built yet.
     expect(
       container.querySelector('button[aria-label="Archived and deleted"]'),
     ).toBeNull();
-    act(() => {
-      newChat?.click();
-    });
-    await settle();
-    expect(openWindowRequests).toEqual([
-      expect.objectContaining({
-        botId: BOT_ID,
-        newWorkEntry: true,
-        layout: 'docked',
-      }),
-    ]);
+    expect(openWindowRequests).toEqual([]);
   });
 
   it.each(['docked', 'full'] as const)(
@@ -379,7 +415,7 @@ describe("a custom Bot's new chat (CAN-8682)", () => {
     },
   );
 
-  it("docked, keeps the Orchestrator's New chat request as it was", async () => {
+  it('docked, shows no New chat or separate-window button for the Orchestrator (CAN-8870)', async () => {
     useLabsExperimentsStore.setState({ snapshot: labsSnapshot() as never });
     useCurrentUiStateStore
       .getState()
@@ -388,19 +424,13 @@ describe("a custom Bot's new chat (CAN-8682)", () => {
       root.render(<AppAdvisorDockPage />);
     });
     await settle();
-    act(() => {
-      container
-        .querySelector<HTMLButtonElement>('button[aria-label="New chat"]')
-        ?.click();
-    });
-    await settle();
-    expect(openWindowRequests).toHaveLength(1);
-    expect(openWindowRequests[0]).toEqual(
-      expect.objectContaining({ newWorkEntry: true, layout: 'docked' }),
-    );
-    expect(openWindowRequests[0]).not.toHaveProperty('botId');
     expect(
       container.querySelector('button[aria-label="Archived and deleted"]'),
     ).not.toBeNull();
+    expect(container.querySelector('button[aria-label="New chat"]')).toBeNull();
+    expect(
+      container.querySelector('button[aria-label="Open in separate window"]'),
+    ).toBeNull();
+    expect(openWindowRequests).toEqual([]);
   });
 });

@@ -3,6 +3,7 @@ import {
   capabilitySetupItemKey,
   type CapabilitySetupConnectorItem,
   type CapabilitySetupConnectorRef,
+  type CapabilitySetupRecommendedConnectorItem,
   type CapabilitySetupItem,
   type CapabilitySetupItemRef,
 } from '@canopy/protocol/canopy-core';
@@ -26,6 +27,8 @@ export interface ProjectDefaultRow {
   readonly ref: ProjectDefaultRef;
   readonly name: string;
   readonly description: string | null;
+  /** Who shared the item with the organization, or null when unknown/unavailable. */
+  readonly sharedBy: string | null;
   /** False for a default whose item was deleted or is no longer shared. */
   readonly available: boolean;
   readonly isDefault: boolean;
@@ -41,6 +44,9 @@ export interface ProjectDefaultsState {
   readonly canEdit: boolean;
   /** The default connections (CAN-6246); null from a server before them. */
   readonly connectors: ProjectDefaultConnectors | null;
+  readonly recommendedConnectors?: {
+    readonly items: readonly CapabilitySetupRecommendedConnectorItem[];
+  };
 }
 
 function listedRef(
@@ -48,6 +54,11 @@ function listedRef(
   kind: ProjectDefaultKind,
 ): ProjectDefaultRef | null {
   return ref.kind === kind ? { kind, id: ref.id } : null;
+}
+
+function normalizedPersonName(name: string | undefined): string | null {
+  const trimmed = name?.trim() ?? '';
+  return trimmed === '' ? null : trimmed;
 }
 
 /**
@@ -59,28 +70,38 @@ export function projectDefaultRows(
   state: ProjectDefaultsState,
   kind: ProjectDefaultKind,
 ): ProjectDefaultRow[] {
-  const defaults = new Set(
-    state.items.map((item) => capabilitySetupItemKey(item.ref)),
+  const savedByKey = new Map(
+    state.items.map((item) => [capabilitySetupItemKey(item.ref), item]),
   );
   const rows: ProjectDefaultRow[] = [];
   const listed = new Set<string>();
-  const add = (item: CapabilitySetupItem, isDefault: boolean): void => {
+  const add = (
+    item: CapabilitySetupItem,
+    isDefault: boolean,
+    fallbackSharedBy?: CapabilitySetupItem['sharedBy'],
+  ): void => {
     const ref = listedRef(item.ref, kind);
     if (ref === null) return;
     const key = capabilitySetupItemKey(item.ref);
     if (listed.has(key)) return;
     listed.add(key);
+    const sharedBy =
+      item.sharedBy !== undefined ? item.sharedBy : fallbackSharedBy;
     rows.push({
       key,
       ref,
       name: capabilitySetupItemName(item),
       description: item.description,
+      sharedBy: item.available ? normalizedPersonName(sharedBy?.name) : null,
       available: item.available,
       isDefault,
     });
   };
-  for (const item of state.candidates)
-    add(item, defaults.has(capabilitySetupItemKey(item.ref)));
+  for (const candidate of state.candidates) {
+    const saved = savedByKey.get(capabilitySetupItemKey(candidate.ref));
+    if (saved) add(saved, true, candidate.sharedBy);
+    else add(candidate, false);
+  }
   for (const item of state.items) add(item, true);
   return rows;
 }
@@ -95,8 +116,8 @@ export function searchFold(text: string): string {
 }
 
 /**
- * The page's search rule: a case-insensitive substring of a row's name or
- * description. A blank query matches every row.
+ * The page's search rule: a case-insensitive substring of a row's name,
+ * description or sharer. A blank query matches every row.
  */
 export function matchesProjectDefaultSearch(
   row: ProjectDefaultRow,
@@ -104,7 +125,7 @@ export function matchesProjectDefaultSearch(
 ): boolean {
   const needle = searchFold(query.trim());
   if (needle === '') return true;
-  return [row.name, row.description].some(
+  return [row.name, row.description, row.sharedBy].some(
     (text): boolean => text !== null && searchFold(text).includes(needle),
   );
 }
@@ -142,6 +163,9 @@ export interface ProjectDefaultConnectorRow {
   readonly key: string;
   readonly ref: CapabilitySetupConnectorRef;
   readonly name: string;
+  readonly identityKind: CapabilitySetupConnectorItem['identityKind'];
+  /** Who signed this connection in, or null when unknown/unavailable. */
+  readonly connectedBy: string | null;
   /** False for a default whose connection was deleted. */
   readonly available: boolean;
   /** True when it must be signed in again before projects can use it. */
@@ -157,19 +181,28 @@ export interface ProjectDefaultConnectorRow {
 export function projectDefaultConnectorRows(
   connectors: ProjectDefaultConnectors,
 ): ProjectDefaultConnectorRow[] {
-  const defaults = new Set(connectors.items.map((item) => item.ref.id));
+  const savedById = new Map(
+    connectors.items.map((item) => [item.ref.id, item]),
+  );
   const rows: ProjectDefaultConnectorRow[] = [];
   const listed = new Set<string>();
   const add = (
     item: CapabilitySetupConnectorItem,
     isDefault: boolean,
+    fallbackConnectedBy?: CapabilitySetupConnectorItem['connectedBy'],
   ): void => {
     if (listed.has(item.ref.id)) return;
     listed.add(item.ref.id);
+    const connectedBy =
+      item.connectedBy !== undefined ? item.connectedBy : fallbackConnectedBy;
     rows.push({
       key: `connector-${item.ref.id}`,
       ref: item.ref,
       name: item.available ? item.name : 'Removed connection',
+      identityKind: item.identityKind,
+      connectedBy: item.available
+        ? normalizedPersonName(connectedBy?.name)
+        : null,
       available: item.available,
       needsSignIn:
         item.available &&
@@ -177,8 +210,11 @@ export function projectDefaultConnectorRows(
       isDefault,
     });
   };
-  for (const item of connectors.candidates)
-    add(item, defaults.has(item.ref.id));
+  for (const candidate of connectors.candidates) {
+    const saved = savedById.get(candidate.ref.id);
+    if (saved) add(saved, true, candidate.connectedBy);
+    else add(candidate, false);
+  }
   for (const item of connectors.items) add(item, true);
   return rows;
 }

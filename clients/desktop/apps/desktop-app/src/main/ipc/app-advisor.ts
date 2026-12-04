@@ -347,8 +347,40 @@ type InAppArtifactNavigationRequest = Exclude<
   { kind: 'github_workflow_run' | 'external_url' }
 >;
 
-function artifactNavigationAction(
+/**
+ * The main-window actions that open one in-app destination, dispatched in
+ * order. Every destination but a Task without a named chat is one action.
+ */
+function artifactNavigationActions(
   request: InAppArtifactNavigationRequest,
+): readonly AppAdvisorAction[] {
+  if (request.kind === 'worktree_chat') {
+    // A project Task a Bot started (CAN-8874): its chat when the receipt
+    // named one, otherwise the Task itself on the main page.
+    if (request.chatId !== undefined) {
+      return [
+        {
+          type: 'navigation.open_chat_turn',
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+        },
+      ];
+    }
+    return [
+      { type: 'navigation.go_to_page', page: 'main' },
+      {
+        type: 'worktree.select',
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+      },
+    ];
+  }
+  return [artifactNavigationAction(request)];
+}
+
+function artifactNavigationAction(
+  request: Exclude<InAppArtifactNavigationRequest, { kind: 'worktree_chat' }>,
 ): AppAdvisorAction {
   switch (request.kind) {
     case 'pipeline_editor':
@@ -423,6 +455,11 @@ function validateArtifactNavigationIds(
         validatePipelineRuntimeIdentifier(request.jobId, 'job id');
       }
       return;
+    case 'worktree_chat':
+      validateId(request.projectId, 'project id');
+      validateId(request.worktreeId, 'worktree id');
+      if (request.chatId !== undefined) validateId(request.chatId, 'chat id');
+      return;
     case 'agent_editor':
       validateAgentModelId(request.agentId, 'agent id');
       return;
@@ -485,21 +522,26 @@ async function openAgentArtifactInMainWindow(
   // there, whoever drives the chat.
   if (remote) void remote.focusMainWindow().catch(() => undefined);
   else focusMainWindow(accessors.getMainWindow());
-  const response = await requestAppAdvisorRendererTool(
-    {
-      kind: 'dispatch_action',
-      requestId: randomUUID(),
-      action: artifactNavigationAction(request),
-      originWorktreeId: APP_ADVISOR_WORKTREE_ID,
-    },
-    remote ?? accessors,
-    { followChatDriver: false },
-  );
-  if (response.ok) return { ok: true };
-  return {
-    ok: false,
-    error: normalizeAgentArtifactNavigationError(response.error),
-  };
+  for (const action of artifactNavigationActions(request)) {
+    const response = await requestAppAdvisorRendererTool(
+      {
+        kind: 'dispatch_action',
+        requestId: randomUUID(),
+        action,
+        originWorktreeId: APP_ADVISOR_WORKTREE_ID,
+      },
+      remote ?? accessors,
+      { followChatDriver: false },
+    );
+    // A later step never runs after an earlier one failed.
+    if (!response.ok) {
+      return {
+        ok: false,
+        error: normalizeAgentArtifactNavigationError(response.error),
+      };
+    }
+  }
+  return { ok: true };
 }
 
 // Ready paired views observe the existing registry independently of which

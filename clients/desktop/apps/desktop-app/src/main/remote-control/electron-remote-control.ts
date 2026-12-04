@@ -21,7 +21,6 @@ import {
   type BrowserWindowConstructorOptions,
   type IpcMainEvent,
   powerMonitor,
-  shell,
   type WebContents,
 } from 'electron';
 import { is } from '@electron-toolkit/utils';
@@ -81,8 +80,9 @@ import {
 } from './remote-update-policy';
 import { setInterfaceToolAudienceResolver } from '../agents/interface-tool-binding';
 import {
-  requestCanopyCloudJson,
+  requestDeviceRelayToken,
   type CanopyCloudCredentialContext,
+  revokeDeviceRelayAccess,
 } from '../canopy-cloud/client';
 import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-cloud-page';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
@@ -110,6 +110,7 @@ import {
   logMainProcessInfo,
 } from '../lib/main-process-logging';
 import { authorizeExternalFileRead } from '../lib/external-file-open';
+import { HtmlFileServers } from './host/html-file-servers';
 import { openExternalGuarded } from '../lib/open-external';
 import { getDataDir } from '../lib/paths';
 import { getWakeLockService } from '../power/wake-lock-service';
@@ -145,7 +146,10 @@ import {
   accountProxySignInCallbackPorts,
 } from './client/account-proxy-sign-in';
 import { markAsDownloaded } from './client/downloaded-files';
-import { linkUrlForLocalOpen } from './client/local-links';
+import { answerPreviewProxyLogin } from './client/web-preview/preview-session';
+import { getBrowserService } from '../browser/browser-service-registry';
+import { setRemotePreviewBrowserPort } from '../browser/remote-preview-port';
+import { linkUrlForLocalOpen, previewUrlForLink } from './client/local-links';
 import {
   createOneWindowSessionPolicy,
   followOneWindowSwitch,
@@ -160,6 +164,7 @@ import {
   localProjectFactsHandler,
 } from './client/local-project-facts';
 import {
+  openExternalIfSafe,
   RemoteMachineWindows,
   type RemoteWindowHost,
 } from './client/remote-windows';
@@ -181,7 +186,14 @@ import { currentRemoteVersion } from './protocol-version';
 import type { LocalRelease } from './client/host-update';
 import { getCanopyReleaseFlavor } from '../lib/app-identity';
 import { getInternalReleaseIndicatorForDisplay } from '../lib/internal-release-version';
-import { RemoteAccessStore } from './remote-access-store';
+import {
+  REMOTE_CONTROL_DEVICE_ID_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_FILE,
+} from '@canopy/core-runtime/node/vault';
+import {
+  REMOTE_CONTROL_DEVICE_ID_RECORD,
+  RemoteAccessStore,
+} from './remote-access-store';
 import {
   RemoteControlService,
   type RemoteInventorySyncChange,
@@ -193,8 +205,6 @@ import {
   REMOTE_FILE_OPEN_TOO_LARGE_MESSAGE,
 } from './remote-protocol';
 import { RelayClient } from './transport/relay-client';
-
-const DEVICE_RELAY_TOKEN_PATH = '/api/v1/device-relay/token';
 
 function devicePlatform(): DevicePlatform {
   return hostPlatformOperatingSystem();
@@ -252,15 +262,9 @@ async function fetchRelayToken(
   deviceId: string,
   caller: RelayEgressCaller = 'relay-client',
 ): Promise<ReturnType<typeof DeviceRelayTokenResponseSchema.parse>> {
-  const response = await requestCanopyCloudJson<unknown>(
-    DEVICE_RELAY_TOKEN_PATH,
-    {
-      method: 'POST',
-      // `getInstallId` is the value catalog sync stores, cached after a read.
-      body: JSON.stringify(
-        await buildRelayTokenRequest(deviceId, getInstallId),
-      ),
-    },
+  const response = await requestDeviceRelayToken(
+    // `getInstallId` is the value catalog sync stores, cached after a read.
+    JSON.stringify(await buildRelayTokenRequest(deviceId, getInstallId)),
   );
   const parsed = DeviceRelayTokenResponseSchema.parse(response);
   // Self-host builds: check the relay's scheme and let the egress guard
@@ -389,6 +393,11 @@ export function onRemoteInventorySyncSettingChanged(
   };
 }
 
+/** This computer's relay device ID from its saved key, else null. */
+export async function savedRelayDeviceId(): Promise<string | null> {
+  return (await runtime?.service.savedDeviceId()) ?? null;
+}
+
 export function getRemoteControlRuntime(): RemoteControlRuntime | null {
   return runtime;
 }
@@ -421,8 +430,12 @@ export function initializeRemoteControl(options: {
   const dataDir = getDataDir();
   const store = new RemoteAccessStore({
     settingsPath: join(dataDir, 'remote-control.json'),
-    identityPath: join(dataDir, 'remote-control-identity.key'),
+    identityPath: join(dataDir, REMOTE_CONTROL_DEVICE_KEY_FILE),
     secretStorage: getSecretStoragePolicy(),
+    deviceIdRecord: {
+      enabled: REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
+      path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
+    },
   });
   // Its own file, which builds before CAN-7712 never read or rewrite.
   const webPreviewStore = new RemoteWebPreviewStore(
@@ -484,6 +497,12 @@ export function initializeRemoteControl(options: {
     // which is the paired computer's theme, not this computer's.
     onWindowCreated: (window: BrowserWindow): void =>
       trackAppWindowBackground(window),
+    openLink: (deviceId: string, url: string): void => {
+      void openRemoteWindowLink(service, deviceId, url).catch(
+        (error: unknown) =>
+          logMainProcessError('A paired computer link did not open', error),
+      );
+    },
   });
 
   // Canopy's own processes, which web preview never tunnels to (CAN-7679).
@@ -522,6 +541,15 @@ export function initializeRemoteControl(options: {
         onDiagnostic: relayOptions.onDiagnostic,
       }),
     fetchToken: fetchRelayToken,
+    prepareRelayRevocation: ():
+      | ((deviceId: string) => Promise<void>)
+      | null => {
+      const account = peekCanopyCloudAccount();
+      if (!account || isGuestAccount(account)) return null;
+      const { apiKey } = account;
+      return (deviceId: string): Promise<void> =>
+        revokeDeviceRelayAccess(apiKey, deviceId);
+    },
     signedInAccountKeys,
     wakeLock: getWakeLockService(),
     recordDiagnostic: recordRemoteControlDiagnostic,
@@ -536,6 +564,14 @@ export function initializeRemoteControl(options: {
           webPreviewFlagOn(getFeatureFlagService().getSnapshot()),
         onChange: (listener): (() => void) =>
           getFeatureFlagService().onSnapshotChanged(() => listener()),
+      },
+      // A paired computer's clicks on this computer's HTML files (CAN-8743).
+      htmlFiles: {
+        servers: new HtmlFileServers({
+          now: Date.now,
+          maxBytes: REMOTE_FILE_OPEN_MAX_BYTES,
+        }),
+        authorize: authorizeExternalFileRead,
       },
     },
     // Loaded on first use: nothing previews until a window opens one.
@@ -555,10 +591,11 @@ export function initializeRemoteControl(options: {
       preparePartition: async (
         deviceId,
         proxy,
+        trust,
       ): Promise<WebPreviewPartition> => {
         const { PreviewPartition } =
           await import('./client/web-preview/preview-session');
-        return PreviewPartition.prepare(deviceId, proxy);
+        return PreviewPartition.prepare(deviceId, proxy, trust);
       },
     },
     version,
@@ -627,6 +664,11 @@ export function initializeRemoteControl(options: {
       markAsDownloaded(path, { agentName: BRAND.displayName }),
     openLocalFile: (path: string): Promise<void> =>
       openExternalGuarded(pathToFileURL(path).toString()),
+    openPreviewTab: async (deviceId: string, url: string): Promise<void> => {
+      const browserService = getBrowserService();
+      if (!browserService) throw new Error('The in-app browser is not ready.');
+      await browserService.openRemotePreviewTab(deviceId, url);
+    },
     core: createRemoteCoreAccess(getDesktopCanopyRuntime),
     // A paired person's answer to a RequestSecrets form (U7): the local
     // form's own settlement, loaded on first use.
@@ -696,6 +738,28 @@ export function initializeRemoteControl(options: {
       logMainProcessInfo(message, context),
   });
   const activeService = service;
+  // A paired computer's preview tabs (CAN-8762) live in its window and close
+  // with its preview.
+  setRemotePreviewBrowserPort({
+    partition: (deviceId) => activeService.openWebPreview(deviceId),
+    hostWindow: (deviceId) => windows.windowFor(deviceId),
+    remoteSender: (sender) => windows.previewSender(sender),
+    answerProxyLogin: answerPreviewProxyLogin,
+    session: (deviceId) => activeService.webPreviewSession(deviceId),
+    trustCertificate: (deviceId, key, session) =>
+      activeService.trustWebPreviewCertificate(deviceId, key, session),
+  });
+  // A prompt can't be answered into a session gap (CAN-8745).
+  activeService.onWebPreviewSessionLost((deviceId) => {
+    getBrowserService()?.endRemotePreviewCertificatePrompts(deviceId);
+  });
+  activeService.onWebPreviewClosed((deviceId) => {
+    void getBrowserService()
+      ?.closeRemotePreview(deviceId)
+      .catch((error: unknown) =>
+        logMainProcessError('Preview tabs could not close', error),
+      );
+  });
   if (options.oneWindow)
     followOneWindowSwitch(activeService, options.oneWindow, oneWindowPolicy);
 
@@ -820,7 +884,8 @@ function registerPairedComputerIpc(
   });
   registerIpcHandler(
     IPC_CHANNELS.remoteControlComputerHold,
-    (event, deviceId: unknown) => api.hold(event.sender, deviceId),
+    (event, deviceId: unknown, joinOnly: unknown) =>
+      api.hold(event.sender, deviceId, joinOnly),
   );
   registerIpcHandler(
     IPC_CHANNELS.remoteControlComputerRelease,
@@ -1006,7 +1071,7 @@ function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
   };
 }
 
-function registerRemoteControlIpc(
+export function registerRemoteControlIpc(
   service: RemoteControlService,
   windows: RemoteMachineWindows,
 ): void {
@@ -1126,8 +1191,10 @@ function registerRemoteControlIpc(
       const linkUrl = linkUrlForLocalOpen(name, parsedArgs);
       if (linkUrl !== null) {
         // The in-app browser lives on the other computer's screen, so links
-        // clicked in its window open in this computer's default browser.
-        return shell.openExternal(linkUrl);
+        // clicked in its window open here: its localhost in its preview dock
+        // when it offers web preview, anything else in this computer's
+        // default browser.
+        return openRemoteWindowLink(service, deviceId, linkUrl);
       }
       return service.invoke(deviceId, name, parsedArgs, surface);
     },
@@ -1195,4 +1262,33 @@ function registerRemoteControlIpc(
       return listRemoteDirectory(request);
     },
   );
+}
+
+/**
+ * Opens a link a paired computer's window asked for (CAN-8744). Its
+ * localhost opens in its preview dock while it offers web preview; every
+ * other URL, and every link while it doesn't, opens in this computer's
+ * default browser as before.
+ */
+async function openRemoteWindowLink(
+  service: RemoteControlService | null,
+  deviceId: string,
+  url: string,
+): Promise<void> {
+  const previewUrl = previewUrlForLink(url);
+  const browserService = getBrowserService();
+  if (
+    previewUrl !== null &&
+    browserService &&
+    service?.webPreviewAvailable(deviceId) === true
+  ) {
+    try {
+      await browserService.openRemotePreviewTab(deviceId, previewUrl);
+      return;
+    } catch (error) {
+      // A tab that can't be made falls back to this computer's browser.
+      logMainProcessError('A preview tab could not open', error);
+    }
+  }
+  openExternalIfSafe(url);
 }

@@ -15,6 +15,7 @@ import {
   BotProposalAutoApplySetting,
   BotSettingsDialog,
 } from '@canopy/ui-app/bots';
+import type { BotProposalStandingScope } from '@canopy/desktop-shared/lib/bot-proposals';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -86,17 +87,19 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
 }
 
 /**
- * The Bot's "Don't ask again" choice for agents' pin and sidebar proposals
- * (CAN-8702), read from and turned off through its settings route.
+ * The Bot's "Don't ask again" choices for agents' proposals, per kind
+ * (CAN-8702, CAN-8925), read from and turned off through its settings route.
  */
 function BotProposalAutoApplyControl({
   botId,
 }: {
   readonly botId: string;
 }): JSX.Element {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [enabled, setEnabled] = useState<Readonly<
+    Record<BotProposalStandingScope, boolean>
+  > | null>(null);
+  const [saving, setSaving] = useState<BotProposalStandingScope | null>(null);
+  const [failed, setFailed] = useState<BotProposalStandingScope | null>(null);
   useEffect(() => {
     let cancelled = false;
     void window.api.bots
@@ -114,19 +117,29 @@ function BotProposalAutoApplyControl({
       enabled={enabled}
       saving={saving}
       failed={failed}
-      onTurnOff={(): void => {
-        setSaving(true);
-        setFailed(false);
+      onTurnOff={(scope): void => {
+        setSaving(scope);
+        setFailed(null);
         void window.api.bots
-          .saveSettings({ botId, kind: 'proposal_auto_apply', enabled: false })
+          .saveSettings({
+            botId,
+            kind: 'proposal_auto_apply',
+            scope,
+            enabled: false,
+          })
           .then((saved) => {
-            if (saved.kind === 'proposal_auto_apply') setEnabled(saved.enabled);
+            if (saved.kind === 'proposal_auto_apply')
+              setEnabled((current) =>
+                current === null
+                  ? current
+                  : { ...current, [saved.scope]: saved.enabled },
+              );
           })
           .catch((error: unknown) => {
             reportClientAppError(error);
-            setFailed(true);
+            setFailed(scope);
           })
-          .finally(() => setSaving(false));
+          .finally(() => setSaving(null));
       }}
     />
   );

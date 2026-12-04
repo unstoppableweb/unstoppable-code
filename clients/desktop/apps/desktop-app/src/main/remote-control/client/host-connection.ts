@@ -22,6 +22,7 @@ import {
   DESKTOP_ONE_WINDOW_MODE,
   DialogOpenParamsSchema,
   FileReadResultSchema,
+  PreviewHtmlFileResultSchema,
   HelloResultSchema,
   InvokeParamsSchema,
   isRemoteChannelUnavailableError,
@@ -42,6 +43,8 @@ import {
   type HelloParams,
   type FileReadParams,
   type FileReadResult,
+  type PreviewHtmlFileParams,
+  type PreviewHtmlFileResult,
   type HelloResult,
   type RemoteVersion,
   type RemoteSessionEndReason,
@@ -139,6 +142,10 @@ export interface PinnedHostSession {
   /** Whether that session is still this connection's open one. */
   readonly active: boolean;
   readFile: (params: FileReadParams) => Promise<FileReadResult>;
+  /** Asks the host to serve an HTML file to this computer's preview (CAN-8743). */
+  serveHtmlFile: (
+    params: PreviewHtmlFileParams,
+  ) => Promise<PreviewHtmlFileResult>;
   invoke: (channel: string, args: unknown[]) => Promise<unknown>;
 }
 
@@ -531,6 +538,12 @@ export class RemoteHostConnection {
       readFile: async (params: FileReadParams): Promise<FileReadResult> =>
         FileReadResultSchema.parse(
           await request(REMOTE_METHODS.fileRead, params),
+        ),
+      serveHtmlFile: async (
+        params: PreviewHtmlFileParams,
+      ): Promise<PreviewHtmlFileResult> =>
+        PreviewHtmlFileResultSchema.parse(
+          await request(REMOTE_METHODS.previewHtmlFile, params),
         ),
       invoke: (channel: string, args: unknown[]): Promise<unknown> =>
         // No deadline, as for any tunneled call.

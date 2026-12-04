@@ -1024,6 +1024,22 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       );
       chatStore.selectWorktree(workspaceId, entryId);
       await chatStore.loadTabs();
+      // The Primary scope also holds chat tabs added beside the Primary
+      // (owner decision 2026-12-03); the page still opens on the Primary.
+      if (entryId === BOT_PRIMARY_SCOPE_ID) {
+        const homeChats =
+          useChatStore.getState().worktreeChats[
+            workEntryKey(workspaceId, entryId)
+          ];
+        const primaryTab = homeChats?.tabs.find(
+          (tab) => tab.role === 'primary',
+        );
+        if (primaryTab && homeChats?.activeTabId !== primaryTab.id)
+          useChatStore.getState().switchTab(primaryTab.id, {
+            projectId: workspaceId,
+            worktreeId: entryId,
+          });
+      }
       await chatStore.syncActiveEmptyTabToDefaults();
       if (get().scopedWorkspaceId !== workspaceId) return;
 
@@ -2352,13 +2368,13 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       await chatStore.ensureModelDefaultsLoaded();
 
       const entryId = get().activeWorkEntryId;
-      // A Bot's Primary scope holds only its Primary: main refuses any other
-      // tab there for every Bot (`assertBotChatScope`), so a draft would show
-      // "Chat not created" and then vanish on click (CAN-8682). The Bot's new
-      // chat is a new Task instead, as its New chat and New work entry make.
+      // A Bot's Primary scope takes new chat tabs beside its Primary (owner
+      // decision 2026-12-03; main admits them, `assertBotChatScope`), so +
+      // and Cmd/Ctrl+T add a tab there rather than a new Task. The Primary
+      // itself is never reused as the "empty" new chat.
       const inBotPrimaryScope =
         entryId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(activeProjectId);
-      if (entryId === null || inBotPrimaryScope) {
+      if (entryId === null) {
         // No entry selected yet — creating one yields a fresh empty tab,
         // which IS the new chat.
         await get().createWorkEntry();
@@ -2375,7 +2391,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       if (
         activeTab &&
         activeTab.kind !== 'file' &&
-        activeTab.messages.length === 0
+        activeTab.messages.length === 0 &&
+        !(inBotPrimaryScope && activeTab.role === 'primary')
       ) {
         // Reuse the entry's empty active tab instead of piling up blanks.
         await chatStore.syncActiveEmptyTabToDefaults();

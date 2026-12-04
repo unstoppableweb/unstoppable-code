@@ -184,6 +184,7 @@ import {
   type CoreWorkspaceReadDetail,
   type CoreWorkspaceReadServices,
 } from './core-workspace-adapter';
+import { daemonWorkspaceReads } from '../lib/daemon-workspace-read-route';
 import type { CoreReadSnapshotLimits } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
 import {
   createCoreLedgerInstructionHandlers,
@@ -297,6 +298,7 @@ import { createCoreWorkspaceGuardedAdapter } from './core-workspace-guarded-adap
 import { createCoreSourceCompositionAdapter } from './core-source-composition-adapter';
 import { createCoreIntegrationAdapter } from './core-integration-adapter';
 import { createCorePullRequestAdapter } from './core-pull-request-adapter';
+import { routePullRequestReadsToDaemon } from './core-pull-request-route-adapter';
 import type {
   CoreIntegrationHost,
   CorePullRequestHost,
@@ -376,9 +378,17 @@ import {
 } from './core-shared-container-adapter';
 import {
   createCoreOperationAdapter,
+  createDaemonCoreOperationAdapter,
   type CoreOperationAdapter,
 } from './core-operation-adapter';
-import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations';
+import { getDaemonPipelineOwnerClient } from './electron-daemon-owner';
+import {
+  DAEMON_OPERATION_LEDGER_PLATFORMS,
+  LocalWorkerExecution,
+  operationLedgerPath,
+} from '@canopy/core-runtime/node/operations';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { getDataDir } from '../lib/paths';
 import { CoreScriptRuns } from '@canopy/core-runtime/node/script/execution';
 import {
   HookChatClaims,
@@ -1264,6 +1274,15 @@ export function createDesktopRuntime(
     },
     workspaceReadSnapshots,
   );
+  // CAN-8809: canonical list and get read from the daemon where selected; a
+  // legacy projection reads in process, where its captures are made.
+  Object.assign(
+    workspaceAdapter,
+    daemonWorkspaceReads(
+      workspaceAdapter,
+      () => workspaceProjectionContext.getStore() !== undefined,
+    ),
+  );
   const chatReadProjectionContext =
     new AsyncLocalStorage<ChatReadProjectionContext>();
   const chatAdapter = createCoreChatReadAdapter(options.chatServices, {
@@ -1411,6 +1430,8 @@ export function createDesktopRuntime(
       'core.chat.transcript.blocks.page':
         chatAdapter['core.chat.transcript.blocks.page'],
       'core.chat.visual.read': chatAdapter['core.chat.visual.read'],
+      'core.chat.attachmentPreview.read':
+        chatAdapter['core.chat.attachmentPreview.read'],
       'core.chat.locate': chatLocateAdapter['core.chat.locate'],
       'core.chat.directory.list': createCoreChatDirectoryAdapter(
         options.chatDirectoryHost,
@@ -1751,8 +1772,8 @@ export function createDesktopRuntime(
   const mcpAccountAdapter = createCoreMcpAccountAdapter({
     accountEnabled: accountMcpConnectionsEnabled,
   });
-  const pullRequestAdapter = createCorePullRequestAdapter(
-    options.pullRequestHost,
+  const pullRequestAdapter = routePullRequestReadsToDaemon(
+    createCorePullRequestAdapter(options.pullRequestHost),
   );
   const annotationAdapter =
     options.annotationAdapter ??
@@ -1769,7 +1790,14 @@ export function createDesktopRuntime(
   const featureFlagAdapter =
     options.featureFlagAdapter ?? createCoreFeatureFlagAdapter();
   const operationAdapter =
-    options.operationAdapter ?? createCoreOperationAdapter();
+    options.operationAdapter ??
+    (DAEMON_OPERATION_LEDGER_PLATFORMS[hostPlatformOperatingSystem()]
+      ? createDaemonCoreOperationAdapter({
+          ownerClient: getDaemonPipelineOwnerClient,
+        })
+      : createCoreOperationAdapter({
+          ledgerPath: () => operationLedgerPath(getDataDir()),
+        }));
   let catalogDispatcher: DesktopCanopyDispatcher | null = null;
   const catalogAdapter = createCoreCatalogAdapter({
     operations: operationAdapter.service,
@@ -2054,6 +2082,7 @@ export function createDesktopRuntime(
           'core.chat.content.read',
           'core.chat.transcript.blocks.page',
           'core.chat.visual.read',
+          'core.chat.attachmentPreview.read',
           'core.chat.locate',
           'core.chat.directory.list',
         ],

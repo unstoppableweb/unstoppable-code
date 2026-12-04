@@ -42,6 +42,7 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestLinuxWriterInspectionSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestCodeGraphResourcesSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestWorktreeRowSourceSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestOperationLedgerSetup.ts',
   ],
   setupFilesAfterEnv: [  ],
   moduleNameMapper: {

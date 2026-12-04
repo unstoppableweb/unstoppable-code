@@ -1,24 +1,18 @@
 import { randomBytes } from 'node:crypto';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { app, type IpcMainInvokeEvent, type WebContents } from 'electron';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { getModelDisplayName } from '@canopy/execution-engine/model-catalog';
 import type { VoiceCallEvent } from '@canopy/protocol/remote-control';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { resolveWorkEntryForChat } from '../lib/cowork-work-entries';
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
-import { createOrchestratorChatReads } from '../remote-control/host/hosted-chat-desktop';
-import { readOrchestratorTurnStatus } from '../remote-control/host/hosted-orchestrator-desktop';
 import { VoiceCall, type CallOwner } from '../voice-call/call';
-import { readHandoffReply } from '../voice-call/handoff-reply';
 import {
   resolveVoiceCallConfig,
-  voiceCallEnabled,
   type AsrModelFiles,
   type TtsModelFiles,
   type VoiceCallConfig,
@@ -29,36 +23,47 @@ import {
   resolveInstalledSpeechModel,
   resolveInstalledVoiceModel,
 } from '../voice/speech-model-source';
-import { voiceFeaturesEnabled } from '../voice/voice-features';
-import { voiceModeCaller } from '../voice/voice-mode-caller';
+import {
+  phoneVoiceCallsEnabled,
+  voiceFeaturesEnabled,
+} from '../voice/voice-features';
+import { phoneCallCaller, voiceModeCaller } from '../voice/voice-mode-caller';
+import { voiceChatWritable } from '../voice/voice-agent-host';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type {
+  CanopyCallerDescriptor,
+  DictationModelStatus,
+  VoiceModelStatus,
   VoiceAgentReply,
   VoiceChatTarget,
 } from '@canopy/protocol/canopy-core';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { createSpeechModelActions } from './voice-speech-model';
+import { createVoiceModelActions } from './voice-read-aloud';
+import {
+  SpeechModelPreparer,
+  type SpeechModelActions,
+} from '../voice-call/speech-model-preparer';
+import { TurnCredentialCache } from '../voice-call/turn-credential-cache';
+import { issueWebTurnCredentials } from '../voice-call/web-turn-issuer';
 import type { VoiceModeAgent } from '../voice-call/call';
 import {
   VoiceReplyModelUnavailableError,
   type VoiceAgentTurn,
 } from '../voice-call/conversation';
-import type {
-  HandoffReads,
-  HandoffTarget,
-} from '../voice-call/handoff-progress';
 import { createLocalMediaEndpoint } from '../voice-call/local-media-endpoint';
-import {
-  createProviderLanguageModel,
-  resolveReplyModel,
-} from '../voice-call/provider-language-model';
+import { resolveReplyModel } from '../voice-call/provider-language-model';
 import { openVoiceMediaWindow } from '../voice-call/media-window';
 import { setVoiceCallServed } from '../voice-call/gate';
+import { getFeatureFlagService } from '../feature-flags';
+import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { VoiceCallService, type ReplyModel } from '../voice-call/service';
 import { startSpeechEngines } from '../voice-call/speech-host';
 import { requestMicrophoneAccess } from '../voice/preload-bridge';
 import { registerIpcHandler } from './register';
 
-/** URL-safe random IDs for calls, phrases and TURN labels. */
+/** URL-safe random IDs for calls and phrases. */
 function newId(): string {
   return randomBytes(16).toString('base64url');
 }
@@ -73,54 +78,17 @@ const timers = {
   now: (): number => Date.now(),
 };
 
-/** The Work Entry holding a handed-off chat (desktop mode names none). */
-async function entryOf(target: HandoffTarget): Promise<string | null> {
-  if (target.worktreeId) return target.worktreeId;
-  const { entryId } = await resolveWorkEntryForChat(
-    APP_ADVISOR_PROJECT_ID,
-    target.chatId,
-  );
-  return entryId;
-}
-
-function handoffReads(): HandoffReads {
-  const port = createOrchestratorChatReads('voice-call');
-  return {
-    status: async (target) => {
-      const entryId = await entryOf(target);
-      if (entryId === null) return 'not_found';
-      return readOrchestratorTurnStatus(port, {
-        entryId,
-        chatId: target.chatId,
-        userMessageId: target.handoffId,
-      });
-    },
-    reply: async (target) => {
-      const entryId = await entryOf(target);
-      if (entryId === null) return null;
-      return readHandoffReply(port, {
-        worktreeId: entryId,
-        chatId: target.chatId,
-        userMessageId: target.handoffId,
-      });
-    },
-  };
-}
-
 /**
- * The configured reply model, through normal helper routing: the
- * small-tasks model for a phone call, voice mode's voice agent model
- * (which follows it until the person picks another) for `local`.
+ * The voice agent model, through normal helper routing (CAN-8468): the
+ * Voice tab's choice, which follows the small tasks model until the person
+ * picks another. Phone calls and voice mode share it (CAN-8781).
  */
-async function replyModel(mode: 'phone' | 'local'): Promise<ReplyModel | null> {
-  const choice = await resolveReplyModel(
-    mode === 'local' ? 'voice-mode' : 'phone-call',
-  );
+async function replyModel(): Promise<ReplyModel | null> {
+  const choice = await resolveReplyModel();
   if (choice === null) return null;
   return {
     placement: choice.onComputer ? 'local' : 'cloud',
     label: getModelDisplayName(choice.model),
-    languageModel: createProviderLanguageModel(choice),
   };
 }
 
@@ -160,8 +128,7 @@ async function installedModels(): Promise<{
 
 function readConfig(): Promise<VoiceCallConfig> {
   return resolveVoiceCallConfig({
-    env: process.env,
-    isPackaged: app.isPackaged,
+    enabled: phoneVoiceCallsEnabled(),
     // Not on Linux yet: its recognition model serves the dictation helper,
     // which voice mode's speech engine can't read (CAN-8468).
     localEnabled:
@@ -182,10 +149,12 @@ function agentTurn(reply: VoiceAgentReply): VoiceAgentTurn {
   return { say: reply.say, handoff: reply.handoff };
 }
 
-/** Voice mode's voice agent: `core.voice.*` on the desktop dispatcher. */
-function voiceModeAgent(): VoiceModeAgent {
-  // This computer's person: core sends each handoff as this same caller.
-  const options = { caller: voiceModeCaller() };
+/**
+ * The voice agent: `core.voice.*` on the desktop dispatcher, as `caller`.
+ * Core sends each handoff as this same caller.
+ */
+function voiceAgent(caller: CanopyCallerDescriptor): VoiceModeAgent {
+  const options = { caller };
   const runtime = (): ReturnType<typeof getActiveDesktopRuntime> =>
     getActiveDesktopRuntime();
   return {
@@ -199,11 +168,24 @@ function voiceModeAgent(): VoiceModeAgent {
         .then(agentTurn, (error: unknown) => {
           throw spokenFailure(error);
         }),
-    answer: (target, sessionId, handoffId, send) =>
+    answer: (target, sessionId, handoffId, send, spoken) =>
       runtime()
         .instruction(
           'core.voice.handoff.answer',
-          { target, sessionId, handoffId, answer: send ? 'send' : 'decline' },
+          {
+            target,
+            sessionId,
+            handoffId,
+            answer: send ? 'send' : 'decline',
+            ...(spoken === undefined
+              ? {}
+              : {
+                  spoken: {
+                    utteranceId: spoken.utteranceId,
+                    text: spoken.text.slice(0, 2_000),
+                  },
+                }),
+          },
           options,
         )
         .then(agentTurn, (error: unknown) => {
@@ -237,28 +219,95 @@ function voiceModeAgent(): VoiceModeAgent {
   };
 }
 
+/** Main's own caller for the speech model downloads a phone's call needs. */
+const PHONE_CALL_MODELS_CALLER: CanopyCallerDescriptor = {
+  principalId: 'core',
+  clientInstanceId: 'electron-main-phone-call-models',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [],
+};
+
+/**
+ * The recognition model and the voices, on the desktop dispatcher as
+ * Settings and voice mode install them (`core.dictation.model.*`,
+ * `core.voice.model.*`).
+ */
+function phoneCallModels(): {
+  recognition: SpeechModelActions;
+  voices: SpeechModelActions;
+} {
+  const recognition = (): ReturnType<typeof createSpeechModelActions> =>
+    createSpeechModelActions(
+      getActiveDesktopRuntime(),
+      PHONE_CALL_MODELS_CALLER,
+    );
+  const voices = (): ReturnType<typeof createVoiceModelActions> =>
+    createVoiceModelActions(
+      getActiveDesktopRuntime(),
+      PHONE_CALL_MODELS_CALLER,
+    );
+  return {
+    recognition: {
+      status: (): Promise<DictationModelStatus> => recognition().status(),
+      install: (): Promise<DictationModelStatus> =>
+        recognition().install('user'),
+    },
+    voices: {
+      status: (): Promise<VoiceModelStatus> => voices().status(),
+      install: (): Promise<VoiceModelStatus> => voices().install(),
+    },
+  };
+}
+
+/**
+ * How long a phone's capabilities or start waits for TURN credentials before
+ * answering without fresh ones; the issue keeps running for the next ask.
+ */
+const ICE_WAIT_MS = 3_000;
+
 let service: VoiceCallService | null = null;
 
 function createService(): VoiceCallService {
-  return new VoiceCallService({
-    enabled: (): boolean => voiceCallEnabled(process.env, app.isPackaged),
-    readConfig,
-    newId,
+  const preparer = new SpeechModelPreparer({
+    ...phoneCallModels(),
+    timers,
+    log: (message, fields): void => logMainProcessInfo(message, fields ?? {}),
+  });
+  const turn = new TurnCredentialCache({
+    issue: issueWebTurnCredentials,
     now: (): number => Date.now(),
+    setTimeout: timers.setTimeout,
+  });
+  // Credentials carry the account they were issued to: another account (or
+  // none) never uses them.
+  let accountId: string | null | undefined;
+  subscribeCanopyCloudAccountChanges((entry) => {
+    const next = entry?.account?.id ?? null;
+    if (next !== accountId) turn.clear();
+    accountId = next;
+  });
+  return new VoiceCallService({
+    iceServers: () => turn.iceServers(ICE_WAIT_MS),
+    enabled: phoneVoiceCallsEnabled,
+    readConfig,
+    prepareSpeechModels: (watcher) => preparer.prepare(watcher),
+    newId,
     replyModel,
     microphoneAllowed: async (): Promise<boolean> =>
       (await requestMicrophoneAccess()) === 'granted',
-    createCall: (callId, owner, config, model, mode, target): VoiceCall => {
+    chatWritable: voiceChatWritable,
+    createCall: (callId, owner, config, mode, target): VoiceCall => {
       if (!config.asr || !config.tts) throw new Error('voice_call_unavailable');
       return new VoiceCall(callId, owner, {
         models: { asr: config.asr, tts: config.tts },
-        languageModel: model.languageModel,
-        // Voice mode's voice agent runs in core and hands work to the
-        // call's own chat (CAN-8468); a phone sends its own handoffs to the
-        // Orchestrator and this computer follows them.
-        ...(mode === 'local'
-          ? { agent: voiceModeAgent(), target: target ?? null }
-          : { handoffReads: handoffReads() }),
+        // The voice agent runs in core and hands work to the call's own
+        // chat (CAN-8468): as this computer's person for voice mode, as the
+        // paired phone for its call (CAN-8781).
+        agent: voiceAgent(
+          mode === 'local' ? voiceModeCaller() : phoneCallCaller(owner),
+        ),
+        target,
         openMedia: openVoiceMediaWindow,
         startSpeech: startSpeechEngines,
         newId,
@@ -353,5 +402,7 @@ export function registerVoiceCallHandlers(): void {
     },
   );
   setVoiceCallServed(() => voiceCalls().serves());
+  // A call already connected ends when either flag turns phone calls off.
+  getFeatureFlagService().onSnapshotChanged(() => service?.endPhoneCallIfOff());
   app.once('will-quit', () => service?.endAll());
 }

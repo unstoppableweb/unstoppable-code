@@ -204,11 +204,17 @@ export function parseWindowsColdObservation(
 
 export async function observeWindowsColdProcesses(
   helperPath: string,
+  ownedChildPath?: string,
 ): Promise<readonly NativeColdProcess[]> {
   if (hostPlatformOperatingSystem() !== 'win32')
     throw new Error('Windows observation required');
   const rows = parseWindowsColdObservation(
-    await windowsColdObservation(helperPath, 'cold-snapshot', process.pid),
+    await windowsColdObservation(
+      helperPath,
+      'cold-snapshot',
+      process.pid,
+      ownedChildPath,
+    ),
   );
   if (!rows.some((row) => row.pid === process.pid && row.scope === 'same-user'))
     throw new Error('Incomplete Windows process set');
@@ -219,11 +225,17 @@ export async function observeWindowsColdProcesses(
 export async function observeWindowsColdProcess(
   helperPath: string,
   pid: number,
+  ownedChildPath?: string,
 ): Promise<NativeColdProcess> {
   if (hostPlatformOperatingSystem() !== 'win32')
     throw new Error('Windows observation required');
   const rows = parseWindowsColdObservation(
-    await windowsColdObservation(helperPath, 'cold-process', pid),
+    await windowsColdObservation(
+      helperPath,
+      'cold-process',
+      pid,
+      ownedChildPath,
+    ),
   );
   const row = rows[0];
   if (rows.length !== 1 || row?.pid !== pid)

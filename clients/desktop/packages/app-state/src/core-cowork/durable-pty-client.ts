@@ -30,6 +30,10 @@ import {
   type WorkerTerminalAttachItem,
 } from '@canopy/protocol/canopy-core';
 import {
+  CLOUD_SESSION_WAKE_HEADER,
+  CLOUD_SESSION_WAKE_HEADER_VALUE,
+} from '@canopy/protocol/cloud-session';
+import {
   CoreCoworkRequestError,
   type CoreCoworkInvoker,
   type CoreCoworkStream,
@@ -61,7 +65,19 @@ export type DurablePtyCloseReason =
       readonly phase: 'connecting' | 'open';
       readonly gone?: true;
     }
-  | { readonly kind: 'sandbox-asleep'; readonly wakeAllowed: boolean }
+  | {
+      readonly kind: 'sandbox-asleep';
+      readonly wakeAllowed: boolean;
+      /** REST's not-awake code, when the web core sent it (CAN-6924). */
+      readonly cloudCode?: string;
+    }
+  /** The web core refused to start the shell for a reason the user can act on (CAN-6924). */
+  | {
+      readonly kind: 'refused';
+      readonly reason: 'insufficient_credits' | 'rate_limited';
+      readonly message: string;
+      readonly retryAfterSeconds?: number;
+    }
   | { readonly kind: 'exit'; readonly code: number | null };
 
 /** Where a later page reattaches: the terminal and the output it holds. */
@@ -82,6 +98,11 @@ export interface DurablePtyClientOptions {
   /** Reattaches to this terminal instead of creating one. */
   readonly resume?: DurablePtyResume;
   readonly env?: Readonly<Record<string, string>>;
+  /**
+   * A new shell wakes a sleeping sandbox, with the same-origin wake proof
+   * (CAN-6924): only the browser's connection carries it.
+   */
+  readonly wake?: boolean;
   readonly onData: (bytes: Uint8Array) => void;
   readonly onClose: (reason: DurablePtyCloseReason) => void;
   readonly onOpen?: () => void;
@@ -137,11 +158,34 @@ const isGone = (error: CanopyErrorPayload): boolean =>
   (error.code !== undefined && GONE_CODES.has(error.code));
 
 /** A refusal because the sandbox sleeps, as the web core sends it. */
-function asleepOf(error: CanopyErrorPayload): { wakeAllowed: boolean } | null {
+function asleepOf(
+  error: CanopyErrorPayload,
+): { wakeAllowed: boolean; cloudCode?: string } | null {
   if (error.kind !== 'failed_precondition') return null;
   const details = isRecordValue(error.details) ? error.details : null;
   if (details?.reason !== 'sandbox_sleeping') return null;
-  return { wakeAllowed: details.wakeAllowed !== false };
+  const { cloudCode } = details;
+  return {
+    wakeAllowed: details.wakeAllowed !== false,
+    ...(typeof cloudCode === 'string' ? { cloudCode } : {}),
+  };
+}
+
+/** A refusal the user can act on: unfunded, or too many requests. */
+function refusedOf(
+  error: CanopyErrorPayload,
+): Extract<DurablePtyCloseReason, { kind: 'refused' }> | null {
+  const details = isRecordValue(error.details) ? error.details : null;
+  const reason = details?.reason;
+  const retryAfterSeconds = details?.retryAfterSeconds;
+  return reason === 'insufficient_credits' || reason === 'rate_limited'
+    ? {
+        kind: 'refused',
+        reason,
+        message: error.message,
+        ...(typeof retryAfterSeconds === 'number' ? { retryAfterSeconds } : {}),
+      }
+    : null;
 }
 
 const isRecordValue = (value: unknown): value is Record<string, unknown> =>
@@ -267,8 +311,13 @@ export class DurablePtyClient {
     const request = async (
       method: string,
       params: Record<string, unknown>,
+      headers?: Readonly<Record<string, string>>,
     ): Promise<unknown> => {
-      const reply = await live().invoker.request(method, params);
+      const reply = await live().invoker.request(
+        method,
+        params,
+        headers && { headers },
+      );
       if (!reply.ok) throw new CoreCoworkRequestError(reply.error);
       return reply.value;
     };
@@ -276,10 +325,11 @@ export class DurablePtyClient {
     const patiently = async (
       method: string,
       params: Record<string, unknown>,
+      headers?: Readonly<Record<string, string>>,
     ): Promise<unknown> => {
       for (let attempt = 0; ; attempt += 1) {
         try {
-          return await request(method, params);
+          return await request(method, params, headers);
         } catch (error) {
           if (
             closed() ||
@@ -288,6 +338,8 @@ export class DurablePtyClient {
           )
             throw error;
           await new Promise((resolve) => schedule(resolve, delayOf(attempt)));
+          // Disposed during the wait: send nothing more, a wake least of all.
+          if (closed()) throw error;
         }
       }
     };
@@ -454,29 +506,54 @@ export class DurablePtyClient {
         const created = dimensions ?? { cols: 80, rows: 24 };
         try {
           // A shell starts in the chat's first file root: its single
-          // checkout, else its workspace.
-          const { roots } = ROOTS.result.parse(
-            await patiently('worker.filesystem.roots.list', { scope }),
-          );
-          const [root] = roots;
-          if (root === undefined) throw new Error('The chat has no file root.');
+          // checkout, else its workspace. A waking shell names none: the web
+          // core picks it once the wake has placed the chat, which a rebuild
+          // can move onto a new sandbox, so the create is the only wake.
+          const wake = options.wake === true;
+          let cwdRootId: string | undefined;
+          if (!wake) {
+            const { roots } = ROOTS.result.parse(
+              await patiently('worker.filesystem.roots.list', { scope }),
+            );
+            // Closed during the lookup: start no shell.
+            if (closed()) return;
+            const [root] = roots;
+            if (root === undefined)
+              throw new Error('The chat has no file root.');
+            cwdRootId = root.fileRootId;
+          }
           // One key for every attempt, so a retry never starts a second shell.
           const terminal = CREATE.result.parse(
-            await patiently('worker.terminal.create', {
-              scope,
-              cwdRootId: root.fileRootId,
-              cwdRelativePath: '',
-              ...created,
-              kind: 'interactive',
-              ...(options.env === undefined ? {} : { env: { ...options.env } }),
-              _meta: { idempotencyKey: randomUUID() },
-            }),
+            await patiently(
+              'worker.terminal.create',
+              {
+                scope,
+                ...(cwdRootId === undefined ? {} : { cwdRootId }),
+                cwdRelativePath: '',
+                ...created,
+                kind: 'interactive',
+                ...(options.env === undefined
+                  ? {}
+                  : { env: { ...options.env } }),
+                ...(wake ? { wake: true } : {}),
+                _meta: { idempotencyKey: randomUUID() },
+              },
+              wake
+                ? {
+                    [CLOUD_SESSION_WAKE_HEADER]:
+                      CLOUD_SESSION_WAKE_HEADER_VALUE,
+                  }
+                : undefined,
+            ),
           );
           terminalId = terminal.terminalId;
           applied = created;
         } catch (error) {
-          const asleep = asleepOf(payloadOf(error));
+          const payload = payloadOf(error);
+          const asleep = asleepOf(payload);
+          const refused = refusedOf(payload);
           if (asleep !== null) finish({ kind: 'sandbox-asleep', ...asleep });
+          else if (refused !== null) finish(refused);
           else lost();
           return;
         }

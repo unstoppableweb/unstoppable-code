@@ -70,6 +70,14 @@ export interface CanopyDaemonHostLaunchOptions {
   readonly migration?: CanopyDaemonMigrationLaunch;
   /** Electron main only (CAN-5771): every spawn hands the daemon a fresh owner secret on stdin. */
   readonly ownerCredential?: DaemonOwnerCredential;
+  /**
+   * Electron main on macOS and Linux (CAN-6986): with the owner secret, hand
+   * over this process's identity, so a later same-user desktop can take over
+   * once this process is gone.
+   */
+  readonly ownerHandover?: {
+    readonly process: { readonly pid: number; readonly startIdentity: string };
+  };
   /** Every spawn from this launch opens the W5 host; see the launcher's `w5Host`. */
   readonly w5Host?: boolean;
   /** Shared by every attach-or-start on this launch, so each spawn runs it. */
@@ -105,6 +113,8 @@ export type CanopyDaemonHostLaunch = Omit<
 export const CANOPY_DAEMON_CLAIM_HANDOFF_ENV = 'CANOPY_DAEMON_CLAIM_HANDOFF';
 /** The handoff marker whose stdin payload also carries an owner secret (CAN-5771). */
 export const CANOPY_DAEMON_OWNER_HANDOFF = 'stdin-owner-v1';
+/** The owner handoff that also names the launcher process (CAN-6986). */
+export const CANOPY_DAEMON_OWNER_HANDOVER_HANDOFF = 'stdin-owner-v2';
 const MAX_HANDOFF_BYTES = 4096;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_FILE_OBSERVATIONS = 3;
@@ -401,7 +411,13 @@ export function createCanopyDaemonHostLaunch(
         : ownerCredential
           ? JSON.stringify({
               claim: claimHandle ?? null,
-              owner: { secret: ownerCredential.rotate() },
+              owner: {
+                secret: ownerCredential.rotate(),
+                ...(options.ownerHandover && {
+                  pid: options.ownerHandover.process.pid,
+                  startIdentity: options.ownerHandover.process.startIdentity,
+                }),
+              },
             })
           : claimHandle && JSON.stringify(claimHandle);
       if (handoff && Buffer.byteLength(handoff) > MAX_HANDOFF_BYTES)
@@ -413,7 +429,9 @@ export function createCanopyDaemonHostLaunch(
               [CANOPY_DAEMON_CLAIM_HANDOFF_ENV]: migrationAuth
                 ? 'stdin-migration-v1'
                 : ownerCredential
-                  ? CANOPY_DAEMON_OWNER_HANDOFF
+                  ? options.ownerHandover
+                    ? CANOPY_DAEMON_OWNER_HANDOVER_HANDOFF
+                    : CANOPY_DAEMON_OWNER_HANDOFF
                   : 'stdin-v1',
             }
           : {}),

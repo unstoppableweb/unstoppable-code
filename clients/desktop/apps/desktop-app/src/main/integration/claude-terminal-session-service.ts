@@ -2021,7 +2021,21 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           );
         }
       }
-      const tabMessages = Array.isArray(tab.messages) ? tab.messages : [];
+      // Another computer's prompt reaches Claude only once its turn was
+      // accepted; one still in flight or refused at delivery never ran, so
+      // it stays out (fail closed, CAN-8775). Local prompts are unchanged.
+      const acceptedRemotely = (id: string): boolean =>
+        tab.lastAcceptedUserMessageId === id ||
+        (tab.turnEnds?.[id] !== undefined &&
+          tab.unacceptedTurnEnds?.[id] === undefined);
+      const tabMessages = (
+        Array.isArray(tab.messages) ? tab.messages : []
+      ).filter(
+        (message) =>
+          message.role !== 'user' ||
+          message.remoteInput !== true ||
+          acceptedRemotely(message.id),
+      );
       const terminalHandoffPrompt =
         !canResumeExistingSession &&
         (requiresPointInTimeForkHandoff || !request.initialPrompt)

@@ -1,6 +1,10 @@
-import { joinW5RootPresence } from '@canopy/desktop-shared/node/w5-root-presence';
+import {
+  configureW5RootPresenceWindowsHost,
+  joinW5RootPresence,
+} from '@canopy/desktop-shared/node/w5-root-presence';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { acquireW5DesktopDeleteGate } from '@canopy/core-platform/w5-process-file-lock';
 import { W5HostCohortRefusedError } from '@canopy/execution-engine/node/w5-host-cohort';
 
@@ -41,6 +45,20 @@ export async function admitDesktopDeletionPresence(
 
 async function admitRoot(dataRoot: string): Promise<DesktopW5HostAdmission> {
   try {
+    if (hostPlatformOperatingSystem() === 'win32') {
+      // Load Electron's host path selection lazily only on win32 so plain-Node
+      // POSIX maintenance/test hosts never import `electron` at module load.
+      const { selectOwnedChildNativePath, selectWindowsProcessPath } =
+        await import('../canopy-runtime/electron-daemon-host');
+      const windowsProcessPath = selectWindowsProcessPath({});
+      const ownedChildPath = selectOwnedChildNativePath({});
+      if (windowsProcessPath && ownedChildPath) {
+        configureW5RootPresenceWindowsHost({
+          windowsProcessPath,
+          ownedChildPath,
+        });
+      }
+    }
     await admitDesktopDeletionPresence(dataRoot);
     await joinW5RootPresence(dataRoot, 'electron');
     return { kind: 'admitted' };

@@ -32,7 +32,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { validateId } from '../lib/validation';
 import { isRecord } from '../lib/type-guards';
-import { isCurrentBotPrimary } from '../bots/primary-chat';
+import { isBotPrimaryScopeTask } from '../bots/primary-chat';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 
 export type AgentSenderContextErrorCode =
@@ -412,7 +412,8 @@ async function resolveBotSender(
     );
   }
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  // Home holds only the Bot's current Primary (BOTS-20 slice 3).
+  // A workflow sender in home is still only the Bot's current Primary
+  // (BOTS-20 slice 3); chat tabs beside it send as person-driven chats only.
   const workflowHome =
     options?.pipelineOrigin && source.worktreeId === BOT_PRIMARY_SCOPE_ID;
   if (workflowHome) {
@@ -439,7 +440,9 @@ async function resolveBotSender(
         'The Orchestrator sender chat is not current.',
       );
   }
-  const botHome = isCurrentBotPrimary(botId, source.worktreeId, source.chatId);
+  // Home holds the Primary and the chat tabs added beside it (owner decision
+  // 2026-12-03); the tab must be live below.
+  const botHome = isBotPrimaryScopeTask(botId, source.worktreeId);
   if (!botHome) {
     if (workflowHome)
       throw refused(
@@ -1334,11 +1337,13 @@ async function revalidateTarget(
     }
   };
   assertLiveBot();
-  // Home takes a send only for the Bot's current Primary (BOTS-20 slice 3).
+  // Home takes a send for the Bot's current Primary and the chat tabs added
+  // beside it (BOTS-20 slice 3, owner decision 2026-12-03); the tab must be
+  // live below.
   const botHome =
     botId !== null &&
     request.chatId !== undefined &&
-    isCurrentBotPrimary(botId, request.worktreeId, request.chatId);
+    isBotPrimaryScopeTask(botId, request.worktreeId);
   if (!botHome) {
     const entryIds = await listWorkEntryIds(request.projectId);
     if (!entryIds.includes(request.worktreeId)) {

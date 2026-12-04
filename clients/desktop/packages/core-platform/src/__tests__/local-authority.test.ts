@@ -467,7 +467,11 @@ describe('trusted Windows principal authority', () => {
 });
 
 const ROOT = join(__dirname, '../../../..');
-const HELPER = join(ROOT, '.cache/bin/win32-x64', WINDOWS_PROCESS_FILE);
+const HELPER_DIR =
+  process.platform === 'win32' && process.arch === 'arm64'
+    ? '.cache/bin/win32-arm64'
+    : '.cache/bin/win32-x64';
+const HELPER = join(ROOT, HELPER_DIR, WINDOWS_PROCESS_FILE);
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32' ? describe : describe.skip;
 onWindows('Windows host authority with the shipped helper', () => {

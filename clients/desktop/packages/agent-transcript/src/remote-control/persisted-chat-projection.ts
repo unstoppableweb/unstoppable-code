@@ -124,6 +124,12 @@ export interface RemoteControlChatProjectionLimits {
   includeAccountProxySwitches?: boolean;
   /** Explicitly include this notice; shared-container publish calls leave it off. */
   includeClaudeModsSkipped?: boolean;
+  /**
+   * Also project saved voice mode turns (CAN-8468). The owner's Remote
+   * Control wire and a host's own transcript set it; the publish path leaves
+   * it off, so sharing a chat publishes what it did before voice mode.
+   */
+  includeVoiceTurns?: boolean;
 }
 
 /**
@@ -859,6 +865,19 @@ export function persistedParts(
               ...(block.previousAtLimit === true
                 ? { previousAtLimit: true }
                 : {}),
+            },
+          },
+        ];
+      }
+      if (block.type === 'voice_turn') {
+        if (limits.includeVoiceTurns !== true) return [];
+        return [
+          {
+            kind: 'voice_turn',
+            data: {
+              speaker: block.speaker,
+              text: truncateText(block.text, partTextMaxChars),
+              occurredAt: block.timestamp,
             },
           },
         ];

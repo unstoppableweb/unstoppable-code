@@ -1,0 +1,55 @@
+/**
+ * CAN-7973: the canopy.json reads the daemon's script definition host needs.
+ * core-runtime may not import desktop-shared, so each process fills this port:
+ * the daemon with desktop-shared's canopy-json functions until that parse
+ * moves to @canopy/protocol. The verdicts follow desktop-shared's
+ * readCanopyJson: no file is missing, and a file that fails validation is
+ * invalid as a whole.
+ */
+import type { ScriptSourceMap } from './definitions';
+
+export interface CanopyJsonRepoEntryView {
+  readonly id: string;
+  /** The repository's remote, which a source overlay records (CAN-8809). */
+  readonly url?: string;
+  readonly scripts?: ScriptSourceMap;
+}
+
+export interface CanopyJsonScriptsView {
+  readonly scripts?: ScriptSourceMap;
+  readonly repos?: readonly CanopyJsonRepoEntryView[];
+}
+
+export type CanopyJsonReadVerdict =
+  | { readonly kind: 'missing' }
+  | {
+      readonly kind: 'valid';
+      readonly path: string;
+      readonly file: CanopyJsonScriptsView;
+    }
+  | {
+      readonly kind: 'invalid';
+      readonly path: string;
+      readonly message: string;
+    };
+
+export type CanopyJsonCandidateRead =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'present'; readonly file: CanopyJsonScriptsView };
+
+export interface CanopyJsonSourcePort {
+  /** The directory's config file candidates, in brand order. */
+  candidates(dirPath: string): readonly string[];
+  read(dirPath: string): Promise<CanopyJsonReadVerdict>;
+  /**
+   * One candidate file, as the desktop's per-layer reads see it: missing when
+   * it doesn't exist, otherwise parsed and validated. A file that fails throws
+   * the parse or validation error itself, unwrapped.
+   */
+  readCandidate(filePath: string): Promise<CanopyJsonCandidateRead>;
+  /** The manifest's entry for `repoId`. */
+  repoEntry(
+    rootFile: CanopyJsonScriptsView,
+    repoId: string,
+  ): CanopyJsonRepoEntryView | undefined;
+}

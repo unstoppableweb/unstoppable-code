@@ -387,6 +387,8 @@ interface QueuedSend {
   compress: boolean;
   /** Kept by `discardUnsent`: an RPC response the peer is waiting for. */
   keepOnDiscard: boolean;
+  /** Dropped by `revokeRevocable`: bytes only an authorized peer may get. */
+  revocable: boolean;
   /** Undefined until deflated; null when it goes uncompressed. */
   deflated: Buffer | null | undefined;
 }
@@ -500,6 +502,8 @@ export class SecureSession {
   private sendYield: ReturnType<typeof setImmediate> | null = null;
   /** The message whose deflate is running; one per session at a time. */
   private deflating: QueuedSend | null = null;
+  /** Set by `revokeRevocable`: revocable messages are refused. */
+  private revocableRevoked = false;
   /**
    * Bytes of a message dropped from the send chain while its deflate still
    * runs: the compressor holds its buffer until it settles, so they stay
@@ -709,10 +713,16 @@ export class SecureSession {
     options: Pick<MessageCodecOptions, 'onSerialized' | 'compress'> & {
       /** An RPC response, kept by `discardUnsent`. */
       keepOnDiscard?: boolean;
+      /**
+       * Bytes only a peer that is still authorized may get: dropped by
+       * `revokeRevocable` while queued, and refused once it has run.
+       */
+      revocable?: boolean;
     } = {},
   ): boolean {
     if (this.closedReason !== null || this.closingAfterDelivery !== null)
       return false;
+    if (options.revocable === true && this.revocableRevoked) return false;
     // An unserializable value throws here and fails only this message.
     const serialized = serializeMessage(value, options);
     const compress = wantsCompression(serialized, options);
@@ -735,6 +745,7 @@ export class SecureSession {
       serialized,
       compress,
       keepOnDiscard: options.keepOnDiscard === true,
+      revocable: options.revocable === true,
       deflated: undefined,
     });
     this.setQueuedBytes(this.sendChainBytes + serialized.byteLength);
@@ -856,6 +867,28 @@ export class SecureSession {
     } catch {
       // A close listener's failure must not become an unhandled rejection.
     }
+  }
+
+  /**
+   * Stops revocable messages (`sendMessage`'s `revocable`) at once, without
+   * closing: those accepted but not yet sealed are dropped, and any sent
+   * later is refused, so their bytes are never sealed after an authority
+   * change. Every other message, sealed frames and the frames held for a
+   * resume are unaffected; a deflate still running finishes on the thread
+   * pool and is ignored, as in {@link discardUnsent}.
+   */
+  revokeRevocable(): void {
+    this.revocableRevoked = true;
+    this.sendChain.retainWhere((entry) => !entry.revocable);
+    let kept = 0;
+    for (const entry of this.sendChain) kept += entry.serialized.byteLength;
+    this.setQueuedBytes(kept);
+    this.keepDroppedDeflateCharged();
+    if (this.sendChain.length === 0 && this.sendYield !== null) {
+      clearImmediate(this.sendYield);
+      this.sendYield = null;
+    }
+    this.pumpSendChain();
   }
 
   /**

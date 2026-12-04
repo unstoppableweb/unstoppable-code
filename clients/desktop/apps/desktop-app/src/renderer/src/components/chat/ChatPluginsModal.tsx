@@ -31,7 +31,9 @@ import {
 import {
   PLUGINS_PICKER_SAVE_ERROR,
   PluginsPickerFooter,
+  RecommendedConnectorsCueRow,
 } from '@canopy/ui-app/capability';
+import { useNavigationStore } from '@/stores/navigationStore';
 
 interface ChatPluginsModalProps {
   initial: ChatTabPluginSelections;
@@ -74,6 +76,11 @@ interface ChatPluginsModalProps {
    */
   inheritedDefaults?: PluginSelectorInheritedDefaults;
   /** Show the per-chat deferred-tools permission on supported chat surfaces. */
+  /**
+   * Recommendations the chat's effective selections don't turn on, from its
+   * composer (CAN-8460 phase 05a): the picker opens with a row naming them.
+   */
+  recommendedOff?: number;
   showDeferredToolsToggle?: boolean;
   /** Missing values remain allowed for backward compatibility. */
   deferredToolsAllowed?: boolean;
@@ -153,6 +160,7 @@ export function ChatPluginsModal({
   lockedSkillRefs,
   lockedSelections,
   inheritedDefaults,
+  recommendedOff = 0,
   showDeferredToolsToggle = false,
   deferredToolsAllowed = true,
   ownerDocument,
@@ -271,6 +279,18 @@ export function ChatPluginsModal({
         </PluginsPickerFooter>
       }
     >
+      {recommendedOff > 0 && (
+        <div className="shrink-0 px-6 pt-3">
+          <RecommendedConnectorsCueRow
+            count={recommendedOff}
+            disabled={saving}
+            onReview={() => {
+              onClose();
+              useNavigationStore.getState().openPluginsTab('mcp');
+            }}
+          />
+        </div>
+      )}
       {/* The card records; `PluginSelector`'s table blocks its capability
           rows. */}
       {showRecommended && projectId && (

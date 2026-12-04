@@ -25,13 +25,14 @@ import type {
   discardUncitedOperationLedgerCopy,
 } from './ledger/backup';
 import { OperationLedgerError } from './ledger/errors';
+import { operationLedgerPath } from './ledger-path';
 import type { OperationLedger } from './ledger/ledger';
 import { OperationService, type OperationServiceOptions } from './service';
 
-/** The ledger under a data root, as Electron main's path helper resolves it. */
-export function operationLedgerPath(dataRoot: string): string {
-  return join(dataRoot, 'operations', 'operation-ledger.sqlite');
-}
+export {
+  DAEMON_OPERATION_LEDGER_PLATFORMS,
+  operationLedgerPath,
+} from './ledger-path';
 
 /** Whether these rows let the daemon write the operation ledger. */
 export function isDaemonOperationLedgerOwner(

@@ -1260,7 +1260,11 @@ export interface ChatPlanSlice {
    * Resolve once the review decision is synchronized into the tracked plan
    * (or that failure is handled); not when the implementation turn finishes.
    */
-  approvePlanExit: (requestId: string) => Promise<void>;
+  /** `expected` holds the approval to that chat (CAN-8569). */
+  approvePlanExit: (
+    requestId: string,
+    expected?: { projectId: string; worktreeId: string; chatId: string },
+  ) => Promise<void>;
   /** Resolves once the dismissal is synchronized or its failure is handled. */
   denyPlanExit: (requestId: string) => Promise<void>;
   /**

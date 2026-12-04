@@ -1,3 +1,4 @@
+import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import { buildOrganizationOptions } from '@canopy/ui-app';
 import { normalizePersonalOrganizationId } from '@canopy/protocol/workspace-context';
 import type { SettingsRoute } from '@canopy/protocol/settings';
@@ -642,7 +643,17 @@ export function buildBaseCommands(
               error: getPaletteCommandUnavailableMessage(definition.id),
             };
           }
-          chat.closeTab(latestActiveTabId);
+          {
+            const close = (): void =>
+              chat.closeTab(latestActiveTabId, latestSelectedWorktree);
+            if (
+              !checkArchiveSchedules(
+                { ...latestSelectedWorktree, chatIds: [latestActiveTabId] },
+                close,
+              )
+            )
+              close();
+          }
           return { closePalette: true };
         case 'open-app-advisor':
           useAppAdvisorStore.getState().openDialog();

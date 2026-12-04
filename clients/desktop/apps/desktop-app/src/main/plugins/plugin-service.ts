@@ -493,15 +493,20 @@ export function readClaudeInstalledItemState(
     if (!entries.some((entry) => isRecord(entry) && isUserScopedInstall(entry)))
       return [];
     const name = id.slice(separator + 1);
-    const exactOwners = marketplaces.filter(
-      (candidate) =>
-        candidate.id === name ||
-        candidate.providerStatus?.claude?.marketplaceName === name,
+    // The name Claude Code registered a marketplace under owns its installs.
+    // A Codex-only entry can carry the same spelling as its id (the curated
+    // marketplace is listed once per provider), so ids and display names
+    // decide only when no entry registered the name.
+    const registeredOwners = marketplaces.filter(
+      (candidate) => candidate.providerStatus?.claude?.marketplaceName === name,
     );
+    const idOwners = marketplaces.filter((candidate) => candidate.id === name);
     const owners = new Set(
-      (exactOwners.length
-        ? exactOwners
-        : marketplaces.filter((candidate) => candidate.name === name)
+      (registeredOwners.length
+        ? registeredOwners
+        : idOwners.length
+          ? idOwners
+          : marketplaces.filter((candidate) => candidate.name === name)
       ).map((candidate) => candidate.id),
     );
     if (!owners.has(marketplace.id)) return [];

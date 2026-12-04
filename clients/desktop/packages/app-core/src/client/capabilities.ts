@@ -45,6 +45,11 @@ export interface CanopyCapabilities {
   readonly mcpRemovalForce?: boolean;
   /** Workspace Workflows feed. Unset/unavailable defaults to denied. */
   readonly workflowsPanel?: boolean;
+  /**
+   * The member read and Not now for recommended connectors (CAN-8460).
+   * Missing defaults to denied: no Needs you recommendations are shown.
+   */
+  readonly recommendedConnectors?: boolean;
   /** Locked Work Entry archive. Unconfigured or unavailable hosts default-deny. */
   readonly standaloneChatArchive?: boolean;
   /** Host can disarm agent-armed work entry removal and answer branch questions. Default-deny. */
@@ -187,6 +192,19 @@ export interface CanopyCapabilities {
   readonly chatWorkflows?: {
     readonly planMode?: boolean;
     readonly planReview?: boolean;
+    /**
+     * Host approves an OpenCode plan through its own atomic plan review send
+     * (CAN-8661). Without it an OpenCode plan offers no implementation or
+     * workflow here. Desktop's own window sets it; a paired computer's
+     * window doesn't make that send.
+     */
+    readonly atomicPlanApproval?: boolean;
+    /**
+     * Host makes a send while a Codex proposal waits ask for a new proposal
+     * (CAN-8901). A paired window offers Approve and Revise on a Codex plan
+     * only where its host does.
+     */
+    readonly revisionRequiresProposal?: boolean;
     readonly deferredCapabilities?: boolean;
     readonly independentFork?: boolean;
     /**
@@ -340,6 +358,21 @@ export interface CanopyCapabilities {
    * with `chatQueueCancel` under that computer's `queue` (CAN-8532).
    */
   readonly chatQueueSteerAndMove?: boolean;
+  /**
+   * The delivery list's actions (its delivered, steered and refused
+   * messages) are limited to Resend, Resend original and the row editor.
+   * Optional; omitted, every action is offered. A paired computer's scope
+   * sets it, true under that computer's `deliveryActions` and false without
+   * it, and leaves Queue, Cancel and Dismiss there (CAN-8532).
+   */
+  readonly chatDeliveryActions?: boolean;
+  /**
+   * The delivery list's editor holds an edit session token (CAN-8815): Edit
+   * opens a session, its drafts autosave, and a reopen elsewhere ends it.
+   * Optional; a paired computer's scope sets it under that computer's
+   * `deliveryEditTokens`.
+   */
+  readonly chatDeliveryEditTokens?: boolean;
   /**
    * The chat can be reset to an earlier point. Optional and default-deny;
    * desktop reports `true` for local chats. The web core has no rewind, so a

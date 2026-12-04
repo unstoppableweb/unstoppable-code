@@ -76,6 +76,11 @@ export interface DaemonHandoff {
   };
   /** `stdin-owner-v1` only (CAN-5771); 32 bytes. */
   readonly ownerSecret?: Uint8Array;
+  /** `stdin-owner-v2` only (CAN-6986): the launcher that holds the secret. */
+  readonly ownerProcess?: {
+    readonly pid: number;
+    readonly startIdentity: string;
+  };
 }
 
 /** The launcher's owner secret beside its claim handle (CAN-5771). */
@@ -112,6 +117,65 @@ async function consumeOwnerHandoff(
     return {
       ...(claim && { claimHandle: claim }),
       ownerSecret: Buffer.from(owner.secret, 'hex'),
+    };
+  } catch {
+    throw new Error('Startup claim handoff rejected.');
+  } finally {
+    stream.destroy();
+  }
+}
+
+/**
+ * `stdin-owner-v2` (CAN-6986): the v1 secret plus the launcher's own process,
+ * so a later same-user desktop can take over only once that process is
+ * provably gone.
+ */
+async function consumeOwnerHandoffV2(
+  source: ClaimHandoffSource,
+): Promise<DaemonHandoff> {
+  Reflect.deleteProperty(source.env, CLAIM_HANDOFF_ENV);
+  const stream = source.openStream();
+  try {
+    const value: unknown = JSON.parse(
+      await readBounded(stream, CLAIM_HANDOFF_LIMITS),
+    );
+    if (
+      typeof value !== 'object' ||
+      value === null ||
+      Array.isArray(value) ||
+      Object.keys(value).sort().join(',') !== 'claim,owner' ||
+      !('claim' in value) ||
+      !('owner' in value)
+    )
+      throw new ClaimHandoffRejected();
+    const { claim, owner } = value;
+    if (
+      (claim !== null && (typeof claim !== 'object' || Array.isArray(claim))) ||
+      typeof owner !== 'object' ||
+      owner === null ||
+      Array.isArray(owner) ||
+      Object.keys(owner).sort().join(',') !== 'pid,secret,startIdentity' ||
+      !('secret' in owner) ||
+      !('pid' in owner) ||
+      !('startIdentity' in owner)
+    )
+      throw new ClaimHandoffRejected();
+    const { secret, pid, startIdentity } = owner;
+    if (
+      typeof secret !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(secret) ||
+      typeof pid !== 'number' ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0 ||
+      typeof startIdentity !== 'string' ||
+      startIdentity.length === 0 ||
+      startIdentity.length > 256
+    )
+      throw new ClaimHandoffRejected();
+    return {
+      ...(claim && { claimHandle: claim }),
+      ownerSecret: Buffer.from(secret, 'hex'),
+      ownerProcess: { pid, startIdentity },
     };
   } catch {
     throw new Error('Startup claim handoff rejected.');
@@ -164,6 +228,8 @@ export async function consumeDaemonHandoff(
   }
   if (source.env[CLAIM_HANDOFF_ENV] === 'stdin-owner-v1')
     return consumeOwnerHandoff(source);
+  if (source.env[CLAIM_HANDOFF_ENV] === 'stdin-owner-v2')
+    return consumeOwnerHandoffV2(source);
   if (source.env[CLAIM_HANDOFF_ENV] !== 'stdin-migration-v1') {
     const claimHandle = await consumeClaimHandoff(source);
     return claimHandle ? { claimHandle } : {};

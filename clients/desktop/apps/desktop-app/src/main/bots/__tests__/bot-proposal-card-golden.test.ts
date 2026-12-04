@@ -689,8 +689,9 @@ describe('Bot proposal card route (CAN-8133)', () => {
     expect(done).toMatchObject({ error: null, view: { state: 'accepted' } });
     expect(offered(done.view, f.state.now)).toEqual([]);
     expect((await f.list()).map((b) => b.name)).toContain('Docs 2');
+    // CAN-8935: an applied edit wakes nothing; the card shows it applied.
     await f.restartDelivery().flush();
-    expect(f.delivered).toHaveLength(1);
+    expect(f.delivered).toHaveLength(0);
   });
 
   it('a new-Bot card shows its description as one plain line and a Sidebar row only off the default; an update keeps its labelled rows (CAN-8707)', async () => {
@@ -767,7 +768,7 @@ describe('Bot proposal card route (CAN-8133)', () => {
     ]);
   });
 
-  it('only an accepted create asks the chat to offer a first job; an update, a decline and a refusal keep their guidance (CAN-8700)', async () => {
+  it('only an accepted create asks the chat to offer a first job; a decline and a refusal keep their guidance, and an applied update tells nothing (CAN-8700, CAN-8935)', async () => {
     const f = fixture();
     const h = f.handlers(trustAll);
     const created = await propose(f, 'Twin');
@@ -790,8 +791,8 @@ describe('Bot proposal card route (CAN-8133)', () => {
       ['Bot created: Twin', true],
       ['Bot proposal not applied: a Bot with that name already exists', false],
       ['Bot proposal declined: Later', false],
-      ['Bot changes applied: Docs 2', false],
     ]);
+    expect((await f.list()).map((b) => b.name)).toContain('Docs 2');
     const createNotice = f.delivered[0]?.hiddenContextText ?? '';
     // A question first; the hand-off reuses bots.send_message after a fresh bots.get.
     expect(createNotice).toContain('do not send, start or create anything');
@@ -864,10 +865,32 @@ describe('Bot proposal card route (CAN-8133)', () => {
         { pending: null, error: null, ...local },
         f.state.now,
       );
-    // A rename has no checkbox, and the checkbox sent with it applies nothing.
-    const rename = await proposeUpdate(f, docs, { name: 'Docs 2' });
+    // A change mixing a rename with pins has no checkbox (CAN-8925), and the
+    // checkbox sent with it applies nothing.
+    const rename = (
+      await f.service.propose({
+        proposer: chat,
+        change: {
+          kind: 'update',
+          botId: docs.botId,
+          expectedRevision: docs.revision,
+          patch: { name: 'Docs 2', pins: { add: [PROJECT] } },
+        },
+      })
+    ).proposalId;
     const renameView = await h.get(event, { chatId: 'c1', proposalId: rename });
     expect(model(renameView).dontAskAgain).toBeNull();
+    // A rename alone offers its own kind's checkbox.
+    const renameOnly = await proposeUpdate(f, docs, { name: 'Docs 3' });
+    expect(
+      model(await h.get(event, { chatId: 'c1', proposalId: renameOnly }))
+        .dontAskAgain?.label,
+    ).toBe("Don't ask again for name, description and avatar changes");
+    await h.answer(event, {
+      chatId: 'c1',
+      proposalId: renameOnly,
+      answer: 'decline',
+    });
     const botWrites = f.state.botWrites;
     expect(
       await h.answer(event, {
@@ -934,10 +957,12 @@ describe('Bot proposal card route (CAN-8133)', () => {
       state: 'accepted',
       appliedWithoutAsking: true,
     });
+    // CAN-8925: one compact line.
     expect(model(nextView)).toMatchObject({
       phase: 'accepted',
-      message:
-        'Changes applied without asking. You can turn this off in Bot settings.',
+      variant: 'note',
+      title: 'Applied: changes to Docs',
+      message: null,
       actions: [],
       dontAskAgain: null,
     });
@@ -1006,6 +1031,99 @@ describe('Bot proposal card route (CAN-8133)', () => {
         f.state.now,
       ).dontAskAgain,
     ).not.toBeNull();
+  });
+
+  it('long text is one plain line with a preview, an instructions card offers its kind, and a create never does (CAN-8925)', () => {
+    const base = {
+      state: 'open',
+      pinsAdded: [],
+      pinsRemoved: [],
+      expiresAt: new Date(Date.UTC(2030, 0, 1)).toISOString(),
+      acceptInterrupted: false,
+      refusal: null,
+    } as const;
+    const text =
+      '# Paperwork Explainer: product lead\n\nYou lead one startup: **Paperwork Explainer**.\n\n## Source of truth\n\n- [Design doc](https://example.com/design)\n';
+    const now = Date.UTC(2026, 10, 27);
+    const instructions = deriveBotProposalCardModel(
+      {
+        ...base,
+        kind: 'instructions',
+        botName: 'Paperwork Explainer',
+        instructionsEdit: { op: 'append', text },
+      },
+      { pending: null, error: null },
+      now,
+    );
+    expect(instructions.title).toBe('Instructions for Paperwork Explainer');
+    expect(instructions.rows).toEqual([
+      {
+        label: 'Add to instructions',
+        value: 'Paperwork Explainer: product lead',
+        preview: { buttonLabel: 'Preview instructions', markdown: text.trim() },
+      },
+    ]);
+    expect(instructions.dontAskAgain?.label).toBe(
+      "Don't ask again for instruction changes",
+    );
+    // Markdown in a first line goes too: list markers, emphasis, link URLs.
+    const listed = deriveBotProposalCardModel(
+      {
+        ...base,
+        kind: 'instructions',
+        botName: 'Docs',
+        instructionsEdit: {
+          op: 'replace',
+          find: '\n\n- **Read** [the plan](https://example.com) first',
+          replaceWith: 'Short.',
+        },
+      },
+      { pending: null, error: null },
+      now,
+    );
+    expect(
+      listed.rows.map((row) => [row.value, row.preview !== undefined]),
+    ).toEqual([
+      ['Read the plan first', true],
+      ['Short.', false],
+    ]);
+    // A new Bot always asks: no checkbox, its description one plain line.
+    const create = deriveBotProposalCardModel(
+      {
+        ...base,
+        kind: 'create',
+        botName: null,
+        name: 'Paperwork Explainer',
+        description: '**Snap** the letter.\nGet the next step.',
+        instructions: text,
+      },
+      { pending: null, error: null, dontAskAgain: true },
+      now,
+    );
+    expect(create.dontAskAgain).toBeNull();
+    expect(create.summary).toBe('Snap the letter.');
+    expect(create.summaryPreview?.buttonLabel).toBe('Preview description');
+    expect(create.rows.find((row) => row.label === 'Instructions')?.value).toBe(
+      'Paperwork Explainer: product lead',
+    );
+    // Applied without asking: one line whose preview still opens the text.
+    const applied = deriveBotProposalCardModel(
+      {
+        ...base,
+        kind: 'instructions',
+        state: 'accepted',
+        botName: 'Paperwork Explainer',
+        instructionsEdit: { op: 'append', text },
+        appliedWithoutAsking: true,
+      },
+      { pending: null, error: null },
+      now,
+    );
+    expect(applied).toMatchObject({
+      variant: 'note',
+      title: 'Applied: instructions for Paperwork Explainer',
+      notePreview: { buttonLabel: 'Preview instructions' },
+    });
   });
 
   it('a pins card refused because the Bot changed during Apply offers Apply again (CAN-8702)', () => {

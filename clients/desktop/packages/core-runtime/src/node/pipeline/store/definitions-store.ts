@@ -307,6 +307,25 @@ export interface PipelineDefinitionStore {
     remoteId: string,
   ) => IPCResult<number>;
   /**
+   * The core writer's share link: never replaces a link with an older one,
+   * and keeps a refusal's reason and owner.
+   */
+  readonly setStoredPipelineRemoteLink: (
+    id: string,
+    remote: ShareRemoteMetadata,
+  ) => StoredPipelineWriteResult<PipelineInfo>;
+  /** The core writer's clear by remote id, keeping a refusal's reason and owner. */
+  readonly clearStoredPipelineRemoteLinks: (
+    remoteId: string,
+  ) => StoredPipelineWriteResult<number>;
+  /**
+   * Every user pipeline's share link by id. An index that can't be read is
+   * refused rather than read as having no links.
+   */
+  readonly readStoredPipelineRemoteLinks: () => StoredPipelineWriteResult<
+    ReadonlyMap<string, ShareRemoteMetadata>
+  >;
+  /**
    * The stored revision of a user pipeline, `bundled` for a bundled id, or
    * `null` when neither store has it. Writes check the expected revision
    * again under the cross-process writer lock.
@@ -1624,58 +1643,109 @@ export function createPipelineDefinitionStore(
     );
   }
 
+  function linkStoredPipeline(
+    id: string,
+    remote: ShareRemoteMetadata,
+    refuseOlder: boolean,
+  ): StoredPipelineWriteResult<PipelineInfo> {
+    return mutateIndex<PipelineInfo>((raw, visible) => {
+      const existing = visible.find((entry) => entry.id === id);
+      if (!existing) return refused('not_found', `Workflow not found: ${id}`);
+      if (
+        refuseOlder &&
+        existing.remote &&
+        Date.parse(existing.remote.sharedAt) > Date.parse(remote.sharedAt)
+      )
+        return refused(
+          'revision_conflict',
+          `A newer share link is recorded for this workflow: ${id}`,
+        );
+      const entry = { ...existing, remote: { ...remote } };
+      return {
+        ok: true,
+        value: {
+          next: replaceRawEntry(raw, entry),
+          value: { ...entry, source: 'user', readonly: false },
+        },
+      };
+    });
+  }
+
   /** Persist the author-side cloud link beside a stored user pipeline. */
   function writeStoredPipelineRemoteMetadata(
     id: string,
     remote: ShareRemoteMetadata,
   ): IPCResult<PipelineInfo> {
-    return toIPCResult(
-      mutateIndex<PipelineInfo>((raw, visible) => {
-        const existing = visible.find((entry) => entry.id === id);
-        if (!existing) return refused('not_found', `Workflow not found: ${id}`);
-        const entry = { ...existing, remote: { ...remote } };
-        return {
-          ok: true,
-          value: {
-            next: replaceRawEntry(raw, entry),
-            value: { ...entry, source: 'user', readonly: false },
-          },
-        };
-      }),
-    );
+    return toIPCResult(linkStoredPipeline(id, remote, false));
+  }
+
+  function setStoredPipelineRemoteLink(
+    id: string,
+    remote: ShareRemoteMetadata,
+  ): StoredPipelineWriteResult<PipelineInfo> {
+    return linkStoredPipeline(id, remote, true);
+  }
+
+  function clearStoredPipelineRemoteLinks(
+    remoteId: string,
+  ): StoredPipelineWriteResult<number> {
+    return mutateIndex((raw, visible) => {
+      const ids = new Set(
+        visible
+          .filter((entry) => entry.remote?.remoteId === remoteId)
+          .map((entry) => entry.id),
+      );
+      const entries = raw.entries.map((value) => {
+        if (
+          !isRecord(value) ||
+          typeof value.id !== 'string' ||
+          !ids.has(value.id)
+        )
+          return value;
+        const next = { ...value };
+        delete next.remote;
+        return next;
+      });
+      return {
+        ok: true,
+        value: {
+          next: ids.size ? { rest: raw.rest, entries } : null,
+          value: ids.size,
+        },
+      };
+    });
+  }
+
+  function readStoredPipelineRemoteLinks(): StoredPipelineWriteResult<
+    ReadonlyMap<string, ShareRemoteMetadata>
+  > {
+    const read = readRawIndex();
+    if (read.status === 'unreadable')
+      return refused(
+        'index_unreadable',
+        `The workflow list cannot be read (${read.code}).`,
+      );
+    if (read.status === 'newer')
+      return refused(
+        'index_newer',
+        'The workflow list was saved by a newer version of the app.',
+      );
+    const raw = read.status === 'damaged' ? read.rebuilt : read.raw;
+    return {
+      ok: true,
+      value: new Map(
+        visibleEntries(raw).flatMap((entry) =>
+          entry.remote ? [[entry.id, entry.remote] as const] : [],
+        ),
+      ),
+    };
   }
 
   /** Clear every stored user pipeline linked to the deleted cloud share. */
   function clearStoredPipelineRemoteMetadataByRemoteId(
     remoteId: string,
   ): IPCResult<number> {
-    return toIPCResult(
-      mutateIndex((raw, visible) => {
-        const ids = new Set(
-          visible
-            .filter((entry) => entry.remote?.remoteId === remoteId)
-            .map((entry) => entry.id),
-        );
-        const entries = raw.entries.map((value) => {
-          if (
-            !isRecord(value) ||
-            typeof value.id !== 'string' ||
-            !ids.has(value.id)
-          )
-            return value;
-          const next = { ...value };
-          delete next.remote;
-          return next;
-        });
-        return {
-          ok: true,
-          value: {
-            next: ids.size ? { rest: raw.rest, entries } : null,
-            value: ids.size,
-          },
-        };
-      }),
-    );
+    return toIPCResult(clearStoredPipelineRemoteLinks(remoteId));
   }
 
   /**
@@ -1884,6 +1954,9 @@ export function createPipelineDefinitionStore(
     saveStoredPipeline,
     writeStoredPipelineRemoteMetadata,
     clearStoredPipelineRemoteMetadataByRemoteId,
+    setStoredPipelineRemoteLink,
+    clearStoredPipelineRemoteLinks,
+    readStoredPipelineRemoteLinks,
     readStoredPipelineRevision,
     removeStoredPipeline,
     deleteStoredPipeline,

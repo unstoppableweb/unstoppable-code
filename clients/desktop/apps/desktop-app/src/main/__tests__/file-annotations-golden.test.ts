@@ -111,6 +111,10 @@ jest.mock('../lib/plan-persistence', () => {
 });
 
 jest.mock('../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
+// No daemon in this golden: the annotation reads stay in process (CAN-4735).
+jest.mock('../lib/daemon-annotation-reads-route', () => ({
+  withDaemonAnnotationReads: <T>(adapter: T): T => adapter,
+}));
 
 // Two scopes have file roots, so their documents cross the dispatcher as
 // root references; every other scope's files cross as host handles.

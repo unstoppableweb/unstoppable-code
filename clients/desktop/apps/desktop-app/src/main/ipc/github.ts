@@ -921,8 +921,20 @@ export function registerGitHubHandlers(
       WorkerGitMergeDispatcher;
     resolveCaller: DesktopIpcCallerResolver;
     daemonGitRoute?: () => DaemonGitRoute;
+    /** A window's Git write projections' dispatcher (CAN-4731); in process without it. */
+    gitWriteDispatcher?: (
+      event: IpcMainInvokeEvent,
+    ) => WorkerGitSyncDispatcher &
+      WorkerGitCommitPushDispatcher &
+      WorkerGitMergeDispatcher;
   },
 ): void {
+  const gitWrites = (
+    event: IpcMainInvokeEvent,
+  ): WorkerGitSyncDispatcher &
+    WorkerGitCommitPushDispatcher &
+    WorkerGitMergeDispatcher =>
+    runtime.gitWriteDispatcher?.(event) ?? runtime.dispatcher;
   // Start the PR status poller
   startPolling(getWindow);
   if (__CANOPY_E2E__) {
@@ -1202,6 +1214,7 @@ export function registerGitHubHandlers(
     cancellation,
     telemetry,
     caller,
+    dispatcher = runtime.dispatcher,
   }: {
     entry: RepoEntry;
     request: WorktreeRepoOperationRequest;
@@ -1211,12 +1224,13 @@ export function registerGitHubHandlers(
     cancellation: GitActionCancellationScope;
     telemetry: GitShippingTelemetryInput;
     caller?: CanopyCallerDescriptor;
+    dispatcher?: WorkerGitCommitPushDispatcher;
   }): Promise<string> {
     return commitRepoChanges({
       ...(caller && {
         mutate: (message: string, phases: GitCommitPhases) =>
           commitWorktreeRepository(
-            runtime.dispatcher,
+            dispatcher,
             caller,
             request,
             entry,
@@ -2170,6 +2184,7 @@ export function registerGitHubHandlers(
 
                 const commitHash = await commitRepoAndEmitProgress({
                   caller: runtime.resolveCaller(event),
+                  dispatcher: gitWrites(event),
                   entry,
                   request,
                   prefs,
@@ -2205,7 +2220,7 @@ export function registerGitHubHandlers(
               try {
                 await scope.runGitStep(() =>
                   fetchWorktreeRepository(
-                    runtime.dispatcher,
+                    gitWrites(event),
                     runtime.resolveCaller(event),
                     request,
                     entry,
@@ -2255,7 +2270,7 @@ export function registerGitHubHandlers(
                   try {
                     await scope.runGitStep(() =>
                       pullWorktreeRepository(
-                        runtime.dispatcher,
+                        gitWrites(event),
                         runtime.resolveCaller(event),
                         request,
                         entry,
@@ -2283,7 +2298,7 @@ export function registerGitHubHandlers(
                 sendRepoCommitProgress(request, 'pushing', repoName);
                 await scope.runGitStep(() =>
                   pushWorktreeRepository(
-                    runtime.dispatcher,
+                    gitWrites(event),
                     runtime.resolveCaller(event),
                     request,
                     entry,
@@ -2310,7 +2325,7 @@ export function registerGitHubHandlers(
                 try {
                   await scope.runGitStep(() =>
                     pullWorktreeRepository(
-                      runtime.dispatcher,
+                      gitWrites(event),
                       runtime.resolveCaller(event),
                       request,
                       entry,
@@ -2342,6 +2357,7 @@ export function registerGitHubHandlers(
               await assertHeadUnchanged();
               const commitHash = await commitRepoAndEmitProgress({
                 caller: runtime.resolveCaller(event),
+                dispatcher: gitWrites(event),
                 entry,
                 request,
                 prefs,
@@ -2368,7 +2384,7 @@ export function registerGitHubHandlers(
               sendRepoCommitProgress(request, 'pushing', repoName);
               await scope.runGitStep(() =>
                 pushWorktreeRepository(
-                  runtime.dispatcher,
+                  gitWrites(event),
                   runtime.resolveCaller(event),
                   request,
                   entry,
@@ -2506,7 +2522,7 @@ export function registerGitHubHandlers(
                 try {
                   await scope.runGitStep(() =>
                     fetchWorktreeRepository(
-                      runtime.dispatcher,
+                      gitWrites(event),
                       runtime.resolveCaller(event),
                       request,
                       entry,
@@ -2525,7 +2541,7 @@ export function registerGitHubHandlers(
                   sendRepoCommitProgress(request, 'pulling', entry.repoName);
                   await scope.runGitStep(() =>
                     pullWorktreeRepository(
-                      runtime.dispatcher,
+                      gitWrites(event),
                       runtime.resolveCaller(event),
                       request,
                       entry,
@@ -2540,7 +2556,7 @@ export function registerGitHubHandlers(
                   throw new Error('The branch changed. Start a new push.');
               }
               await pushWorktreeRepository(
-                runtime.dispatcher,
+                gitWrites(event),
                 runtime.resolveCaller(event),
                 request,
                 entry,
@@ -2610,7 +2626,7 @@ export function registerGitHubHandlers(
             try {
               await scope.runGitStep(() =>
                 fetchWorktreeRepository(
-                  runtime.dispatcher,
+                  gitWrites(event),
                   caller,
                   request,
                   entry,
@@ -2653,7 +2669,7 @@ export function registerGitHubHandlers(
                 try {
                   await scope.runGitStep(() =>
                     pullWorktreeRepository(
-                      runtime.dispatcher,
+                      gitWrites(event),
                       caller,
                       request,
                       entry,
@@ -2684,7 +2700,7 @@ export function registerGitHubHandlers(
 
               await scope.runGitStep(() =>
                 pullWorktreeRepository(
-                  runtime.dispatcher,
+                  gitWrites(event),
                   caller,
                   request,
                   entry,
@@ -2852,7 +2868,7 @@ export function registerGitHubHandlers(
               const resolvedBaseBranch = baseBranch;
               const mergeCommitHash = await scope.runGitStep(() =>
                 mergeWorktreeRepository(
-                  runtime.dispatcher,
+                  gitWrites(event),
                   caller,
                   request,
                   entry,

@@ -1,7 +1,7 @@
 'use client';
 
 import { Button } from '../primitives/Button';
-import { useState, type JSX } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import { InfoIcon } from '../icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { ConfirmDialog } from '../primitives/ConfirmDialog';
@@ -27,6 +27,9 @@ export interface WorktreeRemovalDialogProps {
   readonly confirmLabel: string;
   /** Delete takes the destructive role; Archive keeps everything. */
   readonly destructive: boolean;
+  readonly confirmActionLabel?: string;
+  readonly focusCancel?: boolean;
+  readonly warning?: ReactNode;
   readonly identity: WorktreeRemovalDialogIdentity;
   /**
    * Local work the removal takes with it. `insertions`/`deletions` are shown
@@ -66,6 +69,9 @@ export interface WorktreeRemovalDialogProps {
 export function WorktreeRemovalDialog({
   confirmLabel,
   destructive,
+  confirmActionLabel,
+  focusCancel,
+  warning,
   identity,
   localChanges,
   retentionSummary,
@@ -160,8 +166,9 @@ export function WorktreeRemovalDialog({
             </span>
           </p>
         }
-        confirmLabel={confirmLabel}
+        confirmLabel={confirmActionLabel ?? confirmLabel}
         destructive={destructive}
+        focusCancel={focusCancel}
         onConfirm={(): void => {
           if (disabled) return;
           onConfirm(!keepBranch);
@@ -178,6 +185,7 @@ export function WorktreeRemovalDialog({
         )}
         confirmDisabled={disabled}
       >
+        {warning}
         <KeepLocalBranchToggle
           checked={keepBranch}
           onChange={setKeepBranch}

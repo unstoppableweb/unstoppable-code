@@ -20,7 +20,10 @@ import {
   type ScriptRunWriterState,
 } from '@canopy/core-runtime/node/script/execution';
 import type { PlatformSupervisionServices } from '@canopy/core-runtime';
-import { selectWindowsProcessPath } from '../canopy-runtime/electron-daemon-host';
+import {
+  selectOwnedChildNativePath,
+  selectWindowsProcessPath,
+} from '../canopy-runtime/electron-daemon-host';
 import { isDaemonScriptStopPlatform } from './daemon-script-route-context';
 
 let supervision: PlatformSupervisionServices | undefined;
@@ -30,8 +33,11 @@ function getSupervision(): PlatformSupervisionServices {
   const os = hostPlatformOperatingSystem();
   const windowsProcessPath =
     os === 'win32' ? selectWindowsProcessPath({}) : undefined;
+  const ownedChildPath =
+    os === 'win32' ? selectOwnedChildNativePath({}) : undefined;
   supervision = hostPlatformServices(createPlatformEndpointServices(os), {
     ...(windowsProcessPath && { windowsProcessPath }),
+    ...(ownedChildPath !== undefined && { ownedChildPath }),
   }).supervision;
   return supervision;
 }

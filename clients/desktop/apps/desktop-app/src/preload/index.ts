@@ -147,6 +147,10 @@ import {
   initModelAliases,
   omitModelFeatureFlags,
   type CanopyApi,
+  type RecommendedConnectorsApi,
+  type RecommendedConnectorsDismissRequest,
+  type RecommendedConnectorsListRequest,
+  type RecommendedConnectorsUseHereRequest,
   type PreferencesSaveResult,
   type AutoArchiveNotification,
   type ClaudeModelEntry,
@@ -5634,6 +5638,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.browserGetAuthRequest, request),
     answerAuthRequest: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.browserAnswerAuthRequest, request),
+    answerCertificateRequest: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.browserAnswerCertificateRequest, request),
     onEvent: (listener) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -6212,6 +6218,20 @@ const canopyApi: CanopyApi = {
   },
   accountOrganizationSettings:
     createAccountOrganizationSettingsApi(ipcRenderer),
+  recommendedConnectors: {
+    list: (
+      request: RecommendedConnectorsListRequest,
+    ): ReturnType<RecommendedConnectorsApi['list']> =>
+      ipcRenderer.invoke(IPC_CHANNELS.recommendedConnectorsList, request),
+    dismiss: (
+      request: RecommendedConnectorsDismissRequest,
+    ): ReturnType<RecommendedConnectorsApi['dismiss']> =>
+      ipcRenderer.invoke(IPC_CHANNELS.recommendedConnectorsDismiss, request),
+    useHere: (
+      request: RecommendedConnectorsUseHereRequest,
+    ): ReturnType<RecommendedConnectorsApi['useHere']> =>
+      ipcRenderer.invoke(IPC_CHANNELS.recommendedConnectorsUseHere, request),
+  },
   cloudChats: {
     reconnect: () => ipcRenderer.invoke(IPC_CHANNELS.cloudChatsReconnect),
     uploadAttachment: (target, file) =>
@@ -6581,6 +6601,8 @@ const canopyApi: CanopyApi = {
   automations: {
     list: (request?: AutomationsListRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.automationsList, request),
+    listArchiveImpact: (target) =>
+      ipcRenderer.invoke(IPC_CHANNELS.automationsListArchiveImpact, target),
     listRuns: (request: AutomationRunHistoryRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.automationsListRuns, request),
     create: (request: AutomationCreateRequest) =>

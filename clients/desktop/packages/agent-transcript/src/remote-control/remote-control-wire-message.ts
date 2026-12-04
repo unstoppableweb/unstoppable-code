@@ -64,6 +64,7 @@ function projectedChildPartCount(message: PersistedChatMessage): number {
       block.type === 'mcp_activation' ||
       block.type === 'account_proxy_switch' ||
       block.type === 'claude_mods_skipped' ||
+      block.type === 'voice_turn' ||
       block.type === 'delegated_agent_call'
     ) {
       return count + 1;
@@ -208,6 +209,7 @@ export function persistedMessageToRemoteControlWireMessage(
         : { outputLocators: input.outputLocators }),
       includeAccountProxySwitches: true,
       includeClaudeModsSkipped: true,
+      includeVoiceTurns: true,
       extractAgentArtifacts:
         limits?.extractAgentArtifacts ?? extractCanonicalAgentArtifacts,
     },

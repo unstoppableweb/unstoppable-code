@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 30,
+  "protocolVersion": 31,
   "tunneledChannels": [
     "account-proxy:changed",
     "account-proxy:connect",
@@ -137,6 +137,7 @@
     "automations:generate-if-command",
     "automations:install-shared",
     "automations:list",
+    "automations:list-archive-impact",
     "automations:list-runs",
     "automations:public-share:publish",
     "automations:public-share:revoke",
@@ -224,6 +225,7 @@
     "chat:queue-set-edit-lock",
     "chat:queue-updated",
     "chat:read-archive",
+    "chat:read-attachment-preview",
     "chat:read-delegation-blocks",
     "chat:read-delegation-content",
     "chat:read-delegation-page",

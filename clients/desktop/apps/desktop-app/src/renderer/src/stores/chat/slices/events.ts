@@ -13,6 +13,7 @@ import {
 import {
   canReceiveWorktreeChatActivity,
   isAppAdvisorWindowFocused,
+  isMirroredBotChatInFocusedView,
   isReadOnlyAppAdvisorMirrorTarget,
   isSyntheticChatTarget,
 } from '../surface';
@@ -93,6 +94,7 @@ import {
 } from '../transcript-dedupe';
 import { isInternalDeferredToolsReloadInterruption } from '../deferred-tool-reload';
 import {
+  getEventTurnUserMessageId,
   getLastCompletedTurnDuration,
   hasAssistantMessageAfterLastUser,
   hasExplicitSessionExpirySignal,
@@ -785,12 +787,16 @@ export const createEventsSlice: StateCreator<
       // prompt before provider dispatch so the transcript opens immediately.
       // Retire a scheduled-resume banner only after main confirms that the
       // provider accepted the turn; rejected dispatches intentionally retain
-      // both the visible and persisted recovery state.
+      // both the visible and persisted recovery state. The acceptance names
+      // the turn it started, so every window ends each earlier interruption's
+      // notice and keeps the one that turn's own limit raised, even when that
+      // limit arrived first (CAN-8555 I3).
       clearUsageLimitBannerForDispatchedUserMessage(
         event.projectId,
         event.worktreeId,
         chatId,
         set,
+        { kind: 'turn_started', turnId: getEventTurnUserMessageId(data) },
       );
       const consumedInstructionIds = Array.isArray(
         data.canopy_consumed_pending_system_instruction_ids,
@@ -1249,6 +1255,7 @@ export const createEventsSlice: StateCreator<
         };
 
         const isResult = isUnreadBoundary;
+        const replyInView = isMirroredBotChatInFocusedView(event.projectId);
 
         const applyMirrorEvent = (tab: ChatTab): ChatTab => {
           let nextTab = applyAppAdvisorMirrorNavEvent(tab, data);
@@ -1263,8 +1270,7 @@ export const createEventsSlice: StateCreator<
                 chatId,
               ),
             );
-            const appAdvisorWindowFocused = isAppAdvisorWindowFocused();
-            const shouldMarkUnread = !appAdvisorWindowFocused;
+            const shouldMarkUnread = !replyInView;
             const alreadyUnread = tab.unread === true;
             const agentResponsePreview =
               getRecordedUnreadChatAgentResponsePreview(
@@ -1328,7 +1334,7 @@ export const createEventsSlice: StateCreator<
           updatedTabs.some((tab, index) => tab !== wc.tabs[index]);
 
         let nextUnread = state.unreadWorktreeKeys;
-        if (isResult && !isAppAdvisorWindowFocused()) {
+        if (isResult && !replyInView) {
           if (!state.unreadWorktreeKeys.has(key)) {
             nextUnread = new Set(state.unreadWorktreeKeys);
             nextUnread.add(key);

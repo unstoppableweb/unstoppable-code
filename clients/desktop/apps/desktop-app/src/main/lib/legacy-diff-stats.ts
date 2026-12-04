@@ -16,11 +16,8 @@ import {
   type GitReadOutcome,
 } from '@canopy/core-runtime/node/git';
 import { parseDiffShortstat } from './git';
-import {
-  legacyEstimate,
-  legacyOutput,
-  quoteGitPath,
-} from './legacy-changed-files';
+import { legacyEstimate, legacyOutput } from './legacy-changed-files';
+import { quoteGitPath } from './git-quote';
 import { MAX_UNTRACKED_FILES } from './untracked-line-estimate';
 
 /** The legacy-only reads beside one `<base>..WORKTREE` sample. */

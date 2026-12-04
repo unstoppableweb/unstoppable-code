@@ -1,4 +1,6 @@
 import { recordedErrorOf } from '@canopy/ui-shared';
+import { McpNeedsYouSection, type McpNeedsYouHost } from './McpNeedsYouSection';
+export type { McpNeedsYouHost } from './McpNeedsYouSection';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { MARKETPLACE_SHARE_BLOCKED_REASONS } from '@canopy/protocol/sharing';
 import {
@@ -325,6 +327,7 @@ const SETTLE_DEADLINE_MS = 15_000;
 const MCP_ROW_ACTION_FAILED = "Couldn't finish that. Try again.";
 
 export interface CustomizeTabSectionsProps {
+  readonly mcpNeedsYou?: McpNeedsYouHost;
   readonly brandName?: string;
   readonly tab: MarketplaceCatalogTabId;
   readonly entries: readonly UnifiedPluginEntry[];
@@ -855,6 +858,7 @@ function CustomizeTabSectionsBody(
   // Default-deny: a host without a client provider (the Portal page) or one
   // that does not report the capability cannot edit skills (CAN-4844).
   const capabilities = useOptionalCanopyClient()?.capabilities;
+  const [needsYouVisible, setNeedsYouVisible] = useState(false);
   const canEditCustomSkill =
     capabilities !== undefined &&
     isFeatureSurfaceAvailable(capabilities, 'custom-skill-edit') &&
@@ -3151,6 +3155,36 @@ function CustomizeTabSectionsBody(
     !model.sections.some((section) => section.id === 'browse')
       ? browseActions
       : null;
+  // Stays mounted while a search or filter hides it, so a Not now in
+  // flight finishes every scope.
+  const needsYouHidden =
+    searchActive ||
+    Boolean(statusFilter) ||
+    sharedWithMeOnly ||
+    (discoveryFilters !== undefined &&
+      customizeDiscoveryFilterCount(
+        customizeDiscoveryFiltersForTab(discoveryFilters, tab),
+      ) > 0);
+  const needsYou =
+    tab === 'app' && props.mcpNeedsYou ? (
+      <McpNeedsYouSection
+        key={contextKey}
+        host={props.mcpNeedsYou}
+        hidden={needsYouHidden}
+        onVisibleChange={setNeedsYouVisible}
+      />
+    ) : null;
+  // One stable place in every branch: a search or filter that empties the
+  // list must not remount the section mid Not now.
+  const wrapNeedsYou = (body: JSX.Element): JSX.Element =>
+    needsYou ? (
+      <Stack gap="hero">
+        {needsYou}
+        {body}
+      </Stack>
+    ) : (
+      body
+    );
   if (model.sections.length === 0) {
     const discoveryFiltered =
       discoveryFilters !== undefined &&
@@ -3158,7 +3192,7 @@ function CustomizeTabSectionsBody(
         customizeDiscoveryFiltersForTab(discoveryFilters, tab),
       ) > 0;
     if (sharedWithMeOnly && !searchActive && !discoveryFiltered)
-      return (
+      return wrapNeedsYou(
         <div data-testid="customize-sections" data-result-count={0}>
           {remainingBrowseActions}
           <SearchEmptyState
@@ -3170,10 +3204,10 @@ function CustomizeTabSectionsBody(
             onAction={(): void => setSharedWithMeActive(false)}
             actionTestId="customize-sections-clear-shared"
           />
-        </div>
+        </div>,
       );
     if (discoveryFiltered && !searchActive)
-      return (
+      return wrapNeedsYou(
         <div data-testid="customize-sections" data-result-count={0}>
           {remainingBrowseActions}
           <SearchEmptyState
@@ -3185,16 +3219,16 @@ function CustomizeTabSectionsBody(
             }
             actionTestId="customize-sections-clear-filters"
           />
-        </div>
+        </div>,
       );
     const filtered =
       searchActive ||
       !!pipelineCategory ||
       (pipelineFilters !== undefined && pipelineFiltersActive(pipelineFilters));
-    return (
+    return wrapNeedsYou(
       <div data-testid="customize-sections" data-result-count={0}>
         {remainingBrowseActions}
-        {filtered ? (
+        {needsYou && needsYouVisible ? null : filtered ? (
           <SearchEmptyState
             testId="customize-sections-empty"
             title={searchEmptyMessage}
@@ -3215,11 +3249,11 @@ function CustomizeTabSectionsBody(
         ) : (
           emptyState
         )}
-      </div>
+      </div>,
     );
   }
 
-  return (
+  return wrapNeedsYou(
     <Stack
       data-testid="customize-sections"
       data-result-count={model.resultCount}
@@ -3368,7 +3402,7 @@ function CustomizeTabSectionsBody(
         </>
       )}
       {renderRemovalDialog()}
-    </Stack>
+    </Stack>,
   );
 }
 

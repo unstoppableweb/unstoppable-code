@@ -57,10 +57,11 @@ import type { WorkflowRunFeed } from './useWorkflowRunFeed';
 export const DESKTOP_RUN_STARTERS: readonly WorkflowRunStarter[] =
   WORKFLOW_RUN_STARTERS;
 
-function showError(message: string): void {
-  useGitHubStore
-    .getState()
-    .addToast(message, 'error', undefined, { category: 'Automation' });
+function showError(message: string, copyDetails?: string): void {
+  useGitHubStore.getState().addToast(message, 'error', undefined, {
+    category: 'Automation',
+    copyDetails,
+  });
 }
 
 /** The lookups a row's actions resolve its run, execution and watcher in. */
@@ -315,7 +316,10 @@ export function useWorkflowRunRowActions(
             if (result.success) {
               useExecutionFeedStore.getState().setHidden(executionId, true);
             } else {
-              showError(result.error ?? 'Could not hide the run.');
+              showError(
+                result.error ?? "Couldn't dismiss the run.",
+                result.details,
+              );
             }
           });
           return;

@@ -21,6 +21,8 @@ export interface FileSystemListingOptions {
   readBoundary?: FileSystemReadBoundary;
   /** Called when a failed ignore check made the listing use defaults. */
   onIgnoreStateUnknown?: () => void;
+  /** Ends the listing and its Git ignore checks (a request's deadline or cancel). */
+  signal?: AbortSignal;
 }
 
 export interface FileIndexBuildResult {
@@ -48,8 +50,12 @@ export async function listDirectory(
       : root;
   return readFilesystemDirectory(catalogRoot, relativeDir, {
     matchingRules: options.globMatcher,
-    gitIgnore: { checkIgnoredPaths },
+    gitIgnore: {
+      checkIgnoredPaths: (cwd, relativePaths): Promise<Set<string>> =>
+        checkIgnoredPaths(cwd, relativePaths, { signal: options.signal }),
+    },
     ...(options.readBoundary ? { readBoundary: options.readBoundary } : {}),
+    ...(options.signal && { signal: options.signal }),
     ...(options.onIgnoreStateUnknown
       ? { onIgnoreStateUnknown: options.onIgnoreStateUnknown }
       : {}),

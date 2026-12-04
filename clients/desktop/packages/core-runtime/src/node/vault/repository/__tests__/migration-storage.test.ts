@@ -1420,6 +1420,12 @@ describe('Copilot P1 durable migration persistence contract (inert)', () => {
 describe('Per-slot migration journals and copy-slot replace (CAN-8407, inert)', () => {
   const COPY_ROW = `slot_migration_v1:${COPY_SLOT.id}`;
   const COPY_MARKER = `slot_migration_format:${COPY_SLOT.id}`;
+  // develop 486d941fd1c's hasRecords(), verbatim.
+  const PRE_3A_HAS_RECORDS = `SELECT (EXISTS (SELECT 1 FROM vault_entries)
+        OR EXISTS (SELECT 1 FROM vault_intents)
+        OR EXISTS (SELECT 1 FROM vault_tombstones)
+        OR EXISTS (SELECT 1 FROM vault_meta WHERE key IN ('copilot_migration_v1', 'copilot_migration_format', 'copilot_authority_v1', 'copilot_authority_format'))
+        OR EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'vault_intents')) AS n`;
   /** Raw vault_meta values, read with the store closed, then reopened. */
   async function rawMeta(): Promise<Record<string, string>> {
     const rows: Record<string, string> = {};
@@ -1829,12 +1835,7 @@ describe('Per-slot migration journals and copy-slot replace (CAN-8407, inert)', 
         )
       ).kind,
     ).toBe('committed');
-    // develop 486d941fd1c's hasRecords() and journal read, verbatim.
-    const PRE_3A_HAS_RECORDS = `SELECT (EXISTS (SELECT 1 FROM vault_entries)
-        OR EXISTS (SELECT 1 FROM vault_intents)
-        OR EXISTS (SELECT 1 FROM vault_tombstones)
-        OR EXISTS (SELECT 1 FROM vault_meta WHERE key IN ('copilot_migration_v1', 'copilot_migration_format', 'copilot_authority_v1', 'copilot_authority_format'))
-        OR EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'vault_intents')) AS n`;
+    // develop 486d941fd1c's journal read, verbatim.
     const PRE_3A_JOURNAL =
       'SELECT key, value FROM vault_meta WHERE key IN (?, ?)';
     let records: unknown;
@@ -2082,5 +2083,194 @@ describe('Per-slot migration journals and copy-slot replace (CAN-8407, inert)', 
       kind: 'committed',
       pin: { ref: one.pin.ref, revision: one.pin.revision + 1 },
     });
+  });
+
+  /** The copy family's entries in this process's live view. */
+  function liveCopies(
+    f: CopySlotFixture,
+  ): (readonly [string, string, number])[] {
+    return [...f.view.entries.values()]
+      .filter((entry) => entry.family === COPY_SLOT.id)
+      .map((entry) => [entry.entryId, entry.closure, entry.revision] as const);
+  }
+
+  it.each(['create', 'replace'] as const)(
+    'drops a failed %s from the live view when a new generation retires it after a restart',
+    async (operation) => {
+      let interrupted = false;
+      const f = copySlotFixture(store, {
+        holdPut: () =>
+          interrupted
+            ? Promise.reject(new Error('interrupted import'))
+            : Promise.resolve(),
+      });
+      const base = operation === 'replace' ? await committedCopy(f) : null;
+      const stale = prepareCopy(f.copy, { generation: 'device-id-2' });
+      interrupted = true;
+      expect(
+        (
+          await f.copyWriter.put(
+            copyImportRequest(
+              f.copy.importKey(stale.id),
+              'stale-key',
+              base
+                ? { ref: base.pin.ref, expectedRevision: base.pin.revision }
+                : undefined,
+            ),
+          )
+        ).kind,
+      ).toBe('unavailable');
+      store.close();
+      store = await dir.opened();
+      const g = copySlotFixture(store);
+      expect(g.copy.reconcile(stale.id, 1).kind).toBe('not_committed');
+      prepareCopy(g.copy, { generation: 'device-id-3' });
+      // Only the committed entry is left, open, at its committed revision.
+      expect(liveCopies(g)).toEqual(
+        base ? [[base.pin.ref.entryId, 'open', base.pin.revision]] : [],
+      );
+    },
+  );
+
+  it.each([
+    ['landed', true, 'not_committed'],
+    ['was lost', false, 'not_accepted'],
+  ] as const)(
+    'drops a copy create whose uncertain intent write %s once a new generation retires it',
+    async (_case, lands, settled) => {
+      let fault = false;
+      store.close();
+      store = await dir.opened({
+        sync: (commit) => {
+          if (!fault) return commit();
+          fault = false;
+          if (lands) commit();
+          throw new Error('sync fault');
+        },
+      });
+      const f = copySlotFixture(store);
+      const stale = prepareCopy(f.copy, { generation: 'device-id-2' });
+      fault = true;
+      expect(
+        (
+          await f.copyWriter.put(
+            copyImportRequest(f.copy.importKey(stale.id), 'stale-key'),
+          )
+        ).kind,
+      ).toBe('outcome_unknown');
+      expect(store.reopen()).toBe(true);
+      expect(f.copy.reconcile(stale.id, 1).kind).toBe(settled);
+      prepareCopy(f.copy, { generation: 'device-id-3' });
+      expect(liveCopies(f)).toEqual([]);
+    },
+  );
+
+  it('lets the next replace land after a reopen and reconcile when the retiring write was uncertain', async () => {
+    // At 0 the next commit's sync fails; `lands` says whether it applied first.
+    let commitsBeforeFault = -1;
+    let lands = false;
+    store.close();
+    store = await dir.opened({
+      sync: (commit) => {
+        if (commitsBeforeFault === 0) {
+          commitsBeforeFault = -1;
+          if (lands) commit();
+          throw new Error('sync fault');
+        }
+        if (commitsBeforeFault > 0) commitsBeforeFault -= 1;
+        commit();
+      },
+    });
+    const f = copySlotFixture(store);
+    const base = await committedCopy(f);
+    const replace = (key: string, bytes: string): VaultPutRequest =>
+      copyImportRequest(key, bytes, {
+        ref: base.pin.ref,
+        expectedRevision: base.pin.revision,
+      });
+    const stale = prepareCopy(f.copy, { generation: 'device-id-2' });
+    // The intent lands; the entry commit after it is uncertain and lost.
+    commitsBeforeFault = 1;
+    expect(
+      (await f.copyWriter.put(replace(f.copy.importKey(stale.id), 'stale')))
+        .kind,
+    ).toBe('outcome_unknown');
+    expect(store.reopen()).toBe(true);
+    expect(f.copy.reconcile(stale.id, 1).kind).toBe('not_committed');
+    // The retiring journal write lands, but its result is uncertain.
+    commitsBeforeFault = 0;
+    lands = true;
+    expect(() =>
+      f.copy.prepare({ ...copyIdentity, generation: 'device-id-3' }, 1),
+    ).toThrow();
+    expect(store.reopen()).toBe(true);
+    f.reconcile();
+    const head = f.copy.read().head.attemptId;
+    if (head === null || head === stale.id) throw new Error('Not superseded.');
+    expect(
+      (await f.copyWriter.put(replace(f.copy.importKey(head), 'key-3'))).kind,
+    ).toBe('committed');
+  });
+
+  it('leaves an ordinary stopped put alone on reconcile while its intent row remains', async () => {
+    const f = copySlotFixture(store, {
+      holdPut: () => Promise.reject(new Error('interrupted put')),
+    });
+    const request = copyImportRequest('ordinary-key', 'ordinary-bytes');
+    expect((await f.copyWriter.put(request)).kind).toBe('unavailable');
+    expect(store.findIntent(COPY_SLOT.id, 'ordinary-key')).not.toBeNull();
+    f.reconcile();
+    expect(liveCopies(f).map(([, closure]) => closure)).toEqual([
+      'put_pending',
+    ]);
+  });
+
+  /** sqlite_sequence's row for vault_intents, read with the store closed. */
+  async function intentSequenceRow(): Promise<unknown[]> {
+    let rows: unknown[] = [];
+    editDatabase((db) => {
+      rows = db
+        .prepare(
+          "SELECT name, seq FROM sqlite_sequence WHERE name = 'vault_intents'",
+        )
+        .all();
+    });
+    store = await dir.opened();
+    return rows;
+  }
+
+  it("marks a copy-slot journal for a pre-3a reader, without moving the intent sequence or Copilot's path", async () => {
+    // Copilot's journal alone leaves sqlite_sequence as it was.
+    migrationFixture(store).migration.prepare(migrationIdentity, 1);
+    expect(await intentSequenceRow()).toEqual([]);
+    const copilot = await rawMeta();
+    const f = copySlotFixture(store);
+    prepareCopy(f.copy);
+    // A second journal write leaves one marker.
+    const second = prepareCopy(f.copy, { generation: 'device-id-2' });
+    expect(await intentSequenceRow()).toEqual([
+      { name: 'vault_intents', seq: 0 },
+    ]);
+    let records: unknown;
+    editDatabase((db) => {
+      records = db.prepare(PRE_3A_HAS_RECORDS).get()?.n;
+    });
+    store = await dir.opened();
+    expect(records).toBe(1);
+    const after = await rawMeta();
+    expect(after.copilot_migration_v1).toBe(copilot.copilot_migration_v1);
+    expect(after.copilot_migration_format).toBe(
+      copilot.copilot_migration_format,
+    );
+    // The first intent still takes sequence 1, as on a store without the marker.
+    const g = copySlotFixture(store);
+    expect(
+      (
+        await g.copyWriter.put(
+          copyImportRequest(g.copy.importKey(second.id), 'key-generation-2'),
+        )
+      ).kind,
+    ).toBe('committed');
+    expect(store.listIntents().map((intent) => intent.sequence)).toEqual([1]);
   });
 });

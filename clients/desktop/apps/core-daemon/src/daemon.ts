@@ -22,7 +22,7 @@ import {
 } from '@canopy/core-runtime/node/vault';
 import type { PlatformSecretProtectionServices } from '@canopy/core-runtime';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   createExecutionProcessServices,
@@ -55,6 +55,7 @@ import {
 import {
   composeCanopyControlReplyFits,
   createCanopyOwnerProofVerifier,
+  createCanopyOwnerHandover,
   createFilesystemScopeResolver,
   prepareCanopyDaemonRuntimeDirectory,
   type CanopyDaemonHeldClaim,
@@ -77,6 +78,7 @@ import {
   CORE_OPERATION_OPERATIONS,
   createCoreOperationModule,
   createDaemonOperationService,
+  DAEMON_OPERATION_LEDGER_PLATFORMS,
   isDaemonOperationLedgerOwner,
 } from '@canopy/core-runtime/node/operations/daemon';
 import {
@@ -105,6 +107,7 @@ import { createWorktreeResidueModule } from '@canopy/core-runtime/node/worktree/
 import {
   CORE_PLAN_DETECTED_CALLER_GRANTS,
   createCorePlanDetectedModule,
+  createCorePlanReadModule,
   createDaemonDetectedPlansPathResolver,
   installDetectedPlansPathResolver,
 } from '@canopy/core-runtime/node/plans';
@@ -117,6 +120,7 @@ import { W5CommitLogError } from '@canopy/core-runtime/node/w5/commit-log/errors
 import { installDaemonWorktreeRowSource } from './worktree-row-source';
 import {
   createW5HostedMetadataModule,
+  type W5HostedMetadataModuleOptions,
   W5_HOSTED_METADATA_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/module';
 import {
@@ -130,6 +134,7 @@ import {
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_EVENT_FAMILY,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_GRANTS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_METADATA_GRANTS,
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
@@ -169,9 +174,34 @@ import {
   createDaemonExecutionHostPort,
   daemonCodeGraphResourcesDir,
 } from './execution-hosts';
+import {
+  createDaemonPullRequestReads,
+  createGitHubCredentialEpoch,
+} from './github-pr-reads-source';
 import { daemonOwnedChildAddon } from './companion-paths';
+import { daemonSocketPeerAddon, loadDaemonSocketPeer } from './socket-peer';
 import { createDaemonScriptProcessServices } from './script-processes';
 import { createDaemonScriptModule } from './scripts';
+import {
+  createCoreScriptDefinitionModule,
+  createDaemonScriptDefinitionsHost,
+} from '@canopy/core-runtime/node/script/daemon-script-definitions';
+import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
+import {
+  desktopSharedCanopyJsonSource,
+  desktopSharedWorkspaceConfigNormalizer,
+} from './canopy-json-source';
+import {
+  CORE_WORKSPACE_INSTRUCTIONS_CALLER_GRANTS,
+  createCoreWorkspaceInstructionsReadModule,
+  createDaemonWorkspaceInstructionsHost,
+  gitReferenceRepoRoot,
+} from '@canopy/core-runtime/node/workspace/daemon-workspace-instructions';
+import {
+  CORE_ANNOTATION_READ_CALLER_GRANTS,
+  createCoreAnnotationReadModule,
+  createDaemonAnnotationReadHost,
+} from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
 import { createDaemonTerminalModule } from './terminals';
 import { createDaemonPipelineModule } from './pipelines';
 import { productionPipelineDefinitions } from './pipeline-definition-production';
@@ -241,6 +271,7 @@ const CLOSE_ATTEMPTS = 5;
 const CLOSE_BACKOFF_MS = 100;
 // Bounds a code-graph worktree's `git-dir` probe.
 const GIT_PROBE_TIMEOUT_MS = 30_000;
+
 // Bounds the hosted repository add's `git-dir` probe.
 const REPOSITORY_PROBE_TIMEOUT_MS = 30_000;
 
@@ -284,7 +315,7 @@ const REPOSITORY_PROBE_TIMEOUT_MS = 30_000;
  * window narrower than the peer that issued it, so it escalates nothing.
  */
 function connectionCaller(
-  { connectionId, lease }: CanopyControlConnectionIdentity,
+  { connectionId, lease, peer, window }: CanopyControlConnectionIdentity,
   authorityId: string,
   /**
    * W5 host only: W6g's record port, W5e's `core.events`, the
@@ -329,13 +360,28 @@ function connectionCaller(
       'worker.filesystem.read',
       // CAN-4730 E2-4: writes still pass the owner's mutation fence first.
       'worker.filesystem.write',
-      // CAN-4729: Git reads only, lease-bound like the filesystem reads.
+      // CAN-4729: Git reads, lease-bound like the filesystem reads.
       WORKER_GIT_GRANTS.read,
+      // CAN-4731: the Git writes, each past the owner's mutation fence, only
+      // for the launching desktop's proven peer. The worker sees every caller
+      // as the core, so this grant is the only place CAN-4108 Q8's
+      // desktop-only rule holds: the bridge, Portal, the CLI and renderer
+      // windows get none. The worktree lifecycle stays ungranted (CAN-7197).
+      ...(peer && window === null ? [WORKER_GIT_GRANTS.write] : []),
       // Detected-plan list reads, served from this root's files.
       ...CORE_PLAN_DETECTED_CALLER_GRANTS,
+      // CAN-4109: pull request get, list and mergeQueue.get, read from GitHub
+      // under the daemon's own github-api lease, limited to those reads'
+      // documents. Unlike the file reads, this lets a same-user peer use the
+      // stored GitHub credential for those reads (SWAN security read).
+      CORE_PULL_REQUEST_GRANTS.read,
       ...terminalGrants,
       ...codeGraphGrants,
       ...scriptGrants,
+      // Workspace instruction reads, served from this root's files (CAN-8801).
+      ...CORE_WORKSPACE_INSTRUCTIONS_CALLER_GRANTS,
+      // Annotation reads, served from this root's files (CAN-4735).
+      ...CORE_ANNOTATION_READ_CALLER_GRANTS,
       ...pipelineGrants,
       ...executionGrants,
       ...operationGrants,
@@ -423,6 +469,7 @@ function daemonW5Modules(
   git: GitRepositoryReader,
   os: PlatformOperatingSystem,
   authorityId: string,
+  onUpdateScripts?: W5HostedMetadataModuleOptions['onUpdateScripts'],
 ): RuntimeModule[] {
   const { events } = w5;
   return [
@@ -442,6 +489,7 @@ function daemonW5Modules(
             host: events.port(),
             getReceiptStore: w5.getReceiptStore,
             pathFlavor: os === 'win32' ? 'win32' : 'posix',
+            onUpdateScripts,
             // The worker plane's probe, as Electron's `rev-parse --git-dir`.
             isRepository: (repoPath) =>
               git
@@ -457,6 +505,14 @@ function daemonW5Modules(
           createCoreWorkspaceReadModule({
             events,
             authorityId,
+            normalizer: desktopSharedWorkspaceConfigNormalizer,
+            // CAN-8809: the source overlay and checkout reads the desktop
+            // makes for a listing, read-only.
+            checkout: {
+              dataRoot,
+              canopyJson: desktopSharedCanopyJsonSource,
+              repoRoot: gitReferenceRepoRoot(git, GIT_PROBE_TIMEOUT_MS),
+            },
             log: (message, { reason }): void => {
               process.stderr.write(
                 `${JSON.stringify({ level: 'warn', message, reason })}\n`,
@@ -545,6 +601,16 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
   readonly claimHandle?: object;
   /** The owner secret from the launcher's stdin handoff (CAN-5771); copied into the verifier only. */
   readonly ownerSecret?: Uint8Array;
+  /** The launcher holding the owner secret, from a `stdin-owner-v2` handoff (CAN-6986). */
+  readonly ownerProcess?: {
+    readonly pid: number;
+    readonly startIdentity: string;
+  };
+  /**
+   * Test seam: the owned-child addon for socket peer credentials (CAN-6986).
+   * Production loads the copy staged beside the daemon.
+   */
+  readonly socketPeerAddon?: string;
   /** Test seam for the W5 host factory, honored for qualification or activated ownership. */
   readonly createW5Host?: CreateDaemonW5Host;
   /**
@@ -702,8 +768,9 @@ async function selectW5Host(
 /**
  * The ownership rows that let this daemon serve `core.operation.*`, or
  * undefined: compiled ownership, never a runtime opt-in, as for W5. The
- * compiled rows keep `operation_ledger` legacy, so production composes
- * nothing and never touches the ledger path. Split mode serves none.
+ * compiled rows name the daemon (CAN-6986 L5), but production composes the
+ * ledger only where Electron main reaches it over an owner session, so not
+ * on Windows yet. Split mode serves none.
  */
 function selectOperationLedger(options: StartCanopyDaemonOptions):
   | {
@@ -713,6 +780,11 @@ function selectOperationLedger(options: StartCanopyDaemonOptions):
   | undefined {
   if (options.splitWorker) return undefined;
   const ownership = options.operationLedger?.ownership;
+  if (
+    ownership === undefined &&
+    !DAEMON_OPERATION_LEDGER_PLATFORMS[hostPlatformOperatingSystem()]
+  )
+    return undefined;
   if (!isDaemonOperationLedgerOwner(ownership)) return undefined;
   const retryAfterMs = options.operationLedger?.retryAfterMs;
   return {
@@ -983,6 +1055,7 @@ async function startOwnedDaemon(
       ? {
           windowsPrincipal: windowsPrincipalObserver(
             options.windowsProcessPath,
+            nativePath,
           ),
         }
       : {},
@@ -1193,6 +1266,12 @@ async function startOwnedDaemon(
       }),
       legacyGeneration,
     });
+    // CAN-4109: daemon credential writes, like desktop saves, end the
+    // daemon's cached pull request reads.
+    const githubCredentialEpoch = createGitHubCredentialEpoch({
+      authority: githubCredentials,
+      legacyGeneration: () => legacyGeneration(credentialIdentity),
+    });
     const githubLeases = createGitHubCredentialLeasePort({
       source: githubCredentials,
       signal: ownedVault.signal,
@@ -1217,7 +1296,7 @@ async function startOwnedDaemon(
     }
     const vaultModule = createVaultModule(vault);
     const credentialsModule = createIntegrationCredentialModule({
-      authority: githubCredentials,
+      authority: githubCredentialEpoch.authority,
       identity: credentialIdentity,
       legacyGeneration,
     });
@@ -1310,12 +1389,36 @@ async function startOwnedDaemon(
     checkStartup();
     let runtime: RuntimeProfileGraph;
     let worker: (() => DaemonWorkerStatus) | undefined;
+    // The daemon's hosted settings command, handed out with its W5 modules.
+    let hostedUpdateScripts:
+      | CoreWorkspaceMetadataHost['updateScripts']
+      | undefined;
+    const receiveHostedUpdateScripts = (
+      update: CoreWorkspaceMetadataHost['updateScripts'],
+    ): void => {
+      hostedUpdateScripts = update;
+    };
     // CAN-5088: the bundled composition's terminals; split serves none yet.
     let terminals: ReturnType<typeof createDaemonTerminalModule> | undefined;
     // CAN-5089: the bundled composition's code graph; split serves none yet.
     let codeGraph: RuntimeModule | undefined;
     // CAN-5087: the bundled composition's scripts; split serves none yet.
     let scripts: RuntimeModule | undefined;
+    // CAN-7973: script definition list and get, with the scripts module.
+    let scriptDefinitions: RuntimeModule | undefined;
+    // CAN-4109: pull request get, list and mergeQueue.get.
+    let pullRequestReads:
+      | ReturnType<typeof createDaemonPullRequestReads>
+      | undefined;
+    // CAN-8801: workspace instruction reads with the daemon's Git reader.
+    let workspaceInstructions: RuntimeModule | undefined;
+    // CAN-4735: the annotation reads, for scopes this root tracks.
+    const annotationReads = createCoreAnnotationReadModule(
+      createDaemonAnnotationReadHost({
+        dataRoot: canonicalDataRoot,
+        resolveScope,
+      }),
+    );
     // CAN-5086: the bundled composition's workflows; split serves none yet.
     let pipelines: RuntimeModule | undefined;
     const pipelineObligations: {
@@ -1371,6 +1474,15 @@ async function startOwnedDaemon(
         planDetected: createCorePlanDetectedModule({
           dataRoot: options.dataRoot,
         }),
+        planReads: createCorePlanReadModule({ dataRoot: options.dataRoot }),
+        // CAN-8801: the split daemon has no Git reader of its own, so a
+        // source path is read as configured.
+        workspaceInstructions: createCoreWorkspaceInstructionsReadModule(
+          createDaemonWorkspaceInstructionsHost({
+            dataRoot: canonicalDataRoot,
+          }),
+        ),
+        annotationReads,
         services: [...services, supervisor.service],
       });
     } else {
@@ -1493,25 +1605,11 @@ async function startOwnedDaemon(
               return false;
             }
           },
-          canonicalRepoRoot: async (configured, signal) => {
-            try {
-              const commonDir = (
-                await inputs.git.read({ kind: 'common-dir' }, configured, {
-                  signal,
-                  environment: undefined,
-                })
-              ).trim();
-              if (commonDir === '') return configured;
-              const resolved = isAbsolute(commonDir)
-                ? commonDir
-                : join(configured, commonDir);
-              return dirname(
-                resolved.replace(/[/\\]worktrees[/\\][^/\\]+$/, ''),
-              );
-            } catch {
-              return configured;
-            }
-          },
+          canonicalRepoRoot: (configured, signal) =>
+            gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS)(
+              configured,
+              signal,
+            ).catch(() => configured),
           preferences: createCodeGraphPreferenceSource({
             canonicalDataRoot,
             paths: { join, isAbsolute },
@@ -1560,6 +1658,40 @@ async function startOwnedDaemon(
           supervision: platform.supervision,
           accounting,
         });
+      if (options.scripts)
+        scriptDefinitions = createCoreScriptDefinitionModule(
+          createDaemonScriptDefinitionsHost({
+            dataRoot: canonicalDataRoot,
+            canopyJson: desktopSharedCanopyJsonSource,
+            repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
+            updateScripts: () => hostedUpdateScripts,
+          }),
+          { writes: w5?.events !== undefined },
+        );
+      pullRequestReads = createDaemonPullRequestReads({
+        leases: githubLeases,
+        dataRoot: canonicalDataRoot,
+        credentialEpoch: githubCredentialEpoch.epoch,
+        readOriginUrl: async (repoPath) =>
+          (
+            await inputs.git.read({ kind: 'origin-url' }, repoPath, {
+              signal: AbortSignal.timeout(GIT_PROBE_TIMEOUT_MS),
+              environment: undefined,
+            })
+          ).trim(),
+        log: (message) => {
+          process.stderr.write(
+            `${JSON.stringify({ level: 'info', message })}\n`,
+          );
+        },
+      });
+      // CAN-8801: the instructions read, resolved as Electron main resolves it.
+      workspaceInstructions = createCoreWorkspaceInstructionsReadModule(
+        createDaemonWorkspaceInstructionsHost({
+          dataRoot: canonicalDataRoot,
+          repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
+        }),
+      );
       if (options.pipelines) {
         const processes = executionServices();
         const account = cloudAccountModule ? cloudAccount : undefined;
@@ -1643,6 +1775,7 @@ async function startOwnedDaemon(
               inputs.git,
               os,
               authorityId,
+              receiveHostedUpdateScripts,
             ),
           },
           daemonEpoch,
@@ -1653,6 +1786,10 @@ async function startOwnedDaemon(
         ...(terminals && { terminals }),
         ...(codeGraph && { codeGraph }),
         ...(scripts && { scripts }),
+        ...(scriptDefinitions && { scriptDefinitions }),
+        ...(pullRequestReads && { pullRequestReads: pullRequestReads.module }),
+        ...(workspaceInstructions && { workspaceInstructions }),
+        annotationReads,
         ...(pipelines && { pipelines }),
         ...(execution && { execution }),
         ...(operations && { operations }),
@@ -1660,6 +1797,7 @@ async function startOwnedDaemon(
         planDetected: createCorePlanDetectedModule({
           dataRoot: options.dataRoot,
         }),
+        planReads: createCorePlanReadModule({ dataRoot: options.dataRoot }),
         ...(preferenceDocument && {
           preferences: [
             preferenceDocument.module,
@@ -1760,6 +1898,55 @@ async function startOwnedDaemon(
         })
       : undefined;
     undo.push(() => Promise.resolve(ownerProof?.dispose()));
+    // CAN-6986: a same-user desktop may take over only from a dead owner, on
+    // POSIX, and only where the kernel's socket peer credentials are readable.
+    const peerAddon =
+      os !== 'win32' && options.ownerProcess
+        ? loadDaemonSocketPeer(
+            os,
+            options.socketPeerAddon ?? daemonSocketPeerAddon(os),
+          )
+        : undefined;
+    const socketPeer =
+      peerAddon && 'read' in peerAddon ? peerAddon.read : undefined;
+    // Logged once, with fixed text and the loader's reason, path redacted.
+    if (peerAddon && 'unavailable' in peerAddon)
+      process.stderr.write(
+        `${JSON.stringify({
+          level: 'warn',
+          message:
+            'Owner handover unavailable: the socket peer addon did not load.',
+          reason: peerAddon.unavailable,
+        })}\n`,
+      );
+    const daemonUid = process.getuid?.();
+    const ownerHandover =
+      socketPeer &&
+      options.ownerSecret &&
+      options.ownerProcess &&
+      daemonUid !== undefined
+        ? createCanopyOwnerHandover({
+            secret: options.ownerSecret,
+            dataRootHash: publication.auth.dataRootHash,
+            owner: options.ownerProcess,
+            uid: daemonUid,
+            inspectProcess: async (pid) => {
+              const observed = await platform.supervision.inspectProcess({
+                pid,
+              });
+              return observed.state === 'unverifiable'
+                ? { state: 'unknown' }
+                : observed;
+            },
+          })
+        : undefined;
+    undo.push(() => Promise.resolve(ownerHandover?.dispose()));
+    // One fixed-text line per accepted takeover; never the secret or a pid.
+    ownerHandover?.onSwap((ownerGeneration) =>
+      process.stderr.write(
+        `${JSON.stringify({ level: 'info', message: 'Owner handover accepted.', ownerGeneration })}\n`,
+      ),
+    );
     // q-43 B: every authenticated same-user local connection is trusted today.
     // E1 (CAN-4729) will designate trusted local/remote connections here;
     // owner proof and a caller-declared interface kind do not define trust.
@@ -1804,6 +1991,11 @@ async function startOwnedDaemon(
       windowTickets: windowAdmission.tickets,
       dispatchTagPrincipalFor: daemonDispatchTagPrincipal,
       ...(ownerProof && { ownerProof }),
+      ...(ownerHandover && {
+        ownerProof: ownerHandover.verifier,
+        ownerHandover,
+        socketPeer,
+      }),
       // Generation and read reports reach only clients that decode them
       // (CAN-5627, CAN-5691).
       fitReply: composeCanopyControlReplyFits(
@@ -1820,7 +2012,15 @@ async function startOwnedDaemon(
           ({ plane, name }) =>
             plane === 'worker' ||
             name === 'core.worktree.residue.get' ||
+            name === 'core.workspace.instructions.get' ||
+            name === 'core.annotation.document.get' ||
+            name === 'core.annotation.thread.get' ||
+            name === 'core.annotation.thread.list' ||
             name === 'core.plan.detected.list' ||
+            name === 'core.plan.list' ||
+            name === 'core.plan.get' ||
+            name === 'core.script.definition.upsert' ||
+            name === 'core.script.definition.delete' ||
             W5_RECORD_PORT_OPERATIONS.includes(name) ||
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
             CORE_WORKSPACE_READ_OPERATIONS.includes(name) ||
@@ -1844,6 +2044,8 @@ async function startOwnedDaemon(
         .filter(
           ({ name }) =>
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
+            name === 'core.script.definition.upsert' ||
+            name === 'core.script.definition.delete' ||
             Object.prototype.hasOwnProperty.call(
               WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
               name,
@@ -1881,6 +2083,7 @@ async function startOwnedDaemon(
       native?.closeAdmission();
       await migration?.close();
       const report = await runtime.shutdown(reason);
+      pullRequestReads?.shutdown();
       await controlPlane.close();
       // Phase 7 stopped W5; until its worker exits the endpoint stays.
       if (!(await w5Exited(w5)))

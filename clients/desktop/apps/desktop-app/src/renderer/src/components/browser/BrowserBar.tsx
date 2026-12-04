@@ -1,4 +1,7 @@
-import { isMcpOAuthBrowserScope } from '@canopy/execution-engine/types/browser';
+import {
+  isMcpOAuthBrowserScope,
+  isRemotePreviewBrowserScope,
+} from '@canopy/execution-engine/types/browser';
 import { BrowserProfilePicker } from './BrowserProfilePicker';
 import { useId, type JSX, type ReactNode } from 'react';
 import type { BrowserSessionSnapshot } from '@canopy/desktop-shared/types';
@@ -143,9 +146,10 @@ export function BrowserBar({
         </div>
 
         <div className="browser-bar-actions">
-          {!isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) && (
-            <BrowserProfilePicker snapshot={snapshot} />
-          )}
+          {!isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) &&
+            !isRemotePreviewBrowserScope(snapshot.projectId) && (
+              <BrowserProfilePicker snapshot={snapshot} />
+            )}
           <IconButton
             onClick={openExternally}
             disabled={!canOpenExternally}
@@ -175,65 +179,71 @@ export function BrowserBar({
             </IconButton>
           </Surface>
 
-          {!isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) && (
-            <>
-              <IconButton
-                onClick={handleRecord}
-                label="Record browser actions"
-                active={snapshot.recording}
-              >
-                <RecordIcon
-                  size={14}
-                  className={snapshot.recording ? 'fg-destructive' : undefined}
-                />
-              </IconButton>
-
-              <Tooltip label={pickLabel}>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  pressedHover
-                  onClick={handlePick}
-                  aria-label={pickLabel}
-                  aria-pressed={snapshot.pickMode}
+          {!isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) &&
+            !isRemotePreviewBrowserScope(snapshot.projectId) && (
+              <>
+                <IconButton
+                  onClick={handleRecord}
+                  label="Record browser actions"
+                  active={snapshot.recording}
                 >
-                  <PickIcon size={14} />
-                  <span className="browser-bar-pick-label">
-                    {CHAT_UNIT_LABEL}
-                  </span>
-                </Button>
-              </Tooltip>
+                  <RecordIcon
+                    size={14}
+                    className={
+                      snapshot.recording ? 'fg-destructive' : undefined
+                    }
+                  />
+                </IconButton>
 
-              <IconButton onClick={handleScreenshot} label="Capture screenshot">
-                <CameraIcon size={14} />
-              </IconButton>
+                <Tooltip label={pickLabel}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    pressedHover
+                    onClick={handlePick}
+                    aria-label={pickLabel}
+                    aria-pressed={snapshot.pickMode}
+                  >
+                    <PickIcon size={14} />
+                    <span className="browser-bar-pick-label">
+                      {CHAT_UNIT_LABEL}
+                    </span>
+                  </Button>
+                </Tooltip>
 
-              <BrowserDownloadsButton browserId={browserId} />
-
-              <Tooltip label={inspectorLabel}>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  pressedHover
-                  onClick={onToggleInspector}
-                  aria-label={inspectorLabel}
-                  aria-pressed={inspectorOpen}
+                <IconButton
+                  onClick={handleScreenshot}
+                  label="Capture screenshot"
                 >
-                  <DetailsIcon size={14} />
-                  {errorCount > 0 && (
-                    <Count
-                      value={errorCount}
-                      placement="icon"
-                      aria-hidden
-                      data-testid="browser-details-error-count"
-                      className="absolute -right-1 -top-1"
-                    />
-                  )}
-                </Button>
-              </Tooltip>
-            </>
-          )}
+                  <CameraIcon size={14} />
+                </IconButton>
+
+                <BrowserDownloadsButton browserId={browserId} />
+
+                <Tooltip label={inspectorLabel}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    iconOnly
+                    pressedHover
+                    onClick={onToggleInspector}
+                    aria-label={inspectorLabel}
+                    aria-pressed={inspectorOpen}
+                  >
+                    <DetailsIcon size={14} />
+                    {errorCount > 0 && (
+                      <Count
+                        value={errorCount}
+                        placement="icon"
+                        aria-hidden
+                        data-testid="browser-details-error-count"
+                        className="absolute -right-1 -top-1"
+                      />
+                    )}
+                  </Button>
+                </Tooltip>
+              </>
+            )}
         </div>
       </div>
       {urlError !== null && (

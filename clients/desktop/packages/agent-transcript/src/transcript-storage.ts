@@ -452,6 +452,12 @@ export interface TranscriptTurnSummary {
   summary: TurnSummaryCounts;
   /** Full-turn projection; absent only when a legacy producer has no metadata. */
   outcomes?: TurnOutcomeCounts;
+  /**
+   * How many of `outcomes.failed` a later call of the same kind recovered.
+   * Absent when none did, and in summaries saved before it existed; both
+   * show the plain error count.
+   */
+  recoveredFailed?: number;
   /** Root denial correlation for landing when its receipt is outside the page. */
   deniedToolUseIds?: string[];
   /** Display IDs selected before any interior rows were omitted. */
@@ -472,5 +478,10 @@ export interface TranscriptTurnSummary {
 /** A tools-loaded continuation's projection within its prompt's turn. */
 export type TranscriptTurnContinuation = Pick<
   TranscriptTurnSummary,
-  'complete' | 'summary' | 'outcomes' | 'finalMessageIds' | 'files'
+  | 'complete'
+  | 'summary'
+  | 'outcomes'
+  | 'recoveredFailed'
+  | 'finalMessageIds'
+  | 'files'
 >;

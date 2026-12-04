@@ -1,5 +1,14 @@
 /** @jest-environment jsdom */
 import '../../../cloud-chats/__tests__/jsdom-globals';
+import { CanopyClientProvider } from '@canopy/app-state';
+import type {
+  CanopyClient,
+  RecommendedConnectorsClient,
+} from '@canopy/app-core';
+import {
+  CatalogRecommendedConnectorsDismissParamsSchema,
+  type CatalogRecommendedConnectorsListResult,
+} from '@canopy/protocol/canopy-core';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
@@ -15,6 +24,9 @@ import {
   CustomizeTabSections,
   type CustomizeMcpRowActions,
   type McpTestTarget,
+  type McpNeedsYouAccount,
+  type McpNeedsYouHost,
+  type ProjectSelection,
 } from '@canopy/ui-app/capability';
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib';
 import { ErrorBanner } from '@canopy/ui-shared/components';
@@ -55,6 +67,870 @@ Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
+
+describe('Needs you member setup flow (CAN-8460)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const recommendation: CatalogRecommendedConnectorsListResult = {
+    items: [
+      {
+        serverKey: 'tracker',
+        name: 'Tracker',
+        logoUrl: null,
+        desktopOnly: false,
+        accounts: [],
+        hasUsableAccount: false,
+        scopes: [
+          {
+            kind: 'project',
+            projectId: 'p',
+            projectName: 'Project',
+            organizationId: 'o',
+            dismissed: false,
+          },
+          {
+            kind: 'organization',
+            organizationId: 'o',
+            organizationName: 'Org',
+            dismissed: false,
+          },
+        ],
+      },
+    ],
+  };
+  const baseHost: McpNeedsYouHost = {
+    accounts: [
+      {
+        connectionId: 'expired',
+        serverKey: 'other',
+        configId: 'a',
+        name: 'Other connector',
+        label: null,
+        state: 'expired',
+        isDefault: false,
+      },
+      {
+        connectionId: 'unusable',
+        serverKey: 'tracker',
+        configId: 'b',
+        name: 'Tracker',
+        label: null,
+        state: 'unusable',
+        isDefault: false,
+      },
+      {
+        connectionId: 'unavailable',
+        serverKey: 'gone',
+        configId: 'c',
+        name: 'Gone connector',
+        label: null,
+        state: 'unavailable',
+        isDefault: false,
+      },
+    ],
+    selectsUsableAccount: () => false,
+    openConnect: jest.fn(),
+    openAccount: jest.fn(),
+    signIn: jest.fn(),
+    addAnotherAccount: jest.fn(),
+  };
+  let host: McpNeedsYouHost = baseHost;
+  const listedAccounts = (): readonly McpNeedsYouAccount[] =>
+    host.accounts === 'unknown' || host.accounts === null ? [] : host.accounts;
+
+  let list: jest.Mock<
+    ReturnType<RecommendedConnectorsClient['list']>,
+    Parameters<RecommendedConnectorsClient['list']>
+  >;
+  let dismiss: jest.Mock<
+    ReturnType<RecommendedConnectorsClient['dismiss']>,
+    Parameters<RecommendedConnectorsClient['dismiss']>
+  >;
+  let client: CanopyClient;
+  beforeEach(() => {
+    host = baseHost;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    list = jest
+      .fn<
+        ReturnType<RecommendedConnectorsClient['list']>,
+        Parameters<RecommendedConnectorsClient['list']>
+      >()
+      .mockResolvedValue(recommendation);
+    dismiss = jest
+      .fn<
+        ReturnType<RecommendedConnectorsClient['dismiss']>,
+        Parameters<RecommendedConnectorsClient['dismiss']>
+      >()
+      .mockImplementation((request) => {
+        // The real contract is strict: a scope with extra keys is refused.
+        CatalogRecommendedConnectorsDismissParamsSchema.parse({
+          scope: request.scope,
+          serverKey: request.serverKey,
+          dismissed: request.dismissed,
+          _meta: { idempotencyKey: request.idempotencyKey },
+        });
+        return Promise.resolve({
+          scope: request.scope,
+          serverKey: request.serverKey,
+          dismissed: request.dismissed,
+        });
+      });
+    client = {
+      capabilities: {
+        recommendedConnectors: true,
+        localExecution: false,
+        terminalPty: false,
+        fileSystemAccess: 'none',
+        voice: false,
+        settingsScope: 'full',
+        pipelines: 'read-only',
+        routing: 'in-memory',
+        overviewNotifications: false,
+      },
+      recommendedConnectors: { list, dismiss },
+      query: (): Promise<never> =>
+        Promise.reject(new Error('Unexpected query')),
+      command: (): Promise<never> =>
+        Promise.reject(new Error('Unexpected command')),
+      subscribe: () => (): void => undefined,
+    };
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const settle = async (): Promise<void> => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  const click = async (selector: string): Promise<void> => {
+    const button = document.querySelector<HTMLButtonElement>(selector);
+    if (!button) throw new Error(`Missing button: ${selector}`);
+    act(() => button.click());
+    await settle();
+  };
+  const render = async (
+    withProvider = true,
+    withProp = true,
+    query = '',
+    entries: readonly UnifiedPluginEntry[] = [],
+  ): Promise<void> => {
+    const body = (
+      <CustomizeTabSections
+        tab="app"
+        entries={entries}
+        query={query}
+        installedInventory="ready"
+        onSelectEntry={() => undefined}
+        mcpNeedsYou={withProp ? host : undefined}
+      />
+    );
+    act(() =>
+      root.render(
+        withProvider ? (
+          <CanopyClientProvider client={client}>{body}</CanopyClientProvider>
+        ) : (
+          body
+        ),
+      ),
+    );
+    await settle();
+  };
+  it('groups recommendations, keeps expired inventory, and never signs in unusable accounts', async () => {
+    await render();
+    expect(
+      container.querySelectorAll('[data-testid="mcp-needs-you-row"]'),
+    ).toHaveLength(2);
+    expect(container.textContent).toContain('Recommended for Project');
+    expect(container.textContent).toContain('Recommended for all Org projects');
+    expect(container.textContent).toContain('Expired');
+    expect(container.textContent).not.toContain('Gone connector');
+    expect(
+      Array.from(container.querySelectorAll('button')).filter(
+        (button) => button.textContent === 'Sign in',
+      ),
+    ).toHaveLength(1);
+    const connect = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Connect',
+    );
+    act(() => connect?.click());
+    expect(host.openConnect).toHaveBeenCalledWith('tracker');
+  });
+  it('Not now sets aside every listed scope and Undo restores the group', async () => {
+    await render();
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Set aside (1)');
+    await click('[data-testid="mcp-needs-you-set-aside-toggle"]');
+    const undo = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Undo',
+    );
+    if (!undo) throw new Error('Missing Undo');
+    act(() => undo.click());
+    await settle();
+    expect(dismiss).toHaveBeenCalledTimes(4);
+    expect(
+      container.querySelector('[data-testid="mcp-needs-you-set-aside"]'),
+    ).toBeNull();
+    expect(
+      container.querySelectorAll('[data-testid="mcp-needs-you-row"]'),
+    ).toHaveLength(2);
+  });
+  it('a refused later scope keeps the earlier saved one and reads the list again', async () => {
+    await render();
+    dismiss.mockImplementationOnce((request) =>
+      Promise.resolve({
+        scope: request.scope,
+        serverKey: request.serverKey,
+        dismissed: request.dismissed,
+      }),
+    );
+    dismiss.mockImplementationOnce(() =>
+      Promise.reject(new Error('Not in force')),
+    );
+    const partly: CatalogRecommendedConnectorsListResult = {
+      items: recommendation.items.map((item) => ({
+        ...item,
+        scopes: item.scopes.map((scope) =>
+          scope.kind === 'project' ? { ...scope, dismissed: true } : scope,
+        ),
+      })),
+    };
+    list.mockResolvedValueOnce(partly);
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    await settle();
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Couldn’t');
+    expect(container.textContent).toContain('Set aside (1)');
+  });
+  it('a lost Not now reply that landed gets a new key after Undo', async () => {
+    await render();
+    dismiss.mockImplementationOnce(() => Promise.reject(new Error('Lost')));
+    list.mockResolvedValueOnce({
+      items: recommendation.items.map((item) => ({
+        ...item,
+        scopes: item.scopes.map((scope) => ({ ...scope, dismissed: true })),
+      })),
+    });
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    await settle();
+    const firstKey = dismiss.mock.calls[0]?.[0].idempotencyKey;
+    await click('[data-testid="mcp-needs-you-set-aside-toggle"]');
+    const undo = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Undo',
+    );
+    if (!undo) throw new Error('Missing Undo');
+    act(() => undo.click());
+    await settle();
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    await settle();
+    const again = dismiss.mock.calls
+      .map(([request]) => request)
+      .filter(
+        (request) =>
+          request.dismissed &&
+          request.scope.kind === 'project' &&
+          request.idempotencyKey !== firstKey,
+      );
+    expect(again.length).toBeGreaterThan(0);
+  });
+  it('holds the row busy until the recovery read settles', async () => {
+    await render();
+    dismiss.mockImplementationOnce(() => Promise.reject(new Error('Refused')));
+    let finish: (value: CatalogRecommendedConnectorsListResult) => void = () =>
+      undefined;
+    list.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    await settle();
+    const connect = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Connect',
+    );
+    expect(connect?.disabled).toBe(true);
+    await act(async () => {
+      finish(recommendation);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(connect?.disabled).toBe(false);
+  });
+  it('keeps a recommendation with Open and Not now when the account inventory could not be read', async () => {
+    const [first] = recommendation.items;
+    if (!first) throw new Error('Missing recommendation');
+    list.mockResolvedValue({
+      items: [
+        {
+          ...first,
+          hasUsableAccount: true,
+          accounts: [
+            {
+              connectionId: 'tracker-on',
+              configId: 't',
+              label: null,
+              isDefault: true,
+              state: 'connected',
+            },
+          ],
+        },
+      ],
+    });
+    host = { ...host, accounts: 'unknown' };
+    await render();
+    const row = container.querySelector('[data-server-key="tracker"]');
+    const open = Array.from(row?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent === 'Open',
+    );
+    expect(open).toBeDefined();
+    expect(
+      row?.querySelector('[data-testid="mcp-needs-you-menu"]'),
+    ).not.toBeNull();
+    // No account to open without the host's inventory.
+    expect(open?.disabled).toBe(true);
+  });
+  it('keeps a project recommendation the host could not check, with Open and Not now', async () => {
+    host = {
+      ...host,
+      accounts: [
+        ...listedAccounts(),
+        {
+          connectionId: 'tracker-on',
+          serverKey: 'tracker',
+          configId: 't',
+          name: 'Tracker',
+          label: null,
+          state: 'connected',
+          isDefault: true,
+        },
+      ],
+      // The project inventory failed to load.
+      selectsUsableAccount: (): ProjectSelection => 'unknown',
+    };
+    await render();
+    const row = container.querySelector('[data-server-key="tracker"]');
+    expect(row?.textContent).toContain('Project');
+    expect(
+      Array.from(row?.querySelectorAll('button') ?? []).some(
+        (button) => button.textContent === 'Open',
+      ),
+    ).toBe(true);
+    expect(
+      row?.querySelector('[data-testid="mcp-needs-you-menu"]'),
+    ).not.toBeNull();
+  });
+  it('trusts the server over the inventory and waits for Connect to be ready', async () => {
+    const [first] = recommendation.items;
+    if (!first) throw new Error('Missing recommendation');
+    list.mockResolvedValue({
+      items: [
+        {
+          ...first,
+          accounts: [
+            {
+              connectionId: 'tracker-expired',
+              configId: 't',
+              label: null,
+              isDefault: false,
+              state: 'unavailable',
+            },
+            // An older read saw this account turned off; the refreshed
+            // inventory says it is on and expired, and wins.
+            {
+              connectionId: 'expired',
+              configId: 'o',
+              label: null,
+              isDefault: false,
+              state: 'disabled',
+            },
+          ],
+        },
+      ],
+    });
+    host = {
+      ...host,
+      accounts: [
+        ...listedAccounts(),
+        {
+          connectionId: 'tracker-expired',
+          serverKey: 'tracker',
+          configId: 't',
+          name: 'Tracker',
+          label: null,
+          state: 'expired',
+          isDefault: false,
+        },
+      ],
+      canConnect: (): boolean => false,
+    };
+    await render();
+    const signIns = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.textContent === 'Sign in',
+    );
+    // The tracker account the server refuses offers no Sign in; the other
+    // connector's expired account keeps its own.
+    expect(signIns).toHaveLength(1);
+    expect(container.textContent).toContain('Other connector');
+    const connect = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Connect',
+    );
+    expect(connect?.disabled).toBe(true);
+  });
+  it('a search mid Not now still sends every scope', async () => {
+    await render();
+    let releaseFirst: () => void = () => undefined;
+    dismiss.mockImplementationOnce(
+      (request) =>
+        new Promise((resolve) => {
+          releaseFirst = (): void =>
+            resolve({
+              scope: request.scope,
+              serverKey: request.serverKey,
+              dismissed: request.dismissed,
+            });
+        }),
+    );
+    await render(true, true, '', [BASE_ENTRY]);
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    // From a listed result to none: the list's empty branch takes over.
+    await render(true, true, 'no-such-connector', [BASE_ENTRY]);
+    await act(async () => {
+      releaseFirst();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(dismiss).toHaveBeenCalledTimes(2);
+  });
+  it('keeps Connect when the only saved account is unusable in this brand', async () => {
+    const [first] = recommendation.items;
+    if (!first) throw new Error('Missing recommendation');
+    host = {
+      ...host,
+      accounts: [
+        {
+          connectionId: 'elsewhere',
+          serverKey: 'tracker',
+          configId: 'z',
+          name: 'Tracker',
+          label: null,
+          state: 'unavailable',
+          isDefault: true,
+        },
+      ],
+    };
+    await render();
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (button) => button.textContent === 'Connect',
+      ),
+    ).toBe(true);
+  });
+  it('a section mounted again mid Not now shows what was saved', async () => {
+    const [first] = recommendation.items;
+    if (!first) throw new Error('Missing recommendation');
+    await render();
+    let releaseFirst: () => void = () => undefined;
+    dismiss.mockImplementationOnce(
+      (request) =>
+        new Promise((resolve) => {
+          releaseFirst = (): void =>
+            resolve({
+              scope: request.scope,
+              serverKey: request.serverKey,
+              dismissed: request.dismissed,
+            });
+        }),
+    );
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    // Another tab, then back before the first scope's write lands: the new
+    // section reads the list from before the write.
+    act(() => root.render(<div />));
+    await render();
+    expect(
+      document.querySelector('[data-testid="mcp-needs-you-menu"]'),
+    ).not.toBeNull();
+    list.mockResolvedValue({
+      items: [
+        {
+          ...first,
+          scopes: first.scopes.map((scope) => ({ ...scope, dismissed: true })),
+        },
+      ],
+    });
+    await act(async () => {
+      releaseFirst();
+      await Promise.resolve();
+    });
+    await settle();
+    await settle();
+    expect(dismiss).toHaveBeenCalledTimes(2);
+    expect(
+      document.querySelector('[data-testid="mcp-needs-you-menu"]'),
+    ).toBeNull();
+  });
+  it('a read started before Not now lands never undoes it', async () => {
+    const [first] = recommendation.items;
+    if (!first) throw new Error('Missing recommendation');
+    const docs = {
+      ...first,
+      serverKey: 'docs',
+      name: 'Docs',
+      scopes: [
+        {
+          kind: 'organization' as const,
+          organizationId: 'o',
+          organizationName: 'Org',
+          dismissed: false,
+        },
+      ],
+    };
+    const before = { items: [first, docs] };
+    list.mockResolvedValue(before);
+    await render();
+    // An earlier section's Not now on Tracker outlives it.
+    let releaseEarlier: () => void = () => undefined;
+    dismiss.mockImplementationOnce(
+      (request) =>
+        new Promise((resolve) => {
+          releaseEarlier = (): void =>
+            resolve({
+              scope: request.scope,
+              serverKey: request.serverKey,
+              dismissed: request.dismissed,
+            });
+        }),
+    );
+    await click(
+      '[data-server-key="tracker"] [data-testid="mcp-needs-you-menu"]',
+    );
+    await click('[role="menuitem"]');
+    act(() => root.render(<div />));
+    await render();
+    // When it settles, this section rereads; that read is slow and returns
+    // the state from before this section's own Not now on Docs.
+    let releaseRead: () => void = () => undefined;
+    list.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseRead = (): void => resolve(before);
+        }),
+    );
+    await act(async () => {
+      releaseEarlier();
+      await Promise.resolve();
+    });
+    await settle();
+    // The server holds both Not nows from here on.
+    list.mockResolvedValue({
+      items: [first, docs].map((item) => ({
+        ...item,
+        scopes: item.scopes.map((scope) => ({ ...scope, dismissed: true })),
+      })),
+    });
+    await click('[data-server-key="docs"] [data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    await act(async () => {
+      releaseRead();
+      await Promise.resolve();
+    });
+    await settle();
+    await settle();
+    expect(
+      document.querySelector(
+        '[data-server-key="docs"] [data-testid="mcp-needs-you-menu"]',
+      ),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-testid="mcp-needs-you-menu"]'),
+    ).toBeNull();
+  });
+  it('Use here turns the account on in one step and shows what it wrote', async () => {
+    const useHere = jest.fn<
+      ReturnType<NonNullable<McpNeedsYouHost['useHere']>>,
+      Parameters<NonNullable<McpNeedsYouHost['useHere']>>
+    >();
+    useHere.mockResolvedValueOnce({
+      added: 2,
+      skipped: 1,
+      failed: 0,
+      excluded: 0,
+      unresolved: 0,
+      stopped: false,
+      accountNeedsAttention: false,
+    });
+    host = {
+      ...host,
+      accounts: [
+        ...listedAccounts(),
+        {
+          connectionId: 'tracker-on',
+          serverKey: 'tracker',
+          configId: 't',
+          name: 'Tracker',
+          label: null,
+          state: 'connected',
+          isDefault: true,
+        },
+      ],
+      selectsUsableAccount: (): ProjectSelection => false,
+      selectsUsableAccountInOrganization: (): ProjectSelection => false,
+      useHere,
+    };
+    await render();
+    const reads = list.mock.calls.length;
+    const row = container.querySelector('[data-server-key="tracker"]');
+    const button = Array.from(row?.querySelectorAll('button') ?? []).find(
+      (candidate) => candidate.textContent === 'Use here',
+    );
+    expect(button).toBeDefined();
+    act(() => button?.click());
+    await settle();
+    await settle();
+    expect(useHere).toHaveBeenCalledTimes(1);
+    expect(useHere.mock.calls[0]?.[0]).toMatchObject({
+      serverKey: 'tracker',
+      account: { connectionId: 'tracker-on' },
+    });
+    // Both the project and the organization scope are written.
+    expect(useHere.mock.calls[0]?.[0].scopes).toHaveLength(2);
+    expect(host.openAccount).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      'Tracker is on in 2 projects. 1 project already had one of your accounts.',
+    );
+    expect(list.mock.calls.length).toBeGreaterThan(reads);
+
+    // Nothing written or confirmed: never "already on".
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      excluded: 2,
+      unresolved: 0,
+      stopped: false,
+      accountNeedsAttention: false,
+    });
+    const unneeded = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => unneeded?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t recommended for those projects any more.',
+    );
+    expect(container.textContent).not.toContain('already on');
+
+    // An older account choice left alone is named, never "already on".
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      excluded: 0,
+      unresolved: 1,
+      stopped: false,
+      accountNeedsAttention: false,
+    });
+    const older = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => older?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t on yet. 1 project has an older account choice to check first.',
+    );
+
+    // Nothing on yet: the summary still reads after the connector's name.
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 1,
+      excluded: 0,
+      unresolved: 0,
+      stopped: true,
+      accountNeedsAttention: true,
+    });
+    const blocked = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => blocked?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t on yet. Couldn’t turn it on in 1 project. Your account needs attention first: open it to sign in or turn it on.',
+    );
+
+    // Signing out stops the run and asks the member to sign in again.
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      excluded: 0,
+      unresolved: 0,
+      stopped: true,
+      accountNeedsAttention: false,
+      signedOut: true,
+    });
+    const signedOut = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => signedOut?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t on yet. Stopped because you signed out. Sign in again to finish.',
+    );
+
+    // An account removed meanwhile asks to connect it again, not to sign in.
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      excluded: 0,
+      unresolved: 0,
+      stopped: true,
+      accountNeedsAttention: false,
+      accountRemoved: true,
+    });
+    const removed = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => removed?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t on yet. That account isn’t connected any more. Connect it again.',
+    );
+
+    // Already on in some, no longer recommended in others: both counted.
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 1,
+      failed: 0,
+      excluded: 1,
+      unresolved: 0,
+      stopped: false,
+      accountNeedsAttention: false,
+    });
+    const mixed = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => mixed?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker already had one of your accounts in 1 project. Left out 1 project it isn’t recommended for any more.',
+    );
+
+    // A stop the host can’t attribute names both causes.
+    useHere.mockResolvedValueOnce({
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      excluded: 0,
+      unresolved: 0,
+      stopped: true,
+      accountNeedsAttention: false,
+    });
+    const switched = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => switched?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Tracker isn’t on yet. Stopped because you signed out or switched accounts.',
+    );
+
+    useHere.mockRejectedValueOnce(new Error('write failed'));
+    const again = Array.from(
+      container
+        .querySelector('[data-server-key="tracker"]')
+        ?.querySelectorAll('button') ?? [],
+    ).find((candidate) => candidate.textContent === 'Use here');
+    act(() => again?.click());
+    await settle();
+    await settle();
+    expect(container.textContent).toContain(
+      'Couldn’t turn this connector on. Try Use here again.',
+    );
+  });
+  it('keeps Sign in off until the host can start it', async () => {
+    host = { ...host, canSignIn: (): boolean => false };
+    await render();
+    const signIn = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Sign in',
+    );
+    expect(signIn?.disabled).toBe(true);
+  });
+  it('leaving the tab mid Not now still sends every scope', async () => {
+    await render();
+    let releaseFirst: () => void = () => undefined;
+    dismiss.mockImplementationOnce(
+      (request) =>
+        new Promise((resolve) => {
+          releaseFirst = (): void =>
+            resolve({
+              scope: request.scope,
+              serverKey: request.serverKey,
+              dismissed: request.dismissed,
+            });
+        }),
+    );
+    await click('[data-testid="mcp-needs-you-menu"]');
+    await click('[role="menuitem"]');
+    act(() => root.render(<div />));
+    await act(async () => {
+      releaseFirst();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(dismiss).toHaveBeenCalledTimes(2);
+  });
+  it('failed reads show no recommendations but keep expired inventory', async () => {
+    list.mockRejectedValue(new Error('Unreadable'));
+    await render();
+    expect(container.textContent).not.toContain('Recommended for');
+    expect(container.textContent).toContain('Other connector');
+    expect(
+      container.querySelectorAll('[data-testid="mcp-needs-you-row"]'),
+    ).toHaveLength(1);
+  });
+  it('no provider or host prop leaves the section absent', async () => {
+    await render(false);
+    expect(container.querySelector('[data-testid="mcp-needs-you"]')).toBeNull();
+    await render(true, false);
+    expect(container.querySelector('[data-testid="mcp-needs-you"]')).toBeNull();
+    expect(list).not.toHaveBeenCalled();
+  });
+});
 
 const T1 = '2026-11-19T12:00:00.000Z';
 const T2 = '2026-11-19T13:00:00.000Z';

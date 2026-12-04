@@ -38,6 +38,14 @@ export type ApprovalCheck =
       /** Canonical main-process path used for containment and rule matching. */
       resolvedPath?: string;
       /**
+       * `path` with its folder resolved and its own name kept: a write
+       * through a link still matches a protected entry for the link's name
+       * after the link is pointed elsewhere. Like `resolvedPath`, set and
+       * read only by the main process's canonicalizer, which drops a
+       * caller's copy; the canonical check never leaves the main process.
+       */
+      resolvedNamePath?: string;
+      /**
        * The path describes a filesystem authority grant (root/glob/subtree),
        * not one concrete write. Deny rules that fall within the grant must
        * therefore block it even when they do not match the literal path.
@@ -137,6 +145,12 @@ export interface ApprovalEvaluationContext {
    * `**` segment protects the folder before it and everything below it.
    */
   protectedFileWritePaths?: readonly string[];
+  /**
+   * Canonical files protected like `protectedFileWritePaths` from writes,
+   * write grants and commands, but free to read and search, such as the
+   * agents' own instruction files.
+   */
+  protectedFileWriteOnlyPaths?: readonly string[];
   /**
    * Canonical folders inside a protected tree that agents work in: a path at
    * or below one is not protected. A `*` matches within one path segment.

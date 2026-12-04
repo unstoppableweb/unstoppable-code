@@ -18,6 +18,7 @@ import {
   createStoredPipelineDefinitionPort as createPortableStoredPipelineDefinitionPort,
   createStoredPipelineDefinitionWriter as createPortableStoredPipelineDefinitionWriter,
   type StoredPipelineDefinitionPortOptions,
+  type StoredPipelineDefinitionWriter,
 } from '@canopy/core-runtime/node/pipeline/store';
 import {
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
@@ -51,7 +52,7 @@ export function createStoredPipelineDefinitionPort(
 /** Writes the user definitions of this process's local pipeline store. */
 export function createStoredPipelineDefinitionWriter(
   options: StoredPipelineDefinitionPortOptions = {},
-): PipelineDefinitionWritePort {
+): StoredPipelineDefinitionWriter {
   return createPortableStoredPipelineDefinitionWriter(
     pipelineDefinitionStore,
     options,

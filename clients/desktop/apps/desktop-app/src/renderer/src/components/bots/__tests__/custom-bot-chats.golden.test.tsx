@@ -1,11 +1,12 @@
 /** @jest-environment jsdom */
 /**
  * CAN-8614 golden: a person opens every chat a custom Bot has, the way they
- * open the Orchestrator's. The Bot's sidebar row lists its chats from its
- * own workspace and opens the Bot on the one chosen; a workflow run's Go to
- * chat and a search-history result open the Bot on that run's or result's
- * chat, not on its Primary and not in the Orchestrator. Each opener calls
- * `api.appAdvisor.openWindow` (`app-advisor:window-open`). A chat in the
+ * open the Orchestrator's. The Bots sidebar list is flat (CAN-8871): a
+ * Bot's chats are tabs on its page, not rows under its row. A workflow
+ * run's Go to chat and a search-history result open the Bot on that run's
+ * or result's chat, not on its Primary and not in the Orchestrator. Each
+ * opener calls `api.appAdvisor.openWindow` (`app-advisor:window-open`). A
+ * chat in the
  * Bot's Primary scope, its current Primary or an earlier Primary session,
  * is found there too, since that scope is never a Task.
  */
@@ -207,9 +208,6 @@ async function settle(): Promise<void> {
 
 function Sidebar(): JSX.Element {
   const sidebar = useDesktopBotsSidebar({
-    appAdvisorEntries: [],
-    appAdvisorActiveEntryId: null,
-    appAdvisorDocked: false,
     appAdvisorOpen: false,
     appAdvisorThinking: false,
     appAdvisorUnread: false,
@@ -255,33 +253,30 @@ describe("a custom Bot's other chats (CAN-8614)", () => {
     jest.restoreAllMocks();
   });
 
-  it("lists the Bot's chats under its sidebar row and opens the Bot on the one chosen", async () => {
+  it("keeps the Bots list flat: no chats under the Bot's row, which opens its page", async () => {
     const main = installMain();
     act(() => {
       root.render(<Sidebar />);
     });
     await settle();
-    expect(main.listed).toContain(BOT_PROJECT_ID);
     const row = container.querySelector<HTMLElement>(
-      `[data-testid="sidebar-app-advisor-entry-${RUN_TASK_ID}"]`,
+      `[data-testid="sidebar-bot-${BOT_ID}"]`,
     );
-    expect(row?.textContent).toContain('Demo hello');
-    // The empty draft is not a chat yet, as for the Orchestrator.
+    expect(row).not.toBeNull();
+    // A Bot's chats are tabs on its page, not rows under its sidebar row,
+    // so the sidebar does not list the Bot's Tasks at all.
     expect(
-      container.querySelector(
-        `[data-testid="sidebar-app-advisor-entry-${DRAFT_TASK_ID}"]`,
-      ),
+      container.querySelector('[data-testid^="sidebar-app-advisor-entry-"]'),
     ).toBeNull();
+    expect(main.listed).not.toContain(BOT_PROJECT_ID);
+    // The row opens the Bot's page (docked here), not one of its chats.
     act(() => {
       row?.click();
     });
     expect(main.opened).toEqual([
-      expect.objectContaining({
-        botId: BOT_ID,
-        workEntryId: RUN_TASK_ID,
-        layout: 'docked',
-      }),
+      expect.objectContaining({ botId: BOT_ID, layout: 'docked' }),
     ]);
+    expect(main.opened[0]).not.toHaveProperty('workEntryId');
   });
 
   it("opens a custom-Bot run's chat on that Bot from Go to chat", async () => {

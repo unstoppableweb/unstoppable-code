@@ -7,6 +7,14 @@
 
 import type { UsageDataPreferences } from '@canopy/desktop-shared/types';
 import {
+  ownsHostUsageData,
+  readHostAuthority,
+  restrictionsOf,
+  subscribeHostAuthority,
+  usageDataTargetOf,
+  type HostUsageDataTarget,
+} from './preference-host-authority';
+import {
   arePreferencesUnconfirmed,
   readPreferencesFile,
 } from './preferences-store';
@@ -15,10 +23,12 @@ import {
   recordTelemetryEnforcementReadFailure,
 } from './telemetry-enforcement-state';
 import {
+  denyStoredUsageData,
   getUsageDataPolicy,
   initializeUsageDataPolicy,
   PENDING_USAGE_DATA_CONSENT,
   usageDataConsentStateOf,
+  withdrawStoredUsageDataConsent,
   type UsageDataConsentState,
   type UsageDataPolicy,
   type UsageDataPreferencesState,
@@ -41,13 +51,87 @@ type StoredUsageDataState =
  * Read the member's stored choices and consent for the policy. A latched
  * failed recovery serves defaults or a last-good copy that may predate the
  * latest save, so it is `'unreadable'` too; the latch refuses saves until
- * restart.
+ * restart. Under a daemon-owned row, what the host authority allows: only
+ * acknowledged values turn anything on (CAN-8593).
  */
 async function readUsageDataPreferencesState(): Promise<StoredUsageDataState> {
   const stored = await readPreferencesFile();
+  // A source that has read nothing yet is unproven, never the served read.
+  if (ownsHostUsageData()) {
+    const authority = readHostAuthority();
+    return authority?.kind === 'confirmed'
+      ? usageDataTargetOf(authority)
+      : 'unreadable';
+  }
   return arePreferencesUnconfirmed()
     ? 'unreadable'
     : { usageData: stored.usageData, consent: usageDataConsentStateOf(stored) };
+}
+
+const sameTarget = (a: HostUsageDataTarget, b: HostUsageDataTarget): boolean =>
+  a.consent.accepted === b.consent.accepted &&
+  a.consent.analyticsDeclinedAtOnboarding ===
+    b.consent.analyticsDeclinedAtOnboarding &&
+  Object.keys(a.usageData).length === Object.keys(b.usageData).length &&
+  Object.entries(a.usageData).every(
+    ([key, value]) => Reflect.get(b.usageData, key) === value,
+  );
+
+let followed: {
+  applied: HostUsageDataTarget | null;
+  reconcile: () => void;
+} | null = null;
+
+/**
+ * Keeps the policy on the host authority from now on (CAN-8593); `applied`
+ * is what startup set. A confirmed change sets choices and consent in one
+ * recompute; an unconfirmed one only revokes flows and withdraws consent,
+ * so a queued withdrawal holds after a restart before preferences are
+ * proven. The target is compared, not the policy: an in-memory deny for a
+ * save whose outcome is unknown stands until the acknowledged values change,
+ * as it stood until the next commit, or until an unconfirmed phase's own
+ * deny is lifted. Reconciles at once too: a change announced after startup's
+ * read and before this subscription (an opt-out during the organization-
+ * policy read) has no later notice. Idempotent; with no source registered, it
+ * does nothing.
+ */
+export function followHostAuthority(applied: StoredUsageDataState): void {
+  const seed = applied === 'unreadable' ? null : applied;
+  if (followed !== null) {
+    followed.applied = seed;
+    followed.reconcile();
+    return;
+  }
+  const state = {
+    applied: seed,
+    reconcile: (): void => {
+      const authority = readHostAuthority();
+      if (authority === null) return;
+      if (authority.kind === 'unconfirmed') {
+        const { revokedFlows, consentWithdrawn } = restrictionsOf(authority);
+        if (revokedFlows.length > 0) denyStoredUsageData(revokedFlows);
+        if (consentWithdrawn) withdrawStoredUsageDataConsent();
+        // Where the policy no longer holds `applied` (a flow denied here, or
+        // consent withdrawn), the next confirmed target applies even when it
+        // equals `applied`.
+        const { applied: held } = state;
+        if (
+          held !== null &&
+          (revokedFlows.some((key) => held.usageData[key]) ||
+            (held.consent.accepted && getUsageDataPolicy().isConsentPending()))
+        )
+          state.applied = null;
+        return;
+      }
+      const target = usageDataTargetOf(authority);
+      if (state.applied !== null && sameTarget(state.applied, target)) return;
+      state.applied = target;
+      getUsageDataPolicy().setStored(target.usageData, target.consent);
+    },
+  };
+  followed = state;
+  subscribeHostAuthority(() => state.reconcile());
+  state.reconcile();
 }
 
 function preferencesOf(state: StoredUsageDataState): UsageDataPreferencesState {
@@ -112,6 +196,7 @@ export async function initializeStartupUsageDataPolicy(): Promise<void> {
     consentOf(preferences),
     prohibitions,
   );
+  followHostAuthority(preferences);
 }
 
 /**

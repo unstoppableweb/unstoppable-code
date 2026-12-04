@@ -28,6 +28,7 @@ const PART_KINDS: ReadonlySet<string> = new Set<RemoteControlChatPart['kind']>([
   'compaction',
   'account_switch',
   'mods_skipped',
+  'voice_turn',
 ]);
 
 function isPartKind(value: unknown): value is RemoteControlChatPart['kind'] {

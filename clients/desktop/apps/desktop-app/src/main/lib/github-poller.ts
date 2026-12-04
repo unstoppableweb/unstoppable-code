@@ -41,7 +41,10 @@ import type {
   HookFiringAdmission,
   InitiatedWorkAcceptance,
 } from '@canopy/core-runtime/node/initiated-work';
-import { OperationLedgerError } from '@canopy/core-runtime/node/operations';
+import {
+  OperationLedgerError,
+  operationLedgerPath,
+} from '@canopy/core-runtime/node/operations';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/desktop-shared/types/github';
 import {
   PR_ADVANCE_SOURCE,
@@ -103,7 +106,7 @@ import {
 import { startHookRecovery } from './hook-recovery';
 import { prHookOccurrenceKey } from './pr-hook-occurrence';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
-import { getOperationLedgerPath } from './paths';
+import { getDataDir } from './paths';
 import {
   beginGitHubImmediateCheck,
   beginGitHubSweep,
@@ -2242,7 +2245,7 @@ export function startPolling(getWindow: () => BrowserWindow | null): void {
   startHookRecovery({
     getWindow,
     events: automaticHookRunEvents,
-    ledgerExists: () => existsSync(getOperationLedgerPath()),
+    ledgerExists: () => existsSync(operationLedgerPath(getDataDir())),
   });
   running = true;
   scheduleNext();

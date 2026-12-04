@@ -4,6 +4,7 @@ import {
   type VoiceCallCapabilities,
   type VoiceCallStartResult,
   type VoiceIceServer,
+  type VoiceSpeechModels,
 } from '@canopy/protocol/remote-control';
 import {
   VoiceLocalRequestSchema,
@@ -11,53 +12,66 @@ import {
 } from '@canopy/desktop-shared/voice-call/local-call';
 import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
 import type { CallOwner, VoiceCall } from './call';
-import type { VoiceLanguageModel } from './conversation';
 import type { VoiceMediaWindow } from './media-window';
-import {
-  stunServers,
-  voiceCallUnavailableReason,
-  type VoiceCallConfig,
-} from './config';
-import { turnServersFor } from './turn-credentials';
+import { voiceCallUnavailableReason, type VoiceCallConfig } from './config';
+import type { SpeechModelWatcher } from './speech-model-preparer';
 
-/** The model a call's replies come from, as the phone is told about it. */
+/**
+ * The voice agent model a call's replies come from, as the phone is told
+ * about it.
+ */
 export interface ReplyModel {
   /** `local`: replies stay on this computer. `cloud`: only text leaves it. */
   readonly placement: 'local' | 'cloud';
   readonly label: string;
-  readonly languageModel: VoiceLanguageModel;
 }
 
 export interface VoiceCallServiceDeps {
-  /** Whether calls are switched on (cheap; the hello asks it). */
+  /** Whether phone calls are on (cheap; the hello asks it). */
   enabled(): boolean;
   readConfig(): Promise<VoiceCallConfig>;
   /**
-   * The configured reply model, or null when it cannot answer now: the
-   * small tasks model for a phone call, voice mode's voice agent model for
-   * `local`.
+   * Starts getting the missing speech models for a phone, unless that is
+   * already running, and answers the download's progress; `watcher` hears
+   * the rest (CAN-8781).
    */
-  replyModel(mode: 'phone' | 'local'): Promise<ReplyModel | null>;
+  prepareSpeechModels(watcher: SpeechModelWatcher): Promise<VoiceSpeechModels>;
+  /**
+   * A phone call's STUN and TURN servers, with credentials the web core
+   * issued (CAN-8471); none when it couldn't, so the call connects
+   * directly or not at all.
+   */
+  iceServers(): Promise<VoiceIceServer[]>;
+  /**
+   * The voice agent model, or null when it cannot answer now. Phone calls
+   * and voice mode share it (CAN-8781).
+   */
+  replyModel(): Promise<ReplyModel | null>;
   /**
    * A call for a config whose speech models are present: a phone call, or
-   * with `local` desktop voice mode, which sends its handoffs itself.
+   * with `local` desktop voice mode. Both talk with the voice agent in core
+   * for `target`, as the call's own caller.
    */
   createCall(
     callId: string,
     owner: CallOwner,
     config: VoiceCallConfig,
-    replyModel: ReplyModel,
     mode: 'phone' | 'local',
-    /** Voice mode's chat; null on Home until one opens. */
-    target?: VoiceChatTarget | null,
+    /** The phone's chosen chat, or voice mode's (null on Home). */
+    target: VoiceChatTarget | null,
   ): VoiceCall;
   /**
    * Desktop voice mode: whether this computer may use its microphone
    * (asking the person once when it has not decided).
    */
   microphoneAllowed(): Promise<boolean>;
+  /**
+   * Phone calls: whether the phone's chosen chat is open and takes voice
+   * turns (present, not read-only, a chat), checked before the call
+   * connects (CAN-8781).
+   */
+  chatWritable(target: VoiceChatTarget): Promise<boolean>;
   newId(): string;
-  now(): number;
 }
 
 /** Refusals the phone reads (`Error.message`). */
@@ -66,6 +80,8 @@ export const VOICE_CALL_ERRORS = {
   unavailable: 'voice_call_unavailable',
   busy: 'voice_call_busy',
   notFound: 'voice_call_not_found',
+  /** The phone's chosen chat is gone, read-only or not a chat. */
+  chatUnavailable: 'voice_call_chat_unavailable',
   microphoneDenied: 'voice_call_microphone_denied',
 } as const;
 
@@ -78,6 +94,8 @@ export const VOICE_CALL_ERRORS = {
  */
 export class VoiceCallService {
   private call: VoiceCall | null = null;
+  /** Whether the call is a paired phone's (not desktop voice mode). */
+  private phoneCall = false;
 
   constructor(private readonly deps: VoiceCallServiceDeps) {}
 
@@ -87,6 +105,13 @@ export class VoiceCallService {
   }
 
   async handle(owner: CallOwner, raw: unknown): Promise<unknown> {
+    if (!this.deps.enabled()) {
+      // Calls turned off: the hello stops announcing them, and a call this
+      // phone still has ends.
+      const call = this.call;
+      if (call && sameOwner(call.owner, owner)) call.end('session_closed');
+      throw new Error(VOICE_CALL_ERRORS.unavailable);
+    }
     const parsed = VoiceCallSignalRequestSchema.safeParse(raw);
     if (!parsed.success) throw new Error(VOICE_CALL_ERRORS.invalid);
     const request = parsed.data;
@@ -94,7 +119,12 @@ export class VoiceCallService {
       case 'capabilities':
         return this.capabilities(owner);
       case 'start':
-        return this.start(owner, request.callId, request.offer.sdp);
+        return this.start(
+          owner,
+          request.callId,
+          request.offer.sdp,
+          request.target,
+        );
       case 'ice':
         this.owned(owner, request.callId).addRemoteCandidates(
           request.candidates,
@@ -107,10 +137,6 @@ export class VoiceCallService {
         this.owned(owner, request.callId).handoff(
           request.handoffId,
           request.action,
-          {
-            ...(request.worktreeId ? { worktreeId: request.worktreeId } : {}),
-            ...(request.chatId ? { chatId: request.chatId } : {}),
-          },
         );
         return { ok: true };
       case 'hangup': {
@@ -129,8 +155,8 @@ export class VoiceCallService {
   /**
    * Serves `voice-call:local` for one of this computer's own windows:
    * voice mode in a chat composer (CAN-8468), with the same speech and
-   * conversation as a phone call but this computer's microphone and
-   * speakers, and the voice agent in core. It shares the one-call limit with
+   * voice agent as a phone call but this computer's microphone and
+   * speakers. It shares the one-call limit with
    * phone calls, so one voice session runs at a time across the app.
    */
   async handleLocal(
@@ -170,7 +196,6 @@ export class VoiceCallService {
         this.owned(owner, request.callId).handoff(
           request.handoffId,
           request.action,
-          {},
         );
         return { ok: true };
     }
@@ -184,7 +209,7 @@ export class VoiceCallService {
     const config = await this.deps.readConfig();
     const model =
       voiceCallUnavailableReason(config, 'local') === null
-        ? await this.deps.replyModel('local')
+        ? await this.deps.replyModel()
         : null;
     if (model === null) throw new Error(VOICE_CALL_ERRORS.unavailable);
     if (!(await this.deps.microphoneAllowed()))
@@ -199,15 +224,9 @@ export class VoiceCallService {
       current.end('replaced');
     }
     const callId = this.deps.newId();
-    const call = this.deps.createCall(
-      callId,
-      owner,
-      config,
-      model,
-      'local',
-      target,
-    );
+    const call = this.deps.createCall(callId, owner, config, 'local', target);
     this.call = call;
+    this.phoneCall = false;
     call.onEnded(() => {
       if (this.call === call) this.call = null;
     });
@@ -215,7 +234,16 @@ export class VoiceCallService {
     return { callId };
   }
 
-  /** Ends the call, if any (shutdown, or calls turned off). */
+  /**
+   * Ends a paired phone's call once phone calls are off (a flag changed);
+   * the hello stops announcing them and every later request is refused.
+   */
+  endPhoneCallIfOff(): void {
+    if (this.phoneCall && !this.deps.enabled())
+      this.call?.end('session_closed');
+  }
+
+  /** Ends the call, if any (shutdown). */
   endAll(): void {
     this.call?.end('session_closed');
   }
@@ -224,11 +252,24 @@ export class VoiceCallService {
     owner: CallOwner,
     mode: 'phone' | 'local' = 'phone',
   ): Promise<VoiceCallCapabilities> {
-    const config = await this.deps.readConfig();
-    const configReason = voiceCallUnavailableReason(config, mode);
+    let config = await this.deps.readConfig();
+    let configReason = voiceCallUnavailableReason(config, mode);
+    let speechModels: VoiceSpeechModels | null = null;
+    if (mode === 'phone' && configReason === 'speech_models_missing') {
+      speechModels = await this.deps.prepareSpeechModels(watcherFor(owner));
+      if (speechModels.state === 'installed') {
+        // Finished while this phone asked.
+        speechModels = null;
+        config = await this.deps.readConfig();
+        configReason = voiceCallUnavailableReason(config, mode);
+      } else
+        configReason =
+          speechModels.state === 'failed'
+            ? 'speech_models_unavailable'
+            : 'speech_models_downloading';
+    }
     const withIce = mode === 'phone';
-    const model =
-      configReason === null ? await this.deps.replyModel(mode) : null;
+    const model = configReason === null ? await this.deps.replyModel() : null;
     const reason =
       configReason ??
       (model === null ? 'language_model_unavailable' : null) ??
@@ -237,49 +278,56 @@ export class VoiceCallService {
       version: VOICE_CALL_PROTOCOL_VERSION,
       available: reason === null,
       ...(reason === null ? {} : { reason }),
+      ...(speechModels === null ? {} : { speechModels }),
       ...(model
         ? {
             languageModel: { placement: model.placement, label: model.label },
           }
         : {}),
-      iceServers: reason === null && withIce ? this.iceServers(config) : [],
-      relayOnly: config.relayOnly,
+      iceServers:
+        reason === null && withIce ? await this.deps.iceServers() : [],
+      // Forcing relays was a development setting; a phone can still force
+      // them on its side.
+      relayOnly: false,
     };
-  }
-
-  private iceServers(config: VoiceCallConfig): VoiceIceServer[] {
-    return [
-      ...stunServers(config),
-      ...turnServersFor(config.turn, this.deps.newId(), this.deps.now()),
-    ];
   }
 
   private async start(
     owner: CallOwner,
     callId: string,
     offerSdp: string,
+    target: VoiceChatTarget,
   ): Promise<VoiceCallStartResult> {
     const config = await this.deps.readConfig();
-    const model =
-      voiceCallUnavailableReason(config) === null
-        ? await this.deps.replyModel('phone')
-        : null;
+    const configReason = voiceCallUnavailableReason(config);
+    if (configReason === 'speech_models_missing') {
+      // The phone asks for capabilities first; one that didn't still gets
+      // the download and its progress, and starts again once it's done.
+      await this.deps.prepareSpeechModels(watcherFor(owner));
+      throw new Error(VOICE_CALL_ERRORS.unavailable);
+    }
+    const model = configReason === null ? await this.deps.replyModel() : null;
     if (model === null) throw new Error(VOICE_CALL_ERRORS.unavailable);
+    // A chat the call can't talk to refuses the call now, not on its first
+    // turn.
+    if (!(await this.deps.chatWritable(target)))
+      throw new Error(VOICE_CALL_ERRORS.chatUnavailable);
     const current = this.call;
     if (current) {
       if (!sameOwner(current.owner, owner))
         throw new Error(VOICE_CALL_ERRORS.busy);
       current.end('replaced');
     }
-    const call = this.deps.createCall(callId, owner, config, model, 'phone');
+    const call = this.deps.createCall(callId, owner, config, 'phone', target);
     this.call = call;
+    this.phoneCall = true;
     call.onEnded(() => {
       if (this.call === call) this.call = null;
     });
     const sdp = await call.answer(
       offerSdp,
-      this.iceServers(config),
-      config.relayOnly,
+      await this.deps.iceServers(),
+      false,
     );
     return {
       callId,
@@ -294,6 +342,17 @@ export class VoiceCallService {
       throw new Error(VOICE_CALL_ERRORS.notFound);
     return call;
   }
+}
+
+/** A phone session, as the speech model download's progress reaches it. */
+function watcherFor(owner: CallOwner): SpeechModelWatcher {
+  return {
+    key: `${String(owner.bridgeId)}:${owner.controllerDeviceId}`,
+    push: (event) => {
+      if (owner.isAuthorized()) owner.push(event);
+    },
+    onGone: (listener) => owner.onGone(listener),
+  };
 }
 
 function sameOwner(a: CallOwner, b: CallOwner): boolean {

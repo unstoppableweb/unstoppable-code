@@ -229,7 +229,7 @@ export function PipelineExecutionActionBar({
           onClick={() => void actions.cancel(executionId)}
           disabled={isCancelling}
         >
-          {isCancelling ? 'Cancelling…' : 'Cancel'}
+          {isCancelling ? 'Stopping…' : 'Stop'}
         </Button>
       )}
     </>

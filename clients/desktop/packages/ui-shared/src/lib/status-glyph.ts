@@ -97,11 +97,14 @@ export const STATUS_GLYPHS: Readonly<
  * A run status string (script, hook and pipeline runs and their jobs and
  * steps, in either spelling)
  * → its glyph state. Unknown statuses return `null` so a host draws no glyph
- * rather than a guessed one.
+ * rather than a guessed one. A paused run waiting on the user's input is
+ * `needs-you`.
  */
 export function runStatusGlyphState(
   status: string | undefined,
+  inputRequested = false,
 ): StatusGlyphState | null {
+  if (status === 'paused' && inputRequested) return 'needs-you';
   switch (status) {
     case 'pending':
     case 'queued':

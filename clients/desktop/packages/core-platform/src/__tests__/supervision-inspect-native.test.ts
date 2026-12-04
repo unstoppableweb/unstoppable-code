@@ -18,7 +18,9 @@ const fresh = (): ReturnType<typeof createProcessInspector> => {
       resolve(
         __dirname,
         '../../../..',
-        '.cache/bin/win32-x64/canopy-process-identity.exe',
+        process.platform === 'win32' && process.arch === 'arm64'
+          ? '.cache/bin/win32-arm64/canopy-process-identity.exe'
+          : '.cache/bin/win32-x64/canopy-process-identity.exe',
       ),
     ),
   });

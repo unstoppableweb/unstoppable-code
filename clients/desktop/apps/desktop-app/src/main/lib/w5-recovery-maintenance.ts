@@ -46,7 +46,12 @@ export function createW5RecoveryMaintenanceContext(
         return claims.verify(claim);
       },
     }),
-    { windowsProcessPath: options.windowsProcessPath },
+    {
+      windowsProcessPath: options.windowsProcessPath,
+      ...(options.confinementAddon !== undefined && {
+        ownedChildPath: options.confinementAddon,
+      }),
+    },
   );
   const host = createW5MaintenanceHost({
     dataRoot,

@@ -1,6 +1,9 @@
-import { useMemo, useState, type JSX } from 'react';
+import { useEffect, useMemo, useState, type JSX } from 'react';
 import type { CanopyClient } from '@canopy/app-core';
-import { McpRemovalRepair } from '@canopy/ui-app/capability';
+import {
+  McpRemovalRepair,
+  requestMcpRemovalRepair,
+} from '@canopy/ui-app/capability';
 import { Button } from '@canopy/ui-shared/components';
 import { SpecimenPanel } from './componentsLabParts';
 
@@ -33,8 +36,16 @@ const scenarios = [
 ] as const;
 type Scenario = (typeof scenarios)[number];
 
-function fixture(scenario: Scenario): CanopyClient {
-  const serverId = scenario === 'Long server ID' ? 'a'.repeat(256) : 'a1';
+function fixtureServerId(scenario: Scenario): string {
+  return scenario === 'Long server ID' ? 'a'.repeat(256) : 'a1';
+}
+
+function fixture(
+  scenario: Scenario,
+  repairOff: boolean,
+  onListed: () => void,
+): CanopyClient {
+  const serverId = fixtureServerId(scenario);
   const unexpected = (): Promise<never> =>
     Promise.reject(new Error('This sheet has no live backend.'));
   const fail = (): Promise<never> =>
@@ -45,9 +56,8 @@ function fixture(scenario: Scenario): CanopyClient {
     new Promise((resolve) => window.setTimeout(resolve, 3_000));
   return {
     capabilities: {
-      mcpRemoval: scenario !== 'Repair unavailable',
-      mcpRemovalForce:
-        scenario !== 'Repair unavailable' && scenario !== 'Inspection only',
+      mcpRemoval: !repairOff,
+      mcpRemovalForce: !repairOff && scenario !== 'Inspection only',
       localExecution: false,
       terminalPty: false,
       fileSystemAccess: 'none',
@@ -62,6 +72,7 @@ function fixture(scenario: Scenario): CanopyClient {
     subscribe: () => () => undefined,
     mcpRemoval: {
       candidates: async () => {
+        onListed();
         if (scenario === 'Discovery error') return fail();
         return {
           candidates:
@@ -148,7 +159,27 @@ function fixture(scenario: Scenario): CanopyClient {
 /** Exercise real disclosure, validation, focus, confirmation and async states without IPC. */
 export function McpRemovalSpecimen(): JSX.Element {
   const [scenario, setScenario] = useState<Scenario>(scenarios[0]);
-  const client = useMemo(() => fixture(scenario), [scenario]);
+  // Repair accepts requests only with a port, so the unavailable fixture
+  // opens with one and loses it once the panel lists servers.
+  const [repairOff, setRepairOff] = useState(false);
+  const client = useMemo(
+    () =>
+      fixture(scenario, repairOff, (): void => {
+        if (scenario === 'Repair unavailable') setRepairOff(true);
+      }),
+    [scenario, repairOff],
+  );
+  // Repair shows only when a failed delete asks for it, so each fixture asks.
+  const [requests, setRequests] = useState(0);
+  const [accepted, setAccepted] = useState(true);
+  const request = (): void => {
+    setRepairOff(false);
+    setRequests((count) => count + 1);
+  };
+  // Runs after the panel's listener takes the port this render gave it.
+  useEffect(() => {
+    setAccepted(requestMcpRemovalRepair(fixtureServerId(scenario)));
+  }, [scenario, requests]);
   return (
     <div className="flex flex-col gap-6">
       <SpecimenPanel title="Choose a device repair fixture">
@@ -157,7 +188,10 @@ export function McpRemovalSpecimen(): JSX.Element {
             <Button
               key={item}
               variant={scenario === item ? 'secondary' : 'ghost'}
-              onClick={() => setScenario(item)}
+              onClick={() => {
+                setScenario(item);
+                setRepairOff(false);
+              }}
             >
               {item}
             </Button>
@@ -166,12 +200,24 @@ export function McpRemovalSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel title={scenario}>
         <p className="text-pretty">
-          Open repair, choose a listed server, check it, then review the
-          destructive confirmation. No choice disables Check server; choose
+          Each fixture asks for repair as a failed delete does; Request repair
+          asks again after Dismiss. Repair unavailable opens, then loses repair
+          once it lists servers. Choose a listed server, check it, then review
+          the destructive confirmation. No choice disables Check server; choose
           Enter its ID and type an invalid ID to see validation. Hover, press,
           and keyboard-focus the real controls. Busy fixtures settle after three
           seconds.
         </p>
+        <div>
+          <Button variant="secondary" onClick={request}>
+            Request repair
+          </Button>
+        </div>
+        {!accepted && (
+          <p className="text-pretty">
+            Repair didn't accept the request, so nothing shows.
+          </p>
+        )}
         <McpRemovalRepair key={scenario} client={client} />
       </SpecimenPanel>
     </div>

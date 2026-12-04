@@ -30,7 +30,15 @@ import {
   recordUsageDataRevocations,
   type ConsentJournal,
 } from './usage-data-consent-document';
-import { getUsageDataPolicy } from './usage-data-policy';
+import {
+  denyStoredUsageData,
+  usageDataConsentStateOf,
+  withdrawStoredUsageDataConsent,
+} from './usage-data-policy';
+import {
+  notifyHostAuthorityChanged,
+  registerHostAuthoritySource,
+} from './preference-host-authority';
 import {
   type PreferencesData,
   type PreferencesLoadErrorDetails,
@@ -59,6 +67,7 @@ import {
   type ForeignPreferenceCommit,
   type ForeignPreferenceCommitChange,
 } from './preference-commit-effects';
+import { broadcastPreferencesChanged } from './preferences-broadcast';
 import { ELECTRON_PREFERENCES_MODEL_FACTS } from './preferences-model-facts';
 import {
   installPreferencesNormalizationEnvironment,
@@ -345,10 +354,7 @@ function createUsageDataConsentJournal(
 
 /** Turns `denied` off in main's live usage-data policy. */
 function denyUsageData(denied: readonly UsageDataKey[]): void {
-  const policy = getUsageDataPolicy();
-  const preferences = policy.getUsageDataPolicySnapshot().preferences;
-  for (const key of denied) preferences[key] = false;
-  policy.setPreferences(preferences);
+  denyStoredUsageData(denied);
 }
 
 /** Preferences sit in the data root itself (`getPreferencesFilePath`). */
@@ -578,6 +584,13 @@ const daemonPreferencesHooks: DaemonPreferencesHooks<StoredDomainPreferences> =
         (key) => change.next.usageData[key] === false,
       );
       if (revoked.length > 0) denyUsageData(revoked);
+      // A consent withdrawal likewise: an unknown outcome never leaves
+      // consent in force (CAN-8593).
+      if (
+        usageDataConsentStateOf(change.previous).accepted &&
+        !usageDataConsentStateOf(change.next).accepted
+      )
+        withdrawStoredUsageDataConsent();
       return Promise.resolve();
     },
   };
@@ -600,7 +613,6 @@ export function createDaemonDomainPreferences(
     applyForeignCommit: applyForeignPreferenceCommit,
   },
 ): DaemonPreferencesClient<StoredDomainPreferences> {
-  const filePath = getPreferencesFilePath();
   return createDaemonPreferencesClient<StoredDomainPreferences>({
     route,
     codec: preserveStoredKeys(
@@ -611,9 +623,20 @@ export function createDaemonDomainPreferences(
     ...(seam.applyForeignCommit !== undefined && {
       applyForeignCommit: seam.applyForeignCommit,
     }),
+    ...(seam.onWritesOpened !== undefined && {
+      onWritesOpened: seam.onWritesOpened,
+    }),
+    ...(seam.onSnapshotChanged !== undefined && {
+      onSnapshotChanged: seam.onSnapshotChanged,
+    }),
+    // Resolved at each use, as the in-process document resolves them.
     paths: {
-      document: filePath,
-      lastGood: createPreferencesLastGoodPath(filePath),
+      get document(): string {
+        return getPreferencesFilePath();
+      },
+      get lastGood(): string {
+        return createPreferencesLastGoodPath(getPreferencesFilePath());
+      },
     },
     log: daemonPreferencesLog,
   });
@@ -662,8 +685,6 @@ const MAIN_DAEMON_PREFERENCES_HOST: DaemonPreferencesHost = {
 export function createDaemonOwnedDomainPreferences(
   host: DaemonPreferencesHost = MAIN_DAEMON_PREFERENCES_HOST,
 ): PreferenceOutboxPort<StoredDomainPreferences> {
-  const filePath = getPreferencesFilePath();
-  const dataRoot = dirname(filePath);
   // Unique per process, so no other Electron's commits count as this one's.
   const clientInstanceId = `electron-main:preferences:${randomUUID()}`;
   const loaded = Promise.all([host.sessions(clientInstanceId), host.health()]);
@@ -696,19 +717,23 @@ export function createDaemonOwnedDomainPreferences(
       DESKTOP_PREFERENCES_CODEC,
       CLIENT_LOCAL_PREFERENCE_KEYS,
     ),
-    store: new PreferenceOutboxStore(() => dataRoot),
-    readProjection: () =>
-      readPreferencesProjection(
+    // Paths resolve at each use, as the in-process document's do.
+    store: new PreferenceOutboxStore(() => dirname(getPreferencesFilePath())),
+    readProjection: () => {
+      const filePath = getPreferencesFilePath();
+      return readPreferencesProjection(
         {
           document: filePath,
           lastGood: createPreferencesLastGoodPath(filePath),
           usageDataDenials: createUsageDataDenialsPath(filePath),
         },
         USAGE_DATA_KEYS,
-      ),
+      );
+    },
     usageDataKeys: USAGE_DATA_KEYS,
     denyUsageData: (flows) =>
       denyUsageData(USAGE_DATA_KEYS.filter((key) => flows.includes(key))),
+    withdrawUsageDataConsent: withdrawStoredUsageDataConsent,
     warn: (cause) => warn?.(cause),
     onHeldChanged: (next) => {
       held = next;
@@ -720,8 +745,16 @@ export function createDaemonOwnedDomainPreferences(
         reconnected.delete(listener);
       };
     },
+    onHostAuthorityChanged: notifyHostAuthorityChanged,
+    onServedChanged: () => {
+      invalidateRendererPreferencesCache();
+      broadcastPreferencesChanged();
+    },
     log: daemonPreferencesLog,
   });
+  // Main's usage-data policy, one-window switch and suggestions gate follow
+  // this port, never a commit's values (CAN-8593).
+  const unregister = registerHostAuthoritySource(() => port.hostAuthority());
   void loaded
     .then(async ([found, health]) => {
       sessions = found;
@@ -740,7 +773,13 @@ export function createDaemonOwnedDomainPreferences(
         error,
       ),
     );
-  return port;
+  return {
+    ...port,
+    dispose: () => {
+      unregister();
+      port.dispose();
+    },
+  };
 }
 
 // Every domain read and write goes through the port (CAN-5722, slice E1):
@@ -1112,8 +1151,8 @@ function notificationOfferMigrationTimestamp(): string {
  * refuses the whole save with no client-local change, as before the split.
  * `previous` and `next` are distinct merged values; `onCommitted` sees the
  * merged commit once, in commit order, for every non-null patch, except a
- * client-only save the port answered `unread`: its domain part is the
- * defaults standing in for an unread document, and the result says so with
+ * client-only save the port answered `unread`: its domain part stands in for
+ * a domain document no read has proven, and the result says so with
  * `domainUnread` (`arePreferencesUnconfirmed()` may already be false by
  * then). `route` defaults to `internal`; only a caller-supplied patch passes
  * `caller`. The updater may run more than once (see `DomainPreferencesPort`).
@@ -1164,9 +1203,9 @@ export async function updatePreferencesFileWithPrevious(
       next: mergeClientLocalPreferences(change.next, clientAfter),
     };
     // A port refuses every save while latched, except a remote port's
-    // client-only save on a domain document it has not read: that answers
-    // the codec's defaults (see `PreferencesPort`), which no observer or
-    // cache may take as the stored preferences. Judged by this save's own
+    // client-only save on a domain document no read has proven: that answers
+    // a stand-in (see `PreferencesPort`), which no observer or cache may take
+    // as the stored preferences. Judged by this save's own
     // answer: a read landing during the client write ends the latch.
     if (change.unread === true) return { ...result, domainUnread: true };
     if (patched) {
@@ -1188,30 +1227,54 @@ export async function applyForeignPreferenceCommit(
   if (!claimPreferenceRevision(commit.revision)) return;
   const change = await enqueueCompositeWrite(async () => {
     await clientLocalPreferences.ready();
+    const current = currentForeignCommit(commit);
     // What an own save's pre-commit and durability hooks apply, once durable.
     if (
-      JSON.stringify(commit.previous.copilotVaultSelection) !==
-      JSON.stringify(commit.next.copilotVaultSelection)
+      JSON.stringify(current.previous.copilotVaultSelection) !==
+      JSON.stringify(current.next.copilotVaultSelection)
     )
       notifyCopilotSelectionAuthority({
         kind: 'changing',
-        selection: commit.next.copilotVaultSelection,
+        selection: current.next.copilotVaultSelection,
       });
-    if (approvalChange(commit).authorityChanged)
+    if (approvalChange(current).authorityChanged)
       markGlobalApprovalRulesChanged();
-    markPreferencesAuthorityConfirmed();
-    await settleDomainCommit(commit);
-    applyDomainCommitted(commit.next);
+    // A queued widening must not apply before it drains (T31).
+    if (commit.confirmsAuthority?.() !== false)
+      markPreferencesAuthorityConfirmed();
+    await settleDomainCommit(current);
+    applyDomainCommitted(current.next);
     const merged: ForeignPreferenceCommitChange = {
       origin: 'foreign',
-      previous: withClientLocal(commit.previous),
-      next: withClientLocal(commit.next),
+      previous: withClientLocal(current.previous),
+      next: withClientLocal(current.next),
       changedKeys: commit.changedKeys,
     };
     applyForeignCommitOrdered(merged);
     return merged;
   });
   await applyForeignHostEffects(change);
+}
+
+/**
+ * A foreign commit as of when it applies. It may have waited behind this
+ * process's saves, so its captured `next` can predate them: `next` is what
+ * is served now, and `previous` differs from it only in the commit's keys,
+ * so nothing a newer save set is reverted.
+ */
+function currentForeignCommit(
+  commit: ForeignPreferenceCommit,
+): DomainPreferenceChange {
+  const next: StoredDomainPreferences = {
+    ...(commit.latest?.() ?? commit.next),
+  };
+  const previous: StoredDomainPreferences = { ...next };
+  for (const key of commit.changedKeys) {
+    if (Object.prototype.hasOwnProperty.call(commit.previous, key))
+      Reflect.set(previous, key, Reflect.get(commit.previous, key));
+    else Reflect.deleteProperty(previous, key);
+  }
+  return { previous, next };
 }
 
 /**

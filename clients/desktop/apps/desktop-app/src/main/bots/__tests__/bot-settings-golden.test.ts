@@ -227,14 +227,15 @@ function fixture(): Fixture {
     return bot;
   };
   const settings = new Map<string, BotSettingsFile>();
-  // CAN-8702: Bots whose pin and sidebar proposals apply without asking.
+  // CAN-8702, CAN-8925: `<botId>:<kind>` for each kind of proposal that
+  // applies without asking.
   const autoApply = new Set<string>();
   const handlers = (trusted = true): Handlers =>
     createBotSettingsHandlers({
-      readProposalAutoApply: (botId: BotId) =>
-        Promise.resolve(autoApply.has(botId)),
-      revokeProposalAutoApply: (botId: BotId) => {
-        autoApply.delete(botId);
+      readProposalAutoApply: (botId: BotId, scope: string) =>
+        Promise.resolve(autoApply.has(`${botId}:${scope}`)),
+      revokeProposalAutoApply: (botId: BotId, scope: string) => {
+        autoApply.delete(`${botId}:${scope}`);
         return Promise.resolve();
       },
       isTrustedSender: () => trusted,
@@ -516,7 +517,11 @@ describe('Bot settings window routes', () => {
       archiveRetentionDays: 7,
       autoArchiveDays: null,
       pluginSelections: NO_PLUGINS,
-      proposalAutoApply: false,
+      proposalAutoApply: {
+        placement: false,
+        instructions: false,
+        details: false,
+      },
     });
     expect(
       await handlers.save(event, {
@@ -552,42 +557,61 @@ describe('Bot settings window routes', () => {
     expect(f.settings.get(bot.botId)?.autoArchiveDays).toBe(3);
   });
 
-  it('shows a Bot’s pin and sidebar choice and only turns it off (CAN-8702)', async () => {
+  it('shows a Bot’s choice for each kind of proposal and only turns one off at a time (CAN-8702, CAN-8925)', async () => {
     const f = fixture();
     const bot = await f.create('Docs keeper');
     const handlers = f.handlers();
-    f.autoApply.add(bot.botId);
+    f.autoApply.add(`${bot.botId}:placement`);
+    f.autoApply.add(`${bot.botId}:instructions`);
     expect(
       (await handlers.load(event, { botId: bot.botId })).proposalAutoApply,
-    ).toBe(true);
+    ).toEqual({ placement: true, instructions: true, details: false });
     // Only a proposal card's Apply turns it on; settings can't.
     await expect(
       handlers.save(event, {
         botId: bot.botId,
         kind: 'proposal_auto_apply',
+        scope: 'details',
         enabled: true,
       }),
     ).rejects.toThrow(/Invalid/);
+    // A kind is named; an unknown one is refused.
+    for (const scope of [undefined, 'create']) {
+      await expect(
+        handlers.save(event, {
+          botId: bot.botId,
+          kind: 'proposal_auto_apply',
+          ...(scope === undefined ? {} : { scope }),
+          enabled: false,
+        }),
+      ).rejects.toThrow(/Invalid/);
+    }
     // Not this computer's app window: nothing changes.
     await expect(
       f.handlers(false).save(event, {
         botId: bot.botId,
         kind: 'proposal_auto_apply',
+        scope: 'instructions',
         enabled: false,
       }),
     ).rejects.toThrow(/app window/);
-    expect(f.autoApply.has(bot.botId)).toBe(true);
+    expect(f.autoApply.has(`${bot.botId}:instructions`)).toBe(true);
     expect(
       await handlers.save(event, {
         botId: bot.botId,
         kind: 'proposal_auto_apply',
+        scope: 'instructions',
         enabled: false,
       }),
-    ).toEqual({ kind: 'proposal_auto_apply', enabled: false });
-    expect(f.autoApply.has(bot.botId)).toBe(false);
+    ).toEqual({
+      kind: 'proposal_auto_apply',
+      scope: 'instructions',
+      enabled: false,
+    });
+    // The other kind stays on.
     expect(
       (await handlers.load(event, { botId: bot.botId })).proposalAutoApply,
-    ).toBe(false);
+    ).toEqual({ placement: true, instructions: false, details: false });
   });
 });
 

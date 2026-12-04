@@ -53,6 +53,7 @@ import { CuratedWorkflowsSpecimen } from './componentsLabCurated';
 import { WorkflowDesignerSpecimen } from './componentsLabWorkflowDesigner';
 import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
+import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
 import { BotSilentTurnNoteSpecimen } from './componentsLabBotSilentTurnNote';
 import {
@@ -439,6 +440,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotProposalCard.tsx',
     prs: [11106],
     View: BotProposalCardSpecimen,
+  },
+  {
+    id: 'bot-work-card',
+    name: 'Bot work card',
+    group: 'Unified',
+    note: 'The inline card for a Task, chat, worktree or workflow run a Bot started, in every status, unread, without Open and with long text.',
+    source: 'packages/ui-shared/src/components/bots/WorkCard.tsx',
+    prs: [],
+    View: WorkCardSpecimen,
   },
   {
     id: 'bot-creator-mark',

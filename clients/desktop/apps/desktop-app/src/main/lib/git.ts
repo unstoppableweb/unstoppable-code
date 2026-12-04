@@ -4,6 +4,7 @@ import {
   observeGitBranchPresence,
   invalidateObservedGitRefs,
 } from './git-observation';
+import { LEGACY_MAX_OUTPUT_BYTES, quoteGitPath } from './git-quote';
 import {
   assertWorkingDirectoryAvailable,
   workingDirectoryLaunchError,
@@ -70,6 +71,8 @@ import {
   createAndVerifyGitCheckout,
   GIT_EXACT_CATALOGUE_REF_ARGS,
   gitChangeSetReadArgs,
+  gitReviewFingerprintReadArgs,
+  REVIEW_PATCH_MAX_BYTES,
   hasGitBranchRefConflict,
   listGitBranches,
   parentBranchNames,
@@ -87,6 +90,10 @@ import {
   parseRemoteDefaultBranch,
   type GitRefName,
 } from '@canopy/core-runtime/node/git';
+import {
+  ReviewFingerprintUnavailableError,
+  type ReviewFingerprintReader,
+} from '@canopy/core-runtime/node/review';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import {
   isGitCloneProgressLine,
@@ -740,6 +747,7 @@ function disableGitHooks(args: string[]): string[] {
 }
 
 const TURN_DIFF_REF_NAMESPACE = 'refs/app/turn-diff-trees';
+const TURN_DIFF_PAIR_REF_NAMESPACE = 'refs/app/turn-diff-pairs';
 const GIT_OBJECT_ID_RE = /^[0-9a-f]{40,64}$/;
 const fetchOriginPromises = new Map<string, Promise<void>>();
 const worktreeRemovalQueues = new Map<string, Promise<void>>();
@@ -874,6 +882,16 @@ function buildTurnDiffRefName(
   treeSha: string,
 ): string {
   return `${buildTurnDiffRefPrefix(projectId, worktreeId)}/${treeSha}`;
+}
+
+/** A captured turn's start-end pair, written only by the host (CAN-8806). */
+function buildTurnDiffPairRefName(
+  projectId: string,
+  worktreeId: string,
+  startTree: string,
+  endTree: string,
+): string {
+  return `${TURN_DIFF_PAIR_REF_NAMESPACE}/${projectId}/${worktreeStorageKey(projectId, worktreeId)}/${startTree}-${endTree}`;
 }
 
 function resolveGitPath(repoPath: string, gitPath: string): string {
@@ -1454,8 +1472,11 @@ export async function persistTurnDiffTreeRef(
   projectId: string,
   worktreeId: string,
   treeSha: string,
+  pairStartTrees: readonly string[] = [],
 ): Promise<void> {
-  if (!GIT_OBJECT_ID_RE.test(treeSha)) {
+  if (
+    ![treeSha, ...pairStartTrees].every((tree) => GIT_OBJECT_ID_RE.test(tree))
+  ) {
     throw new Error('Invalid tree SHA');
   }
 
@@ -1467,6 +1488,77 @@ export async function persistTurnDiffTreeRef(
     ],
     repoPath,
   );
+  // A pair only lets a remote caller read the turn: a failed write leaves it
+  // refused remotely and never costs the local turn diff (#11775 review 4).
+  for (const startTree of pairStartTrees)
+    await runGit(
+      [
+        'update-ref',
+        '--end-of-options',
+        buildTurnDiffPairRefName(projectId, worktreeId, startTree, treeSha),
+        treeSha,
+      ],
+      repoPath,
+    ).catch((error: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn('[git] Could not record a turn diff pair', { error });
+    });
+}
+
+/**
+ * Whether a remote caller may read `filePath` between two turn snapshots
+ * (CAN-8806): the start-end pair is one a captured turn recorded (a pair ref
+ * that only the host writes, at capture), and the host's own diff between
+ * the two trees names the file, or a rename's or copy's prior path. Chat
+ * state isn't consulted: a remote session can write it.
+ */
+export async function capturedTurnPath(
+  repoPath: string,
+  projectId: string,
+  worktreeId: string,
+  {
+    startTree,
+    endTree,
+    filePath,
+  }: { startTree: string; endTree: string; filePath: string },
+): Promise<boolean> {
+  // The ordered pair a captured turn recorded, read as an exact ref only:
+  // never a pair of snapshots from different turns, nor a branch or tag
+  // whose name spells the ref's path (reviews 2 and 3).
+  const paired =
+    (await resolveExactRefSha(
+      repoPath,
+      buildTurnDiffPairRefName(projectId, worktreeId, startTree, endTree),
+    ).catch(() => '')) === endTree;
+  // A name with U+FFFD may be another, undecodable name (review 2).
+  if (!paired || filePath.includes('\uFFFD')) return false;
+  // `--name-status -z`: a status, then its path, or both paths of a rename
+  // or copy.
+  const fields = await runGit(
+    [
+      'diff',
+      '-z',
+      '--name-status',
+      '--find-renames',
+      '--find-copies',
+      '--end-of-options',
+      startTree,
+      endTree,
+    ],
+    repoPath,
+    // Replacement refs can't swap a recorded tree's contents (review 4).
+    { preserveWhitespace: true, disableReplaceObjects: true },
+  ).then(
+    (output) => output.split('\0'),
+    (): string[] => [],
+  );
+  for (let index = 0; index < fields.length; index += 1) {
+    const count = /^[RC]/.test(fields[index] ?? '') ? 2 : 1;
+    if (fields.slice(index + 1, index + 1 + count).includes(filePath))
+      return true;
+    index += count;
+  }
+  return false;
 }
 
 export async function cleanupPersistedTurnDiffTreeRefs(
@@ -1475,8 +1567,15 @@ export async function cleanupPersistedTurnDiffTreeRefs(
   worktreeId: string,
 ): Promise<void> {
   const refPrefix = buildTurnDiffRefPrefix(projectId, worktreeId);
+  const pairPrefix = `${TURN_DIFF_PAIR_REF_NAMESPACE}/${projectId}/${worktreeStorageKey(projectId, worktreeId)}`;
   const output = await runGit(
-    ['for-each-ref', '--format=%(refname)', refPrefix],
+    [
+      'for-each-ref',
+      '--format=%(refname)',
+      '--end-of-options',
+      refPrefix,
+      pairPrefix,
+    ],
     repoPath,
   );
   const refs = output
@@ -1931,13 +2030,17 @@ async function checkIgnoredPathChunk(
   cwd: string,
   relativePaths: string[],
   noIndex: boolean,
+  signal: AbortSignal | undefined,
 ): Promise<Set<string>> {
+  // An aborted request starts no new batch.
+  signal?.throwIfAborted();
   if (relativePaths.length === 0) {
     return new Set();
   }
 
   const input = `${relativePaths.join('\0')}\0`;
   const executable = await getResolvedGitExecutableForSpawn();
+  signal?.throwIfAborted();
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
       executable,
@@ -1946,6 +2049,7 @@ async function checkIgnoredPathChunk(
         cwd,
         maxBuffer: 1024 * 1024 * 8,
         windowsHide: process.platform === 'win32',
+        ...(signal && { signal }),
       },
       (error, stdout) => {
         const output = normalizeExecFileStdout(stdout);
@@ -1969,12 +2073,20 @@ async function checkIgnoredPathChunk(
 export async function checkIgnoredPaths(
   cwd: string,
   relativePaths: string[],
-  { noIndex = false } = {},
+  {
+    noIndex = false,
+    signal,
+  }: { noIndex?: boolean; signal?: AbortSignal | undefined } = {},
 ): Promise<Set<string>> {
   const ignoredPaths = new Set<string>();
   for (let i = 0; i < relativePaths.length; i += CHECK_IGNORE_CHUNK_SIZE) {
     const chunk = relativePaths.slice(i, i + CHECK_IGNORE_CHUNK_SIZE);
-    const ignoredChunk = await checkIgnoredPathChunk(cwd, chunk, noIndex);
+    const ignoredChunk = await checkIgnoredPathChunk(
+      cwd,
+      chunk,
+      noIndex,
+      signal,
+    );
     ignoredChunk.forEach((relativePath) => {
       ignoredPaths.add(relativePath);
     });
@@ -4750,37 +4862,134 @@ export async function buildChangedFilesList(
 export async function listedChangePaths(
   worktreePath: string,
   committed: { baseBranch: string | undefined } | null,
-): Promise<Set<string>> {
-  const git = (args: string[]): Promise<string> =>
-    runGit(['-c', 'core.quotePath=false', ...args], worktreePath).catch(
-      () => '',
+  { workingTree = true }: { workingTree?: boolean } = {},
+): Promise<{ paths: Set<string>; deleted: Set<string> }> {
+  // Exact paths from NUL-separated, untrimmed records: a name ending in a
+  // space, or one Git would quote, is only itself (CAN-8823).
+  const records = ([command, ...args]: string[]): Promise<string[]> =>
+    runGit([command ?? '', '-z', ...args], worktreePath, {
+      preserveWhitespace: true,
+    }).then(
+      (output) => output.split('\0').filter((record) => record !== ''),
+      (): string[] => [],
     );
+  // Changed Files drops a whole list once its legacy text, with Git's
+  // quoting, passes runGit's limit (legacyOutput): so does the gate (#11786
+  // review 3). Each row is a record's fields, quoted from `quoteFrom` on.
+  const shown = (rows: string[][], quoteFrom: number): string[][] => {
+    const lines = rows.map((row) =>
+      row
+        .map((field, at) => (at < quoteFrom ? field : quoteGitPath(field)))
+        .join('\t'),
+    );
+    const bytes = lines.reduce(
+      (sum, line) => sum + Buffer.byteLength(line) + 1,
+      0,
+    );
+    if (bytes > LEGACY_MAX_OUTPUT_BYTES) return [];
+    // It also trims that text, so a whitespace-only row at either end isn't
+    // listed or counted (#11786 review 4).
+    let start = 0;
+    let end = lines.length;
+    while (start < end && lines[start]?.trim() === '') start += 1;
+    while (end > start && lines[end - 1]?.trim() === '') end -= 1;
+    // An edge row the trim only shortens shows another name, or none: it
+    // still counts, but its path is never admitted (review 5).
+    return rows
+      .slice(start, end)
+      .map((row, at, kept) =>
+        (at === 0 && lines[start] !== lines[start]?.trimStart()) ||
+        (at === kept.length - 1 && lines[end - 1] !== lines[end - 1]?.trimEnd())
+          ? []
+          : row,
+      );
+  };
+  // `--name-status -z`: a status, then its path, or a rename's or copy's
+  // prior and new paths. Only the new path is listed: a prior path can name
+  // another file on a case-insensitive checkout (#11786 review 1, CAN-8839).
+  // Listed deletions, whose file Git says is gone (CAN-8867).
+  const deleted = new Set<string>();
+  const changed = (fields: string[]): string[] => {
+    const rows: string[][] = [];
+    for (let index = 0; index < fields.length; ) {
+      const size = /^[RC]/.test(fields[index] ?? '') ? 3 : 2;
+      const row = fields.slice(index, (index += size));
+      if (row.length === size) rows.push(row);
+    }
+    return shown(rows, 1).map((row) => {
+      const path = row[row.length - 1] ?? '';
+      if (row[0]?.startsWith('D')) deleted.add(path);
+      return path;
+    });
+  };
   const renames = ['--name-status', '--find-renames', '--find-copies'];
-  const [statusOutput, untrackedOutput, unmergedOutput, mergeBase] =
-    await Promise.all([
-      git(['diff', 'HEAD', ...renames]),
-      git(['ls-files', '--others', '--exclude-standard']),
-      git(['ls-files', '--unmerged']),
-      committed && getMergeBaseForBranch(worktreePath, committed.baseBranch),
-    ]);
-  const files = await buildChangedFilesList(
-    worktreePath,
-    { statusOutput, numstatOutput: '', untrackedOutput, unmergedOutput },
-    () => Promise.resolve([]),
-  );
+  const [status, untracked, unmerged, mergeBase] = await Promise.all([
+    // A committed diff is held to the committed changes alone.
+    workingTree ? records(['diff', 'HEAD', ...renames]) : [],
+    workingTree ? records(['ls-files', '--others', '--exclude-standard']) : [],
+    workingTree ? records(['ls-files', '--unmerged']) : [],
+    committed && getMergeBaseForBranch(worktreePath, committed.baseBranch),
+  ]);
+  const paths = [
+    ...changed(status),
+    // Changed Files lists only the first untracked files (#11786 review 1).
+    ...shown(
+      untracked.map((path) => [path]),
+      0,
+    )
+      .slice(0, MAX_UNTRACKED_FILES)
+      .map(([path]) => path ?? ''),
+    // `<mode> <object> <stage>\t<path>`
+    ...shown(
+      unmerged.map((record) => [
+        record.slice(0, record.indexOf('\t')),
+        record.slice(record.indexOf('\t') + 1),
+      ]),
+      1,
+    ).map(([, path]) => path ?? ''),
+  ];
+  // A path is a deletion only when no current row lists it as there: a file
+  // deleted on the branch and added back keeps its working-tree side (#11821
+  // review 1).
+  const present = new Set(paths.filter((path) => !deleted.has(path)));
   if (mergeBase)
-    files.push(
-      ...buildCommittedFilesList(
-        await git([
+    paths.push(
+      ...changed(
+        await records([
           'diff',
           ...renames,
           '--end-of-options',
           `${mergeBase}..HEAD`,
         ]),
-        '',
       ),
     );
-  return new Set(files.map((file) => file.path));
+  // A name holding U+FFFD may be another, undecodable name: never listed.
+  return {
+    paths: new Set(
+      paths.filter((path) => path !== '' && !path.includes('\uFFFD')),
+    ),
+    deleted: new Set([...deleted].filter((path) => !present.has(path))),
+  };
+}
+
+/**
+ * Whether every name on `filePath` is on disk exactly as spelled, with no
+ * case or normalization folding, and names the pinned entry (CAN-8867).
+ */
+export async function namedExactlyOnDisk(
+  repoPath: string,
+  filePath: string,
+  pin: { dev: number; ino: number },
+): Promise<boolean> {
+  let dir = repoPath;
+  for (const name of filePath.split('/')) {
+    if (!(await readdir(dir)).includes(name)) return false;
+    dir = join(dir, name);
+  }
+  // The exact name must still be the pinned file, not one swapped in for the
+  // check (#11821 review 2).
+  const entry = await lstat(dir);
+  return entry.dev === pin.dev && entry.ino === pin.ino;
 }
 
 export async function getCommittedFilesList(
@@ -4867,6 +5076,40 @@ export function gitChangeSetReads(
         signal,
       }),
     estimateUntracked: (paths) => estimateUntrackedChanges(repoPath, paths),
+  };
+}
+
+/**
+ * Host reads for the review fingerprint (CAN-8939): the argv the daemon runs
+ * too, with the same 8 MiB limit. A read Git refuses answers null, as Electron
+ * main always answered it. With `refuseIncompletePatch`, as core.review.get
+ * reads, a patch Git couldn't produce, such as an incomplete fetch of a
+ * partial clone's objects, is refused instead; a patch over the limit still
+ * answers null.
+ */
+export function gitReviewFingerprintReads({
+  refuseIncompletePatch = false,
+}: { refuseIncompletePatch?: boolean } = {}): ReviewFingerprintReader {
+  return {
+    run: async (read, repoPath) => {
+      try {
+        return await runGit(gitReviewFingerprintReadArgs(read), repoPath, {
+          preserveWhitespace: true,
+          maxBuffer: REVIEW_PATCH_MAX_BYTES,
+        });
+      } catch (error) {
+        const overLimit =
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (!refuseIncompletePatch || read.kind !== 'review-patch' || overLimit)
+          return null;
+        throw new ReviewFingerprintUnavailableError(error);
+      }
+    },
+    defaultBranch: (repoPath) =>
+      getRemoteDefaultBranch(repoPath).catch(() => null),
   };
 }
 
@@ -5921,6 +6164,7 @@ export async function getFileDiffBetweenTrees(
   filePath: string,
   startTree: string,
   endTree: string,
+  options?: { disableReplaceObjects?: boolean },
 ): Promise<FileDiffContent> {
   return getFileDiffBetweenTreesWithPaths(
     repoPath,
@@ -5928,6 +6172,7 @@ export async function getFileDiffBetweenTrees(
     filePath,
     startTree,
     endTree,
+    options,
   );
 }
 

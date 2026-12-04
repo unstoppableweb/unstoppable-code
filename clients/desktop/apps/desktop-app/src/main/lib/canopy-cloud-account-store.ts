@@ -884,6 +884,35 @@ export async function withOrganizationAccessLoss<T>(
   });
 }
 
+/**
+ * Runs `operation` holding the account transition fence, while `accepts`
+ * the signed-in account and its credential as read under that fence:
+ * sign-out, refresh and credential replacement wait for it, so nothing it
+ * writes outlives the credential it was authorized by (CAN-8460 Use here).
+ * Resolves undefined, running nothing, when none is signed in or `accepts`
+ * refuses. Like {@link withOrganizationAccessLoss}, it is for workspace
+ * writers, which never take the account lock.
+ */
+export async function withSignedInCanopyCloudAccount<T>(
+  accepts: (signedIn: {
+    readonly accountId: string;
+    readonly apiKey: string;
+  }) => boolean,
+  operation: () => Promise<T>,
+): Promise<T | undefined> {
+  return withAccountSaveLock(async () => {
+    const entry = await loadCanopyCloudAccountForGuard();
+    const accountId = entry?.account?.id;
+    if (
+      !entry?.apiKey.trim() ||
+      accountId === undefined ||
+      !accepts({ accountId, apiKey: entry.apiKey })
+    )
+      return undefined;
+    return operation();
+  });
+}
+
 /** Acknowledge only this durable handoff; never replace a newer refresh. */
 export async function completeOrganizationAccessLoss(
   record: OrganizationAccessLossRecord,

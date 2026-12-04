@@ -1,4 +1,7 @@
-import { MESSAGE_NO_LONGER_EDITABLE_NOTICE } from '@canopy/ui-shared/components';
+import {
+  InputDeliveryRefusal,
+  MESSAGE_NO_LONGER_EDITABLE_NOTICE,
+} from '@canopy/ui-shared/components';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { extractIpcErrorMessage } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
@@ -6,6 +9,7 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
+import { resolveIpcAppError } from '@/lib/ipc-app-error';
 import { getWorktreeChatContext } from '../context';
 import { activeChatSelection } from '../active-chat-selection';
 import { getChatToastAttribution } from '../notifications';
@@ -226,6 +230,9 @@ export async function runPairedQueueAction(
   chatId: string,
   action: PairedQueueAction,
   rejectRefusal = false,
+  // An unconfirmed change rejects too, after its notice: a delivery row's
+  // Edit opens the row here only once that computer applied it (CAN-8532).
+  rejectUnconfirmed = false,
 ): Promise<void> {
   const fence = mintFenceTokenFor(sel.projectId);
   try {
@@ -237,8 +244,27 @@ export async function runPairedQueueAction(
     const timeouts = await import('../paired-call-timeout');
     if (fence !== undefined && timeouts.isPairedCallTimeout(error)) {
       await timeouts.showUnconfirmedPairedChange(fence, { ...sel, chatId });
+      if (rejectUnconfirmed) {
+        const message =
+          "That computer didn't confirm the change. Review the message's status.";
+        // A delivery row's editor waits for the outcome (CAN-8838).
+        throw action.kind === 'delivery'
+          ? new InputDeliveryRefusal(message, 'unconfirmed')
+          : new Error(message);
+      }
       return;
     }
+    // A delivery row's stale refusal arrives as its code (CAN-8365); the row
+    // lets only that move its base (CAN-8838). Best effort: a miss keeps the
+    // base, so a retry is refused again rather than overwriting.
+    if (
+      rejectRefusal &&
+      action.kind === 'delivery' &&
+      error instanceof Error &&
+      resolveIpcAppError(error)?.code === 'external.state_changed'
+    )
+      // Read as this computer's own refusal reads, without the IPC wrapper.
+      throw new InputDeliveryRefusal(extractIpcErrorMessage(error), 'stale');
     if (rejectRefusal) throw error;
     if (fence === undefined || (await timeouts.pairedNoticeFenceHolds(fence))) {
       const { meta, onClick } = getChatToastAttribution({ ...sel, chatId });

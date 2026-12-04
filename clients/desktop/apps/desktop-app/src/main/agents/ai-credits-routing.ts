@@ -984,6 +984,7 @@ export function emitAiCreditsUsageLimitReached(
     ...(typeof resetsAt === 'number' && Number.isFinite(resetsAt)
       ? { resetsAt }
       : {}),
+    detectedAt: Date.now(),
   };
   return emit(event);
 }

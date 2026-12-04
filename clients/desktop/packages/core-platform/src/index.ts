@@ -13,6 +13,7 @@ export {
 export {
   createOwnedChildServices,
   loadFolderEntryCommit,
+  loadSocketPeer,
   OWNED_CHILD_FILE,
   OwnedChildError,
   type FolderCommitEntry,
@@ -21,6 +22,7 @@ export {
   type OwnedChildErrorCode,
   type OwnedChildLaunch,
   type OwnedChildServices,
+  type SocketPeer,
 } from './supervision/owned-child';
 export {
   createProcessTableReader,

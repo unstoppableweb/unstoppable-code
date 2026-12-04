@@ -23,13 +23,17 @@ export interface InstalledItemFile {
  * (`'default'`, a user's own Cowork folder, CAN-4735). Whether a user may edit
  * a file is the item store's check, not this one's. `onLanded` runs as soon
  * as the file is in place, before the flush that can still fail, with the
- * installed file's identity, size and modification time.
+ * installed file's identity, size and modification time. `beforeRename`
+ * runs after the sibling is synced and before every rename attempt, with the
+ * target as it was when the install began (null if missing); if it throws,
+ * nothing is installed and the sibling is removed.
  */
 export async function installItemFile(
   target: string,
   data: string,
   newFile: 'private' | 'default' = 'private',
   onLanded?: (installed: InstalledItemFile) => void,
+  beforeRename?: (replaced: Stats | null) => Promise<void>,
 ): Promise<void> {
   const temp = join(dirname(target), `.${randomUUID()}.write-tmp`);
   // The rename replaces the target's inode, so a replaced file's mode and
@@ -58,7 +62,14 @@ export async function installItemFile(
     } finally {
       await handle.close();
     }
-    await renameWithRetry(temp, target);
+    await beforeRename?.(replaced);
+    await renameWithRetry(
+      temp,
+      target,
+      beforeRename && {
+        beforeRetry: (): Promise<void> => beforeRename(replaced),
+      },
+    );
     onLanded?.({
       dev: installed.dev,
       ino: installed.ino,

@@ -10,6 +10,10 @@ import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
 import { readClaudeDisabledInstalledPlugins } from '../plugins/claude-enabled-plugins';
 import { listCodexPlugins } from '../plugins/codex-marketplace-service';
 import { withOptionalCodex } from '../codex/codex-executable-availability';
+import {
+  hasTrackedCodexLoadError,
+  trackedCodexMarketplaces,
+} from './codex-load-errors';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -65,7 +69,12 @@ export async function readInstalledItemPolicy(
       ? await withOptionalCodex(listCodexPlugins)
       : null;
   if (codex) {
-    if (codex.marketplaceLoadErrors.length)
+    if (
+      hasTrackedCodexLoadError(
+        codex.marketplaceLoadErrors,
+        trackedCodexMarketplaces(codexMarketplaces, codex.marketplaces),
+      )
+    )
       throw new Error('Codex installed plugin state is unavailable.');
     for (const marketplace of codexMarketplaces) {
       const provider = marketplace.providerStatus.codex;

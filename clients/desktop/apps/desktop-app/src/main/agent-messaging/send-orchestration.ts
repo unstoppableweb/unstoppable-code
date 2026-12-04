@@ -17,7 +17,6 @@ import {
   type ChatSendTurnOverride,
 } from '@canopy/desktop-shared/types';
 import {
-  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -1066,13 +1065,10 @@ async function resolveBotTarget(
   await admitBotEffect(targetAdmission, () => undefined);
   const knownTask = (taskId: string): boolean =>
     isBotPrimaryScopeTask(bot.botId, taskId) || taskIds.has(taskId);
-  // Home takes a send only for the Bot's current Primary (BOTS-20 slice 3),
-  // never another chat left there, before anything is written.
-  if (
-    !knownTask(action.taskId) ||
-    !knownTask(address.taskId) ||
-    (address.taskId === BOT_PRIMARY_SCOPE_ID && resolved.kind !== 'primary')
-  )
+  // Home takes a send for the Bot's current Primary and the chat tabs a
+  // person added beside it (owner decision 2026-12-03); the tab must be
+  // live below, before anything is written.
+  if (!knownTask(action.taskId) || !knownTask(address.taskId))
     throw new AuthorizedChatNotFoundError('The target chat is not available.');
   const { readTaskRuntimeSnapshot } =
     await import('../project-discovery/runtime-state');

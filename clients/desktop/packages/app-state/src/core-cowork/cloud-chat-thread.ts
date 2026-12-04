@@ -441,6 +441,112 @@ function servedArtifactParts(value: unknown): RemoteControlChatPart[] {
     : [];
 }
 
+/**
+ * A cloud chat's transcript rows as its thread shows them (CAN-6116): each
+ * reply split into its steps, the web core's artifact parts where REST puts
+ * them, a prompt's attachments and cancellation, a turn's end reason. Pure,
+ * so an unbound chat's older page projects as a bound thread's does
+ * (CAN-6924); `rowOf` names the row a reply step belongs to.
+ */
+export function projectCloudChatTranscript({
+  chatKey,
+  messages: raw,
+  tasks,
+  project,
+}: {
+  readonly chatKey: string;
+  readonly messages: readonly unknown[];
+  readonly tasks: readonly AgentTaskRow[];
+  readonly project: ProjectCloudChatMessages;
+}): {
+  messages: RemoteControlChatMessage[];
+  rowOf: (id: string) => string;
+} {
+  // A prompt's attachments, as the web core serves them (CAN-6116).
+  const attachments = new Map(
+    raw.flatMap((each) => {
+      const id = messageId(each);
+      const read = isRecord(each)
+        ? readRemoteControlChatMessageAttachments(each.attachments)
+        : undefined;
+      return id === null || read === undefined ? [] : [[id, read] as const];
+    }),
+  );
+  // A prompt the web core marks cancelled reads as REST's does (CAN-6092).
+  const cancelled = new Set(
+    raw.flatMap((each) =>
+      isRecord(each) && each.cancelled === true ? (messageId(each) ?? []) : [],
+    ),
+  );
+  // A reply step shares its row's revision, so every change moves it on.
+  const stepRows = new Map<string, string>();
+  const rowOf = (id: string): string => stepRows.get(id) ?? id;
+  // A reply's artifacts sit where REST puts them: a deliverable's card on
+  // its last step, the others before its first step's parts.
+  const artifacts = new Map<
+    string,
+    { before: RemoteControlChatPart[]; after: RemoteControlChatPart[] }
+  >();
+  const place = (
+    id: string | null,
+    key: 'before' | 'after',
+    parts: RemoteControlChatPart[],
+  ): void => {
+    if (id === null || parts.length === 0) return;
+    const entry = artifacts.get(id) ?? { before: [], after: [] };
+    entry[key].push(...parts);
+    artifacts.set(id, entry);
+  };
+  // The web core's transcript order is authoritative; keep it in the store.
+  const messages = project({
+    chatKey,
+    messages: raw.flatMap((each) => {
+      const steps = replySteps(each);
+      const row = messageId(each);
+      for (const step of steps.slice(1)) {
+        const id = messageId(step);
+        if (row !== null && id !== null) stepRows.set(id, row);
+      }
+      const served = isRecord(each) ? servedArtifactParts(each.parts) : [];
+      const isDeliverable = (part: RemoteControlChatPart): boolean =>
+        isRecord(part.data) && 'deliverable' in part.data;
+      place(
+        row,
+        'before',
+        served.filter((part) => !isDeliverable(part)),
+      );
+      place(
+        messageId(steps[steps.length - 1]),
+        'after',
+        served.filter(isDeliverable),
+      );
+      return steps;
+    }),
+    tasks,
+  }).map((projected) => {
+    const shown = withTimerEndReason(projected);
+    const served = artifacts.get(shown.messageId);
+    const ended =
+      served === undefined
+        ? shown
+        : {
+            ...shown,
+            parts: [...served.before, ...(shown.parts ?? []), ...served.after],
+          };
+    const files = attachments.get(ended.messageId);
+    return files === undefined && !cancelled.has(ended.messageId)
+      ? ended
+      : {
+          ...ended,
+          ...(cancelled.has(ended.messageId)
+            ? { status: 'cancelled' as const }
+            : {}),
+          ...(files === undefined ? {} : { attachments: files }),
+        };
+  });
+  return { messages, rowOf };
+}
+
 export class CloudChatSendRejectedError extends Error {
   constructor(message: string) {
     super(message);
@@ -965,94 +1071,14 @@ export function bindCloudChatThread(
       for (const listener of runningListeners) listener();
     }
     reportSession();
-    // A prompt's attachments, as the web core serves them (CAN-6116).
-    const attachments = new Map(
-      raw.flatMap((each) => {
-        const id = messageId(each);
-        const read = isRecord(each)
-          ? readRemoteControlChatMessageAttachments(each.attachments)
-          : undefined;
-        return id === null || read === undefined ? [] : [[id, read] as const];
-      }),
-    );
-    // A prompt the web core marks cancelled reads as REST's does (CAN-6092).
-    const cancelled = new Set(
-      raw.flatMap((each) =>
-        isRecord(each) && each.cancelled === true
-          ? (messageId(each) ?? [])
-          : [],
-      ),
-    );
-    // A reply step shares its row's revision, so every change moves it on.
-    const stepRows = new Map<string, string>();
-    const rowOf = (id: string): string => stepRows.get(id) ?? id;
-    // A reply's artifacts sit where REST puts them: a deliverable's card on
-    // its last step, the others before its first step's parts.
-    const artifacts = new Map<
-      string,
-      { before: RemoteControlChatPart[]; after: RemoteControlChatPart[] }
-    >();
-    const place = (
-      id: string | null,
-      key: 'before' | 'after',
-      parts: RemoteControlChatPart[],
-    ): void => {
-      if (id === null || parts.length === 0) return;
-      const entry = artifacts.get(id) ?? { before: [], after: [] };
-      entry[key].push(...parts);
-      artifacts.set(id, entry);
-    };
-    // The web core's transcript order is authoritative; keep it in the store.
-    const projected = project({
+    const { messages: rows, rowOf } = projectCloudChatTranscript({
       chatKey: target.key,
-      messages: raw.flatMap((each) => {
-        const steps = replySteps(each);
-        const row = messageId(each);
-        for (const step of steps.slice(1)) {
-          const id = messageId(step);
-          if (row !== null && id !== null) stepRows.set(id, row);
-        }
-        const served = isRecord(each) ? servedArtifactParts(each.parts) : [];
-        const isDeliverable = (part: RemoteControlChatPart): boolean =>
-          isRecord(part.data) && 'deliverable' in part.data;
-        place(
-          row,
-          'before',
-          served.filter((part) => !isDeliverable(part)),
-        );
-        place(
-          messageId(steps[steps.length - 1]),
-          'after',
-          served.filter(isDeliverable),
-        );
-        return steps;
-      }),
+      messages: raw,
       tasks: agentTasks,
-    }).map((projected, presentationOrder) => {
-      const shown = withAutoRouting(withTimerEndReason(projected));
-      const served = artifacts.get(shown.messageId);
-      const ended =
-        served === undefined
-          ? shown
-          : {
-              ...shown,
-              parts: [
-                ...served.before,
-                ...(shown.parts ?? []),
-                ...served.after,
-              ],
-            };
-      const files = attachments.get(ended.messageId);
-      const message =
-        files === undefined && !cancelled.has(ended.messageId)
-          ? ended
-          : {
-              ...ended,
-              ...(cancelled.has(ended.messageId)
-                ? { status: 'cancelled' as const }
-                : {}),
-              ...(files === undefined ? {} : { attachments: files }),
-            };
+      project,
+    });
+    const projected = rows.map((row, presentationOrder) => {
+      const message = withAutoRouting(row);
       noteAgentCards(message, rowOf(message.messageId));
       const revision = revisions.get(rowOf(message.messageId));
       return revision === undefined
@@ -1096,7 +1122,9 @@ export function bindCloudChatThread(
       projected.some((each) => each.messageId === message.messageId) ||
       hasAuthoritativeMatch(projected, message);
     const heldBefore = heldSends.length;
-    if (claim !== undefined && !claimed) {
+    // A host-owned thread takes the transcript only once its first read
+    // landed: until then the host's rows stay (CAN-6924).
+    if (claim !== undefined && !claimed && newestReads > 0) {
       claimed = true;
       const newest = Math.max(0, ...projected.map((each) => each.createdAtMs));
       heldSends = (
@@ -1126,18 +1154,19 @@ export function bindCloudChatThread(
             !hasAuthoritativeMatch(projected, message),
         )
       : [];
-    chatStore
-      .getState()
-      .hydrate(
-        target.key,
-        [...projected, ...provisional, ...pending, ...heldSends],
-        {
-          replaceMessages: replaceMessages || dropped || heldDropped,
-          ...(claim === undefined
-            ? { queuedMessages: queuedMessages(), ...statusOptions() }
-            : { transcriptOwner: claim }),
-        },
-      );
+    if (claim === undefined || claimed)
+      chatStore
+        .getState()
+        .hydrate(
+          target.key,
+          [...projected, ...provisional, ...pending, ...heldSends],
+          {
+            replaceMessages: replaceMessages || dropped || heldDropped,
+            ...(claim === undefined
+              ? { queuedMessages: queuedMessages(), ...statusOptions() }
+              : { transcriptOwner: claim }),
+          },
+        );
     // After the messages, so a send they reconciled no longer holds the turn.
     if (claim !== undefined) {
       const turn = hostRuntime();

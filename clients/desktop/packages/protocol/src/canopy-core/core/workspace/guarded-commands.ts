@@ -191,6 +191,32 @@ export type CoreWorkspacePluginSelections = z.output<
   typeof CoreWorkspacePluginSelectionsSchema
 >;
 
+// A connector id as saved selections keep it: they trim ids, so one with
+// outer whitespace would miss the stored ref it names.
+export const CoreWorkspaceMcpRefIdSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^\S(?:[\s\S]*\S)?$/);
+
+export const CoreWorkspaceMcpAccountRefSchema = z.strictObject({
+  // Saved selections drop a server id that is a path segment, and resolve
+  // a legacy `account:` alias to another id the guard wouldn't match.
+  serverId: CoreWorkspaceMcpRefIdSchema.regex(/^[^/\\\0]*$/)
+    .refine((id) => id !== '.' && id !== '..')
+    .refine((id) => !id.startsWith('account:')),
+  configId: CoreWorkspaceMcpRefIdSchema,
+});
+
+/**
+ * The schema revision a core advertises for `core.workspace.plugins.update`
+ * when it serves the guarded `addMcpAccount` change for its workspaces
+ * (CAN-8460). The request and result are unchanged; a client offers Use here
+ * only where the core advertises it, so an older core keeps the account
+ * opening instead of refusing the add.
+ */
+export const CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION = 2;
+
 export const CoreWorkspacePluginsUpdateParamsSchema = z.strictObject({
   workspaceId: slug,
   expectedRevision: revision.optional(),
@@ -225,6 +251,29 @@ export const CoreWorkspacePluginsUpdateParamsSchema = z.strictObject({
       optOutKeys: z.array(z.string()),
       clearOptOutKeys: z.array(z.string()),
     }),
+    // Adds one of the person's own accounts of a connector to the defaults
+    // and drops their other accounts of it (CAN-6229), never an
+    // organization's connection. With `onlyIfNoneSelected`, a workspace whose
+    // defaults already pick one of their accounts of the server is skipped,
+    // checked inside the write (CAN-8460). Desktop serves it; the web core
+    // answers it as unsupported until cloud workspaces take it.
+    z.strictObject({
+      kind: z.literal('addMcpAccount'),
+      ref: CoreWorkspaceMcpAccountRefSchema,
+      replaceConfigIds: z.array(CoreWorkspaceMcpRefIdSchema).max(64),
+      onlyIfNoneSelected: z.boolean(),
+      // The owner the caller read the recommendation for: a workspace bound
+      // to another owner since is skipped, checked inside the write. A
+      // tracked organization project names its project; a cloud workspace,
+      // owned by the organization without being one of its projects, names
+      // the organization only.
+      expectedOwner: z
+        .strictObject({
+          organizationId: z.string().min(1).max(256).regex(/\S/),
+          projectId: z.string().min(1).max(256).regex(/\S/).optional(),
+        })
+        .optional(),
+    }),
   ]),
   _meta: keyedMeta,
 });
@@ -237,6 +286,13 @@ export const CoreWorkspacePluginsUpdateResultSchema = openResult({
   written: z.boolean(),
   defaultPluginSelections: CoreWorkspacePluginSelectionsSchema.optional(),
   recommendedPluginOptOutKeys: z.array(z.string()).optional(),
+  // An `addMcpAccount` found an account of the server already selected
+  // (with `onlyIfNoneSelected`)
+  // or a workspace no longer bound to `expectedOwner`, and wrote nothing.
+  // or an older account choice it couldn't resolve (`unresolvedSelection`).
+  skipped: z
+    .enum(['alreadySelected', 'ownerChanged', 'unresolvedSelection'])
+    .optional(),
   // A cloud save's retried host-port sync failed (CAN-6114); desktop never sets it.
   warnings: z.array(z.string()).optional(),
 });

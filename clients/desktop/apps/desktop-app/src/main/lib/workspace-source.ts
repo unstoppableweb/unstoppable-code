@@ -4,6 +4,7 @@ import type {
   WorkspaceRepoData,
   WorkspaceSettingsDataResponse,
 } from '@canopy/desktop-shared/types';
+import { overlaySourceRepos } from '@canopy/core-runtime/node/workspace/source-overlay';
 import { readCanopyJson, hasManifestRepos } from './canopy-json';
 import { computeWorkspaceDriftIssues } from './workspace-drift';
 import { getWorkspaceWorktreeRootRepoDir } from './paths';
@@ -86,49 +87,11 @@ export async function readEffectiveWorkspaceConfig(
     };
   }
 
-  const localRepoById = new Map(
-    localConfig.repos.map((repo) => [repo.id, repo]),
-  );
-  const manifestRepoIds = new Set<string>();
-  const suppressedRepoIds = new Set(localConfig.suppressedRepoIds ?? []);
-  const effectiveRepos: WorkspaceRepoData[] = [];
-  const suppressedManifestRepos: CanopyJsonRepoEntry[] = [];
-  const unresolvedManifestRepoIds: string[] = [];
-
-  for (const manifestRepo of manifest.repos ?? []) {
-    manifestRepoIds.add(manifestRepo.id);
-    if (suppressedRepoIds.has(manifestRepo.id)) {
-      suppressedManifestRepos.push(manifestRepo);
-      continue;
-    }
-
-    const localRepo = localRepoById.get(manifestRepo.id);
-    if (!localRepo) {
-      unresolvedManifestRepoIds.push(manifestRepo.id);
-      continue;
-    }
-
-    effectiveRepos.push({
-      id: manifestRepo.id,
-      name: localRepo.name,
-      repoPath: localRepo.repoPath,
-      source: 'manifest',
-      manifestUrl: manifestRepo.url,
-      scripts: localRepo.scripts,
-      hooks: localRepo.hooks,
-    });
-  }
-
-  for (const localRepo of localConfig.repos) {
-    if (manifestRepoIds.has(localRepo.id)) {
-      continue;
-    }
-
-    effectiveRepos.push({
-      ...localRepo,
-      source: 'local',
-    });
-  }
+  const {
+    repos: effectiveRepos,
+    suppressedManifestRepos,
+    unresolvedManifestRepoIds,
+  } = overlaySourceRepos(localConfig, manifest);
 
   return {
     sourceRepoPath: localConfig.sourceRepoPath,

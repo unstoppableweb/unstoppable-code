@@ -1,4 +1,3 @@
-import { isDeviceId } from '@canopy/protocol/device-relay';
 import {
   app,
   net,
@@ -7,6 +6,10 @@ import {
   type Session,
   type WebContents,
 } from 'electron';
+import {
+  previewCertificateVerdict,
+  previewPartitionName,
+} from './preview-certificates';
 import { PREVIEW_WARM_UP_URL } from './preview-proxy';
 import { allowPreviewRequest } from './request-origin';
 
@@ -29,12 +32,16 @@ import { allowPreviewRequest } from './request-origin';
  * - Every web contents on the partition limits WebRTC to proxied traffic
  *   (`disable_non_proxied_udp`), so a page can't send UDP around the proxy.
  *
+ * - Its certificate check trusts exactly the certificates it was made
+ *   trusting (CAN-8745; `previewCertificateVerdict`), fixed for its life:
+ *   Electron caches every verdict per partition, so a person's grant makes
+ *   the next generation instead.
+ *
  * A closed partition refuses every request until it is prepared again, so
  * nothing in it goes direct or reaches whatever later listens on the old
- * proxy's port.
+ * proxy's port. A retired one, replaced by a later generation, refuses
+ * every request for good.
  */
-
-const PARTITION_PREFIX = 'canopy-browser-remote-';
 
 /** What the partition needs from its proxy. */
 export interface PreviewProxyEndpoint {
@@ -44,13 +51,14 @@ export interface PreviewProxyEndpoint {
 
 /** Open partitions by name, for the login and web contents hooks. */
 const open = new Map<string, PreviewPartition>();
+/**
+ * Challenges already answered. A tab's own `login` handler and the app's
+ * both see each challenge; only the first answers it.
+ */
+const answered = new WeakSet<(username?: string, password?: string) => void>();
+/** Sessions whose downloads are already refused. */
+const downloadsRefused = new WeakSet<Session>();
 let hooksInstalled = false;
-
-/** The partition name of one paired computer's preview tabs. */
-export function previewPartitionName(deviceId: string): string {
-  if (!isDeviceId(deviceId)) throw new Error('Invalid device ID.');
-  return `${PARTITION_PREFIX}${deviceId}`;
-}
 
 function partitionOf(session: Session): PreviewPartition | null {
   for (const partition of open.values())
@@ -72,6 +80,8 @@ export function answerPreviewProxyLogin(
   if (!authInfo.isProxy || contents === null) return false;
   const partition = partitionOf(contents.session);
   if (!partition) return false;
+  if (answered.has(callback)) return true;
+  answered.add(callback);
   const { username, password } = partition.credentials;
   callback(username, password);
   return true;
@@ -90,7 +100,17 @@ function installHooks(): void {
   });
 }
 
+/** Which generation a partition is, and the certificates it trusts. */
+export interface PreviewPartitionTrust {
+  generation: number;
+  /** `certificateTrustKey`s; copied, so a later grant can't change it. */
+  trusted: readonly string[];
+}
+
 export class PreviewPartition {
+  /** Replaced by a later generation: it refuses every request for good. */
+  private retired = false;
+
   private constructor(
     readonly name: string,
     readonly session: Session,
@@ -109,9 +129,10 @@ export class PreviewPartition {
   static async prepare(
     deviceId: string,
     endpoint: PreviewProxyEndpoint,
+    trust: PreviewPartitionTrust,
   ): Promise<PreviewPartition> {
     installHooks();
-    const name = previewPartitionName(deviceId);
+    const name = previewPartitionName(deviceId, trust.generation);
     const session = electronSession.fromPartition(name);
     const partition = new PreviewPartition(name, session, endpoint);
     open.set(name, partition);
@@ -122,8 +143,18 @@ export class PreviewPartition {
         decide(false),
       );
       session.setPermissionCheckHandler(() => false);
+      // Nothing a paired computer's servers send is saved on this computer.
+      if (!downloadsRefused.has(session)) {
+        downloadsRefused.add(session);
+        session.on('will-download', (event) => event.preventDefault());
+      }
+      // A retired generation refuses first, whatever its tabs ask.
       session.webRequest.onBeforeRequest((details, respond) => {
-        respond({ cancel: !allowPreviewRequest(details) });
+        respond({ cancel: partition.retired || !allowPreviewRequest(details) });
+      });
+      const trusted: ReadonlySet<string> = new Set(trust.trusted);
+      session.setCertificateVerifyProc((request, verdict) => {
+        verdict(previewCertificateVerdict(request, trusted, Date.now()));
       });
       await session.setProxy({
         mode: 'fixed_servers',
@@ -170,6 +201,15 @@ export class PreviewPartition {
       request.on('error', reject);
       request.end();
     });
+  }
+
+  /**
+   * Retires the partition when a later generation replaces it: every request
+   * it is asked for is refused from now on, and its connections close.
+   */
+  async retire(): Promise<void> {
+    this.retired = true;
+    await this.close();
   }
 
   /** Drops the partition's connections and credential. */

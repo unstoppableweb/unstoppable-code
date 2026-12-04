@@ -48,12 +48,23 @@ export interface CanopyByteChannel {
   close(error?: CanopyErrorPayload): void;
 }
 
+/** The kernel's credentials for a local socket's connecting peer (CAN-6986). */
+export interface CanopyConnectionPeer {
+  readonly uid: number;
+  readonly pid: number;
+}
+
 /**
  * One authenticated, multiplexed control connection (ADR 2). Every binding
  * (in-memory, Unix socket, named pipe) exposes this shape after its handshake.
  */
 export interface CanopyFramedConnection {
   readonly connectionId: string;
+  /**
+   * Server ends of local sockets whose host read them: the kernel's peer
+   * credentials (CAN-6986). Null when the read failed; absent elsewhere.
+   */
+  readonly peer?: CanopyConnectionPeer | null;
   /** Aborts when the connection closes; the reason's `payload` is the typed error. */
   readonly signal: AbortSignal;
   /**

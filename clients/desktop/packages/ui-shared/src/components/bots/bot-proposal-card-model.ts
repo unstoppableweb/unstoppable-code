@@ -1,4 +1,5 @@
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import { firstMarkdownLine } from '../../lib/markdown-plain-text';
 
 /**
  * What the Bot proposal card shows (CAN-8133), derived only from the
@@ -46,8 +47,8 @@ export interface BotProposalCardSource {
   readonly acceptInterrupted: boolean;
   readonly refusal: BotProposalCardRefusal | null;
   /**
-   * CAN-8702: applied at once because the person chose not to be asked
-   * again about this Bot's pin and sidebar changes.
+   * CAN-8702, CAN-8925: applied at once because the person chose not to be
+   * asked again about this kind of change to this Bot.
    */
   readonly appliedWithoutAsking?: boolean;
   /**
@@ -65,7 +66,16 @@ export interface BotProposalCardLocal {
   readonly dontAskAgain?: boolean;
 }
 
-/** The "Don't ask again" checkbox of a pins and sidebar card (CAN-8702). */
+/**
+ * The kinds of change "Don't ask again" covers, per Bot (CAN-8702,
+ * CAN-8925); mirrors the desktop's `BotProposalStandingScope`.
+ */
+export type BotProposalCardStandingScope =
+  | 'placement'
+  | 'instructions'
+  | 'details';
+
+/** The "Don't ask again" checkbox of a card (CAN-8702, CAN-8925). */
 export interface BotProposalCardDontAskAgain {
   readonly label: string;
   readonly checked: boolean;
@@ -83,9 +93,22 @@ export type BotProposalCardPhase =
   | 'outcome_unknown'
   | 'unavailable';
 
+/**
+ * Long text a card shows as one plain line (CAN-8925); the preview button
+ * opens it in full, rendered as markdown.
+ */
+export interface BotProposalCardPreview {
+  /** The icon button's accessible name, such as "Preview instructions". */
+  readonly buttonLabel: string;
+  readonly markdown: string;
+}
+
 export interface BotProposalCardRow {
   readonly label: string;
+  /** One line of plain text; the card truncates it with an ellipsis. */
   readonly value: string;
+  /** Present when the line leaves text out. */
+  readonly preview?: BotProposalCardPreview;
 }
 
 export interface BotProposalCardAction {
@@ -97,6 +120,11 @@ export interface BotProposalCardAction {
 
 export interface BotProposalCardModel {
   readonly phase: BotProposalCardPhase;
+  /**
+   * `note`: one compact line for a proposal applied without asking
+   * (CAN-8925), "Applied: instructions for Docs"; `card` otherwise.
+   */
+  readonly variant: 'card' | 'note';
   readonly title: string;
   readonly glyph: BotGlyph | null;
   readonly rows: readonly BotProposalCardRow[];
@@ -106,15 +134,22 @@ export interface BotProposalCardModel {
    * labelled Description row.
    */
   readonly summary: string | null;
+  /** The full description, when the summary line leaves text out. */
+  readonly summaryPreview: BotProposalCardPreview | null;
+  /**
+   * The note's preview: the first long text of the change, so an applied
+   * instructions change can still be read in full.
+   */
+  readonly notePreview: BotProposalCardPreview | null;
   /** One sentence about the state; null while the proposal waits. */
   readonly message: string | null;
   readonly intent: 'neutral' | 'attention' | 'positive';
   /** Alternatives first, the primary last. Empty once answered. */
   readonly actions: readonly BotProposalCardAction[];
   /**
-   * Shown with Apply on a card that only changes pins or sidebar placement
-   * (CAN-8702); null on every other card, on the default Bot's, and once it
-   * is answered.
+   * Shown with Apply on a card whose change has one standing scope (CAN-8702,
+   * CAN-8925); null on a new Bot's card, on a change mixing scopes, on the
+   * default Bot's, and once it is answered.
    */
   readonly dontAskAgain: BotProposalCardDontAskAgain | null;
 }
@@ -129,16 +164,25 @@ export const BOT_PROPOSAL_CARD_LABELS = {
   tryingAgain: 'Trying again…',
   // CAN-8702: Sergii's wording on the ticket.
   dontAskAgain: "Don't ask again for pin and sidebar changes",
-  appliedWithoutAsking:
-    'Changes applied without asking. You can turn this off in Bot settings.',
+  // CAN-8925: one checkbox per kind, worded like the CAN-8702 one.
+  dontAskAgainInstructions: "Don't ask again for instruction changes",
+  dontAskAgainDetails:
+    "Don't ask again for name, description and avatar changes",
+  appliedPrefix: 'Applied: ',
   placementChangedMeanwhile:
     'This Bot changed while the changes were being applied. Apply them again.',
 } as const;
 
+const DONT_ASK_AGAIN_LABELS: Record<BotProposalCardStandingScope, string> = {
+  placement: BOT_PROPOSAL_CARD_LABELS.dontAskAgain,
+  instructions: BOT_PROPOSAL_CARD_LABELS.dontAskAgainInstructions,
+  details: BOT_PROPOSAL_CARD_LABELS.dontAskAgainDetails,
+};
+
 /**
  * Whether a card only changes an existing Bot's pins or sidebar placement
- * (CAN-8702): it applies over the Bot as it is now and offers "Don't ask
- * again". A new name, description or avatar keeps the usual card.
+ * (CAN-8702): it applies over the Bot as it is now, so a Bot changed during
+ * Apply can take Apply again.
  */
 export function isBotProposalCardPlacementOnly(
   source: BotProposalCardSource,
@@ -153,6 +197,30 @@ export function isBotProposalCardPlacementOnly(
       source.showInSidebar !== undefined ||
       source.pinnedToTop !== undefined)
   );
+}
+
+/**
+ * The kind of change a card's "Don't ask again" covers (CAN-8925), by the
+ * same rule as main's `botProposalStandingScope`: an instructions change,
+ * a pins and sidebar change, or a change of only the name, description and
+ * avatar. A new Bot and a mixed change have none.
+ */
+export function botProposalCardStandingScope(
+  source: BotProposalCardSource,
+): BotProposalCardStandingScope | null {
+  if (source.kind === 'instructions') return 'instructions';
+  if (source.kind !== 'update') return null;
+  if (isBotProposalCardPlacementOnly(source)) return 'placement';
+  const placementFields =
+    source.pinsAdded.length > 0 ||
+    source.pinsRemoved.length > 0 ||
+    source.showInSidebar !== undefined ||
+    source.pinnedToTop !== undefined;
+  const detailFields =
+    source.name !== undefined ||
+    source.description !== undefined ||
+    source.glyph !== undefined;
+  return detailFields && !placementFields ? 'details' : null;
 }
 
 const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
@@ -174,16 +242,27 @@ const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
 };
 
 /**
- * Longest instructions text a card row shows; the rest is cut with an
- * ellipsis. Bot settings shows the instructions in full.
+ * A plain line longer than this may not fit the card's one line, so it gets
+ * a preview button too.
  */
-export const BOT_PROPOSAL_CARD_TEXT_PREVIEW = 400;
+export const BOT_PROPOSAL_CARD_LINE_CHARS = 80;
 
-function preview(text: string): string {
+/**
+ * Long author-written text as one plain line (CAN-8925): its first line
+ * that shows text, markdown removed. A preview carries the full text when
+ * the line leaves anything out.
+ */
+function longText(
+  label: string,
+  text: string,
+  buttonLabel: string,
+): BotProposalCardRow {
   const trimmed = text.trim();
-  return trimmed.length <= BOT_PROPOSAL_CARD_TEXT_PREVIEW
-    ? trimmed
-    : `${trimmed.slice(0, BOT_PROPOSAL_CARD_TEXT_PREVIEW).trimEnd()}…`;
+  const line = firstMarkdownLine(trimmed);
+  const value = line === '' ? trimmed : line;
+  return value !== trimmed || value.length > BOT_PROPOSAL_CARD_LINE_CHARS
+    ? { label, value, preview: { buttonLabel, markdown: trimmed } }
+    : { label, value };
 }
 
 function instructionRows(
@@ -191,14 +270,22 @@ function instructionRows(
 ): BotProposalCardRow[] {
   switch (edit.op) {
     case 'append':
-      return [{ label: 'Add to instructions', value: preview(edit.text) }];
+      return [
+        longText('Add to instructions', edit.text, 'Preview instructions'),
+      ];
     case 'replace':
       return [
-        { label: 'Replace', value: preview(edit.find) },
-        { label: 'With', value: preview(edit.replaceWith) },
+        longText('Replace', edit.find, 'Preview the text it replaces'),
+        longText('With', edit.replaceWith, 'Preview the new text'),
       ];
     case 'remove':
-      return [{ label: 'Remove from instructions', value: preview(edit.find) }];
+      return [
+        longText(
+          'Remove from instructions',
+          edit.find,
+          'Preview the text it removes',
+        ),
+      ];
   }
 }
 
@@ -229,13 +316,11 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
     result.push({ label: 'New name', value: source.name });
   // A new Bot's description is the card's summary line, not a row.
   if (source.kind === 'update' && source.description !== undefined)
-    result.push({
-      label: 'Description',
-      value:
-        source.description === null || source.description === ''
-          ? 'Remove the description'
-          : source.description,
-    });
+    result.push(
+      source.description === null || source.description.trim() === ''
+        ? { label: 'Description', value: 'Remove the description' }
+        : longText('Description', source.description, 'Preview description'),
+    );
   if (source.kind === 'update' && source.glyph !== undefined)
     result.push({ label: 'Avatar', value: 'New avatar' });
   if (source.pinsAdded.length > 0)
@@ -254,13 +339,11 @@ function rows(source: BotProposalCardSource): BotProposalCardRow[] {
   const sidebar = defaultPlacement ? null : placement(source);
   if (sidebar !== null) result.push({ label: 'Sidebar', value: sidebar });
   if (source.kind === 'create' && source.instructions !== undefined)
-    result.push({
-      label: 'Instructions',
-      value:
-        source.instructions.trim() === ''
-          ? 'No instructions'
-          : preview(source.instructions),
-    });
+    result.push(
+      source.instructions.trim() === ''
+        ? { label: 'Instructions', value: 'No instructions' }
+        : longText('Instructions', source.instructions, 'Preview instructions'),
+    );
   return result;
 }
 
@@ -293,12 +376,13 @@ export function deriveBotProposalCardModel(
   const create = source.kind === 'create';
   const phase = phaseOf(source, local, nowMs);
   const placementOnly = isBotProposalCardPlacementOnly(source);
+  const scope = botProposalCardStandingScope(source);
   const dontAskAgain = (
     disabled: boolean,
   ): BotProposalCardDontAskAgain | null =>
-    placementOnly && source.noStandingChoice !== true
+    scope !== null && source.noStandingChoice !== true
       ? {
-          label: BOT_PROPOSAL_CARD_LABELS.dontAskAgain,
+          label: DONT_ASK_AGAIN_LABELS[scope],
           checked: local.dontAskAgain === true,
           disabled,
         }
@@ -329,17 +413,25 @@ export function deriveBotProposalCardModel(
     disabled,
     busy: false,
   });
+  const cardRows = rows(source);
+  const summaryRow =
+    create &&
+    typeof source.description === 'string' &&
+    source.description.trim() !== ''
+      ? longText('Description', source.description, 'Preview description')
+      : null;
   const base = {
     phase,
+    variant: 'card',
     title,
     glyph: create ? (source.glyph ?? { kind: 'default' }) : null,
-    rows: rows(source),
-    summary:
-      create &&
-      typeof source.description === 'string' &&
-      source.description.trim() !== ''
-        ? source.description.trim()
-        : null,
+    rows: cardRows,
+    summary: summaryRow?.value ?? null,
+    summaryPreview: summaryRow?.preview ?? null,
+    notePreview:
+      cardRows.find((row) => row.preview !== undefined)?.preview ??
+      summaryRow?.preview ??
+      null,
   } as const;
   switch (phase) {
     case 'accepting':
@@ -373,13 +465,20 @@ export function deriveBotProposalCardModel(
         dontAskAgain: dontAskAgain(true),
       };
     case 'accepted':
+      // CAN-8925: applied without asking, it is one compact line.
+      if (!create && source.appliedWithoutAsking === true)
+        return {
+          ...base,
+          variant: 'note',
+          title: `${BOT_PROPOSAL_CARD_LABELS.appliedPrefix}${title.charAt(0).toLowerCase()}${title.slice(1)}`,
+          message: null,
+          intent: 'positive',
+          actions: [],
+          dontAskAgain: null,
+        };
       return {
         ...base,
-        message: create
-          ? 'Bot created.'
-          : source.appliedWithoutAsking === true
-            ? BOT_PROPOSAL_CARD_LABELS.appliedWithoutAsking
-            : 'Changes applied.',
+        message: create ? 'Bot created.' : 'Changes applied.',
         intent: 'positive',
         actions: [],
         dontAskAgain: null,

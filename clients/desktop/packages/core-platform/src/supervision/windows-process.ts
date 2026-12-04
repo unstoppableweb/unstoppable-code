@@ -438,11 +438,19 @@ export function runWindowsProcess(
  */
 function trustedWindowsHelper(
   file: string,
+  _ownedChildPath?: string,
 ): (request: WindowsHelperRequest, signal?: AbortSignal) => Promise<string> {
+  void _ownedChildPath;
   return async (request, signal) => {
     signal?.throwIfAborted();
+    const expectedMachine =
+      process.arch === 'x64'
+        ? 0x8664
+        : process.arch === 'arm64'
+          ? 0xaa64
+          : undefined;
     if (
-      process.arch !== 'x64' ||
+      expectedMachine === undefined ||
       !/^[A-Za-z]:\\/.test(file) ||
       Array.from(file).some((character) => character.charCodeAt(0) < 32) ||
       path.win32.basename(file) !== WINDOWS_PROCESS_FILE
@@ -465,7 +473,7 @@ function trustedWindowsHelper(
           offset > 4096 ||
           (await handle.read(pe, 0, 6, offset)).bytesRead !== 6 ||
           pe.readUInt32LE(0) !== 0x4550 ||
-          pe.readUInt16LE(4) !== 0x8664
+          pe.readUInt16LE(4) !== expectedMachine
         )
           throw failure();
       } finally {
@@ -480,16 +488,18 @@ export function windowsColdObservation(
   file: string,
   mode: 'cold-snapshot' | 'cold-process',
   pid: number,
+  ownedChildPath?: string,
 ): Promise<string> {
   if (!Number.isSafeInteger(pid) || pid < 2 || pid > 2147483647)
     return Promise.reject(refused());
-  return trustedWindowsHelper(file)({ mode, pid });
+  return trustedWindowsHelper(file, ownedChildPath)({ mode, pid });
 }
 
 export function windowsProcessObserver(
   file: string,
+  ownedChildPath?: string,
 ): (pid: number, signal?: AbortSignal) => Promise<string> {
-  const helper = trustedWindowsHelper(file);
+  const helper = trustedWindowsHelper(file, ownedChildPath);
   return (pid, signal) => helper(pid, signal);
 }
 
@@ -501,8 +511,9 @@ export function windowsProcessObserver(
  */
 export function windowsPrincipalObserver(
   file: string,
+  ownedChildPath?: string,
 ): (signal?: AbortSignal) => Promise<string> {
-  const helper = trustedWindowsHelper(file);
+  const helper = trustedWindowsHelper(file, ownedChildPath);
   return (signal) => windowsPrincipal(helper('token-user', signal), signal);
 }
 

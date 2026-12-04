@@ -1169,8 +1169,15 @@ export async function readGitHubPullRequestProjection(
   const key = cacheKey(ref);
   const cached = cache.get(key);
   let view: GitHubPullRequestStatusView | undefined;
-  if (
-    !options.refresh &&
+  if (options.refresh) {
+    // A read already in flight may have started before a write; the refresh
+    // reads from now, and the older read no longer fills the cache.
+    const earlier = inFlight.get(key);
+    if (earlier) {
+      earlier.stale = true;
+      inFlight.delete(key);
+    }
+  } else if (
     cached &&
     detailByView.has(cached.view) &&
     isFresh(cached.viewAtMs, githubPullRequestTtlMs(cached.view), Date.now())
@@ -1434,6 +1441,22 @@ export function seedGitHubPullRequestStatus(
   touch(key, { ...existing, view, viewAtMs: atMs });
 }
 
+const invalidationListeners = new Set<(ref: GitHubPullRequestRef) => void>();
+
+/**
+ * Calls `listener` with each pull request this process drops, so a reader
+ * with its own cache in another process can drop it too. Returns the
+ * unsubscribe.
+ */
+export function onGitHubPullRequestInvalidated(
+  listener: (ref: GitHubPullRequestRef) => void,
+): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
+
 /** Drop a pull request's cached status, and keep an older read from refilling it. */
 export function invalidateGitHubPullRequest(ref: GitHubPullRequestRef): void {
   const key = cacheKey(ref);
@@ -1443,6 +1466,7 @@ export function invalidateGitHubPullRequest(ref: GitHubPullRequestRef): void {
     read.stale = true;
     inFlight.delete(key);
   }
+  for (const listener of invalidationListeners) listener(ref);
 }
 
 const sweptFingerprints = new Map<string, string>();

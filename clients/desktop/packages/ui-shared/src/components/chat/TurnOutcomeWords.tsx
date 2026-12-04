@@ -13,10 +13,13 @@ import {
  */
 export function TurnOutcomeWords({
   outcomes,
+  recoveredFailed,
   leadingSeparator = true,
   entryTestIdPrefix,
 }: {
   outcomes: TurnOutcomeCounts;
+  /** How many of the errors a later call of the same kind recovered. */
+  recoveredFailed?: number;
   /** Start with a `·`, for words that follow other words. */
   leadingSeparator?: boolean;
   /** Tags each count `<prefix>-blocked`, `-failed` or `-interrupted`. */
@@ -40,7 +43,7 @@ export function TurnOutcomeWords({
                 <span aria-hidden="true">·</span>{' '}
               </>
             )}
-            {formatTurnOutcomeLabel(entry.key, entry.count)}
+            {formatTurnOutcomeLabel(entry.key, entry.count, recoveredFailed)}
           </span>
         </Fragment>
       ))}

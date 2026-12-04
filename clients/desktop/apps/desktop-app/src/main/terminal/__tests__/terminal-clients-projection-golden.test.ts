@@ -383,6 +383,9 @@ const unexpectedDaemonCall = (): Promise<never> =>
   Promise.reject(new Error('Unexpected daemon terminal call'));
 const daemonTransport: RemoteTerminalTransport = {
   create: (params) => {
+    // The daemon refuses a create that names no root (CAN-6924).
+    if (params.cwdRootId === undefined)
+      return Promise.reject(new Error('A local terminal names its root'));
     daemonCreates.push(params);
     const created: WorkerTerminalCreateResult = {
       terminalId: `daemon-${daemonCreates.length}`,

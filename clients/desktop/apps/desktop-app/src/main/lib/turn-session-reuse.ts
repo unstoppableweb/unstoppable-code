@@ -4,6 +4,10 @@ import {
   type ChatSendMessageRequest,
   type SettingsHeldChange,
 } from '@canopy/desktop-shared/types';
+import {
+  pluginSelectionsEqual,
+  subtractPluginSelections,
+} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { orderedSettingsHeldChanges } from '@canopy/protocol/remote-control/shell';
 import {
   buildSessionKey,
@@ -224,7 +228,8 @@ export function applyLiveSessionSettings<T extends ChatSendMessageRequest>(
 /**
  * Whether a refused ordinary send may run on the live session's captured
  * settings: only when its Plan and proposal restrictions match the live
- * session, so the fallback never runs a restricted request more broadly.
+ * session and the live plugins are within its own, so the fallback never
+ * runs a restricted request more broadly.
  */
 export function liveSettingsKeepRestrictions(
   request: ChatSendMessageRequest,
@@ -238,7 +243,34 @@ export function liveSettingsKeepRestrictions(
     live !== undefined &&
     (request.planMode === true) === (live.planMode === true) &&
     (request.codexProposalMode === 'required') ===
-      (live.codexProposalMode === 'required')
+      (live.codexProposalMode === 'required') &&
+    livePluginsWithin(request)
+  );
+}
+
+const NO_PLUGINS = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+
+/**
+ * Whether the live session grants nothing the request lacks: no plugin,
+ * connector or deferred tools the chat has since removed (CAN-8630).
+ */
+export function livePluginsWithin(request: ChatSendMessageRequest): boolean {
+  const live = getSessionTurnSettings(
+    request.projectId,
+    request.worktreeId,
+    request.chatId,
+  );
+  return (
+    live !== undefined &&
+    pluginSelectionsEqual(
+      subtractPluginSelections(
+        live.pluginSelections ?? NO_PLUGINS,
+        request.pluginSelections ?? NO_PLUGINS,
+      ),
+      NO_PLUGINS,
+    ) &&
+    (live.deferredToolsAllowed === false ||
+      request.deferredToolsAllowed !== false)
   );
 }
 

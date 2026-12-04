@@ -110,7 +110,8 @@ export async function pullForLegacyIpc(
     dispatcher.instruction('worker.git.pull', params, options),
   );
   if (result.outcome === 'pulled') return;
-  if (!capture.failure)
-    throw new Error('The pull conflict was not captured in this context.');
+  // A daemon-routed pull sends no Git text (CAN-7113, CAN-4731); the rebase
+  // resolution reads the checkout's state from disk either way.
+  if (!capture.failure) throw new Error('The pull stopped on conflicts.');
   throw capture.failure.error;
 }

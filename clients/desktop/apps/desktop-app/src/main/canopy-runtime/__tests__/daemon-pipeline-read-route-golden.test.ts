@@ -8,12 +8,12 @@
 import type * as CorePlatform from '@canopy/core-platform';
 
 const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+const mockFilesContext = jest.fn<Promise<unknown>, []>();
 jest.mock('../electron-daemon-access', () => ({
   getElectronDaemonConnections: (): unknown => ({
     get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
   }),
-  getElectronDaemonFilesContext: (): Promise<unknown> =>
-    Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' }),
+  getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
 }));
 const mockNoteFallback = jest.fn();
 let mockLatched = false;
@@ -164,6 +164,9 @@ beforeEach(() => {
   mockNoteFallback.mockReset();
   mockLatched = false;
   mockPlatform = 'darwin';
+  mockFilesContext
+    .mockReset()
+    .mockResolvedValue({ authorityId: 'local', canonicalDataRoot: '/data' });
   mockGet.mockReset();
   mockGet.mockResolvedValue({ client: session });
   daemonAnswer = (params): Promise<unknown> =>
@@ -208,6 +211,17 @@ describe('desktop pipeline execution reads on the daemon (CAN-7874)', () => {
     expect(mockNoteFallback).toHaveBeenCalledWith(
       'pipelines',
       'connection_lost',
+    );
+    expect(routes()).toEqual({ 'pipelines.get.daemon.fallback': 1 });
+  });
+
+  it('reads in process when the daemon host cannot be set up, and notes the fallback', async () => {
+    mockFilesContext.mockRejectedValue(new Error('no prepared data root'));
+    await expect(get(RUN.executionId)).resolves.toEqual({ execution: RUN });
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'pipelines',
+      'host_unavailable',
     );
     expect(routes()).toEqual({ 'pipelines.get.daemon.fallback': 1 });
   });

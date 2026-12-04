@@ -5,6 +5,7 @@ import {
   type CanopyDispatcherInstructionHandlerMap,
 } from '@canopy/core-runtime';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
+import { reviewFingerprintRefusal } from '@canopy/core-runtime/node/review';
 import {
   REVIEW_ERROR_CODES,
   ReviewAnnotationSchema,
@@ -278,7 +279,9 @@ export function createCoreReviewAdapter({
       'core.review.get': async ({ scope }) => {
         const [stored, fingerprint] = await Promise.all([
           operations.read(scope),
-          operations.fingerprint(scope),
+          operations.fingerprint(scope).catch((error: unknown) => {
+            throw reviewFingerprintRefusal(error);
+          }),
         ]);
         const { review, skippedCommentThreads } = reviewRecord(stored.review);
         const skipped =

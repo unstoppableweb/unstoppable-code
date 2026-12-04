@@ -42,6 +42,18 @@ export class ChatSendAuthorizationRevokedError extends Error {
 }
 
 /**
+ * Delivery refused another computer's plan implementation because this
+ * computer's managed terminal runs the chat (CAN-8775). It is final, and its
+ * prompt stays as a failed turn with this reason.
+ */
+export class TerminalDeliveryRefusedError extends Error {
+  constructor() {
+    super('This chat runs in a terminal on that computer.');
+    this.name = 'TerminalDeliveryRefusedError';
+  }
+}
+
+/**
  * A same-id replay of a send whose prompt the queue removed after a refusal
  * (CAN-7877). It can never be sent, so the queue retires its row, as for a
  * revoked remote row, instead of retrying it.

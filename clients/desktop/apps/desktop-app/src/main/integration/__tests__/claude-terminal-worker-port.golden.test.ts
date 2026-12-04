@@ -734,6 +734,55 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
     );
   });
 
+  it('hands a fresh terminal only remote prompts whose turn was accepted, and every local one (CAN-8775)', async () => {
+    const prompt = (
+      id: string,
+      text: string,
+      remote: boolean,
+    ): Record<string, unknown> => ({
+      id,
+      role: 'user',
+      timestamp: 1,
+      ...(remote ? { remoteInput: true } : {}),
+      blocks: [{ type: 'text', text }],
+    });
+    // Another computer's prompts: one ran, one is running, one is in flight
+    // (committed, not yet accepted or refused), one was refused and kept.
+    // This computer's own prompt has no turn record at all.
+    mockReadChatTabsFile.mockResolvedValue({
+      tabs: [
+        {
+          id: 'chat-1',
+          messages: [
+            prompt('ran', 'Remote prompt that ran', true),
+            prompt('local', 'Local prompt', false),
+            prompt('refused', 'Implement the refused plan', true),
+            prompt('in-flight', 'Remote prompt in flight', true),
+            prompt('running', 'Remote prompt running now', true),
+          ],
+          turnEnds: {
+            ran: { outcome: 'completed', endedAt: 2 },
+            refused: { outcome: 'failed', endedAt: 3 },
+          },
+          unacceptedTurnEnds: { refused: 'failed' },
+          lastAcceptedUserMessageId: 'running',
+        },
+      ],
+    });
+    // A fresh terminal with no session to resume and no initial prompt gets
+    // the chat as its handoff: a remote prompt reaches Claude only once it
+    // was accepted, so neither refused nor in-flight text ever does.
+    await createService().launch(LAUNCH, LOCAL_LAUNCH);
+    const handoff =
+      mockBuildClaudeTerminalLaunchConfig.mock.calls.at(-1)?.[0]
+        .systemPromptAppend;
+    expect(handoff).toContain('Remote prompt that ran');
+    expect(handoff).toContain('Remote prompt running now');
+    expect(handoff).toContain('Local prompt');
+    expect(handoff).not.toContain('Implement the refused plan');
+    expect(handoff).not.toContain('Remote prompt in flight');
+  });
+
   it("an interrupt ends the turn's tool calls on its route until the next turn starts (CAN-4169)", async () => {
     const service = createService();
     const response = await service.launch(LAUNCH, LOCAL_LAUNCH);

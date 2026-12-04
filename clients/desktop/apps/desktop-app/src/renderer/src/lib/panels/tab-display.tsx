@@ -52,7 +52,6 @@ import {
   ActivityPingDot,
   PanelActivityIndicator,
 } from '@canopy/ui-shared/components';
-import { isCloseBlockingTaskType } from '@canopy/desktop-shared/lib/background-work';
 import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 import { isPanelKind, isSessionBreakdownPanelInstance } from '@canopy/protocol';
 import {
@@ -79,7 +78,10 @@ import {
   usePipelinePanelUiStore,
 } from '@/stores/pipelinePanelUiStore';
 import { useDelegationActivityStore } from '@/stores/delegationActivityStore';
-import { useLiveBackgroundTaskStore } from '@/stores/liveBackgroundTaskStore';
+import {
+  selectChatTabProviderBlocksClose,
+  useLiveBackgroundTaskStore,
+} from '@/stores/liveBackgroundTaskStore';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
 import { useDesktopFileTabDirty } from '@/lib/file-viewer/desktop-file-session-controller';
 import { useBrowserLoading, useBrowserStore } from '@/stores/browserStore';
@@ -353,11 +355,7 @@ function useBoundChatBackgroundWork(tabId: string): {
     ),
   );
   const blockingTasks = useLiveBackgroundTaskStore((state) =>
-    Object.values(state.byChat).some(
-      (entry) =>
-        entry.chatId === tabId &&
-        entry.liveTasks.some((task) => isCloseBlockingTaskType(task.taskType)),
-    ),
+    selectChatTabProviderBlocksClose(state, tabId),
   );
   return {
     tasks: delegations + liveTasks,

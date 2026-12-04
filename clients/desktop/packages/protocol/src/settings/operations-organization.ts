@@ -133,14 +133,22 @@ import { settingsRouteIdSchema } from './routes';
 import {
   CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT,
   CAPABILITY_SETUP_ITEM_LIMIT,
+  CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT,
   CapabilitySetupConnectorRefSchema,
   CapabilitySetupItemRefSchema,
+  CapabilitySetupRecommendedConnectorRefSchema,
   CatalogOrganizationDefaultsGetResultSchema,
   CatalogOrganizationDefaultsUpdateResultSchema,
   CatalogProjectSetupGetResultSchema,
   CatalogProjectSetupUpdateResultSchema,
   StoredProjectConnectorSetupSchema,
+  StoredProjectRecommendedConnectorSetupSchema,
 } from '../canopy-core/core/catalog/capability-setup';
+import {
+  CatalogRecommendedConnectorCandidatesParamsSchema,
+  CatalogRecommendedConnectorCandidatesResultSchema,
+  RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT,
+} from '../canopy-core/core/catalog/recommended-connectors';
 import {
   OrgTranscriptAccessEventsListResultSchema,
   OrgTranscriptExportEstimateResultSchema,
@@ -268,6 +276,18 @@ function organizationConnectionsPath(
 ): string {
   return `/api/v1/settings/organization/${settingsPathSegment(organizationId)}/connections${suffix}`;
 }
+
+/** A candidates page's search and paging, as query parameters. */
+const recommendedConnectorCandidatesPage = {
+  query: CatalogRecommendedConnectorCandidatesParamsSchema.shape.query,
+  cursor: CatalogRecommendedConnectorCandidatesParamsSchema.shape.cursor,
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT)
+    .optional(),
+};
 
 const connectionIdField = {
   connectionId: z.string().uuid(),
@@ -1522,6 +1542,14 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
         .array(CapabilitySetupConnectorRefSchema)
         .max(CAPABILITY_SETUP_ITEM_LIMIT)
         .optional(),
+      /**
+       * The connectors recommended to every project (CAN-8460); absent
+       * leaves them unchanged.
+       */
+      recommendedConnectors: z
+        .array(CapabilitySetupRecommendedConnectorRefSchema)
+        .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT)
+        .optional(),
       idempotencyKey: z.string().min(1).max(512),
     }),
     result: CatalogOrganizationDefaultsUpdateResultSchema,
@@ -1531,6 +1559,27 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       body,
     }),
   }),
+  /**
+   * The catalog servers an owner or admin may recommend to every project
+   * (CAN-8460): `core.catalog.recommendedConnectors.candidates`'s result for
+   * the organization scope.
+   */
+  'organization.settings.projectDefaults.recommendedConnectorCandidates':
+    defineSettingsRead({
+      transport: 'backend',
+      input: z.strictObject({
+        ...organizationIdField,
+        ...recommendedConnectorCandidatesPage,
+      }),
+      result: CatalogRecommendedConnectorCandidatesResultSchema,
+      request: ({ organizationId, ...query }) =>
+        get(
+          settingsPathWithQuery(
+            `${organizationProjectDefaultsPath(organizationId)}/recommended-connector-candidates`,
+            query,
+          ),
+        ),
+    }),
   /* Organization transcripts (owners only) ------------------------------ */
   'organization.transcripts.sessions': defineSettingsRead({
     transport: 'backend',
@@ -1656,6 +1705,27 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
    * recommendations at the revision read; another revision refuses with 409
    * `revision_conflict`. The key replays a committed write.
    */
+  /**
+   * The catalog servers a project setup editor may recommend for this project
+   * (CAN-8460): `core.catalog.recommendedConnectors.candidates`'s result for
+   * the project scope.
+   */
+  'organization.projects.setup.recommendedConnectorCandidates':
+    defineSettingsRead({
+      transport: 'backend',
+      input: z.strictObject({
+        projectId: settingsRouteIdSchema,
+        ...recommendedConnectorCandidatesPage,
+      }),
+      result: CatalogRecommendedConnectorCandidatesResultSchema,
+      request: ({ projectId, ...query }) =>
+        get(
+          settingsPathWithQuery(
+            `${projectSetupPath(projectId)}/recommended-connector-candidates`,
+            query,
+          ),
+        ),
+    }),
   'organization.projects.setup.update': defineSettingsWrite({
     transport: 'backend',
     maxInputBytes: 512 * 1024,
@@ -1676,6 +1746,12 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
        * CAN-6248); absent leaves them unchanged.
        */
       connectors: StoredProjectConnectorSetupSchema.optional(),
+      /**
+       * The project's recommended connectors (CAN-8460); absent leaves them
+       * unchanged.
+       */
+      recommendedConnectors:
+        StoredProjectRecommendedConnectorSetupSchema.optional(),
       idempotencyKey: z.string().min(1).max(512),
     }),
     result: CatalogProjectSetupUpdateResultSchema,

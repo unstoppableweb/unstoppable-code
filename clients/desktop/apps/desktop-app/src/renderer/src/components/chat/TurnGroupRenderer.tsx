@@ -25,9 +25,11 @@ import type { TranscriptTurnSummary } from '@canopy/agent-transcript/transcript-
 import { displayMessageHasVisual } from '@canopy/desktop-shared/lib/display-message-visual';
 import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
 import { useBotProposalRows } from './bot-proposal-rows';
+import { useWorkStartRows } from './work-start-rows';
 import { collapsedTurnMessages } from './collapsed-turn-messages';
 import {
   computeTurnOutcomes,
+  computeTurnRecoveredFailures,
   computeTurnSummary,
   getTurnOutcomeStepDetails,
   getTurnOutcomeSteps,
@@ -476,6 +478,7 @@ type SummaryActionHandler = (
 function DesktopCollapsedTurnSummary({
   counts,
   outcomes,
+  recoveredFailed,
   outcomeSteps,
   isExpanded,
   onToggle,
@@ -489,6 +492,8 @@ function DesktopCollapsedTurnSummary({
   counts: TurnSummaryCounts;
   /** Blocked, errored and interrupted steps; omitted without metadata. */
   outcomes?: TurnOutcomeCounts;
+  /** How many of the errors a later call of the same kind recovered. */
+  recoveredFailed?: number;
   /** The steps behind `outcomes`, when the turn's rows are loaded. */
   outcomeSteps?: readonly TurnOutcomeStepDetail[];
   isExpanded: boolean;
@@ -579,7 +584,11 @@ function DesktopCollapsedTurnSummary({
   chip('mcp', <McpIcon />, 'mcp');
   chip('other', <WrenchIcon />, 'other');
 
-  const ariaLabel = formatTurnSummaryAriaLabel(chips, outcomes);
+  const ariaLabel = formatTurnSummaryAriaLabel(
+    chips,
+    outcomes,
+    recoveredFailed,
+  );
 
   const handleToggle = (event: MouseEvent<HTMLButtonElement>): void => {
     const wasExpanded = isExpanded;
@@ -652,6 +661,7 @@ function DesktopCollapsedTurnSummary({
   const outcomeControl = hasTurnOutcomes(outcomes) ? (
     <TurnOutcomeControl
       outcomes={outcomes}
+      recoveredFailed={recoveredFailed}
       outcomeSteps={outcomeSteps}
       onJumpToOutcome={jumpToOutcome}
     />
@@ -1263,6 +1273,33 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   const outcomes = usesProjectedOutcomes
     ? transcriptTurn?.outcomes
     : computedOutcomes;
+  // Errors a later call of the same kind recovered, from the same source as
+  // `outcomes`. A summary saved before this count existed has none.
+  const computedRecoveredFailed = useMemo(
+    () =>
+      usesProjectedOutcomes || !computedOutcomes?.failed
+        ? 0
+        : computeTurnRecoveredFailures(
+            [...intermediateMessages, ...trailingToolMessages],
+            group.assistantMessages,
+            receiptOwnerId,
+            deniedToolUseIds,
+            outcomeEvidence,
+          ),
+    [
+      usesProjectedOutcomes,
+      computedOutcomes?.failed,
+      intermediateMessages,
+      trailingToolMessages,
+      group.assistantMessages,
+      receiptOwnerId,
+      deniedToolUseIds,
+      outcomeEvidence,
+    ],
+  );
+  const recoveredFailed = usesProjectedOutcomes
+    ? transcriptTurn?.recoveredFailed
+    : computedRecoveredFailed;
   // Most turns have no outcome to list.
   const hasOutcomes = hasTurnOutcomes(outcomes);
   const outcomeSteps = useMemo(
@@ -1411,7 +1448,8 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   );
 
   // Bot proposals that wait for an answer keep their row (CAN-8163).
-  const keepsOwnRow = useBotProposalRows(chatId);
+  // Started work keeps its card in view too.
+  const keepsOwnRow = useWorkStartRows(useBotProposalRows(chatId));
   const needsCollapsedMessages =
     group.isComplete &&
     (isCollapsed ||
@@ -2209,6 +2247,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
             <DesktopCollapsedTurnSummary
               counts={summary}
               outcomes={outcomes}
+              recoveredFailed={recoveredFailed}
               outcomeSteps={outcomeSteps}
               isExpanded={!isCollapsed}
               onToggle={toggleSummary}

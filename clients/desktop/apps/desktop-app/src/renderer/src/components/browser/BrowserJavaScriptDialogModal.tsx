@@ -8,6 +8,7 @@ import {
 } from 'react';
 import type { BrowserJavaScriptDialog } from '@canopy/execution-engine/types/browser';
 import { Button } from '@/components/shared/Button';
+import { BrowserServerOrigin } from './BrowserServerOrigin';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   DialogModal,
@@ -18,6 +19,8 @@ import {
 interface BrowserJavaScriptDialogModalProps {
   browserId: string;
   dialog: BrowserJavaScriptDialog;
+  /** Masks the page's server in session replay (a paired computer's). */
+  maskServer?: boolean;
 }
 
 function dialogOrigin(url: string): string {
@@ -47,6 +50,7 @@ function primaryLabel(dialog: BrowserJavaScriptDialog): string {
 export function BrowserJavaScriptDialogModal({
   browserId,
   dialog,
+  maskServer = false,
 }: BrowserJavaScriptDialogModalProps): JSX.Element {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const primaryButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -114,7 +118,11 @@ export function BrowserJavaScriptDialogModal({
   return (
     <DialogModal
       containment="parent"
-      title={<span title={dialog.url}>{dialogOrigin(dialog.url)}</span>}
+      title={
+        <BrowserServerOrigin title={dialog.url} masked={maskServer}>
+          {dialogOrigin(dialog.url)}
+        </BrowserServerOrigin>
+      }
       titleId={`browser-dialog-title-${dialog.id}`}
       onClose={(): void => void respond(dialog.type === 'alert')}
       closeOnBackdrop={false}

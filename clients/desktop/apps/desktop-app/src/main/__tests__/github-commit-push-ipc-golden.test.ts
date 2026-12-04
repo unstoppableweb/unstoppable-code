@@ -76,6 +76,14 @@ import {
   type DesktopCanopyDispatcher,
 } from '../canopy-runtime/desktop-runtime';
 import { enqueueFastRefresh, requestRefresh } from '../lib/github-poller';
+import { classifyGitHubAuthFailure } from '../lib/github-push-auth-failure';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  gitWriteExitError,
+  gitWriteOperationError,
+  type GitRepositoryWriteFailureReason,
+} from '@canopy/core-runtime/node/git';
 import {
   invalidateGitFetchFreshness,
   readGitFetchFreshness,
@@ -1469,6 +1477,80 @@ it('an HTTPS fetch auth failure is not reported as a prepared commit', async () 
   } finally {
     git(repo, ['remote', 'set-url', 'origin', origin]);
   }
+});
+
+// CAN-4731: a daemon-routed Git write sends no Git text (CAN-7113), only the
+// write host's gitFailure classification in the error's details, so an HTTPS
+// GitHub credential failure must classify from that alone.
+describe('GitHub credential failure parity for daemon-routed Git writes (CAN-4731)', () => {
+  const HTTPS_GITHUB = 'https://github.com/golden/repo.git';
+  const inProcess = Object.assign(
+    new Error(
+      `Command failed: git push origin HEAD:refs/heads/main\nfatal: Authentication failed for '${HTTPS_GITHUB}'\n`,
+    ),
+    { stderr: `fatal: Authentication failed for '${HTTPS_GITHUB}'\n` },
+  );
+  // The answer the dispatcher gives for a write host's exit failure, in
+  // process (CanopyOperationError) and as the daemon client decodes it.
+  const routed = (
+    gitFailure: GitRepositoryWriteFailureReason,
+  ): { operation: CanopyOperationError; client: CanopyClientError } => {
+    const operation = gitWriteOperationError(
+      gitWriteExitError({ exitCode: 128, stdout: '', failure: gitFailure }),
+    );
+    if (!(operation instanceof CanopyOperationError))
+      throw new Error('Expected a typed Git write error');
+    return { operation, client: new CanopyClientError(operation.payload) };
+  };
+
+  it('carries no Git text and classifies authFailed as the in-process stderr case does', () => {
+    const { operation, client } = routed('authFailed');
+    expect(operation.message).toBe('The operation failed.');
+    expect(client.payload).toEqual({
+      kind: 'internal',
+      message: 'The operation failed.',
+      details: { gitFailure: 'authFailed', exitCode: 128 },
+      retry: { kind: 'never' },
+    });
+    expect(classifyGitHubAuthFailure(HTTPS_GITHUB, inProcess)).toBe(
+      'github_not_authenticated',
+    );
+    expect(classifyGitHubAuthFailure(HTTPS_GITHUB, operation)).toBe(
+      'github_not_authenticated',
+    );
+    expect(classifyGitHubAuthFailure(HTTPS_GITHUB, client)).toBe(
+      'github_not_authenticated',
+    );
+  });
+
+  it("keeps the named-remote guard: a failure naming another remote is not GitHub's", () => {
+    const other = Object.assign(
+      new Error(
+        "Command failed: git fetch\nfatal: Authentication failed for 'https://gitlab.com/golden/manifest.git'\n",
+      ),
+      {
+        stderr:
+          "fatal: Authentication failed for 'https://gitlab.com/golden/manifest.git'\n",
+      },
+    );
+    expect(classifyGitHubAuthFailure(HTTPS_GITHUB, other)).toBeUndefined();
+  });
+
+  it.each([
+    ['an SSH GitHub remote', 'git@github.com:golden/repo.git', 'authFailed'],
+    [
+      'a non-GitHub HTTPS remote',
+      'https://gitlab.com/golden/repo.git',
+      'authFailed',
+    ],
+    ['no remote', null, 'authFailed'],
+    ['another Git failure', HTTPS_GITHUB, 'other'],
+    ['a rejected push', HTTPS_GITHUB, 'nonFastForward'],
+  ] as const)('does not classify %s', (_label, remoteUrl, gitFailure) => {
+    const { operation, client } = routed(gitFailure);
+    expect(classifyGitHubAuthFailure(remoteUrl, operation)).toBeUndefined();
+    expect(classifyGitHubAuthFailure(remoteUrl, client)).toBeUndefined();
+  });
 });
 
 function multiMember(name: string, id: string): string {

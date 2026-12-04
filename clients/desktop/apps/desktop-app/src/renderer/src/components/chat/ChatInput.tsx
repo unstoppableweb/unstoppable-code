@@ -199,7 +199,18 @@ import {
 import {
   OrganizationItemsLeftOutNotice,
   type OrganizationItemLeftOut,
+  RecommendedConnectorsHintHost,
+  useRecommendedConnectorCues,
 } from '@canopy/ui-app/capability';
+import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
+import {
+  recommendedToolsOffItems,
+  type CollectionMcpRefs,
+} from './recommended-tools-off';
+import { recommendedConnectorsHintSeen } from '@/lib/recommendedConnectorsHint';
+import { bringMainWindowForward } from '@/lib/panels/main-window-focus';
+import { usePanelOwnerDocument } from '@/lib/panels/panel-owner-document';
+import { usePanelVisible } from '@canopy/ui-app/panel-contexts';
 import { editChatPlugins } from '@/lib/chatPluginEditing';
 import {
   chatInheritsProjectDefaults,
@@ -232,6 +243,7 @@ import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   localComposerPluginControls,
+  holdsQueuedInput,
   pairedPlanCard,
   readOnlyPlanHoldsComposer,
 } from '@/lib/paired-computer-scope-capabilities';
@@ -370,6 +382,7 @@ import {
   isChatAttachmentPromptKind,
   DEFAULT_CREDITS_CODEX_MODEL,
   isAgentModel,
+  isTerminalBackedInterfaceMode,
 } from '@canopy/desktop-shared/types';
 import { DEFAULT_VOICE_DICTATION_ENABLED } from '@canopy/desktop-shared/constants/preferences';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
@@ -610,7 +623,11 @@ import {
   buildPlanReadyChip,
   buildChatComposerPlusItems,
 } from './ComposerLayout';
-import { useClaudeTuiChatsEnabled } from '@/lib/claude-tui-chats';
+import {
+  getEffectiveClaudeChatInterfaceMode,
+  useClaudeTuiChatsEnabled,
+} from '@/lib/claude-tui-chats';
+import { useRestoredUsageLimitNotice } from './useRestoredUsageLimitNotice';
 import {
   resolveChatInterfaceModeOptions,
   type ChatInterfaceModeControl,
@@ -747,7 +764,10 @@ import {
   readUsageLimitResumeInterruption,
   readUsageLimitResumeRecord,
   usageLimitResumeClickReply,
+  isSameUsageLimitNotice,
+  usageLimitNoticeResume,
   usageLimitResumeReadReply,
+  type UsageLimitNoticeIdentity,
 } from '@/lib/usageLimitResumePlan';
 import { USAGE_LIMIT_RESUME_COPY } from '@canopy/ui-shared/components';
 import { USAGE_RESUME_NOT_PENDING } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
@@ -783,6 +803,8 @@ const NO_COLLECTION_REFS: CollectionEnabledRefs = {
   skillRefs: [],
   pluginRefs: [],
 };
+const NO_COLLECTION_MCP_REFS: CollectionMcpRefs = { key: '', byId: new Map() };
+const NO_RECOMMENDED_ITEMS: ReturnType<typeof recommendedToolsOffItems> = [];
 const NO_ATTACHMENT_PROBLEMS: readonly string[] = [];
 
 function keepSameEditorValue(
@@ -1345,7 +1367,11 @@ function ChatInputContent({
     const node = composerRootRef.current;
     return node !== null && node.getClientRects().length > 0;
   }, []);
+  // The document of the window currently showing this panel: updates when a
+  // chat panel pops out to an auxiliary window or merges back.
+  const panelOwnerDocument = usePanelOwnerDocument();
   const hostVisible = usePanelHostState().visible !== false;
+  const panelVisible = usePanelVisible();
 
   const sendMessage = useChatStore((s) => s.sendMessage);
   const dismissSendRefusal = useChatStore((s) => s.dismissSendRefusal);
@@ -3340,14 +3366,18 @@ function ChatInputContent({
     void setSpeed(nextSpeed, targetOverride);
   }, [setSpeed, nextSpeed, targetOverride]);
   // Live session pending exit (from global store) or restored from persistence
-  // A paired chat's plan shows on its card, read-only from this window
-  // (CAN-8569).
+  // A paired chat's plan shows on its card wherever it runs: read-only from
+  // a computer that doesn't serve its approval here (CAN-8569).
   // Canonical runtime decides whether a turn is running (a pending sending
   // lease counts until main acknowledges it), never the tab's local status.
   // Awaiting plan approval is treated as turn-ended (no cancel button, no
   // spinner).
   const composerTurn = useComposerTurnActivity(composerChatTarget, tab?.status);
   const planReviewHere = scopeCapabilities.chatWorkflows?.planReview === true;
+  const pairedQueuedInput = useChatTabRenderState(
+    composerChatTarget,
+    ({ runtime }) => holdsQueuedInput(runtime),
+  );
   const resolvedExit: PendingPlanExit | null = useMemo(() => {
     if (!planReviewHere && pairedComputerProjectId === undefined) return null;
     return resolveComposerPendingPlanExit(tab, composerScope, pendingPlanExits);
@@ -3362,6 +3392,12 @@ function ChatInputContent({
   // the card waits, so Stop stays (CAN-8569).
   const pairedPlan = pairedPlanCard({
     paired: pairedComputerProjectId !== undefined,
+    queuedInput: pairedQueuedInput,
+    planReview: planReviewHere,
+    revisionRequiresProposal:
+      scopeCapabilities.chatWorkflows?.revisionRequiresProposal === true,
+    source: resolvedExit?.source,
+    tab,
     turnActive: composerTurn.activity !== 'idle',
   });
   const pendingExit = pairedPlan.hidden ? null : resolvedExit;
@@ -3794,6 +3830,19 @@ function ChatInputContent({
       ),
     [lockedSkillRefs],
   );
+  // Recommendations this chat's effective selections don't turn on yet
+  // (CAN-8460 phase 05a): the Plugins row says how many.
+  // The list filters by the organization's tracked project, not this
+  // computer's workspace: only a workspace bound to one has its cues.
+  const trackedProjectId = useProjectsStore((state) => {
+    const owner = state.projects.find(
+      (project) => project.id === composerScope?.projectId,
+    )?.owner;
+    return owner?.type === 'organization' ? owner.projectId : undefined;
+  });
+  const recommendations = useRecommendedConnectorCues(
+    trackedProjectId ? { projectId: trackedProjectId } : null,
+  );
   const hasPluginSelections =
     (effectivePluginSelections?.collectionIds?.length ?? 0) > 0 ||
     (effectivePluginSelections?.bundleIds?.length ?? 0) > 0 ||
@@ -3892,10 +3941,22 @@ function ChatInputContent({
   ).join('\n');
   const [collectionEnabledRefs, setCollectionEnabledRefs] =
     useState<CollectionEnabledRefs>(NO_COLLECTION_REFS);
+  // Each selected Collection's MCP refs, for the ids they were loaded for:
+  // the recommendation cue credits the tools a Collection turns on and
+  // waits for them (CAN-8460).
+  const [collectionMcpRefs, setCollectionMcpRefs] = useState<CollectionMcpRefs>(
+    NO_COLLECTION_MCP_REFS,
+  );
+  // Whether a selected Collection is disabled, read only while some are
+  // selected: the status enumeration isn't free.
+  const collectionStatus = useDesktopInstalledItemStatuses(
+    collectionIdsKey !== '',
+  );
   useEffect(() => {
     const ids = collectionIdsKey ? collectionIdsKey.split('\n') : [];
     if (ids.length === 0) {
       setCollectionEnabledRefs(NO_COLLECTION_REFS);
+      setCollectionMcpRefs(NO_COLLECTION_MCP_REFS);
       return;
     }
     let cancelled = false;
@@ -3908,9 +3969,21 @@ function ChatInputContent({
         );
         if (cancelled) return;
         setCollectionEnabledRefs(flattenCollectionRefs(configs));
+        setCollectionMcpRefs({
+          key: collectionIdsKey,
+          byId: new Map(
+            ids.map((id, index) => [
+              id,
+              (configs[index]?.mcpServers ?? []).map((ref) => ({
+                serverId: ref.serverId,
+              })),
+            ]),
+          ),
+        });
       } catch {
         if (!cancelled) {
           setCollectionEnabledRefs(NO_COLLECTION_REFS);
+          setCollectionMcpRefs({ key: collectionIdsKey, byId: new Map() });
         }
       }
     })();
@@ -3918,6 +3991,32 @@ function ChatInputContent({
       cancelled = true;
     };
   }, [collectionIdsKey]);
+  const recommendedOffItems = useMemo(
+    () =>
+      recommendations === null
+        ? NO_RECOMMENDED_ITEMS
+        : recommendedToolsOffItems(
+            recommendations,
+            effectivePluginSelections,
+            collectionIdsKey,
+            collectionMcpRefs,
+            collectionStatus.state,
+          ),
+    [
+      recommendations,
+      effectivePluginSelections,
+      collectionIdsKey,
+      collectionMcpRefs,
+      collectionStatus.state,
+    ],
+  );
+  const recommendedOff = recommendedOffItems.length;
+  // The hint asks the member to connect: only tools with no usable account
+  // (the cue above also counts connected tools the chat doesn't turn on).
+  const recommendedToConnect = useMemo(
+    () => recommendedOffItems.filter((item) => !item.hasUsableAccount),
+    [recommendedOffItems],
+  );
 
   // Merge discovered and cached inventory rows for every composer entry point.
   const { typeaheadCommands } = useMemo(() => {
@@ -4787,49 +4886,11 @@ function ChatInputContent({
   // balance, not a Claude or Codex usage limit, and AI Credits are no remedy:
   // the turn's own error carries the gateway's message instead.
   const onOrgGatewayRoute = isOrgGatewayRoute(model ?? fallbackModel);
-  useEffect(() => {
-    if (
-      !bannerTarget ||
-      onOrgGatewayRoute ||
-      pairedComputerProjectId !== undefined
-    ) {
-      return;
-    }
-    const persistedBanner = tab?.llmProviderUsageLimitBanner;
-    if (!persistedBanner) return;
-    if (
-      tab?.dismissedLlmProviderUsageLimitBannerKey ===
-      persistedBanner.dismissKey
-    ) {
-      return;
-    }
-    // A Claude transcript notice carries no reset time. It must not replace
-    // the reset main already reported for this chat's limit (CAN-8413).
-    const current =
-      useAiCreditsBannerStore.getState().usageLimitByChat[
-        chatBannerKey(bannerTarget)
-      ];
-    if (
-      typeof persistedBanner.resetsAt !== 'number' &&
-      current?.provider === persistedBanner.provider &&
-      typeof current.resetsAt === 'number'
-    ) {
-      return;
-    }
-    setUsageLimitBanner(bannerTarget, {
-      provider: persistedBanner.provider,
-      ...(typeof persistedBanner.resetsAt === 'number'
-        ? { resetsAt: persistedBanner.resetsAt }
-        : {}),
-    });
-  }, [
+  useRestoredUsageLimitNotice(
     bannerTarget,
-    onOrgGatewayRoute,
-    pairedComputerProjectId,
-    setUsageLimitBanner,
-    tab?.llmProviderUsageLimitBanner,
-    tab?.dismissedLlmProviderUsageLimitBannerKey,
-  ]);
+    tab,
+    onOrgGatewayRoute || pairedComputerProjectId !== undefined,
+  );
 
   const usesCommittedChatState = useChatStore(
     (state) =>
@@ -5026,15 +5087,22 @@ function ChatInputContent({
       session: interruptedTurnResumeSession,
       usageLimitBannerVisible: usageLimitBanner !== null,
     });
-  const canScheduleUsageLimitResume =
-    usageLimitBanner !== null &&
-    sessionChatTarget !== null &&
-    supportsScheduledSends &&
-    // The legacy Orchestrator slot is read-only, so nothing can resume it.
-    !(
-      sessionChatTarget.projectId === APP_ADVISOR_PROJECT_ID &&
-      sessionChatTarget.worktreeId === APP_ADVISOR_WORKTREE_ID
-    );
+  // What the notice offers, decided once for its Resume and its copy
+  // (CAN-8555); the legacy Orchestrator slot is read-only and offers none,
+  // and a read-only tab never says to send.
+  const usageLimitNoticeOffer =
+    usageLimitBanner !== null && sessionChatTarget !== null
+      ? usageLimitNoticeResume({
+          target: sessionChatTarget,
+          provider: usageLimitBanner.provider,
+          terminalBacked: isTerminalBackedInterfaceMode(
+            getEffectiveClaudeChatInterfaceMode(tab?.interfaceMode),
+          ),
+          scheduledSends: supportsScheduledSends,
+          readOnly,
+        })
+      : null;
+  const canScheduleUsageLimitResume = usageLimitNoticeOffer?.resume === true;
 
   const findResumeAutomation = useCallback(
     (
@@ -5084,7 +5152,9 @@ function ChatInputContent({
   // Which limit the notice shows, reset included: a new one is read again.
   const usageLimitNoticeKey =
     usageLimitResumeIdentity !== null && usageLimitBanner !== null
-      ? `${usageLimitResumeIdentity}#${usageLimitBanner.dismissKey}`
+      ? `${usageLimitResumeIdentity}#${usageLimitBanner.dismissKey}#${
+          usageLimitBanner.interruptedTurnId ?? ''
+        }`
       : null;
   // The latest notice, so a click plans with a reset filled in meanwhile.
   const usageLimitBannerRef = useRef(usageLimitBanner);
@@ -5127,6 +5197,14 @@ function ChatInputContent({
       return;
     }
     let cancelled = false;
+    // The notice this read is for (CAN-8555 I3): its reset fills in only
+    // that notice, never a newer interruption's shown meanwhile.
+    const readForNotice =
+      bannerTarget === null
+        ? undefined
+        : useAiCreditsBannerStore.getState().usageLimitByChat[
+            chatBannerKey(bannerTarget)
+          ];
     usageLimitResumeInterruptionReadingRef.current = true;
     setUsageLimitResumeInterruptionReading(true);
     void readUsageLimitResumeRecord(provider, sessionChatTarget)
@@ -5141,15 +5219,31 @@ function ChatInputContent({
           record?.resetsAt === undefined
             ? undefined
             : normalizeEpochMs(record.resetsAt);
+        const shownNotice =
+          bannerTarget === null
+            ? undefined
+            : useAiCreditsBannerStore.getState().usageLimitByChat[
+                chatBannerKey(bannerTarget)
+              ];
         if (
           bannerTarget !== null &&
           resetsAt !== undefined &&
           resetsAt > Date.now() &&
-          typeof useAiCreditsBannerStore.getState().usageLimitByChat[
-            chatBannerKey(bannerTarget)
-          ]?.resetsAt !== 'number'
+          shownNotice !== undefined &&
+          typeof shownNotice.resetsAt !== 'number' &&
+          isSameUsageLimitNotice(shownNotice, readForNotice)
         ) {
-          setUsageLimitBanner(bannerTarget, { provider, resetsAt });
+          // The same notice, so it keeps its interrupted turn (CAN-8555).
+          setUsageLimitBanner(bannerTarget, {
+            provider,
+            resetsAt,
+            ...(shownNotice.interruptedTurnId !== undefined
+              ? { interruptedTurnId: shownNotice.interruptedTurnId }
+              : {}),
+            ...(shownNotice.detectedAt !== undefined
+              ? { detectedAt: shownNotice.detectedAt }
+              : {}),
+          });
         }
       })
       .catch((error: unknown) => {
@@ -5867,8 +5961,20 @@ function ChatInputContent({
     const provider = usageLimitBanner.provider;
     if (provider !== 'claude' && provider !== 'codex') return;
     const identity = usageLimitResumeIdentityRef.current;
+    const bannerKey = chatBannerKey(sessionChatTarget);
+    // The notice this click acts on, by its interrupted turn (CAN-8555 I3).
+    const clickedNotice: UsageLimitNoticeIdentity | undefined =
+      useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey];
+    // Checked after every await: this composer still shows this chat's
+    // notice, so a late reply never clears or speaks for a newer
+    // interruption (CAN-8555 I3).
     const stillCurrent = (): boolean =>
-      identity !== null && usageLimitResumeIdentityRef.current === identity;
+      identity !== null &&
+      usageLimitResumeIdentityRef.current === identity &&
+      isSameUsageLimitNotice(
+        useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey],
+        clickedNotice,
+      );
     // The click acts only on the interruption the notice showed when it was
     // pressed (CAN-8413). Both record reads must still find that one; a
     // newer interruption, even on the same provider and reset, is refused.
@@ -5982,7 +6088,8 @@ function ChatInputContent({
           }
           return;
         }
-        clearResumedChatUsageLimitBanner(target);
+        // Only the notice this click answered: a newer one stays (CAN-8555).
+        clearResumedChatUsageLimitBanner(target, clickedNotice);
         return;
       }
       const runAt = plan.runAt;
@@ -8184,9 +8291,19 @@ function ChatInputContent({
 
   const handleApprove = useCallback(() => {
     if (pendingExit && planReadOnlyHint === undefined) {
-      void approvePlanExit(pendingExit.requestId);
+      // A paired chat's card approves only its own chat (CAN-8569).
+      void approvePlanExit(
+        pendingExit.requestId,
+        pairedComputerProjectId === undefined
+          ? undefined
+          : {
+              projectId: pendingExit.projectId,
+              worktreeId: pendingExit.worktreeId,
+              chatId: pendingExit.chatId,
+            },
+      );
     }
-  }, [pendingExit, approvePlanExit, planReadOnlyHint]);
+  }, [pendingExit, approvePlanExit, planReadOnlyHint, pairedComputerProjectId]);
 
   // Open the pending plan's Plan panel beside this chat. The plan is created
   // from the pending text when its tracked id was never persisted (seeded tab
@@ -9291,6 +9408,7 @@ function ChatInputContent({
                   ? { onOpenPlugins: (): void => void openPluginsModal() }
                   : {}),
                 hasPluginSelections,
+                recommendedOff,
                 ...(canUsePlanMode
                   ? {
                       plan: {
@@ -9926,6 +10044,7 @@ function ChatInputContent({
                   : {})}
                 aiCreditsCardVisible={aiCreditsCardVisible}
                 modelRoutability={creditsModelRoutability}
+                sendToContinue={usageLimitNoticeOffer?.sendToContinue === true}
                 {...(worktreeChatTarget
                   ? { onUseJustThisTime: handleUseAiCreditsJustThisTime }
                   : {})}
@@ -9952,13 +10071,13 @@ function ChatInputContent({
                           : (scheduleResumeStatus ??
                             (stoppedUsageLimitCheck === 'expired'
                               ? USAGE_LIMIT_RESUME_COPY.expired(
-                                  usageLimitBanner.provider === 'codex'
+                                  usageLimitBanner?.provider === 'codex'
                                     ? 'Codex'
                                     : 'Claude',
                                 )
                               : stoppedUsageLimitCheck === 'unreadable'
                                 ? USAGE_LIMIT_RESUME_COPY.unreadable(
-                                    usageLimitBanner.provider === 'codex'
+                                    usageLimitBanner?.provider === 'codex'
                                       ? 'Codex'
                                       : 'Claude',
                                   )
@@ -10241,6 +10360,29 @@ function ChatInputContent({
               context={claudeModsComposerContext}
               mods={tabDiscovery.skippedMods}
               onOpenDetails={openClaudeModPluginDetails}
+            />
+          </ComposerNoticeRank>
+        ) : null}
+        {/* The project's recommended tools this chat doesn't turn on, once
+            per project for each it hasn't shown (CAN-8460). Mounted while
+            the list rereads too, so an unanswered hint survives a refresh. */}
+        {!isEditingQueued && trackedProjectId !== undefined ? (
+          <ComposerNoticeRank kind="recommended-connectors-hint">
+            <RecommendedConnectorsHintHost
+              projectId={trackedProjectId}
+              items={recommendedToConnect}
+              seenStore={recommendedConnectorsHintSeen()}
+              onReview={(): void => {
+                // Customize opens in the main window: bring it in front of
+                // a popped-out chat.
+                bringMainWindowForward(
+                  panelOwnerDocument ?? composerRootRef.current?.ownerDocument,
+                );
+                useNavigationStore.getState().openPluginsTab('mcp');
+              }}
+              isComposerVisible={isComposerVisible}
+              visible={hostVisible && panelVisible}
+              ownerDocument={panelOwnerDocument}
             />
           </ComposerNoticeRank>
         ) : null}
@@ -10892,6 +11034,7 @@ function ChatInputContent({
       {pluginsModalOpen && localPluginControls.modal && (
         <ChatPluginsModal
           restoreFocusRef={plusTriggerRef}
+          recommendedOff={recommendedOff}
           initial={
             pluginsModalInheritedLayers
               ? effectiveChatPluginSelections({

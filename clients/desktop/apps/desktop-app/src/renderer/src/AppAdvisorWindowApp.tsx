@@ -1,3 +1,4 @@
+import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
 import { Surface } from '@canopy/ui-shared/components';
 import { MutedUserBubblesContext } from '@/components/chat/muted-user-bubbles-context';
 import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
@@ -685,6 +686,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
       className="flex w-screen flex-col overflow-hidden"
     >
       <AppAdvisorWindowRuntimeBridge />
+      <ArchiveScheduleWarningHost />
       {/* App Advisor's chat sits on its own raised panel, so its user
           bubbles are flat and muted; docked, it is a normal chat page. */}
       <MutedUserBubblesContext.Provider value={!docked}>

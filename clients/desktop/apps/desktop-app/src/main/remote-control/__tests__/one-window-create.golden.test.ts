@@ -29,6 +29,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatStorageV2 } from '../../lib/chat-storage-v2';
@@ -197,6 +199,9 @@ jest.mock('../../lib/workspace-registry', () => ({
   ): 'single-repo' | 'multi-repo' | 'cowork' | null =>
     registeredWorkspaces.get(projectId) ?? null,
   useWorkspaceRegistryRoot: (): void => undefined,
+  // The file-browser roots an attachment preview is held to (CAN-8364).
+  isMultiRepoWorkspace: (projectId: string): boolean =>
+    registeredWorkspaces.get(projectId) === 'multi-repo',
 }));
 jest.mock('../../lib/sidebar-items', () => ({
   readWorkspaceIndexEntryDetailed: (
@@ -519,6 +524,8 @@ import {
 import { reopenAsyncQuestionMutations } from '../../services/async-question-reopen';
 import { projectChatStateChanges } from '../../services/chat-state-projection';
 import { isStreamedChatStateEvent } from '@canopy/desktop-shared/lib/chat-state-cadence';
+import { createV2Scope } from '../../__tests__/helpers/chat-delta-journal-harness';
+import { resolveAgentAttachmentsDirCandidates } from '../../lib/agent-attachments';
 
 function makeModelDefaults(): ModelDefaultsByProvider {
   return {
@@ -928,6 +935,36 @@ describe("one-window session's new chat (CAN-7907)", () => {
       }
     },
   );
+
+  // CAN-8775: delivery tells another computer's plan implementation from this
+  // computer's own by remoteInput alone, so a hosted session's send must
+  // reach the host marked too.
+  it("hands a hosted session's send to the host as another computer's", async () => {
+    const command = jest.spyOn(service(), 'command');
+    try {
+      await dispatchHostedChatCommandOnDesktop(
+        commandEnvelope('hosted-send', {
+          type: 'chat.send_message',
+          chatId: 'chat-remote',
+          userMessageId: 'hosted-user-1',
+          text: 'Sent from a hosted session',
+        }),
+        {
+          sender: { kind: 'device', deviceId: 'hosted-session' },
+          rootDeviceId: 'hosted-root',
+          sessionDeviceId: 'hosted-session',
+        } as unknown as Parameters<
+          typeof dispatchHostedChatCommandOnDesktop
+        >[1],
+      ).catch(() => undefined);
+      const sent = command.mock.calls.find(
+        ([envelope]) => envelope.command.type === 'chat.send_message',
+      );
+      expect(sent?.[1]?.remoteInput).toBe(true);
+    } finally {
+      command.mockRestore();
+    }
+  });
 
   // CAN-7877: a remote plan approval carries its controller's pairing check
   // into both the plan write and the message, like any other remote send.
@@ -3387,6 +3424,182 @@ describe("one-window session's new chat (CAN-7907)", () => {
       auto(LOCAL_SENDER_ID, 'cursor-started'),
     ).resolves.toMatchObject({ outcome: 'applied' });
     await expect(mode('cursor-started')).resolves.toBe('auto');
+  });
+
+  it("serves a live chat's picture only to a paired phone's tracked bridge through the real handler, and never after its session ends or loses its pairing, within per-phone and overall limits (PM 262, CAN-8364)", async () => {
+    if (!storageDir) throw new Error('storageDir not initialized');
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = join(storageDir, 'data');
+    try {
+      // The desktop's own folders under a synthetic data folder.
+      const folder = resolveAgentAttachmentsDirCandidates(
+        SCOPE.projectId,
+        SCOPE.worktreeId,
+      )[0];
+      const botFolder = resolveAgentAttachmentsDirCandidates(
+        'app-advisor',
+        'main',
+      )[0];
+      if (!folder || !botFolder) throw new Error('No attachment folders');
+      await mkdir(folder, { recursive: true });
+      await mkdir(botFolder, { recursive: true });
+      const png = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      ]);
+      const picture = join(folder, 'picture.png');
+      const botPicture = join(botFolder, 'bot.png');
+      await writeFile(picture, png);
+      await writeFile(botPicture, png);
+      await createV2Scope(
+        storageDir,
+        `${SCOPE.projectId}--${SCOPE.worktreeId}-chats`,
+        [
+          {
+            id: 'chat-1',
+            messages: [
+              {
+                id: 'user-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'See the picture' }],
+                attachmentPaths: [picture, botPicture],
+              },
+            ],
+          },
+        ],
+      );
+      await mountFromDisk();
+      const handler = registeredHandlers.get(
+        IPC_CHANNELS.chatReadAttachmentPreview,
+      );
+      if (!handler) throw new Error('attachment preview handler missing');
+      const request = {
+        projectId: SCOPE.projectId,
+        worktreeId: SCOPE.worktreeId,
+        chatId: 'chat-1',
+        messageId: 'user-1',
+        path: picture,
+      };
+      const phone = (
+        senderId: number,
+      ): { event: IpcMainInvokeEvent; sender: EventEmitter } => {
+        const sender = Object.assign(new EventEmitter(), {
+          id: senderId,
+          isDestroyed: (): boolean => false,
+        });
+        return {
+          sender,
+          event: { sender, senderFrame: null } as unknown as IpcMainInvokeEvent,
+        };
+      };
+      const ask = (
+        senderId: number,
+        value: unknown = request,
+      ): Promise<unknown> =>
+        Promise.resolve(handler(phone(senderId).event, value));
+
+      // This computer's own window, or any sender that is not a paired
+      // controller's tracked bridge, is refused before anything is looked
+      // at (a bridge would get unavailable here: the scope is still cold).
+      await expect(ask(LOCAL_SENDER_ID)).resolves.toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+      await expect(ask(60)).resolves.toEqual({ ok: false, reason: 'refused' });
+      // A paired device with no live pairing guard: indeterminate, refused.
+      pairedDeviceBySender.set(60, 'phone-without-guard');
+      await expect(ask(60)).resolves.toEqual({ ok: false, reason: 'refused' });
+      pairedDeviceBySender.delete(60);
+      // Phones 61 to 67 are paired controllers' tracked bridges.
+      for (let sender = 61; sender <= 67; sender += 1) {
+        pairedDeviceBySender.set(sender, `phone-${sender}`);
+        commitGuardBySender.set(sender, () => true);
+      }
+
+      // Cold: the scope is not loaded yet, so nothing is read.
+      await expect(ask(61)).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      await service().getState(SCOPE);
+      await expect(ask(61)).resolves.toEqual({
+        ok: true,
+        mediaType: 'image/png',
+        data: png.toString('base64'),
+        byteLength: png.byteLength,
+      });
+      // Listed, but in the folder every Bot shares: refused.
+      await expect(ask(61, { ...request, path: botPicture })).resolves.toEqual({
+        ok: false,
+        reason: 'refused',
+      });
+
+      // Holds every record read until released.
+      const read = service().readMessageAttachmentPaths.bind(service());
+      let open = (): void => undefined;
+      let gate: Promise<void> = Promise.resolve();
+      const hold = (): void => {
+        gate = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+      };
+      jest
+        .spyOn(service(), 'readMessageAttachmentPaths')
+        .mockImplementation(async (target) => {
+          await gate;
+          return read(target);
+        });
+
+      // The session ends mid-read: its bridge window is destroyed.
+      hold();
+      const ending = phone(62);
+      const ended = Promise.resolve(handler(ending.event, request));
+      expect(ending.sender.listenerCount('destroyed')).toBe(1);
+      ending.sender.emit('destroyed');
+      open();
+      await expect(ended).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      expect(ending.sender.listenerCount('destroyed')).toBe(0);
+
+      // The pairing is revoked mid-read.
+      let paired = true;
+      commitGuardBySender.set(63, () => paired);
+      hold();
+      const revoked = ask(63);
+      paired = false;
+      open();
+      await expect(revoked).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+
+      // Two reads in flight per phone, four overall.
+      hold();
+      const first = ask(64);
+      const second = ask(64);
+      await expect(ask(64)).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      const third = ask(65);
+      const fourth = ask(66);
+      await expect(ask(67)).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      open();
+      for (const result of await Promise.all([first, second, third, fourth]))
+        expect(result).toMatchObject({ ok: true });
+      gate = Promise.resolve();
+      await expect(ask(67)).resolves.toMatchObject({ ok: true });
+    } finally {
+      for (let sender = 60; sender <= 67; sender += 1)
+        pairedDeviceBySender.delete(sender);
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+    }
   });
 
   it("refuses a one-window controller's approving resolution of an OpenCode plan, while another remote window's workflow cleanup keeps working (CAN-8569)", async () => {

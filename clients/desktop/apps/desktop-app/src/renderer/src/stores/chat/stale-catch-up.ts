@@ -9,6 +9,7 @@ import type {
   ChatInterestListener,
 } from '@/lib/chat-interest/tracker';
 import { chatInterestRefKey } from '@/lib/chat-interest/tracker';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { applyCanonicalChanges } from './canonical-changes';
 import { chatScopeKey } from './revisioned-sync';
 import { registerStaleChatCatchUpResetHandler } from './stale-catch-up-reset';
@@ -110,6 +111,26 @@ export function clearFailedStaleChatCatchUpForScope(
 }
 
 registerStaleChatCatchUpResetHandler(clearFailedStaleChatCatchUpForScope);
+
+// A torn-down paired computer's recorded changes and catch-up states go, and
+// its reads in flight install nothing (CAN-8307).
+registerPairedTeardown('stale chat catch-ups', (drops) => {
+  let changed = false;
+  for (const [key, recording] of Array.from(recordings.entries()))
+    if (drops(recording.target.projectId)) {
+      recording.cancelled = true;
+      // A catch-up still awaiting holds the recording: its bodies go now.
+      recording.changes = [];
+      recordings.delete(key);
+      changed = true;
+    }
+  for (const [key, entry] of Array.from(states.entries()))
+    if (drops(entry.target.projectId)) {
+      states.delete(key);
+      changed = true;
+    }
+  if (changed) listeners.forEach((listener) => listener());
+});
 
 /** Called inside canonical publication, before store subscribers can start a read.
  * Cadence batches may contain several transcript revisions; retain each boundary. */
@@ -231,6 +252,8 @@ export async function catchUpStaleChat(
     // Record before awaiting the acknowledgement too: main can publish a body
     // after applying focus but before the invoke reply reaches this window.
     await flushInterest();
+    // Torn down meanwhile (CAN-8307): nothing reads again.
+    if (recording.cancelled) return;
     if (api.getState().chatStateSync[scopeKey]?.phase !== 'live') {
       if (endedBeforeRead()) return;
       const result = await api

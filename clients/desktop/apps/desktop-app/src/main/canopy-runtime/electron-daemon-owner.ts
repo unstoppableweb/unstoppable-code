@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
 import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
 import { probeCanopyDaemon } from '@canopy/core-client/node';
@@ -8,6 +9,7 @@ import {
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
   CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
+  CORE_RUNTIME_CLAIM_OWNER_CODES,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   MUTATION_FENCE_GRANTS,
@@ -110,6 +112,107 @@ export function isDaemonOwnerUnavailable(error: unknown): boolean {
   );
 }
 
+/**
+ * CAN-6986: how long a takeover waits for a quitting owner. Past either bound
+ * it gives up with `ownerStillRunning`, and later attempts try once without
+ * waiting until one succeeds.
+ */
+export const OWNER_CLAIM_RETRY = {
+  delayMs: 2_000,
+  attempts: 15,
+  budgetMs: 30_000,
+} as const;
+let claimExhausted = false;
+
+/** Shown when the daemon's owner is another app that is still running. */
+function ownerStillRunning(): CanopyClientError {
+  const error = new CanopyClientError({
+    kind: 'failed_precondition',
+    message:
+      'Another app window still owns the background service. Quit it, then try again.',
+    retry: { kind: 'never' },
+  });
+  ownerUnavailableErrors.add(error);
+  return error;
+}
+
+function claimRetryable(error: unknown): boolean {
+  return (
+    error instanceof CanopyClientError &&
+    (error.payload.code === CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive ||
+      error.payload.code === CORE_RUNTIME_CLAIM_OWNER_CODES.ownerUnknown)
+  );
+}
+
+/**
+ * CAN-6986: this app did not spawn the running daemon, so it takes over from
+ * that daemon's dead owner. The daemon checks the user and process from the
+ * socket. A running or unknown owner is retried within OWNER_CLAIM_RETRY;
+ * anything else, and a daemon that does not offer the takeover, means not the
+ * owner.
+ */
+async function claimOwnership(
+  trusted: Awaited<ReturnType<typeof getElectronDaemonHost>>,
+  signal: AbortSignal,
+): Promise<void> {
+  const { claim, connectClaim } = trusted.owner;
+  if (!claim || !connectClaim) throw ownerUnavailable();
+  const found = await probeCanopyDaemon({
+    dataRootHash: trusted.launch.dataRootHash,
+    ports: trusted.launch.ports,
+    signal,
+    connect: (endpoint, setup) =>
+      connectClaim({
+        endpoint,
+        ...setup,
+        clientName: 'desktop',
+        clientVersion: app.getVersion(),
+      }),
+    dispose: (late) => late.close(),
+  });
+  if (found.kind !== 'live') throw ownerUnavailable();
+  const client = found.value;
+  try {
+    if (!client.manifest.has('operations', 'core.runtime.claimOwner'))
+      throw ownerUnavailable();
+    const attempts = claimExhausted ? 1 : OWNER_CLAIM_RETRY.attempts;
+    const deadline = Date.now() + OWNER_CLAIM_RETRY.budgetMs;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await claim(signal, async (secret) => {
+          await client.instruction('core.runtime.claimOwner', { secret });
+        });
+        claimExhausted = false;
+        break;
+      } catch (error) {
+        if (!claimRetryable(error)) throw error;
+        // A transient miss of our own daemon: it was ours all along.
+        if (await trusted.owner.isSpawnedDaemon(signal)) break;
+        if (
+          attempt >= attempts ||
+          Date.now() + OWNER_CLAIM_RETRY.delayMs > deadline
+        ) {
+          claimExhausted = true;
+          throw ownerStillRunning();
+        }
+        await sleep(OWNER_CLAIM_RETRY.delayMs, undefined, { signal });
+      }
+    }
+  } catch (error) {
+    // A refused user or claim is final; transport failures stay retryable.
+    if (
+      error instanceof CanopyClientError &&
+      (error.payload.code === CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused ||
+        error.payload.code === CORE_RUNTIME_CLAIM_OWNER_CODES.invalidState)
+    )
+      ownerUnavailableErrors.add(error);
+    throw error;
+  } finally {
+    await client.close();
+  }
+  if (!(await trusted.owner.isSpawnedDaemon(signal))) throw ownerUnavailable();
+}
+
 let service:
   | ElectronDaemonConnectionService<ElectronDaemonOwnerClient>
   | undefined;
@@ -132,7 +235,7 @@ function ownerService(): ElectronDaemonConnectionService<ElectronDaemonOwnerClie
     attach: async (signal): Promise<ElectronDaemonOwnerClient> => {
       const trusted = await getElectronDaemonHost();
       if (!(await trusted.owner.isSpawnedDaemon(signal)))
-        throw ownerUnavailable();
+        await claimOwnership(trusted, signal);
       try {
         // Attach only, as W5's attach-only path: the owner session never
         // spawns a daemon.

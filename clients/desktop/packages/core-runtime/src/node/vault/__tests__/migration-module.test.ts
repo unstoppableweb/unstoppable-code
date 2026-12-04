@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,16 +9,26 @@ import {
   VaultEntryListResultSchema,
   VaultEntryMetadataSchema,
 } from '@canopy/protocol/canopy-core';
-import type { VaultRepository } from '../../../vault/contracts';
+import type {
+  VaultFamilyWriter,
+  VaultRepository,
+} from '../../../vault/contracts';
 import { createMemoryVaultRepository } from '../../../vault/testing';
 import { createFakeSecretProtection } from '../../../platform/testing/fake-secret-protection';
 import { createDaemonVault } from '../daemon-vault';
 import {
   createRemoteControlDeviceKeyPorts,
+  deriveRemoteControlDeviceId,
   readRemoteControlDeviceKey,
   REMOTE_CONTROL_DEVICE_KEY_FAMILY,
   REMOTE_CONTROL_DEVICE_KEY_SLOT,
 } from '../remote-control-device-key';
+import {
+  createRemoteControlDeviceKeySnapshot,
+  formatRemoteControlDeviceIdRecord,
+  REMOTE_CONTROL_DEVICE_ID_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_FILE,
+} from '../remote-control-device-id-record';
 import {
   createResumableMigrationModule,
   type MigrationModuleOptions,
@@ -37,6 +48,7 @@ import {
   type MigrationFamilyPorts,
   type MigrationHostFacts,
   type MigrationObservation,
+  type MigrationSnapshotPort,
   type MigrationImportResult,
   type MigrationDeletionResult,
 } from '../migration-ports';
@@ -1929,16 +1941,27 @@ describe('ADR 7 copy slot over per-slot storage (CAN-8407, inert)', () => {
 
 describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
   /** `readAs` stands in for the stored copy at its real pin, as a seeded mismatch. */
-  function deviceFixture(readAs?: Uint8Array): {
+  function deviceFixture(
+    readAs?: Uint8Array,
+    real?: {
+      readonly snapshot: MigrationSnapshotPort;
+      readonly put?: (writer: VaultFamilyWriter) => VaultFamilyWriter['put'];
+    },
+  ): {
     f: CopySlotFixture;
     module: ResumableMigrationModule;
     observe(generation: string): void;
+    issue(): ReturnType<ResumableMigrationModule['issue']>;
     send(
       bytes: Uint8Array,
     ): Promise<MigrationSessionOutcome<MigrationImportResult>>;
   } {
     const channel = {};
     let observed: MigrationObservation = { kind: 'absent' };
+    const fakeSnapshot: MigrationSnapshotPort = {
+      observe: () => Promise.resolve(observed),
+      withGeneration: async (_source, run) => run(observed),
+    };
     const f = copySlotFixture(
       store,
       {},
@@ -1960,7 +1983,14 @@ describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
       epoch: () => 1,
       families: [
         createRemoteControlDeviceKeyPorts({
-          writer: f.copyWriter,
+          writer: real?.put
+            ? {
+                family: f.copyWriter.family,
+                put: real.put(f.copyWriter),
+                delete: (request): ReturnType<VaultFamilyWriter['delete']> =>
+                  f.copyWriter.delete(request),
+              }
+            : f.copyWriter,
           repository: readAs
             ? {
                 list: f.repository.list,
@@ -1972,10 +2002,7 @@ describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
                 },
               }
             : f.repository,
-          snapshot: {
-            observe: () => Promise.resolve(observed),
-            withGeneration: async (_source, run) => run(observed),
-          },
+          snapshot: real?.snapshot ?? fakeSnapshot,
         }),
       ],
       slots: [REMOTE_CONTROL_DEVICE_KEY_SLOT],
@@ -1986,6 +2013,7 @@ describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
       observe: (generation: string): void => {
         observed = { kind: 'present', generation };
       },
+      issue: () => module.issue(channel, REMOTE_CONTROL_DEVICE_KEY_FAMILY),
       async send(bytes) {
         const issued = await module.issue(
           channel,
@@ -2057,6 +2085,23 @@ describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
     expect(deviceEntries()).toEqual([]);
   });
 
+  // Pin, not a red: a re-send never reaches the importer, whatever it carries.
+  it('answers a re-send of a committed generation from the record and keeps the stored key', async () => {
+    const d = deviceFixture();
+    const key = deviceKey();
+    d.observe(key.id);
+    await d.send(key.pkcs8);
+    expect(await d.module.verify()).toMatchObject({ state: 'verified' });
+    const [entry] = deviceEntries();
+    expect(await d.send(deviceKey().pkcs8)).toMatchObject({
+      state: 'completed',
+      value: { kind: 'exists' },
+    });
+    expect(deviceEntries()).toEqual([entry]);
+    expect(await storedKey(d.f)).toEqual(key.pkcs8);
+    expect(d.f.copy.read().attempts.map((a) => a.state)).toEqual(['verified']);
+  });
+
   it('replaces the entry at its pin with a new generation, then verifies it', async () => {
     const d = deviceFixture();
     const first = deviceKey();
@@ -2075,5 +2120,155 @@ describe('Remote Control device key copy slot (CAN-8407, inert)', () => {
     ]);
     expect(await d.module.verify()).toMatchObject({ state: 'verified' });
     expect(await storedKey(d.f)).toEqual(second.pkcs8);
+  });
+
+  describe("over Electron's files through the real source port", () => {
+    let root: string;
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), 'device-key-source-'));
+    });
+    afterEach(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+    /** Electron's files as it leaves them: an opaque key file and its public record. */
+    function writeSource(key: ReturnType<typeof deviceKey>): void {
+      writeFileSync(
+        join(root, REMOTE_CONTROL_DEVICE_KEY_FILE),
+        'safe-storage:opaque\n',
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(root, REMOTE_CONTROL_DEVICE_ID_FILE),
+        formatRemoteControlDeviceIdRecord({
+          deviceId: key.id,
+          publicKey: key.publicKey,
+        }),
+        { mode: 0o600 },
+      );
+    }
+    /** Bytes, mode and mtime of each Electron file: the migration never writes them. */
+    function sourceFiles(): unknown[] {
+      return [
+        REMOTE_CONTROL_DEVICE_KEY_FILE,
+        REMOTE_CONTROL_DEVICE_ID_FILE,
+      ].map((name) => {
+        const path = join(root, name);
+        const stat = statSync(path);
+        return [readFileSync(path, 'utf8'), stat.mode, stat.mtimeMs];
+      });
+    }
+    function real(
+      put?: (writer: VaultFamilyWriter) => VaultFamilyWriter['put'],
+    ): ReturnType<typeof deviceFixture> {
+      return deviceFixture(undefined, {
+        snapshot: createRemoteControlDeviceKeySnapshot({ dataRoot: root }),
+        ...(put && { put }),
+      });
+    }
+    async function storedDeviceId(f: CopySlotFixture): Promise<string | null> {
+      const stored = await storedKey(f);
+      return stored === null ? null : deriveRemoteControlDeviceId(stored);
+    }
+
+    it('completes an interrupted copy after a restart, with the device ID unchanged', async () => {
+      const key = deviceKey();
+      writeSource(key);
+      const before = sourceFiles();
+      // The put commits, then the import stops before it can answer.
+      const d = real(
+        (writer) =>
+          async (request): ReturnType<VaultFamilyWriter['put']> => {
+            expect((await writer.put(request)).kind).toBe('committed');
+            throw new Error('stopped after the commit');
+          },
+      );
+      expect(await d.send(key.pkcs8)).not.toMatchObject({ state: 'completed' });
+      store.close();
+      store = await dir.opened();
+      const restarted = real();
+      // Restart recovery re-reads the source and selects the committed copy.
+      // Production has no startup caller yet; the enable PR must run
+      // module.reconcile() on daemon start and verify() before a copy counts
+      // (Known limit, PR body).
+      expect(await restarted.module.reconcile()).toMatchObject({
+        state: 'imported_unverified',
+      });
+      expect(await restarted.send(key.pkcs8)).toMatchObject({
+        state: 'completed',
+        value: { kind: 'exists' },
+      });
+      expect(await restarted.module.verify()).toMatchObject({
+        state: 'verified',
+      });
+      expect(deviceEntries()).toHaveLength(1);
+      expect(await storedDeviceId(restarted.f)).toBe(key.id);
+      expect(sourceFiles()).toEqual(before);
+    });
+
+    it('writes nothing after a restart once verified, and keeps the device ID', async () => {
+      const key = deviceKey();
+      writeSource(key);
+      const before = sourceFiles();
+      const d = real();
+      expect(await d.send(key.pkcs8)).toMatchObject({
+        state: 'completed',
+        value: { kind: 'created' },
+      });
+      expect(await d.module.verify()).toMatchObject({ state: 'verified' });
+      const entries = deviceEntries();
+      store.close();
+      store = await dir.opened();
+      const restarted = real();
+      expect(await restarted.send(key.pkcs8)).toMatchObject({
+        state: 'completed',
+        value: { kind: 'exists' },
+      });
+      expect(deviceEntries()).toEqual(entries);
+      expect(restarted.f.copy.read().attempts.map((a) => a.state)).toEqual([
+        'verified',
+      ]);
+      expect(await storedDeviceId(restarted.f)).toBe(key.id);
+      expect(sourceFiles()).toEqual(before);
+    });
+
+    it('fails closed on a stale or forged record, then copies once the record is right', async () => {
+      const recorded = deviceKey();
+      const sent = deviceKey();
+      writeSource(recorded);
+      const d = real();
+      expect(await d.send(sent.pkcs8)).not.toMatchObject({
+        state: 'completed',
+      });
+      expect(deviceEntries()).toEqual([]);
+      writeSource(sent);
+      const fresh = real();
+      expect(await fresh.send(sent.pkcs8)).toMatchObject({
+        state: 'completed',
+        value: { kind: 'created' },
+      });
+      expect(await storedDeviceId(fresh.f)).toBe(sent.id);
+    });
+
+    it('refuses the offer when a named pipe sits at the record path', async () => {
+      writeSource(deviceKey());
+      await rm(join(root, REMOTE_CONTROL_DEVICE_ID_FILE));
+      execFileSync('mkfifo', [join(root, REMOTE_CONTROL_DEVICE_ID_FILE)]);
+      expect(await real().issue()).toEqual({
+        issued: false,
+        reason: 'source:malformed',
+      });
+      expect(deviceEntries()).toEqual([]);
+    });
+
+    it('offers nothing without the key file, whatever the record says', async () => {
+      writeSource(deviceKey());
+      expect(await real().issue()).toMatchObject({ issued: true });
+      await rm(join(root, REMOTE_CONTROL_DEVICE_KEY_FILE));
+      expect(await real().issue()).toEqual({
+        issued: false,
+        reason: 'source:absent',
+      });
+      expect(deviceEntries()).toEqual([]);
+    });
   });
 });

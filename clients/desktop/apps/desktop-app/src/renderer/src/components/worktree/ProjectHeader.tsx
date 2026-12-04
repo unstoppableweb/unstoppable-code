@@ -33,6 +33,10 @@ import {
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { ProjectIcon } from '../shared/ProjectIcon';
+import {
+  DesktopBotsProjectGlyph,
+  DesktopBotsProjectUnpinMenuItems,
+} from '@/components/bots/DesktopBotsProjectGlyph';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 
 interface ProjectHeaderProps {
@@ -173,13 +177,20 @@ export const ProjectHeader = memo(function ProjectHeader({
     clearPointerFocus();
   }, [clearPointerFocus, onOpenSettings]);
 
+  // The first Bot pinned to the project replaces its icon (CAN-8938), as on
+  // the shared rail.
   const projectIcon = (
-    <ProjectIcon
-      kind={isMultiRepo ? 'multi-repo' : 'single-repo'}
-      temporary={temporary}
-      color={color}
-      repoPath={repoPath}
-      testIdSuffix={surface === 'flow' ? '' : `-${surface}`}
+    <DesktopBotsProjectGlyph
+      projectId={projectId}
+      fallback={
+        <ProjectIcon
+          kind={isMultiRepo ? 'multi-repo' : 'single-repo'}
+          temporary={temporary}
+          color={color}
+          repoPath={repoPath}
+          testIdSuffix={surface === 'flow' ? '' : `-${surface}`}
+        />
+      }
     />
   );
   // The icon doubles as the disclosure affordance: at rest only the icon is
@@ -348,6 +359,15 @@ export const ProjectHeader = memo(function ProjectHeader({
               </MenuItemIcon>
               <span className="truncate">Import session…</span>
             </MenuItem>
+            {/* Unpin each Bot pinned here, while Bots show (CAN-8938). */}
+            <DesktopBotsProjectUnpinMenuItems
+              projectId={projectId}
+              onSelect={(item): void => {
+                if (item.disabled === true || !item.onSelect) return;
+                closeContextMenu();
+                item.onSelect();
+              }}
+            />
             <SidebarSortMenuItems
               mode={workspaceItemSortMode}
               testIdPrefix="workspace-item-sort"

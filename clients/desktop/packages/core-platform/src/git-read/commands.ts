@@ -9,6 +9,11 @@ import {
   type GitChangeSetRead,
   type GitConventionalDefaultBranch,
   type GitRepositoryRead,
+  type GitReviewFingerprintRead,
+  gitReviewFingerprintReadArgs,
+  isGitReviewFingerprintReadKind,
+  parseGitReviewFingerprintRead,
+  REVIEW_PATCH_MAX_BYTES,
 } from '@canopy/core-runtime/node/git';
 import { LIBUV_REQUIRED_KEYS, windowsExecutable } from '../supervision/shared';
 
@@ -87,6 +92,12 @@ export type GitReadCommand =
     }
   | { readonly kind: 'git-untracked-files'; readonly executable: string }
   | { readonly kind: 'git-unmerged-files'; readonly executable: string }
+  /** The `core.review.get` fingerprint reads (CAN-8939), macOS and Linux. */
+  | {
+      readonly kind: 'git-review-read';
+      readonly executable: string;
+      readonly read: GitReviewFingerprintRead;
+    }
   | {
       readonly kind: 'git-object-exists';
       readonly executable: string;
@@ -354,6 +365,7 @@ const AVAILABLE: Readonly<
   'git-untracked-files': REPOSITORY_HOSTS,
   'git-unmerged-files': REPOSITORY_HOSTS,
   'git-object-exists': REPOSITORY_HOSTS,
+  'git-review-read': POSIX,
 };
 
 /**
@@ -406,6 +418,48 @@ function changeSetEnvironment(
 }
 
 /**
+ * A review fingerprint read's command (CAN-8939): macOS and Linux only,
+ * outside the Windows manifest. The read is validated and copied before the
+ * host check, as every repository read's arguments are.
+ */
+function reviewCommandFor(
+  os: PlatformOperatingSystem,
+  value: unknown,
+): (executable: string) => GitReadCommand {
+  const read = parseGitReviewFingerprintRead(value);
+  if (read === undefined) throw invalid();
+  if (!AVAILABLE['git-review-read'].includes(os))
+    throw new GitReadError('unsupported_command');
+  return (file) => ({ kind: 'git-review-read', executable: file, read });
+}
+
+/**
+ * A review read's limits and environment. Every review read runs with
+ * fsmonitor off and no external diff or textconv program (its argv says so),
+ * under Electron main's 8 MiB limit. Only the patch may fetch a partial
+ * clone's missing objects, as main's does: it runs with the remote-head
+ * read's non-interactive environment, and its group is killed, so no
+ * transport or credential helper outlives it. Every other review read keeps
+ * lazy fetch off.
+ */
+function reviewReadOptions(
+  read: GitReviewFingerprintRead,
+  environment: GitReadEnvironment,
+): Pick<GitReadPlan, 'maxBuffer' | 'env' | 'killMode'> {
+  return read.kind === 'review-patch'
+    ? {
+        maxBuffer: REVIEW_PATCH_MAX_BYTES,
+        env: nonInteractiveEnvironment(environment),
+        killMode: 'force',
+      }
+    : {
+        maxBuffer: REVIEW_PATCH_MAX_BYTES,
+        env: changeSetEnvironment(environment),
+        killMode: 'graceful',
+      };
+}
+
+/**
  * The command a repository read runs with `executable`. Validates the read
  * and its host first, so a refused read never waits for a selection.
  */
@@ -415,6 +469,8 @@ export function gitRepositoryCommandFor(
 ): (executable: string) => GitReadCommand {
   const field = (key: string): unknown => Reflect.get(Object(read), key);
   const kind = field('kind');
+  if (typeof kind === 'string' && isGitReviewFingerprintReadKind(kind))
+    return reviewCommandFor(os, read);
   const command =
     typeof kind === 'string' ? REPOSITORY_COMMANDS.get(kind) : undefined;
   if (command === undefined) throw invalid();
@@ -964,6 +1020,15 @@ export function planGitReadCommand(
         timeoutMs: HEALTH_TIMEOUT_MS,
         maxBuffer: NODE_DEFAULT_MAX_BUFFER,
       });
+    case 'git-review-read': {
+      const read = parseGitReviewFingerprintRead(command.read);
+      if (read === undefined) throw invalid();
+      return repository(
+        command,
+        gitReviewFingerprintReadArgs(read),
+        reviewReadOptions(read, environment),
+      );
+    }
     default:
       return changeSet(command, changeSetReadOf(command));
   }

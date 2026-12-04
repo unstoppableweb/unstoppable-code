@@ -28,6 +28,7 @@ import {
   resolvePresentationSource,
 } from '../canopy-tools/presentation-state';
 import {
+  isHostOnlyInputRequest,
   inputSettingsKeyMatchesNonApproval,
   inputRequestMatchesNonApprovalSettings,
   inputRequestMatchesSettings,
@@ -97,6 +98,7 @@ import {
   reserveTurnBindingSlot,
 } from './chat-turn-binding-slots';
 import { watcherDeliveryAuthorityGeneration } from './watcher-delivery-authority';
+import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
 import { recordBotChatSteeredInput } from '../bots/memory-session';
 import {
   inputHistoryVerdict,
@@ -253,6 +255,28 @@ function attemptWasSettled(row: InputRow, attempt: InputAttempt): boolean {
   );
 }
 type SessionLookup = (target: Target) => Promise<AgentSession | undefined>;
+
+/** Whether a mutation leaves a chat with a different delivery ledger. */
+function changesLedger(
+  current: CanonicalChatState,
+  mutation: ChatCoreMutation,
+): boolean {
+  if (mutation.type === 'tab.metadata_patched')
+    return (
+      mutation.patch.inputDelivery !== undefined &&
+      mutation.patch.inputDelivery !==
+        current.tabsFile.tabs.find((tab) => tab.id === mutation.tabId)
+          ?.inputDelivery
+    );
+  if (mutation.type === 'archive.upserted')
+    return (
+      mutation.entry.tab.inputDelivery !==
+      current.archivesFile.archived.find(
+        (entry) => entry.tab.id === mutation.entry.tab.id,
+      )?.tab.inputDelivery
+    );
+  return false;
+}
 type InputDeliveryRepository = Pick<
   ChatStateV2Repository,
   'getReceipt' | 'getRevision' | 'getState' | 'transactWith'
@@ -1243,7 +1267,7 @@ export class ChatInputDeliveryCoordinator {
     beforePublish?: () => void,
     mutationId?: string,
   ): Promise<void> {
-    await this.repository.transactWith(
+    await this.transactLedger(
       target,
       (current) => {
         const extraMutations =
@@ -1301,6 +1325,37 @@ export class ChatInputDeliveryCoordinator {
         ...(beforePublish ? { beforePublish } : {}),
       },
     );
+  }
+
+  /**
+   * Every write to a chat's delivery ledger. Remote controllers read delivery
+   * rows from the session snapshot, which nothing else stales for a change to
+   * the ledger alone, so a commit that changes it stales the snapshot
+   * (CAN-8909).
+   */
+  private async transactLedger(
+    ...[scope, build, options]: Parameters<
+      InputDeliveryRepository['transactWith']
+    >
+  ): ReturnType<InputDeliveryRepository['transactWith']> {
+    let changed = false;
+    const commit = await this.repository.transactWith(
+      scope,
+      (current, revision, context) => {
+        const note = (mutations: ChatCoreMutation[]): ChatCoreMutation[] => {
+          changed = mutations.some((m) => changesLedger(current, m));
+          return mutations;
+        };
+        const mutations = build(current, revision, context);
+        return mutations instanceof Promise
+          ? mutations.then(note)
+          : note(mutations);
+      },
+      options,
+    );
+    if (changed)
+      requestDesktopSessionSnapshotInvalidation('chat.input-delivery');
+    return commit;
   }
 
   private async prepare(
@@ -1714,7 +1769,7 @@ export class ChatInputDeliveryCoordinator {
       if (!hostClaimed) throw new SteeringEligibilityLostError();
     }
     try {
-      await this.repository.transactWith(
+      await this.transactLedger(
         request,
         (current) => {
           const liveCapabilities = checkLiveEligibility
@@ -3295,7 +3350,7 @@ export class ChatInputDeliveryCoordinator {
       live?.provider === event.provider ? live.generation : undefined;
     let committedEvent = event;
     const historyPairing = historyFence?.canCommit;
-    const commit = await this.repository.transactWith(
+    const commit = await this.transactLedger(
       target,
       (current) => {
         settlement.value = undefined;
@@ -3806,6 +3861,8 @@ export class ChatInputDeliveryCoordinator {
                       revision: row.revision + 1,
                       state: 'cancelled',
                       editResubmits: false,
+                      // Stop ends the editor's session too (CAN-8815).
+                      editToken: undefined,
                     }
                   : row;
               }),
@@ -3882,6 +3939,22 @@ export class ChatInputDeliveryCoordinator {
           ),
           'external.state_changed',
         );
+      // A write from an editor another Edit has since reopened, or that has
+      // closed since (CAN-8815). Untokened writes, this computer's own
+      // included, behave as before.
+      if (
+        command.editToken !== undefined &&
+        (command.action === 'save-draft' ||
+          command.action === 'save' ||
+          command.action === 'close-editor') &&
+        (row.state !== 'editing' || row.editToken !== command.editToken)
+      )
+        throw classifyError(
+          new Error(
+            'The message changed. Review its current status before trying again.',
+          ),
+          'external.state_changed',
+        );
       if (row.dismissedAt !== undefined)
         throw classifyError(
           new Error(
@@ -3907,10 +3980,7 @@ export class ChatInputDeliveryCoordinator {
         canCommit &&
         command.action !== 'dismiss' &&
         command.action !== 'cancel' &&
-        (row.payload.agentSenderProvenance !== undefined ||
-          row.payload.nativeAutomationRunInputId !== undefined ||
-          row.payload.watcherFired !== undefined ||
-          row.payload.hiddenContext !== undefined)
+        isHostOnlyInputRequest(row.payload)
       )
         throw classifyError(
           new Error('Change this message on the computer running the chat.'),
@@ -4181,6 +4251,8 @@ export class ChatInputDeliveryCoordinator {
               state: 'editing',
               draft: r.text,
               editResubmits: true,
+              // The opening Edit's session; an untokened one clears it.
+              editToken: command.editToken,
             }),
             receiptCommitted ? undefined : receipt,
           );
@@ -4193,6 +4265,7 @@ export class ChatInputDeliveryCoordinator {
             state: 'editing',
             draft: r.draft ?? r.text,
             editResubmits: false,
+            editToken: command.editToken,
             // The edit takes the row from a refused steer's restore (CAN-8517).
             ...(r.queueIntent && isSteerRestoreIntent(r.queueIntent.commandId)
               ? { queueIntent: undefined }
@@ -4210,6 +4283,7 @@ export class ChatInputDeliveryCoordinator {
             // queue from here (CAN-8532).
             payload: markRemote(r.payload),
             editResubmits: false,
+            editToken: undefined,
           }),
           receipt,
         );
@@ -4240,6 +4314,7 @@ export class ChatInputDeliveryCoordinator {
             // from here (CAN-8712).
             payload: markRemote(saved.request),
             draft: undefined,
+            editToken: undefined,
           }),
           receipt,
           saved.reopenedQuestionId,

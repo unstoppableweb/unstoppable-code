@@ -274,10 +274,14 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   let apiRepo: string;
   let webRepo: string;
   let uninstallRowSource: () => void;
+  // Worktree create's Git dispatches on the registered desktop runtime
+  // (CAN-4097 L5-2a).
+  let runtime: ReturnType<typeof createDesktopRuntime>;
 
   beforeAll(async () => {
     // As at main startup: the key seams read rows through this source.
     uninstallRowSource = installDesktopWorktreeRowSource();
+    runtime = createDesktopRuntime();
     root = await mkdtemp(path.join(os.tmpdir(), 'canopy-worktree-create-'));
     const repos = path.join(root, 'repos');
     await mkdir(repos, { recursive: true });
@@ -287,6 +291,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   }, TEST_TIMEOUT_MS);
 
   afterAll(async () => {
+    await runtime.shutdown();
     uninstallRowSource();
     await rm(root, { recursive: true, force: true });
   });

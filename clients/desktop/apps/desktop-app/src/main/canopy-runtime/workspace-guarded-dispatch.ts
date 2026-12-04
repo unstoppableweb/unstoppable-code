@@ -121,17 +121,35 @@ function definedEntries(value: object): Record<string, unknown> {
 }
 
 function wirePluginsChange(change: WorkspacePluginsUserChange): unknown {
-  return change.kind === 'setDefaults'
-    ? {
+  switch (change.kind) {
+    case 'setDefaults':
+      return {
         kind: change.kind,
         defaultPluginSelections: definedEntries(change.defaultPluginSelections),
-      }
-    : {
+      };
+    case 'selectRecommended':
+      return {
         kind: change.kind,
         selections: [...change.selections],
         optOutKeys: [...change.optOutKeys],
         clearOptOutKeys: [...change.clearOptOutKeys],
       };
+    case 'addMcpAccount':
+      return {
+        kind: change.kind,
+        ref: { serverId: change.ref.serverId, configId: change.ref.configId },
+        replaceConfigIds: [...change.replaceConfigIds],
+        onlyIfNoneSelected: change.onlyIfNoneSelected,
+        ...(change.expectedOwner === undefined
+          ? {}
+          : {
+              expectedOwner: {
+                organizationId: change.expectedOwner.organizationId,
+                projectId: change.expectedOwner.projectId,
+              },
+            }),
+      };
+  }
 }
 
 /** #12's settings: the request's Cowork settings fields (A28'(a)). */
@@ -158,7 +176,7 @@ const PROJECTED_UNCHECKED_REVISION = 0;
 
 export interface ProjectedWorkspaceGuardedCommands {
   updateHooks(request: WorkspaceHooksUpdateRequest): Promise<void>;
-  /** A user change: `setDefaults` or `selectRecommended`. */
+  /** A user change: `setDefaults`, `selectRecommended` or `addMcpAccount`. */
   updatePlugins(
     request: WorkspacePluginsUserChangeRequest,
   ): Promise<WorkspacePluginsUpdateOutcome>;

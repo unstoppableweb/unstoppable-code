@@ -1,5 +1,17 @@
 import { create } from 'zustand';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  pairedSummarySource,
+  setPairedSummaryHandler,
+} from './chat/paired-computer/summary-seam';
+import { usePairedComputerConnectionStore } from './chat/paired-computer/connection-store';
+import {
+  isPairedAccountUnconfirmed,
+  subscribePairedAccountConfirmed,
+} from './chat/paired-computer/account-generation';
+import { pairedComputerAddress } from './remoteControlStore';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   getTrackedPlan,
   importTrackedPlan,
@@ -1751,6 +1763,8 @@ function applyLiveTasksToChat(
   /** The chat's previous live set, when the caller knows what changed. */
   previousTaskIds?: ReadonlySet<string>,
 ): void {
+  // Activity's rows never take a paired computer's live tasks (CAN-7777).
+  if (isPairedComputerId(projectId)) return;
   for (const task of liveTasks) {
     mergeDuplicateBackgroundProcessesForIdentity(
       data,
@@ -2378,6 +2392,38 @@ function applyTabMessagesToData(
   }
 }
 
+/** The paired summaries read here, followed for rereads until a teardown. */
+const pairedSummaryScopes = new Set<string>();
+/** Bumped per summary by a teardown, so a read it overtook writes nothing. */
+const pairedSummaryGenerations = new Map<string, number>();
+
+/**
+ * A paired task's summary from its own computer (CAN-7777), followed for
+ * rereads: undefined when unread, or when a teardown overtook its read.
+ */
+async function readPairedSummary(
+  key: string,
+  projectId: string,
+  worktreeId: string,
+): Promise<WorktreeSummaryData | null | undefined> {
+  const source = pairedSummarySource();
+  if (source === null) return undefined;
+  pairedSummaryScopes.add(key);
+  // Each read retires the ones before it, so only the latest one writes.
+  const generation = (pairedSummaryGenerations.get(key) ?? 0) + 1;
+  pairedSummaryGenerations.set(key, generation);
+  try {
+    const summary = await source({ projectId, worktreeId });
+    return (pairedSummaryGenerations.get(key) ?? 0) === generation
+      ? summary
+      : undefined;
+  } catch (error) {
+    // Refused or unreachable there: the summary stays as it is. Classified only.
+    toAppError(error);
+    return undefined;
+  }
+}
+
 export const useActivityStore = create<ActivityState>((set, get) => ({
   panelExpanded: false,
   changedFiles: {},
@@ -2615,10 +2661,13 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
 
   loadWorktreeSummary: async (projectId, worktreeId): Promise<void> => {
     const key = worktreeKey(projectId, worktreeId);
-    const summary = await window.api.activity.loadWorktreeSummary({
-      projectId,
-      worktreeId,
-    });
+    const summary = isPairedComputerId(projectId)
+      ? await readPairedSummary(key, projectId, worktreeId)
+      : await window.api.activity.loadWorktreeSummary({
+          projectId,
+          worktreeId,
+        });
+    if (summary === undefined) return;
 
     set((state) => {
       if (
@@ -2971,6 +3020,8 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
   },
 
   refreshWorktreeSummary: async (projectId, worktreeId): Promise<void> => {
+    // Read-only for a paired task: refreshing writes on its computer (CAN-8903).
+    if (isPairedComputerId(projectId)) return;
     await window.api.activity.refreshWorktreeSummary({
       projectId,
       worktreeId,
@@ -3320,14 +3371,14 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     chatIds,
   ): Promise<void> => {
-    // This computer's observability and live-task records say nothing about
-    // a paired computer's processes, and its ids never go to them (CAN-8042).
-    if (isPairedComputerId(projectId)) return;
-    await get().reconcileBackgroundProcessesFromObservability(
-      projectId,
-      worktreeId,
-      chatIds,
-    );
+    // This computer's observability records say nothing about a paired
+    // computer's processes, and its ids never go to them (CAN-8042).
+    if (!isPairedComputerId(projectId))
+      await get().reconcileBackgroundProcessesFromObservability(
+        projectId,
+        worktreeId,
+        chatIds,
+      );
     await get().resolveBackgroundProcessLiveness(
       projectId,
       worktreeId,
@@ -3340,6 +3391,14 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     chatIds,
   ): Promise<void> => {
+    // A paired task's live tasks only feed the live-task mirror (its tab and
+    // sidebar counts); its Activity rows stay its transcript's (CAN-7777).
+    if (isPairedComputerId(projectId)) {
+      await useLiveBackgroundTaskStore
+        .getState()
+        .refreshWorktree(projectId, worktreeId);
+      return;
+    }
     const key = worktreeKey(projectId, worktreeId);
     const scopedChatIds = new Set(chatIds);
     const livenessKey = `${key}:${Array.from(scopedChatIds).sort().join(',')}`;
@@ -3756,5 +3815,152 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
 });
 
 setLiveBackgroundTaskPushHandler((previous, next) => {
+  // A paired computer's pushes feed only the live-task mirror (CAN-7777).
+  if (isPairedComputerId(next.projectId)) return;
   useActivityStore.getState().applyLiveBackgroundTaskPush(previous, next);
+});
+
+// A paired computer's Activity leaves with its pairing or account: every
+// per-task map here is keyed by its project and task (CAN-7777, CAN-8307).
+registerPairedTeardown('activity', (drops) => {
+  // Its summaries are no longer followed, and reads still out write nothing.
+  for (const key of pairedSummaryScopes)
+    if (drops(key)) {
+      pairedSummaryScopes.delete(key);
+      pairedSummaryGenerations.set(
+        key,
+        (pairedSummaryGenerations.get(key) ?? 0) + 1,
+      );
+    }
+  const keep = <T>(record: Record<string, T>): Record<string, T> =>
+    Object.fromEntries(Object.entries(record).filter(([key]) => !drops(key)));
+  const state = useActivityStore.getState();
+  useActivityStore.setState({
+    changedFiles: keep(state.changedFiles),
+    bgProcesses: keep(state.bgProcesses),
+    toolUses: keep(state.toolUses),
+    worktreeSummaries: keep(state.worktreeSummaries),
+    trackedPlans: keep(state.trackedPlans),
+    trackedPlanSkipped: keep(state.trackedPlanSkipped),
+    trackedPlanInventoryLoaded: keep(state.trackedPlanInventoryLoaded),
+    detectedPlans: keep(state.detectedPlans),
+    summaryGenerating: keep(state.summaryGenerating),
+  });
+});
+
+// A paired computer's live tasks are read again once it's back, so the mirror
+// drops what ended while it was cut off: every task of it that the mirror
+// holds or that shows a running process (CAN-7777).
+function rereadPairedLiveTasks(deviceIds: ReadonlySet<string>): void {
+  const live = useLiveBackgroundTaskStore.getState();
+  const scopes = new Set(
+    Object.values(live.byChat).map(
+      (chat) => `${chat.projectId}/${chat.worktreeId}`,
+    ),
+  );
+  for (const [key, processes] of Object.entries(
+    useActivityStore.getState().bgProcesses,
+  ))
+    if (processes.some((process) => !isTerminalProcessStatus(process.status)))
+      scopes.add(key);
+  for (const key of scopes) {
+    const [projectId = '', worktreeId = ''] = key.split('/');
+    const deviceId = pairedComputerAddress(projectId)?.deviceId;
+    if (deviceId !== undefined && deviceIds.has(deviceId))
+      void live.refreshWorktree(projectId, worktreeId);
+  }
+}
+/** A paired summary push is newer than any read of it still out. */
+function retirePairedSummaryReads(key: string): void {
+  pairedSummaryGenerations.set(
+    key,
+    (pairedSummaryGenerations.get(key) ?? 0) + 1,
+  );
+}
+
+/** The followed summaries of `deviceIds`' tasks, or only `scope`. */
+function followedPairedSummaries(
+  deviceIds: ReadonlySet<string>,
+  scope?: string,
+): readonly (readonly [string, string, string])[] {
+  return [...pairedSummaryScopes].flatMap((key) => {
+    const [projectId = '', worktreeId = ''] = key.split('/');
+    const deviceId = pairedComputerAddress(projectId)?.deviceId;
+    return (scope === undefined || key === scope) &&
+      deviceId !== undefined &&
+      deviceIds.has(deviceId)
+      ? [[key, projectId, worktreeId] as const]
+      : [];
+  });
+}
+
+/** Reads the followed summaries of `deviceIds`' tasks again (CAN-7777). */
+function rereadPairedSummaries(
+  deviceIds: ReadonlySet<string>,
+  scope?: string,
+): void {
+  for (const [, projectId, worktreeId] of followedPairedSummaries(
+    deviceIds,
+    scope,
+  ))
+    void useActivityStore.getState().loadWorktreeSummary(projectId, worktreeId);
+}
+// A paired task's summary pushes, and rereads its backend asks for.
+setPairedSummaryHandler({
+  push: (push) => {
+    const key = `${push.projectId}/${push.worktreeId}`;
+    const activity = useActivityStore.getState();
+    if (push.kind === 'summary') {
+      retirePairedSummaryReads(key);
+      activity.setWorktreeSummary(key, push.summary);
+    } else activity.setSummaryGenerating(key, push.generating);
+  },
+  reread: rereadPairedSummaries,
+});
+// A reread during the account check is dropped, so a computer back then is
+// read again once the account is confirmed, if it's still connected.
+const rereadAfterAccountCheck = new Set<string>();
+usePairedComputerConnectionStore.subscribe((state, prior) => {
+  const back = Object.keys(state.byDevice).filter(
+    (deviceId) =>
+      state.byDevice[deviceId]?.connectionEpoch !==
+      prior.byDevice[deviceId]?.connectionEpoch,
+  );
+  // A generating flag whose end the disconnect lost, read or not: cleared now,
+  // before any push from the computer back, so a later or replayed push sets
+  // it again.
+  const activity = useActivityStore.getState();
+  for (const [key, generating] of Object.entries(activity.summaryGenerating)) {
+    const deviceId = pairedComputerAddress(key.split('/')[0] ?? '')?.deviceId;
+    if (generating && deviceId !== undefined && back.includes(deviceId))
+      activity.setSummaryGenerating(key, false);
+  }
+  if (isPairedAccountUnconfirmed())
+    for (const deviceId of back) rereadAfterAccountCheck.add(deviceId);
+  else if (back.length > 0) {
+    rereadPairedLiveTasks(new Set(back));
+    rereadPairedSummaries(new Set(back));
+  }
+});
+subscribePairedAccountConfirmed(() => {
+  // After the backend replays the pushes it held during the check, so its
+  // snapshot replaces them. That holds only while releaseHeldUpdates replays
+  // synchronously in its own confirmation listener.
+  queueMicrotask(() => {
+    const { byDevice } = usePairedComputerConnectionStore.getState();
+    const held = [...rereadAfterAccountCheck].filter(
+      (deviceId) => byDevice[deviceId]?.state.status === 'connected',
+    );
+    rereadAfterAccountCheck.clear();
+    if (held.length > 0) rereadPairedLiveTasks(new Set(held));
+    // A summary read refused during the check is read again too, for every
+    // computer still connected.
+    rereadPairedSummaries(
+      new Set(
+        Object.keys(byDevice).filter(
+          (deviceId) => byDevice[deviceId]?.state.status === 'connected',
+        ),
+      ),
+    );
+  });
 });

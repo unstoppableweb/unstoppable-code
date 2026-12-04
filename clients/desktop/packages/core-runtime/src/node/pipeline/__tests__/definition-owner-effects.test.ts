@@ -24,6 +24,8 @@ import { STORAGE_OWNERSHIP, type StorageOwnershipRow } from '../../../storage';
 import {
   createCorePipelineDefinitionHandlers,
   pipelineDefinitionOwnerKey,
+  type PipelineDefinitionReplayLedger,
+  type PipelineDefinitionReplayStore,
 } from '../core-pipeline-definitions';
 import {
   createDaemonDefinitionOwnerEffects,
@@ -757,6 +759,21 @@ describe('the owner of a routed write before its commit (CAN-7507)', () => {
       expect(WorkerPipelineHostRequestSchema.parse(request)).toEqual(request);
   });
 
+  it("a keyed create under a caller-chosen id that's taken is refused before its owner effect, and nothing is asked or written (CAN-7524)", async () => {
+    const { log, requests, service } = keyedService(2);
+    await expect(
+      service.upsert(
+        { ...edit(), definitionId: null, expectedRevision: null },
+        signal,
+        { createId: 'definition-1', callerChosen: true, ownerKey: OWNER_KEY },
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'conflict', code: 'core.pipeline.revisionConflict' },
+    });
+    expect(log).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
   it("a keyed import has its effects raised around its install, and a copy's check carries its key before the commit", async () => {
     const { log, requests, service } = keyedService(2);
     await service.import(curatedImport, signal, { ownerKey: OWNER_KEY });
@@ -890,5 +907,350 @@ describe('the owner of a routed write before its commit (CAN-7507)', () => {
       ownerKey: pipelineDefinitionOwnerKey(caller.clientInstanceId, 'edit-1'),
     });
     expect(JSON.stringify(requests)).not.toContain('keepPending');
+  });
+});
+
+// CAN-7524: a keyed write saves its intent before it runs. A newer write that
+// marks it superseded while that save is in flight wins: the older write is
+// refused and never runs after the newer one.
+describe('a replay intent marked superseded while it saves', () => {
+  it('refuses the older write without running it', async () => {
+    const log: string[] = [];
+    const store = memoryStore(log);
+    const service = createPipelineDefinitionService({
+      ports: [store.port],
+      writer: store.writer,
+    });
+    // The first save waits for the test; every later one lands at once.
+    const saves: PipelineDefinitionReplayLedger[] = [];
+    let release = (): void => undefined;
+    const replays: PipelineDefinitionReplayStore = {
+      load: () => Promise.resolve({ entries: [], expired: [] }),
+      save: (ledger) => {
+        saves.push(ledger);
+        if (saves.length > 1) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+    };
+    const handlers = createCorePipelineDefinitionHandlers({
+      load: () => Promise.resolve(service),
+      authorityId: 'authority',
+      replays,
+    });
+    const caller = pipelineHostCoreCaller('authority');
+    const send = (idempotencyKey: string, name: string): Promise<unknown> =>
+      Promise.resolve(
+        handlers.instructions['core.pipeline.definition.upsert'](
+          {
+            ...edit(),
+            expectedRevision: null,
+            name,
+            document: { pipeline: { ...pipeline, name } },
+            _meta: { idempotencyKey },
+          },
+          {
+            requestId: idempotencyKey,
+            caller,
+            metadata: { idempotencyKey },
+            signal,
+          },
+        ),
+      );
+    const settled = (): Promise<void> =>
+      new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+
+    const older = send('race-older', 'Older edit');
+    older.catch((): void => undefined);
+    await settled();
+    // The older write's intent save is in flight.
+    expect(saves).toHaveLength(1);
+    const newer = send('race-newer', 'Newer edit');
+    await settled();
+    // The newer write has recorded its intent, marking the older one
+    // superseded, and waits behind the older save.
+    release();
+    await expect(older).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    await expect(newer).resolves.toMatchObject({
+      definition: { name: 'Newer edit' },
+    });
+    expect(log.filter((line) => line.startsWith('store upsert'))).toEqual([
+      'store upsert definition-1',
+    ]);
+    expect(store.docs.get('definition-1')?.name).toBe('Newer edit');
+  });
+
+  /**
+   * A replay ledger in memory. `hold` makes the next save wait for the
+   * returned release; `allow` is how many saves land before the rest fail.
+   */
+  function memoryReplays(): {
+    store: PipelineDefinitionReplayStore;
+    saved: () => PipelineDefinitionReplayLedger;
+    hold: () => () => void;
+    allow: { saves: number };
+  } {
+    let ledger: PipelineDefinitionReplayLedger = { entries: [], expired: [] };
+    let holdNext = false;
+    let held = (): void => undefined;
+    const allow = { saves: Number.POSITIVE_INFINITY };
+    return {
+      store: {
+        load: () => Promise.resolve(ledger),
+        save: (next) => {
+          if (allow.saves <= 0)
+            return Promise.reject(new Error('The receipt was lost.'));
+          allow.saves -= 1;
+          if (!holdNext) {
+            ledger = next;
+            return Promise.resolve();
+          }
+          holdNext = false;
+          return new Promise<void>((resolve) => {
+            held = (): void => {
+              ledger = next;
+              resolve();
+            };
+          });
+        },
+      },
+      saved: () => ledger,
+      hold: () => {
+        holdNext = true;
+        return () => held();
+      },
+      allow,
+    };
+  }
+
+  function editor(
+    service: ReturnType<typeof createPipelineDefinitionService>,
+    replays: PipelineDefinitionReplayStore,
+  ): (
+    idempotencyKey: string,
+    name: string,
+    document?: PipelineDefinitionUpsertParams['document'],
+  ) => Promise<unknown> {
+    const handlers = createCorePipelineDefinitionHandlers({
+      load: () => Promise.resolve(service),
+      authorityId: 'authority',
+      replays,
+    });
+    const caller = pipelineHostCoreCaller('authority');
+    return (idempotencyKey, name, document) => {
+      const answer = Promise.resolve(
+        handlers.instructions['core.pipeline.definition.upsert'](
+          {
+            ...edit(),
+            expectedRevision: null,
+            name,
+            document: document ?? { pipeline: { ...pipeline, name } },
+            _meta: { idempotencyKey },
+          },
+          {
+            requestId: idempotencyKey,
+            caller,
+            metadata: { idempotencyKey },
+            signal,
+          },
+        ),
+      );
+      answer.catch((): void => undefined);
+      return answer;
+    };
+  }
+
+  const turn = (): Promise<void> =>
+    new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+
+  it("keeps an intent superseded while another newer write's mark stands", async () => {
+    const log: string[] = [];
+    const store = memoryStore(log);
+    const service = createPipelineDefinitionService({
+      ports: [store.port],
+      writer: store.writer,
+    });
+    const replays = memoryReplays();
+    // Edit A commits, but only its intent reaches the ledger.
+    replays.allow.saves = 1;
+    await editor(service, replays.store)('race-a', 'A edit');
+    replays.allow.saves = Number.POSITIVE_INFINITY;
+    // After a restart, B marks A superseded and its own intent save waits;
+    // C then marks B, and A stays marked by B.
+    const send = editor(service, replays.store);
+    const release = replays.hold();
+    const b = send('race-b', 'B edit');
+    await turn();
+    const c = send('race-c', 'C edit');
+    await turn();
+    release();
+    await expect(b).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    await expect(c).resolves.toMatchObject({
+      definition: { name: 'C edit' },
+    });
+    // C supersedes A as much as B did: B's refusal leaves A superseded.
+    expect(
+      replays
+        .saved()
+        .entries.filter((entry) => entry.receipt.kind === 'intent'),
+    ).toEqual([]);
+  });
+
+  it('never revives a write already refused as superseded', async () => {
+    const log: string[] = [];
+    const store = memoryStore(log);
+    const service = createPipelineDefinitionService({
+      ports: [store.port],
+      writer: store.writer,
+    });
+    const replays = memoryReplays();
+    const send = editor(service, replays.store);
+    const release = replays.hold();
+    const older = send('race-older', 'Older edit');
+    await turn();
+    // The newer write marks the older one, then is refused itself.
+    const newer = send('race-newer', 'Newer edit', 'jobs: [');
+    await turn();
+    release();
+    await expect(older).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    await expect(newer).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    // The older write was answered 'never': a resend stays refused.
+    await expect(send('race-older', 'Older edit')).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(log.filter((line) => line.startsWith('store upsert'))).toEqual([]);
+  });
+
+  it('refuses a resend whose workflow moved between reading its intent and recording it again', async () => {
+    const log: string[] = [];
+    const store = memoryStore(log);
+    let revisionReads = 0;
+    let failWrite = true;
+    const writer: PipelineDefinitionWritePort = {
+      ...store.writer,
+      // The resend's second read sees a write that landed meanwhile.
+      revision: async (definitionId) => {
+        const revision = await store.writer.revision(definitionId);
+        revisionReads += 1;
+        if (revisionReads === 2) {
+          const current = store.docs.get(definitionId);
+          if (current)
+            store.docs.set(definitionId, {
+              ...current,
+              revision: current.revision + 1,
+            });
+        }
+        return revision;
+      },
+      // The first attempt fails before writing, its outcome unknown.
+      upsert: (write, context) => {
+        if (!failWrite) return store.writer.upsert(write, context);
+        failWrite = false;
+        return Promise.reject(new Error('The disk went away.'));
+      },
+    };
+    const service = createPipelineDefinitionService({
+      ports: [store.port],
+      writer,
+    });
+    const params = {
+      ...edit(),
+      expectedRevision: 1,
+    };
+    const handlers = createCorePipelineDefinitionHandlers({
+      load: () => Promise.resolve(service),
+      authorityId: 'authority',
+    });
+    const call = (): Promise<unknown> => {
+      const answer = Promise.resolve(
+        handlers.instructions['core.pipeline.definition.upsert'](
+          { ...params, _meta: { idempotencyKey: 'moved' } },
+          {
+            requestId: 'moved',
+            caller: pipelineHostCoreCaller('authority'),
+            metadata: { idempotencyKey: 'moved' },
+            signal,
+          },
+        ),
+      );
+      answer.catch((): void => undefined);
+      return answer;
+    };
+    await expect(call()).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    // The resend reads the intent as never run, then finds the workflow
+    // moved on before recording it again: it never runs.
+    await expect(call()).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(log.filter((line) => line.startsWith('store upsert'))).toEqual([]);
+  });
+
+  it('refuses a resend marked superseded while it reads whether its write committed', async () => {
+    const log: string[] = [];
+    const store = memoryStore(log);
+    let holdRead = false;
+    let releaseRead = (): void => undefined;
+    let readHeld = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      readHeld = resolve;
+    });
+    const writer: PipelineDefinitionWritePort = {
+      ...store.writer,
+      revision: async (definitionId) => {
+        if (!holdRead) return store.writer.revision(definitionId);
+        holdRead = false;
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve;
+          readHeld();
+        });
+        return store.writer.revision(definitionId);
+      },
+    };
+    const service = createPipelineDefinitionService({
+      ports: [store.port],
+      writer,
+    });
+    const replays = memoryReplays();
+    // Edit A commits, but only its intent reaches the ledger.
+    replays.allow.saves = 1;
+    await editor(service, replays.store)('race-a', 'A edit');
+    replays.allow.saves = Number.POSITIVE_INFINITY;
+    // After a restart, A's resend reads whether it committed and waits.
+    const send = editor(service, replays.store);
+    holdRead = true;
+    const a = send('race-a', 'A edit');
+    await held;
+    // B records its intent, marking A superseded, then is refused.
+    await expect(send('race-b', 'B edit', 'jobs: [')).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    releaseRead();
+    // The mark is final: A is refused, not answered over it.
+    await expect(a).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    await expect(send('race-a', 'A edit')).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(
+      replays
+        .saved()
+        .entries.filter((entry) => entry.receipt.kind === 'definition'),
+    ).toEqual([]);
   });
 });

@@ -38,10 +38,15 @@ import {
   DESKTOP_SEND_REFUSAL_MIN_PROTOCOL_VERSION,
   HelloParamsSchema,
   FileReadParamsSchema,
+  PreviewHtmlFileParamsSchema,
+  type PreviewHtmlFileParams,
+  type PreviewHtmlFileResult,
   InvokeParamsSchema,
   InvokeRequestParamsSchema,
   type PluginInstallRefreshNotice,
   PairRevokeParamsSchema,
+  REMOTE_BROWSER_CORE_OPERATIONS,
+  REMOTE_CORE_DEFAULT_DEADLINE_MS,
   REMOTE_CORE_GATE_CODES,
   REMOTE_CORE_OPERATIONS,
   REMOTE_EVENTS,
@@ -72,7 +77,11 @@ import {
   type RemoteSessionEndReason,
   type SecretRequestSettleResult,
 } from '../remote-protocol';
-import { RpcPeer, RpcPublicError } from '../transport/rpc-peer';
+import {
+  RpcDiscardableReply,
+  RpcPeer,
+  RpcPublicError,
+} from '../transport/rpc-peer';
 import type {
   SecureSession,
   SessionCloseReason,
@@ -132,6 +141,14 @@ export interface HostSessionOptions {
   uploads: RemoteUploadStore;
   /** Reads files the controller opens in its own default app. */
   readFile: HostFileReader;
+  /**
+   * Serves one HTML file, with its folder, to this controller's preview
+   * tabs (CAN-8743). Without it `preview.html-file` is unknown.
+   */
+  serveHtmlFile?: (
+    controllerDeviceId: string,
+    params: PreviewHtmlFileParams,
+  ) => Promise<PreviewHtmlFileResult>;
   disposition: (channel: string) => RemoteChannelDisposition;
   /**
    * The controller profile the handshake authorized. Every invoke, send and
@@ -298,6 +315,16 @@ function projectControllerAccountProxyStatus(value: unknown): unknown {
   };
 }
 
+/** Whether an attachment preview reply carries the picture's bytes. */
+function carriesPictureBytes(result: unknown): boolean {
+  return (
+    typeof result === 'object' &&
+    result !== null &&
+    'ok' in result &&
+    result.ok === true
+  );
+}
+
 function gateRefusal(
   kind: string,
   code: string,
@@ -317,6 +344,7 @@ function gateRefusal(
  * or a version its profile admits from a floor (restricted kinds, and desktop
  * controllers in one-window mode).
  */
+
 export class RemoteHostSession {
   readonly rpc: RpcPeer;
   private readonly bridges = new Map<RemoteSurface, Promise<HostBridge>>();
@@ -364,6 +392,11 @@ export class RemoteHostSession {
   /** Each open core stream's close, by key, including ones still opening. */
   private readonly coreSubscriptions = new Map<string, () => void>();
   private readonly closedListeners = new Set<() => void>();
+  /**
+   * Ends the session's forwarded core reads on a terminal close. A resumable
+   * suspension holds the close, so its reads run on for the resume.
+   */
+  private readonly coreCalls = new AbortController();
   private readonly urlWritebacks: ControllerUrlWritebacks;
   /** Made on the first `tunnel.open`; desktop controllers only. */
   private tunnels: TunnelStreamMux | null = null;
@@ -371,6 +404,13 @@ export class RemoteHostSession {
   private webPreviewNegotiated = false;
   /** A tunnel stream connected on this session, so it may hold preview bytes. */
   private carriedPreview = false;
+  /**
+   * A chat attachment picture was answered on this session (PM 262), so its
+   * frames held for a resume may hold the picture's bytes.
+   */
+  private carriedAttachmentPreview = false;
+  /** Set once this session's pairing is being removed (`stopAttachmentPreviews`). */
+  private attachmentPreviewsStopped = false;
 
   constructor(private readonly options: HostSessionOptions) {
     this.clock = new SessionClock(options.clock);
@@ -748,7 +788,10 @@ export class RemoteHostSession {
   close(reason: SessionCloseReason): void {
     this.withoutPreviewResume();
     // Revoked (a delegation lapsed): what waits to be sealed never leaves.
-    if (reason === 'revoked') this.options.session.discardUnsent();
+    if (reason === 'revoked') {
+      this.withoutAttachmentPreviewResume();
+      this.options.session.discardUnsent();
+    }
     this.rpc.close(reason);
   }
 
@@ -787,6 +830,9 @@ export class RemoteHostSession {
   end(reason: RemoteSessionEndReason): void {
     if (this.closed) return;
     this.withoutPreviewResume();
+    // Disconnect keeps the phone paired and allowed to see its pictures, so
+    // a suspended one still resumes to read its ending and stays away.
+    if (reason === 'revoked') this.withoutAttachmentPreviewResume();
     this.options.session.discardUnsent();
     this.rpc.notify(REMOTE_EVENTS.ended, { reason });
     this.rpc.close('revoked');
@@ -803,6 +849,35 @@ export class RemoteHostSession {
    */
   private withoutPreviewResume(): void {
     if (this.carriedPreview) this.options.session.setResumeNegotiated(false);
+  }
+
+  /**
+   * Stops chat attachment pictures at the authority change itself, before
+   * the session ends (PM 262, CAN-8364): a controller that revokes its own
+   * pairing gets its `pair.revoke` reply first and its ending only once the
+   * removal is saved. From now on a picture is never handed to the session
+   * (the request is answered `unavailable`), one waiting to be sealed is
+   * dropped and none is sealed later (`SecureSession.revokeRevocable`), and
+   * a session that already sent one drops the frames it holds for a resume.
+   * Other replies, `pair.revoke`'s among them, events and requests go on as
+   * before until the ending.
+   */
+  stopAttachmentPreviews(): void {
+    if (this.closed) return;
+    this.attachmentPreviewsStopped = true;
+    this.options.session.revokeRevocable();
+    this.withoutAttachmentPreviewResume();
+  }
+
+  /**
+   * An ending or revoked session that answered a chat attachment picture
+   * (PM 262) drops the frames it holds for a resume, which may hold the
+   * picture's bytes, as {@link withoutPreviewResume} does for web preview.
+   * Every other session's endings keep their resume behavior.
+   */
+  private withoutAttachmentPreviewResume(): void {
+    if (this.carriedAttachmentPreview)
+      this.options.session.setResumeNegotiated(false);
   }
 
   /** Shows a handler's file dialog on the controlling computer. */
@@ -940,6 +1015,19 @@ export class RemoteHostSession {
           this.options.kind === 'browser'
             ? projectBrowserResult(channel, urlResult)
             : urlResult;
+        if (
+          channel === IPC_CHANNELS.chatReadAttachmentPreview &&
+          carriesPictureBytes(result)
+        ) {
+          // Only a reply that carries the picture's bytes is marked: a
+          // revocation drops it while it still waits to be sealed, and the
+          // frames held for a resume once sealed. After this session's
+          // pairing started to be removed, no picture is handed over.
+          if (this.attachmentPreviewsStopped)
+            return { ok: false, reason: 'unavailable' };
+          this.carriedAttachmentPreview = true;
+          return new RpcDiscardableReply(result);
+        }
         return this.options.kind !== 'desktop' &&
           channel === IPC_CHANNELS.accountProxyStatus
           ? projectControllerAccountProxyStatus(result)
@@ -969,6 +1057,25 @@ export class RemoteHostSession {
         if (!this.compatible) throw this.mismatchError();
         this.assertDesktopProfile(method);
         return this.options.readFile(FileReadParamsSchema.parse(params));
+      case REMOTE_METHODS.previewHtmlFile: {
+        const serve = this.options.serveHtmlFile;
+        if (!serve) throw new UnknownRemoteMethodError(method);
+        if (!this.compatible) throw this.mismatchError();
+        this.assertDesktopProfile(method);
+        // Only a controller this hello offered preview to, while preview is
+        // still allowed: the same gate as its tunnel streams.
+        if (
+          !this.webPreviewNegotiated ||
+          this.options.webPreview?.allowed() !== true
+        )
+          throw new RemoteControllerRefusedError(
+            `"${method}" is not available to this controller.`,
+          );
+        return serve(
+          this.controllerDeviceId,
+          PreviewHtmlFileParamsSchema.parse(params),
+        );
+      }
       case REMOTE_METHODS.accountProxySignInCallback: {
         const complete = this.options.completeAccountProxySignIn;
         if (!complete) throw new UnknownRemoteMethodError(method);
@@ -983,19 +1090,32 @@ export class RemoteHostSession {
       case REMOTE_METHODS.coreCall: {
         const core = this.requireCore(method);
         const request = CoreCallParamsSchema.parse(params);
-        const refusal = this.gateCore(request);
-        if (refusal) return refusal;
+        const gate = this.gateCore(request);
+        if ('ok' in gate) return gate;
         return core.call(
           this.controllerDeviceId,
           request.operation,
           request.version,
           request.params,
+          { kind: this.options.kind, signal: this.coreCalls.signal, ...gate },
         );
       }
       case REMOTE_METHODS.coreSubscribe: {
         const core = this.requireCore(method);
         const request = CoreSubscribeParamsSchema.parse(params);
-        return this.gateCore(request) ?? this.subscribeCore(core, request);
+        const gate = this.gateCore(request);
+        if ('ok' in gate) return gate;
+        // Only desktop controllers are served a stream (core.update.events).
+        if (this.options.kind !== 'desktop')
+          return {
+            ok: false,
+            error: {
+              kind: 'capability_unavailable',
+              message: `This computer does not stream ${request.operation} to this controller.`,
+              retry: { kind: 'never' },
+            },
+          };
+        return this.subscribeCore(core, request);
       }
       case REMOTE_METHODS.sessionClock:
         this.requireCore(method);
@@ -1075,7 +1195,12 @@ export class RemoteHostSession {
     if (!this.greeted) throw this.mismatchError();
     // Every desktop controller, one-window mode included: below the floor
     // these are all it is served, so the newer side can update the older.
-    if (this.options.kind !== 'desktop') {
+    // A browser controller is served only gated reads, after a compatible
+    // hello (CAN-8398 1a).
+    if (
+      this.options.kind !== 'desktop' &&
+      !(this.options.kind === 'browser' && this.compatible)
+    ) {
       throw new RemoteControllerRefusedError(
         `"${method}" is not available to this controller.`,
       );
@@ -1089,9 +1214,12 @@ export class RemoteHostSession {
    * expiries, and an expiry on this session's current clock generation that
    * has not passed. Checked before dispatch, so a delivery the relay held or
    * a resume replayed past its expiry is refused, never run. Nothing is
-   * dispatched, so a refused call is safe to resend.
+   * dispatched, so a refused call is safe to resend. A call that passes runs
+   * until its expiry or the host default deadline, whichever comes first.
    */
-  private gateCore(request: CoreCallParams): CoreCallResult | null {
+  private gateCore(
+    request: CoreCallParams,
+  ): Extract<CoreCallResult, { ok: false }> | { deadlineAt?: string } {
     // Own keys only: a name like `toString` must not skip the gate.
     if (
       Object.prototype.hasOwnProperty.call(
@@ -1099,7 +1227,7 @@ export class RemoteHostSession {
         request.operation,
       )
     )
-      return null;
+      return {};
     if (!this.compatible || !this.expiries)
       return gateRefusal(
         'failed_precondition',
@@ -1127,7 +1255,11 @@ export class RemoteHostSession {
         REMOTE_CORE_GATE_CODES.deliveryExpired,
         'The call expired before this computer could run it.',
       );
-    return null;
+    const budget = Math.min(
+      expiry.at - clock.reading,
+      REMOTE_CORE_DEFAULT_DEADLINE_MS,
+    );
+    return { deadlineAt: new Date(Date.now() + budget).toISOString() };
   }
 
   private async subscribeCore(
@@ -1232,6 +1364,9 @@ export class RemoteHostSession {
         : {}),
       features: {
         ...HOST_FEATURES,
+        ...(this.options.kind === 'browser'
+          ? { archiveScheduleImpact: true }
+          : {}),
         ...(this.options.secretRequests &&
         servesSecretRequests(this.options.kind)
           ? { secretRequestSettle: true }
@@ -1287,6 +1422,10 @@ export class RemoteHostSession {
     this.expiries =
       decision.outcome === 'compatible' && parsed.data.expiries === true;
     if (decision.outcome === 'incompatible') return hello;
+    if (this.options.core && this.options.kind === 'browser') {
+      hello.coreOperations = { ...REMOTE_BROWSER_CORE_OPERATIONS };
+      hello.clock = this.clock.read();
+    }
     if (this.oneWindow && hello.features)
       hello.features.oneWindow = { capabilities: [...ONE_WINDOW_CAPABILITIES] };
     if (!this.compatible) {
@@ -1569,6 +1708,7 @@ export class RemoteHostSession {
     this.pushSummary.close();
     for (const close of Array.from(this.coreSubscriptions.values())) close();
     this.coreSubscriptions.clear();
+    this.coreCalls.abort();
     this.tunnels?.close();
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     this.unsubscribers.length = 0;

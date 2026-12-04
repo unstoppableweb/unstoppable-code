@@ -588,6 +588,13 @@ function createVaultStore(
     db.prepare(
       'INSERT OR IGNORE INTO vault_meta (key, value) VALUES (?, ?)',
     ).run(markerKey, '1');
+    // A pre-slot reader's hasRecords() counts a used intent sequence, never these rows;
+    // seq 0 leaves the next sequence where it was.
+    if (key !== MIGRATION_KEY)
+      db.prepare(
+        `INSERT INTO sqlite_sequence (name, seq) SELECT 'vault_intents', 0
+          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'vault_intents')`,
+      ).run();
     return true;
   }
 

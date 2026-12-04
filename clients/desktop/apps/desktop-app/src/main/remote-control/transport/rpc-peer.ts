@@ -106,6 +106,18 @@ export class RpcClosedError extends Error {
   }
 }
 
+/**
+ * A request handler's result that carries bytes only a still authorized
+ * peer may get, such as a chat attachment picture (PM 262). Its reply is
+ * revocable: `SecureSession.revokeRevocable` drops it while it waits to be
+ * sealed and refuses it afterwards, and `discardUnsent` drops it whatever
+ * its size. Every other reply up to 32 KiB is kept, so `pair.revoke`'s still
+ * goes out before the ending.
+ */
+export class RpcDiscardableReply {
+  constructor(readonly value: unknown) {}
+}
+
 export type RpcRequestHandler = (
   method: string,
   params: unknown,
@@ -411,10 +423,12 @@ export class RpcPeer {
     params: unknown,
   ): Promise<void> {
     try {
-      const value = await this.options.onRequest(method, params);
+      const result = await this.options.onRequest(method, params);
+      const discardable = result instanceof RpcDiscardableReply;
+      const value = discardable ? result.value : result;
       this.session.sendMessage(
         { kind: 'response', id, ok: true, value },
-        { keepOnDiscard: true },
+        { keepOnDiscard: !discardable, revocable: discardable },
       );
     } catch (error) {
       const coworkFolderMissing = readCoworkFolderMissing(error);

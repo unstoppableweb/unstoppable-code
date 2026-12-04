@@ -5,10 +5,9 @@ import type {
   ReviewCommentThread,
 } from '@canopy/desktop-shared/types';
 import type { ReviewScope } from '@canopy/protocol/canopy-core';
-import {
-  computeReviewFingerprint,
-  listReviewRepos,
-} from '../lib/code-review-diff';
+import { computeReviewFingerprint } from '@canopy/core-runtime/node/review';
+import { listReviewRepos, type ReviewRepoRef } from '../lib/code-review-diff';
+import { gitReviewFingerprintReads } from '../lib/git';
 import { isCodeReviewScopeStopped } from '../lib/code-review-deletion-fence';
 import {
   appendReviewCommentReply,
@@ -70,11 +69,29 @@ function saved(file: CodeReviewFile | null): CodeReviewFile {
   return file;
 }
 
+/**
+ * The fingerprint core.review.get answers (CAN-8939). Unlike the one arm, the
+ * scheduler and the update publisher compute, it refuses a worktree whose
+ * patch Git couldn't produce, so the review never compares partial changes.
+ */
+export function reviewGetFingerprint(
+  repos: readonly ReviewRepoRef[],
+): Promise<string> {
+  return computeReviewFingerprint(
+    repos.map(({ repoId, repoPath, baseBranch }) => ({
+      repoId,
+      repoPath,
+      baseBranch: baseBranch ?? null,
+    })),
+    gitReviewFingerprintReads({ refuseIncompletePatch: true }),
+  );
+}
+
 export const desktopReviewOperations: DesktopReviewOperations = {
   read: (scope) =>
     readCodeReviewStateProjection(scope.projectId, scope.worktreeId),
   fingerprint: async (scope) =>
-    computeReviewFingerprint(
+    reviewGetFingerprint(
       await listReviewRepos(scope.projectId, scope.worktreeId),
     ),
   stopped: (scope) =>
